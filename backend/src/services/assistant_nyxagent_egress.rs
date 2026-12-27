@@ -371,6 +371,9 @@ impl NyxAgentEgress for Egress {
             .await?
             .ok_or_else(|| AppError::Unauthorized("User account unavailable".into()))?;
         let principal = identity_service::Principal::from(&principal);
+        let org_access = if super::guild::execution_thread(&row){
+            Box::pin(super::guild::organization::conversation(&state.db,&row)).await?
+        }else{super::org_channel_service::conversation_access(&state.db, &row).await?};
         let mut identity_headers = crate::models::default_request_header::SecretHeaders::default();
         if matches!(
             target.service.identity_propagation_mode.as_str(),
@@ -387,6 +390,7 @@ impl NyxAgentEgress for Egress {
                 &state.jwt_keys,
                 &state.config,
                 &principal,
+                &identity_service::PrincipalClaims::for_turn(&row, org_access.as_deref()),
                 &target.service,
                 &state.db,
             )
@@ -402,7 +406,6 @@ impl NyxAgentEgress for Egress {
         // llm-nyx has auth_method=none and no catalog credential. Preserve the
         // ordinary NoAuth outer-hop lane; inner model calls meter independently.
         let class = CredentialClass::NoAuth;
-        let org_access = super::org_channel_service::conversation_access(&state.db, &row).await?;
         let payer = state
             .billing
             .owner_resolver()
@@ -436,6 +439,7 @@ impl NyxAgentEgress for Egress {
         if context.billing_owner_id == row.user_id {
             context.turn_usage = super::billing::turn_usage_identity(&row);
         }
+        context.workspace=org_access.as_ref().and_then(|a|a.workspace()).map(|w|w.payer.clone());
         context.org_channel_guest = org_access
             .as_ref()
             .and_then(|a| a.channel())

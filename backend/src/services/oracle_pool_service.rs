@@ -178,7 +178,7 @@ fn validate_text_fields(
 fn mint_worker_token() -> (String, String) {
     let raw = format!(
         "{WORKER_TOKEN_PREFIX}{}",
-        hex::encode(rand::random::<[u8; 32]>())
+        crate::crypto::token::generate_random_token()
     );
     let hash = hash_token(&raw);
     (raw, hash)

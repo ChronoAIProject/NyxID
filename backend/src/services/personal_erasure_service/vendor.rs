@@ -66,30 +66,47 @@ pub(super) async fn refresh(
     Ok(job)
 }
 
+pub(super) const PROGRESS: &str = "personal-erasure-vendor-evidence";
+
+pub(super) fn completed_filter() -> Document {
+    doc! {"domains":{"$elemMatch":{"domain":"vendor","status":"complete"}}}
+}
+
 /// Bounded keyset walk revisits retained completion evidence after source
 /// removal, including when nobody requests the account's status again.
-pub(super) async fn revisit(db: &Database) -> AppResult<()> {
+pub(super) async fn revisit(db: &Database) -> AppResult<bool> {
     let db = super::super::transaction_service::durable_database(db);
     let progress = db.collection::<Document>("security_remediation_progress");
-    let id = "personal-erasure-vendor-evidence";
     let cursor = progress
-        .find_one(doc! {"_id":id})
+        .find_one(doc! {"_id":PROGRESS})
         .await?
         .and_then(|row| row.get_str("cursor").ok().map(str::to_owned))
         .unwrap_or_default();
-    let jobs: Vec<PersonalErasureJob> = db.collection(JOBS)
-        .find(doc! {"_id":{"$gt":&cursor},"domains":{"$elemMatch":{"domain":"vendor","status":"complete"}}})
-        .sort(doc! {"_id":1}).limit(16).await?.try_collect().await?;
+    let mut filter = completed_filter();
+    filter.insert("_id", doc! {"$gt":&cursor});
+    let jobs: Vec<PersonalErasureJob> = db
+        .collection(JOBS)
+        .find(filter)
+        .sort(doc! {"_id":1})
+        .limit(16)
+        .await?
+        .try_collect()
+        .await?;
     let next = jobs.last().map(|job| job.id.clone()).unwrap_or_default();
+    let mut reopened = false;
     for job in jobs {
-        refresh(&db, job).await?;
+        let checked = refresh(&db, job).await?;
+        reopened |= checked
+            .domains
+            .iter()
+            .any(|d| d.domain == "vendor" && d.status != DomainStatus::Complete);
     }
     progress
         .update_one(
-            doc! {"_id":id},
+            doc! {"_id":PROGRESS},
             vec![doc! {"$set":{"cursor":{"$literal":next},"updated_at":"$$NOW"}}],
         )
         .upsert(true)
         .await?;
-    Ok(())
+    Ok(reopened)
 }

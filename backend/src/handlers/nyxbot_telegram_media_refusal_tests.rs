@@ -121,11 +121,19 @@ async fn telegram_media_refusal_replies_once_to_original_private_and_topic_messa
     f.callbacks(json!({"status":"refused","reason":"attachment_unsupported"}))
         .await;
     let private = photo(42, 7);
-    tokio::join!(f.deliver(&private), f.deliver(&private));
+    let send = || telegram_webhook_status(&f.state, &f.bot, &private, &f.telegram);
+    let (first, second) = tokio::join!(send(), send());
+    assert!([first, second].contains(&StatusCode::OK));
+    assert!(
+        [first, second]
+            .into_iter()
+            .all(|s| matches!(s, StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE))
+    );
     f.deliver(&private).await;
     f.callbacks(json!({"status":"refused","reason":"content_unsupported"}))
         .await;
     let mut topic = photo(42, -88);
+    topic["update_id"] = json!(43);
     let msg = topic["message"].as_object_mut().unwrap();
     msg.remove("photo");
     msg.insert(

@@ -27,7 +27,7 @@ interface PendingConnectState {
  * This lives outside React on purpose. The card's busy projection
  * (`status: "in_progress"`) is held in the transport's conversation mirror and
  * survives a history refetch — `applyHistoryResponse` deliberately preserves
- * local structured blocks because Aevatar's transcript is text-only. The
+ * local structured blocks for text-only transcripts. The
  * authorization that is supposed to *clear* that projection used to be
  * component state, so the two had different lifetimes: any remount (switching
  * conversations, navigating to a key page and back, a window-focus refetch

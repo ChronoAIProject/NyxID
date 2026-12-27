@@ -1,6 +1,6 @@
 use super::*;
 use aes_gcm::{
-    Aes256Gcm, Nonce,
+    Aes256Gcm,
     aead::{Aead, KeyInit, Payload},
 };
 
@@ -42,7 +42,7 @@ async fn historical_aad_opens_authenticated_v0_with_oversized_v2_length() {
     stored.extend(
         cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                (&nonce).into(),
                 Payload {
                     msg: &plain,
                     aad: historical.as_bytes(),

@@ -1,3 +1,4 @@
+import { skillUpdateSchema } from "./agent-skills";
 import { historyEnum, isolateHistoryItems } from "./assistant-history-compat";
 import { groupTaskProposalSchema } from "./group-task";
 import { discordIntakeSchema } from "./channel-bot-health";
@@ -138,6 +139,7 @@ export const nyxAgentConversationSchema = z.object({
   platform_thread: platformThreadSchema.nullish(),
   title_source: historyEnum(["provisional", "generated", "user"]).optional(),
   model: z.string(),
+  reasoning_effort: z.string().nullish(),
   model_unavailable: z.boolean().optional(),
   created_at: z.string(),
   last_message_at: z.string(),
@@ -230,7 +232,15 @@ const channelBotNoticeSchema = z.object({
 });
 export type ChannelBotNotice = z.infer<typeof channelBotNoticeSchema>;
 
+const hostedConnectSchema = z.object({
+  id: z.string().uuid(),
+  service_slug: z.string(),
+  service_name: z.string(),
+});
+export type HostedConnect = z.infer<typeof hostedConnectSchema>;
+
 const turnMetadataSchema = z.object({
+  connect_links: z.array(hostedConnectSchema).optional(),
   machine_handoff: z.object({ machine: z.string(), requested: z.boolean() }).nullish().catch(null),
   model_policy_notice: z.string().optional(),
   channel_bot_notices: z.array(channelBotNoticeSchema.nullable().catch(null)).optional(),
@@ -299,9 +309,24 @@ export const nyxAgentMessageSchema = z.object({
 export const nyxAgentAccessModeSchema = z.enum(["autopilot", "nyxmode", "ask_every_time"]);
 export type NyxAgentAccessMode = z.infer<typeof nyxAgentAccessModeSchema>;
 
+export const keyServiceReviewSchema = z.object({
+  name: z.string(),
+  slug: z.string().min(1),
+  all_operations: z.boolean(),
+  read_only: z.boolean(),
+  operations: z.array(z.string().min(1)).max(256),
+  has_known_operations: z.boolean(),
+});
+export type KeyServiceReview = z.infer<typeof keyServiceReviewSchema>;
+
 /** Why an action card was raised: its risk, the access mode that asked, and which policy. */
 export const nyxAgentActionConfirmationSchema = z.object({
   mandatory: z.literal("zoho_lark_archive").nullish().catch(undefined),
+  key_request: z.object({
+    name: z.string().min(1),
+    services: z.array(keyServiceReviewSchema).max(8),
+  }).nullish(),
+  workspace_message: z.object({ text: z.string().min(1) }).nullish(),
   image_publication: z.object({
     draft_id: z.string().uuid(), company: z.string(), company_url: z.string().url().nullish(), caption: z.string(),
     attachment_id: z.string().uuid(), conversation_id: z.string(),
@@ -315,6 +340,8 @@ export type NyxAgentActionConfirmation = z.infer<typeof nyxAgentActionConfirmati
 
 /** One NyxAgent model offered for selection. */
 export const nyxAgentModelSchema = z.object({
+  default_reasoning_effort: z.string().nullish().catch(undefined),
+  supported_reasoning_efforts: z.array(z.string()).nullish().catch(undefined),
   policy_order: z.number().int().nonnegative().optional(),
   id: z.string(),
   label: z.string(),
@@ -377,7 +404,7 @@ export const nyxAgentAutomationUpdateReviewSchema = z.object({
 });
 export type NyxAgentAutomationUpdateReview = z.infer<typeof nyxAgentAutomationUpdateReviewSchema>;
 
-export const nyxAgentAcknowledgementSchema = z.object({
+export const nyxAgentAcknowledgementSchema = skillUpdateSchema.extend({
   review_path: z.string().optional(),
   connect_own: z.object({
     supported: z.boolean(), catalog_service_id: z.string().optional(), service_slug: z.string().optional(),
@@ -715,6 +742,7 @@ export const assistantAgentSchema = z.object({
   voice_instructions: z.string().nullable().optional(),
   description: z.string().default(""),
   model: z.string().optional(),
+  reasoning_effort: z.string().nullish(),
   model_unavailable: z.boolean().optional(),
   access_mode_override: nyxAgentAccessModeSchema.nullable().optional(),
   channel_checking_notice: z.boolean().optional(),
@@ -875,6 +903,7 @@ export function assistantAgentProfileSchema(kind: AssistantAgentKind) {
         persona: agentPersona,
         voice_instructions: agentVoiceInstructions.optional(),
         model: z.string().optional(),
+        reasoning_effort: z.string().nullish(),
         access_mode_override: nyxAgentAccessModeSchema.nullable().optional(),
         channel_checking_notice: z.boolean().optional(),
       })
@@ -885,6 +914,7 @@ export function assistantAgentProfileSchema(kind: AssistantAgentKind) {
         persona: agentPersona,
         voice_instructions: agentVoiceInstructions.optional(),
         model: z.string().optional(),
+        reasoning_effort: z.string().nullish(),
         access_mode_override: nyxAgentAccessModeSchema.nullable().optional(),
         channel_checking_notice: z.boolean().optional(),
       });
@@ -897,6 +927,7 @@ export type AssistantAgentUpdate = {
   persona?: string;
   voice_instructions?: string;
   model?: string;
+  reasoning_effort?: string | null;
   access_mode_override?: NyxAgentAccessMode | null;
   channel_checking_notice?: boolean;
   /** An object sets the avatar; null clears it back to the derived default. */
@@ -909,6 +940,7 @@ export type AssistantAgentProfile = {
   persona: string;
   voice_instructions?: string;
   model?: string;
+  reasoning_effort?: string | null;
   access_mode_override?: "autopilot" | "nyxmode" | "ask_every_time" | null;
   channel_checking_notice?: boolean;
 };

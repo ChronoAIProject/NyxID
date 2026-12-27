@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { RouterProvider } from "@tanstack/react-router";
-import { publicRouter } from "./router";
+import { loadPublicEntry, publicRouter } from "./router";
 
 // Navigation runs in happy-dom, which does not paint or implement hit testing.
 // The real motion lifecycle is checked in the browser, independently of routing.
@@ -71,7 +71,7 @@ it("F03 retries the failed Docs loader when its source recovers", async () => {
     if (++calls <= 2) throw new Error("Documentation unavailable (503)");
     return doc;
   });
-  await router.load();
+  await loadPublicEntry(router);
   render(<RouterProvider router={router} />);
   await screen.findByRole("button", { name: "Retry" });
   expect(calls).toBe(2);

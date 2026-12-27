@@ -71,6 +71,10 @@ export const navigationLinkingConfig: NonNullable<
         },
         AutomationDetail: { path: "automations/:id", parse: { id: String } },
         AutomationRuns: { path: "automations/:id/runs", parse: { id: String } },
+        AutomationRunDetail: {
+          path: "automations/:id/runs/:runId",
+          parse: { id: String, runId: String },
+        },
       },
     },
     WorkspaceSheet: {

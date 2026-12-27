@@ -55,10 +55,12 @@ pub struct PushedAuthorizationRequest {
 }
 
 pub fn generate_request_uri() -> String {
-    use rand::RngCore;
+    use rand::TryRng;
 
     let mut bytes = [0u8; REQUEST_URI_RANDOM_HEX_LEN / 2 + 1];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS randomness unavailable");
     let mut hex = hex::encode(bytes);
     hex.truncate(REQUEST_URI_RANDOM_HEX_LEN);
     format!("{REQUEST_URI_PREFIX}{hex}")

@@ -42,6 +42,8 @@ pub(crate) struct Counters {
     refusals: AtomicU64,
     exhausted: AtomicU64,
     wait_ns: AtomicU64,
+    #[cfg(test)]
+    backoff_deadlines: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Instant>>,
 }
 
 #[derive(Default)]
@@ -88,7 +90,34 @@ impl Capacity {
     }
 }
 
+#[cfg(test)]
+pub(crate) struct Backoffs(tokio::sync::mpsc::UnboundedReceiver<Instant>);
+
+#[cfg(test)]
+impl Backoffs {
+    /// Advance only once the worker has armed the actual retry timer.
+    pub(crate) async fn advance(&mut self, count: usize) {
+        for _ in 0..count {
+            let deadline = tokio::time::timeout(std::time::Duration::from_secs(12), self.0.recv())
+                .await
+                .expect("scheduled refusal retry")
+                .unwrap();
+            crate::test_utils::with_manual_clock(tokio::time::advance(
+                deadline.saturating_duration_since(Instant::now()),
+            ))
+            .await;
+        }
+    }
+}
+
 impl Counters {
+    #[cfg(test)]
+    pub(crate) fn observe_backoffs(&self) -> Backoffs {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.backoff_deadlines.set(tx).unwrap();
+        Backoffs(rx)
+    }
+
     pub(crate) fn refused(&self) {
         self.refusals.fetch_add(1, Relaxed);
     }
@@ -103,6 +132,10 @@ impl Counters {
             start: Instant::now(),
             deadline: sleep.deadline(),
         });
+        #[cfg(test)]
+        if let Some(tx) = self.backoff_deadlines.get() {
+            tx.send(sleep.deadline()).unwrap();
+        }
         sleep.await;
     }
 }

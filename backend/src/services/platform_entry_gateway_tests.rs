@@ -904,3 +904,115 @@ async fn host_move_platform_entry_keeps_row_and_key_on_mismatch_or_fence_refusal
     );
     state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn channel_webhook_commits_before_native_gateway_handoff_and_never_redispatches() {
+    use crate::handlers::channel_webhooks::channel_webhook;
+    use crate::services::channel_inbound_service::{WEBHOOK_TEST, WebhookTest};
+    use axum::extract::{Path, State};
+    let server = MockServer::start().await;
+    let fixture = Fixture::new(&server).await;
+    let state = &fixture.state;
+    let db = &state.db;
+    let bot = &fixture.row.configuration.identity.channel_bot_id;
+    let EntryTransport::NyxagentGateway {
+        gateway_channel_id: remote,
+        ..
+    } = &fixture.row.configuration.transport
+    else {
+        panic!("gateway fixture")
+    };
+    let mut service = crate::models::downstream_service::test_helpers::dummy_service();
+    service.id = uuid::Uuid::new_v4().to_string();
+    service.slug = "cmaeg".into();
+    service.base_url = server.uri();
+    service.requires_user_credential = false;
+    db.collection(crate::models::downstream_service::COLLECTION_NAME)
+        .insert_one(service)
+        .await
+        .unwrap();
+    let callback = format!("{}/callbacks/{remote}", server.uri());
+    db.collection::<Document>(GATEWAYS)
+        .update_one(
+            doc! {"_id":&fixture.row.id},
+            doc! {"$set":{"callback_url":&callback}},
+        )
+        .await
+        .unwrap();
+    db.collection::<Document>(KEYS)
+        .update_one(
+            doc! {"_id":&fixture.row.route_api_key_id},
+            doc! {"$set":{"callback_url":&callback}},
+        )
+        .await
+        .unwrap();
+    Mock::given(method("POST"))
+        .and(path(format!("/callbacks/{remote}")))
+        .respond_with(ResponseTemplate::new(202).set_delay(Duration::from_millis(300)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[37; 32]);
+    let messages = db.collection::<Document>(MESSAGES);
+    for n in [1, 2] {
+        let mut interaction = native::discord_message("status", None);
+        let event = (interaction["id"].as_str().unwrap().parse::<u64>().unwrap() + n).to_string();
+        interaction["id"] = json!(event);
+        let body = serde_json::to_vec(&interaction).unwrap();
+        let send = || {
+            channel_webhook(
+                State(state.clone()),
+                Path(("discord".into(), bot.clone())),
+                "/".parse().unwrap(),
+                native::discord_headers(&signing, &body, Utc::now().timestamp()),
+                body.clone().into(),
+            )
+        };
+        let answer = if n == 1 {
+            WEBHOOK_TEST.scope(WebhookTest::Stop, send()).await
+        } else {
+            send().await
+        };
+        assert_eq!(answer.status(), StatusCode::OK);
+        let filter = doc! {"platform_message_id":&event};
+        assert_eq!(messages.count_documents(filter.clone()).await.unwrap(), 1);
+        assert_eq!(send().await.status(), StatusCode::OK);
+        if n == 2 {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while messages
+                    .count_documents(
+                        doc! {"platform_message_id":&event,"callback_status":"delivered"},
+                    )
+                    .await
+                    .unwrap()
+                    == 0
+                {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(send().await.status(), StatusCode::OK);
+        }
+    }
+    assert_eq!(
+        messages
+            .count_documents(doc! {"callback_status":"pending"})
+            .await
+            .unwrap(),
+        1
+    );
+    let active = crate::services::channel_bot_service::get_bot(db, bot)
+        .await
+        .unwrap();
+    // The abandoned first row is still fresh. Only the successful gateway
+    // handoff is old enough to be considered by Health.
+    messages.update_one(doc!{"callback_status":"delivered"},doc!{"$set":{"created_at":bson::DateTime::from_chrono(chrono::Utc::now()-chrono::Duration::minutes(20))}}).await.unwrap();
+    assert!(
+        crate::services::channel_bot_health::unconfirmed_handoffs(db, &[active], 30)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.drop().await.unwrap();
+}

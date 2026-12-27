@@ -263,6 +263,7 @@ impl std::fmt::Debug for MappingResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use crate::services::openclaw_channel_service::{self, MAPPINGS_COLLECTION};
     use crate::test_utils::*;
     use axum::extract::State;

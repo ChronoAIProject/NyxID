@@ -5,14 +5,15 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ShareAgentDialog, SharedConsentCards, SharedAgentProfile } from "./shared-agent-controls";
 import { assistantAgentSchema } from "@/schemas/assistant-nyxagent";
+import { sharingSchema } from "@/schemas/assistant-sharing";
 import { agentOwnerSections } from "@/lib/assistant/nyxbot-labels";
 
-const mocks = vi.hoisted(() => ({ enabled: true, save: vi.fn(), decide: vi.fn(), orgs: vi.fn(), audience: [] as { subject_kind: string; subject_id: string; role: string; name?: string; slug?: string }[] }));
+const mocks = vi.hoisted(() => ({ enabled: true, save: vi.fn(), decide: vi.fn(), orgs: vi.fn(), unavailable: vi.fn(), audience: [] as { subject_kind: string; subject_id: string; role: string; name?: string; slug?: string }[] }));
 vi.mock("@/hooks/use-orgs", () => ({ useOrgs: mocks.orgs }));
 vi.mock("@/hooks/use-feature-flag", () => ({ useFeature: () => mocks.enabled }));
 vi.mock("@/hooks/use-shared-agents", () => ({
   useAgentSharing: () => ({
-    data: {
+    data: sharingSchema.parse({
       role: "owner",
       version: 0,
       revision: 0,
@@ -21,7 +22,8 @@ vi.mock("@/hooks/use-shared-agents", () => ({
       audience: mocks.audience,
       shared_access: {},
       services: [{ id: "calendar", name: "Calendar" }],
-    },
+      ...mocks.unavailable(),
+    }),
   }),
   useSaveAgentSharing: () => ({ mutateAsync: mocks.save }),
   useSharedConsents: () => ({
@@ -46,11 +48,28 @@ vi.mock("@/hooks/use-nyxbot-agents", () => ({ useUpdateNyxBotAgent: () => ({ mut
 const agent = assistantAgentSchema.parse({ id: "agent", name: "Researcher", kind: "specialist", status: "idle", created_at: "2026-10-26T00:00:00Z", last_active_at: "2026-10-26T00:00:00Z" });
 afterEach(() => { cleanup(); mocks.enabled = true; mocks.audience = []; vi.clearAllMocks(); });
 
-it("starts withheld and saves an explicit audience only after edits", async () => {
+it("shows unavailable grants with reasons and no access controls", async () => {
+  mocks.unavailable.mockReturnValue({ unavailable: [
+    { id: "org", name: "Team mail", reason: "organization_connection" },
+    { id: "node", name: "Home files", reason: "node_routed" },
+  ] });
+  render(<QueryClientProvider client={new QueryClient()}><ShareAgentDialog agent={agent} /></QueryClientProvider>);
+  await userEvent.click(screen.getByRole("button", { name: "Share agent" }));
+  expect(screen.getByText("Unavailable for sharing")).toBeVisible();
+  expect(screen.getByText("Team mail")).toBeVisible();
+  expect(screen.getByText("Shared agents can’t use organization connections.")).toBeVisible();
+  expect(screen.getByText("Home files")).toBeVisible();
+  expect(screen.getByText("Runs through a node.")).toBeVisible();
+  expect(screen.queryByRole("combobox", { name: /Team mail|Home files/ })).toBeNull();
+  expect(screen.getByRole("combobox", { name: "Calendar" })).toBeEnabled();
+});
+
+it("starts withheld and saves an explicit audience when the unavailable field is absent", async () => {
   const user = userEvent.setup();
   render(<QueryClientProvider client={new QueryClient()}><ShareAgentDialog agent={agent} /></QueryClientProvider>);
   await user.click(screen.getByRole("button", { name: "Share agent" }));
   expect(screen.getByRole("combobox", { name: "Calendar" })).toHaveTextContent("Withheld");
+  expect(screen.queryByText("Unavailable for sharing")).toBeNull();
   expect(
     screen.queryByRole("region", { name: "Unsaved changes" }),
   ).not.toBeInTheDocument();
@@ -106,7 +125,10 @@ it("refreshes a manager's pristine profile fields while retaining drafts until D
 });
 
 const orgId = "12345678-1234-4123-8123-123456789012";
-beforeEach(() => mocks.orgs.mockReturnValue({ data: [{ id: orgId, display_name: "Design team", slug: "design", your_role: "viewer" }], isPending: false, error: null }));
+beforeEach(() => {
+  mocks.unavailable.mockReset();
+  mocks.orgs.mockReturnValue({ data: [{ id: orgId, display_name: "Design team", slug: "design", your_role: "viewer" }], isPending: false, error: null });
+});
 
 it("selects an organization by name, sends its UUID, and retains saved organizations outside the list", async () => {
   const missingId = "22345678-1234-4123-8123-123456789012";

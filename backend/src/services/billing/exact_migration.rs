@@ -4,6 +4,7 @@
 use super::ledger;
 use crate::errors::{AppError, AppResult};
 use crate::models::credits::{Credits, SCALE};
+use crate::services::job_health::mongo::DbJob;
 use chrono::Utc;
 use dashmap::DashMap;
 use futures::TryStreamExt;
@@ -109,32 +110,34 @@ pub async fn require_ready(db: &mongodb::Database) -> AppResult<()> {
 /// observes the durable marker; completed deployments perform no further scans.
 pub fn spawn(db: mongodb::Database, drained: bool) {
     let shutdown = crate::services::shutdown::process();
-    shutdown.clone().spawn_worker(async move {
-        loop {
-            let Some(_work) = shutdown.background() else {
-                break;
-            };
-            if let Err(error) = start(&db, drained).await {
-                tracing::error!(%error, "exact billing migration will retry");
-                let _ = report(&db, "error", &error.to_string()).await;
+    shutdown
+        .clone()
+        .spawn_recurring(DbJob::BillingAccounts, async move {
+            loop {
+                let Some(_work) = shutdown.background() else {
+                    break;
+                };
+                if let Err(error) = start(&db, drained).await {
+                    tracing::error!(%error, "exact billing migration will retry");
+                    let _ = report(&db, "error", &error.to_string()).await;
+                }
+                if ready(&db).await.unwrap_or(false)
+                    && !rollup_ready(&db).await.unwrap_or(false)
+                    && let Err(error) = run(&db).await
+                {
+                    tracing::error!(%error, "rollup normalization will retry");
+                    let _ = report_rollup(&db, "error", &error.to_string()).await;
+                }
+                if ready(&db).await.unwrap_or(false) && rollup_ready(&db).await.unwrap_or(false) {
+                    break;
+                }
+                drop(_work);
+                tokio::select! {
+                    () = shutdown.intake_stopped() => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {},
+                }
             }
-            if ready(&db).await.unwrap_or(false)
-                && !rollup_ready(&db).await.unwrap_or(false)
-                && let Err(error) = run(&db).await
-            {
-                tracing::error!(%error, "rollup normalization will retry");
-                let _ = report_rollup(&db, "error", &error.to_string()).await;
-            }
-            if ready(&db).await.unwrap_or(false) && rollup_ready(&db).await.unwrap_or(false) {
-                break;
-            }
-            drop(_work);
-            tokio::select! {
-                () = shutdown.intake_stopped() => break,
-                () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {},
-            }
-        }
-    });
+        });
 }
 
 async fn report(db: &mongodb::Database, state: &str, detail: &str) -> AppResult<()> {

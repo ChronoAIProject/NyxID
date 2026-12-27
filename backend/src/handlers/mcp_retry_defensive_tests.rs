@@ -773,7 +773,7 @@ async fn retry_new_native_writer_preserves_base_reader_fences() {
 
 #[tokio::test]
 async fn retry_old_native_writer_requires_review_for_retired_handles() {
-    for tool in ["nyxid__create_schedule", "nyxid__remember"] {
+    let check = async |tool: &'static str| {
         for (index, label) in [tool, "tool", "service_tool", "nyx__call_tool"]
             .into_iter()
             .enumerate()
@@ -896,7 +896,11 @@ async fn retry_old_native_writer_requires_review_for_retired_handles() {
             assert_native_effect_count(&f, tool).await;
             f.state.db.drop().await.unwrap();
         }
-    }
+    };
+    tokio::join!(
+        Box::pin(check("nyxid__create_schedule")),
+        Box::pin(check("nyxid__remember")),
+    );
 }
 
 #[tokio::test]

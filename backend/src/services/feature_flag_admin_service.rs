@@ -429,6 +429,9 @@ async fn mutate_in_session(
             if matches!(
                 key,
                 flags::ORG_AGENT_ACCESS_FLAG_KEY
+                    | flags::ASSISTANT_GUILD_FLAG_KEY
+                    | flags::WORKSPACE_SETUP_FLAG_KEY
+                    | flags::WORKSPACE_ORG_AGENTS_FLAG_KEY
                     | super::org_service_approvers::FLAG
                     | super::assistant_model_policy::FLAG
             ) && enabled.is_none()
@@ -699,6 +702,7 @@ mod tests {
         }
         assert_eq!(normalize_tags(&vec!["a".into(); 13]).unwrap(), vec!["a"]);
     }
+
     #[tokio::test]
     async fn global_only_flags_reject_scoped_overrides() {
         let (db, actor) = setup("flag_global_only").await;

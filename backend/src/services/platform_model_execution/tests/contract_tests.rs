@@ -392,6 +392,68 @@ async fn new_contracts_require_fleet_readiness_before_credentials_or_funding() {
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 #[tokio::test]
+async fn vertex_permission_denial_releases_first_attempt_and_uses_next_project() {
+    let (state, mut plan, mut request) = fixture(Native::Gemini, true).await;
+    upgrade(&mut plan, "gemini-4-neon");
+    save(&state, &plan).await;
+    request.body["model"] = json!(plan.model.public_id);
+    let mut backup = plan.routes[0].clone();
+    backup.id = uuid::Uuid::new_v4().to_string();
+    let RouteTarget::VertexPublisher { project, .. } = &mut backup.target else {
+        unreachable!()
+    };
+    *project = "backup-project".into();
+    plan.routes.push(backup);
+    let server = MockServer::start().await;
+    token_mock(&server).await;
+    Mock::given(method("POST"))
+        .and(path_regex(
+            "^/v1/projects/private-project/.*:generateContent$",
+        ))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error":{"code":403,"status":"PERMISSION_DENIED","message":"private-message"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(
+            "^/v1/projects/backup-project/.*:generateContent$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(wire(Native::Gemini)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let runtime = Runtime::mocked(&server.uri());
+    let ctx = context(&state, &runtime, &Allowed);
+    let accepted = dispatch(&ctx, &plan, &request).await.unwrap();
+    let result = consume(&ctx, &plan, accepted, None).await.unwrap();
+    assert_eq!(result["model"], plan.model.public_id);
+    let first = state
+        .db
+        .collection::<Document>(ATTEMPTS)
+        .find_one(doc! {"private_route.route_id": &plan.routes[0].id, "state":"zero_consumption"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.get_i32("provider_status").unwrap(), 403);
+    assert_eq!(
+        first.get_document("provider_refusal").unwrap(),
+        &doc! {"status":"PERMISSION_DENIED"}
+    );
+    let released = state
+        .db
+        .collection::<UsageMeterRow>("usage_meter")
+        .count_documents(doc! {"billing_request_id":first.get_str("_id").unwrap(),
+        "released":true, "forwarded":false, "last_error":"model_zero_consumption_refusal"})
+        .await
+        .unwrap();
+    assert_eq!(released as usize, plan.tariff.tariff().components.len());
+    server.verify().await;
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn current_family_models_execute_through_the_existing_meter_and_opaque_response() {
     for (native, vertex, name) in [
         (Native::Gemini, true, "gemini-4-argon"),

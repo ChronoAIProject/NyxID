@@ -14,6 +14,13 @@ use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use crate::services::shutdown::{RecoverableSubscription, Runtime, Work};
 
 pub async fn track(State(runtime): State<Runtime>, request: Request, next: Next) -> Response {
+    // This wraps the merged router even when request metrics are disabled.
+    super::request_trace::SLOW_REQUESTS
+        .observe(request, |request| track_request(runtime, request, next))
+        .await
+}
+
+async fn track_request(runtime: Runtime, request: Request, next: Next) -> Response {
     runtime.record_received();
     if matches!(request.uri().path(), "/health" | "/ready") {
         let response = next.run(request).await;

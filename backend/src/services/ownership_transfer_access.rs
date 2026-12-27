@@ -26,7 +26,7 @@ pub(crate) enum OwnershipPlatformAccess {
 }
 
 impl OwnershipPlatformAccess {
-    fn granted(self) -> bool {
+    pub(super) fn granted(self) -> bool {
         matches!(self, Self::Granted)
     }
 
@@ -54,7 +54,7 @@ async fn resource_document(
     id: &str,
 ) -> AppResult<Document> {
     db.collection::<Document>(kind.collection())
-        .find_one(doc! { "_id": id, "is_active": true })
+        .find_one(kind.live_filter(id))
         .projection(doc! { "user_id": 1, "owner_user_id": 1, "created_by": 1, "name": 1, "label": 1, "slug": 1, "platform": 1, "offering_kind": 1 })
         .session(session).await?
         .ok_or_else(|| AppError::NotFound("Active resource not found".into()))
@@ -62,7 +62,10 @@ async fn resource_document(
 
 fn owner_from_document(resource: &Document, kind: ResourceKind) -> AppResult<String> {
     let owner = match kind {
-        ResourceKind::ChannelBot => resource.get_str("user_id"),
+        ResourceKind::ChannelBot
+        | ResourceKind::Connection
+        | ResourceKind::Specialist
+        | ResourceKind::Automation => resource.get_str("user_id"),
         ResourceKind::Service => resource
             .get_str("owner_user_id")
             .or_else(|_| resource.get_str("created_by")),
@@ -253,6 +256,35 @@ pub(crate) async fn authorize_resource(
     platform_access: OwnershipPlatformAccess,
 ) -> AppResult<bool> {
     let resource = resource_document(db, session, kind, id).await?;
+    if matches!(
+        kind,
+        ResourceKind::Connection | ResourceKind::Specialist | ResourceKind::Automation
+    ) {
+        if !first_party_human
+            || api_key_id.is_some()
+            || actor != owner
+            || resource.get_str("user_id") != Ok(actor)
+        {
+            return Err(forbidden());
+        }
+        if kind == ResourceKind::Automation {
+            super::ownership_transfer_service::automation::gate(db, actor).await?;
+        } else if kind == ResourceKind::Connection {
+            super::ownership_transfer_service::connection::require_enabled(db, actor).await?;
+        } else {
+            super::ownership_transfer_service::specialist::gate(db, actor).await?;
+        }
+        return authorize(
+            db,
+            session,
+            actor,
+            None,
+            owner,
+            for_commit,
+            OwnershipPlatformAccess::Absent,
+        )
+        .await;
+    }
     if kind == ResourceKind::Service && resource.get_str("offering_kind").ok() == Some("tool") {
         require_tool_admin(
             db,
@@ -278,7 +310,32 @@ pub(crate) async fn authorize_resource(
     .await
 }
 
+#[cfg(test)]
 pub async fn destination_candidates(
+    db: &Database,
+    actor: &str,
+    owner: &str,
+    admin: bool,
+    user_type: &str,
+    search: &str,
+    offset: u64,
+) -> AppResult<(Vec<Document>, u64)> {
+    destination_candidates_for_kind(
+        ResourceKind::Service,
+        db,
+        actor,
+        owner,
+        admin,
+        user_type,
+        search,
+        offset,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn destination_candidates_for_kind(
+    kind: ResourceKind,
     db: &Database,
     actor: &str,
     owner: &str,
@@ -294,6 +351,20 @@ pub async fn destination_candidates(
     }
     let search = search.trim();
     let mut filter = doc! { "user_type": user_type, "is_active": true };
+    if matches!(kind, ResourceKind::Connection | ResourceKind::Automation) && user_type == "person"
+    {
+        if search == owner || uuid::Uuid::parse_str(search).is_err() || offset > 0 {
+            return Ok((vec![], 0));
+        }
+        filter.insert("_id", search);
+        let row = db
+            .collection::<Document>(USERS)
+            .find_one(filter)
+            .projection(doc! {"_id":1})
+            .await?;
+        let total = u64::from(row.is_some());
+        return Ok((row.into_iter().collect(), total));
+    }
     if !admin {
         let mut known = vec![actor.to_owned()];
         let memberships: Vec<OrgMembership> = db.collection::<OrgMembership>(MEMBERSHIPS)
@@ -306,14 +377,14 @@ pub async fn destination_candidates(
                 known.push(member.member_user_id);
             }
         }
-        filter.insert(
-            "$or",
-            bson::to_bson(&vec![
-                doc! { "_id": { "$in": known } },
-                doc! { "_id": search },
-            ])
-            .map_err(|e| AppError::Internal(e.to_string()))?,
-        );
+        if !matches!(
+            kind,
+            ResourceKind::Connection | ResourceKind::Specialist | ResourceKind::Automation
+        ) || user_type == "person"
+        {
+            known.push(search.into());
+        }
+        filter.insert("_id", doc! {"$in":known});
     }
     if !search.is_empty() {
         let pattern = regex::escape(search);
@@ -337,7 +408,7 @@ pub async fn destination_candidates(
     Ok((rows, total))
 }
 
-async fn require_tool_admin(
+pub(super) async fn require_tool_admin(
     db: &Database,
     session: &mut ClientSession,
     actor: &str,
@@ -384,9 +455,61 @@ pub(crate) async fn authorize_replay(
     db: &Database,
     session: &mut ClientSession,
     receipt: &crate::models::ownership_transfer::OwnershipTransfer,
+    accepting_person: Option<&str>,
     first_party_human: bool,
     platform_access: OwnershipPlatformAccess,
 ) -> AppResult<()> {
+    if matches!(receipt.resource_kind.as_str(), "connection" | "automation") {
+        if !first_party_human
+            || receipt.actor_api_key_id.is_some()
+            || receipt.actor_user_id != receipt.previous_owner_user_id
+        {
+            return Err(forbidden());
+        }
+        if let Some(person) = accepting_person {
+            if receipt.accepted_by.as_deref() != Some(person) {
+                return Err(forbidden());
+            }
+            // for_recipient checks the invitation and current admin membership.
+            // A receipt read no longer needs the sender to be available.
+            return authorize(
+                db,
+                session,
+                person,
+                None,
+                person,
+                false,
+                OwnershipPlatformAccess::Absent,
+            )
+            .await
+            .map(|_| ());
+        }
+        if receipt.resource_kind == "connection" {
+            super::ownership_transfer_service::connection::require_enabled(
+                db,
+                &receipt.actor_user_id,
+            )
+            .await?;
+        }
+        return authorize(
+            db,
+            session,
+            &receipt.actor_user_id,
+            None,
+            &receipt.previous_owner_user_id,
+            false,
+            OwnershipPlatformAccess::Absent,
+        )
+        .await
+        .map(|_| ());
+    }
+    if receipt.resource_kind == "specialist"
+        && (!first_party_human
+            || receipt.actor_api_key_id.is_some()
+            || receipt.actor_user_id != receipt.previous_owner_user_id)
+    {
+        return Err(forbidden());
+    }
     let live_tool = receipt.resource_kind == "service"
         && db
             .collection::<Document>(crate::models::downstream_service::COLLECTION_NAME)

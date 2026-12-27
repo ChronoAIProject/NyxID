@@ -1,5 +1,9 @@
 # Direct Chrono-LLM Chat Mode — Spec (Draft v3.2)
 
+> The actor chat transport is retired. References to its producer and
+> continuation protocol below are historical. See the [wire contract](02-wire-contract.md)
+> for current endpoints. Shared actions and their public manifest remain available.
+
 Status: implementation-ready (adversarially reviewed).
 Branch: `chat-chronollm-direct`.
 v1 2026-08-11 (design from code reading); v2 same day (live prod

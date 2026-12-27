@@ -1,5 +1,8 @@
 # Connected-service monitoring
 
+For API product-operation and analytics delivery monitoring, see the
+[private metrics contract](TELEMETRY.md#operational-analytics-monitoring).
+
 The Monitoring card on `/keys/{id}` reads and manages one exact UserService
 through fixed NyxID routes. chrono-probe owns configuration, check resolution,
 latest check results, and discovered paths. NyxID stores no monitoring
@@ -441,8 +444,133 @@ Alert on any exhaustion with
 For mean backoff per capacity refusal, divide the summed rate of wait seconds
 by the summed rate of refusals over the same window and origins.
 
-The listener exposes five HTTP metrics for requests admitted to the public and
-API routers. Each observed `{route,service}` pair produces one sample per family.
+On Linux with glibc, the listener also exports the gauge
+`nyxid_allocator_bytes{state}`. `in_use` is memory that the process has
+allocated and not freed. `retained` is memory that it freed and the allocator
+keeps for reuse. Read both beside the resident set size: growth in `retained`
+is not a leak. Other platforms export no such series.
+
+**NyxAgent phase timing.** The private listener exports the classic histogram
+`nyxid_assistant_phase_seconds{phase}` with the 20 fixed phases below. Each
+process starts at zero and exports 400 samples, including cumulative buckets
+with inclusive bounds of 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.5,
+1, 2, 3, 4, 5, 10, 30, 60 and `+Inf` seconds, plus `_sum` and `_count`.
+Labels carry no model, user, turn or content. Check scrape coverage per replica.
+
+| Phase | Interval |
+| --- | --- |
+| `turn_admission` | POST turns handler entry after authentication through successful turn start. |
+| `first_event`, `engine_accepted`, `first_text` | Same start through the original SSE subscriber's first event, first accepted status and first nonblank `block.delta`, respectively, before yielding the corresponding frame. |
+| `accepted_to_text`, `text_to_terminal` | Observed acceptance to first text, then first text to a successful terminal event. |
+| `engine_prepare` | Shared turn execution entry to first engine dispatch. |
+| `engine_headers` | Each successful engine dispatch through response headers, including final send checks. |
+| `engine_text`, `engine_output_write` | From that response's headers to the execution's first nonempty decoded text (may include whitespace), and time awaiting its first-output write. |
+| `model_admission` | Direct proxy exchange start after authentication to the forwarding marker. |
+| `assistant_check`, `billing_admission`, `funding_transaction`, `assistant_revalidation` | Time in each recorded proxy admission operation. Funding runs inside billing. Skipped operations contribute no sample. |
+| `model_headers` | Forwarding marker through downstream response headers, including final send checks. |
+| `model_output`, `model_text` | Model response headers to receipt of the chunk completing the first semantic output (including supported reasoning or tool deltas) and first nonblank text delta, respectively. Includes local acceptance work and waits before reading the chunk. |
+| `model_output_write`, `model_text_relay` | Time awaiting the first semantic output write, and time from receipt of the first text chunk through successful enqueue to the relay. These overlap when the same chunk triggers both. |
+
+The original POST excludes replay, network transit to the client and rendering.
+Disconnected or failed turns contribute only milestones reached. Engine execution
+can continue after disconnect and covers other origins too. Proxy measurements
+cover successful assistant model SSE responses on the direct path, excluding
+setup, pool and node responses. One turn may trigger multiple calls.
+Compare counts and distributions separately. Adding or subtracting
+percentiles cannot isolate a stage.
+
+For one deployment, use the same environment selector throughout. These queries
+give p95 seconds by phase and the fraction of observed first texts within three
+seconds. Check the first-text count against admissions separately for missing text.
+
+```promql
+histogram_quantile(0.95,
+  sum by (phase, le) (rate(nyxid_assistant_phase_seconds_bucket[5m]))
+)
+```
+
+```promql
+sum(rate(nyxid_assistant_phase_seconds_bucket{phase="first_text",le="3"}[5m]))
+  / sum(rate(nyxid_assistant_phase_seconds_count{phase="first_text"}[5m]))
+```
+
+**MongoDB client activity.** These measurements cover the backend's main
+MongoDB client, including workers and startup. Use the collector's Pod and
+environment labels. Application labels never include hosts, database names,
+filters, replies, errors, IDs or credentials.
+
+| Family | Type | Meaning |
+| --- | --- | --- |
+| `nyxid_mongodb_command_duration_seconds{collection,command,outcome}` | Histogram | Driver send-to-reply time per completed attempt. Retries count separately. Network time is included. Server selection and connection checkout are separate. |
+| `nyxid_mongodb_commands_total{collection,command,outcome}` | Counter | Same count as the corresponding command histogram. |
+| `nyxid_background_mongodb_commands_total{worker,command}` | Counter | Completed background command attempts, including failures and retries. |
+| `nyxid_mongodb_connection_checkout_duration_seconds{outcome}` | Histogram | Time to acquire a connection or fail, including opening a new connection. |
+| `nyxid_mongodb_connection_checkout_failures_total` | Counter | Failed checkouts. |
+| `nyxid_mongodb_connections_in_use` | Gauge | Checked-out connections summed across monitored pools. |
+| `nyxid_assistant_phase_mongodb_commands{phase}` | Histogram | Completed command attempts per observed phase. |
+| `nyxid_assistant_phase_mongodb_duration_seconds{phase}` | Histogram | Sum of those attempts' durations per observed phase. |
+
+`outcome` is driver command or checkout `success` or `error`. A successful
+command can still contain a write error. Command series appear on first use.
+The [fixed lists](../backend/src/services/job_health/mongo.rs) allow 20 collection
+and 11 command labels including `other`. Unknown or missing values map to
+`other`, including commands without a namespace. Separate `getMore` when
+investigating latency because change streams can wait for new data.
+
+The private listener also exports a subset of those attempts by
+[background worker](../backend/src/services/job_health/mongo/background.rs).
+The fixed enum permits at most 64 worker names. Related maintenance tasks
+share a name. Commands count once under the innermost worker, including in
+nested assistant phases. Tracked children inherit the worker unless they
+enter a more specific scope. Listener waits and the work they wake can have
+different labels. Foreground operations outside these scopes contribute
+only to the existing metrics. Scrapes read process counters from memory.
+The background family adds at most 704 series, with no collection or outcome
+label.
+
+For the original command families there are at most 440 command combinations (17 samples each) and 274 fixed
+samples. Time buckets in milliseconds are 1, 2, 5, 10, 15, 25, 50, 100, 200,
+500, 1000, 2500 and 5000, exported in seconds. Command count buckets are 0,
+1, 2, 4, 8, 16, 32, 64, 128, 256 and 512. All include `+Inf`.
+
+Phase samples use the turn, engine and successful direct model milestones
+above. The eight labels are `turn_admission`, `engine_prepare`,
+`model_admission`, `connection_resolution`, `assistant_check`,
+`billing_admission`, `funding_transaction` and `assistant_revalidation`.
+Connection resolution covers the proxy's recorded resolution intervals.
+An observed phase with no commands contributes zero. Skipped phases and
+attempts that fail before their milestone contribute no phase sample.
+Model admission excludes authentication and freezes at the forwarding marker.
+It includes its subphases, and billing includes funding. Repeated intervals
+of the same phase accumulate into one observation per qualifying request.
+
+Attribution counts driver completions in the scoped task, including failed
+commands and futures polled together. Independently spawned work contributes
+only to client metrics unless it enters its own phase scope. Concurrent
+commands can overlap, so cumulative time can exceed wall time. Compare with
+`nyxid_assistant_phase_seconds` separately. Do not sum parent and child
+phases or infer server execution plans from these client measurements.
+
+Compare p95 milliseconds for successful reads across Pods, then check mean
+commands per observed phase. Select one environment in both queries.
+
+```promql
+1000 * histogram_quantile(0.95,
+  sum by (pod, collection, command, le) (
+    rate(nyxid_mongodb_command_duration_seconds_bucket{command=~"find|aggregate",outcome="success"}[5m])
+  )
+)
+```
+
+```promql
+sum by (pod, phase) (rate(nyxid_assistant_phase_mongodb_commands_sum[5m]))
+  / sum by (pod, phase) (rate(nyxid_assistant_phase_mongodb_commands_count[5m]))
+```
+
+The listener exposes ten scalar HTTP metrics and one classic histogram for
+requests admitted to the public and API routers. Each observed `{route,service}`
+pair produces all ten scalar samples and 17 histogram samples, even before
+the first response.
 A process restart clears all pairs and counters.
 
 | Family | Type | Meaning |
@@ -452,6 +580,12 @@ A process restart clears all pairs and counters.
 | `nyxid_http_request_body_bytes_total` | Counter | Bytes read through the shared reader, including partial reads. |
 | `nyxid_http_large_request_bodies_total` | Counter | Bodies for which the shared reader has read at least 1 MiB (1,048,576 bytes), counted once when they reach the threshold. |
 | `nyxid_http_requests_total` | Counter | Requests counted at admission, including requests still in flight. |
+| `nyxid_http_responses_total` | Counter | Responses counted once when headers are ready, including empty and streaming responses. |
+| `nyxid_http_client_errors_total` | Counter | Responses with HTTP status 400–499, including 429. |
+| `nyxid_http_too_many_requests_total` | Counter | HTTP 429 responses, including local limits and upstream 429s passed through to the caller. This is a subset of 4xx. |
+| `nyxid_http_server_errors_total` | Counter | Responses with HTTP status 500–599, including upstream errors returned to the caller. |
+| `nyxid_http_response_header_microseconds_total` | Counter | Cumulative time from admission to response headers, in microseconds. |
+| `nyxid_http_response_header_seconds` | Histogram | Time from admission to response headers in seconds, observed once per response alongside the cumulative microsecond counter. |
 
 `route` is the matched template (for example, `/api/v1/proxy/s/{slug}/{*path}`)
 or `<unmatched>`. `service` is the decoded slug or validated service UUID from
@@ -459,7 +593,53 @@ the HTTP request trace, or the empty string when the trace has no service.
 Each process keeps up to 900 exact pairs. Further pairs share
 `service="_other"` for their route, with room for 99 such pairs and one
 final `route="_other",service="_other"` pair. Existing pairs keep their counters.
-This bounds each HTTP family at 1,000 samples per process.
+Each scalar family has at most 1,000 samples per process.
+
+The histogram exports cumulative `_bucket` samples with inclusive `le` bounds
+of 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.5, 1, 2, 5, 10, 30, 60 and
+`+Inf` seconds. The `+Inf` bucket equals `_count`. The `_sum` reuses the
+cumulative microsecond counter converted to seconds. Each response updates one
+bin and the scrape accumulates the bins. At the label cap, each process exports
+at most 27,000 HTTP samples per scrape. Check collector limits and scrape time
+before rollout. During a mixed-version rollout, only upgraded replicas export
+the histogram and both 4xx counters. Verify coverage before reporting fleet
+percentages or quantiles.
+
+These operational counters stay on the private listener. They require no
+client changes or analytics permission and send no events to PostHog.
+Cancellation or panic before a response leaves the response counters unchanged.
+Body streaming time, later stream errors and network transit are outside
+the response measurements.
+
+For a single deployment, use the same environment filter on each selector.
+The following queries report the five-minute mean time to headers in
+milliseconds and the percentage of responses with 5xx status by route.
+Treat a zero response rate as no data.
+
+```promql
+sum by (route) (rate(nyxid_http_response_header_microseconds_total[5m]))
+  / sum by (route) (rate(nyxid_http_responses_total[5m])) / 1000
+```
+
+```promql
+100 * sum by (route) (rate(nyxid_http_server_errors_total[5m]))
+  / sum by (route) (rate(nyxid_http_responses_total[5m]))
+```
+
+For the 4xx or 429 percentage, replace `nyxid_http_server_errors_total` in
+the numerator with `nyxid_http_client_errors_total` or
+`nyxid_http_too_many_requests_total` respectively. Do not add 429 to 4xx.
+
+Estimate p95 time to response headers in milliseconds by merging the bucket
+rates across replicas before computing the quantile. Keep `le` in the grouping.
+Use 0.50 or 0.99 for p50 or p99. No observations means no data. Quantiles in
+the overflow bucket report the highest finite bound (60 seconds).
+
+```promql
+1000 * histogram_quantile(0.95,
+  sum by (route, le) (rate(nyxid_http_response_header_seconds_bucket[5m]))
+)
+```
 
 The shared reader accounts for data frames as they arrive, including a frame
 that triggers its byte limit. A request rejected on Content-Length before the
@@ -585,10 +765,10 @@ terminating Pods, and retain `up == 0` as a distinct scrape failure by matching
   unless on(cluster, namespace, pod) up{<nyxid_selector>}
 ```
 
-Missing-series detection checks the 58 fixed samples on each successful target.
+Worker and capacity missing-series detection checks 58 fixed samples on each successful target.
 They comprise the worker enabled, timestamp and state gauges, `nyxid_draining`
 and the twelve assistant capacity counters. The query selects those families
-explicitly so its count is independent of HTTP traffic.
+explicitly so its count is independent of HTTP traffic and phase histograms.
 
 ```promql
 (up{<nyxid_selector>} == 1)

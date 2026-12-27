@@ -605,7 +605,10 @@ impl GitUpstream {
         ])
         .unwrap();
         let trust = reqwest::Certificate::from_pem(certificate.cert.pem().as_bytes()).unwrap();
-        let config = rustls::ServerConfig::builder()
+        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![certificate.cert.der().clone()],

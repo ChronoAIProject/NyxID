@@ -26,15 +26,17 @@ use super::{
     contract::{Basis, ParsedEvent, digest, parse_event},
     durable_transaction, finish,
     fleet::{record_raw_financial_floor_in_session, require_raw_financial_fleet},
-    hold::{self, Hold, Reason},
+    hold::{self, Hold, Reason, Retry},
     pricing, provider,
 };
 
 mod eligibility;
 mod epoch;
 mod prepaid;
+mod progress;
 mod proof;
 use prepaid::require_policy;
+use progress::{Attempt, Progress};
 use proof::{Proof, revalidate_proof};
 
 async fn require_settlement_fleet(db: &Database) -> Result<(), Error> {
@@ -93,14 +95,26 @@ impl BillingService {
         else {
             return Ok(false);
         };
-        let (result, reason) = hold::capture(self.apply_sandbox_fact(&db, &row)).await;
+        let mut retry = None;
+        let (result, reason) = hold::capture(self.apply_sandbox_fact(&db, &row, &mut retry)).await;
         if result.is_err() {
-            hold::persist(&events, &row, reason).await?;
+            if let Some(retry) = &mut retry
+                && require_raw_financial_fleet(&db).await.is_err()
+            {
+                retry.next_cursor = row.next_application_fact;
+                retry.more_above = false;
+            }
+            hold::persist(&events, &row, reason, retry).await?;
         }
         result.map(|()| true)
     }
 
-    async fn apply_sandbox_fact(&self, db: &Database, row: &EventRecord) -> Result<(), Error> {
+    async fn apply_sandbox_fact(
+        &self,
+        db: &Database,
+        row: &EventRecord,
+        retry: &mut Option<Retry>,
+    ) -> Result<(), Error> {
         let parsed = parse_event(&row.payload.bytes)?;
         if digest(&row.payload.bytes) != row.payload_digest
             || parsed.event.schema_version != 2
@@ -108,12 +122,22 @@ impl BillingService {
         {
             return Err(Error::Invalid);
         }
-        if parsed.facts.is_empty() {
+        require_settlement_fleet(db).await?;
+        let progress = if parsed.facts.is_empty() {
+            Progress {
+                count: 0,
+                has_applied: false,
+                attempt: None,
+            }
+        } else {
+            Progress::read(db, row, &parsed).await?
+        };
+        let Some(attempt) = &progress.attempt else {
             let update = db
                 .collection::<EventRecord>(EVENTS)
                 .update_one(
-                    doc! {"_id":&row.receipt_id,"financial_status":{"$in":["pending","held"]}},
-                    doc! {"$set":{"financial_status":"shadow"},"$unset":{"hold_reason":""}},
+                    hold::attempt_filter(row),
+                    progress.success_update(None, false),
                 )
                 .await?;
             return if update.matched_count == 1 {
@@ -121,9 +145,12 @@ impl BillingService {
             } else {
                 Err(Error::Unavailable)
             };
+        };
+        *retry = Some(attempt.retry);
+        if attempt.incomplete_triple {
+            return Err(Error::Unavailable).hold(Reason::LineageInvalid);
         }
-        let index = row.next_application_fact as usize;
-        let fact = parsed.facts.get(index).ok_or(Error::Unavailable)?;
+        let fact = &parsed.facts[attempt.retry.fact_index as usize];
         let proof = self.prove_sandbox_fact(db, row, &parsed, fact).await?;
         let context = ApplicationContext {
             event: &parsed.event,
@@ -153,9 +180,7 @@ impl BillingService {
         } else {
             None
         };
-        if plan.has_new_financial_application() {
-            require_settlement_fleet(db).await?;
-        }
+        require_settlement_fleet(db).await?;
         let mut session = durable_transaction(db).await?;
         let result = self
             .apply_fact_in_session(
@@ -168,6 +193,8 @@ impl BillingService {
                     context,
                     plan,
                     prepaid_buffer,
+                    progress: &progress,
+                    attempt,
                 },
             )
             .await;
@@ -184,9 +211,7 @@ impl BillingService {
         admission: FactAdmission<'_>,
     ) -> Result<(), Error> {
         let events = db.collection::<EventRecord>(EVENTS);
-        let key = doc! {"_id":&row.receipt_id,"validation_status":"validated","payload_digest":&row.payload_digest,
-        "owner_id":&proof.owner_id,"next_application_fact":i64::from(row.next_application_fact),
-        "financial_status":{"$in":["pending","held"]}};
+        let key = hold::attempt_filter(row);
         if events
             .find_one(key.clone())
             .session(&mut *session)
@@ -240,25 +265,12 @@ impl BillingService {
             record_raw_financial_floor_in_session(db, session).await?;
         }
         let applied = plan.persist(db, session, fact).await?;
-        let has_applied_facts = row.has_applied_facts || applied;
-        let next = row
-            .next_application_fact
-            .checked_add(1)
-            .ok_or(Error::Unavailable)?;
-        let status = if next as usize != parsed.facts.len() {
-            "pending"
-        } else if has_applied_facts {
-            "applied"
-        } else {
-            "shadow"
-        };
         let changed = events
             .update_one(
                 key,
-                doc! {"$set":{
-                    "next_application_fact":i64::from(next),"has_applied_facts":has_applied_facts,
-                    "financial_status":status,"next_attempt_at":DateTime::now(),
-                },"$unset":{"hold_reason":""}},
+                admission
+                    .progress
+                    .success_update(Some(admission.attempt), applied),
             )
             .session(session)
             .await?;
@@ -273,4 +285,6 @@ struct FactAdmission<'a> {
     context: ApplicationContext<'a>,
     plan: FactPlan,
     prepaid_buffer: Option<Credits>,
+    progress: &'a Progress,
+    attempt: &'a Attempt,
 }

@@ -620,6 +620,23 @@ impl PlatformAdapter for XAdapter {
     fn display_name(&self) -> &str {
         "X (Twitter)"
     }
+    fn is_addressable_target(&self, target: &str) -> bool {
+        !is_public_conversation(target)
+    }
+
+    fn conversation_capabilities(
+        &self,
+        target: &str,
+    ) -> crate::services::channel_platform::ChannelCapabilities {
+        let mut capabilities = self.platform_capabilities();
+        if !self.is_addressable_target(target) {
+            capabilities.outbound.initiated_send = false;
+            capabilities.outbound.reply_to = true;
+            capabilities.media.outbound = &[];
+        }
+        capabilities
+    }
+
     fn media_capabilities(&self) -> MediaCapabilities {
         MediaCapabilities {
             inbound: &[MediaKind::Image, MediaKind::Video],
@@ -632,6 +649,19 @@ impl PlatformAdapter for XAdapter {
             reply_to: false,
             thread: false,
             edit: false,
+        }
+    }
+
+    fn inbound_identity<'a>(
+        &self,
+        event: &'a str,
+        activity: Option<&str>,
+    ) -> Option<(&'static str, &'a str)> {
+        if activity == Some("encrypted_chat") {
+            (event.len() == 36 && uuid::Uuid::parse_str(event).is_ok())
+                .then_some(("x-chat-inbound", event))
+        } else {
+            numeric_id(event).then_some(("x-inbound", event))
         }
     }
 
@@ -1108,10 +1138,6 @@ impl PlatformAdapter for XAdapter {
         self.send_post_reply(http, credentials, target, reply).await
     }
 
-    fn webhook_policy(&self, _body: &[u8]) -> crate::services::channel_platform::WebhookPolicy {
-        crate::services::channel_platform::WebhookPolicy::Immediate(None)
-    }
-
     fn validate_platform_subscription(
         &self,
         query: &std::collections::HashMap<String, String>,
@@ -1184,7 +1210,10 @@ impl PlatformAdapter for XAdapter {
         body: &[u8],
     ) -> AppResult<Vec<String>> {
         webhooks::verify(credentials, headers, body)?;
-        Ok(webhooks::target(body)?.into_iter().collect())
+        Ok(webhooks::target(body)
+            .map_err(|_| AppError::ValidationError("Invalid X webhook target".into()))?
+            .into_iter()
+            .collect())
     }
 
     async fn verify_webhook(
@@ -1199,7 +1228,11 @@ impl PlatformAdapter for XAdapter {
             headers,
             body,
         )?;
-        if webhooks::target(body)?.as_deref() != Some(bot.platform_bot_id.as_str()) {
+        if webhooks::target(body)
+            .map_err(|_| webhooks::rejected(None, "invalid_target"))?
+            .as_deref()
+            != Some(bot.platform_bot_id.as_str())
+        {
             return Err(webhooks::rejected(Some(&bot.id), "account_mismatch"));
         }
         let envelope: Value = serde_json::from_slice(body).map_err(|_| protocol_error())?;

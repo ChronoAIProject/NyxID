@@ -78,6 +78,36 @@ MIME type, byte size, creation and expiry timestamps).
 
 ### Export ownership
 
+[Handover](ADMIN_OWNERSHIP_TRANSFERS.md#handovers) drafts, offer summaries,
+selections, exclusions, slot revisions, memory choices, destination mappings and
+reconnect checklists remain outside export with the shared transfer rows.
+The exclusion includes reconnect scopes, grant policies, installed IDs and
+associations. The trigger setup invitation and `connect_links.handover`
+receipt, invitation, actor, sender, slot, version, reserved service ID,
+key ID, epoch and first-party return invitation are outside the export
+allowlists. The owner exports ordinary link metadata. The exported
+`handover_pending` status denotes an open, single-use bound setup link
+and follows the same pinned finalization grace as `pending`.
+The self-only leave preview has no stored projection.
+The [takeover](ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover) departure
+binding, bot selection, connection and bot mappings and delivery queue follow
+the same transfer exclusion. Each party's own audit trail follows the
+existing audit export policy. History adds no separate profile projection.
+Each party exports only its own eligible resources. Acceptance retains
+historical activity with the sender.
+
+The [ownership consent actions](ADMIN_OWNERSHIP_TRANSFERS.md#asset-api) use
+transient invitations. Neither party exports these rows, including
+`tool_transfer`, `accepted_at`, `closed`, the decision fingerprint or the
+outgoing listing indexes. Each owner sees only their own activity type and timestamp
+through the audit projection. It excludes invitation IDs, actor details,
+the other owner's identity, labels and resource contents.
+
+[Transferred connections](ADMIN_OWNERSHIP_TRANSFERS.md#connections) use the
+ordinary services allowlist under each row's current owner. The sender can
+export their tombstone, the recipient their new bundle. Pending offers,
+retained transfer receipts and encrypted credentials stay outside the export.
+
 Export selectors are explicit per collection and independent of deletion selectors.
 An invite-code record includes only the requesting person's usage elements; it
 never includes other redeemers, their emails or the administrator's note.
@@ -132,7 +162,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `account` | `platform_personal_bindings` | `user_id`, `conversation_id`, `state`, `created_at`, `updated_at` |
 | `account` | `platform_public_probe_consents` | `expires_at` |
 | `account` | `platform_setups` | `owner_user_id`, `state`, `created_at`, `updated_at`, `expires_at` |
-| `account` | `profile` | `email`, `display_name`, `avatar_url`, `email_verified`, `mfa_enabled`, `social_provider`, `created_at`, `updated_at`, `last_login_at`, `profile_config.security.skip_mfa_for_approved_sign_ins`, `profile_config.analytics.enabled`, `profile_config.services_view`, `profile_config.service_views`, `profile_config.quick_access`, `profile_config.onboarding.ai_services_completed_at` |
+| `account` | `profile` | `email`, `display_name`, `avatar_url`, `email_verified`, `mfa_enabled`, `social_provider`, `created_at`, `updated_at`, `last_login_at`, `profile_config.security.skip_mfa_for_approved_sign_ins`, `profile_config.analytics.enabled`, `profile_config.web_pageviews.enabled`, `profile_config.web_pageviews.changed_at`, `profile_config.services_view`, `profile_config.service_views`, `profile_config.quick_access`, `profile_config.onboarding.ai_services_completed_at` |
 | `account` | `saved_logins` | `user_id`, `created_at`, `updated_at` |
 | `account` | `trigger_deliveries` | `user_id`, `status`, `created_at`, `updated_at`, `expires_at` |
 | `account` | `trigger_owner_limits` | `version` |
@@ -216,6 +246,10 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `assistant_voice_requests` | `user_id`, `conversation_id`, `state`, `created_at`, `expires_at` |
 | `assistant` | `async_service_operation_artifacts` | `user_id`, `filename`, `content_type`, `size`, `created_at`, `expires_at` |
 | `assistant` | `authored_group_messages` | `group_id`, `role`, `text`, `created_at` |
+| `assistant` | `guild_answers` | `user_id`, `agent_id`, `workspace_id`, `item`, `ask`, `revision`, `phase`, `created_at` |
+| `assistant` | `guild_links` | `user_id`, `agent_id`, `workspace_id`, `item`, `phase`, `conversation_id`, `turn_id`, `created_at` |
+| `assistant` | `guild_runs` | `user_id`, `agent_id`, `workspace_id`, `item`, `phase`, `reason`, `conversation_id`, `turn_id`, `created_at`, `admitted_at`, `model_label` |
+| `assistant` | `guild_shares` | `access`, `user_id`, `agent_id`, `workspace_id`, `desired`, `tools`, `description`, `show_skills`, `show_model`, `status`, `created_at`, `updated_at` |
 | `assistant` | `image_publications` | `user_id`, `conversation_id`, `company`, `state`, `stage`, `post`, `verification`, `created_at`, `updated_at` |
 | `assistant` | `nyxbot_event_bindings` | `user_id`, `status`, `created_at`, `updated_at` |
 | `assistant` | `nyxbot_events` | `user_id`, `conversation_id`, `status`, `created_at`, `expires_at` |
@@ -226,6 +260,8 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `nyxbot_watches` | `user_id`, `conversation_id`, `kind`, `status`, `created_at`, `expires_at` |
 | `assistant` | `oracle_sessions` | `owner_user_id`, `origin`, `tag`, `turn_count`, `last_task_id`, `chatgpt_url`, `owner_worker_label`, `closed_at`, `created_at`, `updated_at` |
 | `assistant` | `oracle_tasks` | `submitter_user_id`, `kind`, `target_url`, `prompt`, `model_label`, `project_url`, `tag`, `pdf_name`, `attachment_name`, `status`, `conversation_id`, `required_worker_label`, `phase`, `phase_detail`, `response`, `response_chars`, `chatgpt_url`, `failure_reason`, `observed_model_switcher`, `observed_model_effort`, `created_at`, `updated_at`, `completed_at`, `expires_at` |
+| `assistant` | `workspace_cma_links` | `user_id`, `share_id`, `grant_id`, `source_id`, `granted_at` |
+| `assistant` | `workspace_proposals` | `user_id`, `proposal_id`, `phase`, `generation`, `conversation_id`, `turn_id`, `created_at`, `expires_at`, `approved_at` |
 | `billing` | `country_tax` | `owner_id`, `status`, `reason`, `country`, `evaluated_profile_version`, `managed_country`, `managed_tax_code`, `updated_at` |
 | `billing` | `credit_grants` | `recipient_user_id`, `target_kind`, `amount`, `remaining`, `reserved`, `scope`, `expires_at`, `reason`, `status`, `created_at`, `updated_at`, `consumed_at`, `expired_at`, `revoked_at` |
 | `billing` | `credit_schedule_recipients` | `schedule_id`, `recipient_user_id`, `anchor_at`, `next_due_at`, `is_eligible`, `created_at`, `updated_at` |
@@ -304,6 +340,14 @@ the owner's source message. Internal owner-source provenance and intent digests
 are excluded. Group deletion and personal erasure remove the entire embedded
 proposal with its transcript; no separate proposal collection is retained.
 
+For personal CMA links, `workspace_cma_links` exports owner, share and grant IDs,
+the source card or proposal ID when present, and the grant time. This receipt
+describes the most recent grant given here. Only CMA reports its current state.
+
+[Workspace setup proposals](chat/14-guild.md#workspace-setup-in-chat) export
+the current pointer and each version as owner metadata. The plan, resolved
+access, confirmation indices, ciphertext and digest stay private.
+
 The export omits password and authentication hashes, session/token hashes,
 OAuth codes and states, raw access or refresh tokens, API-key prefixes and
 hints, push and webhook tokens, private keys, KMS/JWK identifiers, wrapped
@@ -312,6 +356,12 @@ file contents, transient lease/coordination/deduplication records, erasure
 bookkeeping, and retained financial or integrity content. The retained raw
 Sandbox usage collections follow the
 [financial retention rules](security/PERSONAL_ERASURE_INVENTORY.md#ownership-and-lifecycle-rules).
+Workspace registration, run, request and answer rows belong to the agent's
+owner. For [organization agents](chat/14-guild.md#organization-ownership)
+that ID is the organization, so a member's personal export never includes
+those rows, even for an administrator or maintainer.
+The shared `guild_events` [receipts](chat/14-guild.md#signed-event-receipts)
+are runtime deduplication metadata and have no account export section.
 Saved-login create receipts are transient coordination records and their request
 identifiers and keyed fingerprints are excluded. The account section includes
 only the existing safe saved-login metadata. MCP session IDs and their storage hashes are excluded, along with the session's
@@ -335,6 +385,18 @@ metadata-only `user.data_exported` audit event containing format/version,
 subsection counts, truncation names and serialized byte size; it never records
 export content.
 
+
+[Specialist transfers](ADMIN_OWNERSHIP_TRANSFERS.md#specialists) preserve the
+assistant and channels allowlists. Each person exports only their own rows.
+The pending memory choice, shared receipt identifiers, link generation,
+`channel_link_revision`, receipt invitation ID, mapping digest, gateway release proofs,
+retry claim, schedule, count and failure code are internal lifecycle
+metadata excluded from the export.
+
+Transferred automations include the recipient's setup state in `schedule_state`
+(prior status, policy resets, delivery and rotation requirements, connection slug and
+availability). Shared invitation and receipt metadata stay outside export.
+Sender history follows the original account.
 
 ## Orphan cleanup operations
 
@@ -382,7 +444,7 @@ They intentionally omit unknown fields during round-trip validation.
 | `platform_guide_selections` | `platform_setup_service::guide_select_current`: binding/generation selection counter. |
 | `platform_native_replies` | `platform_binding_service::admit_native_reply_in_session`: provider reply deduplication document. |
 | `platform_personal_decision_spacing` | `platform_link_intent_service::admit_decision`: per-person timestamp counter. |
-| `trigger_owner_limits` | `trigger_service::create`: atomic owner version counter. |
+| `trigger_owner_limits` | Creation and automation transfer serialize on the owner version counter. |
 | `trigger_work` | `trigger_schedule::insert_run/set_schedule_job`: queued scheduled occurrence document. |
 | `org_channel_lanes` | `org_channel_service::transcript::lane`: actor/routing selectors and generated conversation id. |
 | `org_channel_link_challenges` | `org_channel_service::links::issue`: one-time link challenge document. |

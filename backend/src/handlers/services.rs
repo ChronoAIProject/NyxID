@@ -220,6 +220,7 @@ pub struct ServiceResponse {
     pub identity_include_user_id: bool,
     pub identity_include_email: bool,
     pub identity_include_name: bool,
+    pub identity_include_principal: bool,
     pub identity_jwt_audience: Option<String>,
     pub identity_token_issuer: Option<String>,
     pub available_issuers: Vec<String>,
@@ -555,6 +556,9 @@ pub struct UpdateServiceRequest {
     pub identity_include_user_id: Option<bool>,
     pub identity_include_email: Option<bool>,
     pub identity_include_name: Option<bool>,
+    /// Admin-only catalog policy, independent of connection identity snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_include_principal: Option<bool>,
     pub identity_jwt_audience: Option<String>,
     #[serde(
         default,
@@ -667,6 +671,7 @@ impl UpdateServiceRequest {
             identity_include_user_id: None,
             identity_include_email: None,
             identity_include_name: None,
+            identity_include_principal: None,
             identity_jwt_audience: None,
             identity_token_issuer: None,
             forward_access_token: None,
@@ -1989,6 +1994,7 @@ async fn create_service_inner(
         identity_include_user_id: false,
         identity_include_email: false,
         identity_include_name: false,
+        identity_include_principal: false,
         identity_jwt_audience: None,
         identity_token_issuer: new_issuer,
         forward_access_token: body.forward_access_token,
@@ -2957,6 +2963,21 @@ pub(crate) async fn update_service_at_revision(
             if let Some(include_name) = body.identity_include_name {
                 set_doc.insert("identity_include_name", include_name);
             }
+            if let Some(include) = body.identity_include_principal {
+                set_doc.insert("identity_include_principal", include);
+            } else if service.identity_include_principal
+                && (body
+                    .base_url
+                    .as_ref()
+                    .is_some_and(|url| url != &service.base_url)
+                    || body
+                        .destination_targets
+                        .as_ref()
+                        .is_some_and(|targets| targets != &service.destination_targets))
+            {
+                // A new recipient needs an explicit disclosure decision.
+                set_doc.insert("identity_include_principal", false);
+            }
             if let Some(issuer) = &body.identity_token_issuer {
                 state.config.validate_token_issuer(issuer.as_deref())?;
                 set_doc.insert(
@@ -3055,6 +3076,7 @@ pub(crate) async fn update_service_at_revision(
                 || body.identity_include_user_id.is_some()
                 || body.identity_include_email.is_some()
                 || body.identity_include_name.is_some()
+                || body.identity_include_principal.is_some()
                 || body.identity_jwt_audience.is_some()
                 || body.identity_token_issuer.is_some()
                 || body.forward_access_token.is_some()
@@ -3574,6 +3596,7 @@ pub(crate) async fn update_service_at_revision(
         privileged_mfa_denied: super::admin_helpers::privileged_mfa_denied(&state, &auth_user),
         admin_required: ingress_admin
             || body.approve_caller_token_destination.is_some()
+            || body.identity_include_principal.is_some()
             || (!tools_manager
                 && (service.offering_kind
                     == crate::models::downstream_service::OfferingKind::Tool
@@ -6624,6 +6647,7 @@ mod tests {
         service.requires_user_credential = true;
         service.destination_targets = destination_routing::workspace_targets();
         service.proxy_operation_policy = Some(GoogleProduct::Workspace.operation_policy().unwrap());
+        service.identity_include_principal = true;
         let services = db.collection::<DownstreamService>(DOWNSTREAM_SERVICES);
         services.insert_one(&service).await.unwrap();
 
@@ -6654,6 +6678,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(renamed_response.name, "Renamed workspace");
+        assert!(renamed_response.identity_include_principal);
         let renamed = services
             .find_one(doc! { "_id": &service.id })
             .await
@@ -6673,6 +6698,7 @@ mod tests {
         .await
         .unwrap();
         assert!(cleared_response.destination_targets.is_empty());
+        assert!(!cleared_response.identity_include_principal);
         assert!(cleared_response.proxy_operation_policy.is_none());
         let cleared = services
             .find_one(doc! { "_id": &service.id })

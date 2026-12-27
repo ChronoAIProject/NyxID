@@ -211,7 +211,10 @@ it("refreshes the open thread on every change but lists only when a turn or coun
   ];
   // A turn starts: the thread and the lists.
   expect(change("t1", 2)).toEqual({
-    now: [["assistant", "nyxagent", "u", "history", "nyxa-1"]],
+    now: [
+      ["assistant", "nyxagent", "u", "history", "nyxa-1"],
+      ["assistant", "nyxagent", "u", "workspace-proposals", "nyxa-1"],
+    ],
     lists: threadAndAgents,
     activity: true,
   });

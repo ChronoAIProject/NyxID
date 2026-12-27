@@ -1,5 +1,9 @@
 # Assistant Actions Registry
 
+> The actor chat transport is retired. References to its producer and
+> continuation protocol below are historical. See the [wire contract](02-wire-contract.md)
+> for current endpoints. Shared actions and their public manifest remain available.
+
 Last verified against the `service.reauthorize` implementation (2026-08-17).
 
 `GET /api/v1/assistant/actions` publishes the immutable action vocabulary that Aevatar may compose into typed NyxIdChat turns. It is a public, static JSON endpoint with an exact-path exemption from the global rate limiter. It does not depend on a session, database row, user scope, or model state.

@@ -543,8 +543,11 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
     .await
     .map_err(|_| mongodb::error::Error::custom("Attachment retention index migration failed"))?;
     crate::services::assistant_channel_media::ensure_indexes(db).await?;
+    crate::services::guild::ensure_indexes(db).await?;
+    crate::services::assistant_workspaces::setup::ensure_indexes(db).await?;
     crate::services::service_history::relay::ensure_indexes(db).await?;
     crate::services::security_effect_service::ensure_indexes(db).await?;
+    crate::services::identity_event_service::ensure_indexes(db).await?;
     crate::services::node_credential_delivery::ensure_indexes(db).await?;
     crate::services::catalog_skill_service::ensure_indexes(db).await?;
     crate::services::skill_template_catalog_service::ensure_indexes(db).await?;
@@ -719,6 +722,22 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
             IndexModel::builder()
                 .keys(doc! { "user_id": 1, "action": 1, "action_request_id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+
+    // Only pending NyxBot key requests carry this field. Completed receipts retain
+    // their idempotency record without keeping a pending plan.
+    action_receipts
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"key_request_expires_at": 1})
+                .options(
+                    IndexOptions::builder()
+                        .sparse(true)
+                        .expire_after(std::time::Duration::ZERO)
+                        .build(),
+                )
                 .build(),
         )
         .await?;
@@ -1589,6 +1608,20 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
 
     // ── connect_links ──
     let connect_links = db.collection::<ConnectLink>(CONNECT_LINKS);
+    for field in ["handover.sender", "handover.actor", "handover.receipt"] {
+        connect_links
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field:1,"status":1})
+                    .options(
+                        IndexOptions::builder()
+                            .partial_filter_expression(doc! {field:{"$exists":true}})
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+    }
     connect_links
         .create_index(
             IndexModel::builder()
@@ -2349,13 +2382,92 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
     crate::services::shared_agent_service::ensure_indexes(db).await?;
     crate::services::org_channel_service::ensure_indexes(db).await?;
 
+    let receipts = db.collection::<Document>(crate::models::ownership_transfer::COLLECTION_NAME);
+    for field in ["previous_owner_user_id", "new_owner_user_id"] {
+        receipts
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field:1,"resource_kind":1})
+                    .build(),
+            )
+            .await?;
+    }
+    receipts
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"accepted_by":1,"created_at":-1,"new_owner_user_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(doc! {"resource_kind":"handover"})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    // Each branch of the specialist mapping lookup starts with its source ID.
+    for (kind, source) in [
+        ("specialist", "resource_id"),
+        ("handover", "handover.items.source_id"),
+    ] {
+        receipts
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { source:1, "previous_owner_user_id":1, "new_owner_user_id":1 })
+                    .options(
+                        IndexOptions::builder()
+                            .partial_filter_expression(doc! {"resource_kind":kind})
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+    }
+    receipts
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"invitation_id":1})
+                .options(IndexOptions::builder().sparse(true).unique(true).build())
+                .build(),
+        )
+        .await?;
+    db.collection::<Document>(crate::models::nyxbot_channel::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"transfer_retry_at":1,"_id":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(
+                            doc! {"status":"failed","last_error":"transfer_relink_pending"},
+                        )
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     let transfers =
         db.collection::<Document>(crate::models::ownership_transfer::PENDING_COLLECTION_NAME);
-    for field in [
-        "actor_user_id",
-        "previous_owner_user_id",
-        "new_owner_user_id",
-    ] {
+    transfers
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"takeover_notices.0":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(doc! {"takeover_notices.0":{"$exists":true}})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+    for field in ["platform_authority", "previous_owner_user_id"] {
+        transfers
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field:1,"expires_at":1,"invitation_id":1})
+                    .build(),
+            )
+            .await?;
+    }
+    for field in ["actor_user_id", "new_owner_user_id"] {
         transfers
             .create_index(
                 IndexModel::builder()
@@ -5187,6 +5299,7 @@ mod tests {
             identity_include_user_id: true,
             identity_include_email: true,
             identity_include_name: false,
+            identity_include_principal: false,
             identity_jwt_audience: Some("https://aud.example.com".to_string()),
             identity_token_issuer: None,
             forward_access_token: false,

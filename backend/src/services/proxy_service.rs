@@ -37,7 +37,8 @@ use crate::services::{
     agent_binding_service, gcp_sa_service, service_pool_service, user_api_key_service,
     user_service_service, user_token_service,
 };
-use nyxid_cloud_auth::aws_sigv4::{self, AwsCredentials};
+pub(crate) mod protocol;
+pub(crate) use protocol::{validate_protocol_delegation, validate_protocol_request};
 
 /// Default User-Agent injected at the proxy boundary when neither the
 /// caller nor the resolved service supplies one. Resolved at compile
@@ -834,6 +835,12 @@ const ALLOWED_FORWARD_HEADERS: &[&str] = &[
     // Write preconditions must survive both direct and node-routed HTTP.
     "if-match",
     "if-unmodified-since",
+    // A caller that holds a lease on a piece of work names the actor, the run
+    // and the lease's fence. Without them it can claim work through the proxy
+    // and not finish it. The downstream service checks all three.
+    "acting-as",
+    "acting-run",
+    "fencing-token",
     // OpenRouter app-attribution headers. `HTTP-Referer` is OpenRouter's
     // nonstandard spelling (the standard `Referer` a browser auto-sends
     // stays blocked); `X-Title` is the legacy attribution name. A caller
@@ -889,6 +896,62 @@ fn is_allowed_forward_header(name_lower: &str) -> bool {
     ALLOWED_FORWARD_HEADERS.contains(&name_lower) || is_allowed_forward_header_prefix(name_lower)
 }
 
+pub(crate) fn normalize_idempotency_key(headers: &mut http::HeaderMap) -> AppResult<()> {
+    let mut values = headers.get_all("idempotency-key").iter();
+    let Some(first) = values.next() else {
+        return Ok(());
+    };
+    if values.any(|value| value.as_bytes() != first.as_bytes()) {
+        return Err(AppError::ValidationError(
+            "Conflicting Idempotency-Key headers".into(),
+        ));
+    }
+    // Both the node frame and the encrypted approval payload use strings.
+    // Refuse unrepresentable bytes instead of dispatching an unkeyed request.
+    std::str::from_utf8(first.as_bytes())
+        .map_err(|_| AppError::ValidationError("Invalid Idempotency-Key header".into()))?;
+    let mut key = first.clone();
+    key.set_sensitive(true);
+    headers.insert("idempotency-key", key);
+    Ok(())
+}
+
+pub(crate) fn prepare_idempotency_defaults(
+    target: &mut ProxyTarget,
+    headers: &http::HeaderMap,
+) -> AppResult<()> {
+    if credential_header_name(target)
+        .is_some_and(|name| name.eq_ignore_ascii_case("idempotency-key"))
+    {
+        return Err(AppError::ValidationError(
+            "Idempotency-Key cannot be used for credential injection".into(),
+        ));
+    }
+    let Some(key) = headers.get("idempotency-key") else {
+        // A static default would give unrelated requests the same identity.
+        let keep =
+            |header: &DefaultRequestHeader| !header.name.eq_ignore_ascii_case("idempotency-key");
+        target.catalog_default_headers.retain(keep);
+        target.user_service_default_headers.retain(keep);
+        return Ok(());
+    };
+    if target
+        .catalog_headers()
+        .iter()
+        .chain(&target.user_service_default_headers)
+        .any(|header| {
+            !header.overridable
+                && header.name.eq_ignore_ascii_case("idempotency-key")
+                && header.value.as_bytes() != key.as_bytes()
+        })
+    {
+        return Err(AppError::ValidationError(
+            "Idempotency-Key conflicts with a configured default".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Collect caller headers admitted by the shared downstream HTTP policy.
 ///
 /// Header names are normalized by `HeaderMap`, matching remains
@@ -932,10 +995,12 @@ pub(crate) fn collect_forward_headers_with_defaults(
             if name_lower == "tracestate" && !tracestate_valid {
                 return None;
             }
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
+            let text = if name_lower == "idempotency-key" {
+                std::str::from_utf8(value.as_bytes()).ok()?
+            } else {
+                value.to_str().ok()?
+            };
+            Some((name_lower, text.to_owned()))
         })
         .collect()
 }
@@ -1225,69 +1290,6 @@ pub(crate) fn validate_requested_proxy_path(path: &str) -> AppResult<()> {
         return Err(AppError::BadRequest("Invalid proxy path".to_string()));
     }
 
-    Ok(())
-}
-
-/// Enforce the IFTTT contract before either direct or node dispatch. A node may
-/// resolve an empty destination from its local credential configuration.
-pub(crate) fn validate_ifttt_request(
-    target: &ProxyTarget,
-    method: &reqwest::Method,
-    path: &str,
-    query: Option<&str>,
-    body: Option<&[u8]>,
-    node_routed: bool,
-) -> AppResult<()> {
-    use nyxid_service_adapters::{ifttt, ifttt_mcp};
-    if target.auth_method == ifttt_mcp::AUTH_METHOD {
-        validate_ifttt_configuration(target)?;
-        if node_routed {
-            return Err(AppError::BadRequest(
-                "IFTTT OAuth connections use server routing".into(),
-            ));
-        }
-        ifttt_mcp::validate_request(&target.base_url, method, path, query, body)
-            .map_err(|error| AppError::BadRequest(error.to_string()))?;
-    }
-    if target.auth_method == ifttt::AUTH_METHOD {
-        validate_ifttt_configuration(target)?;
-        let base_url = if node_routed && target.base_url.is_empty() {
-            ifttt::BASE_URL
-        } else {
-            &target.base_url
-        };
-        ifttt::validate_request(base_url, method, path, query, body)
-            .map_err(|error| AppError::BadRequest(error.to_string()))?;
-    }
-    Ok(())
-}
-
-fn validate_ifttt_configuration(target: &ProxyTarget) -> AppResult<()> {
-    if target.service.identity_propagation_mode != "none"
-        || target.service.forward_access_token
-        || target.service.inject_delegation_token
-        || !target.ws_frame_injections.is_empty()
-    {
-        return Err(AppError::BadRequest(
-            "IFTTT does not support identity, access-token, delegation-token, or WebSocket frame injection".into(),
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_ifttt_delegation(
-    target: &ProxyTarget,
-    delegated: &[DelegatedCredential],
-) -> AppResult<()> {
-    if matches!(
-        target.auth_method.as_str(),
-        nyxid_service_adapters::ifttt::AUTH_METHOD | nyxid_service_adapters::ifttt_mcp::AUTH_METHOD
-    ) && !delegated.is_empty()
-    {
-        return Err(AppError::BadRequest(
-            "IFTTT does not support delegated provider credentials".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -3370,13 +3372,23 @@ pub(crate) async fn verify_auto_provision_eligibility(
     user_service: &crate::models::user_service::UserService,
     effective_owner_id: &str,
 ) -> AppResult<()> {
+    eligible_auto_catalog(db, user_service, effective_owner_id)
+        .await
+        .map(|_| ())
+}
+
+async fn eligible_auto_catalog(
+    db: &mongodb::Database,
+    user_service: &crate::models::user_service::UserService,
+    effective_owner_id: &str,
+) -> AppResult<Option<DownstreamService>> {
     use crate::models::service_provider_requirement::{
         COLLECTION_NAME as SERVICE_PROVIDER_REQUIREMENTS, ServiceProviderRequirement,
     };
 
     // Only check auto-provisioned services
     if user_service.source.as_deref() != Some(AUTO_PROVISION_SOURCE) {
-        return Ok(());
+        return Ok(None);
     }
 
     let catalog_id = match user_service.catalog_service_id.as_deref() {
@@ -3408,7 +3420,8 @@ pub(crate) async fn verify_auto_provision_eligibility(
 
     if ds.platform_key.is_some() && super::platform_key_service::binding(user_service) == "platform"
     {
-        return super::platform_key_service::require(db, &ds, effective_owner_id).await;
+        super::platform_key_service::require(db, &ds, effective_owner_id).await?;
+        return Ok(Some(ds));
     }
 
     // Deserialize all rows before checking required flags. Missing or malformed
@@ -3461,7 +3474,7 @@ pub(crate) async fn verify_auto_provision_eligibility(
         }
     }
 
-    Ok(())
+    Ok(Some(ds))
 }
 
 // Construct each large future outside its caller's poll frame. Catalog and
@@ -3493,13 +3506,14 @@ async fn finish_resolution(
     } else {
         false
     };
-    box_resolution_future(|| {
-        verify_auto_provision_eligibility(db, &user_service, effective_owner_id)
-    })
-    .await?;
-
-    // One live catalog row per resolution. Keep the encrypted header sources
-    // until the credential and verification gates below have succeeded.
+    // Use the exact catalog revision that passed auto-provision checks.
+    // Each revalidation loads it anew, before any credential materialization.
+    let catalog = async {
+        match eligible_auto_catalog(db, &user_service, effective_owner_id).await? {
+            Some(catalog) => Ok(Some(catalog)),
+            None => load_linked_catalog(db, &user_service).await,
+        }
+    };
     let endpoint = async {
         crate::services::service_history::collection::<UserEndpoint>(db, USER_ENDPOINTS)
             .find_one(doc! { "_id": &user_service.endpoint_id })
@@ -3512,8 +3526,10 @@ async fn finish_resolution(
                 AppError::Internal("Data integrity error: endpoint not found".to_string())
             })
     };
-    let (mut endpoint, catalog) =
-        tokio::try_join!(endpoint, load_linked_catalog(db, &user_service))?;
+    // Keep eligibility refusals ahead of endpoint errors.
+    let (catalog, endpoint) = tokio::join!(Box::pin(catalog), endpoint);
+    let catalog = catalog?;
+    let mut endpoint = endpoint?;
     let apex_catalog = catalog.as_ref();
     let mut resolution = box_resolution_future(|| async move {
     let materialize_credentials = credential_resolution.materialize_credentials && !defer_org;
@@ -3606,6 +3622,8 @@ async fn finish_resolution(
             Some(box_resolution_future(|| authorize_master_credential(db, catalog_service, &actor)).await?)
         };
         let credential = if let Some(authorized) = authorized.filter(|_| materialize_credentials) {
+            use crate::mw::request_trace::{Phase, PhaseTimer};
+            let _timer = PhaseTimer::start(Phase::CredentialLoad);
             crate::mw::rate_limit::enforce_platform_user_limit(
                 db,
                 platform_user_rate_limit,
@@ -3637,7 +3655,7 @@ async fn finish_resolution(
             use sha2::{Digest, Sha256};
             let mut hasher = Sha256::new();
             hasher.update(&catalog_service.credential_encrypted);
-            Some(format!("master:{:x}", hasher.finalize()))
+            Some(format!("master:{}", hex::encode(hasher.finalize())))
         };
         return Ok(UserServiceResolution {
             target: ProxyTarget {
@@ -3937,6 +3955,13 @@ async fn finish_resolution(
     })
 
     }).await?;
+    // Use the already resolved catalog snapshot. A private endpoint override
+    // may keep its own audience, but cannot opt itself into caller identifiers.
+    resolution.target.service.identity_include_principal =
+        catalog.as_ref().is_some_and(|service| {
+            service.identity_include_principal
+                && same_header_destination(&service.base_url, &resolution.target.base_url)
+        });
     super::credential_verification::require_resolution(&resolution)?;
     if !resolve_header_values {
         return Ok(resolution);
@@ -4317,15 +4342,19 @@ async fn maybe_refresh_provider_backed_api_key(
         };
     }
 
-    if api_key.credential_type == "oauth2"
+    let oauth_provider = if api_key.credential_type == "oauth2"
         && let Some(id) = &api_key.provider_config_id
-        && let Some(provider) = db
-            .collection::<ProviderConfig>(PROVIDER_CONFIGS)
+    {
+        db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
             .find_one(doc! {"_id":id})
             .await?
+    } else {
+        None
+    };
+    if let Some(provider) = &oauth_provider
         && let Some(profile) = &provider.apex_profile
     {
-        super::apex_oauth_service::validate_token(db, Some(encryption_keys), &provider, &api_key)
+        super::apex_oauth_service::validate_token(db, Some(encryption_keys), provider, &api_key)
             .await?;
         if !profile.refresh_supported || api_key.refresh_token_encrypted.is_none() {
             return Ok(api_key);
@@ -4345,10 +4374,24 @@ async fn maybe_refresh_provider_backed_api_key(
         }
         return Ok(api_key);
     }
+    // Existing device grants may lack expires_at when the issuer only
+    // returned exp inside the access token. Keep the stored revision intact.
+    let expires_at = if api_key.expires_at.is_none()
+        && api_key.connection_id.is_some()
+        && api_key.refresh_token_encrypted.is_some()
+        && oauth_provider
+            .as_ref()
+            .is_some_and(|p| p.slug == "openai-codex")
+    {
+        resolve_user_api_key_credential(&api_key, encryption_keys)
+            .await?
+            .and_then(|token| super::chatgpt_translator::access_expiry(&token))
+    } else {
+        api_key.expires_at
+    };
     let needs_refresh = api_key.credential_type == "oauth2"
         && (api_key.access_token_encrypted.is_none()
-            || api_key
-                .expires_at
+            || expires_at
                 .is_some_and(|exp| exp <= chrono::Utc::now() + chrono::Duration::minutes(5)));
 
     if !needs_refresh {
@@ -4659,6 +4702,7 @@ fn build_minimal_downstream_service(
         identity_include_user_id: user_service.identity_include_user_id,
         identity_include_email: user_service.identity_include_email,
         identity_include_name: user_service.identity_include_name,
+        identity_include_principal: false,
         identity_jwt_audience: user_service.identity_jwt_audience.clone(),
         identity_token_issuer: None,
         forward_access_token: user_service.forward_access_token,
@@ -4757,6 +4801,8 @@ async fn resolve_gateway_url_override(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Redirects {
     SameOrigin,
+    /// A later hop cannot disprove dispatch of the original tool change.
+    SameOriginChange,
     Return,
 }
 
@@ -4828,6 +4874,42 @@ impl std::fmt::Debug for ForwardRequestError {
     }
 }
 
+// Only log fixed codes. Error messages in the source chain can contain credentials.
+fn transport_cause(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    use std::io::ErrorKind;
+
+    let mut source = Some(error);
+    while let Some(cause) = source {
+        if let Some(http) = cause.downcast_ref::<hyper::Error>() {
+            if http.is_incomplete_message() {
+                return "incomplete_message";
+            }
+            if http.is_closed() {
+                return "closed";
+            }
+            if http.is_canceled() {
+                return "canceled";
+            }
+            if http.is_parse() {
+                return "parse";
+            }
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::ConnectionReset => return "connection_reset",
+                ErrorKind::BrokenPipe => return "broken_pipe",
+                ErrorKind::UnexpectedEof => return "unexpected_eof",
+                ErrorKind::ConnectionAborted => return "connection_aborted",
+                ErrorKind::ConnectionRefused => return "connection_refused",
+                ErrorKind::TimedOut => return "timed_out",
+                _ => {}
+            }
+        }
+        source = cause.source();
+    }
+    "other"
+}
+
 impl ForwardRequestError {
     pub(crate) fn into_app_error(self) -> AppError {
         match self {
@@ -4842,6 +4924,7 @@ impl ForwardRequestError {
                     request = error.is_request(),
                     body = error.is_body(),
                     decode = error.is_decode(),
+                    cause = transport_cause(&error),
                     "Downstream proxy transport failed"
                 );
                 AppError::Internal("Proxy request failed".to_string())
@@ -5008,15 +5091,36 @@ pub(crate) fn forward_request_with_resource_proof<'a>(
 #[derive(Clone)]
 pub(crate) struct FollowedLocations(pub Vec<reqwest::header::HeaderValue>);
 
+/// A final error after following a redirect does not establish that the
+/// original request failed. Carry only that fact into the raw proxy response.
+#[derive(Clone, Copy)]
+pub(crate) struct RedirectedFailure;
+
+impl RedirectedFailure {
+    pub(crate) fn from_response(response: &reqwest::Response) -> Option<Self> {
+        (!response.status().is_success()
+            && response.extensions().get::<FollowedLocations>().is_some())
+        .then_some(Self)
+    }
+}
+
 async fn return_or_follow_same_origin(
     target: &ProxyTarget,
     mut client: Client,
     mut request: reqwest::Request,
     path: &str,
     egress_guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
+    change: bool,
 ) -> Result<reqwest::Response, ForwardRequestError> {
     use reqwest::header::{
         CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, TRANSFER_ENCODING,
+    };
+    let redirect_error = |error| {
+        if change {
+            ForwardRequestError::OutcomeUnknown
+        } else {
+            ForwardRequestError::Application(error)
+        }
     };
     let mut followed = Vec::new();
     let mut response = loop {
@@ -5028,12 +5132,16 @@ async fn return_or_follow_same_origin(
         }
         .await
         .map_err(|error| {
-            if !followed.is_empty()
-                && let Some(failure) = super::proxy_destination::http::connection_failure(&error)
-            {
-                // The first request already reached the provider.
+            if followed.is_empty() {
+                return ForwardRequestError::from(error);
+            }
+            // Even a connect failure here follows a dispatched request.
+            if let Some(failure) = super::proxy_destination::http::connection_failure(&error) {
                 failure.log(&target.service, method.as_str(), path, true);
-                ForwardRequestError::Application(failure.into())
+                return redirect_error(failure.into());
+            }
+            if change || error.is_connect() || error.is_builder() {
+                ForwardRequestError::OutcomeUnknown
             } else {
                 ForwardRequestError::from(error)
             }
@@ -5079,10 +5187,11 @@ async fn return_or_follow_same_origin(
             }
         }
         client = target
-            .http_clients(next.url(), next.method().as_str(), path, true)?
-            .ordinary()?;
+            .http_clients(next.url(), next.method().as_str(), path, true)
+            .and_then(|clients| clients.ordinary())
+            .map_err(redirect_error)?;
         if let Some(guard) = egress_guard {
-            Box::pin(guard.revalidate()).await?;
+            Box::pin(guard.revalidate()).await.map_err(redirect_error)?;
         }
         request = next;
     };
@@ -5167,7 +5276,7 @@ async fn forward_request_with_egress_guard_inner(
             .map_err(ForwardRequestError::PreDispatchRejected)?;
     }
     super::lark_attachment_tool::refuse_reserved_path(path)?;
-    if super::telnyx_platform_service::contract(&target.service).is_some() {
+    if protocol::managed_executor(target).is_some() {
         let proof = billing_egress_permit.managed_proof().ok_or_else(|| {
             AppError::BillingProviderUnavailable(
                 "Managed services require funded execution admission".into(),
@@ -5181,13 +5290,11 @@ async fn forward_request_with_egress_guard_inner(
         path,
         &delegated_credentials,
     )?;
-    if matches!(
-        target.auth_method.as_str(),
-        nyxid_service_adapters::ifttt::AUTH_METHOD | nyxid_service_adapters::ifttt_mcp::AUTH_METHOD
-    ) {
-        validate_ifttt_configuration(target)?;
+    let adapter = protocol::Adapter::select(target);
+    if let Some(adapter) = adapter {
+        adapter.validate_configuration(target)?;
     }
-    validate_ifttt_delegation(target, &delegated_credentials)?;
+    validate_protocol_delegation(target, &delegated_credentials)?;
     let mut all_delegated = delegated_credentials;
     extend_with_path_credential(&mut all_delegated, target);
     let prepared = prepare_delegated_request(path, query, &all_delegated)?;
@@ -5257,77 +5364,10 @@ async fn forward_request_with_egress_guard_inner(
 
     crate::turn_trace::inject_secret_egress(&mut outbound_headers);
 
-    if target.auth_method == nyxid_service_adapters::ifttt::AUTH_METHOD {
-        let body = body.buffered()?;
-        if let Some(guard) = egress_guard {
-            Box::pin(guard.revalidate())
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-        }
-        return clients.ifttt()?
-            .forward(
-                &target.base_url,
-                &method,
-                path,
-                query,
-                &target.credential,
-                body.as_deref(),
-                &outbound_headers,
-            )
-            .await
-            .map_err(|error| match error {
-                nyxid_service_adapters::ifttt::Error::Transport(error) => {
-                    ForwardRequestError::from(error)
-                }
-                _ => ForwardRequestError::Application(AppError::BadRequest(error.to_string())),
-            });
-    }
-    if target.auth_method == nyxid_service_adapters::ifttt_mcp::AUTH_METHOD {
-        let body = body.buffered()?;
-        if let Some(guard) = egress_guard {
-            Box::pin(guard.revalidate())
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-        }
-        let validate =
-            || -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
-                Box::pin(async {
-                    match egress_guard {
-                        Some(guard) => guard.revalidate().await.is_ok(),
-                        None => true,
-                    }
-                })
-            };
-        return clients.ifttt_mcp()?
-            .forward_with_guard(
-                &target.base_url,
-                &method,
-                path,
-                query,
-                &target.credential,
-                body.as_deref(),
-                egress_guard
-                    .map(|_| &validate as &nyxid_service_adapters::ifttt_mcp::DispatchGuard<'_>),
-            )
-            .await
-            .map_err(|error| match error {
-                nyxid_service_adapters::ifttt_mcp::Error::PreDispatchRejected => {
-                    ForwardRequestError::PreDispatchRejected(AppError::Conflict(
-                        "Assistant authority changed before operation dispatch".into(),
-                    ))
-                }
-                nyxid_service_adapters::ifttt_mcp::Error::Transport(error) => {
-                    ForwardRequestError::from(error)
-                }
-                nyxid_service_adapters::ifttt_mcp::Error::OutcomeUnknown => {
-                    ForwardRequestError::OutcomeUnknown
-                }
-                nyxid_service_adapters::ifttt_mcp::Error::Request
-                | nyxid_service_adapters::ifttt_mcp::Error::Destination => {
-                    ForwardRequestError::Application(AppError::BadRequest(error.to_string()))
-                }
-                _ => ForwardRequestError::Application(AppError::Internal(error.to_string())),
-            });
+    if let Some(adapter) = adapter {
+        return adapter.forward(
+            &clients, target, &method, path, query, body, &outbound_headers, egress_guard,
+        ).await;
     }
     request = apply_outbound_headers(request, &outbound_headers)?;
 
@@ -5514,40 +5554,7 @@ async fn forward_request_with_egress_guard_inner(
             )?;
         }
         "aws_sigv4" => {
-            // AWS Signature V4. Used by Cost Explorer (and any other AWS
-            // service NyxID later proxies). The signature covers method +
-            // URL + signed headers + body hash, so we hand `sign_request`
-            // exactly the bytes that will be sent. `prepared.delegated_headers`
-            // are typically empty for cloud-billing services but signed if
-            // present for consistency with the direct-header path.
-            let signed_input = &outbound_headers;
-            let body_bytes: &[u8] = match &body {
-                ProxyBody::Buffered(Some(b)) => b.as_ref(),
-                ProxyBody::Buffered(None) => &[][..],
-                ProxyBody::Streaming(_) => {
-                    return Err(AppError::BadRequest(
-                        "Signed body authentication requires a bounded structured body".into(),
-                    )
-                    .into());
-                }
-            };
-            let creds = AwsCredentials::from_json(&target.credential).map_err(|e| {
-                tracing::error!(error = %e, "aws_sigv4 credential malformed");
-                AppError::BadRequest(
-                    "The aws_sigv4 credential is malformed. Expected JSON with fields: access_key_id, secret_access_key, region, service.".to_string()
-                )
-            })?;
-            let signed_headers =
-                aws_sigv4::sign_request(method.as_str(), url.as_str(), signed_input, body_bytes, &creds)
-                    .map_err(|e| {
-                        tracing::error!(error = %e, "aws_sigv4 request signing failed");
-                        AppError::BadRequest(
-                            "Failed to sign the request for aws_sigv4. Verify the credential's region and service are correct.".to_string()
-                        )
-                    })?;
-            for header in signed_headers {
-                request = request.header(&header.name, sensitive_header_value(&header.value)?);
-            }
+            request = protocol::sign_request(request, target, &method, &url, &outbound_headers, &body)?;
         }
         _ => {
             return Err(
@@ -5627,12 +5634,13 @@ async fn forward_request_with_egress_guard_inner(
     begin_fixed_transfer_dispatch(egress_guard).await?;
     let follow = guest_guard.is_none() && dispatch_guard.is_none() && resource_proof.is_none()
         && target.execution_permission.is_none()
-        && !egress_guard.is_some_and(|g| g.has_supervisor()) && redirects == Redirects::SameOrigin
+        && !egress_guard.is_some_and(|g| g.has_supervisor()) && matches!(redirects, Redirects::SameOrigin | Redirects::SameOriginChange)
         && target.target_id.is_none() && target.auth_method != "github_git"
         && target.service.offering_kind != crate::models::downstream_service::OfferingKind::Tool
         && !super::telegram_new_api::original_bot_api_request(request.url());
     let result = if follow {
-        return_or_follow_same_origin(target, client, request, path, egress_guard).await
+        return_or_follow_same_origin(target, client, request, path, egress_guard,
+            redirects == Redirects::SameOriginChange).await
     } else {
         super::assistant_nyxagent_runtime::upstream_dispatched();
         client.execute(request).await.map_err(ForwardRequestError::from)
@@ -5970,6 +5978,29 @@ mod tests {
     }
 
     #[test]
+    fn ifttt_protocol_selection_restricts_upgrades_only_for_structured_routes() {
+        let mut target = make_proxy_target("https://example.test".into());
+        target.auth_method = "bearer".into();
+        assert!(protocol::validate_upgrade(&target).is_ok());
+        assert!(protocol::managed_executor(&target).is_none());
+        for (auth, expected) in [
+            (
+                nyxid_service_adapters::ifttt::AUTH_METHOD,
+                nyxid_service_adapters::ifttt::Error::Method.to_string(),
+            ),
+            (
+                nyxid_service_adapters::ifttt_mcp::AUTH_METHOD,
+                "IFTTT OAuth does not support WebSocket upgrades".into(),
+            ),
+        ] {
+            target.auth_method = auth.into();
+            assert!(
+                matches!(protocol::validate_upgrade(&target), Err(AppError::BadRequest(message)) if message == expected)
+            );
+        }
+    }
+
+    #[test]
     fn guarded_identity_headers_keep_direct_duplicates_and_node_bearer_bytes() {
         let dummy = "nyx1955-dummy-proxy-identity";
         let mut target = make_proxy_target("https://example.test".into());
@@ -6059,6 +6090,70 @@ mod tests {
         }
         assert!(!format!("{request:?}").contains(secret));
         assert!(!format!("{headers:?}").contains(secret));
+    }
+
+    #[test]
+    fn transport_cause_uses_fixed_codes_for_io_errors() {
+        use std::io::ErrorKind;
+
+        for (kind, code) in [
+            (ErrorKind::ConnectionReset, "connection_reset"),
+            (ErrorKind::BrokenPipe, "broken_pipe"),
+            (ErrorKind::UnexpectedEof, "unexpected_eof"),
+            (ErrorKind::ConnectionAborted, "connection_aborted"),
+            (ErrorKind::ConnectionRefused, "connection_refused"),
+            (ErrorKind::TimedOut, "timed_out"),
+            (ErrorKind::Other, "other"),
+        ] {
+            let error = std::io::Error::new(kind, "private request details");
+            assert_eq!(transport_cause(&error), code);
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_cause_identifies_close_before_headers_on_reused_connection() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut stream = BufReader::new(stream);
+            for request in 1..=2 {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if request == 1 {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let client = make_proxy_target(url.clone())
+            .http_clients(&url.parse().unwrap(), "GET", "/", false)
+            .unwrap()
+            .ordinary()
+            .unwrap();
+        let get = || {
+            client
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+        };
+        assert_eq!(get().await.unwrap().status(), 200);
+        let error = get().await.unwrap_err().without_url();
+        peer.await.unwrap();
+        assert!(error.is_request() && !error.is_connect() && !error.is_timeout());
+        assert_eq!(transport_cause(&error), "incomplete_message");
     }
 
     #[tokio::test]
@@ -6305,6 +6400,11 @@ mod tests {
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: false,
             first_party_management: false,
+            organization_directory_enabled: false,
+            identity_event_url: None,
+            identity_event_secret_encrypted: None,
+            identity_event_generation: None,
+            org_ids: Vec::new(),
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,
@@ -7207,6 +7307,13 @@ mod tests {
     }
 
     #[test]
+    fn forward_allowlist_accepts_work_lease_headers() {
+        for header in ["acting-as", "acting-run", "fencing-token"] {
+            assert!(is_allowed_forward_header(header), "{header}");
+        }
+    }
+
+    #[test]
     fn forward_allowlist_accepts_openclaw_scopes_header() {
         // NyxID#161: the raw header name was dropped by the proxy because
         // the allowlist did not include it.
@@ -7636,7 +7743,7 @@ mod tests {
         let creator = test_user(&uuid::Uuid::new_v4().to_string(), UserType::Person);
         let mut catalog = dummy_service();
         catalog.created_by.clone_from(&creator.id);
-        catalog.slug = crate::services::assistant_service::AEVATAR_SLUG.into();
+        catalog.slug = "assistant-fixture".into();
         catalog.auth_method = "none".into();
         catalog.service_category = "internal".into();
         catalog.requires_user_credential = false;
@@ -7674,11 +7781,12 @@ mod tests {
             Some("fixture")
         );
         assert_eq!(target.base_url, catalog.base_url);
-        let aevatar = crate::services::assistant_service::resolve_admin_service(&db)
-            .await
-            .unwrap();
+        let platform =
+            crate::services::assistant_service::resolve_admin_service_by_slug(&db, &catalog.slug)
+                .await
+                .unwrap();
         let keys = test_encryption_keys();
-        let mut assistant = resolve_admin_proxy_target(&db, &keys, &aevatar.id)
+        let mut assistant = resolve_admin_proxy_target(&db, &keys, &platform.id)
             .await
             .unwrap();
         assert_eq!(
@@ -8516,6 +8624,7 @@ mod tests {
                 identity_include_user_id: false,
                 identity_include_email: false,
                 identity_include_name: false,
+                identity_include_principal: false,
                 identity_jwt_audience: None,
                 identity_token_issuer: None,
                 forward_access_token: false,
@@ -8562,38 +8671,38 @@ mod tests {
         let mut target = make_proxy_target(ifttt_mcp::BASE_URL.into());
         target.auth_method = ifttt_mcp::AUTH_METHOD.into();
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, false)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, false)
                 .is_ok()
         );
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, true)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, true)
                 .is_err()
         );
         target.service.forward_access_token = true;
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, false)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, false)
                 .is_err()
         );
         target.service.forward_access_token = false;
         target.service.inject_delegation_token = true;
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, false)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, false)
                 .is_err()
         );
         target.service.inject_delegation_token = false;
         target.service.identity_propagation_mode = "headers".into();
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, false)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, false)
                 .is_err()
         );
         target.service.identity_propagation_mode = "none".into();
         target.base_url = "https://other.invalid".into();
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, false)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, false)
                 .is_err()
         );
         assert!(
-            validate_ifttt_delegation(
+            validate_protocol_delegation(
                 &target,
                 &[DelegatedCredential {
                     provider_slug: "another".into(),
@@ -8613,7 +8722,7 @@ mod tests {
         target.auth_method = ifttt::AUTH_METHOD.into();
         for node_routed in [false, true] {
             assert!(
-                validate_ifttt_request(
+                validate_protocol_request(
                     &target,
                     &reqwest::Method::POST,
                     "trigger/valid_1",
@@ -8629,7 +8738,7 @@ mod tests {
                 reqwest::Method::CONNECT,
             ] {
                 assert!(
-                    validate_ifttt_request(
+                    validate_protocol_request(
                         &target,
                         &method,
                         "trigger/valid_1",
@@ -8647,7 +8756,7 @@ mod tests {
                 "other",
             ] {
                 assert!(
-                    validate_ifttt_request(
+                    validate_protocol_request(
                         &target,
                         &reqwest::Method::POST,
                         path,
@@ -8665,12 +8774,12 @@ mod tests {
             injection_key: "X-Other-Provider-Key".into(),
             credential: "private-provider-key".to_owned().into(),
         }];
-        let error = validate_ifttt_delegation(&target, &delegated).unwrap_err();
+        let error = validate_protocol_delegation(&target, &delegated).unwrap_err();
         assert!(!error.to_string().contains("private-provider-key"));
-        assert!(validate_ifttt_delegation(&target, &[]).is_ok());
+        assert!(validate_protocol_delegation(&target, &[]).is_ok());
         target.base_url.clear();
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8681,7 +8790,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8693,7 +8802,7 @@ mod tests {
         );
         target.base_url = "https://other.invalid".into();
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8706,7 +8815,7 @@ mod tests {
         target.base_url = ifttt::BASE_URL.into();
         target.service.forward_access_token = true;
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8719,7 +8828,7 @@ mod tests {
         target.service.forward_access_token = false;
         target.service.inject_delegation_token = true;
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8732,7 +8841,7 @@ mod tests {
         target.service.inject_delegation_token = false;
         target.service.identity_propagation_mode = "headers".into();
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8750,7 +8859,7 @@ mod tests {
             .unwrap(),
         );
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8761,9 +8870,9 @@ mod tests {
             .is_err()
         );
         target.auth_method = "header".into();
-        assert!(validate_ifttt_delegation(&target, &delegated).is_ok());
+        assert!(validate_protocol_delegation(&target, &delegated).is_ok());
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::GET,
                 "ordinary",
@@ -10286,6 +10395,7 @@ mod tests {
                 identity_include_user_id: false,
                 identity_include_email: false,
                 identity_include_name: false,
+                identity_include_principal: false,
                 identity_jwt_audience: None,
                 identity_token_issuer: None,
                 forward_access_token: false,
@@ -10764,6 +10874,7 @@ mod tests {
                 identity_include_user_id: false,
                 identity_include_email: false,
                 identity_include_name: false,
+                identity_include_principal: false,
                 identity_jwt_audience: None,
                 identity_token_issuer: None,
                 forward_access_token: false,
@@ -11019,6 +11130,7 @@ mod tests {
                 identity_include_user_id: false,
                 identity_include_email: false,
                 identity_include_name: false,
+                identity_include_principal: false,
                 identity_jwt_audience: None,
                 identity_token_issuer: None,
                 forward_access_token: false,
@@ -11285,6 +11397,7 @@ mod tests {
             identity_include_user_id: false,
             identity_include_email: false,
             identity_include_name: false,
+            identity_include_principal: false,
             identity_jwt_audience: None,
             identity_token_issuer: None,
             forward_access_token: false,
@@ -12097,6 +12210,79 @@ mod tests {
             .collect();
         assert_eq!(operation_headers.len(), 1);
         assert_eq!(operation_headers[0].1, "Catalog.Write");
+    }
+
+    #[test]
+    fn proxy_idempotency_key_default_conflicts_and_missing_caller() {
+        let mut caller = http::HeaderMap::new();
+        caller.insert("idempotency-key", "original".parse().unwrap());
+        for catalog in [false, true] {
+            for (value, overridable, conflict) in [
+                ("original", false, false),
+                ("different", true, false),
+                ("different", false, true),
+            ] {
+                let mut target = make_proxy_target_with_auth("none", "");
+                let defaults = vec![DefaultRequestHeader {
+                    name: "IDEMPOTENCY-Key".into(),
+                    value: value.to_owned().into(),
+                    overridable,
+                    sensitive: false,
+                }];
+                if catalog {
+                    target.catalog_default_headers =
+                        CatalogHeaders::for_base(&target.base_url, defaults);
+                } else {
+                    target.user_service_default_headers = defaults;
+                }
+                let validation = prepare_idempotency_defaults(&mut target, &caller);
+                if conflict {
+                    assert!(matches!(validation, Err(AppError::ValidationError(_))));
+                } else {
+                    validation.unwrap();
+                    let effective = build_effective_outbound_headers(
+                        &target,
+                        collect_forward_headers(&caller),
+                        &[],
+                        &[],
+                        &[],
+                    );
+                    let mut keys = effective
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"));
+                    assert!(keys.next().is_some_and(|(_, v)| v == "original"));
+                    assert!(keys.next().is_none());
+                }
+                prepare_idempotency_defaults(&mut target, &http::HeaderMap::new()).unwrap();
+                let empty = build_effective_outbound_headers(&target, vec![], &[], &[], &[]);
+                assert!(
+                    !empty
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_idempotency_key_preserves_utf8_and_rejects_unrepresentable_bytes() {
+        let mut headers = http::HeaderMap::new();
+        let raw = b"opaque-\xc3\xa9";
+        headers.insert(
+            "idempotency-key",
+            http::HeaderValue::from_bytes(raw).unwrap(),
+        );
+        normalize_idempotency_key(&mut headers).unwrap();
+        assert!(headers["idempotency-key"].is_sensitive());
+        assert!(collect_forward_headers(&headers)[0].1.as_bytes() == raw);
+        headers.insert(
+            "idempotency-key",
+            http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert!(matches!(
+            normalize_idempotency_key(&mut headers),
+            Err(AppError::ValidationError(_))
+        ));
     }
 
     #[test]

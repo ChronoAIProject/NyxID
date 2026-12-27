@@ -27,6 +27,7 @@ import { useGroupedDraftGuard } from "@/lib/grouped-drafts";
 import { CollaborationGuestControls } from "./collaboration-guest-controls";
 import { GuestHandoff } from "./guest-handoff";
 import { GuestReadiness } from "./guest-readiness";
+import { GuildAgentDialog } from "./guild-agent-dialog";
 import { ShareAgentDialog, SharedAgentMemory, SharedAgentProfile, SharedConsentCards } from "./shared-agent-controls";
 import { AgentSkills } from "./agent-skills";
 import { AgentConnections } from "./agent-connections";
@@ -134,6 +135,8 @@ import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { OwnModels } from "./own-models";
 import { ModelSelect } from "@/components/assistant/nyxbot-access-controls";
+import { reasoningOptions, effortLabel } from "./reasoning-options";
+import { ReasoningSelect } from "./reasoning-select";
 import { formatDateTime } from "@/lib/utils";
 import {
   ASSISTANT_AGENT_DISPLAY_NAME_MAX,
@@ -150,6 +153,10 @@ import {
   type AssistantGuestAccess,
   type AssistantAgentProfile,
 } from "@/schemas/assistant-nyxagent";
+import { HandOver } from "@/components/shared/handover-dialog";
+import { OwnershipTransferDialog } from "@/components/shared/ownership-transfer-dialog";
+import { useOutgoingTransfers, useOwnershipTransferAuthorization } from "@/hooks/use-ownership-transfers";
+import { MoreSentTransfers, SentTransfer } from "@/components/shared/ownership-transfer-actions";
 import { useAuthStore } from "@/stores/auth-store";
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -611,6 +618,9 @@ function AgentDetailsContent({
                           }
                         />
                         {!agent.share_role ? <ApprovalSummary agent={agent} /> : null}
+                        {!readOnly && agent.kind === "specialist" && !agent.share_role && agent.owner_kind !== "org" && (
+                          <SpecialistTransferAction key={agent.id} id={agent.id} name={agentTitle(agent)} />
+                        )}
                       </GroupedList>
                       {agent.share_role ? (
                         <SharedAgentProfile agent={agent} />
@@ -623,6 +633,8 @@ function AgentDetailsContent({
                         <OrgAgentMemberAccess orgId={agent.owner_id} agentId={agent.id} />
                       )}
                       <ShareAgentDialog agent={agent} />
+                      {!agent.share_role && (agent.owner_kind === "org" ? agent.kind === "specialist" && agent.can_govern : !readOnly) &&
+                        <GuildAgentDialog key={agent.id} agent={agent} />}
                       {!agent.share_role && agent.can_use !== false ? (
                         <AgentAutomations agentId={agent.id} />
                       ) : null}
@@ -768,6 +780,34 @@ function AgentDetailsContent({
 /** The access-mode select's value for "follow the workspace mode". */
 const INHERIT = "inherit";
 
+function SpecialistTransferAction({ id, name }: { readonly id: string; readonly name: string }) {
+  const actor = useAuthStore((state) => state.user?.id);
+  const authorization = useOwnershipTransferAuthorization("specialist", id, actor);
+  const [open, setOpen] = useState(false);
+  const outgoing = useOutgoingTransfers("specialist", id);
+  const offers = outgoing.data?.filter((offer) =>
+    offer.resource_kind === "specialist" && offer.resource_id === id,
+  );
+  if (!actor || (!authorization.data?.can_transfer && !offers?.length)) return null;
+  return (
+    <>
+      {offers?.map((transfer) => (
+        <GroupedRow key={transfer.invitation_id}>
+          <SentTransfer transfer={transfer} />
+        </GroupedRow>
+      ))}
+      <MoreSentTransfers query={outgoing} />
+      {authorization.data?.can_transfer && <GroupedRow asChild>
+        <button type="button" onClick={() => setOpen(true)}>{translateUi("Transfer")}</button>
+      </GroupedRow>}
+      {authorization.data?.can_transfer && <HandOver specialist={id} />}
+      {open && authorization.data?.can_transfer && <OwnershipTransferDialog kind="specialist"
+        resource={{ id, name, owner_user_id: actor, slug: null, platform: null }}
+        onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
 function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
   useUiTranslation();
   const modelPolicy = useFeature(FEATURE_FLAG.ASSISTANT_MODEL_POLICY);
@@ -795,11 +835,19 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
       persona: agent.persona ?? "",
       voice_instructions: agent.voice_instructions ?? "",
       model: agent.model ?? "",
+      reasoning_effort: agent.reasoning_effort ?? null,
     },
   });
   const [error, setError] = useState<string>();
   const { dirtyFields, errors } = form.formState;
   const currentValues = form.watch();
+  const reasoning = reasoningOptions(models.data?.find(row => row.id === currentValues.model), currentValues.reasoning_effort);
+  function selectProfile(model: string) {
+    form.setValue("model", model);
+    if (currentValues.reasoning_effort && !models.data?.find(row => row.id === model)?.supported_reasoning_efforts?.includes(currentValues.reasoning_effort)) {
+      form.setValue("reasoning_effort", null);
+    }
+  }
   const liveErrors: Partial<Record<keyof typeof currentValues, string>> = {};
   if (Object.values(dirtyFields).some(Boolean)) {
     const parsed = profileSchema.safeParse(currentValues);
@@ -827,6 +875,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
         ...(dirty.persona ? { persona: values.persona } : {}),
         ...(dirty.voice_instructions ? { voice_instructions: values.voice_instructions } : {}),
         ...(dirty.model ? { model: values.model } : {}),
+        ...(dirty.reasoning_effort ? { reasoning_effort: values.reasoning_effort } : {}),
       });
       form.reset(values, { keepDirtyValues: false });
     } catch (cause) {
@@ -920,11 +969,11 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                         agentId={agent.id}
                         value={field.value}
                         disabled={readOnly}
-                        onChange={field.onChange}
+                        onChange={selectProfile}
                       />
                       {models.ownProviders && !readOnly && <>
                         <Button type="button" variant="ghost" onClick={() => setOwnOpen(true)}>{translateUi("Use your own key")}</Button>
-                        <OwnModels providers={models.ownProviders} open={ownOpen} onClose={() => setOwnOpen(false)} onPick={field.onChange} />
+                        <OwnModels providers={models.ownProviders} open={ownOpen} onClose={() => setOwnOpen(false)} onPick={selectProfile} />
                       </>}
                       <FormDescription className="basis-full type-secondary text-text-tertiary">{translateUi("Used by this agent's new threads. Each thread can switch from its composer.")}</FormDescription>
                       <FormMessage role="alert" className="basis-full text-13" />
@@ -932,6 +981,17 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
                   </GroupedRow>
                 )}
               />
+            )}
+            {advancedControls && reasoning && (
+              <FormField control={form.control} name="reasoning_effort" render={({ field }) => (
+                <GroupedRow asChild className="grouped-field">
+                  <FormItem>
+                    <FormLabel data-label-size="assistant" className="!text-foreground">{translateUi("Reasoning")}</FormLabel>
+                    <ReasoningSelect grouped reasoning={reasoning} onChange={field.onChange}
+                      disabled={readOnly || models.isError || update.isPending} />
+                  </FormItem>
+                </GroupedRow>
+              )} />
             )}
             <FormField
               control={form.control}
@@ -1020,7 +1080,7 @@ function ProfileForm({ agent }: { readonly agent: AssistantAgent }) {
           {deviceVoice && navigate ? <GroupedList><GroupedDisclosure onClick={() => void navigate("device-voice")}>{translateUi("Set up optional Device voice")}</GroupedDisclosure></GroupedList> : null}
           {readOnly ? null : (
             <GroupedFormActions
-          changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "name", label: translateUi("Name") }, { key: "display_name", label: translateUi("Display name") }, { key: "description", label: translateUi("Instructions") }, { key: "persona", label: translateUi("Tone and style") }, { key: "voice_instructions", label: translateUi("Call instructions") }, { key: "model", label: translateUi("Model"), format: (value) => models.data?.find((model) => model.id === value) ? modelDisplayName(models.data.find((model) => model.id === value)!) : value ? String(value) : translateUi("Default model") }])}
+          changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [{ key: "name", label: translateUi("Name") }, { key: "display_name", label: translateUi("Display name") }, { key: "description", label: translateUi("Instructions") }, { key: "persona", label: translateUi("Tone and style") }, { key: "voice_instructions", label: translateUi("Call instructions") }, { key: "model", label: translateUi("Model"), format: (value) => models.data?.find((model) => model.id === value) ? modelDisplayName(models.data.find((model) => model.id === value)!) : value ? String(value) : translateUi("Default model") }, { key: "reasoning_effort", label: translateUi("Reasoning"), format: (value) => value ? effortLabel(String(value)) : translateUi("Use model default") }])}
               label={translateUi("profile")}
               dirty={form.formState.isDirty}
               pending={update.isPending}

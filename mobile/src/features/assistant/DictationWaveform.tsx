@@ -1,14 +1,47 @@
 import { useEffect, useRef, useState } from "react";
-import { StyleSheet, View } from "react-native";
+import { StyleSheet, View, type ViewStyle } from "react-native";
+import Animated, {
+  type SharedValue,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from "react-native-reanimated";
 import { useReducedMotion } from "../../lib/accessibility/useReducedMotion";
 import { useTheme } from "../../theme/ThemeContext";
 
 export type LevelSubscription = (
   listener: (level: number) => void,
 ) => () => void;
+
+function WaveformBar({
+  levels,
+  age,
+  height,
+  minimumHeight,
+  style,
+}: {
+  levels: SharedValue<number[]>;
+  age: number;
+  height: number;
+  minimumHeight: number;
+  style: ViewStyle;
+}) {
+  const animatedStyle = useAnimatedStyle(() => {
+    const level = levels.value[age];
+    if (level === undefined) return { height: minimumHeight };
+    return {
+      height: withTiming(minimumHeight + level * (height - minimumHeight), {
+        duration: 75,
+      }),
+    };
+  });
+  return <Animated.View style={[style, animatedStyle]} />;
+}
+
 /** Shared native level line: newest sample trails, silence is a row of dots. */
 export function DictationWaveform({
   subscribe,
+  active = true,
   height = 22,
   barWidth = 2,
   barGap = 3,
@@ -16,6 +49,7 @@ export function DictationWaveform({
   color,
 }: {
   subscribe: LevelSubscription;
+  active?: boolean;
   height?: number;
   barWidth?: number;
   barGap?: number;
@@ -26,26 +60,30 @@ export function DictationWaveform({
   const { colors } = useTheme();
   const reducedMotion = useReducedMotion();
   const [width, setWidth] = useState(0);
-  const [levels, setLevels] = useState<number[]>([]);
+  const levels = useSharedValue<number[]>([]);
   const count = Math.max(0, Math.floor((width + barGap) / (barWidth + barGap)));
   const capacity = useRef(count);
   capacity.current = count;
   useEffect(() => {
-    setLevels([]);
-    if (reducedMotion) return;
-    return subscribe((level) =>
-      setLevels((previous) =>
-        [...previous, Math.max(0, Math.min(1, level))].slice(
-          -Math.max(1, capacity.current),
-        ),
-      ),
-    );
-  }, [subscribe, reducedMotion]);
-  const samples = reducedMotion ? [] : levels;
-  const bars = [
-    ...Array<number>(Math.max(0, count - samples.length)).fill(0),
-    ...samples.slice(-count),
-  ];
+    if (!active || reducedMotion) return;
+    let history: number[] = [];
+    const unsubscribe = subscribe((level) => {
+      history = [Math.max(0, Math.min(1, level)), ...history].slice(
+        0,
+        Math.max(1, capacity.current),
+      );
+      levels.value = history;
+    });
+    return () => {
+      unsubscribe();
+      levels.value = [];
+    };
+  }, [subscribe, active, reducedMotion, levels]);
+  const barStyle = {
+    width: barWidth,
+    borderRadius: barWidth / 2,
+    backgroundColor: color ?? colors.textSecondary,
+  };
   return (
     <View
       testID="dictation-waveform"
@@ -54,18 +92,14 @@ export function DictationWaveform({
       onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
       style={[styles.wave, { height, gap: barGap }]}
     >
-      {bars.map((level, index) => (
-        <View
-          key={index}
-          style={[
-            styles.bar,
-            {
-              width: barWidth,
-              borderRadius: barWidth / 2,
-              height: minimumHeight + level * (height - minimumHeight),
-              backgroundColor: color ?? colors.textSecondary,
-            },
-          ]}
+      {Array.from({ length: count }, (_, index) => (
+        <WaveformBar
+          key={count - index}
+          age={count - index - 1}
+          levels={levels}
+          height={height}
+          minimumHeight={minimumHeight}
+          style={barStyle}
         />
       ))}
     </View>
@@ -79,5 +113,4 @@ const styles = StyleSheet.create({
     justifyContent: "flex-end",
     overflow: "hidden",
   },
-  bar: { width: 2, borderRadius: 1 },
 });

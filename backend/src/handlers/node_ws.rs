@@ -981,6 +981,9 @@ async fn handle_node_connection(
                     .await
                     {
                         Ok((node, raw_auth_token, raw_signing_secret)) => {
+                            state.jobs.requests.record_milestone(
+                                crate::services::job_health::product::Milestone::NodeRegistered,
+                            );
                             let ok_msg = serde_json::json!({
                                 "type": "register_ok",
                                 "node_id": &node.id,
@@ -1389,8 +1392,8 @@ async fn handle_node_connection(
     // TODO(telemetry): see TELEMETRY.md §6.5 degraded emissions -- profile unknown server-side
     {
         let ctx = TelemetryContext::default();
-        emit_event(
-            state.telemetry.as_deref(),
+        crate::telemetry::observe_and_emit(
+            &state,
             &owner_user_id,
             None,
             &ctx,
@@ -2031,6 +2034,28 @@ async fn run_node_writer<S>(
     }
 }
 
+/// Project only heartbeat evidence. Any missing, unreadable or stale row
+/// goes through the single-node check before a disconnect.
+async fn heartbeat_page(
+    db: &mongodb::Database,
+    page: &[(String, String)],
+) -> mongodb::error::Result<std::collections::HashMap<String, Option<bson::DateTime>>> {
+    use futures::TryStreamExt;
+    #[derive(Deserialize)]
+    struct Heartbeat {
+        _id: String,
+        last_heartbeat_at: Option<bson::DateTime>,
+    }
+    let ids: Vec<_> = page.iter().map(|(id, _)| id).collect();
+    db.collection::<Heartbeat>(crate::models::node::COLLECTION_NAME)
+        .find(bson::doc! {"_id":{"$in":ids},"is_active":true})
+        .projection(bson::doc! {"_id":1,"last_heartbeat_at":1})
+        .await?
+        .map_ok(|row| (row._id, row.last_heartbeat_at))
+        .try_collect()
+        .await
+}
+
 /// Heartbeat sweep: check timeouts first, then send pings to surviving nodes.
 /// Called periodically from the background task in main.rs.
 ///
@@ -2045,16 +2070,58 @@ pub async fn node_ws_manager_heartbeat_sweep(
 ) {
     let node_connections = ws_manager.connected_nodes();
 
-    for (node_id, connection_id) in &node_connections {
-        let fence = crate::services::node_owner_service::NodeOwnerFence {
-            node_id: node_id.clone(),
-            instance_name: identity.instance_name.clone(),
-            generation_id: identity.generation_id.clone(),
-            connection_id: connection_id.clone(),
-        };
-        // 1. Check if the previous heartbeat was answered in time.
-        //    Skip for nodes with no last_heartbeat_at (newly connected).
-        let timed_out = match node_service::get_node_by_id(db, node_id).await {
+    for page in node_connections.chunks(100) {
+        let heartbeats = heartbeat_page(db, page).await.unwrap_or_else(|_| {
+            tracing::warn!("Heartbeat page selection failed, checking nodes individually");
+            Default::default()
+        });
+        for (node_id, connection_id) in page {
+            let current = heartbeats.get(node_id).is_some_and(|last| {
+                last.is_none_or(|at| {
+                    chrono::Utc::now()
+                        .signed_duration_since(at.to_chrono())
+                        .num_seconds()
+                        <= timeout_secs as i64
+                })
+            });
+            heartbeat_connection(
+                db,
+                ws_manager,
+                identity,
+                timeout_secs,
+                node_id,
+                connection_id,
+                current,
+            )
+            .await;
+        }
+    }
+    if let Err(error) =
+        crate::services::node_owner_service::clear_expired(db, chrono::Utc::now()).await
+    {
+        tracing::warn!(%error, "Failed to clear expired node owner records");
+    }
+}
+
+async fn heartbeat_connection(
+    db: &mongodb::Database,
+    ws_manager: &Arc<NodeWsManager>,
+    identity: &crate::services::node_owner_service::ReplicaIdentity,
+    timeout_secs: u64,
+    node_id: &str,
+    connection_id: &str,
+    current: bool,
+) {
+    let fence = crate::services::node_owner_service::NodeOwnerFence {
+        node_id: node_id.to_owned(),
+        instance_name: identity.instance_name.clone(),
+        generation_id: identity.generation_id.clone(),
+        connection_id: connection_id.to_owned(),
+    };
+    // 1. Check if the previous heartbeat was answered in time.
+    //    Skip for nodes with no last_heartbeat_at (newly connected).
+    let timed_out = !current
+        && match node_service::get_node_by_id(db, node_id).await {
             Ok(Some(node)) => {
                 if let Some(last_hb) = node.last_heartbeat_at {
                     let elapsed = chrono::Utc::now()
@@ -2108,27 +2175,20 @@ pub async fn node_ws_manager_heartbeat_sweep(
             }
         };
 
-        if timed_out {
-            continue;
-        }
-
-        // 2. Send the next heartbeat ping (node will respond with pong,
-        //    which updates last_heartbeat_at before the next sweep).
-        if let Err(e) = ws_manager.send_heartbeat_ping(node_id) {
-            tracing::debug!(node_id = %node_id, error = %e, "Failed to send heartbeat ping");
-            ws_manager
-                .disconnect_connection_if(node_id, connection_id, 4004, "heartbeat ping failed")
-                .await;
-            if let Err(e) = crate::services::node_owner_service::release(db, &fence).await {
-                tracing::warn!(node_id = %node_id, error = %e, "Failed to set node offline after ping failure");
-            }
-        }
+    if timed_out {
+        return;
     }
 
-    if let Err(error) =
-        crate::services::node_owner_service::clear_expired(db, chrono::Utc::now()).await
-    {
-        tracing::warn!(%error, "Failed to clear expired node owner records");
+    // 2. Send the next heartbeat ping (node will respond with pong,
+    //    which updates last_heartbeat_at before the next sweep).
+    if let Err(e) = ws_manager.send_heartbeat_ping(node_id) {
+        tracing::debug!(node_id = %node_id, error = %e, "Failed to send heartbeat ping");
+        ws_manager
+            .disconnect_connection_if(node_id, connection_id, 4004, "heartbeat ping failed")
+            .await;
+        if let Err(e) = crate::services::node_owner_service::release(db, &fence).await {
+            tracing::warn!(node_id = %node_id, error = %e, "Failed to set node offline after ping failure");
+        }
     }
 }
 
@@ -2352,6 +2412,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgraded_node_socket_records_registration_and_connection_without_product_consent() {
+        use crate::services::job_health::product::Milestone;
+        use futures::{SinkExt, StreamExt};
+        let db = test_db("node_socket_milestones").await;
+        let owner = uuid::Uuid::new_v4().to_string();
+        db.collection::<crate::models::user::User>("users")
+            .insert_one(crate::test_utils::test_user(
+                &owner,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        let (_, token, _) = crate::services::node_service::create_registration_token(
+            &db,
+            &owner,
+            "metrics-fixture",
+            2,
+            120,
+        )
+        .await
+        .unwrap();
+        let state = test_app_state(db);
+        assert!(state.telemetry.is_none());
+        let (url, server) = start_node_ws_test_server(state.clone()).await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({"type":"register","token":token})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let ack = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ack: Value = serde_json::from_str(ack.to_text().unwrap()).unwrap();
+        assert_eq!(ack["type"], "register_ok");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state
+                .jobs
+                .requests
+                .milestone_count(Milestone::NodeConnected)
+                == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("upgrade callback must observe the successful node connection");
+        assert_eq!(
+            state
+                .jobs
+                .requests
+                .milestone_count(Milestone::NodeRegistered),
+            1
+        );
+        assert_eq!(
+            state
+                .jobs
+                .requests
+                .milestone_count(Milestone::NodeConnected),
+            1
+        );
+        socket.close(None).await.unwrap();
+        wait_for_socket_count(&state.node_ws_manager, 0).await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
     #[ignore = "requires NYXID_PREVIOUS_NODE_CLI pointing to a previous release binary"]
     async fn destination_binding_previous_release_node_exchanges_a_signed_request() {
         use crate::services::billing::{
@@ -2367,7 +2501,7 @@ mod tests {
         let executable = std::env::var_os("NYXID_PREVIOUS_NODE_CLI").expect("previous release CLI");
         let owner = uuid::Uuid::new_v4().to_string();
         let token = uuid::Uuid::new_v4().to_string();
-        let signing_key = rand::random::<[u8; 32]>();
+        let signing_key = crate::crypto::random_bytes::<32>();
         let db = test_db("node_previous_release").await;
         let node = test_node(&owner, "previous-release", &token);
         insert_user_and_node(&db, &owner, &node).await;

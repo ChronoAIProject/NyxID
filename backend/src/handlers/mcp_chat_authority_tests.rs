@@ -16,6 +16,10 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[path = "mcp_everyday_tests.rs"]
+mod everyday_tools;
+#[path = "mcp_github_tests.rs"]
+mod github;
 #[path = "mcp_retry_defensive_tests.rs"]
 mod retry_defensive;
 #[path = "mcp_skill_runtime_chain_tests.rs"]
@@ -590,8 +594,16 @@ async fn chat_mcp_native_account_and_action_refusals_are_tool_results() {
         false,
     )
     .await;
-    assert!(list["total"].as_u64().unwrap() >= 1);
+    // This fixture has only managed conversation keys until the owner creates one.
+    assert_eq!(list["total"], 0);
     let target = ordinary_key(&f).await;
+    let list = result(
+        call(&f, &auth, "nyxid__list_agent_keys", json!({})).await,
+        false,
+    )
+    .await;
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["items"][0]["id"], target);
     // Subagents cannot change or delete account resources at all.
     let refused = result(
         call(
@@ -3556,7 +3568,9 @@ async fn assistant_skills_card_is_one_use_and_cannot_be_bypassed() {
     .await
     .unwrap();
     let auth = authenticate_id(&f, &f.nyxbot_thread).await;
-    let args = json!({"agent":f.chat.agent_id,"selection":{"expected_revision":0,"skills":[pin]}});
+    let mut args =
+        json!({"agent":f.chat.agent_id,"selection":{"expected_revision":0,"skills":[pin]}});
+    args["selection"]["skills"][0]["preload"] = json!(["SKILL.md"]);
     let card = result(
         call(&f, &auth, "nyxid__set_agent_skills", args.clone()).await,
         true,
@@ -3564,6 +3578,12 @@ async fn assistant_skills_card_is_one_use_and_cannot_be_bypassed() {
     .await;
     assert_eq!(card["kind"], "action");
     assert_eq!(card["decider"], "user");
+    assert!(card["summary"].as_str().unwrap().contains("SKILL.md"));
+    let cards = acks::history(&f.state.db, &f.owner, &f.nyxbot_thread)
+        .await
+        .unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].confirmation.as_ref().unwrap().risk, "sensitive");
     let ack = card["acknowledgement_id"].as_str().unwrap();
     acks::decide(&f.state.db, &f.owner, &f.nyxbot_thread, ack, true)
         .await
@@ -3578,18 +3598,49 @@ async fn assistant_skills_card_is_one_use_and_cannot_be_bypassed() {
     )
     .await;
     assert_eq!(invalid["error"], "acknowledgement_invalid");
+    let mut other_files = confirmed.clone();
+    other_files["selection"]["skills"][0]["preload"] = json!([]);
+    let invalid = result(
+        call(&f, &auth, "nyxid__set_agent_skills", other_files).await,
+        true,
+    )
+    .await;
+    assert_eq!(invalid["error"], "acknowledgement_invalid");
     let applied = result(
         call(&f, &auth, "nyxid__set_agent_skills", confirmed.clone()).await,
         false,
     )
     .await;
     assert_eq!(applied["revision"], 1);
+    assert_eq!(
+        applied["metadata"][&id]["preload_paths"],
+        json!(["SKILL.md"])
+    );
     let replay = result(
         call(&f, &auth, "nyxid__set_agent_skills", confirmed).await,
         true,
     )
     .await;
     assert!(replay.get("error").is_some());
+    for query in [
+        json!({"agent":f.chat.agent_id}),
+        json!({"agent":f.chat.agent_id, "skill_id":id}),
+    ] {
+        let targeted = query.get("skill_id").is_some();
+        let saved = result(
+            call(&f, &auth, "nyxid__get_agent_skills", query).await,
+            false,
+        )
+        .await;
+        assert_eq!(saved["preload_bytes"], b"Pinned guidance only".len());
+        assert_eq!(saved["preload_limit_bytes"], 65536);
+        let paths = if targeted {
+            &saved["preload"]
+        } else {
+            &saved["preload"][&id]
+        };
+        assert_eq!(*paths, json!(["SKILL.md"]));
+    }
     let specialist = authenticate(&f).await;
     let read = result(
         call(&f, &specialist, "nyxid__skill_read", json!({"skill":id})).await,
@@ -8041,6 +8092,291 @@ async fn credential_free_chat_connect_is_idempotent_without_unified_rows() {
         0
     );
     f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn assistant_connect_keeps_issued_links_on_stop_and_cancels_late_issuance() {
+    use crate::models::{assistant_conversation, assistant_message, connect_link};
+    use crate::services::{
+        assistant_connection_service, assistant_nyxagent as engine, connect_link_service as links,
+    };
+
+    let f = orchestrator_fixture("assistant_connect_stop").await;
+    let db = &f.state.db;
+    let catalog = public_connect_catalog(&f, "github-test").await;
+    let auth = authenticate(&f).await;
+    let chat = auth.chat.as_ref().unwrap();
+    let key = f.state.cli_pairing_hmac_key.as_slice();
+    let issue = || {
+        assistant_connection_service::hosted(
+            db,
+            chat,
+            &catalog,
+            &f.state.config.frontend_url,
+            false,
+            None,
+            None,
+            &[],
+            key,
+        )
+    };
+    let issued = issue().await.unwrap();
+    let id = issued["connect_link_id"].as_str().unwrap();
+    db.collection::<bson::Document>(assistant_conversation::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &f.row.id},
+            doc! {"$set": {"active_turn.stop_requested": true}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        issue().await,
+        Err(crate::errors::AppError::AssistantTurnRequired)
+    ));
+    let late = db
+        .collection::<connect_link::ConnectLink>(connect_link::COLLECTION_NAME)
+        .find_one(doc! {"_id": {"$ne": id}, "user_id": &f.owner})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(late.status, connect_link::ConnectLinkStatus::Cancelled);
+    let turn_id = f.row.active_turn.as_ref().unwrap().turn_id.clone();
+    assert!(
+        engine::force_stop(db, &f.owner, &f.row.id, &turn_id)
+            .await
+            .unwrap()
+    );
+    let saved = db
+        .collection::<assistant_message::AssistantMessage>(assistant_message::COLLECTION_NAME)
+        .find_one(doc! {"conversation_id": &f.row.id, "turn_id": &turn_id, "role": "assistant"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.error_code.as_deref(), Some("cancelled"));
+    let recorded = saved.turn_metadata.unwrap().connect_links;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].id, id);
+    let token = links::resolve_chat_reference(db, &f.owner, &links::chat_reference(id), key)
+        .await
+        .unwrap();
+    assert_eq!(
+        links::preview(db, &token).await.unwrap().link.status,
+        connect_link::ConnectLinkStatus::Pending
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn assistant_connect_references_survive_failed_turn_and_complete_independently() {
+    use crate::handlers::connect_links as hosted;
+    use crate::services::{
+        assistant_nyxagent as engine, connect_link_service as links, token_service,
+    };
+    use axum::{
+        body::Body,
+        extract::{ConnectInfo, State},
+        http::Request,
+        routing::post,
+    };
+    use tower::ServiceExt;
+    let f = orchestrator_fixture("assistant_connect_reference").await;
+    let db = &f.state.db;
+    let key = f.state.cli_pairing_hmac_key.as_slice();
+    for slug in ["github-test", "notion-test"] {
+        public_connect_catalog(&f, slug).await;
+    }
+    let auth = authenticate(&f).await;
+    let issue = async |slug: &str| {
+        let reply = result(
+            handle_meta_connect(
+                &f.state,
+                &auth,
+                None,
+                &json!({"service_slug":slug}),
+                None,
+                false,
+            )
+            .await,
+            false,
+        )
+        .await;
+        let id = reply["connect_link_id"].as_str().unwrap().to_owned();
+        let reference = links::chat_reference(&id);
+        assert!(reply["connect_url"].as_str().unwrap().ends_with(&reference));
+        let token = links::resolve_chat_reference(db, &f.owner, &reference, key)
+            .await
+            .unwrap();
+        assert!(!reply.to_string().contains(&token));
+        assert_eq!(links::preview(db, &token).await.unwrap().link.id, id);
+        (id, reference)
+    };
+    let (first, old) = issue("github-test").await;
+    let (notion_id, notion) = issue("notion-test").await;
+    let (github_id, github) = issue("github-test").await;
+    assert_ne!(first, github_id);
+    let route = "/api/v1/connect-links/preview";
+    let router = Router::new()
+        .route(route, post(hosted::preview_connect_link))
+        .with_state(f.state.clone());
+    let preview = async |token: &str, header: Option<(&str, String)>, expected: u16| {
+        let mut req = Request::post(route).header("content-type", "application/json");
+        if let Some((name, value)) = header {
+            req = req.header(name, value);
+        }
+        let mut req = req
+            .body(Body::from(json!({"token":token}).to_string()))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:40123".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status().as_u16(), expected);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if expected == 404 {
+            assert_eq!(body["error"], "connect_link_not_found");
+        }
+        body
+    };
+    let cookie = async |owner: &str| {
+        let session = token_service::create_session(db, owner, None, None)
+            .await
+            .unwrap();
+        Some(("cookie", format!("nyx_session={}", session.session_token)))
+    };
+    let tokens = token_service::create_session_and_issue_tokens(
+        db,
+        &f.state.config,
+        &f.state.jwt_keys,
+        &f.owner,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let bearer = Some(("authorization", format!("Bearer {}", tokens.access_token)));
+    let owner = cookie(&f.owner).await;
+    assert_eq!(
+        preview(&github, owner.clone(), 200).await["service_slug"],
+        "github-test"
+    );
+    assert_eq!(
+        preview(&notion, bearer.clone(), 200).await["service_slug"],
+        "notion-test"
+    );
+    let foreign = uuid::Uuid::new_v4().to_string();
+    db.collection(crate::models::user::COLLECTION_NAME)
+        .insert_one(crate::test_utils::test_user(
+            &foreign,
+            crate::models::user::UserType::Person,
+        ))
+        .await
+        .unwrap();
+    let delegated = crate::crypto::jwt::generate_delegated_access_token(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &f.owner.parse().unwrap(),
+        "account:read",
+        "test",
+        60,
+        None,
+    )
+    .unwrap();
+    let api_key =
+        credentials::load_for_conversation(db, &f.state.encryption_keys, &f.owner, &f.row.id)
+            .await
+            .unwrap()
+            .unwrap();
+    for denied in [
+        None,
+        cookie(&foreign).await,
+        Some(("x-api-key", api_key.raw_key.to_string())),
+        Some(("authorization", format!("Bearer {delegated}"))),
+    ] {
+        preview(&github, denied, 404).await;
+    }
+    preview(
+        &links::chat_reference(&uuid::Uuid::new_v4().to_string()),
+        owner.clone(),
+        404,
+    )
+    .await;
+    let legacy = links::create(
+        db,
+        links::CreateInput {
+            user_id: f.owner.clone(),
+            service_slug: "github-test".into(),
+            assistant_intent_locked: false,
+            scopes: vec![],
+            use_platform_key: None,
+            label: None,
+            requested_by: None,
+            callback_url: None,
+            ttl_secs: None,
+            oauth_client_id: None,
+            endpoint_url: None,
+        },
+    )
+    .await
+    .unwrap();
+    preview(&legacy.raw_token, None, 200).await;
+    preview(&links::chat_reference(&legacy.link.id), owner.clone(), 404).await;
+    let message_id = uuid::Uuid::new_v4().to_string();
+    engine::finish_turn(
+        db,
+        &f.row,
+        &f.row.credential_api_key_id,
+        &message_id,
+        &engine::TurnResult {
+            text: "Partial reply".into(),
+            session_id: None,
+            response_id: None,
+            error: Some(engine::TurnError::new("turn_failed")),
+        },
+    )
+    .await
+    .unwrap();
+    let saved = db
+        .collection::<crate::models::assistant_message::AssistantMessage>(
+            crate::models::assistant_message::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id":message_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.status, "failed");
+    let recorded = saved.turn_metadata.unwrap().connect_links;
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[2].id, github_id);
+    preview(&old, owner.clone(), 200).await;
+    for (id, reference) in [(github_id, github), (notion_id, notion)] {
+        preview(&reference, bearer.clone(), 200).await;
+        let (_, Json(done)) = Box::pin(hosted::complete_connect_link(
+            State(f.state.clone()),
+            crate::test_utils::test_auth_user(&f.owner),
+            ConnectInfo("127.0.0.1:40321".parse().unwrap()),
+            HeaderMap::new(),
+            Json(hosted::CompleteConnectLinkRequest {
+                token: reference,
+                credential: Some("test-secret".into()),
+                name: None,
+                use_platform_key: None,
+                endpoint_url: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
+                device_state: None,
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(done.id, id);
+        assert_eq!(done.status, "completed");
+    }
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]

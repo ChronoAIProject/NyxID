@@ -198,7 +198,7 @@ pub async fn report(db: &Database, q: Query, now: DateTime<Utc>) -> AppResult<Re
     }).await.map_err(|_| AppError::AdminUsageQueryTimeout)?
 }
 
-async fn retry_snapshot_read<T, F, Fut>(mut read: F) -> AppResult<T>
+pub(super) async fn retry_snapshot_read<T, F, Fut>(mut read: F) -> AppResult<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = mongodb::error::Result<T>>,

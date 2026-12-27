@@ -1559,8 +1559,8 @@ pub async fn create_key(
     } else {
         "scoped"
     };
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         &auth_user.user_id.to_string(),
         auth_user.api_key_id.as_deref(),
         &tele,
@@ -1691,8 +1691,8 @@ pub async fn delete_key(
     key_service::delete_api_key(&state.db, &user_id_str, &key_id).await?;
 
     // Telemetry: api_key.deleted.
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         &actor,
         auth_user.api_key_id.as_deref(),
         &tele,

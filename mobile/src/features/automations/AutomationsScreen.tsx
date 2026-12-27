@@ -48,13 +48,13 @@ import { DynamicTypeText as Text } from "../../components/DynamicTypeText";
 import { Notice } from "../../components/workspace/WorkspaceUI";
 import { agentsApi } from "../../lib/api/agentsApi";
 import { automationsApi } from "../../lib/api/automationsApi";
+import { ApiError } from "../../lib/api/ApiError";
 import type { AssistantAgent } from "../agents/agentContracts";
 import { radius, spacing, typeScale, fonts } from "../../theme/designTokens";
 import { useTheme } from "../../theme/ThemeContext";
 import type { ThemeColors } from "../../theme/mobileTheme";
 import type {
   Automation,
-  AutomationRun,
   AutomationRunsCursor,
 } from "./automationContracts";
 import { deviceTimezone, formatAutomationTime } from "./automationTime";
@@ -1190,33 +1190,45 @@ export function AutomationRunDetailScreen({
   const runtime = useAutomationRuntime();
   const zone = useAutomationZone(runtime.active);
   const actions = useAutomationAction(runtime, navigation.isFocused);
-  // Shares the run history cache, so the run opens without another request.
-  const history = useAutomationRuns(route.params.id, runtime.active);
-  const run: AutomationRun | undefined = uniqueAutomationRuns(
-    history.data?.pages ?? [],
-  ).find((item) => item.id === route.params.runId);
-  if (!run)
+  const { id, runId } = route.params;
+  const detail = useQuery({
+    queryKey: [...AUTOMATIONS, id, "run", runId],
+    queryFn: ({ signal }) => automationsApi.runDetail(id, runId, signal),
+    enabled: runtime.active,
+    retry: false,
+    refetchInterval: (query) => {
+      const outcome = query.state.data?.outcome;
+      return runtime.active && !query.state.error &&
+        (outcome === "started" || outcome === "waiting" || outcome === "pending")
+        ? 5000
+        : false;
+    },
+  });
+  const run = detail.data;
+  const unavailable = detail.error instanceof ApiError &&
+    (detail.error.statusCode === 403 || detail.error.statusCode === 404);
+  if (!run || unavailable)
     return (
       <SettingsPage>
-        {history.isPending ? (
+        {detail.isPending ? (
           <AutomationLoading />
-        ) : history.error ? (
+        ) : detail.error && !unavailable ? (
           <AutomationRetry
-            error={history.error}
+            error={detail.error}
             label={translateApp("Retry run")}
-            onRetry={() => void history.refetch()}
+            onRetry={() => void detail.refetch()}
           />
         ) : (
           <Notice
             message={translateApp(
-              "This run is no longer in the recent run history.",
+              "This run is unavailable.",
             )}
           />
         )}
       </SettingsPage>
     );
   const duration = automationRunDuration(run);
-  const reason = automationReason(run.reason);
+  const reason = automationReason(run.reason ?? run.failure_reason?.code);
   return (
     <SettingsPage>
       <AutomationActionFeedback feedback={actions.feedback} />
@@ -1229,7 +1241,7 @@ export function AutomationRunDetailScreen({
               !runtime.active ||
               !runtime.online ||
               actions.busy ||
-              !!history.error
+              !!detail.error
             }
             onPress={() =>
               actions.confirm(

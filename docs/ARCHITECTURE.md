@@ -415,12 +415,13 @@ frontend/src/
 ### SDK Packages (Top-Level)
 
 ```
-sdk/oauth-core/   npm package @nyxid/oauth-core
-sdk/oauth-react/  npm package @nyxid/oauth-react
+sdk/oauth-core/   npm package @nyxids/oauth-core
+sdk/oauth-react/  npm package @nyxids/oauth-react
 ```
 
 - `oauth-core`: protocol and PKCE logic, callback exchange, token/session helpers.
-- `oauth-react`: React provider/context/hooks built on top of `@nyxid/oauth-core`.
+- `oauth-react`: React provider/context/hooks built on top of `@nyxids/oauth-core`.
+- [`crates/nyxid-client`](RUST_CLIENT.md): sign-in and caller checks for Rust servers that connect to NyxID. It has its own Cargo workspace and lock file.
 
 ---
 
@@ -1524,7 +1525,7 @@ At startup, `provider_service::seed_default_llm_services()` idempotently creates
 | Provider Slug | Service Slug | Base URL | Auth Method |
 |---------------|-------------|----------|-------------|
 | `openai` | `llm-openai` | `https://api.openai.com/v1` | Bearer |
-| `openai-codex` | `llm-openai-codex` | `https://api.openai.com/v1` | Bearer |
+| `openai-codex` | `llm-openai-codex` | `https://chatgpt.com/backend-api/codex` | Device OAuth bearer |
 | `anthropic` | `llm-anthropic` | `https://api.anthropic.com/v1` | Header (`x-api-key`) |
 | `google-ai` | `llm-google-ai` | `https://generativelanguage.googleapis.com/v1beta` | Header (`x-goog-api-key`) |
 | `mistral` | `llm-mistral` | `https://api.mistral.ai/v1` | Bearer |
@@ -1560,13 +1561,36 @@ Anthropic API (https://api.anthropic.com/v1/messages)
 
 ### Translation Layer
 
+The gateway prepares the protocol request separately for each entry point.
+The model-routed gateway preserves the original bytes for passthrough models.
+The provider-specific proxy forwards native requests, forcing
+`stream_options.include_usage` for streaming Chat Completions on OpenAI,
+DeepSeek and xAI. An explicit `true` preserves the input bytes. Both entries
+use the subscription transport for nonempty ChatGPT requests.
+
+The original caller input remains available for preflight and approval.
+Execution permissions use the prepared path, body and header policy. A scoped
+provider path rewrite can change which stream options apply on the wire.
+The handler retains authorization, billing, final dispatch checks and stream
+cancellation. The protocol selects the response translator for model-routed
+requests and preserves redirects.
+
 The gateway uses a `LlmTranslator` trait to handle format differences between providers:
 
 | Provider | Translator | Needs Translation | Gateway Base URL Override |
 |----------|-----------|-------------------|--------------------------|
-| OpenAI, OpenAI Codex, Mistral, Cohere | `PassthroughTranslator` | No | No |
+| OpenAI, Mistral, Cohere | `PassthroughTranslator` | No | No |
+| ChatGPT subscription | `ChatgptTranslator` | Yes | Yes (`/backend-api/codex`) |
 | Anthropic | `AnthropicTranslator` | Yes | No |
 | Google AI | `GoogleAiTranslator` | No | Yes (`/v1beta/openai`) |
+
+**ChatGPT subscription** sends Responses requests to `/responses` with
+`instructions`, `store: false`, `stream: true` and an SSE accept header.
+The server derives `ChatGPT-Account-Id` from the access token's
+`https://api.openai.com/auth` claim when present. This routing hint grants
+no authority. Personal turns use the selected connection's bearer and the
+ordinary proxy refresh lease. When the token endpoint omits `expires_in`,
+the access token's `exp` supplies the refresh deadline.
 
 **Anthropic translation** converts between OpenAI and Anthropic formats:
 - Request: extracts `system` messages, maps `stop` to `stop_sequences`, changes path `chat/completions` to `messages`, adds `anthropic-version` header
@@ -1616,6 +1640,7 @@ Which identity claims are included is controlled per-service:
 - `identity_include_user_id` -- includes `X-NyxID-User-Id`
 - `identity_include_email` -- includes `X-NyxID-User-Email` and `email` in JWT
 - `identity_include_name` -- includes `X-NyxID-User-Name` and `name` in JWT
+- `identity_include_principal` -- catalog-only opt-in to [signed caller information](SECURITY.md#principal-claims), default false
 
 ### Identity Assertion JWT
 
@@ -1623,7 +1648,9 @@ When `identity_propagation_mode` is `jwt` or `both`, NyxID generates a short-liv
 
 | Claim            | Type    | Description                                    |
 |------------------|---------|------------------------------------------------|
-| `sub`            | string  | User ID (UUID)                                 |
+| `sub`            | string  | User or service account subject |
+| `principal_kind` | string | Optional `person`, `agent` or `service_account` |
+| `api_key_id`, `owner_sub`, `org_id`, `agent_id` | string | [Optional agent identifiers and bindings](SECURITY.md#principal-claims) |
 | `iss`            | string  | NyxID JWT issuer                               |
 | `aud`            | string  | Service's `identity_jwt_audience` or `base_url`|
 | `exp`            | integer | Expiration (now + 60 seconds)                  |

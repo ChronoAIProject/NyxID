@@ -1,5 +1,6 @@
-// Run for a candidate that lacks billing:sandbox-raw-finance-v1. The release
-// controller holds the same exclusion boundary as raw financial activation.
+// Run for any candidate that lacks billing:sandbox-raw-finance-v2, including v1.
+// The release controller serializes preflight with raw financial activation
+// and keeps raw debit disabled throughout a clean downgrade.
 function present(collection, filter) {
   return db.getCollection(collection).aggregate([
     { $match: filter },

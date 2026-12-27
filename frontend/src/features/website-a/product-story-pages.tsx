@@ -93,8 +93,8 @@ export function SecurityStoryPage() {
 
 const agentCode = [
   `# Print the configuration for your MCP client\nnyxid mcp config --tool claude-code\nnyxid mcp config --tool cursor\nnyxid mcp config --tool codex\n\n# Run the printed command and sign in through your browser.`,
-  `# Use the slug of a service you connected\ncurl https://nyx-api.chrono-ai.fun/api/v1/proxy/s/llm-openai/models \\\n  -H "Authorization: Bearer $NYXID_API_KEY"`,
-  `# Choose a model available through your connected account\ncurl https://nyx-api.chrono-ai.fun/api/v1/llm/gateway/v1/chat/completions \\\n  -H "Authorization: Bearer $NYXID_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"YOUR_CONNECTED_MODEL","messages":[{"role":"user","content":"Summarise today’s bookings"}]}'`,
+  `# Use the slug of a service you connected\ncurl https://api.nyxid.ai/api/v1/proxy/s/llm-openai/models \\\n  -H "Authorization: Bearer $NYXID_API_KEY"`,
+  `# Choose a model available through your connected account\ncurl https://api.nyxid.ai/api/v1/llm/gateway/v1/chat/completions \\\n  -H "Authorization: Bearer $NYXID_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"YOUR_CONNECTED_MODEL","messages":[{"role":"user","content":"Summarise today’s bookings"}]}'`,
   `nyxid api-key create --name "booking-agent" --platform generic --scopes "proxy"\n\n# Use the key ID and service UUIDs returned by NyxID\nnyxid api-key update "$NYXID_KEY_ID" \\\n  --allowed-services "$CALENDAR_SERVICE_ID" \\\n  --allow-all-services false`,
 ];
 

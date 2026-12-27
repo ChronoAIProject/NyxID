@@ -12,15 +12,19 @@ Minimal demo app that uses `@nyxids/oauth-react` to authenticate against NyxID.
 ## Prerequisites
 
 1. Run NyxID backend (`http://localhost:3001` by default).
-2. Create a developer OAuth app in NyxID UI.
+2. In the NyxID UI, create a developer app and select **Public (PKCE)**.
 3. Add this callback URI to that app:
    - `http://localhost:4173/auth/callback`
 
 ## Setup
 
+Start at the NyxID repository root. npm links the local SDK packages, then
+the build creates their `dist/` entry points before compiling the demo.
+
 ```bash
 cd sdk
-npm install
+npm ci
+npm run build
 cp demo-react/.env.example demo-react/.env
 ```
 
@@ -34,9 +38,10 @@ VITE_NYXID_REDIRECT_URI=http://localhost:4173/auth/callback
 
 ## Run
 
+Start the demo from the same `sdk/` directory.
+
 ```bash
-cd sdk/demo-react
-npm run dev
+npm run dev -w @nyxids/oauth-react-demo
 ```
 
 Open `http://localhost:4173`.

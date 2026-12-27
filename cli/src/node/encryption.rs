@@ -1,10 +1,10 @@
 use std::io::Write;
 use std::path::Path;
 
-use aes_gcm::aead::{Aead, KeyInit, OsRng};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::Aes256Gcm;
+use aes_gcm::aead::{Aead, KeyInit};
 use base64::Engine;
-use rand::RngCore;
+use rand_core::{OsRng, RngCore};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::error::{Error, Result};
@@ -67,7 +67,7 @@ impl LocalEncryption {
 
         let mut nonce_bytes = [0u8; 12];
         OsRng.fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = (&nonce_bytes).into();
 
         let ciphertext = cipher
             .encrypt(nonce, plaintext.as_bytes())
@@ -87,20 +87,20 @@ impl LocalEncryption {
             .decode(encoded)
             .map_err(|e| Error::Encryption(format!("Invalid base64: {e}")))?;
 
-        if data.len() < 13 {
+        let Some((nonce, ciphertext)) = data
+            .split_first_chunk::<12>()
+            .filter(|(_, data)| !data.is_empty())
+        else {
             return Err(Error::Encryption(
                 "Ciphertext too short (must be at least 13 bytes)".to_string(),
             ));
-        }
-
-        let (nonce_bytes, ciphertext) = data.split_at(12);
-        let nonce = Nonce::from_slice(nonce_bytes);
+        };
 
         let cipher = Aes256Gcm::new_from_slice(&*self.key)
             .map_err(|e| Error::Encryption(format!("Failed to create cipher: {e}")))?;
 
         let plaintext = cipher
-            .decrypt(nonce, ciphertext)
+            .decrypt(nonce.into(), ciphertext)
             .map_err(|e| Error::Encryption(format!("Decryption failed: {e}")))?;
 
         String::from_utf8(plaintext)

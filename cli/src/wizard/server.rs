@@ -21,7 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
-use rand::RngCore;
+use rand_core::RngCore;
 use reqwest::Client as ReqwestClient;
 use rust_embed::RustEmbed;
 use serde_json::{Value, json};
@@ -607,7 +607,7 @@ struct ServerState {
 /// Mint a 32-byte random CSRF token, hex-encoded.
 fn mint_csrf() -> String {
     let mut buf = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand_core::OsRng.fill_bytes(&mut buf);
     hex::encode(buf)
 }
 
@@ -709,7 +709,7 @@ fn proxy_error_response(
 fn mint_nonce() -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     let mut buf = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand_core::OsRng.fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 

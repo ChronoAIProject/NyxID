@@ -200,11 +200,11 @@ fn is_scoped_key(allow_all_services: bool, allow_all_nodes: bool) -> bool {
 }
 
 pub(super) fn generate_scoped_api_key() -> (String, String, String) {
-    use rand::RngCore;
+    use rand::Rng;
     use sha2::{Digest, Sha256};
 
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::crypto::os_rng().fill_bytes(&mut bytes);
 
     let hex_encoded = hex::encode(bytes);
     let full_key = format!("{}{hex_encoded}", crate::crypto::token::AGENT_KEY_PREFIX);
@@ -303,6 +303,7 @@ pub async fn create_api_key_with_scope_authorization(
         scope_plan_digest,
         ApiKeyPurpose::General,
         false,
+        Default::default(),
         None,
     )
     .await
@@ -354,6 +355,7 @@ pub async fn create_api_key_with_scope_authorization_and_id(
         scope_plan_digest,
         ApiKeyPurpose::General,
         false,
+        Default::default(),
         None,
     )
     .await
@@ -402,6 +404,7 @@ pub async fn create_api_key_with_security_class(
         scope_plan_digest,
         purpose,
         scheduled_write_enabled,
+        Default::default(),
         None,
     )
     .await
@@ -439,6 +442,7 @@ pub async fn create_login_api_key(
         input.scope_plan_digest.as_deref(),
         ApiKeyPurpose::General,
         false,
+        Default::default(),
         Some(session),
     )
     .await
@@ -532,6 +536,7 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
     scope_plan_digest: Option<&str>,
     purpose: ApiKeyPurpose,
     scheduled_write_enabled: bool,
+    initial_scopes: crate::models::agent_operation_scope::OperationScopes,
     session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<CreatedApiKey> {
     require_ordinary_purpose(purpose)?;
@@ -663,7 +668,7 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         allowed_platform_service_ids: Vec::new(),
         assistant_group_id: None,
         assistant_agent_owner_id: None,
-        assistant_operation_scopes: Default::default(),
+        assistant_operation_scopes: initial_scopes,
         allowed_node_ids: node_ids.clone(),
         allow_all_services: all_svcs,
         allow_auto_connected_services: allow_auto_connected_services.unwrap_or(false),
@@ -1071,6 +1076,7 @@ pub async fn rotate_api_key_with_scope_authorization_and_id(
         scope_actor_user_id,
         predecessor_id,
         successor_id,
+        None,
         #[cfg(test)]
         None,
     )
@@ -1094,11 +1100,36 @@ pub(crate) async fn rotate_api_key_with_scope_authorization_and_id_with_collisio
         scope_actor_user_id,
         predecessor_id,
         successor_id,
+        None,
         Some(collision_hook),
     )
     .await
 }
 
+/// Recheck the exact version the owner reviewed inside each transaction attempt.
+pub(crate) async fn rotate_reserved_personal_key(
+    db: &mongodb::Database,
+    encryption_keys: &Arc<crate::crypto::aes::EncryptionKeys>,
+    owner: &str,
+    predecessor_id: &str,
+    successor_id: &str,
+    version: i64,
+) -> AppResult<ApiKeyRotationOutcome> {
+    rotate_api_key_with_scope_authorization_and_id_inner(
+        db,
+        encryption_keys,
+        owner,
+        Some(owner),
+        predecessor_id,
+        successor_id,
+        Some(version),
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 async fn rotate_api_key_with_scope_authorization_and_id_inner(
     db: &mongodb::Database,
     encryption_keys: &Arc<crate::crypto::aes::EncryptionKeys>,
@@ -1106,6 +1137,7 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
     scope_actor_user_id: Option<&str>,
     predecessor_id: &str,
     successor_id: &str,
+    reviewed_version: Option<i64>,
     #[cfg(test)] collision_hook: Option<key_mutations::TransactionCollisionHook>,
 ) -> AppResult<ApiKeyRotationOutcome> {
     let successor_id = Uuid::parse_str(successor_id)
@@ -1234,6 +1266,13 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                         existing_successor.id
                     )));
                 }
+                if reviewed_version.is_some_and(|expected| old_key.state_version != expected
+                    || old_key.purpose != ApiKeyPurpose::General
+                    || old_key.expires_at.is_some_and(|t| t <= Utc::now())
+                    || old_key.platform.as_deref() == Some(super::assistant_agent_credential_service::ASSISTANT_PLATFORM))
+                {
+                    return Err(AppError::Conflict("Key changed since review".into()));
+                }
                 if !old_key.is_active {
                     return Err(AppError::NotFound("API key not found".to_string()));
                 }
@@ -1310,17 +1349,11 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                     scheduled_write_enabled: old_key.scheduled_write_enabled,
                 };
 
-                let deactivated = key_mutations::update_one(
+                let deactivated = key_mutations::deactivate_predecessor(
                     &db,
-                    doc! {
-                        "_id": &old_key.id,
-                        "user_id": &user_id,
-                        "is_active": true,
-                    },
-                    doc! { "$set": { "is_active": false } },
-                    Some(&mut *session),
-                )
-                .await?;
+                    doc! {"_id":&old_key.id, "user_id":&user_id, "is_active":true},
+                    session,
+                ).await?;
                 if deactivated.matched_count != 1 {
                     return Err(AppError::Conflict(
                         "rotation predecessor changed concurrently".to_string(),
@@ -1403,6 +1436,7 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                             owner,
                             _,
                         ) | super::assistant_agent_credential_service::KeyAuthority::Shared(grants, scopes, owner)
+                        | super::assistant_agent_credential_service::KeyAuthority::OrgWorkspace(grants, scopes, owner)
                         | super::assistant_agent_credential_service::KeyAuthority::OrgChannelGuest(grants, scopes, owner) => {
                             successor.assistant_agent_owner_id = Some(owner.clone());
                             successor.assistant_operation_scopes = scopes.clone();

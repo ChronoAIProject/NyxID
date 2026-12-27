@@ -155,9 +155,13 @@ and hyphens, and have a 63-character limit. The namespace scope also permits
 colons after the first character and has a 128-character limit.
 
 Open **Actions → Publish Images → the main run → deploy-production** for
-progress. A push to `main` or **Run workflow** on `main` deploys once the
-CI gate and multi-architecture manifests succeed. Version tags only publish
-images. Production deploy jobs serialize. Each compares the live versions
+progress. A push to `main` or **Run workflow** on `main` deploys when the
+[CI gate and signed amd64 builds](ci/MAIN_GATE_REUSE.md) succeed and the
+production environment allows the job. Production runs on linux/amd64.
+Each PATCH pins the platform manifest as `main-<sha7>@sha256:<digest>`.
+The digest controls the pull even before the public tag exists. A missing
+or invalid pair stops rollout before authentication. Version tags only
+publish images. Production deploy jobs serialize. Each compares the live versions
 to the candidate before updating either app and checks the app again before
 its PATCH. A newer observed commit stops the run. A divergent or unknown
 commit fails it.
@@ -248,12 +252,13 @@ owner invocations for this owner after the fleet supports them. See
 | Secret `NYXID_DEPLOY_LARK_URL` | Optional HTTPS custom bot webhook for the deployment group. An empty or missing value disables group notices. It has no effect on check eligibility, acceptance or rollback. |
 | Variable `NYXID_ROLLBACK_PAIR` | Optional compatibility approval in the form `<previous full SHA>..<candidate full SHA>`. An empty or stale value permits checks and blocks automatic restoration. |
 
-When check credentials are configured and both apps need updating, the job
-resolves both published manifests and pins each PATCH to its digest. The
-passing `nyxbot-<env>-passed-<attempt>-<backend>-<frontend>` artifact name and
-JSON record the two digests actually applied. If registry lookup is
-unavailable, the usual SHA-tag rollout and check can proceed. Only a passing
-pair deployed by digest establishes a rollback target.
+Production pins every update, including partial retries and deployments
+without check credentials. Staging resolves both published manifests when
+check credentials are configured and both apps need updating. If staging
+cannot resolve the digests, its SHA-tag rollout and checks can proceed.
+Only a passing pair deployed together by digest supplies the two digests
+in the `nyxbot-<env>-passed-<attempt>-<backend>-<frontend>` artifact name
+and JSON.
 
 An always-run (`!cancelled()`) summarization step
 (`.github/scripts/deploy_acceptance.py summarize <env>`) evaluates the check
@@ -324,7 +329,14 @@ On NyxBot/channel probe failure the job requires the same predecessor SHA
 observed at **both** live version endpoints before rollout and immediately before
 their respective updates. It verifies commit ancestry, the exact compatibility
 approval and an unexpired passing check artifact from the latest run and
-attempt of that SHA's branch publish workflow. That run must have succeeded.
+attempt of that SHA's branch publish workflow. Staging requires a successful
+publish run. Production requires one successful `deploy-production` job and
+an unexpired `release-acceptance-production-pass-<attempt>` report alongside
+the passing digest pair. It checks both linux/amd64 manifests and verifies
+each signed subject against the main workflow, commit and run. A retry can
+reuse an image signed by an earlier attempt of that run. Missing, expired
+or ambiguous evidence blocks restoration. An arm64 or public manifest
+failure leaves a qualifying production pair eligible.
 Both live apps must still serve the failed candidate. Restoration uses the same
 deployer and the two recorded digests, updating the backend first and verifying
 both apps together when the frontend is ready. A changed live pair, missing
@@ -360,14 +372,16 @@ deploy.
 Coordinate the rollback with any active or queued Publish Images deploys.
 In the deployment platform, select the project and namespace identified by
 `apps_url` and `org_id` in the production environment's `NYXID_DEPLOY_TARGET`.
-Choose the seven-character SHA of a known-good, rollback-compatible `main`
-build. Update the backend and frontend apps and services named in the
+Choose a known-good, rollback-compatible `main` build. Use both verified
+amd64 digests from its [passing deployment](#nyxbot-deployment-check) or
+resolve each `main-<sha7>` index to its linux/amd64 manifest and verify its
+provenance against the selected publish run. Update the apps and services named in the
 environment's `NYXID_DEPLOY_TARGET` in this order.
 
-1. Set the backend image to `ghcr.io/chronoaiproject/nyxid/backend:main-<sha7>`.
+1. Set the backend image to `ghcr.io/chronoaiproject/nyxid/backend:main-<sha7>@sha256:<backend>`.
    Wait for the app to report ready and for `backend.version_url` to return
    `status: ok` and the expected 12-character commit.
-2. Set the frontend image to `ghcr.io/chronoaiproject/nyxid/frontend:main-<sha7>`.
+2. Set the frontend image to `ghcr.io/chronoaiproject/nyxid/frontend:main-<sha7>@sha256:<frontend>`.
    Verify the same commit at `frontend.version_url`.
 
 Land the revert or fix on `main` so the next automatic deployment carries it.
@@ -429,6 +443,20 @@ to either Cargo layer. Without a nonempty runtime value, standalone server
 binaries retain their build-time stamp. CLI/node binaries retain their existing
 build-time identity. The credential-accept bundle still receives its own commit
 stamp and release-integrity manifest.
+
+On a push to `main`, Publish Images can take the linux/amd64 server binary
+from the second parent of a two-parent merge. The parent and merge must
+have identical Git trees. Both workflows use the repo root, `backend/Dockerfile`,
+the default runtime target and the same Cargo build arguments. The newest matching
+`publish-dev-images.yml` push to `dev` must succeed in this repository and
+record one backend digest for that attempt. Publish Images inspects the
+image by digest and checks its platform, full revision label and runtime
+stamp. Only the source of the server COPY changes. BuildKit skips the unused
+Rust stages and builds the credential bundle and runtime with the main
+commit. This keeps the health, rollout, audit and release-integrity identities
+on main. Missing evidence or a failed copy build selects the ordinary build.
+The workflow attests both platform images and the merged index. The arm64
+and other component builds always use their ordinary Dockerfiles.
 
 A separate Python recipe stage copies only workspace manifests and `Cargo.lock`
 and normalizes the nine workspace packages to version `0.0.0` in both. It leaves
@@ -721,8 +749,10 @@ SIGTERM or ctrl-c marks the process as draining. The unauthenticated `GET /ready
 returns 503 immediately; `GET /health` keeps its existing 200 liveness response.
 Both public and internal replica listeners continue serving during the work wait,
 including ordinary requests and new turns that arrive while routing converges.
-There is no drain rejection on these request paths and `/ready` never accesses
-the database. Readiness also returns 503 during a
+[Workspaces](chat/14-guild.md#assistant-workspaces) declines new operations
+and person-token introspections with a retryable 503. Admitted operations
+continue. Other ordinary requests have no drain rejection. `/ready` never
+accesses the database. Readiness also returns 503 during a
 [lease-controlled withdrawal](#mongodb-pool-saturation). The staging platform,
 load balancer and chrono-probe can use the same empty-body signal.
 Monitor MongoDB availability separately (see
@@ -754,7 +784,9 @@ drain starts, allowing readiness propagation before reconnecting. MCP clients
 resume the durable outbox with `Last-Event-ID`; assistant clients poll and refresh
 on `ready`/`resync` after reconnect. Dedicated CMA observers display Disconnected
 and retain the cursor for their existing Reconnect action; closing observation
-does not cancel the remote task. Generic proxy streams remain work because their
+does not cancel the remote task. The [Workspaces observer](chat/14-guild.md#assistant-workspaces)
+stops its upstream request when intake closes. Its resumable SSE response
+has the subscription grace bound. Generic proxy streams remain work because their
 upstream resume guarantees vary. An otherwise idle drain waits for those bodies
 to close. Turn/provider streams, downloads, managed setup results, native response
 replay delivery barriers and interactive sessions still wait for completion and
@@ -999,10 +1031,11 @@ db.audit_log.aggregate([
 
 ### Rate Limiting
 
-| Variable                | Default | Recommendation                            |
-|-------------------------|---------|-------------------------------------------|
-| `RATE_LIMIT_PER_SECOND` | `10`    | Adjust based on expected traffic          |
-| `RATE_LIMIT_BURST`      | `30`    | Set higher for bursty workloads           |
+| Variable | Default | Recommendation |
+|----------|---------|----------------|
+| `RATE_LIMIT_PER_SECOND` | `10` | Set the cluster-wide token refill rate |
+| `RATE_LIMIT_BURST` | `30` | Set the cluster-wide bucket capacity |
+| `RATE_LIMIT_PER_IP_PER_SECOND` | `RATE_LIMIT_BURST` | Set a separate per-IP limit after all replicas support it |
 
 ### SMTP (Required for Email Features)
 
@@ -1322,6 +1355,7 @@ npm run build
 
 - HTML files: no-cache (always fetch latest)
 - JS/CSS with content hashes: cache forever (`Cache-Control: public, max-age=31536000, immutable`)
+- Missing static assets: 404 with `Cache-Control: no-store`, so a request that reaches an old replica during a rolling deploy is never cached by the CDN or the browser
 - Vite automatically adds content hashes to built assets
 
 ---
@@ -1377,7 +1411,7 @@ readinessProbe:
 
 ### Private worker metrics
 
-The backend serves worker observations, NyxAgent capacity counters and per-route
+The backend serves worker, NyxAgent and MongoDB client metrics and per-route
 HTTP request and body-byte metrics on a dedicated listener when
 `METRICS_BIND_ADDR` is set. Unset starts no listener and reserves no metrics port;
 explicit empty/malformed values and bind failures abort startup. Use
@@ -1460,6 +1494,35 @@ RUST_LOG=nyxid::services::auth_service=debug,nyxid=info
 Logs are written to stdout in a human-readable format. For JSON-structured logs suitable for log aggregation (ELK, Datadog, etc.), modify the tracing subscriber in `main.rs` to use `.json()` format.
 
 Request bodies of at least 1 MiB read through the shared body reader are logged at `info` under the `nyxid::large_request` target twice: when a declared `Content-Length` is accepted ("Large request body started") and after the body is read ("Large request body read"). Each line carries the byte count, the reader context, the process's resident memory in MiB (`rss_mib`, Linux only) and the request span's method, route and service; proxy requests also record the caller's user and Agent Key IDs. Body content is never logged. A request that is still in flight when a process exits has these lines but no completion log, which identifies requests that may have exhausted memory.
+
+Request phase timing uses four warnings. Each process emits each message at
+most once per second. The next line of the same type reports how many warnings
+the cap dropped since the previous line in `suppressed` (zero on the first).
+The `route` field uses the matched template and excludes path parameters and
+query strings.
+
+- `Rate limit store call was slow` records `stage` (`per_ip` or `global`),
+  `elapsed_ms` and `route` for each store call taking at least 500 ms.
+- `Public config flag read was slow` records `elapsed_ms` when the flag read
+  for `GET /api/v1/public/config` takes at least 500 ms.
+- `Request was slow` covers selected health, public configuration, account,
+  sign-in and discovery routes after at least one second. It records `method`,
+  `route`, router entry time `start_unix_ms` and elapsed `headers_ms` until
+  headers (`outcome="completed"`, with `status`) or until the response future
+  drops before headers (`outcome="cancelled"`, without `status`). It excludes
+  upgrades and streaming responses. A single `cf-ray` header matching
+  `[A-Za-z0-9-]{1,32}` adds `cf_ray` for correlation. The summary includes
+  `rate_limit_per_ip_ms`, `rate_limit_global_ms` and `flag_read_ms` for phases
+  that ran, even below 500 ms. Each field totals time spent in that phase,
+  including time up to cancellation.
+- `MongoDB command was slow` records `command_name`, `duration_ms`, `outcome`
+  (`succeeded` or `failed`), `server` (`host:port`) and driver `request_id` for
+  commands taking at least 500 ms on the main client. The driver measures
+  send to reply, excluding [pool checkout](#mongodb-pool-saturation). It
+  skips `getMore`, which change streams and tailable cursors use to wait for
+  new data up to their await time; a slow query still reports its initial
+  command. This warning omits database and collection names, command
+  contents, replies and error details.
 
 ### Audit Log
 
@@ -2289,8 +2352,8 @@ APPROVAL_EXPIRY_INTERVAL_SECS=10  # Check every 10 seconds
 - Users need to re-authenticate.
 
 **Rate limiting too aggressive**
-- Increase `RATE_LIMIT_PER_SECOND` and `RATE_LIMIT_BURST`
 - Inspect the shared rate-window rows in MongoDB to identify the exhausted key
+- Adjust `RATE_LIMIT_PER_IP_PER_SECOND` for the per-IP window or `RATE_LIMIT_PER_SECOND` and `RATE_LIMIT_BURST` for the global bucket. See [Rate Limiting](ENV.md#rate-limiting).
 
 ### Database issues
 

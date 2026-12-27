@@ -1,0 +1,90 @@
+//! One mutable decision pointer and immutable, separately sealed proposal versions.
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+pub const COLLECTION_NAME: &str = "workspace_proposals";
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Proposal {
+    #[serde(rename = "_id")]
+    pub id: String,
+    pub proposal_id: String,
+    pub user_id: String,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub phase: String,
+    pub generation: i64,
+    pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<bson::Binary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed: Vec<i32>,
+    #[serde(
+        default,
+        with = "super::bson_datetime::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approved_at: Option<DateTime<Utc>>,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub created_at: DateTime<Utc>,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub expires_at: DateTime<Utc>,
+    /// The immutable digest still covers the original expiry when TTL is extended.
+    #[serde(
+        default,
+        with = "super::bson_datetime::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub draft_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation: Option<Creation>,
+    /// Keyed by immutable step marker. Older replicas replace creation on wake.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub write_attempts: std::collections::BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect: Option<Reconnect>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Reconnect {
+    pub session_id: String,
+    pub share_id: String,
+    pub generation: i64,
+    pub due_at: bson::DateTime,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Creation {
+    pub nonce: String,
+    pub session_id: String,
+    pub start_goal: bool,
+    pub steps: Vec<Step>,
+    pub epoch: i64,
+    pub due_at: bson::DateTime,
+    pub paused: bool,
+    /// Terminal jobs leave the pending index, including owner stops.
+    pub complete: bool,
+    #[serde(default)]
+    pub stopped: bool,
+    pub notified: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Step {
+    pub kind: String,
+    pub index: Option<i32>,
+    pub key: String,
+    pub attempted_at: Option<bson::DateTime>,
+    pub revision: Option<i64>,
+    pub result: Option<String>,
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<StepRetry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StepRetry {
+    pub deadline: bson::DateTime,
+    pub due_at: bson::DateTime,
+    pub delay_seconds: i64,
+}

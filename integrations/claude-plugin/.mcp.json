@@ -2,7 +2,7 @@
   "mcpServers": {
     "nyxid": {
       "type": "http",
-      "url": "https://nyx-api.chrono-ai.fun/mcp"
+      "url": "https://api.nyxid.ai/mcp"
     }
   }
 }

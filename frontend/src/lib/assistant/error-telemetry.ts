@@ -71,18 +71,9 @@ function routePattern(endpoint: string): string {
       ? path
       : "/assistant/nyxagent/:resource";
   }
-  if (path === "/assistant/chat") return path;
   if (/^\/assistant\/direct\/(completions|models|skills|efforts)$/.test(path)) {
     return path;
   }
-  if (path === "/assistant/conversations") return path;
-  if (/^\/assistant\/conversations\/[^/]+\/state$/.test(path)) {
-    return "/assistant/conversations/:id/state";
-  }
-  if (/^\/assistant\/conversations\/[^/]+$/.test(path)) {
-    return "/assistant/conversations/:id";
-  }
-  if (/^\/assistant\/wire-logs\//.test(path)) return "/assistant/wire-logs/:id";
   return "/assistant/:resource";
 }
 

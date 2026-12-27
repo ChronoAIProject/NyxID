@@ -1,6 +1,6 @@
 const { createHash, sign } = require("node:crypto");
 const { gunzipSync } = require("node:zlib");
-const { publishRows } = require("./lib/store-reliability");
+const { publishRows, storeImportReady } = require("./lib/store-reliability");
 
 const origin = "https://api.appstoreconnect.apple.com";
 const day = 86_400_000;
@@ -217,7 +217,7 @@ async function appStoreRows(
 }
 
 module.exports = { appStoreRows, readSegment };
-if (require.main === module)
+if (require.main === module && storeImportReady("ios"))
   appStoreRows()
     .then((rows) => publishRows(rows))
     .then((n) => {

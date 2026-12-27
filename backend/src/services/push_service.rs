@@ -8,6 +8,58 @@ use tokio::sync::RwLock;
 
 use crate::errors::{AppError, AppResult};
 
+#[cfg(test)]
+tokio::task_local! {
+    static MOCK_PUSH: (String, Client);
+}
+
+#[cfg(test)]
+fn test_target(url: String, client: &Client) -> (String, Client) {
+    MOCK_PUSH
+        .try_with(|(origin, http)| {
+            let parsed = url::Url::parse(&url).unwrap();
+            (format!("{origin}{}", parsed.path()), http.clone())
+        })
+        .unwrap_or_else(|_| (url, client.clone()))
+}
+
+#[cfg(test)]
+pub(super) async fn with_mock_push<T>(
+    server: &wiremock::MockServer,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    MOCK_PUSH
+        .scope(
+            (server.uri(), Client::builder().no_proxy().build().unwrap()),
+            future,
+        )
+        .await
+}
+
+#[cfg(test)]
+pub(super) fn test_push_auth(secret: &str) -> (FcmAuth, ApnsAuth) {
+    let apns = ApnsAuth {
+        encoding_key: crate::crypto::dpop::test_dpop_keypair().0,
+        key_id: "fixture".into(),
+        team_id: "fixture".into(),
+        cached_token: RwLock::new(Some(CachedToken {
+            access_token: secret.to_owned().into(),
+            expires_at: Instant::now() + std::time::Duration::from_secs(60),
+        })),
+    };
+    let fcm = FcmAuth {
+        service_account: FcmServiceAccount {
+            client_email: "fixture@example.test".into(),
+            private_key: "unused-fixture-key".into(),
+        },
+        cached_token: RwLock::new(Some(CachedToken {
+            access_token: secret.to_owned().into(),
+            expires_at: Instant::now() + std::time::Duration::from_secs(60),
+        })),
+    };
+    (fcm, apns)
+}
+
 // Provider responses can contain the submitted device token or credentials.
 // Only fixed protocol reason codes cross the diagnostic boundary.
 async fn response_reason(mut response: reqwest::Response, provider: &str) -> &'static str {
@@ -328,6 +380,10 @@ pub async fn send_fcm_notification(
     data: &HashMap<String, String>,
 ) -> AppResult<FcmSendResult> {
     let endpoint = format!("https://fcm.googleapis.com/v1/projects/{project_id}/messages:send");
+    #[cfg(test)]
+    let (endpoint, test_client) = test_target(endpoint, http_client);
+    #[cfg(test)]
+    let http_client = &test_client;
     send_fcm_notification_to(
         http_client,
         fcm_auth,
@@ -467,6 +523,10 @@ pub async fn send_fcm_silent(
     };
 
     let url = format!("https://fcm.googleapis.com/v1/projects/{project_id}/messages:send");
+    #[cfg(test)]
+    let (url, test_client) = test_target(url, http_client);
+    #[cfg(test)]
+    let http_client = &test_client;
 
     let resp = http_client
         .post(url)
@@ -612,7 +672,13 @@ pub async fn send_apns_notification(
         "api.push.apple.com"
     };
     let url = format!("https://{host}/3/device/{device_token}");
-    send_apns_notification_to(&APNS_HTTP_CLIENT, apns_auth, &url, topic, title, body, data).await
+    #[cfg(test)]
+    let (url, test_client) = test_target(url, &APNS_HTTP_CLIENT);
+    #[cfg(test)]
+    let http_client = &test_client;
+    #[cfg(not(test))]
+    let http_client = &*APNS_HTTP_CLIENT;
+    send_apns_notification_to(http_client, apns_auth, &url, topic, title, body, data).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -729,6 +795,12 @@ pub async fn send_apns_silent(
     };
 
     let url = format!("https://{host}/3/device/{device_token}");
+    #[cfg(test)]
+    let (url, test_client) = test_target(url, &APNS_HTTP_CLIENT);
+    #[cfg(test)]
+    let http_client = &test_client;
+    #[cfg(not(test))]
+    let http_client = &*APNS_HTTP_CLIENT;
 
     let mut payload = serde_json::json!({
         "aps": {
@@ -742,7 +814,7 @@ pub async fn send_apns_silent(
         }
     }
 
-    let resp = APNS_HTTP_CLIENT
+    let resp = http_client
         .post(url)
         .bearer_auth(jwt.as_str())
         .header("apns-topic", topic)
@@ -850,25 +922,7 @@ mod tests {
             .finish();
         let client = Client::new();
         let server = MockServer::start().await;
-        let apns = ApnsAuth {
-            encoding_key: crate::crypto::dpop::test_dpop_keypair().0,
-            key_id: "fixture".into(),
-            team_id: "fixture".into(),
-            cached_token: RwLock::new(Some(CachedToken {
-                access_token: secret.to_owned().into(),
-                expires_at: Instant::now() + std::time::Duration::from_secs(60),
-            })),
-        };
-        let fcm = FcmAuth {
-            service_account: FcmServiceAccount {
-                client_email: "fixture@example.test".into(),
-                private_key: "unused-fixture-key".into(),
-            },
-            cached_token: RwLock::new(Some(CachedToken {
-                access_token: secret.to_owned().into(),
-                expires_at: Instant::now() + std::time::Duration::from_secs(60),
-            })),
-        };
+        let (fcm, apns) = test_push_auth(secret);
         let diagnostic = async {
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(400).set_body_json(

@@ -255,6 +255,40 @@ async fn check_locations(node_routed: bool) {
                 })
                 && v == TOKEN),
         }));
+
+        if !node_routed && method == "query" {
+            Mock::given(wiremock::matchers::path("/api/jobs/submit"))
+                .respond_with(ResponseTemplate::new(303).insert_header("location", "missing"))
+                .expect(1)
+                .mount(&upstream)
+                .await;
+            // The missing receipt returns 404. Only the failed follow-up
+            // marker should cross into the response used for activity tracking.
+            let uri = format!("/api/v1/proxy/{}/jobs/submit", service.id);
+            let response = proxy_request_inner(
+                &state,
+                &auth,
+                &service.id,
+                "jobs/submit",
+                proxy_json_request(&uri, "{}"),
+                &mut String::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status().as_u16(), 404);
+            let extensions = response.extensions();
+            assert!(
+                extensions
+                    .get::<crate::services::proxy_service::RedirectedFailure>()
+                    .is_some()
+            );
+            assert!(
+                extensions
+                    .get::<crate::services::proxy_service::FollowedLocations>()
+                    .is_none()
+            );
+            to_bytes(response.into_body(), 4096).await.unwrap();
+        }
     }
     db.drop().await.unwrap();
 }

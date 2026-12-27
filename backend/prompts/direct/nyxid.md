@@ -49,7 +49,7 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/ChronoAIProject/NyxID/ma
 The installer downloads an attested prebuilt release binary (verified against the GitHub release workflow's Sigstore attestation), installs it into a versioned layout under `~/.local/share/nyxid/versions/`, links `~/.local/bin/nyxid` to the active version, and configures your shell PATH. No Rust toolchain is required on published targets: macOS x64/arm64 and Linux x64/arm64. Linux arm64 binaries target the Ubuntu 20.04 / `glibc 2.31` baseline. The installer falls back to a Cargo source build only on platforms with no compatible published binary; on Linux arm64 source fallback it uses `CC=clang` when available and otherwise tells the user to install `clang` if it detects the `aws-lc-sys` GCC compiler guard. Open a new terminal afterwards, then log in:
 
 ```bash
-nyxid login --base-url https://nyx-api.chrono-ai.fun
+nyxid login --base-url https://api.nyxid.ai
 ```
 
 The CLI stores tokens at `~/.nyxid/` and auto-refreshes them. The base URL is saved on login -- all subsequent commands use it automatically.
@@ -57,7 +57,7 @@ The CLI stores tokens at `~/.nyxid/` and auto-refreshes them. The base URL is sa
 > **Registration may require an invite code.** The global `auth:invitation-code` feature flag defaults to enabled and can be toggled by a platform admin. When enabled, users need a code from an admin and can register via the web UI or the CLI:
 >
 > ```bash
-> nyxid register --base-url https://nyx-api.chrono-ai.fun \
+> nyxid register --base-url https://api.nyxid.ai \
 >   --email you@example.com --name "Your Name" \
 >   --invite-code NYX-XXXXXXXX
 > ```
@@ -135,8 +135,6 @@ Load the matching `references/<file>.md` when the user asks for one of these top
 
 Prefer the canonical reference over guessing. If a topic spans two files (e.g. "create an org-shared API key with rate limits"), load both `organizations.md` and `managing.md`.
 
-**Driving Aevatar through NyxID.** If the user wants to build or run things on the **Aevatar** agent platform — "create a workflow / team / member", "publish a service", "schedule a run", or "can Aevatar do X?" — that is a sibling skill family bundled in this plugin (not a `references/` file here). Start with **`aevatar-platform-map`** (the router). Those skills drive Aevatar entirely through this same NyxID broker — `nyxid proxy request aevatar "<path>"` — so the CLI you set up above is the only prerequisite; connect the service once with `nyxid service add aevatar`.
-
 ## Working Rules
 
 - Always discover configured service instances with `nyxid service list --output json` before assuming a slug or exact UserService exists. This command reads `GET /api/v1/keys`, the authoritative discovery, readiness, and execution inventory.
@@ -149,7 +147,7 @@ Prefer the canonical reference over guessing. If a topic spans two files (e.g. "
 - If multiple AI agents share a machine, each should have its own `NYXID_ACCESS_TOKEN`. Never share a single API key across multiple agents -- it defeats audit isolation and makes revocation impossible without disrupting all agents.
 - Your User-Agent header is forwarded to downstream services by default (passthrough). Some downstreams block SDK-specific User-Agent strings -- see the 403 troubleshooting note in `references/admin.md`.
 - If a downstream requires a static header on every call (scope hint, API version, routing key), configure it once as a service default via `nyxid service update ... --default-header 'name=value'` rather than sending it from every caller.
-- For Lark Base error `91403`, do not ask for `bitable:app:readonly` again when it is already enabled. The application API scope and the individual Base document ACL are separate: in the Base's `...`/More menu choose **Add Applications**, add the exact Bot application used by the selected NyxID UserService, and grant view access for read-only calls. Rebinding an Aevatar workflow cannot change that document ACL.
+- For Lark Base error `91403`, do not ask for `bitable:app:readonly` again when it is already enabled. The application API scope and the individual Base document ACL are separate: in the Base's `...`/More menu choose **Add Applications**, add the exact Bot application used by the selected NyxID UserService, and grant view access for read-only calls. Rebinding a workflow cannot change that document ACL.
 - For receipt photos, explain the shipped live NyxAgent owner-chat workflow: discover `bitable_fields_list` for current options, then use `bitable_record_create_with_attachments`. Standalone `bitable_media_upload` returns a file token without creating a record or providing a record-replay ledger. Attachment tools require a live, non-guest owner-chat key and default-off `assistant:attachment-writes`; ordinary CLI/Agent Keys and external OAuth plugin connections cannot use them. Never emulate a missing composite with raw upload/create calls. Success returns `{record_id, already_created:false}`; identical successful replay returns `{record_id, already_created:true}` even after credential rotation. Active writes say `in progress; try again shortly`; uncertain writes say `outcome unknown; check the Base; NyxID will not create it again`. A duplicate names its existing record; do not change tools/connections to evade it. `failed_definite` includes `not_sent` (the create request never left NyxID); fix the cause before a new call may create once. Incomplete source sets say `N of M photos from that message could not be read; ask the owner to resend`. Fields must exist, attachment destinations must be attachment fields, numbers must be finite JSON numbers, and select options must already exist. Managed permission errors identify the outbound service and connection. In this text-only mode, describe the workflow without claiming that you read fields, uploaded files, or created a record.
 
 ## Service pools

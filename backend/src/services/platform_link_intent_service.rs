@@ -24,7 +24,7 @@ use mongodb::{
     bson::{self, Document, doc},
     options::IndexOptions,
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::Rng;
 use zeroize::Zeroizing;
 
 pub struct IntentIssued {
@@ -494,7 +494,7 @@ async fn mint_intent_in_session(
         return Err(AppError::RateLimited);
     }
     let mut bytes = Zeroizing::new([0_u8; 32]);
-    OsRng.fill_bytes(bytes.as_mut());
+    crate::crypto::os_rng().fill_bytes(bytes.as_mut());
     let token = Zeroizing::new(format!("nyx_pli_{}", hex::encode(bytes.as_ref())));
     let now = controls.updated_at;
     let mut row = PlatformLinkIntent {
@@ -696,7 +696,7 @@ pub async fn approve(
 ) -> AppResult<ChallengeApproved> {
     admit_decision(db, actor).await?;
     let mut bytes = Zeroizing::new([0_u8; 8]);
-    OsRng.fill_bytes(bytes.as_mut());
+    crate::crypto::os_rng().fill_bytes(bytes.as_mut());
     const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let chars = Zeroizing::new(
         bytes

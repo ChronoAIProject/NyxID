@@ -898,6 +898,95 @@ fn sms_toll_free_unicode_and_explicit_overflow() {
     assert!(profiles::sms_parts(Profile::TelnyxRelay, "hello").is_err());
 }
 #[tokio::test]
+async fn sms_dispatch_uses_exact_authorization_target_and_bytes() {
+    use base64::Engine;
+    for profile in [Profile::TelnyxSms, Profile::TwilioSms] {
+        let b = binding(profile, &Uuid::new_v4().to_string());
+        let twilio = profile == Profile::TwilioSms;
+        let key = if twilio {
+            format!("{}:fixture", b.account_id)
+        } else {
+            "fixture".to_string()
+        };
+        let callback = "https://example.com/sms-receipts/abc";
+        let to = "+14155550199";
+        for (len, parts) in [(70, 1), (71, 2), (700, 11)] {
+            let text = "&+".repeat(len / 2) + if len % 2 == 0 { "" } else { " " };
+            assert_eq!(profiles::sms_parts(profile, &text).unwrap(), parts);
+            let request = profiles::PreparedSms::new(&b, to, &text, callback).unwrap();
+            let (path, body) = request.authorization();
+            let auth = if twilio {
+                format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode(&key)
+                )
+            } else {
+                format!("Bearer {key}")
+            };
+            let mime = if twilio {
+                assert_eq!(
+                    path,
+                    format!("/2010-04-01/Accounts/{}/Messages.json", b.account_id)
+                );
+                let form = url::form_urlencoded::parse(body)
+                    .into_owned()
+                    .collect::<std::collections::HashMap<_, _>>();
+                assert_eq!(form["Body"], text);
+                assert_eq!(form["StatusCallback"], callback);
+                assert_eq!(form["From"], b.phone_number);
+                assert_eq!(form["To"], to);
+                "application/x-www-form-urlencoded"
+            } else {
+                assert_eq!(path, "/v2/messages");
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+                    json!({"from":b.phone_number,"to":to,"messaging_profile_id":b.application_id,"webhook_url":callback,"text":text})
+                );
+                "application/json"
+            };
+            let expected = (path.to_owned(), body.to_vec(), auth);
+            let count = Arc::new(AtomicUsize::new(0));
+            let seen = count.clone();
+            let (origin, task) = serve(Router::new().fallback(
+                move |method: axum::http::Method,
+                      uri: axum::http::Uri,
+                      headers: HeaderMap,
+                      body: axum::body::Bytes| {
+                    let (path, bytes, auth) = expected.clone();
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(method, axum::http::Method::POST);
+                        assert_eq!(uri.to_string(), path);
+                        assert_eq!(headers["authorization"], auth);
+                        assert_eq!(headers["content-type"], mime);
+                        assert_eq!(body.as_ref(), bytes.as_slice());
+                        Json(if twilio {
+                            json!({"sid":"accepted","num_segments":parts.to_string()})
+                        } else {
+                            json!({"data":{"id":"accepted","parts":parts}})
+                        })
+                    }
+                },
+            ))
+            .await;
+            let Ok(result) = request
+                .dispatch(
+                    crate::services::proxy_service::no_redirect_http_client(),
+                    &key,
+                    Some(&origin),
+                )
+                .await
+            else {
+                panic!("dispatch failed")
+            };
+            assert_eq!(result.parts, Some(parts));
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            task.abort();
+        }
+    }
+}
+
+#[tokio::test]
 async fn provider_sms_refusal_is_distinct_from_uncertain_acceptance() {
     let b = binding(Profile::TwilioSms, &Uuid::new_v4().to_string());
     let key = format!("{}:fixture", b.account_id);
@@ -1186,6 +1275,7 @@ fn twilio_signature(
     fields: &std::collections::BTreeMap<String, String>,
     secret: &str,
 ) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use base64::Engine;
     use hmac::{Hmac, Mac};
     let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret.as_bytes()).unwrap();
@@ -1273,6 +1363,63 @@ async fn telnyx_post(
         .unwrap()
 }
 #[tokio::test]
+async fn relay_recovery_uses_persisted_bootstrap_and_limit_flags() {
+    use profiles::{Admission, RelayAdapter, RelayStart};
+    let f = fixture(Profile::TwilioRelay, false).await;
+    let (s, fresh) = session::prepare(
+        &f.state,
+        &f.b,
+        "CA11111111111111111111111111111111",
+        "+14155550199",
+        &f.b.phone_number,
+    )
+    .await
+    .unwrap();
+    assert!(fresh);
+    let relay = RelayAdapter(f.b.profile);
+    assert_eq!(
+        relay.start(&s, true, false).unwrap(),
+        RelayStart::Dispatch(Admission::Bootstrap)
+    );
+    assert!(
+        session::command(&f.state, &s, "bootstrap_dispatched")
+            .await
+            .unwrap()
+    );
+    let resumed = session::load(&f.state, &s.id).await.unwrap();
+    assert!(matches!(
+        relay.start(&resumed, false, false),
+        Err(AppError::Conflict(_))
+    ));
+    assert_eq!(
+        relay.start(&resumed, false, true).unwrap(),
+        RelayStart::Dispatch(Admission::ConfirmLimit)
+    );
+    assert!(
+        session::command(&f.state, &resumed, "cap_dispatched")
+            .await
+            .unwrap()
+    );
+    let uncertain = session::load(&f.state, &s.id).await.unwrap();
+    assert!(matches!(
+        relay.start(&uncertain, false, true),
+        Err(AppError::Conflict(_))
+    ));
+    f.state
+        .db
+        .collection::<CallSession>(SESSIONS)
+        .update_one(doc! {"_id":&s.id}, doc! {"$set":{"cap_confirmed":true}})
+        .await
+        .unwrap();
+    let confirmed = session::load(&f.state, &s.id).await.unwrap();
+    assert_eq!(
+        relay.start(&confirmed, false, true).unwrap(),
+        RelayStart::Reconnect
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn signed_carrier_ingress_websocket_finals_and_fifo_reach_real_faq_tools() {
     use base64::Engine;
     use futures::{SinkExt, StreamExt};
@@ -1310,7 +1457,21 @@ async fn signed_carrier_ingress_websocket_finals_and_fifo_reach_real_faq_tools()
                 commands.lock().await[0].0,
                 "/v2/calls/v2%3Afixture%3D%3D/actions/answer"
             );
+            // A second delivery for this call must not dispatch another answer.
+            assert!(
+                telnyx_post(&f, &signer, "call.initiated", call)
+                    .await
+                    .status()
+                    .is_success()
+            );
+            assert_eq!(commands.lock().await.len(), 1);
             // Answer command acceptance cannot start relay; only signed answered can.
+            assert!(
+                telnyx_post(&f, &signer, "call.answered", call)
+                    .await
+                    .status()
+                    .is_success()
+            );
             assert!(
                 telnyx_post(&f, &signer, "call.answered", call)
                     .await
@@ -3981,19 +4142,18 @@ async fn sms_final_dispatch_uses_refreshed_material_without_replacing_credential
         .lock()
         .unwrap()
         .insert(f.b.account_id.clone(), origin);
-    let path = format!("/2010-04-01/Accounts/{}/Messages.json", f.b.account_id);
-    let payload =
-        profiles::sms_payload(&f.b, &s.from, "FAQ answer", "https://example.com/receipt").unwrap();
-    let live = coordinator::sms_dispatch_authority(
-        &f.state,
-        &f.b,
-        &s,
-        &admitted.identity,
-        &path,
-        &payload,
-    )
-    .await
-    .unwrap();
+    let callback = "https://example.com/receipt";
+    let request = profiles::PreparedSms::new(&f.b, &s.from, "FAQ answer", callback).unwrap();
+    let (path, payload) = request.authorization();
+    assert_eq!(
+        path,
+        format!("/2010-04-01/Accounts/{}/Messages.json", f.b.account_id)
+    );
+    assert_eq!(protocol::form(payload).unwrap()["Body"], "FAQ answer");
+    let live =
+        coordinator::sms_dispatch_authority(&f.state, &f.b, &s, &admitted.identity, path, payload)
+            .await
+            .unwrap();
     assert_eq!(live.identity, admitted.identity);
     assert_ne!(&*live.key, &*admitted.key);
     let channel_adapters::RegisteredInterface::Nyxbot(profiles::Adapter::Messaging(adapter)) = channel_adapters::registered_interfaces(&f.state.token_exchange_cache)
@@ -4001,11 +4161,8 @@ async fn sms_final_dispatch_uses_refreshed_material_without_replacing_credential
     adapter
         .send(
             crate::services::proxy_service::no_redirect_http_client(),
-            &f.b,
+            request,
             &live.key,
-            &s.from,
-            "FAQ answer",
-            "https://example.com/receipt",
         )
         .await
         .unwrap();
@@ -5311,11 +5468,19 @@ async fn relay_does_not_speak_pre_tool_commentary_or_failed_turn_text() {
     })
     .await
     .unwrap();
-    // Wait briefly while response.completed is still held: no unphased text may reach WS yet.
+    // The five-second keepalive can land in this window. Keep one deadline
+    // across control frames and fail on any other frame or a closed socket.
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(300), ws.next())
-            .await
-            .is_err(),
+        tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            loop {
+                let frame = ws.next().await.unwrap().unwrap();
+                if !frame.is_ping() && !frame.is_pong() {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err(),
         "unphased delta must be buffered until turn settles"
     );
     hold2.add_permits(1);

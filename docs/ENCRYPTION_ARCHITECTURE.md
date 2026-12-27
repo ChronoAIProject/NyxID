@@ -246,7 +246,7 @@ graph TD
 sequenceDiagram
     participant C as Caller
     participant EK as EncryptionKeys
-    participant RNG as OsRng
+    participant RNG as SysRng
 
     C->>EK: encrypt(plaintext)
     EK->>RNG: Generate 32-byte DEK

@@ -728,6 +728,64 @@ pub(crate) async fn visible_selections(
         .collect())
 }
 
+/// The organization subject exists only inside workspace publication and
+/// execution. All other callers continue to use personal entitlements.
+#[derive(Clone, Copy)]
+pub(crate) enum Subject<'a> {
+    Person(&'a str),
+    Workspace(&'a str),
+}
+
+impl<'a> Subject<'a> {
+    pub(crate) fn id(self) -> &'a str {
+        match self {
+            Self::Person(id) | Self::Workspace(id) => id,
+        }
+    }
+    pub(crate) async fn model(self, db: &Database, public_id: &str) -> AppResult<PlatformModel> {
+        let Self::Workspace(owner) = self else {
+            return authorized_model(db, self.id(), public_id).await;
+        };
+        let flags = feature_flag_service::resolve_enabled_features(
+            db,
+            owner,
+            "",
+            crate::models::org_membership::OrgRole::Member,
+        )
+        .await?;
+        // Turning off platform inference pauses a workspace route. It
+        // does not revoke the organization's entitlement to that model.
+        if !flags.iter().any(|f| f == FLAG) {
+            return Err(workspace_route_paused());
+        }
+        if db.collection::<Document>(USERS)
+            .find_one(doc!{"_id":owner,"user_type":"org","is_active":true,"credit_funding_deleting":{"$ne":true}})
+            .projection(doc!{"_id":1}).await?.is_none() {return Err(unavailable())}
+        let model = db
+            .collection::<PlatformModel>(COLLECTION_NAME)
+            .find_one(doc! {"public_id":public_id})
+            .await?
+            .filter(|m| m.lifecycle == Lifecycle::Active)
+            .ok_or_else(unavailable)?;
+        let mut allowed = false;
+        for rule in &model.entitlements.rules {
+            if rule.subject_kind == SubjectKind::Org && rule.subject_id == owner {
+                if rule.effect == Effect::Deny {
+                    return Err(unavailable());
+                }
+                allowed = true;
+            }
+        }
+        if !allowed {
+            return Err(unavailable());
+        }
+        if !model.enabled {
+            return Err(workspace_route_paused());
+        }
+        Ok(model)
+    }
+}
+
 /// Metadata authorization is deliberately not credential or egress authority.
 /// Subsequent execution must re-read policy after waits and use a funded permit.
 pub async fn authorized_model(
@@ -931,17 +989,36 @@ pub async fn resolve_route_metadata(
     public_id: &str,
     scope: Option<&HashSet<String>>,
 ) -> AppResult<AuthorizedRouteMetadata> {
-    let model = authorized_model(db, person, public_id).await?;
+    resolve_for(db, Subject::Person(person), public_id, scope).await
+}
+
+fn workspace_route_paused() -> AppError {
+    AppError::BillingProviderUnavailable("Model temporarily unavailable".into())
+}
+
+pub(crate) async fn resolve_for(
+    db: &Database,
+    subject: Subject<'_>,
+    public_id: &str,
+    scope: Option<&HashSet<String>>,
+) -> AppResult<AuthorizedRouteMetadata> {
+    let model = subject.model(db, public_id).await?;
     let Some(offering) = &model.billing_service_id else {
         return Err(unavailable());
     };
     if scope.is_some_and(|s| !s.contains(offering)) {
         return Err(unavailable());
     }
+    // The model and entitlement have been checked. An operator can
+    // temporarily disable its offering or routes without changing consent.
+    let paused = || match subject {
+        Subject::Workspace(_) => workspace_route_paused(),
+        Subject::Person(_) => unavailable(),
+    };
     if db.collection::<Document>(crate::models::downstream_service::COLLECTION_NAME)
         .find_one(doc! {"_id":offering,"is_active":true,"platform_key.purpose":"model_offering","platform_key.enabled":true})
-        .projection(doc! {"_id":1}).await?.is_none() {return Err(unavailable());}
-    let routing = routing(db, &model).await?.ok_or_else(unavailable)?;
+        .projection(doc! {"_id":1}).await?.is_none() {return Err(paused());}
+    let routing = routing(db, &model).await?.ok_or_else(paused)?;
     let active: Vec<_> = routing
         .routes
         .iter()
@@ -949,16 +1026,16 @@ pub async fn resolve_route_metadata(
         .cloned()
         .collect();
     if active.is_empty() {
-        return Err(unavailable());
+        return Err(paused());
     }
     for route in &active {
-        validate_route(&model, route).map_err(|_| unavailable())?;
+        validate_route(&model, route).map_err(|_| paused())?;
     }
     validate_route_credentials(db, &active)
         .await
         .map_err(|error| match error {
             AppError::DatabaseError(_) => error,
-            _ => unavailable(),
+            _ => paused(),
         })?;
     Ok(AuthorizedRouteMetadata { model, routing })
 }

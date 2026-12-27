@@ -33,6 +33,30 @@ use std::sync::{
 const OWNER: &str = "12345678-1234-4123-8123-123456789012";
 
 #[test]
+fn reply_replay_tracks_first_party_human_text_turns_only() {
+    use crate::mw::auth::AuthMethod;
+
+    let mut auth = test_auth_user(OWNER);
+    let mut start = engine::TurnStart::from(&engine::parse_turn(br#"{"text":"hello"}"#).unwrap());
+    auth.auth_method = AuthMethod::Session;
+    assert!(can_track_reply(&auth, &start, None));
+    auth.auth_method = AuthMethod::AccessToken;
+    assert!(can_track_reply(&auth, &start, None));
+    auth.oauth_client_id = Some("oauth-client".into());
+    assert!(!can_track_reply(&auth, &start, None));
+    auth.oauth_client_id = None;
+    auth.auth_method = AuthMethod::ApiKey;
+    assert!(!can_track_reply(&auth, &start, None));
+    auth.auth_method = AuthMethod::Session;
+    assert!(!can_track_reply(&auth, &start, Some("voice-request")));
+    start.guest = true;
+    assert!(!can_track_reply(&auth, &start, None));
+    start.guest = false;
+    start.origin = TurnOrigin::Event;
+    assert!(!can_track_reply(&auth, &start, None));
+}
+
+#[test]
 fn voice_history_dto_preserves_interrupted_boundary_and_omits_false() {
     for interrupted in [false, true] {
         let message: AssistantMessage = mongodb::bson::from_document(doc! {
@@ -204,6 +228,7 @@ async fn new_user_nyxagent_chat_transport_completes_without_approval_preferences
             None,
             Some(SERVER_TURN_POLICY),
             None,
+            None,
             TurnOrigin::User,
         )
         .await
@@ -251,6 +276,7 @@ async fn pinned_nyxagent_request_refuses_a_changed_destination_before_forwarding
             Some("pinned-window"),
             Some(NyxAgentDestination::for_service(&service.id, url)),
             Some(SERVER_TURN_POLICY),
+            None,
             None,
             TurnOrigin::User,
         )
@@ -356,6 +382,10 @@ async fn setup_options_with_tool_gate(
                     }
                     sink.lock().await.push(Capture { peer: Some(peer), uri, headers, body, received_at: std::time::Instant::now() });
                     let failure = failures.get(attempt).copied().filter(|code| !code.is_empty());
+                    if failure == Some("effort_rejected") {
+                        return (StatusCode::BAD_REQUEST, Json(json!({"error":{"code":"invalid_request",
+                            "message":"Unsupported reasoning.effort for this profile. Choose one of: low."}}))).into_response();
+                    }
                     if matches!(failure, Some("handoff_completed" | "handoff_cancelled")) {
                         let row = engine::list(&image_state.db, OWNER, 1, None, None).await.unwrap().remove(0);
                         engine::machine_handoff(&image_state.db, &row, "Lab", true).await.unwrap();
@@ -1499,7 +1529,7 @@ async fn browser_disconnect_does_not_cancel_detached_turn_and_headers_are_server
     assert!(uuid::Uuid::parse_str(call.headers["x-request-id"].to_str().unwrap()).is_ok());
     assert!(!call.headers.contains_key("baggage"));
     assert!(!call.headers.contains_key("tracestate"));
-    assert_eq!(call.body["input"], "hello");
+    crate::services::assistant_everyday::assert_guided_input(&call.body, "hello");
     assert!(call.body.get("previous_response_id").is_none());
     let dto = serde_json::to_string(&ConversationResponse::from_row(row.clone(), false)).unwrap();
     assert!(!dto.contains(key.raw_key.as_str()));
@@ -2511,7 +2541,7 @@ async fn settlement_failure_is_bounded_emits_terminal_error_and_releases_permit(
     let limiter = Arc::new(crate::mw::rate_limit::DirectChatRateLimiter::new(10, 60, 1));
     let permit = limiter.try_acquire(OWNER).await.unwrap();
     let (sender, receiver) = broadcast::channel(256);
-    let response = subscribe_events(receiver);
+    let response = subscribe_events_for_test(receiver);
     let result = TurnResult {
         text: "partial reply".into(),
         session_id: None,
@@ -2572,7 +2602,7 @@ async fn settlement_failure_is_bounded_emits_terminal_error_and_releases_permit(
 #[tokio::test]
 async fn lagged_browser_subscription_keeps_full_text_and_terminal_event() {
     let (sender, receiver) = broadcast::channel(256);
-    let response = subscribe_events(receiver);
+    let response = subscribe_events_for_test(receiver);
     let mut events = Events {
         inflight: None,
         checkpoint: None,
@@ -3098,6 +3128,174 @@ async fn automation_enrichment_warning_keeps_diagnostics_and_omits_message_text(
 }
 
 #[tokio::test]
+async fn action_cards_follow_human_decisions_without_disclosing_other_cards_or_arguments() {
+    use crate::models::assistant_acknowledgement::COLLECTION_NAME as ACKS;
+    use crate::services::assistant_acknowledgement_service as acks;
+    use crate::services::assistant_action_cards::Tab;
+    let f = crate::services::assistant_authority_tests::orchestrator_fixture("action_cards").await;
+    let db = &f.state.db;
+    let card = acks::request(
+        db,
+        &f.chat,
+        acks::Request {
+            kind: "action",
+            service: None,
+            tool: Some("nyxid__create_schedule"),
+            arguments: Some(&json!({"label":"private schedule label"})),
+            summary: "private schedule summary",
+            platform: false,
+        },
+    )
+    .await
+    .unwrap();
+    let page = |status, limit, cursor| {
+        action_cards(
+            State(f.state.clone()),
+            test_auth_user(&f.owner),
+            Query(ActionCardQuery {
+                status,
+                limit,
+                cursor,
+            }),
+        )
+    };
+    let rows = db.collection::<bson::Document>(ACKS);
+    let mut other = rows.find_one(doc! {"_id":&card.id}).await.unwrap().unwrap();
+    other.insert("_id", Uuid::new_v4().to_string());
+    other.insert("user_id", Uuid::new_v4().to_string());
+    rows.insert_one(&other).await.unwrap();
+    let waiting = page(Tab::Pending, None, None).await.unwrap().0;
+    assert_eq!(waiting.cards.len(), 1);
+    let item = &waiting.cards[0];
+    assert_eq!(item.status, "pending");
+    assert_eq!(item.title, "Create a scheduled automation");
+    assert_eq!(item.agent, "NyxBot");
+    assert_eq!(
+        item.review_path,
+        format!("/assistant?c={}&card={}", f.row.id, card.id)
+    );
+    let payload = serde_json::to_value(item).unwrap();
+    assert_eq!(payload.as_object().unwrap().len(), 8);
+    assert!(!payload.to_string().contains("private schedule"));
+    assert!(!payload.to_string().contains(&card.api_key_id));
+    acks::decide(db, &f.owner, &f.row.id, &card.id, false)
+        .await
+        .unwrap();
+    assert!(
+        page(Tab::Pending, None, None)
+            .await
+            .unwrap()
+            .cards
+            .is_empty()
+    );
+    other.insert("status", "denied");
+    other.insert("decided_by", "user");
+    other.insert("_id", Uuid::new_v4().to_string());
+    rows.insert_one(&other).await.unwrap();
+    other.insert("user_id", f.owner.clone());
+    other.insert("status", "allowed");
+    other.insert("decided_by", "access_mode");
+    other.insert("_id", Uuid::new_v4().to_string());
+    rows.insert_one(&other).await.unwrap();
+    let history = page(Tab::History, None, None).await.unwrap().0;
+    assert_eq!(history.cards.len(), 1);
+    assert_eq!(history.cards[0].status, "denied");
+    assert_eq!(history.cards[0].review_path, item.review_path);
+    assert!(history.cards[0].decided_at.is_some());
+
+    // Same creation time, lazy expiry and both sides of a cursor boundary.
+    other.insert("_id", Uuid::new_v4().to_string());
+    other.insert("status", "pending");
+    other.remove("decided_by");
+    other.insert("expires_at", bson::DateTime::from_millis(0));
+    rows.insert_one(&other).await.unwrap();
+    assert!(
+        page(Tab::Pending, None, None)
+            .await
+            .unwrap()
+            .cards
+            .is_empty()
+    );
+    let first = page(Tab::History, Some(1), None).await.unwrap().0;
+    assert!(first.next_cursor.is_some());
+    let last = page(Tab::History, Some(1), first.next_cursor)
+        .await
+        .unwrap()
+        .0;
+    assert!(last.next_cursor.is_none());
+    assert_ne!(first.cards[0].id, last.cards[0].id);
+    assert!([first.cards[0].status, last.cards[0].status].contains(&"expired"));
+    assert!(matches!(
+        page(Tab::History, None, Some("bad".into())).await,
+        Err(AppError::BadRequest(_))
+    ));
+}
+
+#[tokio::test]
+async fn action_cards_require_current_group_access_and_link_to_the_group() {
+    use crate::models::{assistant_conversation, assistant_group};
+    use crate::services::{
+        assistant_acknowledgement_service as acks, assistant_action_cards::Tab,
+        assistant_group_service as groups,
+    };
+    let f = crate::services::assistant_authority_tests::orchestrator_fixture("action_cards_groups")
+        .await;
+    let db = &f.state.db;
+    let group = groups::create(
+        db,
+        &f.owner,
+        "Review",
+        &[f.row.agent_id.clone().unwrap()],
+        "user",
+    )
+    .await
+    .unwrap();
+    acks::request(
+        db,
+        &f.chat,
+        acks::Request {
+            kind: "action",
+            service: None,
+            tool: Some("nyxid__create_schedule"),
+            arguments: Some(&json!({})),
+            summary: "Group action",
+            platform: false,
+        },
+    )
+    .await
+    .unwrap();
+    db.collection::<bson::Document>(assistant_conversation::COLLECTION_NAME)
+        .update_one(doc! {"_id":&f.row.id}, doc! {"$set":{"group_id":&group.id}})
+        .await
+        .unwrap();
+    let pending = || {
+        action_cards(
+            State(f.state.clone()),
+            test_auth_user(&f.owner),
+            Query(ActionCardQuery {
+                status: Tab::Pending,
+                limit: None,
+                cursor: None,
+            }),
+        )
+    };
+    let page = pending().await.unwrap().0;
+    assert_eq!(page.cards.len(), 1);
+    assert_eq!(
+        page.cards[0].review_path,
+        format!("/assistant?c={}", group.id)
+    );
+    db.collection::<bson::Document>(assistant_group::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&group.id},
+            doc! {"$set":{"user_id":Uuid::new_v4().to_string()}},
+        )
+        .await
+        .unwrap();
+    assert!(pending().await.unwrap().cards.is_empty());
+}
+
+#[tokio::test]
 async fn history_keeps_user_decisions_and_receipts_with_their_message_pages() {
     use crate::models::assistant_acknowledgement::{
         AssistantAcknowledgement, COLLECTION_NAME as ACKS,
@@ -3549,6 +3747,7 @@ async fn cards_decided_during_a_turn_are_reported_to_the_next_turn_exactly_once(
         automation_update: None,
         voice_request_id: None,
         continuation_receipt_id: None,
+        workspace_origin: None,
         skill_selection: None,
         operation_selection: None,
         operation_contract_digest: None,
@@ -5190,6 +5389,60 @@ async fn http_turns_inherit_specialist_model_and_preserve_explicit_and_existing_
     server.abort();
 }
 
+async fn cache_reasoning_profile(state: &AppState, model: &str) {
+    let row = ModelInfo::parse(&json!({"id":model, "default_reasoning_effort":"low",
+        "supported_reasoning_efforts":["low","high"]}))
+    .unwrap();
+    MODELS.lock().await.insert(
+        format!("{}:{OWNER}", state.db.name()),
+        (std::time::Instant::now(), Some(vec![row])),
+    );
+}
+
+#[tokio::test]
+async fn reasoning_rejection_clears_only_the_thread_and_surfaces_model_unavailable() {
+    let (state, calls, server) = setup_script(None, Duration::ZERO, vec!["effort_rejected"]).await;
+    let agent = crate::services::assistant_team_service::ensure_nyxbot(&state.db, OWNER)
+        .await
+        .unwrap();
+    cache_reasoning_profile(&state, engine::DEFAULT_MODEL).await;
+    let Json(saved) = crate::handlers::assistant_team::update_agent(
+        State(state.clone()),
+        test_auth_user(OWNER),
+        Path(agent.id.clone()),
+        Json(serde_json::from_value(json!({"reasoning_effort":"high"})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["reasoning_effort"], "high");
+    let reply = run_turn_to_reply(&state).await;
+    assert_eq!(reply.error_code.as_deref(), Some("model_unavailable"));
+    let row = settled(&state).await;
+    assert!(row.reasoning_effort.is_none());
+    assert_eq!(
+        crate::services::assistant_team_service::agent(&state.db, OWNER, &agent.id)
+            .await
+            .unwrap()
+            .reasoning_effort
+            .as_deref(),
+        Some("high")
+    );
+    let _ = drain(
+        turns(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            conversation_turn(&row.id, "retry"),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let calls = calls.lock().await;
+    assert_eq!(calls[0].body["reasoning"], json!({"effort":"high"}));
+    assert!(calls[1].body.get("reasoning").is_none());
+    server.abort();
+}
+
 /// The model selector validates against NyxAgent's live list, refuses busy
 /// threads, resets the context on a real change and audits who changed it.
 #[tokio::test]
@@ -5212,7 +5465,7 @@ async fn model_selection_uses_the_live_list_resets_context_and_is_audited() {
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
-            {"id": "nyxagent/chat"}, {"id": "nyxagent/research"},
+            {"id": "nyxagent/chat", "default_reasoning_effort":"low","supported_reasoning_efforts":["low","high"]}, {"id": "nyxagent/research"},
             {"id": "nyxagent/retired", "available": false},
         ]})))
         .mount(&upstream)
@@ -5241,6 +5494,7 @@ async fn model_selection_uses_the_live_list_resets_context_and_is_audited() {
             Path(row.id.clone()),
             Json(ModelRequest {
                 model: model.into(),
+                reasoning_effort: None,
             }),
         )
     };
@@ -5266,7 +5520,40 @@ async fn model_selection_uses_the_live_list_resets_context_and_is_audited() {
         );
         assert_eq!(error.error_code(), 12103);
     }
+    let choose = |user: &str, effort: Option<&str>| {
+        change_model(
+            State(state.clone()),
+            test_auth_user(user),
+            Path(row.id.clone()),
+            Json(ModelRequest {
+                model: engine::DEFAULT_MODEL.into(),
+                reasoning_effort: Some(effort.map(str::to_owned)),
+            }),
+        )
+    };
+    assert!(matches!(
+        choose(OWNER, Some("unsupported")).await,
+        Err(AppError::AssistantModelUnavailable)
+    ));
+    assert!(
+        choose(&Uuid::new_v4().to_string(), Some("high"))
+            .await
+            .is_err()
+    );
+    let Json(selected) = choose(OWNER, Some("high")).await.unwrap();
+    assert_eq!(selected.reasoning_effort.as_deref(), Some("high"));
+    assert!(selected.context_reset_reason.is_none());
+    assert!(
+        choose(OWNER, None)
+            .await
+            .unwrap()
+            .0
+            .reasoning_effort
+            .is_none()
+    );
+    let _ = choose(OWNER, Some("high")).await.unwrap();
     let Json(updated) = change("nyxagent/research").await.unwrap();
+    assert!(updated.reasoning_effort.is_none());
     assert_eq!(updated.model, "nyxagent/research");
     let stored = engine::get(&state.db, OWNER, &row.id).await.unwrap();
     assert_eq!(stored.model, "nyxagent/research");
@@ -5278,6 +5565,14 @@ async fn model_selection_uses_the_live_list_resets_context_and_is_audited() {
     let logs = state
         .db
         .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME);
+    assert_eq!(
+        logs.count_documents(
+            doc! {"event_type":"assistant_reasoning_changed","event_data.conversation_id":&row.id}
+        )
+        .await
+        .unwrap(),
+        4
+    );
     let audit = logs
         .find_one(doc! {"event_type": "assistant_model_changed"})
         .await
@@ -5309,6 +5604,37 @@ async fn model_selection_uses_the_live_list_resets_context_and_is_audited() {
             .any(|row| row.id == "nyxagent/retired" && !row.available)
     );
     server.abort();
+}
+
+#[test]
+fn model_response_keeps_only_complete_reasoning_capabilities() {
+    let mut profile = json!({"id":"nyxagent/chat", "default_reasoning_effort":"high",
+        "supported_reasoning_efforts":["low","high","future"]});
+    let render = |profile: &Value| serde_json::to_value(model_response(profile).unwrap()).unwrap();
+    let row = render(&profile);
+    assert_eq!(row["default_reasoning_effort"], "high");
+    assert_eq!(
+        row["supported_reasoning_efforts"],
+        json!(["low", "high", "future"])
+    );
+    for invalid in [
+        json!([]),
+        json!(["low"]),
+        json!(["high", null]),
+        json!(["high", "high"]),
+    ] {
+        profile["supported_reasoning_efforts"] = invalid;
+        assert!(
+            render(&profile)
+                .get("supported_reasoning_efforts")
+                .is_none()
+        );
+    }
+    assert!(
+        render(&json!({"id":"nyxagent/chat"}))
+            .get("default_reasoning_effort")
+            .is_none()
+    );
 }
 
 #[test]
@@ -5518,7 +5844,12 @@ async fn capacity_refusals_recover_after_old_retry_limit_and_slow_proof_respects
 {
     for code in ["http_capacity", "http_draining", "http_busy"] {
         let (state, calls, server) = setup_script(None, Duration::ZERO, vec![code; 5]).await;
-        let reply = run_turn_to_reply(&state).await;
+        let mut backoffs = state
+            .jobs
+            .capacity
+            .for_turn(TurnOrigin::User)
+            .observe_backoffs();
+        let (reply, ()) = tokio::join!(run_turn_to_reply(&state), backoffs.advance(5));
         assert_eq!(reply.status, "completed");
         assert_eq!(calls.lock().await.len(), 6);
         server.abort();
@@ -5962,6 +6293,7 @@ async fn proxy_model_billing_refusals_settle_with_specific_code_and_original_ups
         let mut auth = test_auth_user(OWNER);
         auth.api_key_id = Some(row.credential_api_key_id.clone());
         auth.assistant_turn_fence = Some(Box::new(AssistantTurnFence {
+            guild: None,
             channel_adapter_origin: None,
             invocation_id: None,
             invocation_controlled: false,

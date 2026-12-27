@@ -785,7 +785,10 @@ async fn signed_node_vendor(
     let host = host.to_owned();
     let key = rcgen::generate_simple_self_signed(vec![host.clone()]).unwrap();
     let certificate = reqwest::Certificate::from_der(key.cert.der()).unwrap();
-    let config = rustls::ServerConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![key.cert.der().clone()],

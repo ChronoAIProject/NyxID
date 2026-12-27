@@ -468,9 +468,17 @@ row vanished while its credential stayed stored. It now correctly shows up as
 ### Delete leaves a tombstone
 
 `Delete` soft-deletes the `UserService` row (`is_active = false`) and hard-deletes
-the credential and endpoint. The tombstone is invisible everywhere, including
+the credential and endpoint. The credential stays when another active service
+of the same owner uses it. The tombstone is invisible everywhere, including
 the management listing, because `list_keys` drops any row whose endpoint is
 missing.
+
+[Personal connection transfer](ADMIN_OWNERSHIP_TRANSFERS.md#connections)
+uses the same tombstone and removes both dedicated backing rows. Acceptance
+creates a new destination bundle through the [history writer](SERVICE_HISTORY.md#capture-and-ordering).
+The accepting person starts its history. NyxID records the source deletion
+as a system operation. The original UUID, change journal
+and execution references remain scoped to the sender.
 
 ### Two listings, deliberately different
 
@@ -572,7 +580,9 @@ Inactive automatic rows are reconciled away to release their unique
 
 ### Automatic no-auth connections and optional providers
 
-When a listing is allowed to provision, active HTTP catalog services with
+For services with an explicit `platform_key`, see
+[personal and org provisioning](PLATFORM_KEYS_AND_INFERENCE.md#personal-and-org-provisioning).
+Otherwise, when a listing is allowed to provision, active HTTP catalog services with
 `auth_method = "none"`, no required user credential, and category `connection`
 or `internal` may auto-connect under the existing visibility and consent rules.
 Optional `ServiceProviderRequirement` (SPR) rows do not block these connections;
@@ -861,7 +871,7 @@ legacy resolution: no `api_key_id` plus `source=auto_provision` selects the hist
 platform path; other rows use the user path. Catalog `platform_key` grants are live,
 owner-scoped, and independent of catalog provider linkage. Person UUIDs grant that
 person; org UUIDs grant proxy-capable active members and org-owned connections.
-Public grants auto-connect active people in their personal section only. Restricted
+For stored platform keys, public grants auto-connect active people in their personal section only. Restricted
 grants auto-connect directly allowlisted people and org owners reached through active
 `can_proxy()` memberships. Reconciliation and the idempotent startup sweep remove
 public-audience org automatic rows and orphan endpoints. Explicit org platform

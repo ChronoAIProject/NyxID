@@ -65,7 +65,6 @@ import {
   normalizeBillingSearch,
   type BillingSearch,
   type BillingUsagePeriod,
-  type BillingUsageRow,
 } from "@/schemas/billing";
 import "@/components/billing/billing-page.css";
 
@@ -418,7 +417,7 @@ function UsageFilters({
   period,
   onPeriodChange,
 }: {
-  services: { key: string; name: string; rows: BillingUsageRow[] }[];
+  services: ReturnType<typeof groupRows>;
   values: string[];
   disabled: boolean;
   onServicesChange: (values: string[]) => void;
@@ -439,7 +438,7 @@ function UsageFilters({
       options={services.map((group) => ({
         id: group.key,
         label: group.name,
-        detail: group.rows[0]?.service_slug ?? undefined,
+        detail: group.slug ?? undefined,
       }))}
       limit={BILLING_SERVICE_FILTER_LIMIT}
     >

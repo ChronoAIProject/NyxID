@@ -1,4 +1,5 @@
 const { randomUUID } = require("node:crypto");
+const { appendFileSync } = require("node:fs");
 const { performanceDestination } = require("./load-env");
 
 const definitions = new Map([
@@ -6,6 +7,42 @@ const definitions = new Map([
   ["user_perceived_anr_rate", ["android", "google_play_vitals"]],
   ["crashes_per_100_sessions", ["ios", "app_store_connect"]],
 ]);
+
+// In Actions, check the explicit production inputs before contacting a store.
+// Keep local CLI authentication (including Google application defaults) intact.
+function storeImportReady(platform, env = process.env) {
+  if (env.GITHUB_ACTIONS !== "true") return true;
+  const required = [
+    "PROD_PERFORMANCE_POSTHOG_HOST",
+    "PROD_PERFORMANCE_POSTHOG_TOKEN",
+    ...(platform === "ios"
+      ? [
+          "PROD_APPLE_ASC_APP_ID",
+          "ASC_API_KEY_ID",
+          "ASC_API_KEY_ISSUER_ID",
+          "ASC_API_KEY_P8",
+        ]
+      : ["PLAY_SERVICE_ACCOUNT_JSON"]),
+  ];
+  const missing = required.filter((key) => !env[key]?.trim());
+  if (missing.length) {
+    const message = `Missing store reporting settings: ${missing.join(", ")}.`;
+    if (env.STORE_IMPORT_OPTIONAL !== "true") throw new Error(message);
+    const warning = `Skipped ${platform} reliability import. ${message}`;
+    console.warn(`::warning::${warning}`);
+    if (env.GITHUB_STEP_SUMMARY)
+      appendFileSync(env.GITHUB_STEP_SUMMARY, warning + "\n");
+    return false;
+  }
+  if (
+    !performanceDestination(
+      env.PROD_PERFORMANCE_POSTHOG_HOST,
+      env.PROD_PERFORMANCE_POSTHOG_TOKEN,
+    )
+  )
+    throw new Error("Invalid production PostHog host or project token");
+  return true;
+}
 
 function eventFor(row, observedAt) {
   const { platform, source, metric, report_date, rate_pct, population_count } =
@@ -87,4 +124,4 @@ async function publishRows(
   }
   return batch.length;
 }
-module.exports = { publishRows };
+module.exports = { publishRows, storeImportReady };

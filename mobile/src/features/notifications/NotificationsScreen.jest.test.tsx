@@ -223,7 +223,7 @@ it.each([
   } as const;
   if (kind in badge) {
     const [icon] = screen.getByTestId(`notification-badge-${kind}`).queryAll(
-      (node) => node.props["data-testid"] === `notification-kind-icon-${kind}`,
+      (node) => node.props.testID === `notification-kind-icon-${kind}`,
     );
     expect(icon?.props.stroke).toBe(badge[kind as keyof typeof badge]);
   }

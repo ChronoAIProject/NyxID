@@ -777,10 +777,17 @@ pub(crate) async fn cancel_background(
                 )
         })
         .map(|binding| binding.response_id.as_str());
-    let path = id.filter(|_| turn.platform_origin.is_none()).map_or_else(
-        || "v1/responses/cancel".into(),
-        |id| format!("v1/responses/{id}/cancel"),
-    );
+    // A stopped workspace window retains its admission key even after
+    // settlement clears the running response.
+    let path = id
+        .filter(|_| {
+            turn.platform_origin.is_none()
+                && turn.guild.as_ref().is_none_or(|g| g.owner_kind.is_person())
+        })
+        .map_or_else(
+            || "v1/responses/cancel".into(),
+            |id| format!("v1/responses/{id}/cancel"),
+        );
     let mut outcome = "cancel_unconfirmed";
     let mut ordered = false;
     let mut stopped_binding = None;
@@ -1570,7 +1577,14 @@ async fn recover_window(
                 .map_err(|_| TurnError::internal("first_byte_timeout", "first_byte"))?
                 .map_err(|_| TurnError::internal("invalid_stream", "upstream_response"))?;
                 let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                let code = upstream_error_code(status, &value);
+                let code = Box::pin(response_refusal_code(
+                    state,
+                    row,
+                    input.body["reasoning"]["effort"].as_str(),
+                    status,
+                    &value,
+                ))
+                .await;
                 if let Some(expiry) = source_expiry {
                     if first_channel_refusal && status == 503 && code == "capacity_exceeded" {
                         let started = active

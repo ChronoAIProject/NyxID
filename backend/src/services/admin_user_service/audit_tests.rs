@@ -335,10 +335,11 @@ async fn admin_audit_request_command_counts() {
                 // One live-person lookup and one read for each schedule timing.
                 Action::Create => 15,
                 Action::Role => 12,
-                Action::Sessions => 14,
+                // Revocations probe the partial identity receiver index once.
+                Action::Sessions => 15,
                 Action::Update => 10,
                 Action::Status => 13,
-                Action::Password => 16,
+                Action::Password => 17,
                 Action::Email => 7,
             },
             "{action:?}: {commands:?}"
@@ -530,7 +531,7 @@ async fn admin_retry_responses_and_noop_audit_preserve_existing_contracts() {
 }
 
 #[tokio::test]
-async fn admin_shared_session_revocation_adds_no_commands_or_audit() {
+async fn admin_shared_session_revocation_probes_receivers_once_without_audit() {
     let f = fixture().await;
     assert_eq!(
         REQUEST
@@ -540,7 +541,7 @@ async fn admin_shared_session_revocation_adds_no_commands_or_audit() {
         1
     );
     let commands = f.monitor.lock().unwrap().commands.clone();
-    assert_eq!(commands.len(), 9, "shared revocation: {commands:?}");
+    assert_eq!(commands.len(), 10, "shared revocation: {commands:?}");
     let observed: Vec<_> = commands
         .iter()
         .map(|(name, collection)| (name.as_str(), collection.as_str()))
@@ -550,6 +551,7 @@ async fn admin_shared_session_revocation_adds_no_commands_or_audit() {
         [
             ("update", "users"),
             ("update", "sessions"),
+            ("find", "oauth_clients"),
             ("update", "mfa_challenges"),
             ("update", "sessions"),
             ("update", "login_approvals"),

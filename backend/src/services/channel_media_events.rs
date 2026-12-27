@@ -191,19 +191,16 @@ pub async fn admission(db: &Database, request: &MediaRequest) -> AppResult<Optio
     else {
         return Ok(None);
     };
-    let key = format!(
-        "{:x}",
-        Sha256::digest(
-            format!(
-                "v1\0{}\0{}\0{}\0{}",
-                authorized.bot.id,
-                canonical_platform(&request.channel.platform),
-                request.chat_id,
-                native
-            )
-            .as_bytes()
+    let key = hex::encode(Sha256::digest(
+        format!(
+            "v1\0{}\0{}\0{}\0{}",
+            authorized.bot.id,
+            canonical_platform(&request.channel.platform),
+            request.chat_id,
+            native
         )
-    );
+        .as_bytes(),
+    ));
     let items = [
         (false, &source.attachments),
         (true, &source.embedded_attachments),

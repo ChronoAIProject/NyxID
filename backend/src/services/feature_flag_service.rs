@@ -115,24 +115,13 @@ const SERVICE_MONITORING_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
-/// Operator gate for the Aevatar chat wire-log diagnostic. Off by default and
-/// toggled at runtime (platform-global, org cohort, or per user) so enabling a
-/// browser-side capture of raw assistant payloads never needs a redeploy.
-pub const AEVATAR_CHAT_WIRE_LOG_FLAG_KEY: &str = "experimental:aevatar-chat-wire-log";
-
-const AEVATAR_CHAT_WIRE_LOG_FLAG: FeatureFlagDef = FeatureFlagDef {
-    key: AEVATAR_CHAT_WIRE_LOG_FLAG_KEY,
-    description: "Exposes the Aevatar chat wire-log diagnostic (per-browser capture).",
-    default_enabled: false,
-};
-
 /// Operator-selected engine for the human assistant surface. The backend
 /// direct routes enforce this independently of the frontend selection.
 pub const DIRECT_CHAT_ENGINE_FLAG_KEY: &str = "experimental:direct-chat-engine";
 
 const DIRECT_CHAT_ENGINE_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: DIRECT_CHAT_ENGINE_FLAG_KEY,
-    description: "Selects direct Chrono-LLM instead of Aevatar for assistant chat.",
+    description: "Enables Direct Chat through Chrono-LLM.",
     default_enabled: false,
 };
 
@@ -261,7 +250,7 @@ const ASSISTANT_CMA_SANDBOXES_FLAG: FeatureFlagDef = FeatureFlagDef {
 pub const NYXAGENT_ENGINE_FLAG_KEY: &str = "assistant:nyxagent-engine";
 const NYXAGENT_ENGINE_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: NYXAGENT_ENGINE_FLAG_KEY,
-    description: "Routes assistant chat through NyxAgent (catalog slug llm-nyx) instead of Aevatar.",
+    description: "Routes assistant chat through NyxAgent (catalog slug llm-nyx).",
     default_enabled: true,
 };
 
@@ -269,6 +258,33 @@ pub const SHARED_AGENTS_FLAG_KEY: &str = "assistant:shared-agents";
 const SHARED_AGENTS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: SHARED_AGENTS_FLAG_KEY,
     description: "Allows personal specialist sharing after all replicas enforce shared authority and consent.",
+    default_enabled: false,
+};
+
+pub const COMBINED_OFFER: &str = "handovers:combined-offer";
+pub const ADMIN_TAKEOVER: &str = "handovers:admin-takeover";
+const ADMIN_TAKEOVER_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: ADMIN_TAKEOVER,
+    description: "Allow organization administrators to offer a former member's automations.",
+    default_enabled: false,
+};
+const COMBINED_OFFER_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: COMBINED_OFFER,
+    description: "Allow personal owners to offer multiple resources together.",
+    default_enabled: false,
+};
+
+pub const AUTOMATION_TRANSFER: &str = "automations:ownership-transfer";
+const AUTOMATION_TRANSFER_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: AUTOMATION_TRANSFER,
+    description: "Allow personal automation transfers with recipient review and paused setup.",
+    default_enabled: false,
+};
+
+pub const SPECIALIST_TRANSFER: &str = "assistant:specialist-transfer";
+const SPECIALIST_TRANSFER_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: SPECIALIST_TRANSFER,
+    description: "Allow personal owners to transfer specialists after recipient acceptance.",
     default_enabled: false,
 };
 
@@ -369,6 +385,12 @@ const ASSISTANT_LIVE_TURN_GATE_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+const CONNECTION_TRANSFER_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: super::ownership_transfer_service::connection::FLAG,
+    description: "Allow personal owners to transfer eligible app connections with recipient consent.",
+    default_enabled: false,
+};
+
 const SAVED_LOGIN_CREATIONS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: super::saved_login_service::receipt_create::FLAG,
     description: "Enable receipt-backed saved-login creation after the fleet supports receipt cleanup.",
@@ -411,6 +433,42 @@ pub const AGENT_LEARNING_FLAG_KEY: &str = "assistant:agent-learning";
 const AGENT_LEARNING_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: AGENT_LEARNING_FLAG_KEY,
     description: "Allows opt-in automatic learning proposals for assistant agents.",
+    default_enabled: false,
+};
+
+pub const WORKSPACE_ORG_AGENTS_FLAG_KEY: &str = "assistant:workspace-org-agents";
+const WORKSPACE_ORG_AGENTS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACE_ORG_AGENTS_FLAG_KEY,
+    description: "Allow organization specialists in their organization’s workspaces after fleet readiness and explicit administrator consent.",
+    default_enabled: false,
+};
+
+pub const WORKSPACE_SETUP_FLAG_KEY: &str = "assistant:workspace-setup";
+const WORKSPACE_SETUP_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACE_SETUP_FLAG_KEY,
+    description: "Review and approve private workspace setup proposals in NyxBot chat.",
+    default_enabled: false,
+};
+
+// Independent rollout. CMA must accept signed personal principals first.
+pub const WORKSPACE_CMA_FLAG_KEY: &str = "assistant:workspace-cma-agents";
+const WORKSPACE_CMA_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACE_CMA_FLAG_KEY,
+    description: "Let people link their own CMA agents to Workspaces.",
+    default_enabled: false,
+};
+
+pub const WORKSPACES_FLAG_KEY: &str = "assistant:workspaces";
+const WORKSPACES_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACES_FLAG_KEY,
+    description: "Show personal and organization workspaces in the assistant.",
+    default_enabled: false,
+};
+
+pub const ASSISTANT_GUILD_FLAG_KEY: &str = "assistant:guild";
+const ASSISTANT_GUILD_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: ASSISTANT_GUILD_FLAG_KEY,
+    description: "Let personal NyxBot and specialist agents receive work in a workspace when their owner shares them.",
     default_enabled: false,
 };
 
@@ -625,14 +683,24 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_INVOCATIONS_FLAG,
     MACHINE_CAPABILITIES_FLAG,
     SAVED_LOGIN_CREATIONS_FLAG,
+    CONNECTION_TRANSFER_FLAG,
     MACHINE_CONTEXTS_FLAG,
     ORG_INSTRUCTION_FLAG,
     EXECUTION_PERMISSIONS_FLAG,
     HOSTED_CONNECT_INTENT_FLAG,
     AGENT_LEARNING_FLAG,
     ASSISTANT_NOTIFICATIONS_FLAG,
+    ASSISTANT_GUILD_FLAG,
+    WORKSPACES_FLAG,
+    WORKSPACE_SETUP_FLAG,
+    WORKSPACE_CMA_FLAG,
+    WORKSPACE_ORG_AGENTS_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
+    COMBINED_OFFER_FLAG,
+    ADMIN_TAKEOVER_FLAG,
+    AUTOMATION_TRANSFER_FLAG,
+    SPECIALIST_TRANSFER_FLAG,
     ORG_SPECIALIST_CHANNELS_FLAG,
     SHARED_AGENTS_FLAG,
     ASSISTANT_VOICE_FLAG,
@@ -652,7 +720,6 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
         description: "Platform model catalog; activation requires complete model execution and billing readiness.",
         default_enabled: false,
     },
-    AEVATAR_CHAT_WIRE_LOG_FLAG,
     DIRECT_CHAT_ENGINE_FLAG,
     NYXBOT_GATEWAY_FLAG_DEFS[0],
     NYXBOT_GATEWAY_FLAG_DEFS[1],
@@ -714,14 +781,24 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_INVOCATIONS_FLAG,
     MACHINE_CAPABILITIES_FLAG,
     SAVED_LOGIN_CREATIONS_FLAG,
+    CONNECTION_TRANSFER_FLAG,
     MACHINE_CONTEXTS_FLAG,
     ORG_INSTRUCTION_FLAG,
     EXECUTION_PERMISSIONS_FLAG,
     HOSTED_CONNECT_INTENT_FLAG,
     AGENT_LEARNING_FLAG,
     ASSISTANT_NOTIFICATIONS_FLAG,
+    ASSISTANT_GUILD_FLAG,
+    WORKSPACES_FLAG,
+    WORKSPACE_SETUP_FLAG,
+    WORKSPACE_CMA_FLAG,
+    WORKSPACE_ORG_AGENTS_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
+    COMBINED_OFFER_FLAG,
+    ADMIN_TAKEOVER_FLAG,
+    AUTOMATION_TRANSFER_FLAG,
+    SPECIALIST_TRANSFER_FLAG,
     ORG_SPECIALIST_CHANNELS_FLAG,
     SHARED_AGENTS_FLAG,
     ASSISTANT_VOICE_FLAG,
@@ -741,7 +818,6 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
         description: "Platform model catalog; activation requires complete model execution and billing readiness.",
         default_enabled: false,
     },
-    AEVATAR_CHAT_WIRE_LOG_FLAG,
     DIRECT_CHAT_ENGINE_FLAG,
     NYXBOT_GATEWAY_FLAG_DEFS[0],
     NYXBOT_GATEWAY_FLAG_DEFS[1],
@@ -761,6 +837,41 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
 /// Look up a flag definition by key. `None` for unknown keys.
 pub fn find_flag(key: &str) -> Option<&'static FeatureFlagDef> {
     FEATURE_FLAGS.iter().find(|f| f.key == key)
+}
+
+/// Flags that take their default from another flag. Whoever has the second one
+/// also has the first, until an override of the first says otherwise. Every
+/// workspace feature belongs here, so people who try workspaces get new parts
+/// without another switch.
+const FOLLOWED_FLAGS: &[(&str, &str)] = &[
+    (WORKSPACES_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
+    (WORKSPACE_SETUP_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
+    (WORKSPACE_ORG_AGENTS_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
+];
+
+/// The flag that decides the default of `key`. It follows no flag itself.
+pub fn followed_flag(key: &str) -> Option<&'static str> {
+    FOLLOWED_FLAGS
+        .iter()
+        .find(|(follower, _)| *follower == key)
+        .map(|(_, followed)| *followed)
+}
+
+/// What `key` follows, unless it is a runtime definition with the same name.
+fn followed_definition(key: &str, id: Option<&str>) -> Option<&'static FeatureFlagDef> {
+    id.is_none()
+        .then(|| followed_flag(key).and_then(find_flag))?
+}
+
+/// The flags whose overrides decide `keys`.
+fn with_followed<'a>(keys: &[&'a str]) -> Vec<&'a str> {
+    let mut all = keys.to_vec();
+    for followed in keys.iter().filter_map(|key| followed_flag(key)) {
+        if !all.contains(&followed) {
+            all.push(followed);
+        }
+    }
+    all
 }
 
 /// A resolved definition. Built-in definitions have no runtime creator.
@@ -1034,7 +1145,17 @@ fn resolve_definitions_from_overrides<'a>(
 ) -> Vec<String> {
     let mut enabled_keys = Vec::new();
     for (key, default_enabled, definition_id) in definitions {
-        let mut enabled = default_enabled;
+        let mut enabled = match followed_definition(key, definition_id) {
+            Some(followed) => !resolve_definitions_from_overrides(
+                [(followed.key, followed.default_enabled, None)],
+                platform,
+                org,
+                member_user_id,
+                role,
+            )
+            .is_empty(),
+            None => default_enabled,
+        };
         if let Some(v) = pick_override(platform, key, FlagTargetKind::Global, None, definition_id) {
             enabled = v;
         }
@@ -1181,7 +1302,17 @@ pub(crate) fn resolve_personal_definitions<'a>(
     let mut enabled_keys = Vec::new();
     for (key, default_enabled, definition_id) in definitions {
         let mut enabled = pick_override(platform, key, FlagTargetKind::Global, None, definition_id)
-            .unwrap_or(default_enabled);
+            .unwrap_or_else(|| match followed_definition(key, definition_id) {
+                Some(followed) => !resolve_personal_definitions(
+                    [(followed.key, followed.default_enabled, None)],
+                    platform,
+                    org_rows,
+                    memberships,
+                    user_id,
+                )
+                .is_empty(),
+                None => default_enabled,
+            });
         if let Some(org_value) =
             resolve_org_membership_override(org_rows, key, memberships, user_id, definition_id)
         {
@@ -1252,7 +1383,8 @@ pub async fn resolve_enabled_features(
     ))
 }
 
-/// A cleared deny must pass readiness if it restores an enabled parent.
+/// A cleared deny must pass readiness if it restores an enabled parent. For a
+/// flag that follows another one, the overrides of both decide.
 pub(super) async fn clear_enables_inherited_override(
     db: &mongodb::Database,
     session: &mut mongodb::ClientSession,
@@ -1262,18 +1394,32 @@ pub(super) async fn clear_enables_inherited_override(
 ) -> AppResult<bool> {
     use crate::models::org_membership::{COLLECTION_NAME as MEMBERS, OrgMembership};
     let rows = db.collection::<FeatureFlagOverride>(COLLECTION_NAME);
-    let global = rows
-        .find_one(
-            doc! {"flag_key":key,"definition_id":null,"org_user_id":null,
-            "target_kind":"global","enabled":true},
-        )
-        .session(&mut *session)
-        .await?
-        .is_some();
+    let keys = with_followed(&[key]);
+    let follows = keys.len() > 1;
     if kind != FlagTargetKind::User {
-        return Ok(kind == FlagTargetKind::Org && global);
+        let mut filter = doc! {"flag_key":{"$in":&keys},"definition_id":null,"enabled":true};
+        if !follows {
+            if kind != FlagTargetKind::Org {
+                return Ok(false);
+            }
+            filter.extend(doc! {"org_user_id":null,"target_kind":"global"});
+        }
+        return Ok(rows
+            .find_one(filter)
+            .session(&mut *session)
+            .await?
+            .is_some());
     }
     let actor = target.ok_or_else(|| AppError::BadRequest("Missing user target".into()))?;
+    let mut cursor = rows
+        .find(
+            doc! {"flag_key":{"$in":&keys},"definition_id":null,"org_user_id":null,
+            "$or":[{"target_kind":"global"},{"target_kind":"user","target_key":actor}]},
+        )
+        .session(&mut *session)
+        .await?;
+    let platform: Vec<FeatureFlagOverride> = cursor.stream(&mut *session).try_collect().await?;
+    let default_enabled = find_flag(key).is_some_and(|flag| flag.default_enabled);
     let mut cursor = db
         .collection::<OrgMembership>(MEMBERS)
         .find(doc! {"member_user_id":actor,"revoked_at":null})
@@ -1281,11 +1427,18 @@ pub(super) async fn clear_enables_inherited_override(
         .await?;
     let memberships: Vec<OrgMembership> = cursor.stream(&mut *session).try_collect().await?;
     if memberships.is_empty() {
-        return Ok(global);
+        return Ok(!resolve_personal_definitions(
+            [(key, default_enabled, None)],
+            &platform,
+            &[],
+            &[],
+            actor,
+        )
+        .is_empty());
     }
     let orgs: Vec<_> = memberships.iter().map(|m| &m.org_user_id).collect();
     let mut cursor = rows
-        .find(doc! {"flag_key":key,"definition_id":null,"org_user_id":{"$in":orgs}})
+        .find(doc! {"flag_key":{"$in":&keys},"definition_id":null,"org_user_id":{"$in":orgs}})
         .session(&mut *session)
         .await?;
     let mut by_org: HashMap<String, Vec<FeatureFlagOverride>> = HashMap::new();
@@ -1296,8 +1449,14 @@ pub(super) async fn clear_enables_inherited_override(
     }
     Ok(memberships.iter().any(|m| {
         let overrides = by_org.get(&m.org_user_id).map_or(&[][..], Vec::as_slice);
-        !resolve_definitions_from_overrides([(key, global, None)], &[], overrides, actor, m.role)
-            .is_empty()
+        !resolve_definitions_from_overrides(
+            [(key, default_enabled, None)],
+            &platform,
+            overrides,
+            actor,
+            m.role,
+        )
+        .is_empty()
     }))
 }
 
@@ -1363,6 +1522,83 @@ pub(crate) async fn personal_feature_snapshot(
         enabled,
         memberships,
     })
+}
+
+/// Resolve built-in flags for one bounded page, sharing the same membership
+/// and override reads. Apply precisely the personal precedence rules.
+pub(crate) async fn personal_batch(
+    db: &mongodb::Database,
+    owners: &[&str],
+    keys: &[&str],
+) -> AppResult<HashSet<String>> {
+    let definitions = keys
+        .iter()
+        .map(|k| {
+            find_flag(k)
+                .map(|d| (d.key, d.default_enabled, None))
+                .ok_or_else(|| AppError::Internal("Unknown built-in flag".into()))
+        })
+        .collect::<AppResult<Vec<_>>>()?;
+    Ok(personal_page(db, owners, &definitions)
+        .await?
+        .into_iter()
+        .filter_map(|(id, enabled)| (enabled.len() == keys.len()).then_some(id))
+        .collect())
+}
+
+/// Read memberships and relevant overrides once for a bounded page of people.
+pub(crate) async fn personal_page(
+    db: &mongodb::Database,
+    owners: &[&str],
+    definitions: &[(&str, bool, Option<&str>)],
+) -> AppResult<HashMap<String, Vec<String>>> {
+    use crate::models::org_membership::{self, OrgMembership};
+    if owners.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let keys: Vec<_> = definitions.iter().map(|d| d.0).collect();
+    let memberships: Vec<OrgMembership> = db
+        .collection(org_membership::COLLECTION_NAME)
+        .find(doc! {"member_user_id":{"$in":owners},"revoked_at":null})
+        .await?
+        .try_collect()
+        .await?;
+    let mut scopes = vec![bson::Bson::Null];
+    let mut roles: HashMap<String, Vec<_>> = HashMap::new();
+    for m in memberships {
+        scopes.push(m.org_user_id.clone().into());
+        roles
+            .entry(m.member_user_id)
+            .or_default()
+            .push((m.org_user_id, m.role));
+    }
+    let mut filter = doc! {
+        "org_user_id":{"$in":scopes},"flag_key":{"$in":with_followed(&keys)},
+        "$or":[{"target_kind":{"$ne":"user"}},{"target_key":{"$in":owners}}]
+    };
+    if definitions.iter().all(|d| d.2.is_none()) {
+        filter.insert("definition_id", bson::Bson::Null);
+    }
+    let rows: Vec<FeatureFlagOverride> = db
+        .collection(COLLECTION_NAME)
+        .find(filter)
+        .await?
+        .try_collect()
+        .await?;
+    let (org, platform): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.org_user_id.is_some());
+    Ok(owners
+        .iter()
+        .map(|&id| {
+            let enabled = resolve_personal_definitions(
+                definitions.iter().copied(),
+                &platform,
+                &org,
+                roles.get(id).map_or(&[], Vec::as_slice),
+                id,
+            );
+            (id.to_owned(), enabled)
+        })
+        .collect())
 }
 
 /// Resolve just the built-in diagnostics flag, sharing its override snapshot
@@ -1536,25 +1772,6 @@ pub async fn billing_recipient_rollout_enabled(
     Ok(enabled.iter().any(|key| key == BILLING_FLAG_KEY))
 }
 
-/// Whether the Aevatar chat wire-log diagnostic is enabled for the acting user.
-///
-/// Assistant chat is a **personal** surface, so this resolves through the same
-/// specificity chain as `/users/me`: default, global, matching org scopes,
-/// and finally a personal per-user override.
-///
-/// Callers gate a diagnostic that exposes raw upstream payloads to the
-/// browser, so a resolution error must be treated as disabled — never as
-/// enabled.
-pub async fn aevatar_chat_wire_log_enabled(
-    db: &mongodb::Database,
-    user_id: &str,
-) -> AppResult<bool> {
-    Ok(resolve_personal_features(db, user_id)
-        .await?
-        .iter()
-        .any(|key| key == AEVATAR_CHAT_WIRE_LOG_FLAG_KEY))
-}
-
 /// Whether a personal-surface flag is on for a person: default, global,
 /// matching org scopes, then their own override (as on `/users/me`).
 pub async fn personal_flag_enabled(
@@ -1664,29 +1881,66 @@ pub(super) async fn warn_if_flag_in_effect_unready(
 /// Who a flag can be on for, so background work can skip a flag nobody has
 /// turned on and narrow one piloted on a few people: `None` when it may be on
 /// for anyone (on by default, or enabled globally or for an org), else exactly
-/// the people with a personal enabling override (empty: nobody).
+/// the people with a personal enabling override (empty: nobody). A flag that
+/// follows another one can be on for the people of both.
 pub async fn flag_enabled_people(
     db: &mongodb::Database,
     flag_key: &str,
 ) -> AppResult<Option<Vec<String>>> {
     let definition = get_definition(db, flag_key).await?;
-    if definition.default_enabled {
+    let followed = followed_definition(flag_key, definition.id.as_deref());
+    if definition.default_enabled || followed.is_some_and(|flag| flag.default_enabled) {
         return Ok(None);
     }
+    let key = match followed {
+        Some(followed) => bson::bson!({"$in": [flag_key, followed.key]}),
+        None => flag_key.into(),
+    };
     let rows: Vec<FeatureFlagOverride> = db
         .collection::<FeatureFlagOverride>(COLLECTION_NAME)
-        .find(doc! { "flag_key": flag_key, "definition_id": definition.id, "enabled": true })
+        .find(doc! { "flag_key": key, "definition_id": definition.id, "enabled": true })
         .await?
         .try_collect()
         .await?;
-    let mut people = Vec::new();
-    for row in rows {
-        match (row.org_user_id.as_deref(), row.target_kind, row.target_key) {
-            (None, FlagTargetKind::User, Some(user_id)) => people.push(user_id),
-            _ => return Ok(None),
-        }
-    }
-    Ok(Some(people))
+    Ok(personal_targets(rows.iter()))
+}
+
+fn personal_targets<'a>(
+    rows: impl Iterator<Item = &'a FeatureFlagOverride>,
+) -> Option<Vec<String>> {
+    rows.map(
+        |row| match (&row.org_user_id, row.target_kind, &row.target_key) {
+            (None, FlagTargetKind::User, Some(id)) => Some(id.clone()),
+            _ => None,
+        },
+    )
+    .collect()
+}
+
+/// The transport sweep uses built-in definitions only. Preserve platform order
+/// and widen selection for any default, global or organization enablement.
+pub(crate) async fn gateway_targets(db: &mongodb::Database) -> AppResult<Vec<Option<Vec<String>>>> {
+    let keys: Vec<_> = NYXBOT_GATEWAY_FLAGS.iter().map(|&(_, key)| key).collect();
+    let rows: Vec<FeatureFlagOverride> = db
+        .collection(COLLECTION_NAME)
+        .find(doc! {"flag_key":{"$in":with_followed(&keys)},"definition_id":null,"enabled":true})
+        .batch_size(512)
+        .await?
+        .try_collect()
+        .await?;
+    keys.into_iter()
+        .map(|key| {
+            let definition =
+                find_flag(key).ok_or_else(|| AppError::Internal("Unknown gateway flag".into()))?;
+            let followed = followed_definition(key, None);
+            if definition.default_enabled || followed.is_some_and(|d| d.default_enabled) {
+                return Ok(None);
+            }
+            Ok(personal_targets(rows.iter().filter(|row| {
+                row.flag_key == key || followed.is_some_and(|d| d.key == row.flag_key)
+            })))
+        })
+        .collect()
 }
 
 /// Share one bounded rollout read across code-declared, default-off flags.
@@ -1724,7 +1978,7 @@ async fn personal_flags_enabled_inner(
         .collection::<FeatureFlagOverride>(COLLECTION_NAME)
         .aggregate(vec![
             doc! {"$match": {
-                "flag_key":{"$in":keys}, "definition_id":null,
+                "flag_key":{"$in":with_followed(keys)}, "definition_id":null,
                 "$or":[
                     {"org_user_id":{"$ne":null},"$or":[
                         {"target_kind":{"$in":["org","role"]}},
@@ -1875,12 +2129,28 @@ pub async fn search_rollout_targets(
     search: Option<&str>,
     limit: u32,
 ) -> AppResult<Vec<RolloutTargetDisplay>> {
+    search_accounts(db, kind, search, limit.clamp(1, 20), None, None).await
+}
+
+pub(crate) async fn search_accounts(
+    db: &mongodb::Database,
+    kind: &str,
+    search: Option<&str>,
+    limit: u32,
+    after: Option<&str>,
+    only_id: Option<&str>,
+) -> AppResult<Vec<RolloutTargetDisplay>> {
     let mut filter = match kind {
         "person" => doc! { "user_type": { "$ne": "org" } },
         "org" => doc! { "user_type": "org" },
         _ => return Err(AppError::BadRequest("kind must be person or org".into())),
     };
     filter.insert("is_active", true);
+    if let Some(id) = only_id {
+        filter.insert("_id", id);
+    } else if let Some(cursor) = after {
+        filter.insert("_id", doc! {"$gt": cursor});
+    }
     if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
         if search.len() > 128 {
             return Err(AppError::BadRequest("search is too long".into()));
@@ -1889,6 +2159,7 @@ pub async fn search_rollout_targets(
         filter.insert(
             "$or",
             vec![
+                doc! { "_id": search },
                 doc! { "email": { "$regex": &pattern, "$options": "i" } },
                 doc! { "display_name": { "$regex": &pattern, "$options": "i" } },
                 doc! { "slug": { "$regex": &pattern, "$options": "i" } },
@@ -1900,7 +2171,7 @@ pub async fn search_rollout_targets(
         .find(filter)
         .projection(doc! { "_id": 1, "email": 1, "display_name": 1, "slug": 1 })
         .sort(doc! { "_id": 1 })
-        .limit(i64::from(limit.clamp(1, 20)))
+        .limit(i64::from(limit))
         .await?
         .try_collect()
         .await?;
@@ -3244,6 +3515,182 @@ mod tests {
     }
 
     #[test]
+    fn guild_is_personal_default_off_with_organization_and_personal_overrides() {
+        let key = ASSISTANT_GUILD_FLAG_KEY;
+        let memberships = [member("a", OrgRole::Member), member("b", OrgRole::Member)];
+        let enabled = |personal: &[FeatureFlagOverride], orgs: &[FeatureFlagOverride]| {
+            resolve_personal_from_overrides(personal, orgs, &memberships, "owner")
+                .iter()
+                .any(|k| k == key)
+        };
+        let allow = override_row(Some("a"), key, FlagTargetKind::Org, None, true);
+        let deny = override_row(Some("b"), key, FlagTargetKind::Org, None, false);
+        let personal = override_row(None, key, FlagTargetKind::User, Some("owner"), false);
+        assert!(!enabled(&[], &[]));
+        assert!(enabled(&[], std::slice::from_ref(&allow)));
+        assert!(!enabled(&[personal], std::slice::from_ref(&allow)));
+        assert!(!enabled(&[], &[allow, deny]));
+    }
+
+    #[test]
+    fn every_workspace_flag_follows_guild_and_no_chain_exists() {
+        // Chat previews and the separate CMA principal rollout are independent.
+        let others = [
+            ASSISTANT_GUILD_FLAG_KEY,
+            ASSISTANT_WORKSPACE_PREVIEW_FLAG_KEY,
+            WORKSPACE_CMA_FLAG_KEY,
+        ];
+        assert!(!find_flag(WORKSPACE_CMA_FLAG_KEY).unwrap().default_enabled);
+        assert_eq!(
+            with_followed(&[WORKSPACE_CMA_FLAG_KEY]),
+            [WORKSPACE_CMA_FLAG_KEY]
+        );
+        for flag in FEATURE_FLAGS.iter().filter(|flag| {
+            flag.key.starts_with("assistant:workspace") || flag.key.starts_with("assistant:guild")
+        }) {
+            let follows = (!others.contains(&flag.key)).then_some(ASSISTANT_GUILD_FLAG_KEY);
+            assert_eq!(followed_flag(flag.key), follows, "{}", flag.key);
+        }
+        for (follower, followed) in FOLLOWED_FLAGS {
+            assert!(!find_flag(follower).unwrap().default_enabled);
+            assert!(find_flag(followed).is_some() && followed_flag(followed).is_none());
+        }
+        assert_eq!(
+            with_followed(&[WORKSPACES_FLAG_KEY, "example_ui", WORKSPACE_SETUP_FLAG_KEY]),
+            [
+                WORKSPACES_FLAG_KEY,
+                "example_ui",
+                WORKSPACE_SETUP_FLAG_KEY,
+                ASSISTANT_GUILD_FLAG_KEY
+            ]
+        );
+    }
+
+    #[test]
+    fn a_following_flag_takes_the_value_of_the_other_until_it_has_its_own() {
+        use FlagTargetKind::{Global, Org, User};
+        let (guild, pages) = (ASSISTANT_GUILD_FLAG_KEY, WORKSPACES_FLAG_KEY);
+        let me = Some("user-1");
+        let row = |org, flag, kind, key, on| override_row(org, flag, kind, key, on);
+        // The rows, and whether the page is on.
+        for (case, (rows, on)) in [
+            (vec![], false),
+            (vec![row(None, guild, User, me, true)], true),
+            (vec![row(None, guild, User, Some("other"), true)], false),
+            (vec![row(None, guild, Global, None, true)], true),
+            (vec![row(Some("org"), guild, Org, None, true)], true),
+            (
+                vec![
+                    row(None, guild, Global, None, true),
+                    row(None, guild, User, me, false),
+                ],
+                false,
+            ),
+            // Its own value wins, also one that is less specific.
+            (
+                vec![
+                    row(None, guild, User, me, true),
+                    row(None, pages, Global, None, false),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    row(None, guild, User, me, true),
+                    row(None, pages, Global, None, false),
+                    row(None, pages, User, me, true),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    row(None, guild, User, me, true),
+                    row(None, pages, User, me, false),
+                ],
+                false,
+            ),
+            (vec![row(None, pages, User, me, true)], true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (org, platform): (Vec<_>, Vec<_>) =
+                rows.into_iter().partition(|row| row.org_user_id.is_some());
+            let member = [("org".to_owned(), OrgRole::Member)];
+            let personal = resolve_personal_from_overrides(&platform, &org, &member, "user-1");
+            let in_org = resolve_from_overrides(&platform, &org, "user-1", OrgRole::Member);
+            for enabled in [personal, in_org] {
+                assert_eq!(enabled.iter().any(|key| key == pages), on, "case {case}");
+            }
+        }
+        // A runtime definition of the same name follows nothing.
+        let platform = [row(None, guild, User, me, true)];
+        assert!(
+            resolve_personal_definitions(
+                [(pages, false, Some("runtime"))],
+                &platform,
+                &[],
+                &[],
+                "user-1",
+            )
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn every_reader_sees_the_followed_flag() {
+        let db = connect_test_database("feature_flag_followed")
+            .await
+            .unwrap();
+        let rows = db.collection::<FeatureFlagOverride>(COLLECTION_NAME);
+        let (guild, setup) = (ASSISTANT_GUILD_FLAG_KEY, WORKSPACE_SETUP_FLAG_KEY);
+        let user = |flag, id, on| override_row(None, flag, FlagTargetKind::User, Some(id), on);
+        rows.insert_many([
+            user(guild, "both", true),
+            user(guild, "denied", true),
+            user(setup, "denied", false),
+            user(setup, "own", true),
+        ])
+        .await
+        .unwrap();
+        for (person, on) in [
+            ("both", true),
+            ("denied", false),
+            ("own", true),
+            ("none", false),
+        ] {
+            assert_eq!(
+                personal_flag_enabled(&db, person, setup).await.unwrap(),
+                on,
+                "{person}"
+            );
+            let shared = personal_flags_enabled(&db, person, &[setup]).await.unwrap();
+            assert_eq!(shared.len(), usize::from(on), "{person}");
+            let batch = personal_batch(&db, &[person], &[setup]).await.unwrap();
+            assert_eq!(batch.contains(person), on, "{person}");
+        }
+        let mut people = flag_enabled_people(&db, setup).await.unwrap().unwrap();
+        people.sort();
+        assert_eq!(
+            people,
+            ["both", "denied", "own"],
+            "everyone it can be on for"
+        );
+        rows.insert_one(override_row(
+            None,
+            guild,
+            FlagTargetKind::Global,
+            None,
+            true,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(flag_enabled_people(&db, setup).await.unwrap(), None);
+        assert!(personal_flag_enabled(&db, "none", setup).await.unwrap());
+        db.drop().await.unwrap();
+    }
+
+    #[test]
     fn personal_default_off() {
         assert!(!personal_enabled(&[], &[], &[], "user-1"));
     }
@@ -3936,14 +4383,24 @@ mod tests {
                 "assistant:owner-invocations",
                 "assistant:machine-capabilities",
                 "assistant:saved-login-creations",
+                "connections:ownership-transfer",
                 "assistant:machine-contexts",
                 "assistant:org-instruction-v1",
                 "permissions:execution-v1",
                 "assistant:hosted-connect-intent-v1",
                 "assistant:agent-learning",
                 "assistant:notifications",
+                "assistant:guild",
+                "assistant:workspaces",
+                "assistant:workspace-setup",
+                "assistant:workspace-cma-agents",
+                "assistant:workspace-org-agents",
                 "assistant:org-agents",
                 "assistant:org-agent-access-lists-v1",
+                "handovers:combined-offer",
+                "handovers:admin-takeover",
+                "automations:ownership-transfer",
+                "assistant:specialist-transfer",
                 "nyxbot:org-specialist-channels",
                 "assistant:shared-agents",
                 "assistant:voice",
@@ -3959,7 +4416,6 @@ mod tests {
                 "services:monitoring",
                 "diagnostics:crash-reports",
                 "inference:platform-models",
-                "experimental:aevatar-chat-wire-log",
                 "experimental:direct-chat-engine",
                 "nyxbot:gateway-lark",
                 "nyxbot:gateway-feishu",
@@ -3995,21 +4451,11 @@ mod tests {
                 .default_enabled,
             "CMA Sandbox surfaces must default to off"
         );
-        assert_eq!(
-            AEVATAR_CHAT_WIRE_LOG_FLAG_KEY,
-            "experimental:aevatar-chat-wire-log"
-        );
         assert!(
             !find_flag(ASSISTANT_VOICE_FLAG_KEY)
                 .expect("voice flag is registered")
                 .default_enabled,
             "voice must default to off"
-        );
-        assert!(
-            !find_flag(AEVATAR_CHAT_WIRE_LOG_FLAG_KEY)
-                .expect("wire-log flag is registered")
-                .default_enabled,
-            "the wire-log diagnostic must default to off"
         );
     }
 

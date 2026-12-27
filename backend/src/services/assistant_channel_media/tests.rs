@@ -833,7 +833,7 @@ async fn channel_media_browser_single_read_accepts_above_initial_channel_limit_a
     use sha2::{Digest, Sha256};
     assert_eq!(
         root.get_str("content_sha256").unwrap(),
-        format!("{:x}", Sha256::digest(&payload))
+        hex::encode(Sha256::digest(&payload))
     );
     assert!(
         root.get("source")

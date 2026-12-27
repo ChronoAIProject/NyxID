@@ -40,41 +40,11 @@ pub async fn get(
     sharing::personal_owner(&state.db, &actor, &id).await?;
     let policy = sharing::policy(&state.db, &agent).await?;
     let audience = sharing::audience_for_owner(&state.db, &actor, &id).await?;
-    let services: Vec<crate::models::user_service::UserService> = state
-        .db
-        .collection(crate::models::user_service::COLLECTION_NAME)
-        .find(
-            doc! {"user_id": &actor, "is_active": true, "$or": [
-                {"_id": {"$in": &agent.grants.service_ids}},
-                {"catalog_service_id": {"$in": &agent.grants.platform_service_ids}, "credential_binding": "platform"}]},
-        )
-        .await?
-        .try_collect()
-        .await?;
-    let catalog_ids: Vec<_> = services
-        .iter()
-        .filter_map(|s| s.catalog_service_id.as_ref())
-        .collect();
-    let catalogs: Vec<mongodb::bson::Document> = state.db.collection("downstream_services")
-        .find(doc! {"_id": {"$in": catalog_ids}, "is_active": true, "service_category": {"$ne": "internal"}})
-        .projection(doc! {"_id": 1}).await?.try_collect().await?;
-    let mut services: Vec<_> = services
-        .into_iter()
-        .filter(sharing::server_service)
-        .filter(|s| {
-            s.catalog_service_id
-                .as_ref()
-                .is_none_or(|id| catalogs.iter().any(|c| c.get_str("_id") == Ok(id.as_str())))
-        })
-        .filter_map(|s| {
-            sharing::owner_grant(&agent, &s).map(|id| json!({"id": id, "name": s.slug}))
-        })
-        .collect();
-    services.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    services.dedup_by(|a, b| a["id"] == b["id"]);
+    let (services, unavailable) = sharing::dialog_grants(&state.db, &agent).await?;
     Ok(Json(
         json!({"enabled": policy.enabled, "role": "owner", "version": policy.version, "revision": policy.revision,
-        "owner_id": actor, "audience": audience, "shared_access": policy.shared_access, "services": services}),
+        "owner_id": actor, "audience": audience, "shared_access": policy.shared_access, "services": services,
+        "unavailable": unavailable}),
     ))
 }
 

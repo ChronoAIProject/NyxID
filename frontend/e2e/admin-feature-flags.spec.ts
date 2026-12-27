@@ -82,6 +82,65 @@ for (const width of [1440, 390]) {
     await page.getByLabel("Filter by tag").selectOption("voice");
     await active.getByRole("button", { name: /assistant:voice/ }).click();
     await active.getByLabel("Group", { exact: true }).fill("Voice experiences");
+    const me = {
+      id: "test-user",
+      display_name: "Test User",
+      email: "test@example.com",
+      enabled_features: ["assistant:voice"],
+    };
+    const other = {
+      id: "second",
+      display_name: "Sam Rivera",
+      email: "sam@example.com",
+      enabled_features: [],
+    };
+    await page.route("**/api/v1/admin/feature-flag-access**", async (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const people =
+        params.get("mine") === "true"
+          ? [me]
+          : [me, other].filter((p) =>
+              p.email.includes(params.get("search") ?? ""),
+            );
+      await route.fulfill({
+        json: { people, flag_keys: flags.map((f) => f.key), next_cursor: null },
+      });
+    });
+    await page.getByRole("button", { name: "Feature access" }).click();
+    const access = page.getByRole("region", { name: "Feature access" });
+    await expect(access.getByText("1 of 2 enabled")).toBeVisible();
+    await expect(access.getByText("Sam Rivera")).toHaveCount(0);
+    await expect(
+      access.getByRole("listitem").filter({ hasText: "assistant:legacy" }),
+    ).toContainText("Disabled");
+    await access.getByRole("button", { name: "assistant:voice" }).click();
+    await expect(access.getByText("Sam Rivera")).toBeVisible();
+    await access.getByLabel("Filter by flag status").selectOption("enabled");
+    await expect(access.getByText("Sam Rivera")).toHaveCount(0);
+    await access.getByRole("searchbox").fill("sam@example.com");
+    await expect(access.getByText("No matches on this page.")).toBeVisible();
+    await access.getByLabel("Filter by flag status").selectOption("disabled");
+    await expect(access.getByText("Sam Rivera")).toBeVisible();
+    await access.getByRole("button", { name: "Clear filters" }).click();
+    await access.getByRole("searchbox").fill("test@example.com");
+    await expect(access.getByText("You", { exact: true })).toBeVisible();
+    await expect(
+      access.getByText("assistant:voice", { exact: true }).last(),
+    ).toBeVisible();
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    ).toBe(true);
+    await page.screenshot({
+      path: testInfo.outputPath(`access-${width}.png`),
+      fullPage: true,
+    });
+    await page.getByRole("button", { name: "Back to flags" }).click();
+    await expect(active.getByLabel("Group", { exact: true })).toHaveValue(
+      "Voice experiences",
+    );
+    expect(writes).toHaveLength(0);
     await page.getByLabel("Group flags by").selectOption("owner");
     await expect(active.getByLabel("Group", { exact: true })).toHaveValue(
       "Voice experiences",

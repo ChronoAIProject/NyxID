@@ -61,7 +61,7 @@ it.each(["en", "zh"])(
     );
     verifyMarkdownContract(home.meta.path, homeMd);
     const homeCodes = nodes(parse(homeMd), "code").map((n) => String(n.value));
-    for (const marker of ["claude mcp add --transport http --scope user", "https://nyx-api.chrono-ai.fun/mcp"])
+    for (const marker of ["claude mcp add --transport http --scope user", "https://api.nyxid.ai/mcp"])
       expect(
         homeCodes.some((code) => code.includes(marker)),
         marker,

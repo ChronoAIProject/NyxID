@@ -163,6 +163,8 @@ async fn schedule_notification_dedicated_result_accepted_once_and_retained() {
         "Work finished"
     );
     assert_eq!(sent[0].1["message"]["data"]["conversation_id"], thread.id);
+    assert_eq!(sent[0].1["message"]["data"]["trigger_id"], trigger.id);
+    assert_eq!(sent[0].1["message"]["data"]["run_id"], run.id);
     assert_eq!(
         sent[0].1["message"]["data"]["deeplink"],
         crate::services::assistant_links::AssistantPage::Conversation {
@@ -172,6 +174,33 @@ async fn schedule_notification_dedicated_result_accepted_once_and_retained() {
     );
     assert_eq!(calls.lock().await.len(), 1);
     server.abort();
+    agent_server.abort();
+}
+
+#[tokio::test]
+async fn notification_run_lookup_requires_its_trigger_and_owner() {
+    let (mut state, _, agent_server) = setup("push_run_lookup").await;
+    enable_push(&mut state).await;
+    let mut trigger = start(&state).await;
+    let run = schedules::history(&state.db, &trigger, None, None)
+        .await
+        .unwrap()
+        .remove(0);
+    let lookup = schedules::get_run(&state.db, &trigger, &run.id)
+        .await
+        .unwrap();
+    assert_eq!(lookup.id, run.id);
+    trigger.id = Uuid::new_v4().to_string();
+    assert!(matches!(
+        schedules::get_run(&state.db, &trigger, &run.id).await,
+        Err(AppError::TriggerNotFound)
+    ));
+    trigger.id = run.trigger_id;
+    trigger.user_id = Uuid::new_v4().to_string();
+    assert!(matches!(
+        schedules::get_run(&state.db, &trigger, &run.id).await,
+        Err(AppError::TriggerNotFound)
+    ));
     agent_server.abort();
 }
 

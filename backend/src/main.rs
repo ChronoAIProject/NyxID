@@ -3,6 +3,8 @@
 // macro recursion limit during test expansion.
 #![recursion_limit = "1024"]
 
+use crate::services::job_health::mongo::DbJob;
+
 use axum::middleware as axum_mw;
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
@@ -25,6 +27,7 @@ mod pool_starvation_tests;
 mod routes;
 mod services;
 mod shutdown_servers;
+mod slow_log;
 mod ssh_cli;
 #[cfg(test)]
 #[cfg(unix)]
@@ -34,6 +37,10 @@ mod telemetry_erasure_cli;
 mod turn_trace;
 mod unique_json;
 
+#[cfg(test)]
+mod client_contract;
+#[cfg(test)]
+mod differential_replay;
 #[cfg(test)]
 mod test_utils;
 
@@ -175,6 +182,8 @@ pub struct AppStateInner {
     pub shutdown: services::shutdown::Runtime,
     pub(crate) jobs: Arc<services::job_health::Jobs>,
     pub crash_reports: Arc<services::crash_report_export::CrashConfig>,
+    pub guild: Option<Arc<services::guild::Config>>,
+    pub workspaces: Option<services::assistant_workspaces::Config>,
     pub db: DbHandle,
     pub(crate) pools: db::Monitor,
     pub config: AppConfig,
@@ -464,7 +473,7 @@ impl AppState {
 }
 
 fn spawn_broker_policy_refresh_task(state: AppState) {
-    services::shutdown::process().spawn_worker(async move {
+    services::shutdown::process().spawn_recurring(DbJob::BrokerPolicy, async move {
         loop {
             match state.refresh_broker_policy().await {
                 Ok(changed) => {
@@ -671,6 +680,7 @@ async fn server_run(cli: Cli) {
 
     // Load configuration
     let mut config = AppConfig::from_env();
+    services::api_docs_service::configure_public_spec_cache(&config);
     services::proxy_destination::validate_configuration()
         .expect("Invalid proxy destination configuration");
     config.validate_ssh_runtime_config();
@@ -863,7 +873,10 @@ async fn server_run(cli: Cli) {
         .await
         .expect("Failed to initialize browser SSO relying party");
 
-    let jobs = Arc::new(services::job_health::Jobs::new(&config));
+    let jobs = Arc::new(services::job_health::Jobs::with_mongodb(
+        &config,
+        pools.metrics.clone(),
+    ));
     services::billing::exact_migration::spawn(db.clone(), config.billing_exact_cutover_drained);
     services::billing::account_reconciliation::spawn(
         db.clone(),
@@ -1013,7 +1026,7 @@ async fn server_run(cli: Cli) {
     // unreachable URL never blocks startup.
     {
         let db = db.clone();
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::Catalog, async move {
             if let Err(error) =
                 services::catalog_spec_sync::sync_spec_backed_service_endpoints(&db).await
             {
@@ -1189,7 +1202,7 @@ async fn server_run(cli: Cli) {
         .expect("Key lifecycle initialization fence changed");
     let readiness_db = db.clone();
     let automation_enabled = config.automation_continuation_v2_enabled;
-    services::shutdown::process().spawn_worker(async move {
+    services::shutdown::process().spawn_recurring(DbJob::SecurityReadiness, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
         loop {
             interval.tick().await;
@@ -1326,14 +1339,17 @@ async fn server_run(cli: Cli) {
     );
     let staging_qr = services::staging_qr::Peer::from_environment(&config)
         .expect("Invalid staging QR configuration");
+    let guild = services::guild::Config::from_env().map(Arc::new);
     let state = AppState(Arc::new(AppStateInner {
         pools,
-        jobs,
+        jobs: jobs.clone(),
         app_management_observations: Arc::default(),
         staging_qr,
         refusal_throttle: Arc::new(mw::refusal_throttle::RefusalThrottle::default()),
         shutdown: services::shutdown::process(),
         crash_reports: crash_reports.clone(),
+        workspaces: services::assistant_workspaces::Config::from_env(guild.as_deref()),
+        guild,
         db: db.clone(),
         config: config.clone(),
         jwt_keys,
@@ -1512,36 +1528,48 @@ async fn server_run(cli: Cli) {
             ),
         ),
         billing,
-        telemetry: telemetry::TelemetryClient::from_config(&config, Some(db.clone())),
+        telemetry: telemetry::TelemetryClient::from_config(
+            &config,
+            Some(db.clone()),
+            jobs.analytics.clone(),
+        ),
         audit_event_types: Arc::default(),
         assistant_live: Arc::default(),
         execution_enrollment,
     }));
 
-    services::shutdown::process().spawn_worker(services::crash_report_service::public_config::run(
-        db.clone(),
-        services::shutdown::process(),
-    ));
-    services::shutdown::process().spawn_worker(
+    services::shutdown::process().spawn_recurring(
+        DbJob::CrashReports,
+        services::crash_report_service::public_config::run(
+            db.clone(),
+            services::shutdown::process(),
+        ),
+    );
+    services::shutdown::process().spawn_recurring(
+        DbJob::CrashReports,
         services::crash_report_service::releases::run_manifest_refresh(
             db.clone(),
             Arc::new(config.clone()),
             services::shutdown::process(),
         ),
     );
-    services::shutdown::process().spawn_worker(services::crash_report_export::worker::run(
-        db.clone(),
-        crash_reports,
-        services::shutdown::process(),
-    ));
-    state
-        .shutdown
-        .spawn_worker(services::node_credential_delivery::run_worker(
-            state.clone(),
-        ));
+    services::shutdown::process().spawn_recurring(
+        DbJob::CrashReports,
+        services::crash_report_export::worker::run(
+            db.clone(),
+            crash_reports,
+            services::shutdown::process(),
+        ),
+    );
+    state.shutdown.spawn_recurring(
+        DbJob::NodeCredentials,
+        services::node_credential_delivery::run_worker(state.clone()),
+    );
     let _orphan_sweep_worker =
         services::personal_erasure_orphan_sweep::jobs::spawn_worker(state.clone());
     let _personal_erasure_worker = services::personal_erasure_service::spawn_worker(state.clone());
+    services::assistant_workspaces::setup::spawn(state.clone(), handlers::guild::Engine);
+    services::guild::spawn(state.clone(), std::sync::Arc::new(handlers::guild::Engine));
     services::telemetry_erasure_service::spawn_worker(state.db.clone(), erasure_clients);
     services::skill_template_catalog_service::spawn_worker(
         services::transaction_service::durable_database(&state.db),
@@ -1566,7 +1594,7 @@ async fn server_run(cli: Cli) {
     spawn_broker_policy_refresh_task(state.clone());
 
     let lifecycle_cleanup_db = state.db.clone();
-    services::shutdown::process().spawn_worker(async move {
+    services::shutdown::process().spawn_recurring(DbJob::Catalog, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -1589,7 +1617,7 @@ async fn server_run(cli: Cli) {
         }
     });
     let login_cleanup_db = state.db.clone();
-    services::shutdown::process().spawn_worker(async move {
+    services::shutdown::process().spawn_recurring(DbJob::Catalog, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -1606,6 +1634,17 @@ async fn server_run(cli: Cli) {
 
     // NyxBot: destroy idle subagents and retry deferred team wake-ups.
     handlers::assistant_team::spawn_sweeps(state.clone());
+    let group_db = state.db.clone();
+    state
+        .shutdown
+        .spawn_recurring(DbJob::GroupRetry, async move {
+            if services::assistant_group_service::index_pending_requests(&group_db)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Pending group request index unavailable");
+            }
+        });
     services::call_channels::coordinator::spawn_sweep(state.clone());
     services::platform_manager_transport::spawn_sweeps(
         state.clone(),
@@ -1624,14 +1663,17 @@ async fn server_run(cli: Cli) {
     {
         let live = state.assistant_live.clone();
         let db = state.db.clone();
-        services::shutdown::process().spawn_worker(async move { live.run(db).await });
+        services::shutdown::process()
+            .spawn_recurring(DbJob::AssistantLive, async move { live.run(db).await });
     }
 
     {
         let cache = state.execution_enrollment.clone();
         let db = state.db.clone();
-        services::shutdown::process().spawn_worker(async move { cache.run(db).await });
-        services::shutdown::process().spawn_worker(
+        services::shutdown::process()
+            .spawn_recurring(DbJob::Enrollment, async move { cache.run(db).await });
+        services::shutdown::process().spawn_recurring(
+            DbJob::Enrollment,
             services::execution_permission_enrollment::jobs::run(state.db.clone()),
         );
     }
@@ -1640,7 +1682,7 @@ async fn server_run(cli: Cli) {
     if config.agent_key_login_sweep_interval_secs > 0 {
         let sweep_db = state.db.clone();
         let sweep_interval = config.agent_key_login_sweep_interval_secs;
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::AuthMaintenance, async move {
             let mut interval =
                 tokio::time::interval(std::time::Duration::from_secs(sweep_interval));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1672,7 +1714,7 @@ async fn server_run(cli: Cli) {
         let connect_link_expiry_db = state.db.clone();
         let connect_link_expiry_dispatcher = state.developer_webhook_dispatcher.clone();
         let connect_link_expiry_interval = config.connect_link_expiry_sweep_interval_secs;
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::ChannelLinks, async move {
             let mut interval =
                 tokio::time::interval(std::time::Duration::from_secs(connect_link_expiry_interval));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1699,7 +1741,7 @@ async fn server_run(cli: Cli) {
         let max_body_bytes = config
             .trigger_payload_max_bytes
             .saturating_add(services::trigger_service::TRIGGER_ENVELOPE_OVERHEAD_BYTES);
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::ChannelLinks, async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             while let Some(_work) = services::shutdown::process().tick(&mut interval).await {
@@ -1720,7 +1762,7 @@ async fn server_run(cli: Cli) {
     if config.connect_link_expiry_sweep_interval_secs > 0 {
         let bot_link_state = state.clone();
         let interval_secs = config.connect_link_expiry_sweep_interval_secs;
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::ChannelLinks, async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -1742,7 +1784,7 @@ async fn server_run(cli: Cli) {
 
     // Budget holds must recover independently of external Telegram notice latency.
     let platform_budget_db = state.db.clone();
-    services::shutdown::process().spawn_worker(async move {
+    services::shutdown::process().spawn_recurring(DbJob::PlatformCleanup, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -1761,7 +1803,7 @@ async fn server_run(cli: Cli) {
     });
 
     let platform_cleanup_state = state.clone();
-    services::shutdown::process().spawn_worker(async move {
+    services::shutdown::process().spawn_recurring(DbJob::PlatformCleanup, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -1836,7 +1878,7 @@ async fn server_run(cli: Cli) {
     });
 
     let migration_db = services::transaction_service::durable_database(&state.db);
-    services::shutdown::process().spawn_worker(async move {
+    services::shutdown::process().spawn_recurring(DbJob::McpSessions, async move {
         let mut after = None;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1854,7 +1896,7 @@ async fn server_run(cli: Cli) {
     // Sessions live up to 30 days (extended on every request via touch()).
     // Reaper runs every 5 minutes to clean up sessions idle longer than 30 days.
     let mcp_sessions_for_reaper = mcp_sessions.clone();
-    services::shutdown::process().spawn_worker(async move {
+    services::shutdown::process().spawn_recurring(DbJob::McpSessions, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         loop {
             let Some(_work) = services::shutdown::process().tick(&mut interval).await else {
@@ -1879,7 +1921,7 @@ async fn server_run(cli: Cli) {
     let apns_for_expiry = state.apns_auth.clone();
     let telemetry_for_expiry = state.telemetry.clone();
     let expiry_interval_secs = config.approval_expiry_interval_secs;
-    services::shutdown::process().spawn_worker(async move {
+    services::shutdown::process().spawn_recurring(DbJob::Approvals, async move {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(expiry_interval_secs));
         // Prevent rapid-fire catch-up sweeps when a tick is delayed (e.g. under
@@ -1919,7 +1961,7 @@ async fn server_run(cli: Cli) {
         let refresh_interval = config.oauth_refresh_sweep_interval_secs;
         let refresh_window =
             chrono::Duration::seconds(config.oauth_refresh_sweep_window_secs.max(0));
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::AuthMaintenance, async move {
             let mut interval =
                 tokio::time::interval(std::time::Duration::from_secs(refresh_interval));
             // Delay catch-up bursts under DB backpressure: a stacked sweep
@@ -1949,7 +1991,7 @@ async fn server_run(cli: Cli) {
 
     {
         let meta_state = state.clone();
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::MetaChannels, async move {
             let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -1968,7 +2010,7 @@ async fn server_run(cli: Cli) {
 
     {
         let db = state.db.clone();
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::PlatformCleanup, async move {
             let mut ticks = tokio::time::interval(std::time::Duration::from_secs(30));
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             while let Some(_work) = services::shutdown::process().tick(&mut ticks).await {
@@ -1984,7 +2026,8 @@ async fn server_run(cli: Cli) {
     }
 
     let discord_shutdown = tokio_util::sync::CancellationToken::new();
-    let discord_worker = services::shutdown::process().spawn_worker(
+    let discord_worker = services::shutdown::process().spawn_recurring(
+        DbJob::DiscordDiscovery,
         services::discord_gateway::run(state.clone(), discord_shutdown.clone()),
     );
 
@@ -1995,7 +2038,7 @@ async fn server_run(cli: Cli) {
         } else {
             60
         };
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::ChannelPolls, async move {
             let job = &poll_state.jobs.channel_polls;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_interval));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2026,7 +2069,7 @@ async fn server_run(cli: Cli) {
 
     {
         let creation_state = state.clone();
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::Telegram, async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -2074,7 +2117,7 @@ async fn server_run(cli: Cli) {
         let wh_token = bot_token.clone();
         let wh_url = webhook_url.clone();
         let wh_secret = webhook_secret.clone();
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::Telegram, async move {
             // Check every 5 minutes
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
             // Skip the first tick (we just registered above)
@@ -2101,7 +2144,7 @@ async fn server_run(cli: Cli) {
     } else if config.telegram_bot_token.is_some() {
         // Development fallback: poll getUpdates when no webhook URL is configured
         let polling_state = state.clone();
-        services::shutdown::process().spawn_worker(async move {
+        services::shutdown::process().spawn_recurring(DbJob::Telegram, async move {
             services::telegram_poller::run_polling_loop(polling_state).await;
         });
     }
@@ -2117,7 +2160,7 @@ async fn server_run(cli: Cli) {
     let owner_lease_db = heartbeat_db.clone();
     let owner_lease_ws = heartbeat_ws.clone();
     let owner_lease_identity = heartbeat_identity.clone();
-    services::shutdown::process().spawn_worker(async move {
+    services::shutdown::process().spawn_recurring(DbJob::NodeLease, async move {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(node_owner_lease_renew_secs));
         loop {
@@ -2131,7 +2174,7 @@ async fn server_run(cli: Cli) {
             .await;
         }
     });
-    services::shutdown::process().spawn_worker(async move {
+    services::shutdown::process().spawn_recurring(DbJob::NodeHeartbeat, async move {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(heartbeat_interval));
         loop {
@@ -2148,6 +2191,23 @@ async fn server_run(cli: Cli) {
 
     services::service_history::relay::start(state.db.clone());
     services::security_effect_service::start(state.db.clone(), state.encryption_keys.clone());
+    services::identity_event_service::start(
+        state.db.clone(),
+        state.encryption_keys.clone(),
+        services::identity_event_service::fingerprint(state.jwt_keys.public_keys(&state.jwk_json)),
+    );
+    let notices = state.clone();
+    services::shutdown::process().spawn_recurring(DbJob::SecurityMaintenance, async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        while let Some(_work) = services::shutdown::process().tick(&mut interval).await {
+            if services::ownership_transfer_service::takeover::deliver(&notices)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Administrative handover notification unavailable");
+            }
+        }
+    });
 
     let internal_node_dispatch = state.node_dispatch.clone();
     let shutdown_state = state.clone();
@@ -2259,7 +2319,7 @@ async fn server_run(cli: Cli) {
         biased;
         signal = signals.next() => (Some(signal), None),
         () = servers.failed() => (None, None),
-        fresh = shutdown_state.pools.restart_when_stuck(&shutdown_state.db, &config, shutdown_state.replica_identity.coordination_holder()) => (Some(POOL_RESTART), Some(fresh)),
+        fresh = DbJob::PoolHealth.scope(shutdown_state.pools.restart_when_stuck(&shutdown_state.db, &config, shutdown_state.replica_identity.coordination_holder())) => (Some(POOL_RESTART), Some(fresh)),
     };
     let mut shutdown_state = shutdown_state;
     let budget = if let Some(fresh) = fresh {
@@ -3170,7 +3230,7 @@ mod tests {
             .await
             .expect("isolated MongoDB required");
         let dir = tempfile::tempdir().unwrap();
-        let private = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        let private = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
         let pem = private.to_pkcs8_pem(LineEnding::LF).unwrap();
         let private_path = dir.path().join("legacy-private.pem");
         let public_path = dir.path().join("legacy-public.pem");

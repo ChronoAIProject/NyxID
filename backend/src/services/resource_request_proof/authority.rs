@@ -171,7 +171,7 @@ pub(super) async fn load(
     Ok(AuthorityBinding {
         key_id: key_id.into(),
         credential_id: credential_id.map(str::to_owned),
-        credential_incarnation: format!("{:x}", Sha256::digest(incarnation)),
+        credential_incarnation: hex::encode(Sha256::digest(incarnation)),
         connection_id: connection_id.into(),
         catalog_id: catalog_id.into(),
         connection_binding: super::super::assistant_service_execution::connection_binding(

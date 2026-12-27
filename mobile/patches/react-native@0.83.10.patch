@@ -1,0 +1,21 @@
+diff --git a/scripts/cocoapods/rncore.rb b/scripts/cocoapods/rncore.rb
+--- a/scripts/cocoapods/rncore.rb
++++ b/scripts/cocoapods/rncore.rb
+@@ -146,2 +146,3 @@
+-        return {:http => URI::File.build(path: destinationDebug).to_s }
++        # Keep the stable podspec independent of the checkout path.
++        return {:http => stable_tarball_url(@@react_native_version, :debug) }
+     end
+diff --git a/scripts/cocoapods/rndependencies.rb b/scripts/cocoapods/rndependencies.rb
+--- a/scripts/cocoapods/rndependencies.rb
++++ b/scripts/cocoapods/rndependencies.rb
+@@ -160,6 +160,6 @@
+         rndeps_log("Using tarball from URL: #{url}")
+-        destinationDebug = download_stable_rndeps(@@react_native_path, @@react_native_version, :debug)
++        download_stable_rndeps(@@react_native_path, @@react_native_version, :debug)
+         download_stable_rndeps(@@react_native_path, @@react_native_version, :release)
+-
+-        return {:http => URI::File.build(path: destinationDebug).to_s }
++        # Keep the stable podspec independent of the checkout path.
++        return {:http => url }
+     end

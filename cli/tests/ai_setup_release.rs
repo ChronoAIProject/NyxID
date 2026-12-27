@@ -11,7 +11,7 @@ use wiremock::{
     matchers::{header, method, path, path_regex, query_param},
 };
 
-const HOSTED: &str = "https://nyx-api.chrono-ai.fun";
+const HOSTED: &str = "https://api.nyxid.ai";
 const RELEASE: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 // Terminate the CLI's HTTPS CONNECTs locally so the real fetches exercise the
@@ -20,7 +20,7 @@ async fn release_proxy(server: &MockServer, cert_path: &Path) -> String {
     let hosts = [
         "api.github.com",
         "raw.githubusercontent.com",
-        "nyx-api.chrono-ai.fun",
+        "api.nyxid.ai",
     ];
     let cert = rcgen::generate_simple_self_signed(hosts.map(String::from)).unwrap();
     fs::write(cert_path, cert.cert.pem()).unwrap();
@@ -88,9 +88,7 @@ impl Install {
                 "^/ChronoAIProject/NyxID/{}/skills/",
                 regex::escape(RELEASE)
             )))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_string("Use https://nyx-api.chrono-ai.fun"),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_string("Use https://api.nyxid.ai"))
             .mount(&server)
             .await;
         Mock::given(path("/api/v1/public/config"))

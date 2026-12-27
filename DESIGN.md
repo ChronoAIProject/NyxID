@@ -1904,7 +1904,10 @@ account pages and QR/terminal quick actions use the retained pull-up surface. Se
   scroll within the field's 14/20pt text area. The streaming waveform (2pt bars,
   one per ~90ms native volume sample, silent samples as dots) and mono timer
   occupy the bottom toolbar between the outlined Discard circle and filled
-  Finish circle. Permission, startup, capture and stopping retain the same toolbar.
+  Finish circle. Bar heights ease to the latest sample over 75ms on the UI thread.
+  A new sample interrupts the current transition. Stopping clears the history,
+  and Reduce Motion keeps the dots still throughout capture.
+  Permission, startup, capture and stopping retain the same toolbar.
   Finish adds the words to the draft for editing and explicit Send. Dictation
   errors and their Settings/Dismiss actions sit outside, above the composer pill
   (user decision 2026-11-11). On every window on both iOS and Android an idle

@@ -125,6 +125,25 @@ specified only in the catalog contract. This display-only anonymous lane grants
 no tool access and does not change `ornn_operation_allowed`, `OwnerReader` or
 runtime `BoundSkillReader` authority.
 
+## Organization specialists in Workspaces
+
+A workspace job has no acting person. An organization administrator reviews
+which attached skills can be used before publication. For each enabled root
+and its pinned dependencies, the server uses the public reader above with
+the agent’s operation and input restrictions. Require a positive public
+visibility result, matching name, GUID, literal version and hash for every
+pin. Missing evidence leaves the entire skill out. The sharing dialog names
+excluded skills and skillsets. A private organization grant still requires
+a signed person, so the worker cannot use one.
+
+The consent records fingerprints of the reviewed public pins. A changed or
+new pin requires administrator confirmation to become available. A worker
+can read only these attachments on demand. Each read checks the running
+job and publication, verifies public metadata again and authenticates the
+selected archive against its pin. The worker cannot browse the catalog,
+read inherited skills, preload private content or use a member’s account.
+Skill content is untrusted guidance. It never grants an operation.
+
 ## Attached skillsets
 
 `AssistantAgent.skillsets` stores at most eight Ornn `SkillsetReference` entries,
@@ -260,8 +279,13 @@ explicit attach/re-pin, removal and an available-update indication. Every
 write carries the observed revision; stale writes conflict without rebasing.
 NyxBot's `nyxid__set_agent_skills` removes immediately. Additions and re-pins
 require a one-use owner action card in Auto and Ask every time, bound to the
-target agent, revision and exact complete pins, including dependency hashes.
-Full access attaches immediately with a non-consumable automatic receipt.
+target agent, revision and exact complete pins, including dependency hashes
+and any explicit preload choices. The same card shows the chosen files.
+Adding preload files alone to an unchanged pin is an ordinary change. Auto
+proceeds immediately, Ask every time shows the files on a one-use card and
+Full access records a non-consumable automatic receipt. The webhook policy
+still applies. Clearing or narrowing alone needs no additional confirmation.
+Full access also attaches immediately with an automatic receipt.
 Pinning rechecks Ornn access and package integrity in every mode.
 
 Specialists cannot directly change their skill selection. For work NyxBot assigned, their existing
@@ -312,10 +336,18 @@ Human routes under `/api/v1/assistant/nyxagent` are `GET /skills/catalog`
 `GET/PUT /agents/{id}/skills`. PUT carries `{expected_revision, skills}`.
 Metadata GET returns the immutable agent ID, revision, references and bounded
 metadata. These routes inherit the assistant human-only and engine gates.
-NyxBot uses `search_agent_skills`, `agent_skill_versions`, `preview_agent_skill`
+For an agent's skill search NyxBot starts with the native tool under the
+owner's visibility. Raw registry search remains available for explicit
+registry requests. NyxBot uses `search_agent_skills`, `agent_skill_versions`, `preview_agent_skill`
 and `get_agent_skills` before `set_agent_skills`. The setter requires the
 immutable agent ID, not a mutable handle. Specialists use `request_agent_skills`
 and their own `get_agent_skills`; all owner-turn agents have `skill_read`.
+Proposal and attachment cards display the skill name from the thread's
+Ornn metadata reader, a version only when pinned, and the ID as detail.
+An unavailable or mismatched name leaves the original selector visible.
+A metadata lookup that would require a separate service approval is skipped.
+Presentation never trusts a submitted name or changes the reviewed arguments,
+attachment checks or approval digest.
 Ornn egress retains normal proxy policy, approvals, billing and node handling,
 uses fixed read-only paths, and has a 30-second timeout per request.
 Native reads carry the calling thread key as an API-key requester, including
@@ -340,9 +372,34 @@ first-party human-only, engine-gated maintenance operation with
 `{expected_revision, paths}`. It shares `skills_revision` with attachment,
 removal and re-pinning, verifies the attached package's SHA-256 and all selected
 files before saving, and stores only paths and byte counts in skill metadata.
-No bodies are stored on agents. Removing a pin removes its preload metadata;
-re-pinning or publishing an improved version resets that pin's preload settings.
-Disabling a pin suspends its preload without deleting the selection.
+No bodies are stored on agents. Removing a pin removes its preload metadata.
+Disabling a pin suspends its preload without deleting the selection or freeing
+its reserved bytes. Clear it to free the space. Enable the pin before explicitly
+selecting files.
+
+NyxBot can set `selection.skills[].preload` on an attached root in
+`nyxid__set_agent_skills`. An array selects package paths, `[]` clears them,
+and omission keeps the existing choice or starts a new skill with none.
+Explicit choices use the editor's validation. One revision check commits all
+pins and metadata together. A refused selection saves nothing. Dependency
+pins, specialist requests and the human attachment input stay unchanged.
+`get_agent_skills` shows `preload` by skill ID (a path array for a targeted
+read), `preload_bytes` used across the agent and `preload_limit_bytes` when
+there is a selection. Existing per-pin metadata includes paths and byte counts.
+
+A version or dependency change through the tool, the editor or publication
+of a reviewed or automatic improvement carries over selections by source and
+skill ID only. The server verifies the new root and dependency hashes, checks
+the selected files in the root and counts their current UTF-8 bytes. Unchanged
+pins and explicit choices reserve space first. Automatic carry-over uses the
+remaining space in selection order. Missing references fall out. A selection
+without usable `SKILL.md`, with invalid text or over budget switches off for
+that skill. A malformed ZIP, including one without a root `SKILL.md`, still
+fails package verification before any pin change. The successful response
+includes [preload drops](API.md#assistant-skill-review-and-image-input) only
+when files fall out. The web app shows the affected paths and reasons.
+Older replicas reject the new tool argument and can clear selections on update.
+Upgrade all writers before relying on carry-over.
 
 On iOS and Android, open the agent's Skills list and select an attached
 version to manage activation and preload. The activation control requires

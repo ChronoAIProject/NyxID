@@ -14,6 +14,7 @@ import {
   draftSummary,
   effectiveLoginConnections,
   normalizeRequested,
+  providerScopes,
   requestedGroups,
   requestedProblems,
   type LoginConnection,
@@ -191,9 +192,7 @@ export function reviewDraft(
       const required = [...(groups.get(slug) ?? []), ...bare].map((scope) =>
         canonicalScope(slug, scope),
       );
-      for (const scope of new Set(
-        connection.granted_scopes.map((scope) => canonicalScope(slug, scope)),
-      )) {
+      for (const scope of providerScopes(connection)) {
         entries.push({
           kind: "provider",
           connectionId: connection.id,

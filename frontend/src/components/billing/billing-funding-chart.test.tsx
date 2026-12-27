@@ -21,6 +21,17 @@ const freeFunding = {
 const legendAmount = { selector: ".funding-legend-item strong" };
 
 describe("BillingFundingChart", () => {
+  it("hides provisional shares until the whole selection settles", () => {
+    const settled = billingRow({ funding_pending: false, allowance_credits: "1" });
+    const pending = billingRow({ funding_pending: true, wallet_credits: "0.0081705" });
+    const { rerender } = render(<BillingFundingChart rows={[settled, pending]} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Pending");
+    expect(screen.queryByRole("img")).toBeNull();
+    rerender(<BillingFundingChart rows={[settled]} />);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("img")).toBeInTheDocument();
+  });
+
   it("uses exact fractional funding rather than truncated legacy micros", () => {
     render(
       <BillingFundingChart

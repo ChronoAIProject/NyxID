@@ -3,6 +3,7 @@ use super::*;
 use crate::models::execution_enrollment_job::{
     COLLECTION_NAME as JOBS, ExecutionEnrollmentJob as Job,
 };
+use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use chrono::{Duration, Utc};
 use mongodb::options::{IndexOptions, ReturnDocument, WriteConcern};
 use uuid::Uuid;
@@ -250,6 +251,22 @@ pub(crate) async fn delete_memberships_in_session(
         .delete_many(doc! {"_id":{"$in":ids}})
         .session(&mut *tx)
         .await?;
+    let mut removals: Vec<_> = members
+        .iter()
+        .filter(|member| member.is_active())
+        .map(|member| IdentityEvent::MemberRemoved {
+            organization_id: org,
+            user_id: &member.member_user_id,
+        })
+        .collect();
+    // Only the final transaction also deletes the organization. A lost
+    // deletion fence rolls back the entire batch, including this event.
+    if !keep_admins {
+        removals.push(IdentityEvent::OrganizationDeleted {
+            organization_id: org,
+        });
+    }
+    identity::emit_many(db, tx, &removals).await?;
     if !members.is_empty() {
         enqueue(db, org, tx).await?;
     }

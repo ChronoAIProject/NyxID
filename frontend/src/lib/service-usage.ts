@@ -8,6 +8,7 @@ export interface ServiceUsageSummary {
   readonly quantities: readonly { metric: string; quantity: number }[];
   /** Total NyxID credits charged; null when a charged row has no settled amount. */
   readonly charged: string | null;
+  readonly fundingPending: boolean;
   readonly wallet: string;
   readonly grant: string;
   readonly allowance: string;
@@ -50,6 +51,7 @@ export function serviceUsageSummary(
     if (row.detail_retained !== false)
       agents.set(name, (agents.get(name) ?? 0) + row.events);
   }
+  const fundingPending = matching.some((row) => row.funding_pending);
   const estimates = matching.map((row) =>
     row.billable
       ? exactCredits(row.estimated_credits, row.estimated_credits_micros)
@@ -60,7 +62,8 @@ export function serviceUsageSummary(
     quantities: [...quantities]
       .map(([metric, quantity]) => ({ metric, quantity }))
       .sort((a, b) => b.quantity - a.quantity),
-    charged: estimates.includes(null) ? null : sum(estimates),
+    fundingPending,
+    charged: fundingPending || estimates.includes(null) ? null : sum(estimates),
     wallet: sum(
       matching.map((row) =>
         exactCredits(row.wallet_credits, row.wallet_credits_micros),
@@ -93,6 +96,7 @@ export interface ServiceUsageDay {
   readonly quantities: readonly { metric: string; quantity: number }[];
   /** NyxID credits charged that day; null when a charged row is unsettled. */
   readonly charged: string | null;
+  readonly fundingPending: boolean;
   /** How that day's charge was paid: wallet, free credit grants, free allowances. */
   readonly wallet: string;
   readonly grant: string;
@@ -135,6 +139,7 @@ export function serviceUsageDaily(
       calls: summary?.calls ?? 0,
       quantities: summary?.quantities ?? [],
       charged: summary ? summary.charged : "0",
+      fundingPending: summary?.fundingPending ?? false,
       wallet: summary?.wallet ?? "0",
       grant: summary?.grant ?? "0",
       allowance: summary?.allowance ?? "0",

@@ -229,6 +229,31 @@ test("cold notification waits through sign-in and navigation readiness and is de
   assert.equal(f.unsubscribed(), true);
 });
 
+test("cold automation failure and warm completion open different runs of one trigger", async () => {
+  const f = setup();
+  const trigger_id = "12345678-1234-4123-8123-123456789abc";
+  const first = "22345678-1234-4123-8123-123456789abc";
+  const second = "32345678-1234-4123-8123-123456789abc";
+  f.cached.resolve(response({
+    type: "automation_problem", trigger_id, run_id: first, notification_id: "failed",
+    deeplink: "https://nyx.example/assistant/automations",
+  }));
+  await f.h.settle();
+  await f.signIn();
+  f.tap(response({
+    type: "automation_result", trigger_id, run_id: second, conversation_id: C,
+  }, "next"));
+  await f.h.settle();
+  assert.equal(f.actions.length, 2);
+  for (const [index, run] of [first, second].entries()) {
+    const action = JSON.stringify(f.actions[index]);
+    assert.match(action, /AutomationRunDetail/);
+    assert.ok(action.includes(trigger_id) && action.includes(run));
+  }
+  assert.deepEqual(f.reads, [{ ids: ["failed"], dispatches: 1, account: "account-a" }]);
+  f.h.unmount();
+});
+
 test("a suppressed cold-start tap is cleared without navigation", async () => {
   setPushDeliverySuppressed(true);
   const f = setup();

@@ -127,6 +127,19 @@ async fn combined_meta_patch_preserves_assignment_and_closed_or_open_access_on_r
         assert_eq!(result["private_chats"], "everyone");
         let accepted = load_channel(&state, OWNER, &row.id).await.unwrap();
         assert_eq!(accepted.agent_id.as_deref(), Some(second.id.as_str()));
+        let agent = state
+            .db
+            .collection::<crate::models::assistant_agent::AssistantAgent>(
+                crate::models::assistant_agent::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":&second.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            agent.channel_link_revision,
+            second.channel_link_revision + 1
+        );
         assert_eq!(accepted.private_chats.as_deref(), Some("everyone"));
         let changed = threads
             .find_one(doc! {"_id":&thread_id})

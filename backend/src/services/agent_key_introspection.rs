@@ -24,6 +24,7 @@ use crate::{
 };
 
 pub struct Evidence {
+    pub principal: Option<Box<super::identity_service::PrincipalClaims>>,
     pub subject: String,
     pub service_id: String,
     pub key_id: String,
@@ -169,8 +170,22 @@ pub async fn introspect(
     if expires_at.is_some_and(|expiry| expiry <= Utc::now()) {
         return Err(refused());
     }
-    let rbac = rbac_helpers::resolve_user_rbac(db, &subject).await?;
+    // Reuse the owner lookup needed for RBAC to distinguish organization keys.
+    let owner = db
+        .collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
+        .find_one(doc! {"_id": &subject})
+        .await?
+        .ok_or_else(refused)?;
+    let rbac = rbac_helpers::resolve_rbac_from_ids(db, &owner.role_ids, &owner.group_ids).await?;
     Ok(Evidence {
+        principal: service.identity_include_principal.then(|| {
+            Box::new(super::identity_service::PrincipalClaims::key(
+                &key.id,
+                &subject,
+                owner.user_type.is_org().then_some(subject.as_str()),
+                None,
+            ))
+        }),
         subject,
         service_id: service.id,
         key_id: key.id,

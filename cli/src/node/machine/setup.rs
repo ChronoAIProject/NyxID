@@ -18,7 +18,7 @@ pub struct Setup {
     #[arg(
         long,
         env = "NYXID_NODE_URL",
-        default_value = "wss://nyx-api.chrono-ai.fun/api/v1/nodes/ws"
+        default_value = "wss://api.nyxid.ai/api/v1/nodes/ws"
     )]
     pub url: String,
     /// Enable commands and files with dedicated workspace defaults.

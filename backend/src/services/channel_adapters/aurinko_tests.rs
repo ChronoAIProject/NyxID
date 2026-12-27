@@ -182,7 +182,14 @@ async fn mock_request(
             gate.released.notified().await;
         }
         if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let response_delay = tokio::time::sleep(Duration::from_millis(delay));
+            // The real request timeout is armed. Cross it before returning
+            // any response, without advancing the database claim clock.
+            crate::test_utils::with_manual_clock(tokio::time::advance(Duration::from_millis(
+                10_001,
+            )))
+            .await;
+            response_delay.await;
         }
         return (StatusCode::from_u16(status).unwrap(), Json(value)).into_response();
     }

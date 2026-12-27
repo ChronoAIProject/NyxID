@@ -21,6 +21,8 @@ pub struct CustomConnection {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConnectLinkStatus {
+    // Older replicas cannot deserialize or claim a bound pending link.
+    #[serde(alias = "handover_pending")]
     Pending,
     Completed,
     Expired,
@@ -36,7 +38,24 @@ pub enum ConnectLinkWebhookStatus {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct HandoverBinding {
+    pub receipt: String,
+    pub invitation: String,
+    pub slot: String,
+    pub actor: String,
+    pub sender: String,
+    pub reserved_service: String,
+    pub version: String,
+    pub key_id: Option<String>,
+    pub epoch: Option<i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ConnectLink {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_invitation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<HandoverBinding>,
     #[serde(rename = "_id")]
     pub id: String,
     pub user_id: String,
@@ -167,6 +186,8 @@ mod tests {
     fn fixture() -> ConnectLink {
         let now = Utc::now();
         ConnectLink {
+            handover: None,
+            handover_invitation: None,
             scopes: Vec::new(),
             id: uuid::Uuid::new_v4().to_string(),
             user_id: uuid::Uuid::new_v4().to_string(),

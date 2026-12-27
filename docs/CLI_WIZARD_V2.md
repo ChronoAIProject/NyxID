@@ -75,10 +75,10 @@ $ nyxid service add
 ```
 ✓ Service 'work-openai' created.
   Slug:      work-openai
-  Proxy URL: https://nyx-api.chrono-ai.fun/api/v1/proxy/s/work-openai/
+  Proxy URL: https://api.nyxid.ai/api/v1/proxy/s/work-openai/
 
   Next:
-    curl https://nyx-api.chrono-ai.fun/api/v1/proxy/s/work-openai/<api-path> -H "Authorization: Bearer $NYX_KEY"
+    curl https://api.nyxid.ai/api/v1/proxy/s/work-openai/<api-path> -H "Authorization: Bearer $NYX_KEY"
   Example: append /v1/models for OpenAI-compatible providers.
 ```
 
@@ -160,7 +160,7 @@ The wizard polls `POST /api/v1/providers/:provider_id/connect/device-code/poll` 
 │                                                                │
 │  Slug:        work-openai                                      │
 │  Label:       work-openai                                      │
-│  Proxy URL:   https://nyx-api.chrono-ai.fun/api/v1/proxy/s/   │
+│  Proxy URL:   https://api.nyxid.ai/api/v1/proxy/s/   │
 │               work-openai/             [ Copy ]                │
 │                                                                │
 │  Try it:                                                       │
@@ -354,7 +354,7 @@ The wizard is a pure addition for bare-ish `nyxid service add` in a local TTY.
 
 ## 7. Verification
 
-Manual tests (run each against prod `https://nyx-api.chrono-ai.fun` after `nyxid login`):
+Manual tests (run each against prod `https://api.nyxid.ai` after `nyxid login`):
 
 1. **Bare happy path.** `nyxid service add` → Step 1 catalog (29 cards), pick OpenAI, paste disposable key, Done. Terminal prints summary, service appears in `nyxid service list`.
 2. **Prefill.** `nyxid service add llm-anthropic --label test-anth` opens directly on Step 2 for Anthropic with `test-anth` in the label field.

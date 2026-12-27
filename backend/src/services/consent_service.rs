@@ -1,3 +1,4 @@
+use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use chrono::Utc;
 use futures::TryStreamExt;
 use mongodb::bson::{self, doc};
@@ -398,6 +399,14 @@ async fn write_consent_in_session(
             .await?;
     }
     if !pure_broadening {
+        if existing.is_some() {
+            identity::emit(
+                db,
+                session,
+                IdentityEvent::ConsentRevoked { user_id, client_id },
+            )
+            .await?;
+        }
         super::machine_external_grant_service::invalidate_oauth_in_session(
             db,
             user_id,
@@ -534,14 +543,19 @@ pub async fn validate_protected_reference_for_route(
     reference: Option<&crate::models::consent::ProtectedConsentRef>,
     route_class: &'static str,
 ) -> AppResult<Option<Consent>> {
-    validate_protected_reference_with_reads(
-        &mut super::oauth_token_authority_service::AuthorityReads::for_route(db, route_class),
-        user_id,
-        client_id,
-        scope,
-        reference,
-    )
-    .await
+    let mut reads =
+        super::oauth_token_authority_service::AuthorityReads::for_route(db, route_class);
+    // Check the live registration before issuing or refreshing scoped authority.
+    // Already-issued tokens keep their ordinary claims when this permission is removed.
+    if super::oauth_client_service::requests_org_memberships(scope) {
+        let client =
+            super::oauth_token_authority_service::active_client(&mut reads, client_id).await?;
+        super::oauth_service::validate_scopes(
+            super::oauth_client_service::ORG_MEMBERSHIPS_SCOPE,
+            &client.allowed_scopes,
+        )?;
+    }
+    validate_protected_reference_with_reads(&mut reads, user_id, client_id, scope, reference).await
 }
 
 pub(super) async fn validate_protected_reference_with_reads(
@@ -879,6 +893,12 @@ async fn revoke_consent_in_session(
     if deleted.deleted_count == 0 {
         return Err(AppError::ConsentNotFound);
     }
+    identity::emit(
+        db,
+        session,
+        IdentityEvent::ConsentRevoked { user_id, client_id },
+    )
+    .await?;
     super::machine_external_grant_service::invalidate_oauth_in_session(
         db,
         user_id,
@@ -1804,6 +1824,11 @@ mod tests {
                 delegation_scopes: String::new(),
                 broker_capability_enabled: false,
                 first_party_management: false,
+                organization_directory_enabled: false,
+                identity_event_url: None,
+                identity_event_secret_encrypted: None,
+                identity_event_generation: None,
+                org_ids: Vec::new(),
                 revocation_webhook_url: None,
                 revocation_webhook_secret_encrypted: None,
                 connection_webhook_url: None,

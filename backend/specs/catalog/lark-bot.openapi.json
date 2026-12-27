@@ -16,6 +16,415 @@
     }
   ],
   "paths": {
+    "/open-apis/approval/v4/approvals/{approval_code}": {
+      "get": {
+        "operationId": "approval_definition_get",
+        "summary": "Read approval form controls and options.",
+        "x-aevatar-tool": {
+          "name": "approval_definition_get",
+          "description": "Read approval form controls and options.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "parameters": [
+          {
+            "name": "approval_code",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lark response. Check code for provider errors."
+          }
+        }
+      }
+    },
+    "/open-apis/approval/v4/instances": {
+      "get": {
+        "operationId": "approval_instances_list",
+        "summary": "List approval instance codes by definition and time range in Unix milliseconds. Follow page_token until complete.",
+        "x-aevatar-tool": {
+          "name": "approval_instances_list",
+          "description": "List approval instance codes by definition and time range in Unix milliseconds. Follow page_token until complete.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "parameters": [
+          {
+            "name": "approval_code",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "start_time",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "end_time",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Number of instances per page (1 to 100)."
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lark response. Check code for provider errors."
+          }
+        }
+      },
+      "post": {
+        "operationId": "approval_instance_create",
+        "summary": "Create a confirmed approval. Reuse uuid for all retries of the same submission.",
+        "x-aevatar-tool": {
+          "name": "approval_instance_create",
+          "description": "Create a confirmed approval. Reuse uuid for all retries of the same submission.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "parameters": [
+          {
+            "name": "user_id_type",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "user_id"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "approval_code",
+                  "user_id",
+                  "form",
+                  "uuid"
+                ],
+                "properties": {
+                  "approval_code": {
+                    "type": "string"
+                  },
+                  "user_id": {
+                    "type": "string"
+                  },
+                  "department_id": {
+                    "type": "string"
+                  },
+                  "form": {
+                    "type": "string",
+                    "description": "JSON string of form controls including uploaded attachment codes."
+                  },
+                  "uuid": {
+                    "type": "string",
+                    "description": "Nonempty idempotency key for this confirmed submission."
+                  },
+                  "node_approver_user_id_list": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "key",
+                        "value"
+                      ],
+                      "properties": {
+                        "key": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Lark response. Check code for provider errors."
+          }
+        }
+      }
+    },
+    "/open-apis/approval/v4/instances/{instance_code}": {
+      "get": {
+        "operationId": "approval_instance_get",
+        "summary": "Read approval status, form values and serial number.",
+        "x-aevatar-tool": {
+          "name": "approval_instance_get",
+          "description": "Read approval status, form values and serial number.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "parameters": [
+          {
+            "name": "instance_code",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lark response. Check code for provider errors."
+          }
+        }
+      }
+    },
+    "/open-apis/contact/v3/users/batch_get_id": {
+      "post": {
+        "operationId": "contact_users_batch_get_id",
+        "summary": "Resolve email addresses to tenant user IDs.",
+        "x-aevatar-tool": {
+          "name": "contact_users_batch_get_id",
+          "description": "Resolve email addresses to tenant user IDs.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "parameters": [
+          {
+            "name": "user_id_type",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "user_id"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "emails"
+                ],
+                "properties": {
+                  "emails": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "One or more email addresses."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Lark response. Check code for provider errors."
+          }
+        }
+      }
+    },
+    "/open-apis/contact/v3/users/{user_id}": {
+      "get": {
+        "operationId": "contact_user_get",
+        "summary": "Read a user's profile and manager using a tenant user ID.",
+        "x-aevatar-tool": {
+          "name": "contact_user_get",
+          "description": "Read a user's profile and manager using a tenant user ID.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user_id_type",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "user_id"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lark response. Check code for provider errors."
+          }
+        }
+      }
+    },
+    "/open-apis/approval/v4/instances/cancel": {
+      "post": {
+        "operationId": "approval_instance_cancel",
+        "summary": "Withdraw an existing approval as its submitter.",
+        "x-aevatar-tool": {
+          "name": "approval_instance_cancel",
+          "description": "Withdraw an existing approval as its submitter.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "user_id_type",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "user_id"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "approval_code",
+                  "instance_code",
+                  "user_id"
+                ],
+                "properties": {
+                  "approval_code": {
+                    "type": "string"
+                  },
+                  "instance_code": {
+                    "type": "string"
+                  },
+                  "user_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Lark response. Check code for provider errors."
+          }
+        }
+      }
+    },
+    "/open-apis/approval/v4/files/upload": {
+      "post": {
+        "operationId": "approval_attachment_upload",
+        "summary": "Upload a live conversation attachment and return the approval attachment code.",
+        "x-aevatar-tool": {
+          "name": "approval_attachment_upload",
+          "description": "Upload a live conversation attachment and return the approval attachment code.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-attachment-input": {
+          "kind": "approval_attachment",
+          "version": 1
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "type",
+                  "content"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "attachment"
+                    ]
+                  },
+                  "content": {
+                    "type": "string",
+                    "description": "Materialized by NyxID from attachment_id in a live owner chat."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Lark response. Check code for provider errors."
+          }
+        }
+      }
+    },
     "/open-apis/im/v1/messages": {
       "post": {
         "operationId": "im_message_create",

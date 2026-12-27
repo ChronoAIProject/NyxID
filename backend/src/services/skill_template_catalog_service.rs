@@ -6,6 +6,7 @@ mod seed;
 pub use seed::seed_if_needed;
 mod projection;
 mod reader;
+pub(crate) use reader::PublicCatalogOrnnReader;
 mod reconcile;
 pub use reconcile::spawn_worker;
 pub mod admin;

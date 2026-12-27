@@ -143,11 +143,10 @@ impl Clients {
     }
 
     pub(crate) fn ordinary(&self) -> AppResult<Client> {
-        self.get(
-            &self.ordinary,
-            Duration::from_secs(10),
-            ClientBuilder::build,
-        )
+        self.get(&self.ordinary, Duration::from_secs(10), |builder| {
+            // Retire idle sockets before common downstream keep-alive limits.
+            builder.pool_idle_timeout(Duration::from_secs(30)).build()
+        })
         .cloned()
     }
 

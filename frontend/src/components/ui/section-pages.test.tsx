@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it } from "vitest";
 import { GroupedDetailContext } from "@/lib/grouped-detail";
@@ -93,18 +93,18 @@ it("mounts deep-link ancestors, walks back one level and returns focus to the or
   render(<Tree deep />);
   expect(screen.getByRole("heading", { name: "Text colors" })).toHaveFocus();
   await user.click(screen.getByRole("button", { name: "Colors" }));
-  expect(screen.getByRole("button", { name: "Text colors" })).toHaveFocus();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Text colors" })).toHaveFocus());
   await user.click(screen.getByRole("button", { name: "Display" }));
-  expect(screen.getByRole("button", { name: "Colors" })).toHaveFocus();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Colors" })).toHaveFocus());
   await user.click(screen.getByRole("button", { name: "Settings" }));
-  expect(screen.getByRole("button", { name: "Display" })).toHaveFocus();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Display" })).toHaveFocus());
 });
 it("retains visited drafts and applies the page guard to Back", async () => {
   const user = userEvent.setup();
   render(<Tree deep />);
   await user.type(screen.getByRole("textbox", { name: "Color draft" }), "draft");
   await user.click(screen.getByRole("button", { name: "Colors" }));
-  expect(screen.getByRole("dialog", { name: "Discard unsaved changes?" })).toBeVisible();
+  await waitFor(() => expect(screen.getByRole("dialog", { name: "Discard unsaved changes?" })).toBeVisible());
   await user.click(screen.getByRole("button", { name: "Keep editing" }));
   expect(screen.getByRole("textbox", { name: "Color draft" })).toHaveValue("draft");
   await user.click(screen.getByRole("button", { name: "Colors" }));

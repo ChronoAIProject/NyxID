@@ -1,0 +1,460 @@
+use axum::{
+    Json,
+    extract::{
+        Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+
+use crate::{
+    AppState,
+    mw::auth::AuthUser,
+    services::assistant_workspaces::{
+        self, Person, ShareReturn,
+        operations::{self, Change, Error, Read},
+    },
+};
+
+use crate::services::assistant_workspaces::setup::{self, Request};
+use axum::extract::Path;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct List {
+    conversation_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Version {
+    version: Option<i64>,
+}
+
+async fn proposal(
+    state: AppState,
+    auth: AuthUser,
+    id: &str,
+    request: Result<Request, Error>,
+) -> Response {
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let request = match request {
+        Ok(r) => r,
+        Err(e) => return reply(Err(e)),
+    };
+    reply(Box::pin(setup::human(&state, person, id, request)).await)
+}
+
+use operations::cma;
+
+pub async fn cma_agents(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    params: Result<Query<cma::List>, QueryRejection>,
+) -> Response {
+    let Ok(Query(list)) = params else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(cma::list(&state, &auth, list)).await)
+}
+
+pub async fn cma_change(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    payload: Result<Json<cma::Decision>, JsonRejection>,
+) -> Response {
+    let Ok(Json(decision)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(cma::change(&state, &auth, decision)).await)
+}
+
+pub async fn cma_review(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    reply(Box::pin(setup::cma::review(&state, &auth, &id, None)).await)
+}
+
+pub async fn cma_decide(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::cma::Accept>, JsonRejection>,
+) -> Response {
+    let Ok(Json(accept)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(setup::cma::review(&state, &auth, &id, Some(accept))).await)
+}
+
+pub async fn proposal_cma_review(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, index)): Path<(String, usize)>,
+) -> Response {
+    reply(
+        Box::pin(setup::cma::planning::decision(
+            &state, &auth, &id, index, None,
+        ))
+        .await,
+    )
+}
+pub async fn proposal_cma_decide(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, index)): Path<(String, usize)>,
+    payload: Result<Json<setup::cma::planning::ConfirmLink>, JsonRejection>,
+) -> Response {
+    let Ok(Json(accept)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(
+        Box::pin(setup::cma::planning::decision(
+            &state,
+            &auth,
+            &id,
+            index,
+            Some(accept),
+        ))
+        .await,
+    )
+}
+
+pub async fn inventory(State(state): State<AppState>, auth: AuthUser) -> Response {
+    proposal(state, auth, "", Ok(Request::Inventory)).await
+}
+pub async fn proposals(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    query: Result<Query<List>, QueryRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        "",
+        query
+            .map(|Query(q)| Request::List(q.conversation_id))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn read_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    query: Result<Query<Version>, QueryRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        query
+            .map(|Query(q)| Request::Read(q.version))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn edit_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<Box<serde_json::value::RawValue>>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map_err(|_| Error::Invalid)
+            .and_then(|Json(raw)| setup::Edit::parse(&raw).map(Request::Edit)),
+    )
+    .await
+}
+pub async fn confirm_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::Confirm>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Confirm(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn approve_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::Approve>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Approve(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn create_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::Create>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Create(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn resume_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::JobRequest>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Resume(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn stop_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::JobRequest>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Stop(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn pending(State(state): State<AppState>, auth: AuthUser) -> Response {
+    proposal(state, auth, "", Ok(Request::Pending)).await
+}
+fn private(response: Response) -> Response {
+    crate::mw::browser_cookies::private_response(response)
+}
+
+fn reply(result: Result<Value, Error>) -> Response {
+    let error = match result {
+        Ok(value) => return private(Json(value).into_response()),
+        Err(error) => error,
+    };
+    let (status, key) = match error {
+        Error::Reason(status, reason) | Error::RetryAfter(status, reason, _) => (status, reason),
+        Error::Plan { path, reason } => {
+            return private(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"invalid","path":path,"reason":reason})),
+                )
+                    .into_response(),
+            );
+        }
+        Error::Invalid => (StatusCode::BAD_REQUEST, "invalid"),
+        Error::Refused => (StatusCode::FORBIDDEN, "refused"),
+        Error::Missing => (StatusCode::NOT_FOUND, "missing"),
+        Error::Conflict => (StatusCode::CONFLICT, "conflict"),
+        Error::Changed => (StatusCode::PRECONDITION_FAILED, "changed"),
+        Error::Busy => (StatusCode::TOO_MANY_REQUESTS, "busy"),
+        Error::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    };
+    let mut response = (status, Json(json!({"error": key}))).into_response();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, "5".parse().unwrap());
+    }
+    private(response)
+}
+
+pub async fn share_return(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    payload: Result<Json<ShareReturn>, JsonRejection>,
+) -> Response {
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let pair = payload.ok().map(|Json(body)| body);
+    match assistant_workspaces::share_return(&state, person, pair).await {
+        Ok(link) => private(Json(link).into_response()),
+        Err(error) => reply(Err(error)),
+    }
+}
+
+pub async fn read(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    params: Result<Query<Read>, QueryRejection>,
+) -> Response {
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let Ok(Query(query)) = params else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(operations::read(&state, person, query).await)
+}
+
+pub async fn change(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    payload: Result<Json<Change>, JsonRejection>,
+) -> Response {
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let Ok(Json(change)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(operations::change(&state, person, change).await)
+}
+
+/// Browsers drop an event without data, so one without a position says `none`.
+fn frame(
+    notice: crate::services::assistant_workspaces::stream::Notice,
+) -> axum::response::sse::Event {
+    use crate::services::assistant_workspaces::stream::Notice;
+    let (name, position) = match notice {
+        Notice::Live => ("live", None),
+        Notice::Capacity => ("capacity", None),
+        Notice::Changed(seq) => ("changed", Some(seq)),
+        Notice::Gap(seq) => ("gap", seq),
+        Notice::Refused => ("refused", None),
+        Notice::Retry => ("retry", None),
+    };
+    axum::response::sse::Event::default()
+        .event(name)
+        .data(position.map_or_else(|| "none".to_owned(), String::from))
+}
+
+pub async fn events(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    params: Result<Query<crate::services::assistant_workspaces::stream::Query>, QueryRejection>,
+) -> Response {
+    use crate::services::assistant_workspaces::stream::subscribe;
+    use axum::response::{Sse, sse::KeepAlive};
+    use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let Ok(Query(query)) = params else {
+        return reply(Err(Error::Invalid));
+    };
+    let receiver = match subscribe(state, person, query).await {
+        Ok(receiver) => receiver,
+        Err(error) => return reply(Err(error)),
+    };
+    let events = ReceiverStream::new(receiver)
+        .map(|notice| Ok::<_, std::convert::Infallible>(frame(notice)));
+    let mut response = Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    response
+        .extensions_mut()
+        .insert(crate::services::shutdown::RecoverableSubscription);
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", "no".parse().unwrap());
+    private(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::assistant_workspaces::stream::Notice;
+    use guild_client::contract::common::Sequence;
+
+    #[tokio::test]
+    async fn human_plan_errors_match_tools_and_never_echo_input() {
+        let body = json!({"version":1,"digest":"test","plan":{
+            "name":"Test","key_prefix":"TEST","goal":"Go","coordinator":"lead",
+            "agents":[{"ref":"lead","kind":"connected","job":"Lead","private-text":true}],
+            "departments":[]}});
+        let raw = serde_json::value::to_raw_value(&body).unwrap();
+        let bad = setup::Edit::parse(&raw).err().unwrap();
+        assert_eq!(
+            bad,
+            Error::Plan {
+                path: "agents[0]".into(),
+                reason: "unknown_field"
+            }
+        );
+        for (path, reason) in [
+            ("plan", "draft_limit"),
+            ("version", "version_limit"),
+            ("agents[1].services[0]", "unknown_service"),
+            ("departments[0].lead", "is_coordinator"),
+        ] {
+            let response = reply(Err(Error::Plan {
+                path: path.into(),
+                reason,
+            }));
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"error":"invalid","path":path,"reason":reason})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn every_notice_has_data_so_browsers_deliver_it() {
+        let notices = [
+            Notice::Live,
+            Notice::Capacity,
+            Notice::Changed(Sequence::new(5).unwrap()),
+            Notice::Gap(Sequence::new(8)),
+            Notice::Gap(None),
+            Notice::Refused,
+            Notice::Retry,
+        ];
+        let frames =
+            futures::stream::iter(notices.map(|n| Ok::<_, std::convert::Infallible>(frame(n))));
+        let body = axum::response::Sse::new(frames).into_response().into_body();
+        let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            "event: live\ndata: none\n\n\
+             event: capacity\ndata: none\n\n\
+             event: changed\ndata: 0000000000000000005\n\n\
+             event: gap\ndata: 0000000000000000008\n\n\
+             event: gap\ndata: none\n\n\
+             event: refused\ndata: none\n\n\
+             event: retry\ndata: none\n\n"
+        );
+    }
+}

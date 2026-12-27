@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use hmac::{Hmac, Mac};
+use digest_io::IoWrapper;
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::Request;
@@ -9,38 +10,38 @@ const WINDOW_SECS: i64 = 60;
 const MAX_NONCES: usize = 8192;
 
 fn canonical_digest(value: &serde_json::Value) -> [u8; 32] {
-    fn append(value: &serde_json::Value, output: &mut Sha256) {
+    fn append(value: &serde_json::Value, output: &mut IoWrapper<Sha256>) {
         match value {
             serde_json::Value::Object(fields) => {
                 let mut fields: Vec<_> = fields.iter().collect();
                 fields.sort_unstable_by_key(|(key, _)| *key);
-                output.update(b"{");
+                output.0.update(b"{");
                 for (index, (key, value)) in fields.into_iter().enumerate() {
                     if index != 0 {
-                        output.update(b",");
+                        output.0.update(b",");
                     }
                     serde_json::to_writer(&mut *output, key).expect("JSON key");
-                    output.update(b":");
+                    output.0.update(b":");
                     append(value, output);
                 }
-                output.update(b"}");
+                output.0.update(b"}");
             }
             serde_json::Value::Array(values) => {
-                output.update(b"[");
+                output.0.update(b"[");
                 for (index, value) in values.iter().enumerate() {
                     if index != 0 {
-                        output.update(b",");
+                        output.0.update(b",");
                     }
                     append(value, output);
                 }
-                output.update(b"]");
+                output.0.update(b"]");
             }
             other => serde_json::to_writer(output, other).expect("JSON value"),
         }
     }
-    let mut output = Sha256::new();
+    let mut output = IoWrapper(Sha256::new());
     append(value, &mut output);
-    output.finalize().into()
+    output.0.finalize().into()
 }
 
 fn request_mac(
@@ -85,13 +86,14 @@ pub fn ssh_destination_mac(
     host: Option<&str>,
     port: Option<u16>,
 ) -> Hmac<Sha256> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key size");
+    let mut mac =
+        IoWrapper(Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts any key size"));
     serde_json::to_writer(
         &mut mac,
         &("nyxid-node-ssh.v2", command_signature, host, port),
     )
     .expect("string fields serialize");
-    mac
+    mac.0
 }
 
 pub fn sign(

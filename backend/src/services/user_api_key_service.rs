@@ -2210,13 +2210,13 @@ pub(super) async fn claim_api_key_if_pending(
     Ok(claimed)
 }
 
-/// Verify that no active service outside `excluded_service_ids` references a key.
-pub async fn ensure_api_key_not_in_use(
+/// Whether an active service outside `excluded_service_ids` references a key.
+pub async fn api_key_in_use(
     db: &mongodb::Database,
     user_id: &str,
     key_id: &str,
     excluded_service_ids: &[String],
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let mut filter = doc! {
         "user_id": user_id,
         "api_key_id": key_id,
@@ -2229,7 +2229,17 @@ pub async fn ensure_api_key_not_in_use(
         crate::services::service_history::collection::<mongodb::bson::Document>(db, USER_SERVICES)
             .count_documents(filter)
             .await?;
-    if ref_count > 0 {
+    Ok(ref_count > 0)
+}
+
+/// Verify that no active service outside `excluded_service_ids` references a key.
+pub async fn ensure_api_key_not_in_use(
+    db: &mongodb::Database,
+    user_id: &str,
+    key_id: &str,
+    excluded_service_ids: &[String],
+) -> AppResult<()> {
+    if api_key_in_use(db, user_id, key_id, excluded_service_ids).await? {
         return Err(AppError::Conflict(
             "API key is in use by active services".to_string(),
         ));

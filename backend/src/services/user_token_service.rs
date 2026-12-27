@@ -1091,9 +1091,9 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
 
     let authorization_nonce = provider.authorization_nonce_required.then(|| {
         use base64::Engine;
-        use rand::RngCore;
+        use rand::Rng;
         let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        crate::crypto::os_rng().fill_bytes(&mut bytes);
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     });
 
@@ -1915,7 +1915,6 @@ pub(crate) async fn poll_device_code_with_audit(
             db,
             encryption_keys,
             effective_user_id,
-            provider_id,
             state,
             resolved.credential_user_id.as_deref(),
             oauth_state.connection_id.as_deref(),
@@ -1936,7 +1935,6 @@ pub(crate) async fn poll_device_code_with_audit(
         db,
         encryption_keys,
         effective_user_id,
-        provider_id,
         state,
         oauth_state.credential_user_id.as_deref(),
         oauth_state.connection_id.as_deref(),
@@ -1964,7 +1962,6 @@ async fn store_device_code_tokens(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     user_id: &str,
-    provider_id: &str,
     state: &str,
     credential_user_id: Option<&str>,
     connection_id: Option<&str>,
@@ -1994,7 +1991,7 @@ async fn store_device_code_tokens(
         db,
         encryption_keys,
         user_id,
-        provider_id,
+        provider,
         state,
         credential_user_id,
         connection_id,
@@ -2018,7 +2015,7 @@ async fn publish_device_code_tokens(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     user_id: &str,
-    provider_id: &str,
+    provider: &ProviderConfig,
     state: &str,
     credential_user_id: Option<&str>,
     connection_id: Option<&str>,
@@ -2034,7 +2031,8 @@ async fn publish_device_code_tokens(
         .ok_or_else(|| AppError::Internal("Missing access_token in token response".to_string()))?;
 
     let refresh_token = token_data["refresh_token"].as_str();
-    let expires_in = token_data["expires_in"].as_i64();
+    let provider_id = provider.id.as_str();
+    let expires_in = oauth_flow::token_expires_in(provider, token_data);
     let scope = token_data["scope"].as_str();
 
     let token_expires_at = expires_in.map(|secs| now + Duration::seconds(secs));
@@ -2745,23 +2743,7 @@ pub(crate) async fn complete_claimed_oauth_callback(
     result
 }
 
-fn oauth_token_payload(token_data: &serde_json::Value) -> &serde_json::Value {
-    if token_data
-        .get("access_token")
-        .and_then(|value| value.as_str())
-        .is_some()
-    {
-        return token_data;
-    }
-    token_data
-        .get("data")
-        .filter(|data| {
-            data.get("access_token")
-                .and_then(|value| value.as_str())
-                .is_some()
-        })
-        .unwrap_or(token_data)
-}
+use super::oauth_flow::refresh::oauth_token_payload;
 
 /// Map recognized provider failure shapes to a finite safe vocabulary.
 /// Provider messages/descriptions and raw bodies can contain credentials.
@@ -3095,12 +3077,9 @@ async fn refresh_user_api_key_under_lease(
             .text(encryption_keys, "refresh_token_encrypted", enc_refresh)
             .await?;
 
-    let params = zeroize::Zeroizing::new(vec![
-        ("grant_type".to_string(), "refresh_token".to_string()),
-        ("refresh_token".to_string(), refresh_token.to_string()),
-    ]);
-    let request =
-        super::oauth_client_auth::token_request(&provider, &credentials, token_url, &params)?;
+    use oauth_flow::refresh::{Refresh, Reply};
+    let entry = Refresh::ApiKey;
+    let request = entry.request(&provider, &credentials, token_url, &refresh_token)?;
 
     let lifecycle_owner = super::erasure_admission::credential_owner(db, &api_key.user_id).await?;
     let attempt = super::personal_erasure_service::issuance::begin(
@@ -3111,18 +3090,7 @@ async fn refresh_user_api_key_under_lease(
         &provider.id,
     )
     .await?;
-    let response = request
-        .send()
-        .await
-        .map_err(|_| AppError::Internal("Token refresh request failed".into()))?;
-
-    let status = response.status();
-    let response_body = Zeroizing::new(
-        response
-            .text()
-            .await
-            .map_err(|_| AppError::Internal("Token refresh response could not be read".into()))?,
-    );
+    let (status, response_body) = oauth_flow::refresh::send(request).await?;
     super::personal_erasure_service::issuance::observe_body(
         db,
         encryption_keys,
@@ -3134,20 +3102,9 @@ async fn refresh_user_api_key_under_lease(
     )
     .await?;
 
-    if !status.is_success() {
-        // Transient vs terminal classification (OAuth 2.0 §5.2 error
-        // semantics): a 5xx from the IdP or a 429 rate-limit means the
-        // refresh token is still valid — the token endpoint is just
-        // unavailable right now. Marking the credential `failed` here
-        // would force the user to re-authorize over a momentary blip.
-        // The proactive refresh sweep makes this worse: it touches many
-        // keys on a timer, so a brief provider outage overlapping a sweep
-        // tick could mark a whole cohort `failed` at once. Leave the row
-        // `active` and return a transient error so the next sweep tick or
-        // proxy request retries (the sweep interval is itself the backoff).
-        // Only 4xx client errors (invalid_grant / invalid_client) below
-        // are treated as terminal and written `status: "failed"`.
-        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+    let tokens = match entry.interpret(status, &response_body)? {
+        Reply::Tokens(tokens) => tokens,
+        Reply::Transient => {
             tracing::warn!(
                 api_key_id = %api_key.id,
                 connection_id = ?api_key.connection_id,
@@ -3159,87 +3116,43 @@ async fn refresh_user_api_key_under_lease(
             )));
         }
 
-        let body = response_body.as_str();
+        Reply::Rejected {
+            diagnostic: error_message,
+            error,
+        } => {
+            // Compare-and-set guard: a concurrent successful refresh on the
+            // same key races us. If it landed first, `updated_at` has moved
+            // off `api_key.updated_at` and we must NOT clobber the
+            // freshly-active row with `failed`. The `status` predicate
+            // additionally refuses to resurrect a row the user has revoked
+            // out from under the refresh (or that a sibling already marked
+            // `failed` — same outcome, redundant write avoided).
+            let transitioned = connection_expiry_service::transition_oauth_key_to_dead(
+                db,
+                api_key,
+                "failed",
+                &error_message,
+                notifier,
+            )
+            .await?;
 
-        // Compare-and-set guard: a concurrent successful refresh on the
-        // same key races us. If it landed first, `updated_at` has moved
-        // off `api_key.updated_at` and we must NOT clobber the
-        // freshly-active row with `failed`. The `status` predicate
-        // additionally refuses to resurrect a row the user has revoked
-        // out from under the refresh (or that a sibling already marked
-        // `failed` — same outcome, redundant write avoided).
-        let error_message = super::provider_diagnostics::refresh_failure(status, body);
-        let transitioned = connection_expiry_service::transition_oauth_key_to_dead(
-            db,
-            api_key,
-            "failed",
-            &error_message,
-            notifier,
-        )
-        .await?;
+            if !transitioned {
+                // Lost the race to a concurrent write. Either a sibling
+                // refresh succeeded (and the live row is active with a
+                // fresh token), or the user revoked the key, or another
+                // failure write got there first. In all three cases the
+                // live state is more correct than ours.
+                tracing::info!(
+                    api_key_id = %api_key.id,
+                    connection_id = ?api_key.connection_id,
+                    "Refresh failure write lost CAS — live row already updated by a concurrent operation"
+                );
+            }
 
-        if !transitioned {
-            // Lost the race to a concurrent write. Either a sibling
-            // refresh succeeded (and the live row is active with a
-            // fresh token), or the user revoked the key, or another
-            // failure write got there first. In all three cases the
-            // live state is more correct than ours.
-            tracing::info!(
-                api_key_id = %api_key.id,
-                connection_id = ?api_key.connection_id,
-                "Refresh failure write lost CAS — live row already updated by a concurrent operation"
-            );
+            return Err(error);
         }
-
-        return Err(AppError::Internal(format!(
-            "Token refresh failed with status {status}"
-        )));
-    }
-
-    let token_data: crate::crypto::secret_json::SecretJson =
-        serde_json::from_str(&response_body)
-            .map_err(|_| AppError::Internal("Invalid token refresh response".into()))?;
-    let token_data = &token_data.0;
-
-    // Lark / Feishu return HTTP 200 with a non-zero `code` field on
-    // refresh failure (e.g. `{code: 99991663, msg: "invalid refresh
-    // token"}`). Treat this as a refresh failure: write `status:
-    // "failed"` so the wizard polling exits and the user knows the
-    // refresh didn't succeed. Without this branch the function would
-    // fall through to the missing-access_token error below and leave
-    // the row in `active` with a stale token (the exact silent-failure
-    // mode the design doc set out to avoid).
-    if token_data
-        .get("code")
-        .and_then(|value| value.as_i64())
-        .is_some_and(|code| code != 0)
-    {
-        let error =
-            super::provider_diagnostics::rejection(token_data).expect("nonzero provider code");
-        let error_message = format!("Refresh failed ({}): {}", error.code, error.message);
-        let transitioned = connection_expiry_service::transition_oauth_key_to_dead(
-            db,
-            api_key,
-            "failed",
-            &error_message,
-            notifier,
-        )
-        .await?;
-
-        if !transitioned {
-            tracing::info!(
-                api_key_id = %api_key.id,
-                connection_id = ?api_key.connection_id,
-                "Refresh failure write lost CAS — live row already updated by a concurrent operation"
-            );
-        }
-
-        return Err(AppError::Internal(
-            "Token refresh failed (provider returned non-zero code)".to_string(),
-        ));
-    }
-
-    let payload = oauth_token_payload(token_data);
+    };
+    let payload = tokens.payload();
     super::personal_erasure_service::issuance::received(
         db,
         encryption_keys,
@@ -3253,9 +3166,7 @@ async fn refresh_user_api_key_under_lease(
         },
     )
     .await?;
-    let new_access_token = payload["access_token"].as_str().ok_or_else(|| {
-        AppError::Internal("Missing access_token in refresh response".to_string())
-    })?;
+    let new_access_token = tokens.access()?;
     let new_refresh_token = payload["refresh_token"].as_str();
     let expires_in = oauth_flow::token_expires_in(&provider, payload).or_else(|| {
         provider
@@ -7514,6 +7425,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_subscription_refresh_preserves_epoch_and_reads_jwt_expiry() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let Some(db) = connect_test_database("chatgpt_subscription_refresh").await else {
+            return;
+        };
+        let exp = (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp();
+        let claims = URL_SAFE_NO_PAD.encode(serde_json::json!({"exp":exp}).to_string());
+        let (url, _server) = spawn_token_server(
+            serde_json::json!({"access_token":format!("e30.{claims}.sig"),
+                "refresh_token":Uuid::new_v4().to_string()}),
+            axum::http::StatusCode::OK,
+        )
+        .await;
+        let id = Uuid::new_v4().to_string();
+        let mut provider = make_test_provider(&id, &url, Some(b"public-client"), None).await;
+        provider.slug = "openai-codex".into();
+        provider.provider_type = "device_code".into();
+        provider.device_code_format = "openai".into();
+        db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
+            .insert_one(provider)
+            .await
+            .unwrap();
+        let key = insert_pending_user_api_key(&db, &id, None, None).await;
+        let refreshed =
+            super::refresh_user_api_key_in_place(&db, &test_encryption_keys(), &key, None)
+                .await
+                .unwrap();
+        assert_eq!(refreshed.credential_epoch, key.credential_epoch);
+        assert_ne!(
+            refreshed.refresh_token_encrypted,
+            key.refresh_token_encrypted
+        );
+        assert_eq!(refreshed.expires_at.unwrap().timestamp(), exp);
     }
 
     #[tokio::test]

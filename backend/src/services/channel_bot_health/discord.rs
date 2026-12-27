@@ -86,8 +86,45 @@ fn native_intake(channel: Option<&NyxbotChannel>) -> Intake {
     }
 }
 
+/// The delivery sweep can check intake without reading bot credentials.
+#[derive(serde::Deserialize)]
+pub(crate) struct IntakeBot {
+    #[serde(rename = "_id")]
+    id: String,
+    user_id: String,
+    platform: String,
+    platform_bot_id: String,
+    status: String,
+    is_active: bool,
+    #[serde(default)]
+    diagnostics: crate::models::channel_bot::ChannelBotDiagnostics,
+}
+
+impl From<&ChannelBot> for IntakeBot {
+    fn from(bot: &ChannelBot) -> Self {
+        Self {
+            id: bot.id.clone(),
+            user_id: bot.user_id.clone(),
+            platform: bot.platform.clone(),
+            platform_bot_id: bot.platform_bot_id.clone(),
+            status: bot.status.clone(),
+            is_active: bot.is_active,
+            diagnostics: bot.diagnostics.clone(),
+        }
+    }
+}
+
 pub(crate) fn project(
     bot: &ChannelBot,
+    channel: Option<&NyxbotChannel>,
+    block: Option<&'static str>,
+    live_lease: bool,
+) -> Intake {
+    project_intake(&bot.into(), channel, block, live_lease)
+}
+
+fn project_intake(
+    bot: &IntakeBot,
     channel: Option<&NyxbotChannel>,
     block: Option<&'static str>,
     live_lease: bool,
@@ -183,7 +220,7 @@ fn native(channel: Option<&NyxbotChannel>) -> bool {
     })
 }
 
-fn relay_candidate(bot: &ChannelBot) -> bool {
+fn relay_candidate(bot: &IntakeBot) -> bool {
     // Match the socket discovery filter; preserve existing failure advice for
     // suspended/failed/inactive bots rather than asking them to start a socket.
     bot.is_active && matches!(bot.status.as_str(), "active" | "pending_webhook")
@@ -192,53 +229,35 @@ fn relay_candidate(bot: &ChannelBot) -> bool {
 /// Match discord_gateway::enabled's owner flag precedence without per-bot I/O.
 /// Two batched reads: active memberships, then the relevant compiled-flag rows.
 async fn relay_enabled_owners(db: &Database, owners: &HashSet<&str>) -> AppResult<HashSet<String>> {
-    use crate::models::{
-        feature_flag_override::{COLLECTION_NAME as FLAGS, FeatureFlagOverride},
-        org_membership::{COLLECTION_NAME as MEMBERSHIPS, OrgMembership},
-    };
     use crate::services::feature_flag_service as flags;
-    if owners.is_empty() {
-        return Ok(HashSet::new());
-    }
-    let flag = flags::find_flag(flags::DISCORD_GATEWAY_FLAG_KEY).expect("compiled Discord flag");
-    let memberships: Vec<OrgMembership> = db.collection(MEMBERSHIPS)
-        .find(doc! {"member_user_id":{"$in":owners.iter().copied().collect::<Vec<_>>()},"revoked_at":bson::Bson::Null})
-        .await?.try_collect().await?;
-    let mut scopes = vec![bson::Bson::Null];
-    scopes.extend(
-        memberships
-            .iter()
-            .map(|m| bson::Bson::String(m.org_user_id.clone())),
-    );
-    let rows: Vec<FeatureFlagOverride> = db.collection(FLAGS)
-        .find(doc! {"flag_key":flag.key,"definition_id":bson::Bson::Null,"org_user_id":{"$in":scopes}})
-        .await?.try_collect().await?;
-    let (org, platform): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.org_user_id.is_some());
-    Ok(owners
-        .iter()
-        .filter(|owner| {
-            let roles: Vec<_> = memberships
-                .iter()
-                .filter(|m| m.member_user_id == **owner)
-                .map(|m| (m.org_user_id.clone(), m.role))
-                .collect();
-            !flags::resolve_personal_definitions(
-                [(flag.key, flag.default_enabled, None)],
-                &platform,
-                &org,
-                &roles,
-                owner,
-            )
-            .is_empty()
-        })
-        .map(|owner| (*owner).to_owned())
-        .collect())
+    let owners: Vec<_> = owners.iter().copied().collect();
+    flags::personal_batch(db, &owners, &[flags::DISCORD_GATEWAY_FLAG_KEY]).await
 }
 
 /// At most seven batched reads: channels/releases/leases (3), relay owner flag
 /// resolution (2), and one fleet readiness report (2). No per-bot read loops,
 /// provider probes, or intake advice inferred from an unloaded snapshot.
 pub async fn load(db: &Database, bots: &[ChannelBot]) -> AppResult<HashMap<String, Intake>> {
+    let bots: Vec<_> = bots
+        .iter()
+        .filter(|b| b.platform == "discord")
+        .map(IntakeBot::from)
+        .collect();
+    load_intake(db, &bots, false).await
+}
+
+pub(crate) async fn delivery_candidates(
+    db: &Database,
+    bots: &[IntakeBot],
+) -> AppResult<HashMap<String, Intake>> {
+    load_intake(db, bots, true).await
+}
+
+async fn load_intake(
+    db: &Database,
+    bots: &[IntakeBot],
+    selecting: bool,
+) -> AppResult<HashMap<String, Intake>> {
     use crate::models::{
         coordination::LEASE_COLLECTION_NAME, nyxbot_channel::COLLECTION_NAME as CHANNELS,
         nyxbot_gateway_release::COLLECTION_NAME as RELEASES,
@@ -266,13 +285,22 @@ pub async fn load(db: &Database, bots: &[ChannelBot]) -> AppResult<HashMap<Strin
         .map(|b| b.user_id.as_str())
         .collect();
     let enabled = relay_enabled_owners(db, &relay_owners).await?;
-    let ready = enabled.is_empty()
-        || crate::services::security_readiness_service::require_serving(
+    let ready = if enabled.is_empty() {
+        true
+    } else {
+        let report = crate::services::security_readiness_service::serving_report(
             db,
             crate::services::feature_flag_service::DISCORD_GATEWAY_FLAG_KEY,
         )
-        .await
-        .is_ok();
+        .await;
+        // Health reads show unavailable readiness as blocked. A worker
+        // selecting a page must leave the page due on a read error.
+        if selecting {
+            report?.serving_ready
+        } else {
+            report.is_ok_and(|report| report.serving_ready)
+        }
+    };
     let releases:Vec<Document>=db.collection(RELEASES).find(doc!{"channel_bot_id":{"$in":&ids},"$or":[
         {"state":{"$ne":"settled"}},{"resolution":{"$nin":crate::services::nyxbot_gateway_release_service::accepted_resolutions_bson()}}
     ]}).projection(doc!{"channel_bot_id":1,"native_drain_for":1,"native_not_before":1,"state":1,"last_error":1,"gateway_channel_id":1,"dispatch_started_at":1,"last_gateway_answer":1,"review_reason":1,"resolution":1}).await?.try_collect().await?;
@@ -336,7 +364,7 @@ pub async fn load(db: &Database, bots: &[ChannelBot]) -> AppResult<HashMap<Strin
         let lease = leases
             .iter()
             .any(|l| l.get_str("_id") == Ok(format!("discord-gateway:{}", bot.id).as_str()));
-        result.insert(bot.id.clone(), project(bot, channel, block, lease));
+        result.insert(bot.id.clone(), project_intake(bot, channel, block, lease));
     }
     Ok(result)
 }

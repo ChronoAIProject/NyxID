@@ -1151,19 +1151,24 @@ fn authoring_guidance_uses_three_parts_and_existing_skills_first() {
     ] {
         assert!(GUIDANCE.contains(text), "{text}");
     }
-    assert!(prompt.ends_with(" Description=role/scope; persona=tone; skills=procedures."));
     for preserved in [
-        "Use nyxid__get_settings; nyxid__update_settings only on owner request.",
-        "Link wider approvals/uncovered settings with nyxid__settings_link.",
-        "the owner's account and connected services.",
-        "When the owner must finish a connect link, channel bot setup or verification outside chat, explain what to do and end your turn.",
-        "NyxID resumes you when they finish; never ask them to reply that they are done or connected.",
-        "Service approvals wait for the owner in the app, phone or Telegram and continue automatically; report timeouts.",
-        "After posting work, end your turn; NyxID wakes you with replies when the group is quiet so you can report back.",
-        "Link existing personal or organization bots from nyxid__list_channel_bots to yourself or a personal specialist with nyxid__connect_channel_bot. Create Telegram, Discord, Slack, Lark or other bots with nyxid__channel_bot_setup_link; share its link, never request bot secrets in chat or send the user to Studio.",
-        "and ask the owner when unsure.",
-        "When work is specialized or parallel, or the user asks for an agent",
-        "Never tell the user to create an agent themselves. An agent key is different: a raw API key the user creates on its settings page.",
+        "Description defines role and scope, persona sets tone, skills give procedures.",
+        "Use nyxid__update_settings only on owner request.",
+        "Share a page only when asked or for the exact step only the person can finish.",
+        "Never ask for, reveal or store secrets.",
+        "explain the remaining step and end your turn.",
+        "NyxID resumes watched tasks. Never ask for a reply saying it is done.",
+        "Service approvals wait for the owner in the app, phone or Telegram and continue automatically.",
+        "End your turn after posting work. NyxID wakes you when the group is quiet",
+        "Link an existing personal or organization bot to yourself or a personal specialist",
+        "For a new bot use nyxid__channel_bot_setup_link",
+        "Deny unrelated requests and ask the owner when unsure.",
+        "reuse a fit or create a specialist",
+        "Only the owner edits your persona.",
+        "To find a skill for an agent, use nyxid__search_agent_skills first",
+        "Use raw Ornn search only for an explicit request about the registry itself.",
+        "For a skill an agent needs in every turn, choose its preload files with nyxid__set_agent_skills.",
+        "Never retry a denial.",
     ] {
         assert!(prompt.contains(preserved), "{preserved}");
     }
@@ -1416,6 +1421,7 @@ async fn finish(
         false,
     )
     .await
+    .map(|(card, _)| card)
 }
 
 async fn crash_revision(
@@ -2480,8 +2486,22 @@ async fn authored_approval_uses_signed_person_and_pins_exact_post_then_put_versi
         .delete_many(doc! {})
         .await
         .unwrap();
+    let mut meta = agent.skill_metadata.clone();
+    let preloaded = meta.get_mut(&id).unwrap();
+    preloaded.preload_paths = vec!["SKILL.md".into(), "references/checklist.md".into()];
+    preloaded.preload_bytes = 1234;
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$set":{"skill_metadata":bson::to_bson(&meta).unwrap()}},
+        )
+        .await
+        .unwrap();
     let mut revision = input(&f.chat.agent_id);
     revision["base_skill"] = json!({"skill_id":id,"version":"1.0"});
+    revision["files"] = json!([]);
     revision["skill_md"] = "# Improved weekly review".into();
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/skills/{id}/versions")))
@@ -2527,7 +2547,20 @@ async fn authored_approval_uses_signed_person_and_pins_exact_post_then_put_versi
         )
         .await
         .unwrap();
-    finish(&f, next_card, true).await.unwrap();
+    let (used, drops) = crate::handlers::assistant_agent_learning::decide_authored_with_scope(
+        &f.state,
+        &crate::test_utils::test_auth_user(&f.owner),
+        next_card,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(used.status, "used");
+    assert_eq!(
+        drops,
+        Some(json!([{"skill_id":id,"paths":["references/checklist.md"],"reason":"missing_file"}]))
+    );
     assert_eq!(
         f.state
             .db
@@ -2547,6 +2580,9 @@ async fn authored_approval_uses_signed_person_and_pins_exact_post_then_put_versi
         .unwrap();
     assert_eq!(agent.skills.len(), 1);
     assert_eq!(agent.skills[0].version, "1.1");
+    assert_eq!(agent.skill_metadata[&id].preload_paths, ["SKILL.md"]);
+    assert_ne!(agent.skill_metadata[&id].preload_bytes, 1234);
+    assert!(agent.skill_metadata[&id].preload_bytes > 0);
     assert_eq!(
         agent.skills[0].sha256,
         next.publication.as_ref().unwrap().sha256
@@ -5428,8 +5464,7 @@ async fn owner_edit_starts_an_improve_draft_from_the_exact_pinned_package() {
     let encoded = record::body(&f.state.encryption_keys, &proposal)
         .await
         .unwrap();
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(f.state.audit_chain_hmac_key.as_slice()).unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(f.state.audit_chain_hmac_key.as_slice()).unwrap();
     mac.update(b"nyxid-authored-skill-v1\0");
     mac.update(proposal.agent_id.as_bytes());
     mac.update(&encoded);

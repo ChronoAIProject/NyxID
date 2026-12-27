@@ -5,6 +5,74 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures::TryStreamExt;
 use mongodb::bson::{self, Document, doc};
+pub(crate) async fn workspace_tariff(
+    db: &mongodb::Database,
+    owner: &str,
+    balance: i64,
+    mut ctx: BillingRouteContext,
+) -> BillingRouteContext {
+    workspace_wallet(db, owner, balance).await;
+    let (service, tariff, rates) = model_tariffs::tests::fixture();
+    let selected = model_tariffs::select(
+        &service,
+        &tariff.model_id,
+        crate::models::usage_meter::CredentialClass::NyxidManagedMaster,
+        &tariff.variant,
+        std::slice::from_ref(&tariff),
+        &rates,
+        Utc::now(),
+        900,
+    )
+    .unwrap();
+    ctx.catalog_service_id = Some(service.id.clone());
+    ctx.service_slug = Some(service.slug.clone());
+    ctx.set_requested_model(Some(&tariff.public_model));
+    db.collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
+        .insert_one(service)
+        .await
+        .unwrap();
+    db.collection::<crate::models::platform_model_tariff::ModelTariff>(
+        crate::models::platform_model_tariff::COLLECTION_NAME,
+    )
+    .insert_one(tariff)
+    .await
+    .unwrap();
+    db.collection::<crate::models::billing_rate_cache::BillingRateCache>("billing_rate_cache")
+        .insert_many(rates.values())
+        .await
+        .unwrap();
+    ctx.with_model_tariff(selected).unwrap()
+}
+
+pub(crate) async fn workspace_reserve(
+    db: &mongodb::Database,
+    ctx: &BillingRouteContext,
+) -> crate::errors::AppResult<reservation::BillingReservation> {
+    if ctx.pool_attempt.is_some() {
+        let wallet = provisioning::get_wallet(db, &ctx.billing_owner_id)
+            .await?
+            .unwrap();
+        let layer = reservation::LayerReservation {
+            country_tax_required: false,
+            layer: crate::models::usage_meter::BillingLayer::Platform,
+            metric: ctx.platform_metric,
+            lago_metric_code: ctx.platform_lago_metric_code.clone(),
+            estimated_quantity: 1,
+            credits_per_unit_micros: 0,
+            credits_per_unit_pico: Some(2),
+            reserved_credits: Credits::from_pico(2).unwrap(),
+            allowance_reservations: vec![],
+            grant_reservations: vec![],
+            tax_cache_ttl_secs: 900,
+            applied_tax: None,
+        };
+        return funding::reserve_and_open_pool(db, ctx, &wallet, vec![layer]).await;
+    }
+    reservation::gate_and_reserve(db, Some(&Entitled), ctx, false, 900)
+        .await
+        .map(Option::unwrap)
+}
+
 struct Entitled;
 #[async_trait]
 impl LagoApi for Entitled {
@@ -1212,18 +1280,18 @@ async fn mixed_account_lifecycle_balances_after_issue_hold_release_expire_revoke
 
 #[tokio::test]
 async fn randomized_real_settlements_conserve_funding_and_account_balances() {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let mut rng = rand::rngs::StdRng::seed_from_u64(1672);
     for iteration in 0..24 {
         let db = database("exact_randomized_settlement").await;
-        let quantity = rng.gen_range(1_i64..=1_000);
+        let quantity = rng.random_range(1_i64..=1_000);
         let rate = [1_i64, 800_000, 1_000_001, 1_000_000_000_000][iteration % 4];
         let total = Credits::from_pico(i128::from(rate))
             .unwrap()
             .checked_mul(quantity)
             .unwrap();
-        let grant_amount = Credits::from_pico(rng.gen_range(0..=total.pico())).unwrap();
-        let allowed = rng.gen_range(0..=quantity);
+        let grant_amount = Credits::from_pico(rng.random_range(0..=total.pico())).unwrap();
+        let allowed = rng.random_range(0..=quantity);
         db.collection::<Document>("billing_wallet")
             .insert_one(old_wallet(if iteration % 2 == 0 { 0 } else { 1000 }))
             .await
@@ -2745,3 +2813,22 @@ mod credit_hold_tests;
 
 #[path = "eligibility_tests.rs"]
 mod eligibility_review_tests;
+
+pub(crate) async fn workspace_wallet(db: &mongodb::Database, owner: &str, balance: i64) {
+    ledger::init_billing_ledger_hmac_key(zeroize::Zeroizing::new(
+        ledger::TEST_BILLING_LEDGER_HMAC_KEY,
+    ));
+    let mut wallet = old_wallet(balance);
+    wallet.insert("owner_id", owner);
+    wallet.insert("lago_customer_id", owner);
+    db.collection::<Document>("billing_wallet")
+        .insert_one(wallet)
+        .await
+        .unwrap();
+    db.collection::<Document>("billing_migrations")
+        .delete_many(doc! {})
+        .await
+        .unwrap();
+    exact_migration::run(db).await.unwrap();
+    taxes::seed_test_profiles(db).await;
+}

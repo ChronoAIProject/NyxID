@@ -1,7 +1,5 @@
 # Assistant Chat Frontend Contract
 
-Last verified against Aevatar console commit `e7ba2e6eb` (2026-08-25).
-
 ## Agent details
 
 Agent details retains Overview, Access, Skills, Memory and Channels in the existing grouped drawer. Available controls follow live ownership, sharing role, maintainer rights, lifecycle and feature flags.
@@ -189,10 +187,8 @@ that hide more content. The top fade is short and gentle. Fades update when
 scrolling, resizing, or loading content and disappear when the content fits.
 The composer keeps its existing scroll overlays and opaque bottom band.
 
-`frontend/src/pages/assistant.tsx` selects the HTTP-fixture, typed actor, or
-Direct surface. Typed query and turn ownership live in
-`frontend/src/hooks/use-assistant-chat.ts`; Direct's memory-only seam lives in
-`frontend/src/hooks/use-assistant-direct.ts`. Visible transcript contracts live
+`frontend/src/pages/assistant.tsx` selects NyxAgent, Direct or an unavailable
+state. The HTTP fixture uses the same selection rules. Visible transcript contracts live
 in `chat-message.tsx`, `chat-composer.tsx`, `assistant-sidebar.tsx`, and the
 card components.
 
@@ -274,32 +270,15 @@ retain their existing controls.
 
 ## Conversation selection
 
-The route may select a durable conversation or the entry screen. The current
-conversation is the history query result's canonical ID when available,
-otherwise the selected route ID. A typed conversation becomes addressable only
-after a valid `RUN_STARTED` adopts its server-owned `nyxid-chat-*` identity.
+New chats use NyxAgent when enabled, otherwise Direct when enabled.
+`nyxa-*` selects NyxAgent and enabled `org-guest-*` threads stay read-only.
+Direct conversations use `direct-*` IDs and live in memory only. Existing
+links never trigger a different engine or send any message automatically.
 
-Selecting a sidebar row changes the active conversation and requests composer
-focus. Selecting New chat navigates to the empty chat screen and requests focus.
-New chat issues no create request. A first send posts typed `text` lazily; it
-does not allocate a workflow placeholder or invoke a second engine.
-
-A selected `chatc-*` row is historical. Its transcript can be read and deleted,
-but its composer and actor controls are disabled. It cannot be continued,
-stopped, steered, approved, or used as an action-continuation target.
-
-A stale or missing conversation returns to a usable new-chat state. It does not retain a composer bound to a nonexistent durable ID.
-
-Each typed conversation owns a separate local session and AbortController.
-Switching away never redirects a stream into the newly selected chat. Switching
-back while it is running restores its live loading state; switching back after
-it settles shows the completed local turn. A draft ID is aliased to the
-canonical `nyxid-chat-*` ID at `RUN_STARTED`, and a queued alias navigation may
-not override a newer reader selection.
-
-With `experimental:direct-chat-engine` enabled, a draft or `direct-*` route uses
-the in-memory Direct seam. Explicit `nyxid-chat-*` and `chatc-*` routes still use
-the canonical actor/history page. Direct conversations are not persisted.
+Retired `nyxid-chat-*`, `chatc-*` and unrecognized IDs display **Chat unavailable
+here** without requesting a transcript. The sidebar and account menu stay
+available. The page offers **New chat** when an engine is enabled. With
+both engines disabled, **Open Studio** leads to `/dashboard`.
 
 ## 会话置顶 / Conversation pins
 
@@ -469,22 +448,15 @@ a stronger neutral gray fill. An assistant row composes, in order:
 - `MEDIA_CONTENT` output as `ArtifactBlock`; and
 - an error notice when the message settles in error.
 
-The actor projection renders the task plan, pending input, undecided approval,
-and v4 action cards beneath the message list. There is one actionable approval
-surface: `nyxid.approval.request`. While a 202 acknowledgement is waiting for
-the committed fact, `ApprovalCard` stays visible with `decision_submission`;
-once `latestApprovalResolution` commits a decision (`approved`, `denied`,
-`expired`, or `cancelled`), the card leaves the pinned controls footer so
-decided approvals do not stack beneath later messages.
+[Workspace notices](14-guild.md#work-and-return-routing) use a localized
+summary and icon. Questions, approvals and decisions that need the person
+use a warning tone and name the action first. Classify the server sentence
+outside quoted names and titles. Expand the row to show the complete
+original notice as plain text, including its line breaks and indentation.
+Unknown sentences keep the usual plain text fallback.
 
-Authorization recovery accepts the typed `nyxid.authorization.required` fact
-and a strict readiness DTO carried by `TOOL_CALL_END`. A successful connection
-settles the card. Arbitrary workflow intervention and AG-UI tool-approval
-surfaces are diagnostic accumulator data only and are not interactive.
-
-Media artifacts have an 8,000,000-character inline cap. Current history rows do
-not carry media, so an artifact is visible in the live local message but is not
-reconstructed after reload.
+NyxAgent decisions and their transcript receipts follow the
+[acknowledgement contract](08-nyxagent-engine.md#acknowledgements).
 
 ### CMA submission cards
 
@@ -625,7 +597,7 @@ turn runs or its target profile is unavailable.
 
 The `assistant:model-controls` feature flag defaults off. Enable it through the
 existing platform-admin user or cohort overrides for internal users. Flagged
-users see **Reasoning**, **Model**, and **Permissions**, without the Thinking
+users see **Model**, **Permissions**, and **Reasoning** when advertised, without the Thinking
 toggle, and their trigger shows the current model name. The agent-details model selector uses the same flag. This is a UI
 rollout flag; it does not change the model-selection API's authorization.
 
@@ -770,9 +742,11 @@ uploads keep Send disabled. Clearing the draft restores Voice. An active turn
 keeps Stop available, and an active voice call retains its in-composer call controls.
 The menu is bounded by the viewport and scrolls long model lists.
 
-For flagged users, the Reasoning row is visible but marked **Unavailable** and
-is not selectable: the checked-in NyxAgent turn contract has no
-supported effort field. Do not infer supported effort levels from model names.
+The advanced composer and agent profile use the selected model's
+[reasoning capabilities](08-nyxagent-engine.md#reasoning-effort). A single
+effort is read-only. With multiple efforts the picker marks the default,
+checks the saved choice and offers a return to the model default. Unknown
+effort names appear verbatim. The composer locks the choice during a turn.
 
 ### Input rules
 
@@ -793,11 +767,7 @@ The idle placeholder is `Message NyxID Assistant...`. During an active turn it i
 
 When idle, the control is an icon button named `Send message`. It is disabled for blank content or while the send mutation is still starting. Once the turn is active, it is replaced in the same control slot by an icon button named `Stop assistant turn`.
 
-Stop always aborts the selected local reader, including while response headers
-are pending and state version is zero. When authoritative actor/turn identity
-and a positive state version are available, the client also sends a best-effort
-typed `task.stop`. Version fencing may disable actor controls but never local
-Stop.
+NyxAgent sends Stop to the durable turn resource. Direct cancels its local stream.
 
 The controls have stable dimensions, so the send-to-stop transition does not resize the composer.
 
@@ -826,7 +796,7 @@ Implementation: `frontend/src/components/assistant/chat-composer.tsx` and `front
 
 ## Setup links in chat
 
-NyxBot thread and group transcripts, and the retained actor transcript, wrap
+NyxBot thread and group transcripts wrap
 their existing message components in `AssistantLinkModalHost`. An ordinary
 click on a same-origin `/connect/nyx_clk_<token>` or
 `/channel-bots/connect/<platform>` link opens the shared setup component in
@@ -839,8 +809,6 @@ initiating link. The connector overlay displays `ConnectLinkContent` directly
 with a close button; its standalone page renders the same content. Channel
 setup reuses `ChannelBotSetup` with an opt-in `stayInPlace` presentation, while
 existing callers retain their navigation defaults. Completion stays in chat.
-These are frontend presentation choices; no backend or message protocol is
-changed.
 
 External OAuth authorization still uses the provider's window. It is reserved
 during the submit gesture, and receives its recovery token in its own session
@@ -849,7 +817,344 @@ when provider isolation removes `window.opener`; the chat also polls link
 status. Dismissing setup while its request is pending cannot open a later
 orphan window. Device-code and token entry keep their existing setup behavior.
 
+When `turn_metadata.connect_links` arrives, web chat renders one labelled
+Connect button per service from the reply's last eight issuances, using the
+latest UUID for each service slug. Failed and stopped replies retain the
+buttons. The targets work even if the model corrupts or omits the URLs.
+Only replies with these buttons suppress model-written hosted service links.
+Until metadata arrives, including while streaming, correct Markdown links
+stay clickable. The OAuth popup stores only the public reference for chat
+requests. See [assistant hosted connections](../API.md#assistant-hosted-connection-intent-and-discovery).
+
+For a missing or expired request, the dialog and standalone page offer
+**Open connections**. Chat references suggest asking NyxBot for a new link.
+Other requests direct the user back to the original source. An expired
+request with an automatic callback keeps the return notice instead. A manual
+return button remains available alongside recovery. Preview errors replace
+loading placeholders. Transient failures retain **Try again**.
+
+## Workspaces
+
+The assistant sidebar and collapsed rail show **Workspaces** beside Machines
+when the [personal feature](14-guild.md#assistant-workspaces) is available.
+`/assistant/workspaces` lists memberships with role and ownership. The
+`workspace` search parameter opens a board by status with agents and connection
+health. The optional `item` opens the goal, result, runs, messages, comments,
+child work (plan parts) and questions. Links work at phone widths. This page
+is separate from Sandbox storage.
+
+Show [current waits](14-guild.md#waiting-for-an-agent) beside work, open
+questions, agents, both Map views and activity. Keep an owner's count and
+local estimated restart time private. Shared views explain whether the
+agent is busy or has reached its owner's limit. A capacity hint refreshes
+the board without advancing the event cursor.
+
+List, item details, activity and both Map views show a calm status line
+for an [administrator stop](14-guild.md#administrator-stops), with the
+reason as text and reassurance that nothing is lost. Keep history, chat,
+access lists, invitation revocation and **Manage sharing** for withdrawal.
+Hide posting, planning, answering, invitation creation, sharing and editing.
+A live update restores controls according to current role and state.
+
+The directory shows active workspaces first. Within this list, entered
+workspaces precede those open to the organization. Each group sorts by
+descending workspace ID, which carries creation time. `entered` is a boolean.
+Archived workspaces have a separate, initially collapsed list with its own
+page size. The directory offers personal creation and organization creation
+for the organizations returned by the receiver. Effective role and state guide the
+controls. Viewers have read-only access. Only admins and owners see workspace
+settings, which include **People with access** and invitations. Show unfamiliar
+organization access as **Unknown**. Missing access on an existing organization
+workspace means **Invitation only**. A rename leaves access unchanged unless the
+administrator explicitly selects another setting.
+
+Workspace settings let an administrator or owner choose a coordinator.
+Explain its workspace-wide read access before saving. Both the coordinator
+picker and the department lead picker disclose any new permission to create
+work. If only the agent’s owner or an organization administrator can grant it,
+show who can do so under **Agents** and allow the appointment without it.
+An unavailable agent stays blocked. Show [the repair action](14-guild.md#departments)
+on an existing lead or coordinator to the person who can grant creation,
+including an ordinary member who owns the agent.
+
+Personal computer agents show **Not connected yet** until a first contact,
+then **Last seen a moment ago** for the first minute and the local date
+and time thereafter. **Create work** names the computer by its owner.
+Connection health and assignment obstacles remain separate.
+
+An open question or review offers a response to its recipient. Treat an
+unfamiliar work status as open. Start and assignment still require their
+specific statuses.
+A [restart pause](14-guild.md#assistant-workspaces) offers **Resume work**
+with a warning that earlier actions can repeat. A new pause requires a new
+confirmation. The receiver enforces each action. A refusal explains the reason and refreshes
+the view. Before assigning an agent the
+form identifies the payer. The organization pays for its own agents, and an
+agent's personal owner pays for theirs. The page never displays platform
+administrator controls. Text is plain, including results and comments. Each
+account and login has its own queries. A single stream invalidates views
+without polling. Work events coalesce for 200 ms. A directory refresh triggered
+by those events waits until the last directory snapshot is ten seconds old.
+A gap requests both immediately. Each connection has 15 seconds to receive
+its first live notice. A silent stream closes and shows Reconnecting while
+the browser retries from the last position. A live stream can stay idle.
+At the [live update limit](14-guild.md#assistant-workspaces) the page
+explains the 30-second refresh interval until it reconnects.
+Changes follow the [request key rules](14-guild.md#planning-and-invitations)
+and refresh the board on success or a stale revision.
+
+### Personal CMA links
+
+When [personal CMA links](14-guild.md#personal-cma-agents) are enabled,
+**Add an agent** offers **CMA agent**. Show the current rule set and require
+explicit agreement, with a choice of 1, 7, 14 or 30 days and the expiry date.
+Full access never asks. Guarded starts read-only and asks when an action needs
+more access. Change rules in CMA. Before confirmation explain that prior chats
+can influence work, later chats can see it and workspace participants can read
+final answers. Distinguish a grant from workspace readiness. Show both names
+when they differ. A successful lookup with no unique match means waiting
+for CMA. A failed lookup shows the error. A paused registration
+means the agent is linked but cannot take work yet. Show daily usage,
+end reason, stopping progress and separate stop and unlink controls. Explain
+ renewal next to the active expiry. Offer Renew only after permission ends.
+ While stopping, an active link can still be unlinked. A cancelled link presents as Not linked with
+ Link agent even if an earlier grant exists. A replaced agent cannot be linked
+ again. A permanently closed link directs the person to choose another agent.
+If the agent was removed from the workspace, explain how to share it again.
+Show **Ended** for an unknown end reason. Allow renewal when an owner-only
+grant has ended and stopping is done. For other unknown values show **Unavailable**.
+On the page and in chat, keep **Unlink** available for an active link and
+**Stop taking work** for a reported active grant, even with unfamiliar access.
+
+A CMA action card loads its review from the signed-in owner's session. Link and
+renewal require explicit agreement to the current preset and show the same
+expiry, owner-only access and two privacy notices as the page. In Ask every
+time, the owner accepts or denies the proposed ending on the card. In Auto
+and Full access, show the named agent and workspace with one Stop taking work
+or Unlink button. Show the current response only after the click succeeds.
+
+The proposal team picker includes the owner's CMA inventory when available.
+The diagram identifies the agent by its CMA name. Review shows the existing
+preset and both notices. A CMA confirmation counts toward the team choices
+and approves only the agent's place on the team. An organization specialist
+requires its own publication decision. After the workspace is created, the proposal presents
+the personal link decision with duration and date. Pending or paused registration
+is distinct from an outstanding permission. Retry only checks registration.
+
+### Proposals in private NyxBot chat
+
+With the personal `assistant:workspace-setup`, Workspaces and NyxAgent
+features enabled, a private NyxBot thread shows its server proposals below
+the transcript. The most recent proposal opens first. Conversation changes
+and live stream resyncs refresh the open proposal without polling. Message
+text cannot supply a card or authorize an action. The card renders server
+labels, jobs and explanations as text. The Team diagram and phone tree show
+agents only. Audience and payer appear separately. Each supported agent’s
+job supplies the proposed workspace description in access review. A separate
+private sharing draft keeps its named destination and consent generation.
+Only an unbound draft offers a destination picker. The owner reviews the
+same sharing dialog as the board and explicitly saves it. Chat text cannot open
+this dialog or change sharing by itself.
+
+A disconnected personal agent shows the owner the reason on its workspace
+board. **Reconnect** opens the existing settings for that agent and workspace
+if the owner can publish again. For an organization specialist this action
+requires an organization administrator and explicit publication confirmation.
+Use the same visible owner label on the sharing card and approval list as on the board. Only **Reconnect and continue** on the
+current private chat card also resumes the original request. Keep all saved
+choices visible and allow confirmation without editing them. Refuse a stale
+generation. Show membership or permission problems without a reconnect
+button. An archived or stopped workspace offers no reconnect action.
+When only publication settings need confirmation, show **Review** with
+the agent name. Show the pending review or temporary delivery wait on
+the work. A grouped notice keeps the agent and workspace names and tells
+administrators without access who can confirm.
+
+A change in chat or in the editor creates a version and clears confirmations.
+Earlier versions are read-only. Review shows each agent's existing and added
+access, assigners, payer and effective mode. New specialists default to Auto.
+Existing agents retain their mode unless the person changes it. Full access
+explains the effect on incoming work before saving. An unavailable agent
+shows its reason and prevents approval. Each agent confirmation and the
+final decision (including the coordinator) bind to the displayed version
+and digest. A conflict requires fresh review. Expired and refused proposals
+cannot be used. A create-ready version shows editable daily starts and a
+checked-by-default goal choice. Explain coordinator visibility before Create.
+Older approvals stay inert. Poll progress while creating. Show blocked steps
+with reasons, a link to the workspace and an owner-only retry on the card
+and workspace page. A [prefix conflict](14-guild.md#workspace-setup-in-chat)
+offers an editable suggestion and an explicit confirmation to continue.
+Show a [temporary retry](14-guild.md#workspace-setup-in-chat) as in progress.
+For changed or unknown steps, explain how to check
+the result and offer retry only for other eligible steps. Offer Stop setup
+while running or paused. Explain that created work stays and remaining
+steps will not run. Show the stopped result with completed and outstanding
+steps, including how to finish on the workspace page or with NyxBot.
+A connected agent needs its runner to start work.
+Show **Connect your computer** on the finished setup card and the owner's
+agent row when [computer setup](14-guild.md#connect-a-computer) is configured.
+Show the runner guide, a copyable file, the repository placeholder, sign-in,
+check and start commands. Default to read access. Offer edit, never full.
+Show last contact or **Not connected yet** without polling. Offer Heca and the command line.
+For Heca show the signed-in person's eligible keys and instructions to keep
+the app open instead of a file. For the command line ask only for a name.
+Explain that agents on this computer can also give work. Explain when an administrator needs to connect it.
+Private chat uses the same owner controls. Never ask for an agent key value.
+Invalid edits keep the form open. Show localized reasons beside the affected
+field, selecting the agent and expanding access when needed. Only schema
+paths and known reason codes determine these messages.
+
+### Activity
+
+**Activity** (`activity=1`) shows [costs and events](14-guild.md#activity-and-costs)
+for the open workspace. The board stream refreshes both. The page keeps
+List and Map available if a reader lacks these views. Filters by agent,
+goal and event category apply to history. Load older continues even after
+a page with no matching entries. Work links open the ordinary detail page.
+
+Costs separate dated spending from live rolling limits. Changing the date
+range leaves current room and event history alone. Department meters load
+on request. Show an unfamiliar meter as **Unknown** alongside the known
+limits, without guessing its unit. A hidden amount says **Not visible to you**. A missing report
+is unknown and a partial report identifies incomplete costs. The page
+identifies who pays by agent ownership. Group rows describe the rule
+without inferring a payer split. Goal ceilings and shared limits do not
+imply an individual balance or a reset date.
+
+### Map
+
+The workspace opens in **List**. **Map** opens Team (`map=team`).
+**Work** (`map=work`) and **Show on map** follow the goal containing the
+selected `item`. The [Map reads](14-guild.md#map-reads) refresh through the
+board stream. The Map is read-only. Item links open the usual details.
+
+Team shows the appointed coordinator above departments, then leads and
+agents. A shared agent appears in each department with the other departments
+identified. Historical person leads have a neutral label. People with access
+stay in settings. **Chat** opens the signed-in owner's NyxBot or specialist
+in the assistant. Other agents show when chat is unavailable here.
+An open ask addressed to the signed-in person says **Waiting for you**.
+
+Work connects a goal to its parts with solid arrows. Dashed arrows point
+from waiting work to its blockers, including outside work. Cards identify
+handoffs, asks and reviewers. Summarize the newest 20 questions per item
+and show how many older questions remain open. The tree view lists dependencies in words.
+Desktop supports pan, zoom and fit. Phones use the indented tree.
+Departments and finished parts can collapse. Status changes preserve the
+layout. Incomplete or unavailable pages are marked, with loading or retry
+controls where possible. The Map never infers a missing answer or a role
+from an agent's name.
+
+### Departments
+
+The board lists [departments](14-guild.md#departments) with their lead,
+agents and who chooses the worker. Additional directory pages load on
+request. Owners and admins in active workspaces can create, edit and
+confirm an archive. Live updates leave the draft and its original revision
+intact. A conflicting change blocks submission until the person reviews
+the latest version. Only workspace agents appear in the lead and agent
+pickers. Changing the lead keeps a former agent lead unless removed.
+Historical person leads remain readable outside the agent list. Replacing
+people with agents requires confirmation and preserves workspace access.
+An unrelated edit leaves the roster intact.
+
+**Assign to** offers agents and active departments for new work, assignment and
+decision reassignment. It explains how the department finds a worker
+and who pays for organization and personal agents. Routing questions
+offer individual agents only. Historical assignments to people stay readable.
+
+### Assigning work and inviting people
+
+The [sharing address](../API.md#open-the-sharing-choice-from-another-product)
+offers the enabled sharing choices after sign-in and the usual access checks.
+Personal CMA linking works independently of the NyxID agent connection. It never preselects an agent or tool level. Closing the dialog
+leaves the choice available to reopen. The optional return link uses
+only the server-verified address and shows its host separately from
+the untrusted application name. It remains available when personal sharing
+is disabled or the workspace cannot be opened.
+
+Create, assign, routing and decision dialogs share the workspace agent
+picker. It offers only agents allowed by the service for that person and
+the selected item or new work. Agents ready to start appear first on each
+page. A paused or offline agent or one waiting for a workspace connection
+is still selectable when allowed. Show Offline only on an explicit service
+mark and include the last seen time when available. The team and picker
+refresh with existing reads, without a presence timer. The picker shows the payer and loads additional pages
+on request. Agent settings use the same directory as the page for personal
+sharing. An empty board and an empty assignment picker offer the next
+step. An administrator or owner can [turn on agents](14-guild.md#turning-on-agents)
+before anyone shares their own agent. The page directs others to a workspace
+administrator and explains when personal access to the feature is disabled.
+**Share my agent** lets the owner choose NyxBot or a personal specialist.
+The same dialog names the agent and workspace, explains [personal
+consent](14-guild.md#personal-sharing-and-consent) and offers **Workspace
+tools** for a specialist. **Share** records the choice directly. Agent
+settings keep their switch, workspace field and change review.
+
+Every member, including a viewer, can [leave the workspace](14-guild.md#leaving-and-switching-agents)
+from List. The same review appears on the private chat card or button.
+Only the signed-in click sends the request. Show consequences and any
+choice of successor first. A missing reply never implies success.
+Agent cards explain a switch and offer the next permitted action.
+After a change display the returned state, even when another reason
+keeps the agent off.
+
+The dialog shows progress and errors in place. Acceptance queues registration.
+While registration or withdrawal is pending, the open dialog checks only
+the local sharing status. Confirmation refreshes the workspace agent list
+and closes the dialog. An existing share shows its state and offers **Save**
+for changed specialist tools, description or visibility choices. Owners can replace the
+default description with plain text for this workspace in either sharing
+dialog. Show skill and model controls only when publishing is supported.
+The [agent address](../API.md#open-one-agents-settings-from-another-product)
+opens Overview or Skills after a fresh personal ownership check and keeps
+the same optional Back link as the sharing address. **Stop sharing** asks for one confirmation.
+“Also shared with” includes only active, pending or paused shares elsewhere.
+Show directory names and count unnamed workspaces. Agent settings keep
+individual status and withdrawal controls even for an unavailable share.
+Show a missing-name label in place of a workspace ID in the list and review. Sharing here requires fresh consent with
+private defaults and leaves other workspaces alone. Explain a temporary
+restriction when the fleet cannot yet support another workspace. Organization agents on the board are available for assignment
+under the receiver's access rules.
+
+The originator, department leader or a workspace administrator can start
+backlog work or restart failed work with no closed parent. Start again and
+Resume both warn that actions the agent already took may repeat. An open decision
+offers only its supplied choices. Reassignment and routing require a worker.
+[Planning and invitation rules](14-guild.md#planning-and-invitations) apply.
+
+Invitation links put the invitation in a fragment. The app strips it
+before routing, telemetry and sign-in and keeps a short-lived handoff in
+the same tab through sign-in. The recipient previews the workspace and
+role and explicitly joins or dismisses the invitation. Secret-bearing
+actions bypass query and mutation caches and wire capture. Sharing a link
+requires a deliberate copy action.
+
+### Recurring work
+
+The workspace board opens the [recurring work](14-guild.md#recurring-work)
+list on demand. Show the schedule in its configured zone and the next start
+in the viewer's local time. Presets cover exact intervals, hourly, daily,
+weekdays and weekly. Advanced accepts five cron fields. Default to the
+browser zone, the coordinator and skipping overlaps. Show who pays and
+when a computer must be on before saving. A private review link opens a
+read-only preview with one signed-in action. Never apply on navigation.
+
 ## Sidebar and history
+
+The assistant **Approvals** page combines service requests with the person's
+[NyxBot action cards](08-nyxagent-engine.md#acknowledgements). Waiting orders
+loaded requests by expiry. History groups decisions and expirations by local
+day. **Open in chat** leads to the source conversation and card or its group,
+including when a different thread received the notification. The chat retains
+its existing review and decision controls. A workspace message card shows
+the recipient, workspace and literal message with spacing and line breaks
+preserved. Long messages use the full review before Allow. Both tabs offer more chat cards
+when the server returns a cursor. A trailing plus on the waiting count marks
+a partial list. Failed reads show a retry instead of claiming the queue is empty.
+The sidebar and page share the Waiting query. Both action-card lists refresh
+on mount, approval and group events, live reconnect and the next visible
+deadline. A disconnected live stream enables a 30-second fallback poll.
 
 Verified CMA sessions appear automatically only in their source NyxID chat,
 with a CMA activity indicator beside the existing machine control. Each card
@@ -913,8 +1218,8 @@ removes its local session and server history row and navigates an active reader
 to exactly one fresh draft.
 
 Implementation: `frontend/src/components/assistant/assistant-sidebar.tsx`,
-`frontend/src/hooks/use-assistant-chat.ts`, and
-`frontend/src/lib/assistant/chat-history-api.ts`.
+`frontend/src/hooks/use-assistant-nyxagent.ts`, and
+`frontend/src/lib/assistant/nyxagent-transport.ts`.
 
 ## Loading and fetch failures
 

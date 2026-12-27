@@ -1,3 +1,4 @@
+import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
@@ -83,8 +84,7 @@ export function TelegramNew({
   useEffect(() => {
     const expiry = requestExpiresAt ? Date.parse(requestExpiresAt) : NaN;
     if (!canOpenCreationForm || !Number.isFinite(expiry)) return;
-    const timer = window.setTimeout(() => setNow(Date.now()), Math.min(2_147_483_647, Math.max(0, expiry - Date.now() + 1)));
-    return () => window.clearTimeout(timer);
+    return scheduleDeadline(expiry, setNow);
   }, [requestExpiresAt, canOpenCreationForm]);
   const recoveryUnexpired = Boolean(request && Date.parse(request.expires_at) > now);
   const [recovery, setRecovery] = useState<{ actor: string; requestId?: string; linkId?: string; id: string; revision: number; generation: string; username?: string; url: string } | null>(null);

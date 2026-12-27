@@ -12,6 +12,7 @@
 //! Rows carry identifiers, kind, counts, timestamps, read/resolved state and
 //! push state only. Previews are computed at list time from the referenced
 //! source after live ownership checks; rows whose source is gone are purged.
+use crate::services::job_health::mongo::DbJob;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Mutex, OnceLock},
@@ -582,6 +583,38 @@ async fn record_in_session(
         .session(&mut *session)
         .await?;
     Ok(())
+}
+
+pub(crate) async fn record_workspace_limit(
+    db: &Database,
+    session: &mut ClientSession,
+    thread: &AssistantConversation,
+    message: &str,
+    turn: &str,
+) -> AppResult<()> {
+    record_in_session(
+        db,
+        session,
+        NewRow {
+            user_id: &thread.user_id,
+            kind: NotificationKind::AgentUpdate,
+            source: NotificationSource {
+                source_type: SourceType::Conversation,
+                id: thread.id.clone(),
+                conversation_id: Some(thread.id.clone()),
+                agent_id: thread.agent_id.clone(),
+                message_id: Some(message.into()),
+                turn_id: Some(turn.into()),
+                ..Default::default()
+            },
+            id: None,
+            outcome: None,
+            reason: Some("workspace_limit".into()),
+            card_expires_at: None,
+            push: PushPlan::Pending,
+        },
+    )
+    .await
 }
 
 pub(crate) async fn record_guest_refusal(
@@ -1516,6 +1549,8 @@ pub struct SourceDto {
     pub group_id: Option<String>,
     pub channel_id: Option<String>,
     pub trigger_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub agent_id: Option<String>,
 }
 
@@ -2285,6 +2320,12 @@ fn item(
             group_id: row.source.group_id.clone(),
             channel_id: row.source.channel_id.clone(),
             trigger_id: row.source.trigger_id.clone(),
+            run_id: match row.kind {
+                NotificationKind::AutomationResult | NotificationKind::AutomationProblem => {
+                    row.source.run_id.clone()
+                }
+                _ => None,
+            },
             agent_id: row.source.agent_id.clone(),
         },
         actor: NotificationActor::system(),
@@ -3758,7 +3799,7 @@ pub(crate) async fn settle_push(
 /// Delivery and decision expiry have their own interval. Slow push transport
 /// cannot delay watches, execution recovery, or the shared assistant sweep.
 pub fn spawn_worker(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    state.shutdown.clone().spawn_recurring(DbJob::Notifications, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -4184,6 +4225,10 @@ where
         ("notification_id".to_owned(), claimed.row.id.clone()),
         ("deeplink".to_owned(), built.url.clone()),
     ]);
+    if let (Some(trigger_id), Some(run_id)) = (&built.source.trigger_id, &built.source.run_id) {
+        data.insert("trigger_id".to_owned(), trigger_id.clone());
+        data.insert("run_id".to_owned(), run_id.clone());
+    }
     if let Some(conversation) = claimed.row.source.conversation_id.as_ref() {
         data.insert("conversation_id".to_owned(), conversation.clone());
     }

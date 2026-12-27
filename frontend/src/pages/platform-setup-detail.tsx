@@ -268,6 +268,9 @@ function SetupEditor({ setup }: { setup: PlatformSetup }) {
   const [cancelReview, setCancelReview] = useState(false);
   const stale = setup.revision !== revision;
   const terminal = ["cancelled", "expired"].includes(setup.state);
+  const paused = setup.state === "paused";
+  const canReview = ["collecting", "awaiting_approval", "failed_retryable"].includes(setup.state);
+  const canPublish = !terminal && !paused && setup.publication_revision !== setup.revision;
   const fields =
     setup.template === "restaurant-starter"
       ? ([
@@ -285,8 +288,9 @@ function SetupEditor({ setup }: { setup: PlatformSetup }) {
     form.reset({ facts: saved.facts, limits: saved.limits });
     setRevision(saved.revision);
     setReviewed(false);
+    setCancelReview(false);
   };
-  const action = (action: "review" | "publish" | "pause" | "cancel") =>
+  const action = (action: "review" | "publish" | "pause" | "resume" | "cancel") =>
     mutation.mutate({ action, revision }, { onSuccess: accept });
   return (
     <div className="space-y-6">
@@ -504,36 +508,32 @@ function SetupEditor({ setup }: { setup: PlatformSetup }) {
               ? translateUi("Customer receipt verified.")
               : translateUi("Customer receipt has not been verified.")}
           </p>
-          <Label className="flex items-start gap-2">
-            <Checkbox
-              checked={reviewed}
-              onCheckedChange={(value) => setReviewed(value === true)}
-              disabled={terminal || stale || form.formState.isDirty}
-            />
-            <span>{translateUi("I reviewed every saved answer and limit in this revision.")}</span>
-          </Label>
-          <div className="flex flex-wrap justify-end gap-2">
-            <Button
-              disabled={
-                !reviewed ||
-                terminal ||
-                stale ||
-                mutation.isPending ||
-                form.formState.isDirty
-              }
-              onClick={() => action("review")}
-            >{translateUi("Prepare approval review")}</Button>
-            <Button
-              disabled={
-                !reviewed ||
-                terminal ||
-                stale ||
-                mutation.isPending ||
-                form.formState.isDirty
-              }
-              onClick={() => action("publish")}
-            >{translateUi("Save reviewed public snapshot")}</Button>
-          </div>
+          {(canReview || canPublish) && (
+            <>
+              <Label className="flex items-start gap-2">
+                <Checkbox
+                  checked={reviewed}
+                  onCheckedChange={(value) => setReviewed(value === true)}
+                  disabled={stale || form.formState.isDirty}
+                />
+                <span>{translateUi("I reviewed every saved answer and limit in this revision.")}</span>
+              </Label>
+              <div className="flex flex-wrap justify-end gap-2">
+                {canReview && (
+                  <Button
+                    disabled={!reviewed || stale || mutation.isPending || form.formState.isDirty}
+                    onClick={() => action("review")}
+                  >{translateUi("Prepare approval review")}</Button>
+                )}
+                {canPublish && (
+                  <Button
+                    disabled={!reviewed || stale || mutation.isPending || form.formState.isDirty}
+                    onClick={() => action("publish")}
+                  >{translateUi("Save reviewed public snapshot")}</Button>
+                )}
+              </div>
+            </>
+          )}
           <p className="text-muted-foreground">{translateUi("A reviewed snapshot stays private until the installation passes setup, customer testing and activation.")}</p>
         </div>
       </DetailSection>
@@ -593,14 +593,16 @@ function SetupEditor({ setup }: { setup: PlatformSetup }) {
         </DetailSection>
       )}
       {!terminal && (
-        <DetailSection title={translateUi("Pause or cancel")}>
+        <DetailSection title={paused ? translateUi("Resume or cancel") : translateUi("Pause or cancel")}>
           <div className="space-y-3 p-4 text-14">
-            <p>{translateUi("Pause blocks new work. Cancellation retains your created resources and invalidates this setup's approval.")}</p>
+            <p>{paused
+              ? translateUi("Resume returns this setup to draft. Customer replies stay off until you approve, test and activate it again.")
+              : translateUi("Pause blocks new work. Cancellation retains your created resources and invalidates this setup's approval.")}</p>
             <div className="flex flex-wrap gap-2">
               <Button
-                disabled={stale || mutation.isPending}
-                onClick={() => action("pause")}
-              >{translateUi("Pause setup")}</Button>
+                disabled={stale || mutation.isPending || form.formState.isDirty}
+                onClick={() => action(paused ? "resume" : "pause")}
+              >{paused ? translateUi("Resume setup") : translateUi("Pause setup")}</Button>
               <Button
                 disabled={stale || mutation.isPending}
                 onClick={() => setCancelReview(true)}

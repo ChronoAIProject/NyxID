@@ -1364,6 +1364,7 @@ async fn automatic_pause_records_one_problem_with_the_notice_identity_and_no_sec
 fn chat_authority(row: &AssistantConversation, agent_id: &str) -> acks::ChatAuthority {
     let turn = row.active_turn.as_ref().expect("live turn");
     acks::ChatAuthority {
+        guild: None,
         key_version: 0,
         turn_usage: None,
         voice_parent_conversation_id: None,
@@ -3201,6 +3202,8 @@ async fn a_mixed_page_reads_each_referenced_collection_once() {
         .unwrap();
     assert_eq!(automation.actor.actor_type, "automation");
     assert_eq!(automation.actor.name, "Nightly");
+    assert_eq!(automation.source.trigger_id.as_ref(), Some(&trigger));
+    assert_eq!(automation.source.run_id.as_ref(), Some(&run));
     let finds = finds.lock().unwrap();
     assert_eq!(
         finds

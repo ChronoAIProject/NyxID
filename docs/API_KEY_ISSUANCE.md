@@ -33,6 +33,49 @@ retain their own nonexpiring constructors. Public platform keys retain their
 explicit finite policy. Permission-bound and scheduled invocation keys retain
 exact finite expiries and the existing scope-plan digest contract.
 
+## NyxBot key requests
+
+The [account tools](chat/08-nyxagent-engine.md#nyxid-account-tools) reserve
+one key UUID in a secret-free assistant action receipt. A new key uses
+`proxy`, a 90-day lifetime and one to eight distinct, executable personal
+connections from the workspace grant catalog. Ask which services to include
+when unclear. Each connection requires all operations, a
+[read-only snapshot](AGENT_OPERATION_SCOPES.md#filter-or-save-read-only-operations)
+or selected published endpoint IDs. A connection can carry its service's
+specification. Its operations then use the stored endpoint of the same method
+and path, and the connection's own marks can only narrow what counts as a read.
+For a service without stored endpoints, the limits are explicit rules for the
+operations in the connection's specification. A service with no known reads is
+shown as excluded from a read-only request. Refuse a request with no
+usable grant before asking for approval. There is no node, automatic
+connection or allow-all-services grant.
+
+The existing action card or automatic receipt and the private page show the
+key name and access per connection. Both approval and issuance bind the
+resolved connection identities and compiled operation contracts. Recheck
+them before issuance and insert the key with its operation scopes in the
+same write. Rotation names one personal general key and its exact
+state version. It preserves the old policy and expiry and retires the
+predecessor when the owner issues its replacement. Managed chat keys and
+special-purpose keys are ineligible. The separate browser action
+`key.create` still requires its existing service selection.
+
+The link contains a random request ID. It confers no authority. For ten
+minutes the signed-in owner can inspect the immutable plan and explicitly
+issue and view the key once. Neither chat, navigation nor a preview
+generates key material. Recheck the owner, conversation credential, active
+agent, approval or current Full access and resource scope at issue time.
+The reserved UUID and transactional rotation guard prevent duplicate
+effects. A replay never returns a secret. If delivery is lost, inspect the
+key list and rotate the key to get a new value. No cleartext key is stored
+in a request, URL, log, audit or chat. Pending request data expires and
+completion discards the draft. Completed receipts retain safe identities.
+
+Existing pending requests retain their original fingerprint and access,
+including older requests without services. A replica that drops the new
+selection cannot reproduce the request fingerprint and cannot issue it.
+Deploy the review UI and server together before relying on scoped requests.
+
 ## Client behavior
 
 The dashboard, Agent Key login form, CLI wizard and ordinary mobile creation form

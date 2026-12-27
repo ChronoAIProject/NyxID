@@ -15,8 +15,9 @@ pub(super) async fn fixture(
     let db = crate::test_utils::connect_transaction_test_database(label).await;
     crate::db::ensure_indexes(&db).await.unwrap();
     let now = bson::DateTime::now();
+    let owner = Uuid::new_v4().to_string();
     let wallet: BillingWallet = bson::from_document(doc! {
-        "_id": Uuid::new_v4().to_string(), "owner_id": "pool-owner", "lago_customer_id": "customer",
+        "_id": Uuid::new_v4().to_string(), "owner_id": &owner, "lago_customer_id": "customer",
         "lago_subscription_id": "test-subscription",
         "plan_kind": "prepaid", "balance_credits": Credits::from_pico(100).unwrap(),
         "reserved_credits": Credits::ZERO, "collection_state": "good",
@@ -30,7 +31,7 @@ pub(super) async fn fixture(
     crate::services::billing::taxes::seed_test_profiles(&db).await;
     db.collection::<Document>("users")
         .insert_one(doc! {
-            "_id": "pool-owner", "user_type": "person", "is_active": true,
+            "_id": &owner, "user_type": "person", "is_active": true,
         })
         .await
         .unwrap();
@@ -40,20 +41,23 @@ pub(super) async fn fixture(
         "target_user_ids": [], "target_org_ids": [], "target_group_ids": [], "is_active": true,
         "created_by": "admin", "created_at": now, "updated_at": now,
     }).await.unwrap();
-    db.collection::<Document>(CREDIT_GRANTS).insert_one(doc! {
-        "_id": Uuid::new_v4().to_string(), "batch_id": "batch", "recipient_user_id": "pool-owner",
-        "target_kind": "selected_users", "amount_credits": 0_i64,
-        "amount": Credits::from_pico(3).unwrap(), "remaining": Credits::from_pico(3).unwrap(),
-        "reserved": Credits::ZERO,
-        "scope": { "all_services": true, "service_ids": [], "service_slugs": [] },
-        "status": "active", "issued_ledgered_at": now, "granted_by": "admin",
-        "terminal_amount": Credits::ZERO, "created_at": now, "updated_at": now,
-    }).await.unwrap();
+    db.collection::<Document>(CREDIT_GRANTS)
+        .insert_one(doc! {
+            "_id": Uuid::new_v4().to_string(), "batch_id": "batch", "recipient_user_id": &owner,
+            "target_kind": "selected_users", "amount_credits": 0_i64,
+            "amount": Credits::from_pico(3).unwrap(), "remaining": Credits::from_pico(3).unwrap(),
+            "reserved": Credits::ZERO,
+            "scope": { "all_services": true, "service_ids": [], "service_slugs": [] },
+            "status": "active", "issued_ledgered_at": now, "granted_by": "admin",
+            "terminal_amount": Credits::ZERO, "created_at": now, "updated_at": now,
+        })
+        .await
+        .unwrap();
     let mut ctx = BillingRouteContext::new(
         BillingIngress::Proxy,
         Uuid::new_v4().to_string(),
-        "pool-owner".into(),
-        "pool-owner".into(),
+        owner.clone(),
+        owner,
         None,
         Some("member".into()),
         Some("catalog".into()),

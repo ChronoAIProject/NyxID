@@ -26,6 +26,7 @@ pub async fn validate_client(
     client_id: &str,
     redirect_uri: &str,
 ) -> AppResult<OauthClient> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     // Always apply the execution-time redirect policy before looking at any
     // stored registration branch. Legacy rows and native registrations
     // must receive exactly the same scheme checks as new registrations.
@@ -217,12 +218,16 @@ pub fn validate_scopes(requested: &str, allowed: &str) -> AppResult<String> {
 
 /// Resolve the effective authorize scope for an OAuth client.
 ///
-/// If the request omits `scope`, the client's configured `allowed_scopes` are
-/// used as the default so narrowed clients still work without an explicit
-/// override.
+/// Organization membership disclosure requires an explicit request.
 pub fn resolve_authorize_scope(requested: Option<&str>, allowed: &str) -> AppResult<String> {
-    let requested = requested.unwrap_or(allowed);
-    validate_scopes(requested, allowed)
+    match requested {
+        Some(requested) => validate_scopes(requested, allowed),
+        None => Ok(allowed
+            .split_whitespace()
+            .filter(|s| *s != super::oauth_client_service::ORG_MEMBERSHIPS_SCOPE)
+            .collect::<Vec<_>>()
+            .join(" ")),
+    }
 }
 
 /// Only dynamically registered clients may send unknown provider scope hints.
@@ -260,6 +265,7 @@ pub async fn create_authorization_code_with_consent(
     incremental_consent: Option<&crate::models::consent::IncrementalConsent>,
     protected_consent: Option<&crate::models::consent::ProtectedConsentRef>,
 ) -> AppResult<String> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     super::consent_service::validate_protected_reference(
         db,
         user_id,
@@ -310,9 +316,13 @@ pub async fn authenticate_client(
     client_id: &str,
     client_secret: Option<&str>,
 ) -> AppResult<OauthClient> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     let client = db
         .collection::<OauthClient>(OAUTH_CLIENTS)
         .find_one(doc! { "_id": client_id })
+        .selection_criteria(mongodb::options::SelectionCriteria::ReadPreference(
+            mongodb::options::ReadPreference::Primary,
+        ))
         .await?
         .ok_or_else(|| AppError::Unauthorized("Invalid client credentials".to_string()))?;
 
@@ -422,6 +432,7 @@ pub async fn issue_oauth_refresh_token(
     allow_all_services: bool,
     protected_consent: Option<&crate::models::consent::ProtectedConsentRef>,
 ) -> AppResult<IssuedOAuthRefreshToken> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     let user_uuid = Uuid::parse_str(user_id)
         .map_err(|e| AppError::Internal(format!("Invalid user_id for refresh token: {e}")))?;
     let (refresh_token_jwt, refresh_token_jti) =
@@ -530,6 +541,7 @@ pub async fn exchange_authorization_code(
     dpop_jkt: Option<&str>,
     mtls_x5t_s256: Option<&str>,
 ) -> AppResult<ExchangedTokens> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     // Load the live client before claiming the code. Policy uncertainty must
     // leave the code usable, and a non-broker client needs no policy refresh.
     // Keep the active filter so soft-deleted clients cannot redeem old codes.
@@ -874,6 +886,11 @@ mod tests {
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: false,
             first_party_management: false,
+            organization_directory_enabled: false,
+            identity_event_url: None,
+            identity_event_secret_encrypted: None,
+            identity_event_generation: None,
+            org_ids: Vec::new(),
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,

@@ -1,5 +1,6 @@
 //! Explicit donor and organization consent. Replenishment moves value into
 //! the organization through the same accounting operation as a contribution.
+use crate::services::job_health::mongo::DbJob;
 use chrono::{DateTime, Duration, Utc};
 use futures::TryStreamExt;
 use mongodb::{
@@ -593,7 +594,7 @@ pub async fn reconcile(
 }
 
 pub fn spawn(db: Database, lago: Option<std::sync::Arc<dyn super::lago_client::LagoApi>>) {
-    crate::services::shutdown::process().spawn_worker(async move {
+    crate::services::shutdown::process().spawn_recurring(DbJob::FundingLinks, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

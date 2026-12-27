@@ -17,6 +17,55 @@ model image round; legacy tool images preserve automatic inspection.
 
 ## Turn diagnostics and context continuity
 
+The private [phase histograms](../SERVICE_MONITORING.md#listener-and-metric-contract)
+measure the original live POST, shared engine execution and model callback
+separately. For perceived latency, compare the server's first nonblank
+`block.delta` with a client-side SSE measurement. A reasoning delta may precede
+text, and a response header alone does not indicate either milestone.
+
+For a direct slug proxy callback, `Proxy exchange phase diagnostics` reports
+integer milliseconds. `authentication_ms` measures the extractor before the
+handler starts `target_resolution_admission_ms`. That interval ends at the
+forwarding marker. It includes `connection_resolution_ms`,
+`execution_permission_ms`, `assistant_admission_ms`, `billing_admission_ms`,
+`assistant_revalidation_ms` and the remainder `admission_other_ms`, which
+includes approval, forwarding bookkeeping and rounding.
+
+Two measurements overlap those phases. `credential_load_ms` totals platform
+rate limiting and credential decryption, including reloads during revalidation.
+`funding_transaction_ms` measures the transaction within billing admission.
+Skipped phases report zero. The final send guards run in the downstream interval.
+Streaming responses retain the timing snapshot through termination.
+The [private metrics contract](../SERVICE_MONITORING.md#listener-and-metric-contract)
+defines MongoDB command counts and cumulative client time for these phases.
+
+For an LT-08 timing sample, set `NYXID_LIVE_TOKEN` to a dedicated first-party
+QA access token in the environment. Each invocation posts one arithmetic turn,
+writes history and may incur charges. Supply `--conversation nyxa-…` to reuse a
+dedicated thread. Omit it for a new thread. The probe never retries a POST.
+
+```sh
+python3 scripts/test-nyxagent-timing-live.py --origin http://127.0.0.1:3001
+python3 -m unittest discover -s scripts -p 'test_nyxagent_timing.py'
+```
+
+The JSON sample times response headers, the first SSE event, the first
+`engine_accepted` status when present, the first nonblank `block.delta` and
+`turn.completed` from the start of the POST on one monotonic client clock.
+Keepalives and notices do not count as text. This measures protocol arrival
+before rendering. A separate GET checks the latest saved pair in the idle QA
+thread. Exit 0 indicates a correct sample within `--target-ms` (default 3000),
+1 a correct but slower sample, and 2 an invalid sample. The threshold is
+diagnostic. A single sample cannot establish a percentile.
+
+The `server` fields come from the same terminal event. Missing observations
+remain null. `admission_wait_ms` covers engine request start through acceptance,
+distinct from proxy admission above. `first_output_ms` starts at server turn
+start and can include reasoning or tool output before visible text. Compare
+client intervals within a sample and use its turn ID to find the matching
+[turn trace](../TURN_TRACE.md#admin-reader). Server and client durations have
+different origins and cannot be subtracted to isolate network latency.
+
 A browser or mobile **live reply interrupted** notice describes a lost client
 subscription, not a failed server turn. It is transient and keyed to the exact
 turn. History refresh (polling, live invalidation or foreground recovery) clears
@@ -267,10 +316,10 @@ implemented contract and resolves its assumptions against upstream source.
 ## Engine and trust boundary
 
 New-draft precedence is `assistant:nyxagent-engine` (default **on**), then
-`experimental:direct-chat-engine` (default off), then Aevatar. Existing
-`nyxa-{32 lowercase hex}`, `direct-*`, `nyxid-chat-*`, and `chatc-*` identifiers
-select their respective enabled surface. Aevatar history and action-effect
-routes remain available. An upstream error never switches engines.
+`experimental:direct-chat-engine` (default off). Disabled drafts and retired
+actor links display an unavailable page. Existing NyxAgent and Direct links
+stay on their own engine. An upstream error never switches engines.
+Shared action-effect routes remain available.
 
 All NyxAgent routes live under the human-only `/api/v1/assistant` router.
 API keys, service-account, delegated, and relay tokens cannot use them. Each
@@ -451,6 +500,10 @@ rows. Stateful/provider-hosted effects, unknown request shapes, method overrides
 and destructive operations retain their checks. No inference grant is needed;
 model selection, input admission, live turn/key fences and owner billing still
 apply.
+For an [organization workspace turn](14-guild.md#organization-execution),
+the service, connection and credential class must match the route admitted
+for the administrator's model choice. The exception allows only closed model
+transport.
 For a live guest turn, the exception requires an exact server-established
 model route. A normal owner model admission during the engine's active model
 attempt records `owner_model_route` on the thread and, when its profile matches
@@ -577,9 +630,13 @@ behavior; the increasing delay is enforced once setup workers are upgraded.
 Hidden setup never appears as an ordinary user/assistant exchange or wakes
 another agent.
 
-New channel threads inherit their linked agent's configured profile. Existing
-threads retain their model, including legacy channels created with the global
-`nyxagent/chat` default. Owner replies on those threads establish a thread-local
+New channel threads, including passive transcripts, inherit their linked
+agent's configured profile. A blank stored profile is unset. Visitor setup
+and turn admission use the thread's agent profile, falling back to
+`nyxagent/chat` if that too is blank. Normal model policy and entitlement
+checks still apply. Existing threads retain nonblank models, including legacy
+channels created with the global `nyxagent/chat` default. Owner replies on
+those threads establish a thread-local
 route even when the agent's current default differs; they do not overwrite its
 agent-wide default. This fixes successful owner replies that previously skipped
 recording at the `agent.model == conversation.model` gate. Both direct native
@@ -694,8 +751,33 @@ conversation and credential generation. Service and account requests come only
 from specialist threads and carry `decider: "orchestrator"` (NyxBot decides) and a
 bounded `request_excerpt` of the message that started the requesting work (the
 user's own words when the user spoke to the specialist). Action confirmations
-keep `decider: "user"`. Decided rows record `decided_by` (`user`, `orchestrator`, or `access_mode`)
+keep `decider: "user"`. For a [workspace message](14-guild.md),
+the private card includes the exact text in `confirmation.workspace_message`.
+The summary identifies the work, recipient and workspace. Message text
+stays out of summaries, notifications, audit and automatic receipts.
+Decided rows record `decided_by` (`user`, `orchestrator`, or `access_mode`)
 and NyxBot's bounded `reason`.
+
+The first-party human Approvals view reads `kind: action` cards for the
+signed-in person through `GET /action-cards`. Waiting requires a live pending
+owner card and its current thread key. History includes human decisions
+(`allowed` and `used` mean approved, `denied` means denied) and expired cards.
+An overdue pending card counts as expired even before lazy expiry runs. A
+human approval remains a decision if its unused allowance later expires.
+Automatic `decided_by: access_mode` receipts, orchestrator decisions and
+permission requests stay out of this list. The read never consumes or decides
+a card.
+
+Each page scans up to `limit` owner candidates, earliest expiry first for
+Waiting and newest creation first for History, with the card UUID breaking
+ties. The cursor advances past filtered rows even on an empty page. Each
+source must pass conversation history access and applicable live group
+participation checks. Hidden collaboration and guest execution are excluded.
+The response contains only card ID, fixed action title, agent label, status,
+creation, expiry and decision times and a server-built review path. Arguments,
+summaries, excerpts, credentials and routing details stay out of the response.
+Owner action-card inserts and status changes emit the same metadata-only
+`approvals` event to the acting person. Automatic receipts emit no such event.
 
 Automatic allowance receipts are action rows with `status: allowed`,
 `decider: user`, `decided_by: access_mode`, and
@@ -882,7 +964,10 @@ the decision inside its own turn, so the turn that requested the card ends befor
 the decision. A subagent's request is resumed by NyxID: the decision (by the
 orchestrator through `nyxid__decide_permission`, or by the user on the card in the
 subagent's thread) queues a `permission_decided` event and wakes the subagent with
-an event turn; the browser sends nothing. For user-decided cards in an
+an event turn; the browser sends nothing. A [workspace card](14-guild.md#permission-modes-and-waiting-for-a-person)
+has a server continuation receipt. Its exact review link shows only the
+owner's card, with no transcript. The worker resumes it after a new claim.
+For user-decided cards in an ordinary
 orchestrator's thread (action confirmations), a successful **Allow** resumes the
 assistant: when no turn is running, the browser sends a continuation turn with `acknowledgement_id` (`Approved: this
 chat may use <service>. Continue.`, `Approved: account management for this chat.
@@ -971,13 +1056,95 @@ account inventory is:
 
 | Area | Tools (prefix every name with `nyxid__`) | Destructive |
 | --- | --- | --- |
-| Agent keys | `list_agent_keys`, `get_agent_key`, `update_agent_key`, `delete_agent_key`, `list_agent_key_bindings`, `bind_agent_key_credential`, `unbind_agent_key_credential` | `delete_agent_key`, `unbind_agent_key_credential` |
+| Agent keys | `list_agent_keys`, `get_agent_key`, `get_agent_key_operations`, `create_key_request`, `request_key_rotation`, `update_agent_key`, `delete_agent_key`, `list_agent_key_bindings`, `bind_agent_key_credential`, `unbind_agent_key_credential` | `request_key_rotation`, `delete_agent_key`, `unbind_agent_key_credential` |
 | Phone and speech capabilities | `list_channel_adapters` | None |
 | Channel bots/routes | `list_channel_bots`, `get_channel_bot`, `update_channel_bot`, `delete_channel_bot`, `list_channel_routes`, `set_channel_route`, `delete_channel_route` | `delete_channel_bot`, `delete_channel_route` |
-| Connected services | `list_my_services`, `set_service_enabled`, `delete_service` | `delete_service` |
+| Everyday account | `read_my_account`, `change_display_name`, `update_notifications`, `end_session`, `revoke_permission` | `end_session`, `revoke_permission` |
+| Connected services | `check_my_services`, `list_my_services`, `set_service_enabled`, `delete_service` | `delete_service` |
 | Nodes | `list_nodes`, `delete_node` | `delete_node` |
 | Approvals | `list_approval_configs`, `set_approval_mode`, `list_pending_approvals` | None |
 | CMA | `list_cma_resources`, `cma_save_attachment`, `cma_guide` | None |
+
+For both cloud Sandbox inventory and adding an Agent, use
+`list_cma_resources` with the [personal Sandbox management scope](../API.md#nyxbot-cma-sandbox-management-scope).
+`sandbox_presence` includes linked and tracked personal environments.
+Only a complete empty inventory without unresolved slots establishes
+`none`. The guide is local, and neither the creation slot nor an Agent
+count establishes presence, absence or spare capacity.
+
+Only an active person's live, private message to personal NyxBot can discover
+or use the everyday account tools or `check_my_services`. An enrolled private
+owner message qualifies. Specialist account grants, shared or organization
+chats, guests, channels, voice, invocations and background work never qualify.
+The server checks again at execution, including card retries.
+
+`read_my_account(what)` reads the display name (`profile`), active memberships
+and roles (`organizations`, with `org_id` for the visible roster), `spending`,
+live authenticated `sessions`, personal `permissions` and past decisions, or
+`notifications`. Lists accept a one-based page. Spending uses the billing
+page's period (default 30 days), exact credit amounts, service totals and
+coverage, stored wallet, dated purchases, active grants and current allowances.
+Purchase amounts are original amounts. Use wallet availability for the balance. Each view keeps
+its rollout and owner check. Organization benefits do not imply wallet access.
+Reading never provisions a wallet.
+
+`change_display_name` and `update_notifications` are Change actions. The
+latter changes only push, Telegram and group mentions, subject to existing
+registration and linking. There is no email toggle. NyxBot push categories
+use the existing settings tools. The destructive tools accept one reference
+from the owner's live list. `end_session` revokes one session and its dependent
+access, including the current session if selected. Chat cannot identify the
+current browser and warns of that possibility. `revoke_permission` takes
+back a standing grant. Neither can approve a request. All four follow the
+existing access mode, exact card retry and automatic receipt rules.
+
+`check_my_services` checks up to eight personal connections per call, optionally
+selected by `service_ids` from `list_my_services`. It uses the owner's latest
+dispatched response on the exact connection within five minutes and since the
+last connection change, reporting its age. Otherwise the server alone selects a
+published catalog GET marked read with no required input. A mounted operation
+uses the stored row of the same method and path, resolving multiple matches
+only by a unique matching name. Both contracts must permit the read. Dispatch
+keeps the live operation and its own identity. An explicit free read takes
+priority. For missing cost only, the server allows one reviewed identity or
+list operation per bundled specification, matching its exact name and path
+in the shipped spec. It requests one item where the operation supports it.
+This list is independent of credential verification.
+
+Each check has a four-second deadline and independent MCP scope, permission,
+consent, rate and billing checks. A charge or approval stops that check before
+payment or a card. Results contain HTTP status guidance and next step, never
+response content. For services that report errors inside HTTP 200, a response
+establishes reachability only. Without an eligible check, NyxBot can try one
+small, permitted free read through ordinary tools when the owner wants to know.
+Neither a saved connection nor a skipped check establishes success or failure.
+
+In a private personal NyxBot user turn, `create_key_request` (Sensitive) and
+`request_key_rotation` (Destructive) prepare an [owner-only issue request](../API_KEY_ISSUANCE.md#nyxbot-key-requests).
+Use the usual action card or automatic receipt. Resolve the requested
+personal connections and exact key version before asking. If unclear, ask
+which services the owner wants. Use `list_my_services` with `for_key: true`
+for eligible connections and add `service_id` for stable operation IDs.
+Pass `services` with one to eight distinct entries containing `id` and
+exactly one of `all_operations: true`, `read_only: true` or a nonempty
+`endpoint_ids` list. Legacy nonempty `allowed_service_ids` means all
+operations on those connections. Report any services in
+`excluded_no_known_reads`. Never widen unavailable read access. Report the
+pending step and give the returned link. Never ask for or display the key
+in chat. The tool result is evidence of preparation only. A specialist,
+guest, channel, shared or group chat, voice task, automation, invocation
+or workspace turn cannot prepare a request. `get_agent_key_operations`
+reads the owner's ordinary key operation metadata under the existing
+account read policy. It omits input values and literal rules.
+
+`list_agent_keys` excludes managed chat keys before counting and truncating.
+`list_pending_approvals` keeps `total` and `items` scoped to service requests.
+In the owner's private NyxBot user turn it also returns `action_cards` with
+the visible count, earliest expiry and a truncation flag. It uses the same
+pending candidates and visibility checks as the Approvals view, scanning
+at most 100 candidates. A truncated count is a lower bound. Other contexts
+get an explicit scope notice and no card metadata. The tool never decides
+a request or returns card contents, IDs or retry arguments.
 
 The CMA tools follow their own eligibility instead of the specialist rule above:
 they are listed only when the owner has `assistant:cma-sandboxes` and the chat's
@@ -998,8 +1165,8 @@ including `is_active`; lifecycle uses the existing enable/disable/delete paths.
 Keys, bindings, bots, routes, services, nodes and approval settings retain owner
 checks and not-found shaping. Responses explicitly project safe fields.
 
-Creating/rotating keys, entering credentials/tokens, deciding approvals, organization
-administration and billing are excluded; users complete those in the UI. Credential
+Only a signed-in person can issue and receive keys, enter credentials, decide
+approvals, administer organizations or manage billing. Credential
 entry through the existing MCP connect helper is likewise refused for conversation
 keys. Full access does not bypass these boundaries or the ban on
 self-widening/assistant route agents, which covers subagent keys too.
@@ -1200,6 +1367,7 @@ Paths below are relative to `/api/v1/assistant/nyxagent`.
 | Method and path | Request | Response |
 | --- | --- | --- |
 | `GET /conversations` | `limit` 1–100 (default 50), optional `cursor`, optional `agent_id` | `{conversations,next_cursor}` |
+| `GET /action-cards` | First-party human with engine enabled, `status=pending\|history`, optional `limit` 1–100 (default 50) and `cursor` | `{cards,next_cursor}` per [Acknowledgements](#acknowledgements) |
 | `GET /conversations/{id}` | `limit` 1–100 (default 50), optional positive `before_seq` | `{conversation,messages,acknowledgements,approvals,before_seq}` |
 | `PATCH /conversations/{id}` | closed `{title}`; trimmed nonempty, max 200 Unicode scalars | conversation DTO |
 | `DELETE /conversations/{id}` | no body | 204; stops/cancels active work, then locally hard-deletes, with best-effort upstream session delete |
@@ -1221,6 +1389,7 @@ Paths below are relative to `/api/v1/assistant/nyxagent`.
 | `POST /conversations/{id}/acknowledgements/{ack_id}` | closed `{decision:"allow"|"deny"}` | acknowledgement DTO |
 | `GET /conversations/{id}/attachments/{attachment_id}` | no body | image bytes (owner only; see Tool images) |
 | `POST /turns` | closed `{conversation_id?,agent_id?,text,model?,attachment_ids?,retry_of?,acknowledgement_id?,access_mode?}` (`agent_id` for new threads; `access_mode` ignored) | NyxID SSE events |
+| `GET /conversations/{id}/turns/{turn_id}/events` | `after_cursor` is the last contiguous event applied to this reply, or zero | Read-only NyxID SSE replay followed by live events for this active turn |
 | `GET /models` | no body | `[{id,label,available,description?,input_modalities?}]` |
 
 Conversation DTO: `id,title,model,access_mode,created_at,last_message_at,message_count,
@@ -1424,13 +1593,14 @@ in a live, non-guest owner chat with the default-off, per-person
 `attachment_id` from the chat, derives its size, and uploads canonical
 multipart bytes to the selected Base. A successful response returns a
 `file_token`; it does not create a record. User uploads retain conversation,
-key, and retention checks, and tool images retain their producing-turn fence.
+key, and retention checks. Both Base operations accept tool images and
+[eligible tool PDFs](10-uploads.md#binary-tool-files) only in the producing turn.
 Ordinary Agent Keys, external OAuth plugin connections, exact/durable/async execution,
 and mounted copies of the OpenAPI document cannot use this capability.
 
 The managed `bitable_record_create_with_attachments` accepts closed
 `{fields, attachments}` JSON, validates the schema and
-complete source photo set, reserves the content digests, uploads, then creates
+complete source attachment set, reserves the content digests, uploads, then creates
 one record. One composite action card, when confirmation is required, binds
 the canonical JSON and all dependency contracts. Child requests run under the
 managed guard, without separate child grants or cards. Before each field page,
@@ -1453,11 +1623,13 @@ succeeded photo reports `Photo already belongs to record <record_id>; use
 bitable_record_update to change its fields`.
 
 An incomplete inbound photo set refuses with `N of M photos from that message
-could not be read; ask the owner to resend`. Attachment destinations must be
+could not be read; ask the owner to resend`. For sets containing non-images,
+[Base write errors](../API_DISCOVERY.md#managed-lark-base-writes) use “attachment”
+or “attachments”. Attachment destinations must be
 attachment fields, number values must be finite JSON numbers, and selects must
 use existing options; receipt-specific bounds come from operation scopes.
 Managed permission errors identify the outbound service slug and connection
-label. Terminal metadata protects identical photos for 400 days within the same
+label. Terminal metadata protects identical attachments for 400 days within the same
 owner, Base, and table. See the [Lark Base guide](../site/cli/guides/connect-a-service.md#lark-base)
 for permissions, flag combinations, and the Receipt-Bot recipe, and
 [API discovery](../API_DISCOVERY.md) for trusted projection and discovery
@@ -1465,6 +1637,30 @@ exclusions. Inbound media and rollback completion gates remain defined in
 [Assistant uploads](10-uploads.md#channel-rollout-and-rollback).
 
 ## Task completion and knowledge retrieval
+
+NyxBot's owner instructions include a short map of native operations by area. The initial
+tool list can be partial. Call visible tools directly. Other known
+`nyxid__` operations can run through
+`nyx__call_tool` with its full name and JSON arguments. Look up missing
+schemas and unfamiliar operations before declining a request. A complete
+roster without a match settles a private lookup. Do not search the web
+for that item. Carry out requested work, verify the result, report what
+happened and stop. Send a link only for requested navigation or the exact
+step that requires the person. A link and a pending card never prove completion.
+The map grants no access. Orchestrator threads with owner authority retain
+the map, schedules, connections and setup guidance across chat, channel,
+phone and private voice tasks. Guests, guest model setup, shared threads,
+collaboration and controlled invocations omit the map. Specialists keep
+their own instructions. The [external call adapters](../NYXBOT_SERVICE_ADAPTERS.md)
+admit guest turns on specialists. Caller ID grants no owner authority.
+
+[Voice tasks](11-voice.md#quick-path) can use existing grants and automatic
+permissions. They cannot initiate approval requests, list private action
+cards or recover saved files through `nyx__artifact_delivery`.
+
+`task_status` reports chat execution evidence. It cannot list workspace items
+or blockers. State that gap without inferring workspace state from chat,
+notifications or approvals.
 
 Both NyxBot and specialist base instructions favor the shortest sufficient
 authorized path to a completed answer. Reuse available tool schemas and current
@@ -1847,6 +2043,24 @@ fragment cannot seed a replay cursor or a failed terminal transcript.
 The POST response also identifies its conversation in `X-NyxID-Conversation-Id`,
 so a new thread remains recoverable if its first SSE event is lost.
 
+The response identifies a first-party human turn in `X-NyxID-Turn-Id`.
+After an interrupted subscription Web and mobile retry the GET serially with
+bounded backoff. Each GET rechecks feature access, conversation ownership,
+the exact running turn and its worker. It never enters turn admission.
+The worker tracks first-party human text turns and retains up to 512
+published events or 512 KiB per active stream, with a 32 MiB replay budget
+per replica. A replica admits at most eight open resume subscriptions per
+owner and returns 429 with `Retry-After: 5` above that limit.
+A reader that falls behind refreshes history and uses a matching saved
+reply and cursor together. A gap left by a still-open stream must be repaired
+before using that stream's cursor on a new connection. A missing local
+window (including a different replica or exhausted replay budget) returns
+409. A stopped or settled turn returns 204. Mobile leaves an existing reader
+open after Stop so it can receive the cancelled completion. Web can resume
+the original reader's turn after returning to its conversation. Clients keep
+history polling and live invalidations available through recovery and on
+older servers. Denial, cancellation and settlement end subscription retries.
+
 Turn SSE cursors advance once for every emitted event. If a cursor skips ahead,
 Web and React Native request that conversation's history and hold the intact
 reply text while they continue reading the stream. A checkpoint for the same
@@ -1884,8 +2098,12 @@ message as the pagination control and virtualized cell measurements change.
 Failed or empty pages release the measured anchor.
 History requests have a 15-second deadline and never pause the token reader;
 active turns retain a five-second polling backstop even with live notifications
-(two seconds without them). The notification stream reconnects after 45 seconds
-without bytes, including keepalive comments, and reports connecting while closed.
+(two seconds without them). NyxID ends each `GET /assistant/nyxagent/live`
+notification stream cleanly after 280 s, including while an access check is
+pending. On clean EOF after `ready`, the client reconnects after a 250 ms pause
+and authenticates again. Read errors, EOF before `ready` and 45 seconds without
+bytes (including keepalive comments) trigger retry backoff. The browser reports
+connecting while closed.
 
 Each person may have four browser turns running at once (shared with Direct
 model chat) and start 30 per minute. A NyxAgent turn sent while all four run is
@@ -2045,6 +2263,10 @@ next-send and shutdown recovery described above.
 
 ## Session instructions and per-turn context
 
+The local 6.5 KiB cost guard covers the stable owner role and scheduling
+instructions including their separator. Additional context and the durable
+recap have separate budgets.
+
 The deployed NyxAgent passes `instructions` to Codex as `developerInstructions`.
 Codex exposes those instructions in the initial session context, but does not
 make replacements model-visible on an ordinary resume. NyxID MUST therefore
@@ -2068,10 +2290,25 @@ separate stable session instructions from volatile turn facts:
 | Published voice results since the previous user message | Input context; omitted for guests |
 | `turn.note`, sender identity, chat-app/asked-from/reply-channel location | Input context |
 | Current setup-handoff client capability | Input context |
+| Everyday account tools and Sandbox lookup guidance | Input context for a live private owner message to personal NyxBot |
 | Current upload listing, expired uploads and image fallback notices | Input context |
 | Event-turn payload and automatic continuation request | Input, as before |
 | Successful retained owner-operation continuation | Original human task input and quoted operation results; see [permission resume](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery) |
 | Bounded prior-history recap | Initial instructions after a reset only |
+
+Turn preparation overlaps independent reads in pairs and assembles the
+results in prompt order. This applies to guidance flags and settings,
+optional guidance, and the private owner's NyxBot notes. An empty specialist
+roster still checks model policy readiness. The separate pending-request
+lookup always runs for NyxBot's owner notes and resolves agents only for
+nonempty results. The ordinary history page and previous user message share
+one conversation authorization. The anchor excludes steering and pending
+inputs and uses the initiating sequence even if the page advances. History
+failure stops preparation. Prompt data never replaces live tool or send checks.
+
+Everyday guidance uses only the conversation, agent and active turn already
+loaded for a private message to the owner's personal NyxBot. It adds no database
+commands. Discovery and tool calls still check live authority.
 
 First-party human clients advertise setup-card support on `POST /turns` through
 `X-NyxID-Chat-Capabilities: nyxbot-handoff-v1`; private CORS allows this header.
@@ -2265,8 +2502,9 @@ and 135-second idle deadline; losing that subscription triggers history refresh 
 cancelling the server turn. Identity changes clear client presentation caches and
 fence late responses. No browser reconnect resends the message.
 
-Markdown same-origin hosted `/connect/nyx_clk_*` links render explicit Connect
-buttons in a new tab with `noopener noreferrer`; other safe links remain links.
+Same-origin hosted `/connect/nyx_clk_*` links follow [setup links in chat](05-frontend-ui.md#setup-links-in-chat).
+Ordinary clicks open a dialog. Modified clicks retain native navigation
+with `noopener noreferrer`. Other safe links remain links.
 Footnote fragments stay local. Links never auto-open. Active rows disable Rename
 and Delete; Stop remains available in the existing composer.
 
@@ -2326,9 +2564,6 @@ Source paths and lines below refer to NxyAgent `58f647e4` in `/tmp/nxyagent`.
 | GET `/v1/models` | `src/api.rs:60`: `.route("/v1/models", get(models))`; `92`: `a.auth(&h).await?;`; `95`: `"id":format!("nyxagent/{n}")` |
 | DELETE `/v1/sessions/{id}` | `src/api.rs:68,73`: `for base in ["/v1/sessions", "/v1/conversations"]` / `.delete(delete_session)`; `233`: `a.responses.sessions.update(&p.owner, &id, None).await?` |
 
-Aevatar deletion/action-route retirement, the mobile app's pre-existing obsolete
-`POST /chat` use, and changes to the NxyAgent repository are outside this change.
-
 ## Testing and verification
 
 Round-4 regressions cover platform-source Ask refusals and Full execution through
@@ -2360,6 +2595,23 @@ agent tools or transcripts during owner control. Frame-rate, latency and
 bandwidth measurements are in [validation and measurements](../MACHINE_NODES.md#validation-and-measurements).
 
 ## Trigger turns
+
+[Workspace assignments](14-guild.md#stored-markers) reserves a separate execution
+marker. Ordinary admission rejects marked executions. The dedicated key
+requires a live [worker lease](14-guild.md#worker-leases-and-input) and
+current sharing authority. A workspace marker never supplies a schedule claim.
+Internal steering binds the active session and response and records workspace
+input as an event. The [workspace worker](14-guild.md#worker-leases-and-input)
+distinguishes requester corrections from colleague information and handles
+interruption recovery on a fresh claim. Public steering still requires a
+first-party person.
+A [return to the creator](14-guild.md#work-and-return-routing) uses the
+original chat and a separate event admission when there is no eligible
+running reply. Both the steering receipt and the report event show the
+plain update. Only the model receives the untrusted-data wrapper. The
+report callback allows stateless generation with the [workspace tool
+restrictions](14-guild.md#stored-markers). An owner message during that
+delivery receives `turn_active`.
 
 Scheduled and assistant-webhook work enters the same engine with
 `TurnOrigin::Trigger`, `guest = false` and an internal fenced `TurnClaim`.
@@ -2517,6 +2769,14 @@ catalog service with model-list support and platform credentials (never
 `llm-nyx`), and a nonempty model ID of at most 256 bytes without whitespace or
 control characters. Settings audit contains actor/change metadata only.
 
+[Workspace answers](14-guild.md#answering-workspace-asks) use only this
+configured platform route. Each admitted private turn makes at most one
+generation request, without personal fallback, tools or chat state. Its
+persisted ID identifies the answering owner's metered generation and
+associated model discovery. Apply the workspace input bound for the ask
+kind before dispatch. Missing access or an unavailable model passes
+the question on.
+
 Titles and learning use the configured service's catalog platform route, with
 live platform-key grants checked before decryption on every call. A personal
 connection cannot override this route. Its model list is checked live, even
@@ -2646,6 +2906,26 @@ off selects `nyxagent/chat`. `assistant:model-controls` (default off) replaces
 Thinking with the advanced Model and Reasoning rows and enables the agent-details model selector for
 staff-selected internal users. It gates presentation, not API authorization;
 Thinking uses the same model mutation and validation as direct selection.
+
+### Reasoning effort
+
+NyxAgent profiles with a complete capability list expose `default_reasoning_effort`
+and `supported_reasoning_efforts` on the models route. Auto, platform models
+and personal keys advertise no efforts. Both model PATCH operations accept
+`reasoning_effort` under the same human, ownership, policy and active-turn
+checks as model selection. Omission preserves a compatible choice, null follows
+the profile default, and an explicit string requires a live, available profile
+listing that exact value. A model change clears an incompatible choice. An
+effort change preserves upstream context and records a metadata-only
+`assistant_reasoning_changed` audit. New threads inherit the agent setting
+for its profile. Existing threads keep their own setting.
+
+For each turn the runtime checks the admitted profile against discovery before
+adding `reasoning: {"effort": "..."}` to response requests. Defaults, unknown
+capabilities and unsupported choices omit the field entirely. Continuations
+use the turn's selection and recovery replays the sealed body. A specific
+upstream effort refusal clears the matching thread choice and settles as
+`model_unavailable`. Native NyxAgent channel callbacks use the channel default.
 
 - Validation: a platform `nyxid/...` model is validated by the platform-model
   entitlement checks in
@@ -3084,6 +3364,21 @@ Specialists never mint links, even in routed mode. Their refusal includes only s
 
 `assistant:hosted-connect-intent-v1` activates stored intent locks for assistant personal-credential links (MCP and Plugins Connect your own; plain Plugins Connect is an ordinary link). Platform-key and credential-free assistant connects stay one-step. Preview shows the lock, and completion/resume reject overrides. Legacy and non-assistant links retain their contract. Use compatible readers/UI; observed support from every live writer/completer gates automatic activation without roster/drain declarations. Old readers that ignore the stored lock remain incompatible. See [service execution](../NYXBOT_SERVICE_EXECUTION.md) and [rollout readiness](../SECURITY_ROLLOUT_READINESS.md).
 
+For personal setup, chat MCP returns a public `nyx_clk_ref_<link UUID>` in
+`connect_url`. Before publishing it, the issuer appends the UUID, catalog
+name and slug to the owner's exact live, unstopped conversation turn. If this
+write fails or loses its turn, the issuer cancels the new link. The last eight
+entries survive activity eviction and transfer to completed, failed and
+stopped replies. They control web presentation only. Each issued reference
+works independently, including during the issuing turn and after transcript
+deletion, until the link's ordinary lifecycle ends. For a first-party human,
+the server checks the link's exact owner and verifies the stored token hash
+against a domain-separated HMAC of owner and link UUID.
+Replicas must share the same stable key used for custom link idempotency.
+Chat text, checkpoints and audit data never need the secret. Text-only
+delivery, groups and automations still depend on copying the public URL.
+External MCP responses retain their original contract.
+
 ### Shared-agent transport continuations
 
 Private shared-agent turns use the recipient's key and payer through exact pool
@@ -3183,6 +3478,11 @@ on `TurnActivity`, `AssistantToolResult` (outside `data_encrypted`), and history
   the received wire `downstream_status`. An unconfirmed supervisor-write response
   also uses `response_body` with `response_validation_failed`, retaining the
   wire status even when a provider returns HTTP 200 without confirming the write.
+  The same classification preserves the final status of an unsuccessful
+  redirect chain for a change. A later hop cannot prove the original change
+  was refused. A failed connection after a redirect or a service result
+  without a wire status uses `transport_unknown`. Only an explicit local
+  refusal can establish a policy refusal.
 - `error_code` uses a closed server-owned allowlist. Downstream product codes are
   parsed only from non-2xx, non-HTML JSON bodies of at most 64 KiB; unknown
   provider codes yield no `error_code` while retaining `downstream_status`.
@@ -3218,8 +3518,7 @@ starts, through the existing hosted connect flow (see `NYXBOT_FIRST_RUN.md`).
 The server returns only currently connectable catalog options, and reuses a
 verified existing connection instead of asking to add another one. With neither
 an existing connection nor a connectable provider, clients start the original
-suggestion prompt so NyxBot can guide setup. No assistant
-instruction or approval format changes; the 4 KiB base-prompt bound is unchanged.
+suggestion prompt so NyxBot can guide setup.
 
 First-party turn requests may send `Accept-Language`, a bounded language tag.
 Web reads the active UI locale from the shared i18next instance, including live

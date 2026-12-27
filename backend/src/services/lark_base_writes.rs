@@ -38,6 +38,7 @@ pub(crate) struct Prepared {
     fields: Value,
     assignments: BTreeMap<String, Vec<String>>,
     uploads: Vec<InputUpload>,
+    images_only: bool,
     child_paths: BTreeMap<String, ChildPath>,
     pub(crate) contract_digests: BTreeMap<String, String>,
 }
@@ -196,13 +197,14 @@ pub(crate) async fn prepare(
     let mut inputs = Vec::new();
     let mut total = 0usize;
     let mut sources = BTreeMap::new();
-    let mut contents = HashSet::new();
+    let mut images_only = true;
     let mut ordered: Vec<_> = ids.iter().collect();
     ordered.sort();
     for id in ordered {
-        let row = uploads::for_egress(db, chat, id)
+        let row = uploads::for_base_egress(db, chat, id)
             .await
             .map_err(|e| Failure::AttachmentUnreadable.error(e))?;
+        images_only &= row.content_type().starts_with("image/");
         let size = usize::try_from(row.size())
             .ok()
             .filter(|size| *size > 0 && *size <= super::attachment_extraction::MAX_BYTES)
@@ -224,24 +226,29 @@ pub(crate) async fn prepare(
             hash
         } else {
             let _reservation = uploads::byte_budget::reserve(size).await?;
-            let bytes = uploads::egress_bytes(db, keys, chat, &row)
+            let bytes = uploads::base_egress_bytes(db, keys, chat, &row)
                 .await
                 .map_err(|e| Failure::AttachmentUnreadable.error(e))?;
             hex::encode(Sha256::digest(&bytes))
         };
-        if sha256.len() != 64
-            || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            || !contents.insert(sha256.clone())
-        {
-            return Err(Failure::AttachmentIntegrity.error(AppError::BadRequest(
-                "Repeated or invalid photo content in Base write".into(),
-            )));
-        }
         inputs.push(InputUpload {
             id: id.clone(),
             sha256,
             size,
         });
+    }
+    let mut contents = HashSet::new();
+    if inputs.iter().any(|input| {
+        input.sha256.len() != 64
+            || !input.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || !contents.insert(&input.sha256)
+    }) {
+        let noun = if images_only { "photo" } else { "attachment" };
+        return Err(
+            Failure::AttachmentIntegrity.error(AppError::BadRequest(format!(
+                "Repeated or invalid {noun} content in Base write"
+            ))),
+        );
     }
     use futures::TryStreamExt;
     for (event, declared) in sources {
@@ -262,9 +269,18 @@ pub(crate) async fn prepare(
                         .is_none_or(|source| source.declared != declared)
             })
         {
+            let noun = if images_only
+                && roots
+                    .iter()
+                    .all(|root| root.content_type.starts_with("image/"))
+            {
+                "photos"
+            } else {
+                "attachments"
+            };
             return Err(
                 Failure::AttachmentIncompleteSet.error(AppError::BadRequest(format!(
-                    "{} of {} photos from that message could not be read; ask the owner to resend",
+                    "{} of {} {noun} from that message could not be read; ask the owner to resend",
                     declared
                         .saturating_sub(roots.iter().filter(|root| ids.contains(&root.id)).count()),
                     declared
@@ -314,6 +330,7 @@ pub(crate) async fn prepare(
         fields,
         assignments,
         uploads: inputs,
+        images_only,
         child_paths,
         contract_digests,
     })
@@ -368,7 +385,7 @@ async fn execute_inner(
         .iter()
         .map(|upload| upload.sha256.clone())
         .collect();
-    let photos: Vec<_> = hashes
+    let keys_by_content = hashes
         .iter()
         .map(|hash| {
             stable_key(
@@ -379,6 +396,10 @@ async fn execute_inner(
             )
         })
         .collect();
+    let reservations = ledger::Reservations {
+        keys: keys_by_content,
+        images_only: prepared.images_only,
+    };
     let now = Utc::now();
     let proposal = LarkBaseWrite {
         id: Uuid::new_v4().to_string(),
@@ -413,7 +434,7 @@ async fn execute_inner(
         deadline_at: now + chrono::Duration::seconds(180),
         expires_at: None,
     };
-    let mut row = match ledger::claim(db, &proposal, &photos)
+    let mut row = match ledger::claim(db, &proposal, &reservations)
         .await
         .inspect_err(|e| diagnostic::fallback(Failure::LedgerChanged, e))?
     {
@@ -432,7 +453,15 @@ async fn execute_inner(
     };
     let work = tokio::time::timeout(
         (row.deadline_at - Utc::now()).to_std().unwrap_or_default(),
-        run(db, keys, prepared, guard, &transport, &mut row, &photos),
+        run(
+            db,
+            keys,
+            prepared,
+            guard,
+            &transport,
+            &mut row,
+            &reservations,
+        ),
     )
     .await;
     match work {
@@ -617,7 +646,7 @@ async fn run(
     guard: &LarkManagedGuard<'_>,
     transport: &Transport<'_>,
     row: &mut LarkBaseWrite,
-    photos: &[String],
+    reservations: &ledger::Reservations,
 ) -> Result<Value, RunError> {
     field_schema(db, prepared, guard, transport, row).await?;
     for input in &prepared.uploads {
@@ -628,12 +657,12 @@ async fn run(
         {
             continue;
         }
-        let attachment = uploads::for_egress(db, &prepared.chat, &input.id)
+        let attachment = uploads::for_base_egress(db, &prepared.chat, &input.id)
             .await
             .map_err(|e| Failure::AttachmentUnreadable.error(e))?;
         let reservation = uploads::byte_budget::reserve(input.size).await?;
         effect_gate(db, row, WriteState::Uploading).await?;
-        let bytes = uploads::egress_bytes(db, keys, &prepared.chat, &attachment)
+        let bytes = uploads::base_egress_bytes(db, keys, &prepared.chat, &attachment)
             .await
             .map_err(|e| Failure::AttachmentUnreadable.error(e))?;
         if hex::encode(Sha256::digest(&bytes)) != input.sha256 {
@@ -647,7 +676,7 @@ async fn run(
         let _serial = credential_lock(&row.principal.credential_id).await;
         let mut token = None;
         for attempt in 0..=3 {
-            uploads::for_egress(db, &prepared.chat, &input.id)
+            uploads::for_base_egress(db, &prepared.chat, &input.id)
                 .await
                 .map_err(|e| Failure::AttachmentUnreadable.error(e))?;
             let reply = transport
@@ -754,9 +783,14 @@ async fn run(
     let body = mcp::canonical_json(json!({"fields":fields}));
     let encoded = serde_json::to_vec(&body).map_err(|_| invalid())?;
     guard.revalidate_effect(row, WriteState::Uploading).await?;
-    ledger::barrier(db, row, photos, &hex::encode(Sha256::digest(&encoded)))
-        .await
-        .inspect_err(|e| diagnostic::fallback(Failure::LedgerChanged, e))?;
+    ledger::barrier(
+        db,
+        row,
+        reservations,
+        &hex::encode(Sha256::digest(&encoded)),
+    )
+    .await
+    .inspect_err(|e| diagnostic::fallback(Failure::LedgerChanged, e))?;
     row.state = WriteState::Dispatching;
     diagnostic::outcome(diagnostic::Outcome::Uncertain);
     let path = prepared

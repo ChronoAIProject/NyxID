@@ -1,0 +1,127 @@
+import { useContext, useState } from "react";
+import { useNavigate } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
+import { z } from "zod";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
+import { useWorkspaceRead, useWorkspaceChange, type Board, type Session } from "@/hooks/use-assistant-workspaces";
+import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { DecisionCardInteractionBlocked } from "./decision-card-presentation";
+import { useCardTranslation } from "./card-language";
+import { ApiError } from "@/lib/api-error";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
+import { memberId, workspaceId } from "@/schemas/assistant_workspaces";
+import { useAuthStore } from "@/stores/auth-store";
+
+const preview = z.object({
+  conversation: z.string().optional(), button: z.boolean().optional(),
+  workspace: workspaceId, name: z.string(), review: z.string().length(64),
+  organization: z.boolean(), last_owner: z.boolean(), owners: z.array(z.object({ id: memberId, name: z.string() })),
+});
+type Props = {
+  session: Session & { workspace?: string };
+  proposal?: string; conversation?: string;
+  deny?: () => Promise<unknown>; disabled?: boolean;
+  close?: () => void; left?: () => void;
+};
+function Review({ session, proposal, conversation, deny, disabled, close, left }: Props) {
+  const { t } = useCardTranslation();
+  const lastOwner = t("You’re the last owner. Make someone else an owner first.");
+  const [choice, select] = useState<{ review: string; id: string }>();
+  const [declining, decline] = useState(false);
+  const [failed, fail] = useState(false);
+  const client = useQueryClient();
+  const query = useWorkspaceRead({ ...session, view: "leave", filters: { proposal } }, preview, { staleTime: Infinity });
+  const submit = useWorkspaceChange(session, query.data);
+  const row = query.data;
+  const busy = useContext(DecisionCardInteractionBlocked) || disabled || declining || submit.isPending || query.isFetching;
+  const cancel = deny ? <Button variant="secondary" disabled={busy} onClick={async () => {
+    decline(true);
+    try { await deny(); } catch { fail(true); } finally { decline(false); }
+  }}>{t("Deny")}</Button> : close && <Button variant="ghost" disabled={busy} onClick={close}>{t("Back")}</Button>;
+  if (submit.isSuccess) return <p role="status">{t("You left the workspace.")}</p>;
+  if (submit.isError) {
+    const code = submit.error instanceof ApiError ? submit.error.errorResponse.error : "";
+    const changed = submit.error instanceof ApiError && submit.error.status >= 400 && submit.error.status < 500 && submit.error.status !== 408;
+    return <div className="space-y-2">
+      <p role="alert">{code === "last_owner" ? lastOwner
+        : changed ? t("The workspace changed. Review it again before leaving.")
+        : t("We couldn’t confirm that you left. Check your workspaces before trying again.")}</p>
+      {changed && <Button disabled={busy || query.isFetching} onClick={async () => {
+        await query.refetch();
+        submit.reset();
+      }}>{t("Refresh")}</Button>}
+      {cancel}
+    </div>;
+  }
+  if (failed || query.isError || (row && (proposal
+    ? row.button !== !deny || !row.conversation || (conversation && row.conversation !== conversation)
+    : row.workspace !== session.workspace || row.button !== undefined))) {
+    return <div className="space-y-2">
+      <p role="alert">{t("The workspace changed. Review it again before leaving.")}</p>
+      {cancel}
+      <Button disabled={busy} onClick={() => { fail(false); void query.refetch(); }}>{t("Refresh")}</Button>
+    </div>;
+  }
+  if (!row) return <p role="status">{t("Loading…")}</p>;
+  if (row.last_owner) return <div className="space-y-2"><p><bdi>{row.name}</bdi> · {lastOwner}</p>{cancel}</div>;
+  const owners = row.owners;
+  const ownerNames = new Set(owners.map(owner => owner.name.trim()));
+  const successor = owners.length === 1 ? owners[0]?.id : choice?.review === row.review ? choice.id : undefined;
+  return <section className="space-y-3 type-body [overflow-wrap:anywhere]">
+    <h3 className="type-section-heading"><bdi>{row.name}</bdi></h3>
+    {deny && <p>{t("Leave this workspace?")}</p>}
+    <p>{t("Your agents will be archived here. Their running work will stop, and your triggers will be disabled.")}</p>
+    {owners.length === 1 && <p>{t("New owner")} · <bdi>{owners[0]?.name}</bdi></p>}
+    {owners.length > 1 && <Label className="block space-y-1">
+      <span>{t("New owner")}</span>
+      <NativeSelect disabled={busy} value={successor ?? ""} onChange={event => select({ review: row.review, id: event.target.value })}>
+        <option value="" disabled>{t("Choose an owner")}</option>
+        {owners.map(owner => <option key={owner.id} value={owner.id}>{ownerNames.size === owners.length ? owner.name : `${owner.name} · ${owner.id}`}</option>)}
+      </NativeSelect>
+    </Label>}
+    {owners.length > 0 && <p>{t("Workspace agents will stop until the new owner turns them on and takes over their costs.")}</p>}
+    <div className="flex flex-wrap gap-2">
+      {cancel}
+      <Button variant="destructive" disabled={busy || (!!owners.length && !successor)} onClick={() =>
+        submit.mutate({ kind: "leave", proposal, review: row.review, new_owner: successor }, {
+          onSuccess: () => {
+            left?.();
+            if (row.conversation && deny) {
+              void client.invalidateQueries({ queryKey: nyxBotQueryKeys.history(session.user, row.conversation) });
+              void client.invalidateQueries({ queryKey: nyxBotQueryKeys.threads(session.user) });
+            }
+          },
+        })
+      }>{t("Leave workspace")}</Button>
+    </div>
+  </section>;
+}
+
+export function LeaveDecision(props: Omit<Props, "session" | "left" | "close"> & { proposal: string }) {
+  const { language } = useCardTranslation();
+  const user = useAuthStore(state => state.user?.id);
+  const revision = getAssistantIdentityRevision();
+  if (!user) return null;
+  return <div lang={language} className="space-y-3 rounded-xl border border-line bg-box p-4 type-body">
+    <Review key={JSON.stringify([user, revision, props.proposal])} session={{ user, revision }} {...props} />
+  </div>;
+}
+
+export function LeaveWorkspace({ board }: { board: Board }) {
+  const { t } = useCardTranslation();
+  const [open, show] = useState(false);
+  const navigate = useNavigate();
+  return <>
+    <Button variant="ghost" onClick={() => show(true)}>{t("Leave workspace")}</Button>
+    <Dialog open={open} onOpenChange={show}>
+      <DialogContent aria-describedby={undefined}>
+        <DialogHeader><DialogTitle>{t("Leave workspace")}</DialogTitle></DialogHeader>
+        {open && <Review session={board} close={() => show(false)}
+          left={() => void navigate({ to: "/assistant/workspaces", search: {}, replace: true })} />}
+      </DialogContent>
+    </Dialog>
+  </>;
+}

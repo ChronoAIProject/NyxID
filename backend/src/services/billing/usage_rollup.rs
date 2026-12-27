@@ -8,6 +8,7 @@
 //! sets and does not rely on leases, process clocks, or an evictable dedupe list.
 use super::amounts::credit_expr;
 use crate::models::credits::Credits;
+use crate::services::job_health::mongo::DbJob;
 use std::{sync::Arc, time::Duration};
 
 use chrono::{DateTime, Timelike, Utc};
@@ -1099,7 +1100,7 @@ pub fn spawn_worker(db: Database, config: Arc<AppConfig>) -> Option<tokio::task:
         return None;
     }
     Some(
-        crate::services::shutdown::process().spawn_worker(async move {
+        crate::services::shutdown::process().spawn_recurring(DbJob::BillingUsage, async move {
             let mut interval = tokio::time::interval(Duration::from_secs(seconds));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {

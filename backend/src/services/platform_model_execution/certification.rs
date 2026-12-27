@@ -44,7 +44,7 @@ pub(super) fn image_fixture(route: &RouteTarget) -> Option<&'static str> {
     }
 }
 pub(super) fn digest(fixture: &str) -> String {
-    format!("{:x}", Sha256::digest(fixture.as_bytes()))
+    hex::encode(Sha256::digest(fixture.as_bytes()))
 }
 fn claude_image_digest() -> String {
     // One immutable evidence bundle certifies both same-model transports, so
@@ -53,7 +53,7 @@ fn claude_image_digest() -> String {
         let mut hash = Sha256::new();
         hash.update(include_bytes!("fixtures/claude-vertex-images-v1.json"));
         hash.update(include_bytes!("fixtures/claude-direct-images-v1.json"));
-        format!("{:x}", hash.finalize())
+        hex::encode(hash.finalize())
     }
 }
 pub(super) fn image_digest(route: &RouteTarget) -> Option<String> {

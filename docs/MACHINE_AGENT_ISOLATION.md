@@ -34,6 +34,11 @@ Local config has three booleans (`shell`, `files`, `computer`), default false (`
 
 Machine calls already require a live non-stopped turn and add the node to that turn before dispatch (`handlers/machine_tools.rs:290–306`). The node subscribes to per-conversation/turn cancellation and owner-control epochs, uses biased cancellation selection and refuses late results (`runtime.rs:539–593`). These are existing boundaries to extend, not reinvent. Grant removal currently updates the agent and thread authorities transactionally and expires permission requests, but does not call the signed node cancellation path (`assistant_team_service.rs:1183–1345`). It therefore refuses subsequent calls without necessarily ending an already-running command, file action or browser request. `machine_gateway::job_auth` reloads the key, actor/org authority, node/runtime and machine grant on each new gateway request (`handlers/machine_gateway.rs:554–619`). That is not an in-flight stream revocation guarantee. Preserve this fresh authorization and the existing B1 operation checks on final proxy routes; add a durable revocation signal to running work, not a second service credential path.
 
+External lease maintenance reads running job IDs in pages. It checks expiry
+for every lease and re-reads each candidate job and its source before renewal.
+A failed selection falls back to individual reads. A malformed lease or job
+cannot cancel checks for the other leases.
+
 Owner takeover is currently display-specific for secure/dev browser calls on Linux, and machine-wide for shell/files or the shared macOS desktop (`handlers/machine_tools.rs:137–164`, `runtime.rs:359–403`). It is not an agent-to-agent browser scheduling lock. A browser mutex serializes individual operations, not a multi-call task's focus/tab assumptions.
 
 ### 2.4 NyxID: chat cards and machine activity

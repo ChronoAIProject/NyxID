@@ -266,7 +266,7 @@ pub(super) async fn apply_ready(
         )),
         _ => None,
     };
-    let raw_token = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+    let raw_token = Zeroizing::new(crate::crypto::token::generate_random_token());
     let hash = token_hash(&raw_token)?;
     let mut session = db.client().start_session().await?;
     let (group, invite) = session.start_transaction().read_concern(mongodb::options::ReadConcern::snapshot()).and_run((db.clone(), actor.to_owned(), id.to_owned(), expected_revision, change, delegation_approved, hash.clone()), |session, context| {let (db, actor, id, expected_revision, change, delegation_approved, hash)=&*context;let actor=actor.as_str();let id=id.as_str();let expected_revision=*expected_revision;let delegation_approved=*delegation_approved;Box::pin(async move {

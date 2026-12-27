@@ -169,7 +169,8 @@ mod tests {
     use ssh_key::{Algorithm, HashAlg, PrivateKey, certificate::Certificate};
 
     async fn sign_and_verify(keys: &EncryptionKeys, service: &DownstreamService) {
-        let subject = PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519).unwrap();
+        let subject =
+            PrivateKey::random(&mut ssh_key::rand_core::OsRng, Algorithm::Ed25519).unwrap();
         let issued = ssh_service::issue_certificate(
             keys,
             service.ssh_config.as_ref().unwrap(),
@@ -251,7 +252,8 @@ mod tests {
         let mut swapped = current.clone();
         swapped.insert("_id", uuid::Uuid::new_v4().to_string());
         assert!(verify_current_snapshot(&strict, &swapped).await.is_err());
-        let unrelated = PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519).unwrap();
+        let unrelated =
+            PrivateKey::random(&mut ssh_key::rand_core::OsRng, Algorithm::Ed25519).unwrap();
         swapped = current.clone();
         swapped.get_document_mut("ssh_config").unwrap().insert(
             "ca_public_key",

@@ -97,6 +97,16 @@ async function openSetups(setupsGate = Promise.resolve()) {
         );
       }
       if (path === "/onboarding/setups") await setupsGate;
+      for (const setup of fixture.saved) {
+        const detail = `/onboarding/setups/${setup.id}`;
+        if (path === detail) return Response.json(setup);
+        if (path === `${detail}/resume` && init?.method === "POST") {
+          expect(JSON.parse(init.body as string)).toEqual({ revision: setup.revision });
+          setup.state = "collecting";
+          setup.revision++;
+          return Response.json(setup);
+        }
+      }
       if (path === "/onboarding/anonymous-drafts") {
         fixture.draftReads.push(input);
         await fixture.draftGate;
@@ -233,6 +243,23 @@ function expectSingleModule() {
     }),
   ).toHaveLength(1);
 }
+
+it("offers Resume instead of Pause when reopening a paused setup", async () => {
+  const gate = deferred();
+  const { fixture } = await openSetups(gate.promise);
+  const setup = platformSetup({ state: "paused", template: "restaurant-starter" });
+  fixture.saved.push(setup);
+  gate.resolve();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("link", { name: "Open setup" }));
+  const resume = await screen.findByRole("button", { name: "Resume setup" });
+  expect(screen.queryByRole("button", { name: "Pause setup" })).not.toBeInTheDocument();
+  expect(fixture.writes).toEqual([]);
+  await user.click(resume);
+  expect(await screen.findByRole("button", { name: "Pause setup" })).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Resume setup" })).not.toBeInTheDocument();
+  expect(fixture.writes).toEqual([`/onboarding/setups/${setup.id}/resume`]);
+});
 
 it("mounts one draft import page through direct entry, links and back/forward", async () => {
   const { history, fixture } = await openSetups();

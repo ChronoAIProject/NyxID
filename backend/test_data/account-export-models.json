@@ -2300,6 +2300,144 @@
       "updated_by": "fixture-value"
     }
   ],
+  "workspace_cma_links": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "share_id": "fixture-value",
+      "grant_id": "fixture-value",
+      "source_id": "fixture-value",
+      "granted_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
+  "workspace_proposals": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "proposal_id": "fixture-value",
+      "conversation_id": "fixture-value",
+      "turn_id": "fixture-value",
+      "digest": "fixture-value",
+      "phase": "head",
+      "generation": 1,
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "expires_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "approved_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
+  "guild_answers": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "agent_id": "fixture-value",
+      "runtime_id": "fixture-value",
+      "workspace_id": "fixture-value",
+      "remote_id": "fixture-value",
+      "generation": 1,
+      "ask": "fixture-value",
+      "revision": 1,
+      "sequence": 1,
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "phase": "ended",
+      "epoch": 1,
+      "item": "fixture-value",
+      "root": "fixture-value"
+    }
+  ],
+  "guild_links": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "agent_id": "fixture-value",
+      "workspace_id": "fixture-value",
+      "runtime_id": "fixture-value",
+      "remote_id": "fixture-value",
+      "member_id": "fixture-value",
+      "creator_ref": "fixture-value",
+      "credential_id": "fixture-value",
+      "operation": "fixture-value",
+      "digest": "fixture-value",
+      "target": "fixture-value",
+      "item": "fixture-value",
+      "conversation_id": "fixture-value",
+      "turn_id": "fixture-value",
+      "generation": 1,
+      "phase": "ended",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
+  "guild_runs": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "agent_id": "fixture-value",
+      "workspace_id": "fixture-value",
+      "runtime_id": "fixture-value",
+      "remote_id": "fixture-value",
+      "generation": 1,
+      "model_label": "Default model",
+      "item": "fixture-value",
+      "root": "fixture-value",
+      "offer": 1,
+      "event_id": "fixture-value",
+      "sequence": 1,
+      "phase": "ended",
+      "reason": "submitted",
+      "conversation_id": "fixture-value",
+      "turn_id": "fixture-value",
+      "created_at": {"$date": {"$numberLong": "1700000000000"}},
+      "admitted_at": {"$date": {"$numberLong": "1700000090000"}},
+      "epoch": 1
+    }
+  ],
+  "guild_shares": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "agent_id": "fixture-value",
+      "runtime_id": "fixture-value",
+      "workspace_id": "fixture-value",
+      "member_id": "fixture-value",
+      "remote_id": "fixture-value",
+      "desired": true,
+      "tools": "read",
+      "access": "department",
+      "description": "Reviews release notes",
+      "show_model": true,
+      "show_skills": false,
+      "generation": 1,
+      "sync_revision": 1,
+      "observed_generation": 1,
+      "status": "active",
+      "may_be_live": true,
+      "created_at": {"$date": {"$numberLong": "1700000000000"}},
+      "updated_at": {"$date": {"$numberLong": "1700000090000"}}
+    }
+  ],
   "image_publications": [
     {
       "_id": "fixture-value",
@@ -5219,6 +5357,15 @@
         },
         "analytics": {
           "enabled": true
+        },
+        "web_pageviews": {
+          "enabled": true,
+          "revision": "fixture-value",
+          "changed_at": {
+            "$date": {
+              "$numberLong": "1700000000000"
+            }
+          }
         },
         "onboarding": {
           "ai_services_completed_at": {

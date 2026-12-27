@@ -232,6 +232,7 @@ impl AppError {
             | Self::OrgSlugTaken(_)
             | Self::OrgInviteInvalid(_)
             | Self::OrgInviteExpired
+            | Self::OwnershipTransferExpired
             | Self::OrgApprovalNoAdmin(_)
             | Self::InviteCodeInvalid
             | Self::InviteCodeExhausted

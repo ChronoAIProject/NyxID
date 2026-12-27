@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { composerInput, openAssistant, sendMessage, SEEDED, stopButton } from "./helpers";
+import { composerInput, openAssistant, sendMessage, stopButton } from "./helpers";
 
 test("mobile title and Rename remain available after the thread header compacts", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -73,29 +73,11 @@ for (const width of [1440, 390]) {
     await expect((width >= 768 ? page.locator("[data-chat-thread-panels]") : page.locator("header")).getByText("Renamed thread", { exact: true })).toBeVisible();
   });
 
-  test(`legacy and workspace titles and header actions stay visible at ${width}px`, async ({ page }) => {
+  test(`workspace titles and header actions stay visible at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
-    await openAssistant(page, { conversation: SEEDED.github.id });
-    await expect(page.getByRole("main").getByRole("heading", { name: SEEDED.github.title })).toBeVisible({ visible: width >= 768 });
-    if (width < 768) await expect(page.locator("header").getByRole("heading", { name: SEEDED.github.title })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Mock scenarios", exact: true })).toBeVisible();
+    await openAssistant(page);
     if (width < 768) await page.getByRole("button", { name: "Open chats" }).click();
     await page.getByRole("link", { name: "Automations", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Automations", exact: true }).filter({ visible: true })).toHaveCount(1);
+    await expect(page.getByRole("heading", { name: "Your automations", exact: true }).filter({ visible: true })).toHaveCount(1);
   });
 }
-
-test("legacy rail starts chats and opens previous chats only on click", async ({ page }) => {
-  await openAssistant(page);
-  await page.getByRole("button", { name: "Hide sidebar" }).click();
-  const rail = page.getByRole("navigation", { name: "Workspace and agents" });
-  await expect(rail.getByRole("button", { name: "New chat", exact: true })).toBeVisible();
-  const previous = rail.getByRole("button", { name: "Previous chats" });
-  await previous.hover();
-  await expect(page.getByRole("list", { name: "Previous chats" })).toHaveCount(0);
-  await previous.click();
-  await page.getByRole("list", { name: "Previous chats" }).getByRole("button", { name: SEEDED.github.title }).click();
-  await expect(page).toHaveURL(new RegExp(`c=${SEEDED.github.id}`));
-  await rail.getByRole("button", { name: "New chat", exact: true }).click();
-  await expect(page).not.toHaveURL(/c=/);
-});

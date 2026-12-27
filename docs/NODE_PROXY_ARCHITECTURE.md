@@ -991,10 +991,14 @@ tokio::spawn(async move {
 });
 ```
 
-Each replica sweeps only the sockets in its local `NodeWsManager`. For every
-healthy local socket, the sweep sends `heartbeat_ping` and renews the matching
-MongoDB owner fence. If renewal loses its fence, the replica closes that local
-socket and its pending operations.
+Each replica sweeps only the sockets in its local `NodeWsManager`. It reads
+active node IDs and heartbeat timestamps in pages. It checks missing or stale
+nodes again individually before disconnecting the matching connection. A failed
+page read triggers individual checks for the whole page. A read error cannot
+establish a timeout or a deletion. Surviving sockets receive `heartbeat_ping`.
+The separate owner lease sweep renews the matching MongoDB owner fence.
+If renewal loses its fence, the replica closes that local socket and its
+pending operations.
 
 Any replica may clear an owner whose `expires_at` is in the past. The cleanup
 update matches the expired fence before it marks the node offline. A replica

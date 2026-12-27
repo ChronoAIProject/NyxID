@@ -195,6 +195,27 @@ afterEach(() => {
 });
 
 describe("NyxAgent server-backed transport", () => {
+  it("continues the accepted reply at its last cursor without resending the turn", async () => {
+    const frames = (await stream().text()).trim().split("\r\n\r\n");
+    const headers = { "content-type": "text/event-stream", "X-NyxID-Turn-Id": "turn" };
+    const calls: string[] = [];
+    globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+      if (endpoint.endsWith("/turns") || endpoint.includes("/events?")) {
+        calls.push(`${init.method} ${endpoint}`);
+        const part = endpoint.endsWith("/turns") ? frames.slice(0, 3) : frames.slice(3);
+        return new Response(part.join("\r\n\r\n") + "\r\n\r\n", { headers });
+      }
+      return json(history());
+    };
+    const transport = new NyxAgentTransport();
+    await transport.send(id, "Question", vi.fn());
+    expect(calls).toEqual([
+      "POST /assistant/nyxagent/turns",
+      `GET /assistant/nyxagent/conversations/${id}/turns/turn/events?after_cursor=3`,
+    ]);
+    expect(transport.session(id).messages.filter((m) => m.content === "Answer 界")).toHaveLength(1);
+  });
+
   it.each([
     ["en", "Waiting for you on Lab", "Paused while you control Lab"],
     ["zh-CN", "正在等待你操作 Lab", "你正在控制 Lab，任务已暂停"],
@@ -1074,7 +1095,7 @@ describe("NyxAgent server-backed transport", () => {
 });
 
 describe("engine routing", () => {
-  it("prefers NyxAgent, then Direct, then actor and preserves existing engines", () => {
+  it("uses enabled engines without falling back to retired chat", () => {
     expect(
       assistantChatSurface({
         nyxagentEnabled: true,
@@ -1095,7 +1116,7 @@ describe("engine routing", () => {
         directEnabled: false,
         drafting: true,
       }),
-    ).toBe("actor");
+    ).toBe("unavailable");
     for (const selectedConversationId of ["nyxid-chat-old", "chatc-old"]) {
       expect(
         assistantChatSurface({
@@ -1104,7 +1125,7 @@ describe("engine routing", () => {
           drafting: false,
           selectedConversationId,
         }),
-      ).toBe("actor");
+      ).toBe("unavailable");
     }
     expect(
       assistantChatSurface({
@@ -2670,7 +2691,7 @@ it("exposes live upstream diagnostics and capacity status before history refresh
         { ...runningStatus, status: "running", waiting_for_capacity: false, engine_accepted: true },
         { event: "turn.completed", turn_id: "turn", status: "failed", error: {
           attempts: 7, capacity_wait_ms: 80_000, code: "model_interrupted", message: "fixed server copy", upstream_error_code: "turn_failed", stage: "stream", http_status: 200,
-        } },
+        }, turn_metadata: { connect_links: [{ id: "11111111-1111-4111-8111-111111111111", service_name: "GitHub", service_slug: "github" }] } },
       ))
     : json(page);
   await transport.history(id);
@@ -2687,6 +2708,7 @@ it("exposes live upstream diagnostics and capacity status before history refresh
   expect(views.some((view) => view.waitingForCapacity && view.systemNote === "capacity_wait")).toBe(true);
   expect(views.some((view) => view.status === "streaming" && !view.systemNote)).toBe(true);
   expect(views.some((view) => view.errorDetail?.upstreamCode === "turn_failed" && view.errorDetail.attempts === 7 && view.errorDetail.capacityWaitMs === 80_000 && view.status === "error")).toBe(true);
+  expect(views.some((view) => view.connectLinks?.[0]?.service_slug === "github")).toBe(true);
 });
 
 it("restores capacity timestamps and attempt diagnostics from persisted history", async () => {

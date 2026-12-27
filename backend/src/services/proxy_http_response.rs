@@ -3,6 +3,7 @@
 
 use crate::downstream_disconnect::{CancelOnDropStream, until_client_disconnect};
 use crate::models::service_billing::{BillingMetric, PlatformUsage, ResaleUsage};
+use crate::mw::request_trace::ProxyTimings;
 use crate::services::billing::MeteredProxyContext;
 use crate::services::{llm_usage_service, proxy_service};
 use crate::{
@@ -121,6 +122,12 @@ async fn relay_response_inner(
             let checkpoint_eligible = status.is_success()
                 && crate::services::billing::usage_checkpoint::supports_path(path);
             let model_request = model_request.clone().filter(|_| status.is_success());
+            let model_metrics = model_request
+                .as_ref()
+                .filter(|_| !setup_model)
+                .map(|_| state.jobs.assistant.clone());
+            let headers_at = exchange_diagnostics.headers_at;
+            let mut waiting_for_text = model_metrics.is_some();
 
             crate::turn_trace::spawn_cleanup(async move {
                 let mut exchange_diagnostics = ProxyStreamDiagnostics::new(exchange_diagnostics);
@@ -177,6 +184,9 @@ async fn relay_response_inner(
                             return;
                         }
                         Ok(Ok(Some(Ok(bytes)))) => {
+                            // Timestamp receipt before usage checkpoints or the first-output write.
+                            let received = waiting_for_text.then(std::time::Instant::now);
+                            let mut first_text = None;
                             response_len += bytes.len() as i64;
                             observe_sse_chunk(
                                 &mut sse_buffer,
@@ -193,8 +203,22 @@ async fn relay_response_inner(
                                 for &byte in &bytes {
                                     let _ = observer.push_byte(byte);
                                 }
+                                if let (Some(metrics), Some(at)) = (&model_metrics, received)
+                                    && observer.has_text()
+                                {
+                                    metrics.model_text.observe(at.duration_since(headers_at));
+                                    waiting_for_text = false;
+                                    first_text = Some((metrics, at));
+                                }
                                 if observer.take_first_output() {
+                                    if let (Some(metrics), Some(at)) = (&model_metrics, received) {
+                                        metrics.model_output.observe(at.duration_since(headers_at));
+                                    }
+                                    let write = std::time::Instant::now();
                                     let _ = request.first_output().await;
+                                    if let Some(metrics) = &model_metrics {
+                                        metrics.model_output_write.observe(write.elapsed());
+                                    }
                                 }
                                 if observer.framing_invalid() && !framing_fault_recorded {
                                     let _ = request.fault("unknown", false).await;
@@ -235,6 +259,9 @@ async fn relay_response_inner(
                                 )
                                 .await;
                                 return;
+                            }
+                            if let Some((metrics, at)) = first_text {
+                                metrics.model_text_relay.observe(at.elapsed());
                             }
                         }
                         Ok(Ok(Some(Err(e)))) => {
@@ -818,13 +845,15 @@ pub(crate) const ALLOWED_RESPONSE_HEADERS: &[&str] = &[
     "location",
     "operation-location",
     "content-location",
+    // Names an event stream, so that its reader can acknowledge what it got.
+    "stream-id",
 ];
 
 #[derive(Clone)]
 pub(crate) struct ProxyExchangeDiagnostics {
+    admission: ProxyTimings,
     started_at: std::time::Instant,
     headers_at: std::time::Instant,
-    target_resolution_admission_ms: u64,
     downstream_headers_ms: Option<u64>,
     method: String,
     status: u16,
@@ -838,7 +867,7 @@ impl ProxyExchangeDiagnostics {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         started_at: std::time::Instant,
-        target_resolution_admission_ms: u64,
+        admission: impl Into<ProxyTimings>,
         downstream_headers_ms: Option<u64>,
         method: &Method,
         status: StatusCode,
@@ -848,7 +877,7 @@ impl ProxyExchangeDiagnostics {
         Self {
             started_at,
             headers_at: std::time::Instant::now(),
-            target_resolution_admission_ms,
+            admission: admission.into(),
             downstream_headers_ms,
             method: method.as_str().to_string(),
             status: status.as_u16(),
@@ -878,7 +907,16 @@ impl ProxyExchangeDiagnostics {
         let downstream_headers_available = self.downstream_headers_ms.is_some();
         let downstream_headers_ms = self.downstream_headers_ms.unwrap_or(0);
         tracing::info!(
-            target_resolution_admission_ms = self.target_resolution_admission_ms,
+            target_resolution_admission_ms = self.admission.total_ms,
+            authentication_ms = self.admission.authentication_ms,
+            connection_resolution_ms = self.admission.connection_resolution_ms,
+            credential_load_ms = self.admission.credential_load_ms,
+            execution_permission_ms = self.admission.execution_permission_ms,
+            assistant_admission_ms = self.admission.assistant_admission_ms,
+            billing_admission_ms = self.admission.billing_admission_ms,
+            funding_transaction_ms = self.admission.funding_transaction_ms,
+            assistant_revalidation_ms = self.admission.assistant_revalidation_ms,
+            admission_other_ms = self.admission.admission_other_ms,
             connect_send_ms = tracing::field::Empty,
             downstream_headers_ms,
             downstream_headers_available,
@@ -931,15 +969,25 @@ pub(crate) fn elapsed_ms(started_at: std::time::Instant) -> u64 {
 
 pub(crate) fn emit_preheader_diagnostics(
     started_at: std::time::Instant,
-    target_resolution_admission_ms: u64,
+    admission: impl Into<ProxyTimings>,
     method: &Method,
     headers: &axum::http::HeaderMap,
     termination: &'static str,
 ) {
     let trace_id = sanitized_trace_id(headers).unwrap_or_default();
     let request_id = sanitized_request_id(headers).unwrap_or_default();
+    let admission = admission.into();
     tracing::info!(
-        target_resolution_admission_ms,
+        target_resolution_admission_ms = admission.total_ms,
+        authentication_ms = admission.authentication_ms,
+        connection_resolution_ms = admission.connection_resolution_ms,
+        credential_load_ms = admission.credential_load_ms,
+        execution_permission_ms = admission.execution_permission_ms,
+        assistant_admission_ms = admission.assistant_admission_ms,
+        billing_admission_ms = admission.billing_admission_ms,
+        funding_transaction_ms = admission.funding_transaction_ms,
+        assistant_revalidation_ms = admission.assistant_revalidation_ms,
+        admission_other_ms = admission.admission_other_ms,
         connect_send_ms = tracing::field::Empty,
         downstream_headers_ms = 0u64,
         downstream_headers_available = false,

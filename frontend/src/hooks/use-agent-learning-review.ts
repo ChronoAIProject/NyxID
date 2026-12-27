@@ -1,3 +1,4 @@
+import { showPreloadDrops } from "@/lib/assistant/skill-preload";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { useAuthStore } from "@/stores/auth-store";
@@ -36,7 +37,16 @@ export function useAgentLearningReview(id: string, enabled = true) {
   const run = useMutation({ mutationFn: () => assistantJson(`/assistant/nyxagent/agents/${encodeURIComponent(id)}/learning/run`, { method: "POST", body: {} }), onSuccess: invalidate });
   // The server fences a reject on the reviewed revision (and defaults the reason).
   const reject = useMutation({ mutationFn: ({ proposalId, revision }: { proposalId: string; revision: number }) => assistantJson(`/assistant/nyxagent/agents/${encodeURIComponent(id)}/learning/proposals/${encodeURIComponent(proposalId)}/reject`, { method: "POST", body: { revision } }), onSuccess: invalidate });
-  const approve = useMutation({ mutationFn: async ({ proposalId, acknowledgementId }: { proposalId: string; acknowledgementId?: string }) => learningApprovalSchema.parse(await assistantJson(`/assistant/nyxagent/agents/${encodeURIComponent(id)}/learning/proposals/${encodeURIComponent(proposalId)}/approve`, { method: "POST", body: acknowledgementId ? { acknowledgement_id: acknowledgementId } : {} })), onSuccess: invalidate });
+  const approve = useMutation({
+    mutationFn: async ({ proposalId, acknowledgementId }: { proposalId: string; acknowledgementId?: string }) =>
+      learningApprovalSchema.parse(await assistantJson(`/assistant/nyxagent/agents/${encodeURIComponent(id)}/learning/proposals/${encodeURIComponent(proposalId)}/approve`, {
+        method: "POST", body: acknowledgementId ? { acknowledgement_id: acknowledgementId } : {},
+      })),
+    onSuccess: (result) => {
+      if (result.preload_drops && useAuthStore.getState().user?.id === owner) showPreloadDrops(result);
+      return invalidate();
+    },
+  });
   // Learned drafts rebuild from the panel; authored drafts from their card.
   const reprepare = useMutation({ mutationFn: ({ proposalId }: { proposalId: string }) => assistantJson(`/assistant/nyxagent/agents/${encodeURIComponent(id)}/learning/proposals/${encodeURIComponent(proposalId)}/reprepare`, { method: "POST", body: {} }), onSuccess: invalidate });
   const edit = useMutation({ mutationFn: ({ proposalId, revision, draft }: { proposalId: string; revision: number; draft: LearningDraftBody }) => assistantJson(`/assistant/nyxagent/agents/${encodeURIComponent(id)}/learning/proposals/${encodeURIComponent(proposalId)}`, { method: "PUT", body: { revision, draft } }), onSuccess: invalidate });

@@ -11,7 +11,8 @@ use crate::{
 
 pub(super) const REVOCATION: &str = "revocation_webhook_secret_encrypted";
 pub(super) const CONNECTION: &str = "connection_webhook_secret_encrypted";
-pub(super) const FIELDS: &[&str] = &[REVOCATION, CONNECTION];
+pub(super) const IDENTITY: &str = "identity_event_secret_encrypted";
+pub(super) const FIELDS: &[&str] = &[REVOCATION, CONNECTION, IDENTITY];
 
 fn invalid() -> AppError {
     AppError::Internal("Invalid OAuth client webhook credential storage".into())

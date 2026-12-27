@@ -59,7 +59,121 @@ beforeEach(() => {
   // AND a reset module graph so the store's `persist` middleware
   // re-initializes from the empty storage.
   installInMemoryLocalStorage();
+  sessionStorage.clear();
   vi.resetModules();
+});
+
+describe("pending web pageview withdrawal", () => {
+  it("keeps only the affected account denied after reload until withdrawal is acknowledged", async () => {
+    const store = await loadFreshStore();
+    store.getState().bindAccount("pageview-a");
+    store.getState().setConsent(true);
+    const browserChoice = localStorage.getItem("nyxid.telemetry_consent.v3.pageview-a");
+    store.getState().setPendingWebPageviewChoice(false);
+    expect(localStorage.getItem("nyxid.web_pageviews_off.pageview-a")).toBe("off");
+    expect(localStorage.getItem("nyxid.telemetry_consent.v3.pageview-a")).toBe(browserChoice);
+    vi.resetModules();
+    const reloaded = await loadFreshStore();
+    reloaded.getState().bindAccount("pageview-b");
+    reloaded.getState().setConsent(true);
+    expect(reloaded.getState()).toMatchObject({ pendingWebPageviewChoice: null, enabled: true });
+    reloaded.getState().bindAccount("pageview-a");
+    expect(reloaded.getState()).toMatchObject({ pendingWebPageviewChoice: false, enabled: true });
+    reloaded.getState().setPendingWebPageviewChoice(null);
+    expect(reloaded.getState().pendingWebPageviewChoice).toBeNull();
+    expect(localStorage.getItem("nyxid.web_pageviews_off.pageview-a")).toBeNull();
+  });
+
+  it("fences cross-tab offers without changing the browser usage grant", async () => {
+    const store = await loadFreshStore();
+    store.getState().bindAccount("pageview-cross-tab");
+    store.getState().setConsent(true);
+    const before = store.getState();
+    const key = "nyxid.web_pageviews_off.pageview-cross-tab";
+    localStorage.setItem(key, "off");
+    // A delayed notification must reflect the current record on disk.
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue: null }));
+    expect(store.getState()).toMatchObject({
+      pendingWebPageviewChoice: false,
+      webPageviewGeneration: before.webPageviewGeneration + 1,
+      revision: before.revision,
+      enabled: true,
+    });
+  });
+
+  it("does not invent a withdrawal when storage is unreadable", async () => {
+    const store = await loadFreshStore();
+    const blocked = () => { throw new Error("unreadable"); };
+    store.getState().bindAccount("pageview-readable");
+    store.getState().setConsent(true);
+    const tab = vi.spyOn(sessionStorage, "getItem").mockImplementation(blocked);
+    try {
+      store.getState().bindAccount("pageview-readable");
+      expect(store.getState()).toMatchObject({ pendingWebPageviewChoice: null, enabled: true });
+      const local = vi.spyOn(localStorage, "getItem").mockImplementation(blocked);
+      try {
+        store.getState().bindAccount("pageview-readable");
+        expect(store.getState()).toMatchObject({ pendingWebPageviewChoice: null, enabled: false });
+      } finally { local.mockRestore(); }
+    } finally { tab.mockRestore(); }
+  });
+
+  it("clears a shared persistent denial only after observing removal on disk", async () => {
+    const store = await loadFreshStore();
+    const key = "nyxid.web_pageviews_off.pageview-retry-tab";
+    store.getState().bindAccount("pageview-retry-tab");
+    store.getState().setConsent(true);
+    store.getState().setPendingWebPageviewChoice(false);
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue: null }));
+    expect(store.getState().pendingWebPageviewChoice).toBe(false);
+    const original = localStorage.getItem.bind(localStorage);
+    const blocked = vi.spyOn(localStorage, "getItem").mockImplementation((item) => {
+      if (item === key) throw new Error("unreadable");
+      return original(item);
+    });
+    localStorage.removeItem(key);
+    try {
+      window.dispatchEvent(new StorageEvent("storage", { key, newValue: null }));
+      expect(store.getState().pendingWebPageviewChoice).toBe(false);
+    } finally { blocked.mockRestore(); }
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue: null }));
+    expect(store.getState()).toMatchObject({ pendingWebPageviewChoice: null, enabled: true });
+  });
+
+  it("falls back to tab storage across reload when local storage rejects the denial", async () => {
+    const store = await loadFreshStore();
+    store.getState().bindAccount("pageview-storage");
+    store.getState().setConsent(true);
+    const blocked = vi.spyOn(localStorage, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+    try {
+      store.getState().setPendingWebPageviewChoice(false);
+      vi.resetModules();
+      const reloaded = await loadFreshStore();
+      reloaded.getState().bindAccount("pageview-storage");
+      expect(reloaded.getState()).toMatchObject({ pendingWebPageviewChoice: false, enabled: true });
+      reloaded.getState().setPendingWebPageviewChoice(null);
+      expect(reloaded.getState().pendingWebPageviewChoice).toBeNull();
+    } finally { blocked.mockRestore(); }
+  });
+
+  it("keeps the active tab denied when both stores reject the write", async () => {
+    const store = await loadFreshStore();
+    store.getState().bindAccount("pageview-no-storage");
+    store.getState().setConsent(true);
+    const denied = () => { throw new Error("blocked"); };
+    const local = vi.spyOn(localStorage, "setItem").mockImplementation(denied);
+    const tab = vi.spyOn(sessionStorage, "setItem").mockImplementation(denied);
+    try {
+      store.getState().setPendingWebPageviewChoice(false);
+      store.getState().bindAccount("pageview-no-storage");
+      expect(store.getState()).toMatchObject({ pendingWebPageviewChoice: false, enabled: true });
+      window.dispatchEvent(new StorageEvent("storage", { key: "nyxid.web_pageviews_off.pageview-no-storage", newValue: null }));
+      expect(store.getState().pendingWebPageviewChoice).toBe(false);
+    } finally {
+      tab.mockRestore();
+      local.mockRestore();
+    }
+  });
 });
 
 describe("account-bound device restrictions", () => {
@@ -133,16 +247,18 @@ describe("account-bound device restrictions", () => {
     const store = await loadFreshStore();
     store.getState().bindAccount("account-a");
     store.getState().setConsent(true);
-    expect(JSON.parse(localStorage.getItem("nyxid.telemetry_consent.v3.account-a")!)).toEqual({
-      enabled: true, asked: true, policy: 1,
-    });
+    const persisted = JSON.parse(localStorage.getItem("nyxid.telemetry_consent.v3.account-a")!);
+    expect(persisted).toEqual({ enabled: true, asked: true, policy: 1, epoch: expect.stringMatching(/^[0-9a-f]{32}$/) });
     vi.resetModules();
     const reloaded = await loadFreshStore();
     expect(reloaded.getState()).toMatchObject({ accountId: null, enabled: false });
     reloaded.getState().bindAccount("account-b");
     expect(reloaded.getState().enabled).toBe(false);
     reloaded.getState().bindAccount("account-a");
-    expect(reloaded.getState().enabled).toBe(true);
+    expect(reloaded.getState()).toMatchObject({ enabled: true, epoch: persisted.epoch });
+    reloaded.getState().setConsent(false);
+    reloaded.getState().setConsent(true);
+    expect(reloaded.getState().epoch).not.toBe(persisted.epoch);
   });
 
   it("discards historical unbound positives instead of assigning them", async () => {
@@ -228,7 +344,9 @@ it("reports persistence failure, keeps account denial isolated, and clears error
   store.getState().bindAccount("a"); expect(store.getState().persistenceError).toBe(true);
   localStorage.setItem = original; store.getState().setConsent(false);
   expect(store.getState()).toMatchObject({ enabled: false, persistenceError: false });
-  expect(JSON.parse(localStorage.getItem("nyxid.telemetry_consent.v3.a")!)).toEqual({ enabled: false, asked: true, policy: 1 });
+  expect(JSON.parse(localStorage.getItem("nyxid.telemetry_consent.v3.a")!)).toEqual({
+    enabled: false, asked: true, policy: 1, epoch: expect.stringMatching(/^[0-9a-f]{32}$/),
+  });
 });
 
 it("legacy bound choices read as policy one and updated acknowledgement survives reload", async () => {

@@ -46,8 +46,7 @@ const PLUGIN_MARKETPLACE_SOURCE: &str =
 const PLUGIN_MARKETPLACE_NAME: &str = "nyxid";
 
 /// `<plugin>@<marketplace>` spec for the CLI edition of the NyxID plugin,
-/// which ships every repo skill (nyxid, the aevatar family,
-/// github/firecrawl-via-nyxid, the Ornn manual, ...), not just `skills/nyxid`.
+/// which ships every skill package under `skills/`.
 /// The marketplace's `nyxid` plugin is the hosted-MCP package submitted to the
 /// Claude directory; this command installs the CLI skills instead.
 const PLUGIN_SPEC: &str = "nyxid-cli@nyxid";
@@ -66,7 +65,15 @@ const CLAUDE_PLUGIN_STATUS_LABEL: &str = "plugin (all skills)";
 
 /// The default hosted NyxID URL used in the repo's SKILL.md.
 /// Replaced with the user's actual server URL at install time.
-const DEFAULT_HOSTED_URL: &str = "https://nyx-api.chrono-ai.fun";
+const DEFAULT_HOSTED_URL: &str = "https://api.nyxid.ai";
+
+/// The hosted service's earlier address. Sessions saved there still work and
+/// belong to the same service.
+const EARLIER_HOSTED_URL: &str = "https://nyx-api.chrono-ai.fun";
+
+fn is_hosted(base_url: &str) -> bool {
+    [DEFAULT_HOSTED_URL, EARLIER_HOSTED_URL].contains(&base_url.trim_end_matches('/'))
+}
 
 /// The default hosted dashboard URL.
 const DEFAULT_HOSTED_DASHBOARD: &str = "https://nyx.chrono-ai.fun";
@@ -531,7 +538,7 @@ fn print_post_install(tool: AiToolTarget, content: &SkillContent) {
             );
             if claude_cli_plugin_present() {
                 eprintln!(
-                    "Installed via the plugin marketplace: every bundled skill (nyxid, the aevatar family, github-via-nyxid, ...) is available, and `nyxid ai-setup update --tool claude-code` selects the bundle for this CLI release."
+                    "Installed the NyxID skill bundle via the plugin marketplace. Run `nyxid ai-setup update --tool claude-code` to select the bundle for this CLI release."
                 );
             }
         }
@@ -800,7 +807,7 @@ async fn install_claude_code(content: &SkillContent, base_url: &str) -> Result<(
     // legacy installer rewrites URLs to the user's own server. Self-hosted
     // deployments therefore stay on the legacy per-skill install so their
     // skill content points at the right server.
-    let self_hosted = base_url.trim_end_matches('/') != DEFAULT_HOSTED_URL;
+    let self_hosted = !is_hosted(base_url);
     if self_hosted {
         eprintln!(
             "  Self-hosted NyxID ({base_url}): using the URL-substituted single-skill install (the plugin bundle targets the hosted service)."
@@ -1091,9 +1098,8 @@ async fn update(tool: Option<AiToolTarget>, base_url: &Option<String>) -> Result
         eprintln!("Updating {t}...");
         match t {
             AiToolTarget::ClaudeCode => {
-                let plugin_managed = base.trim_end_matches('/') == DEFAULT_HOSTED_URL
-                    && claude_cli_plugin_present()
-                    && claude_cli_available();
+                let plugin_managed =
+                    is_hosted(&base) && claude_cli_plugin_present() && claude_cli_available();
                 if plugin_managed {
                     install_release_plugin()?;
                     eprintln!("  Plugin {PLUGIN_SPEC} updated.");
@@ -1501,7 +1507,12 @@ mod command_tests {
         };
         for root in &roots {
             write_file(&root.join("personal/SKILL.md"), "user-owned skill").unwrap();
-            install_all_skills(root, &[package("initial fixture")], &content).unwrap();
+            let retired = RepoSkill {
+                name: "retired-skill".into(),
+                ..package("previously managed")
+            };
+            install_all_skills(root, &[package("initial fixture"), retired], &content).unwrap();
+            assert!(root.join("retired-skill/SKILL.md").is_file());
         }
         assert!(
             skill_paths(AiToolTarget::Codex)
@@ -1511,6 +1522,12 @@ mod command_tests {
         );
         for root in &roots {
             install_all_skills(root, &[package("updated fixture")], &content).unwrap();
+            assert!(!root.join("retired-skill").exists());
+            let manifest: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(root.join(SKILLS_MANIFEST_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(manifest["skills"], serde_json::json!(["nyxid"]));
             assert_eq!(
                 std::fs::read_to_string(root.join("nyxid/SKILL.md")).unwrap(),
                 "updated fixture"
@@ -1538,6 +1555,20 @@ mod command_tests {
             "api=https://my.api dash=https://my.dash \
              local_api=https://my.api local_dash=https://my.dash"
         );
+    }
+
+    #[test]
+    fn both_addresses_of_the_hosted_service_are_hosted() {
+        for base in [
+            "https://api.nyxid.ai",
+            "https://api.nyxid.ai/",
+            "https://nyx-api.chrono-ai.fun",
+        ] {
+            assert!(is_hosted(base), "{base}");
+        }
+        for base in ["https://nyxid.example", "https://api.nyxid.ai.example"] {
+            assert!(!is_hosted(base), "{base}");
+        }
     }
 
     #[test]

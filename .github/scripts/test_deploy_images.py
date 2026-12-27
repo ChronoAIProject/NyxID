@@ -125,7 +125,7 @@ class FakeDeployment:
         self.frontend_versions = []
         self.pod_reason = "FixturePod"
         self.image_sha = case.sha
-        self.digests = {}
+        self.digests = DIGESTS if case.name == "production" else {}
         self.patch_failure = None
         self.status_failure = None
 
@@ -633,3 +633,29 @@ class ProductionDeployTests(StagingDeployTests):
     branch = "main"
     client_id = "fixture-b-deployer"
     rollout_seconds = 1800
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, {
+            "BACKEND_DEPLOY_DIGEST": DIGESTS["backend"],
+            "FRONTEND_DEPLOY_DIGEST": DIGESTS["frontend"],
+        }))
+
+    def test_rejects_incomplete_or_ambiguous_pins_before_any_request(self):
+        for bad in ("", "main-abcdef0", "sha256:1234", DIGESTS["backend"], DIGESTS["frontend"] + "\n"):
+            with self.subTest(value=bad), patch.dict(os.environ, FRONTEND_DEPLOY_DIGEST=bad), \
+                    patch.object(self.server, "send") as send:
+                with self.assertRaisesRegex(DeployError, "attested amd64"):
+                    self.deploy()
+                send.assert_not_called()
+
+    def test_partial_rollout_uses_pin_without_tag_lookup_or_new_baseline(self):
+        s = self.server
+        s.commits[self.backend] = self.sha[:12]
+        rollout = Rollout(self.target, send=s.send, sleep=s.sleep, clock=lambda: s.now)
+        with patch.dict(os.environ, NYXID_PIN_CHECK_IMAGES="false"), \
+                patch("deploy_images.published_digests") as lookup:
+            self.assertEqual(rollout.run(self.sha, self.client_id, SECRET), "")
+        lookup.assert_not_called()
+        self.assertEqual(self.writes(), [self.frontend])
+        self.assertEqual(rollout.applied_digests, {})

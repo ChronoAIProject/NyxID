@@ -1418,7 +1418,7 @@ async fn owner_permission_resume_denied_admission_survives_optional_failure_and_
 // Exercise the actual 129th provider request, plus the marked saturation control.
 #[tokio::test]
 async fn owner_permission_resume_evidence_capacity_only_applies_to_marked_roots() {
-    for kind in ["current", "legacy", "readiness_off"] {
+    let check = |kind: &'static str| async move {
         let (f, mut row) = assistant("owner_evidence_capacity_scope").await;
         if kind == "readiness_off" {
             finish(&f, &row, "Fixture setup complete.").await;
@@ -1507,12 +1507,13 @@ async fn owner_permission_resume_evidence_capacity_only_applies_to_marked_roots(
             assert!(!saved.contains_key("execution_dispatch_evidence_version"));
         }
         let cells = sheet(&f, 200).await;
+        let router = f.router();
         for number in 1..=128 {
             if kind == "readiness_off" {
                 refresh_test_replica_heartbeat(&f.state.db).await;
             }
             assert_eq!(
-                call(f.router(), &f.raw, "PUT").await.0,
+                call(router.clone(), &f.raw, "PUT").await.0,
                 StatusCode::OK,
                 "{kind} ordinary covered write {number}"
             );
@@ -1533,7 +1534,7 @@ async fn owner_permission_resume_evidence_capacity_only_applies_to_marked_roots(
         if kind == "readiness_off" {
             refresh_test_replica_heartbeat(&f.state.db).await;
         }
-        let (status, _) = call(f.router(), &f.raw, "PUT").await;
+        let (status, _) = call(router, &f.raw, "PUT").await;
         assert_eq!(
             status,
             if kind == "current" {
@@ -1563,7 +1564,14 @@ async fn owner_permission_resume_evidence_capacity_only_applies_to_marked_roots(
         assert_eq!(count(&f, "approval_requests").await, 0);
         assert_eq!(count(&f, "assistant_acknowledgements").await, 0);
         f.cleanup().await;
-    }
+    };
+    // Each root has its own database and provider. Overlap the three I/O
+    // streams, keeping all 129 writes in order within each stream.
+    tokio::join!(
+        Box::pin(check("current")),
+        Box::pin(check("legacy")),
+        Box::pin(check("readiness_off")),
+    );
 }
 
 // Observe the dependency's actual result independently of the fixture operation.

@@ -12,7 +12,6 @@ import {
 } from "@tanstack/react-router";
 import {
   act,
-  fireEvent,
   render,
   screen,
   waitFor,
@@ -28,37 +27,16 @@ import {
 } from "@/schemas/nyxbot-onboarding";
 import { ApiError } from "@/lib/api-client";
 import type { UserServiceResponse } from "@/schemas/keys";
-import { AevatarAuthError } from "@/lib/nyxbot-aevatar-auth";
-import {
-  AEVATAR_CHANNELS_PATH,
-  AEVATAR_WEBHOOK_BASE_URL,
-} from "@/lib/nyxbot-channels";
 
-const { get, post, redirect, auth, telegram, authorizer } = vi.hoisted(() => ({
+const { get, post, redirect, auth, telegram } = vi.hoisted(() => ({
   get: vi.fn(),
   post: vi.fn(),
   redirect: vi.fn(),
   telegram: vi.fn(),
-  authorizer: vi.fn(),
   auth: {
     user: { id: "owner", display_name: "Avery", email: "avery@example.com" },
     isAuthenticated: true,
     isLoading: false,
-  },
-}));
-vi.mock("@/lib/nyxbot-aevatar-auth", () => ({
-  AEVATAR_ORIGIN: "https://aevatar-console-backend-api.aevatar.ai",
-  AEVATAR_CHANNELS_URL:
-    "https://aevatar-console-backend-api.aevatar.ai/channels",
-  getAevatarAuthorization: authorizer,
-  clearAevatarAuthorization: vi.fn(),
-  AevatarAuthError: class extends Error {
-    readonly code: string;
-
-    constructor(code: string) {
-      super(code);
-      this.code = code;
-    }
   },
 }));
 vi.mock("@/lib/api-client", async (importOriginal) => ({
@@ -96,14 +74,6 @@ const catalog = {
   credential_mode: "both",
   has_platform_oauth_credentials: true,
   platform_scope_allowlist: GOOGLE_WORKSPACE_SCOPES,
-};
-// Synthetic, syntax-valid fixture; API calls in these tests are mocked.
-const telegramToken = `123456:${"aB_9-".repeat(7)}`;
-const registrationReceipt = {
-  status: "accepted",
-  registration_id: "aevatar-registration",
-  nyx_channel_bot_id: "business-bot",
-  platform: "telegram",
 };
 let keys: object[];
 let catalogResponse: typeof catalog;
@@ -147,21 +117,7 @@ async function mount() {
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  authorizer.mockReset().mockResolvedValue("Bearer test-oauth-access");
   vi.stubGlobal("fetch", telegram);
-  telegram.mockResolvedValue({
-    ok: true,
-    status: 200,
-    json: async () => ({
-      ok: true,
-      result: {
-        id: 123456,
-        is_bot: true,
-        first_name: "My Shop Bot",
-        username: "my_shop_bot",
-      },
-    }),
-  });
   sessionStorage.clear();
   window.history.replaceState(
     null,
@@ -208,7 +164,7 @@ beforeEach(async () => {
     if (path === "/keys/google-1") return keys[0];
     if (path === "/catalog/api-google") return catalogResponse;
     if (path === "/public/config") return publicConfig;
-    if (path === "/channel-platforms") return { platforms: [] };
+    if (path === "/channel-platforms") return { platforms: [{ platform: "telegram", enabled: true }] };
     if (path === "/user-services") return { services: userServices };
     if (path.startsWith("/providers/google-provider/connect/oauth"))
       return {
@@ -225,12 +181,6 @@ beforeEach(async () => {
         is_active: true,
         webhook_registered: true,
       };
-    if (path === `${AEVATAR_CHANNELS_PATH}/aevatar-registration/status`)
-      return {
-        registration_id: "aevatar-registration",
-        nyx_channel_bot_id: "business-bot",
-        status: "active",
-      };
     throw new Error(`Unexpected request: ${path}`);
   });
   post.mockImplementation(async (path: string) => {
@@ -238,7 +188,6 @@ beforeEach(async () => {
       keys = [{ ...googleKey, status: "pending_auth", granted_scopes: [] }];
       return keys[0];
     }
-    if (path === AEVATAR_CHANNELS_PATH) return registrationReceipt;
     throw new Error(`Unexpected mutation: ${path}`);
   });
 });
@@ -409,7 +358,6 @@ describe("Nyxbot onboarding", () => {
         expect(
           get.mock.calls.every(([path]) => ["/user-services", "/channel-platforms"].includes(String(path))),
         ).toBe(true);
-        expect(authorizer).not.toHaveBeenCalled();
       }
     },
   );
@@ -446,7 +394,6 @@ describe("Nyxbot onboarding", () => {
     );
     expect(post).not.toHaveBeenCalled();
     expect(telegram).not.toHaveBeenCalled();
-    expect(authorizer).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: "Back" }));
     await screen.findByText("Google Workspace connected");
     expect(get).toHaveBeenCalledWith("/keys", {
@@ -823,176 +770,57 @@ describe("Nyxbot onboarding", () => {
     expect(redirect).toHaveBeenCalledTimes(1);
     expect(redirect.mock.calls[0]![0]).toContain("/api/v1/auth/social/github?");
   });
-  it("preselects a referral, registers Telegram once, and never fabricates a pairing code", async () => {
+  it("retries a failed channel catalog without losing the Telegram selection", async () => {
+    get.mockRejectedValueOnce(new Error("Catalog unavailable"));
+    await mount();
+    await userEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("link", { name: "Connect channel" }))
+      .toHaveAttribute("href", "/channel-bots/connect/telegram?onboarding=nyxbot");
+    expect(post).not.toHaveBeenCalled();
+  });
+  it("falls back to bot tokens when Telegram creation is enabled but unconfigured", async () => {
+    get.mockResolvedValueOnce({ platforms: [
+      { platform: "telegram-new", enabled: true, platform_credentials: { configured: false } },
+      { platform: "telegram", enabled: true },
+    ] });
     await mount();
     await toChannel();
-    expect(get).toHaveBeenCalledWith("/user-services");
-    expect(authorizer).not.toHaveBeenCalled();
-    expect(telegram).not.toHaveBeenCalled();
     expect(screen.getByRole("radio", { name: /Telegram/ })).toBeChecked();
-    const submit = screen.getByRole("button", { name: "Connect channel" });
-    expect(submit).toBeDisabled();
-    const token = screen.getByLabelText("Customer bot token", { exact: true });
-    expect(token).toHaveAttribute("type", "password");
-    await userEvent.type(token, `  ${telegramToken}  `);
-    await userEvent.click(submit);
-    await screen.findByRole("heading", { name: "Channel connected" });
-    expect(router.state.location.search.step).toBe("success");
-    expect(
-      screen.queryByLabelText("Customer bot token", { exact: true }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText("Link chat")).not.toBeInTheDocument();
-    const steps = screen.getByRole("navigation", { name: "Nyxbot onboarding" });
-    expect(steps.querySelectorAll("li")).toHaveLength(3);
-    expect(steps.querySelectorAll('[data-state="complete"]')).toHaveLength(3);
-    expect(post).toHaveBeenCalledWith(AEVATAR_CHANNELS_PATH, {
-      platform: "telegram",
-      label: "My_Shop_Bot_nyxid_bot",
-      bot_token: telegramToken,
-      webhook_base_url: AEVATAR_WEBHOOK_BASE_URL,
-      service_ids: ["workspace-service", "ornn-service", "llm-service"],
-    });
-    expect(post).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("link", { name: "Open Telegram" })).toHaveAttribute(
-      "href",
-      "https://t.me/my_shop_bot",
+    expect(screen.getByRole("link", { name: "Connect channel" })).toHaveAttribute(
+      "href", "/channel-bots/connect/telegram?onboarding=nyxbot",
     );
-    expect(sessionStorage.getItem("nyxbot-onboarding:owner")).not.toContain(
-      telegramToken,
-    );
-    expect(
-      JSON.parse(sessionStorage.getItem("nyxbot-onboarding:owner")!),
-    ).toMatchObject({
-      botId: "business-bot",
-      registrationId: "aevatar-registration",
-    });
-    expect(telegram.mock.invocationCallOrder[0]).toBeLessThan(
-      post.mock.invocationCallOrder[0]!,
-    );
+    expect(await screen.findByText(/@BotFather/)).toBeVisible();
+    expect(screen.queryByLabelText("Customer bot token")).not.toBeInTheDocument();
+    expect(telegram).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
   });
-  it("can return to Channel and connect a second bot with its own result link", async () => {
-    await mount();
-    await toChannel();
-    await userEvent.type(
-      screen.getByLabelText("Customer bot token", { exact: true }),
-      telegramToken,
-    );
-    await userEvent.click(
-      screen.getByRole("button", { name: "Connect channel" }),
-    );
-    await screen.findByRole("heading", { name: "Channel connected" });
-    await act(async () => router.history.back());
-    await toChannel();
-    expect(
-      screen.queryByRole("link", { name: "Open Telegram" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.getByLabelText("Customer bot token", { exact: true }),
-    ).toHaveValue("");
-    await act(async () => router.history.forward());
-    expect(
-      await screen.findByRole("link", { name: "Open Telegram" }),
-    ).toHaveAttribute("href", "https://t.me/my_shop_bot");
-    expect(post).toHaveBeenCalledTimes(1);
-    await userEvent.click(
-      screen.getByRole("button", { name: "Connect another bot" }),
-    );
-    await toChannel();
-    telegram.mockResolvedValueOnce({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        ok: true,
-        result: {
-          id: 654321,
-          is_bot: true,
-          first_name: "Another Shop",
-          username: "another_shop_bot",
-        },
-      }),
-    });
-    post.mockResolvedValueOnce({
-      ...registrationReceipt,
-      registration_id: "second-registration",
-      nyx_channel_bot_id: "second-bot",
-    });
-    const secondToken = `654321:${"zY_8-".repeat(7)}`;
-    await userEvent.type(
-      screen.getByLabelText("Customer bot token", { exact: true }),
-      secondToken,
-    );
-    await userEvent.click(
-      screen.getByRole("button", { name: "Connect channel" }),
-    );
-    await screen.findByRole("heading", { name: "Channel connected" });
-    expect(router.state.location.search.step).toBe("success");
-    expect(screen.getByRole("link", { name: "Open Telegram" })).toHaveAttribute(
-      "href",
-      "https://t.me/another_shop_bot",
-    );
-    expect(screen.queryByText("@my_shop_bot")).not.toBeInTheDocument();
-    expect(post).toHaveBeenCalledTimes(2);
-    expect(post).toHaveBeenLastCalledWith(
-      AEVATAR_CHANNELS_PATH,
-      expect.objectContaining({
-        bot_token: secondToken,
-        label: "Another_Shop_nyxid_bot",
-        service_ids: ["workspace-service", "ornn-service", "llm-service"],
-      }),
-    );
-    expect(sessionStorage.getItem("nyxbot-onboarding:owner")).not.toContain(
-      secondToken,
-    );
-  });
+
   it.each(["en", "zh-CN", "zh-TW"])(
-    "restores the separate result URL in %s without submitting or fetching services",
+    "prefers native creation and keeps an existing-token link in %s",
     async (language) => {
       await nyxbotI18n.changeLanguage(language);
       const t = nyxbotI18n.getFixedT(null, "onboarding");
-      window.history.replaceState(null, "", "/nyxbot/onboarding?step=success");
-      sessionStorage.setItem(
-        "nyxbot-onboarding:owner",
-        JSON.stringify({
-          channel: "telegram",
-          botId: "business-bot",
-          registrationId: "aevatar-registration",
-          channelUrl: "https://t.me/my_shop_bot",
-        }),
-      );
-      const first = await mount();
-      await screen.findByRole("heading", { name: t("channelConnectedTitle") });
-      first.unmount();
-      client.clear();
-      router.history.destroy();
+      get.mockResolvedValueOnce({ platforms: [
+        { platform: "telegram", enabled: true },
+        { platform: "telegram-new", enabled: true, platform_credentials: { configured: true } },
+      ] });
       await mount();
-      const link = await screen.findByRole("link", { name: t("openTelegram") });
-      expect(link).toHaveAttribute("href", "https://t.me/my_shop_bot");
-      expect(link).toHaveAttribute("rel", "noopener noreferrer");
-      expect(router.state.location.search.step).toBe("success");
-      expect(get).not.toHaveBeenCalled();
+      expect(await screen.findByRole("link", { name: t("connectChannel") }))
+        .toHaveAttribute("href", "/channel-bots/connect/telegram-new?onboarding=nyxbot");
+      expect(screen.getByRole("link", { name: t("telegramExisting") }))
+        .toHaveAttribute("href", "/channel-bots/connect/telegram?onboarding=nyxbot");
       expect(post).not.toHaveBeenCalled();
-      expect(telegram).not.toHaveBeenCalled();
-      await userEvent.click(
-        screen.getByRole("button", { name: t("connectAnotherBot") }),
-      );
-      expect(
-        await screen.findByLabelText(t("token"), { exact: true }),
-      ).toHaveValue("");
-      expect(router.state.location.search.step).toBe("channel");
-      expect(
-        screen.queryByRole("link", { name: t("openTelegram") }),
-      ).not.toBeInTheDocument();
     },
   );
   it.each([
     {},
-    { botId: "old-bot" },
+    { botId: "old-bot", registrationId: "old-registration", channelUrl: "https://t.me/my_shop_bot" },
     {
       botId: "old-bot",
       registrationId: "old-registration",
       channelUrl: "https://example.com/other_bot",
     },
-  ])("returns an incomplete result URL to the form: %j", async (progress) => {
+  ])("redirects a retired result URL to channel selection: %j", async (progress) => {
     window.history.replaceState(
       null,
       "",
@@ -1007,199 +835,6 @@ describe("Nyxbot onboarding", () => {
     expect(router.state.location.search.step).toBe("channel");
     expect(router.history.length).toBe(1);
     expect(post).not.toHaveBeenCalled();
-  });
-  it("only includes active, permitted IDs for the three requested slugs", async () => {
-    userServices.push(
-      {
-        id: "unrelated-service",
-        slug: "api-google",
-        is_active: true,
-        credential_source: { type: "personal" },
-      },
-      {
-        id: "disabled-workspace",
-        slug: "api-google-workspace",
-        is_active: false,
-        credential_source: { type: "personal" },
-      },
-      {
-        id: "denied-ornn",
-        slug: "ornn-api",
-        is_active: true,
-        credential_source: {
-          type: "org",
-          allowed: false,
-          org_id: "org-2",
-          org_name: "Read only",
-          role: "viewer",
-        },
-      },
-    );
-    await mount();
-    await toChannel();
-    await userEvent.type(
-      screen.getByLabelText("Customer bot token", { exact: true }),
-      telegramToken,
-    );
-    await userEvent.click(
-      screen.getByRole("button", { name: "Connect channel" }),
-    );
-    await screen.findByRole("heading", { name: "Channel connected" });
-    expect(post).toHaveBeenCalledWith(
-      AEVATAR_CHANNELS_PATH,
-      expect.objectContaining({
-        service_ids: ["workspace-service", "ornn-service", "llm-service"],
-      }),
-    );
-  });
-  it.each([{ availableIds: [] }, { availableIds: ["ornn-service"] }])(
-    "sends available service IDs explicitly when requested services are absent: $availableIds",
-    async ({ availableIds }) => {
-      userServices = userServices.filter((service) =>
-        availableIds.includes(service.id),
-      );
-      await mount();
-      await toChannel();
-      await userEvent.type(
-        screen.getByLabelText("Customer bot token", { exact: true }),
-        telegramToken,
-      );
-      await userEvent.click(
-        screen.getByRole("button", { name: "Connect channel" }),
-      );
-      await screen.findByRole("heading", {
-        name: "Channel connected",
-      });
-      expect(post).toHaveBeenCalledWith(
-        AEVATAR_CHANNELS_PATH,
-        expect.objectContaining({ service_ids: availableIds }),
-      );
-    },
-  );
-  it("blocks submission until services load and retries a failed lookup without losing the token", async () => {
-    const previousGet = get.getMockImplementation()!;
-    let rejectServices: ((error: Error) => void) | undefined;
-    get.mockImplementation((path: string) =>
-      path === "/user-services"
-        ? new Promise((_, reject) => {
-            rejectServices = reject;
-          })
-        : previousGet(path),
-    );
-    await mount();
-    await toChannel();
-    const token = screen.getByLabelText("Customer bot token", { exact: true });
-    await userEvent.type(token, telegramToken);
-    const submit = screen.getByRole("button", { name: "Connect channel" });
-    expect(submit).toBeDisabled();
-    fireEvent.submit(token.closest("form")!);
-    await act(async () => rejectServices?.(new Error("Service lookup failed")));
-    await screen.findByText("We couldn't load your connections. Please retry.");
-    expect(submit).toBeDisabled();
-    expect(telegram).not.toHaveBeenCalled();
-    expect(authorizer).not.toHaveBeenCalled();
-    expect(post).not.toHaveBeenCalled();
-    get.mockImplementation(previousGet);
-    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(submit).toBeEnabled());
-    expect(token).toHaveValue(telegramToken);
-    await userEvent.click(submit);
-    await screen.findByRole("heading", { name: "Channel connected" });
-    expect(post).toHaveBeenCalledWith(
-      AEVATAR_CHANNELS_PATH,
-      expect.objectContaining({
-        service_ids: ["workspace-service", "ornn-service", "llm-service"],
-      }),
-    );
-  });
-  it.each(["en", "zh-CN", "zh-TW"])(
-    "blocks invalid tokens, shows localized feedback and accepts correction in %s",
-    async (language) => {
-      await nyxbotI18n.changeLanguage(language);
-      const t = nyxbotI18n.getFixedT(null, "onboarding");
-      await mount();
-      await screen.findByRole("heading", { name: t("channelTitle") });
-      const token = screen.getByLabelText(t("token"), { exact: true });
-      const submit = screen.getByRole("button", { name: t("connectChannel") });
-      expect(submit).toBeDisabled();
-
-      await userEvent.type(token, "not-a-bot-token");
-      expect(await screen.findByRole("alert")).toHaveTextContent(
-        t("tokenInvalid"),
-      );
-      expect(token).toHaveAttribute("aria-invalid", "true");
-      expect(submit).toBeDisabled();
-      await userEvent.type(token, "{Enter}");
-      // The resolver also guards form submission independently of the disabled button.
-      fireEvent.submit(token.closest("form")!);
-      await waitFor(() => expect(submit).toBeDisabled());
-      expect(post).not.toHaveBeenCalled();
-      expect(telegram).not.toHaveBeenCalled();
-
-      await userEvent.clear(token);
-      await waitFor(() =>
-        expect(screen.getByRole("alert")).toHaveTextContent(t("tokenRequired")),
-      );
-      await userEvent.type(token, telegramToken);
-      await waitFor(() => expect(submit).toBeEnabled());
-      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-      expect(post).not.toHaveBeenCalled();
-    },
-  );
-  it("waits for server verification and prevents duplicate submissions", async () => {
-    let resolveRegistration: ((value: object) => void) | undefined;
-    post.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveRegistration = resolve;
-        }),
-    );
-    await mount();
-    await toChannel();
-    const token = screen.getByLabelText("Customer bot token", { exact: true });
-    const submit = screen.getByRole("button", { name: "Connect channel" });
-    await userEvent.type(token, telegramToken);
-    await userEvent.click(submit);
-    await waitFor(() => expect(post).toHaveBeenCalledTimes(1));
-    expect(submit).toBeDisabled();
-    expect(token).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Back" })).toBeDisabled();
-    expect(
-      screen.getByRole("heading", { name: "Connect a customer channel" }),
-    ).toBeVisible();
-    await userEvent.click(submit);
-    await act(async () => {
-      fireEvent.submit(token.closest("form")!);
-      fireEvent.submit(token.closest("form")!);
-    });
-    expect(post).toHaveBeenCalledTimes(1);
-    await act(async () => resolveRegistration?.(registrationReceipt));
-    await screen.findByRole("heading", { name: "Channel connected" });
-  });
-  it("offers first-time Aevatar consent and allows retry with the same bot token", async () => {
-    authorizer.mockRejectedValueOnce(
-      new AevatarAuthError("channelConsentRequired"),
-    );
-    await mount();
-    await toChannel();
-    await userEvent.type(
-      screen.getByLabelText("Customer bot token", { exact: true }),
-      telegramToken,
-    );
-    const submit = screen.getByRole("button", { name: "Connect channel" });
-    await userEvent.click(submit);
-    expect(
-      await screen.findByRole("link", { name: "Authorize Aevatar" }),
-    ).toHaveAttribute(
-      "href",
-      "https://aevatar-console-backend-api.aevatar.ai/channels",
-    );
-    expect(post).not.toHaveBeenCalled();
-    expect(submit).toBeEnabled();
-    expect(auth.isAuthenticated).toBe(true);
-    await userEvent.click(submit);
-    await screen.findByRole("heading", { name: "Channel connected" });
-    expect(post).toHaveBeenCalledTimes(1);
   });
   it("leaves the channel unselected for a direct visitor and ignores the disabled WhatsApp option", async () => {
     window.history.replaceState(null, "", "/nyxbot/onboarding");
@@ -1220,76 +855,12 @@ describe("Nyxbot onboarding", () => {
     expect(screen.getByRole("radio", { name: /Telegram/ })).not.toBeChecked();
     expect(screen.getByRole("radio", { name: /WhatsApp/ })).not.toBeChecked();
     await userEvent.click(screen.getByRole("radio", { name: /Telegram/ }));
-    await userEvent.type(
-      screen.getByLabelText("Customer bot token", { exact: true }),
-      "unsent-token",
-    );
     await userEvent.click(screen.getByRole("radio", { name: /WhatsApp/ }));
     expect(screen.getByRole("radio", { name: /Telegram/ })).toBeChecked();
     expect(screen.getByRole("radio", { name: /WhatsApp/ })).not.toBeChecked();
     expect(
-      screen.getByLabelText("Customer bot token", { exact: true }),
-    ).toHaveValue("unsent-token");
-  });
-  it("preserves Google authorization when token verification fails and redacts provider errors", async () => {
-    post.mockRejectedValueOnce(new Error(`Bad token: ${telegramToken}`));
-    await mount();
-    await toChannel();
-    await userEvent.type(
-      screen.getByLabelText("Customer bot token", { exact: true }),
-      telegramToken,
-    );
-    await userEvent.click(
-      screen.getByRole("button", { name: "Connect channel" }),
-    );
-    await screen.findByText(
-      "Your bot was verified, but channel registration couldn't be confirmed. Check Channels in Aevatar before retrying.",
-    );
-    expect(
-      screen.queryByText(`Bad token: ${telegramToken}`),
-    ).not.toBeInTheDocument();
-    expect(post).toHaveBeenCalledTimes(1);
-    expect(
-      screen.getByRole("heading", { name: "Connect a customer channel" }),
-    ).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Back" }));
-    await screen.findByText("Google Workspace connected");
-  });
-  it("stops at the token field when Telegram rejects the token, without calling Aevatar", async () => {
-    telegram.mockResolvedValue({ ok: false, status: 401 });
-    await mount();
-    await toChannel();
-    await userEvent.type(
-      screen.getByLabelText("Customer bot token", { exact: true }),
-      telegramToken,
-    );
-    await userEvent.click(
-      screen.getByRole("button", { name: "Connect channel" }),
-    );
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Telegram rejected this token.",
-    );
-    expect(post).not.toHaveBeenCalled();
-    expect(
-      screen.getByRole("heading", { name: "Connect a customer channel" }),
-    ).toBeVisible();
-    expect(
-      sessionStorage.getItem("nyxbot-onboarding:owner") ?? "",
-    ).not.toContain(telegramToken);
-  });
-  it("shows the Telegram link after Aevatar accepts the registration", async () => {
-    await mount();
-    await toChannel();
-    await userEvent.type(
-      screen.getByLabelText("Customer bot token", { exact: true }),
-      telegramToken,
-    );
-    await userEvent.click(
-      screen.getByRole("button", { name: "Connect channel" }),
-    );
-    await screen.findByRole("heading", { name: "Channel connected" });
-    expect(post).toHaveBeenCalledTimes(1);
-    expect(telegram).toHaveBeenCalledTimes(1);
+      screen.getByRole("link", { name: "Connect channel" }),
+    ).toHaveAttribute("href", "/channel-bots/connect/telegram?onboarding=nyxbot");
   });
   it.each(["referral", "saved"])(
     "disables WhatsApp setup even with a %s preselection",
@@ -1327,7 +898,7 @@ describe("Nyxbot onboarding", () => {
       );
       await userEvent.click(screen.getByRole("radio", { name: /Telegram/ }));
       expect(
-        screen.getByLabelText("Customer bot token", { exact: true }),
+        screen.getByRole("link", { name: "Connect channel" }),
       ).toBeVisible();
       expect(post).not.toHaveBeenCalled();
     },
@@ -1506,9 +1077,9 @@ describe("Nyxbot onboarding", () => {
       "step",
     );
     expect(
-      screen.getByLabelText("客户机器人 token", { exact: true }),
+      screen.getByRole("link", { name: "连接渠道" }),
     ).toBeVisible();
-    expect(screen.getByRole("button", { name: "连接渠道" })).toBeDisabled();
+
   });
 
   it("redirects legacy link URLs to the channel step", async () => {

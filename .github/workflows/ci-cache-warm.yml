@@ -79,7 +79,7 @@ jobs:
           incremental: 'false'
       - name: Prepare backend memory reserve
         run: bash .github/scripts/prepare-backend-runner.sh
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-nextest@0.9.146
       - name: Build ordinary test archive
@@ -94,7 +94,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-warm-backend-build
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -128,7 +128,7 @@ jobs:
           incremental: 'false'
       - name: Prepare backend memory reserve
         run: bash .github/scripts/prepare-backend-runner.sh
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-llvm-cov@0.9.4,cargo-nextest@0.9.146
       - name: Clear coverage counters
@@ -145,7 +145,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-warm-coverage-backend-build
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -195,7 +195,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-warm-rust-clippy
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -246,7 +246,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-warm-rust-clippy-dev
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -300,7 +300,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-warm-features-${{ matrix.variant }}
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -347,7 +347,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-warm-raw-aes-kms
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -374,7 +374,7 @@ jobs:
           save-if: 'true'
           shared-key: cli-cli-test
           incremental: 'true'
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-nextest@0.9.146
       - name: Build CLI
@@ -398,7 +398,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-warm-cli-test
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -428,7 +428,7 @@ jobs:
           save-if: 'true'
           shared-key: coverage-cli-coverage-cli
           incremental: 'true'
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-llvm-cov@0.9.4
       - name: Build CLI coverage
@@ -446,7 +446,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-warm-coverage-cli
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -492,7 +492,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-warm-permissions
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -530,7 +530,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-warm-backend-image-inputs
           path: ${{ runner.temp }}/nyxid-ci-resources

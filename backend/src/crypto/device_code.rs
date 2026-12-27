@@ -1,6 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, VerifyingKey};
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 
 use crate::errors::{AppError, AppResult};
@@ -13,7 +13,7 @@ pub const POLL_SIG_DOMAIN: &[u8] = b"nyxid:device-code:poll:v1";
 
 pub fn generate_device_code() -> (String, String) {
     let mut bytes = [0u8; DEVICE_CODE_BYTES];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::crypto::os_rng().fill_bytes(&mut bytes);
     let raw = URL_SAFE_NO_PAD.encode(bytes);
     let hash = sha256_hex(raw.as_bytes());
     (raw, hash)
@@ -28,12 +28,13 @@ pub fn decode_device_code(device_code_raw: &str) -> AppResult<[u8; DEVICE_CODE_B
 
 pub fn generate_user_code() -> String {
     let mut random = [0u8; USER_CODE_CHARS];
-    rand::thread_rng().fill_bytes(&mut random);
+    crate::crypto::os_rng().fill_bytes(&mut random);
 
     format_user_code(&random)
 }
 
 pub fn derived_user_code(device_code: &str, nonce: &str) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     let mut mac = Hmac::<Sha256>::new_from_slice(device_code.as_bytes())
         .expect("HMAC accepts any key length");

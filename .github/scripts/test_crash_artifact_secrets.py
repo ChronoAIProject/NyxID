@@ -11,7 +11,7 @@ def evaluate(expression, context):
     if not expression.startswith('${{') or not expression.endswith('}}'):
         raise ValueError('Expected a GitHub expression')
     source = expression[3:-2].strip()
-    token = re.compile(r"\s*(==|!=|&&|\|\||'(?:[^']|'')*'|(?:matrix|secrets)\.[A-Za-z_][A-Za-z_0-9]*)")
+    token = re.compile(r"\s*(==|!=|&&|\|\||'(?:[^']|'')*'|(?:matrix|secrets|inputs)\.[A-Za-z_][A-Za-z_0-9-]*)")
     tokens = []
     position = 0
     while position < len(source):
@@ -83,20 +83,30 @@ class CrashArtifactSecretsTests(unittest.TestCase):
 
     def test_upload_secret_mapping_is_empty_except_configured_frontend_amd64(self):
         workflow = load_workflow_with_action_tags('.github/workflows/publish-images.yml')
-        step = next(s for s in workflow['jobs']['build']['steps'] if s.get('id') == 'build')
+        action = load_workflow_with_action_tags('.github/scripts/build-platform/action.yml')
+        step = next(s for s in action['runs']['steps'] if s.get('id') == 'build')
         self.assertEqual(step.get(USES_WITH_TAG), 'docker/build-push-action@v7')
         self.assertNotIn('secrets', step['with'])
         mapping = step['with']['secret-envs']
-        self.assertEqual(mapping, "${{ matrix.component == 'frontend' && matrix.platform == 'linux/amd64' && secrets.CRASH_ARTIFACTS_SENTRY != '' && 'crash_artifacts_sentry=CRASH_ARTIFACTS_SENTRY' || '' }}")
         value = step['env']['CRASH_ARTIFACTS_SENTRY']
-        self.assertEqual(value, "${{ matrix.component == 'frontend' && matrix.platform == 'linux/amd64' && secrets.CRASH_ARTIFACTS_SENTRY || '' }}")
-        matrix = workflow['jobs']['build']['strategy']['matrix']
-        legs = [dict(component=c, platform=p) for c in matrix['component'] for p in matrix['platform']]
+        legs = []
+        for name in ('build-amd64', 'build'):
+            job = workflow['jobs'][name]
+            publish = next(s for s in job['steps'] if s.get('id') == 'published')
+            self.assertEqual(publish['uses'], './.github/scripts/build-platform')
+            secret_input = publish['with'].get('crash-artifacts-sentry', "${{ '' }}")
+            matrix = job['strategy']['matrix']
+            for c in matrix['component']:
+                for p in matrix['platform']:
+                    leg = dict(component=c, platform=p)
+                    if leg not in matrix.get('exclude', []):
+                        legs.append((leg, secret_input))
         self.assertEqual(len(legs), 10)
-        for leg in legs:
+        for leg, secret_input in legs:
             for secret in [None, '', '{"token":"sentinel"}', '{\n  "token": "sentinel"\n}']:
                 with self.subTest(leg=leg, secret=secret):
                     context = {'matrix': leg, 'secrets': {} if secret is None else {'CRASH_ARTIFACTS_SENTRY': secret}}
+                    context['inputs'] = {'crash-artifacts-sentry': evaluate(secret_input, context)}
                     allowed = leg['component'] == 'frontend' and leg['platform'] == 'linux/amd64'
                     expected = 'crash_artifacts_sentry=CRASH_ARTIFACTS_SENTRY' if allowed and secret else ''
                     self.assertEqual(evaluate(mapping, context), expected)

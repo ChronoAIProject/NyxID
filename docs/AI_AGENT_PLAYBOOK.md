@@ -3132,12 +3132,12 @@ source "$HOME/.cargo/env"
 cargo install --git https://github.com/ChronoAIProject/NyxID nyxid-cli
 
 # Log in (device-code review and grant choice; saves URL for future commands)
-nyxid login --base-url https://nyx-api.chrono-ai.fun
+nyxid login --base-url https://api.nyxid.ai
 ```
 
 After login, the CLI stores tokens at `~/.nyxid/` and auto-refreshes them. No further configuration needed.
 
-> **Important:** `nyxid login --base-url https://nyx-api.chrono-ai.fun` must be run before the skill can work. If the agent encounters `1001 unauthorized` errors, the token has expired and the user must re-run `nyxid login` to re-authenticate.
+> **Important:** `nyxid login --base-url https://api.nyxid.ai` must be run before the skill can work. If the agent encounters `1001 unauthorized` errors, the token has expired and the user must re-run `nyxid login` to re-authenticate.
 
 ### Install the Skill
 
@@ -3202,7 +3202,7 @@ Configure in `~/.openclaw/openclaw.json`:
   "plugins": {
     "nyxid": {
       "enabled": true,
-      "baseUrl": "https://nyx-api.chrono-ai.fun",
+      "baseUrl": "https://api.nyxid.ai",
       "clientId": "your-client-id",
       "clientSecret": "your-client-secret"
     }
@@ -3217,8 +3217,8 @@ Most users only need the skill (CLI mode). The plugin is for server-side OAuth f
 | Symptom | Fix |
 |---------|-----|
 | Skill blocked in `openclaw skills check` | Ensure `nyxid` is on PATH: `which nyxid` |
-| `1001 unauthorized` from CLI | Token expired. Re-authenticate: `nyxid login --base-url https://nyx-api.chrono-ai.fun` |
-| `No base URL configured` or connection refused | Login was never run. Run `nyxid login --base-url https://nyx-api.chrono-ai.fun` first |
+| `1001 unauthorized` from CLI | Token expired. Re-authenticate: `nyxid login --base-url https://api.nyxid.ai` |
+| `No base URL configured` or connection refused | Login was never run. Run `nyxid login --base-url https://api.nyxid.ai` first |
 | Empty service list | Add services: `nyxid catalog list` then `nyxid service add <slug>` |
 | `7000 approval_required` | User must approve: `nyxid approval list` |
 | `7001 approval_failed` | Approval rejected/expired/timed out. Check `approve_url` in response, or set up notifications: `nyxid notification telegram-link` |

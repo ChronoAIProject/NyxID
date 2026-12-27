@@ -7,7 +7,7 @@ use std::{
 
 use mongodb::{
     Collection,
-    bson::{DateTime, doc},
+    bson::{DateTime, Document, doc},
 };
 
 use crate::{errors::AppError, models::sandbox_usage::event::EventRecord};
@@ -106,32 +106,57 @@ fn app_database_error(error: &AppError) -> bool {
     }
 }
 
+pub(super) fn attempt_filter(row: &EventRecord) -> Document {
+    doc! {
+        "_id":&row.receipt_id,"validation_status":"validated","owner_id":&row.owner_id,
+        "payload_digest":&row.payload_digest,"financial_status":{"$in":["pending","held"]},
+        "next_application_fact":i64::from(row.next_application_fact),"next_attempt_at":row.next_attempt_at,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::services::billing) struct Retry {
+    pub(super) fact_index: u32,
+    pub(super) next_cursor: u32,
+    pub(super) more_above: bool,
+}
+
 pub(in crate::services::billing) async fn persist(
     events: &Collection<EventRecord>,
     row: &EventRecord,
     reason: Reason,
+    retry: Option<Retry>,
 ) -> Result<(), Error> {
+    let delay = if retry.is_some_and(|fact| fact.more_above) {
+        0
+    } else {
+        RETRY_MS
+    };
     let updated = events
         .update_one(
-            doc! {
-                "_id":&row.receipt_id,"validation_status":"validated","payload_digest":&row.payload_digest,
-                "financial_status":{"$in":["pending","held"]},
-                "next_application_fact":i64::from(row.next_application_fact),"next_attempt_at":row.next_attempt_at,
-            },
+            attempt_filter(row),
             doc! {"$set":{
                 "financial_status":"held","hold_reason":reason.as_str(),
-                "next_attempt_at":DateTime::from_millis(DateTime::now().timestamp_millis()+RETRY_MS),
+                "next_application_fact":i64::from(retry.map_or(row.next_application_fact, |fact| fact.next_cursor)),
+                "next_attempt_at":DateTime::from_millis(DateTime::now().timestamp_millis()+delay),
             }},
         )
         .await?;
     if updated.matched_count == 1 {
-        WARNINGS.warn(
-            Instant::now(),
-            reason,
-            row.next_application_fact,
-            &row.stream_id,
-            &row.event_id,
-        );
+        let warn = |limiter: &WarningLimiter| {
+            limiter.warn(
+                Instant::now(),
+                reason,
+                retry.map(|fact| fact.fact_index),
+                &row.stream_id,
+                &row.event_id,
+            );
+        };
+        #[cfg(test)]
+        if TEST_WARNINGS.try_with(warn).is_ok() {
+            return Ok(());
+        }
+        warn(&WARNINGS);
     }
     Ok(())
 }
@@ -139,6 +164,16 @@ pub(in crate::services::billing) async fn persist(
 struct WarningLimiter(Mutex<[Option<Instant>; Reason::COUNT]>);
 
 static WARNINGS: WarningLimiter = WarningLimiter::new();
+
+#[cfg(test)]
+tokio::task_local! { static TEST_WARNINGS: WarningLimiter; }
+
+#[cfg(test)]
+pub(in crate::services::billing) async fn with_test_warnings<T>(
+    work: impl Future<Output = T>,
+) -> T {
+    TEST_WARNINGS.scope(WarningLimiter::new(), work).await
+}
 
 impl WarningLimiter {
     const fn new() -> Self {
@@ -158,7 +193,14 @@ impl WarningLimiter {
         true
     }
 
-    fn warn(&self, now: Instant, reason: Reason, fact_index: u32, stream_id: &str, event_id: &str) {
+    fn warn(
+        &self,
+        now: Instant,
+        reason: Reason,
+        fact_index: Option<u32>,
+        stream_id: &str,
+        event_id: &str,
+    ) {
         if self.allow(now, reason) {
             tracing::warn!(
                 hold_reason = reason.as_str(),
@@ -215,7 +257,7 @@ mod tests {
                 let dispatch = &dispatch;
                 scope.spawn(move || {
                     tracing::dispatcher::with_default(dispatch, || {
-                        local.warn(now, reason, 2, stream, event);
+                        local.warn(now, reason, Some(2), stream, event);
                     });
                 });
             }
@@ -224,19 +266,19 @@ mod tests {
             local.warn(
                 now + WARNING_INTERVAL - Duration::from_secs(1),
                 reason,
-                2,
+                Some(2),
                 stream,
                 event,
             );
             local.warn(
                 now,
                 Reason::LineageInvalid,
-                3,
+                Some(3),
                 "fixture-payload",
                 "fixture-owner",
             );
-            replica.warn(now, reason, 2, stream, event);
-            local.warn(now + WARNING_INTERVAL, reason, 2, stream, event);
+            replica.warn(now, reason, Some(2), stream, event);
+            local.warn(now + WARNING_INTERVAL, reason, Some(2), stream, event);
         });
         let mut last_application_warning = None;
         let first = AppError::Internal("first application failure".into());

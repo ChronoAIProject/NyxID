@@ -199,6 +199,11 @@ pub async fn connect_sa_service(
     )
     .await?;
 
+    state
+        .jobs
+        .requests
+        .record_milestone(crate::services::job_health::product::Milestone::ServiceConnected);
+
     Ok(Json(AdminSaConnectResponse {
         service_id,
         service_name: result.service_name,
@@ -283,6 +288,11 @@ pub async fn disconnect_sa_service(
         Some(&audit),
     )
     .await?;
+
+    state
+        .jobs
+        .requests
+        .record_milestone(crate::services::job_health::product::Milestone::ServiceDisconnected);
 
     Ok(Json(AdminSaConnectionActionResponse {
         message: "Service disconnected from service account".to_string(),

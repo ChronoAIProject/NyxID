@@ -2232,7 +2232,9 @@ pub fn create_xauthority(path: &Path, browser: &str, display: u16) -> Result<()>
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let cookie = Zeroizing::new(hex::encode(rand::random::<[u8; 16]>()));
+    let mut entropy = Zeroizing::new([0u8; 16]);
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, entropy.as_mut());
+    let cookie = Zeroizing::new(hex::encode(entropy.as_slice()));
     let mut child = std::process::Command::new("xauth")
         .args([
             "-f",

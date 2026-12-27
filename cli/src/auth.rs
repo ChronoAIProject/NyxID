@@ -23,7 +23,7 @@ mod password_login;
 /// was never associated with a saved base URL. Mirrors the `LoginArgs::base_url`
 /// clap default in `cli.rs`; kept in sync so the prompt path and the explicit
 /// `nyxid login` command target the same server by default.
-pub(crate) const DEFAULT_LOGIN_BASE_URL: &str = "https://nyx-api.chrono-ai.fun";
+pub(crate) const DEFAULT_LOGIN_BASE_URL: &str = "https://api.nyxid.ai";
 
 /// Clock-skew cushion: an access token is treated as still usable only if it
 /// has more than this many seconds of validity left. Small on purpose -- the
@@ -1499,9 +1499,9 @@ fn parse_callback_request(request: &str, expected_state: &str) -> Option<String>
 }
 
 fn generate_state() -> String {
-    use rand::RngCore;
+    use rand_core::RngCore;
     let mut bytes = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand_core::OsRng.fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

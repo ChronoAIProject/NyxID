@@ -204,6 +204,7 @@ fn sender_identity_with_subkey(
     channel_bot_id: &str,
     sender_platform_id: &str,
 ) -> Option<String> {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     let platform = super::channel_platform::canonical_platform(platform);
@@ -211,7 +212,7 @@ fn sender_identity_with_subkey(
         return None;
     }
     let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(subkey.as_ref()).expect("HMAC accepts a 32-byte key");
+        Hmac::<Sha256>::new_from_slice(subkey.as_ref()).expect("HMAC accepts a 32-byte key");
     for part in [platform, channel_bot_id, sender_platform_id] {
         mac.update(&(part.len() as u64).to_be_bytes());
         mac.update(part.as_bytes());

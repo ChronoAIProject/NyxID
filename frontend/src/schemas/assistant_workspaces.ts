@@ -1,0 +1,193 @@
+import { z } from "zod";
+
+export const id = (prefix: string) => z.string().regex(new RegExp(`^${prefix}_[0-7][0-9a-hjkmnp-tv-z]{25}$`));
+export const workspaceId = id("wsp");
+export const itemId = id("wrk");
+export const actor = z.object({ type: z.string(), id: z.string().optional() });
+const access = z.enum(["invite_only","members"]);
+export type Access = z.infer<typeof access>;
+export const memberId = id("mem");
+export const membership = z.object({
+  id: workspaceId, name: z.string(), role: z.string(), owner: actor, state: z.string(), entered: z.boolean(),
+});
+export const directory = z.object({
+  partial: z.boolean().optional(),
+  // Workspace IDs are time-ordered ULIDs. Entry is a flag, not a timestamp.
+  workspaces: membership.array().transform((rows) => rows.sort((a, b) =>
+    Number(b.state === "active") - Number(a.state === "active") ||
+    Number(b.entered) - Number(a.entered) ||
+    (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))),
+  can_create_for: z.array(z.object({ id: z.string(), name: z.string() })),
+  organizations: z.record(z.string(), z.string()),
+});
+export const counter = z.string().regex(/^(0|[1-9]\d{0,19})$/);
+const limits = z.object({ period: counter.nullish(), goal: counter.nullish() }).optional();
+export const sharingIssue = z.object({
+  organization_id: z.string().optional(), belongs_to: z.string().nullish(),
+  agent_id: z.string(), name: z.string(), reason: z.string(), generation: z.number().int().positive(),
+});
+export type SharingIssue = z.infer<typeof sharingIssue>;
+export const workspace = z.object({
+  coordinator: id("agt").nullish(),
+  sharing_issues: sharingIssue.array().optional(),
+  stopped: z.object({ at: z.string(), reason: z.string() }).nullish(),
+  limits,
+  computer_runtimes: id("rtm").array().optional(),
+  nyxid_runtime: id("rtm").nullish(), spend_unit: z.string().nullish(),
+  id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.or(z.literal("unknown")).nullish(),
+  created_at: z.iso.datetime({ offset: true }).nullish(),
+});
+export const localWait = z.object({
+  work: z.enum(["start", "question"]), organization: z.string().nullish(),
+  funding: z.enum(["add_credits", "wallet_suspended", "payment_review", "billing_setup"]).optional(),
+  reason: z.enum(["busy", "owner_limit", "hour", "day", "root", "organization_credit", "needs_confirmation", "organization_wait", "provider_retry", "approval", "review"]),
+  resumes_at: z.iso.datetime({ offset: true }).optional(),
+  limit: z.number().int().positive().optional(),
+}).optional();
+export type LocalWait = NonNullable<z.infer<typeof localWait>>;
+export const agent = z.object({
+  leadership: z.union([
+    z.object({ status: z.enum(["ready", "owner", "administrator", "unavailable"]) }),
+    z.object({ status: z.literal("grant"), review: z.string().min(1), restricted_chat: z.boolean().optional() }),
+  ]).optional(),
+  revision: z.number().int().positive().optional(),
+  switched_off: z.object({ reason: z.string() }).nullish(),
+  local_wait: localWait,
+  last_seen_at: z.string().nullish(),
+  may_start: z.object({ allowed: z.boolean(), obstacles: z.array(z.string()) }).optional(),
+  id: id("agt"), name: z.string(), description: z.string().optional(), runtime_id: id("rtm"), owner: actor,
+  model: z.string().optional(), skills: z.array(z.object({ name: z.string() })).optional(),
+  state: z.string(), enabled: z.boolean(), access: z.string().optional(),
+});
+export const member = z.object({
+  id: memberId, display_name: z.string(), active: z.boolean().optional(),
+});
+const party = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("member"), id: memberId }),
+  z.object({ type: z.literal("agent"), id: id("agt") }),
+]);
+export const department = z.object({
+  limits,
+  id: id("dep"), name: z.string(), description: z.string(), revision: z.number().int().positive(),
+  leader: party.or(z.object({ type: z.literal("unknown") })).nullish(), members: z.array(party), routing: z.enum(["leader", "open", "unknown"]),
+  state: z.string(),
+});
+export type Department = z.infer<typeof department>;
+type DepartmentFields = {
+  name: string;
+  description: string;
+  leader: string;
+  members: string[];
+  routing: "leader" | "open";
+};
+export const connection = z.object({ computer: z.boolean().optional(), runtime_id: id("rtm"), delivery_state: z.string(), scopes: z.array(z.string()).default([]) });
+const result = z.object({ summary: z.string(), values: z.record(z.string(), z.unknown()).optional() }).nullish();
+const expectedValue = z.object({
+  name: z.string(), type: z.string(), required: z.boolean().optional(),
+  choices: z.array(z.string()).optional(), description: z.string().optional(),
+});
+const failure = z.object({ code: z.string().optional(), message: z.string() }).nullish();
+export const workItem = z.object({
+  local_wait: localWait,
+  limits,
+  id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
+  assignee: actor.nullish(), result, failure,
+  expected_values: z.array(expectedValue).optional(),
+  unknown_review: z.boolean().optional(),
+  originator: memberId.optional(), leader: actor.nullish(),
+  root_id: itemId.nullish(), department_id: id("dep").nullish(), parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),
+  acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
+  holds: z.array(z.string()), resume_run: id("run").nullish(),
+  waiting_for: z.object({ type: z.string(), reason: z.string().nullish(), until: z.string().nullish() }).nullish(),
+});
+export const run = z.object({
+  id: id("run"), state: z.string(), holder: actor, started_at: z.string(), model: z.string().optional(),
+  progress: z.object({ message: z.string(), percent: z.number().nullish() }).nullish(),
+  note: z.string().nullish(), result, failure,
+});
+export const message = z.object({ id: id("gdn"), from: actor, recipient: party.nullish(), to: id("agt").nullish(), text: z.string(), created_at: z.string() });
+export const comment = z.object({ id: id("cmt"), author: actor, text: z.string(), created_at: z.string() });
+export const question = z.object({
+  local_wait: localWait,
+  id: id("ask"), from: actor, to: actor, state: z.string(), pass_reason: z.string().nullish(), escalated_from: actor.nullish(),
+  body: z.object({
+    kind: z.string(), text: z.string().optional(), choices: z.array(z.string()).optional(),
+    options: z.array(z.string()).optional(), unclaimed: z.boolean().optional(),
+    detail: z.string().nullish(), reason: z.string().optional(), declined_reason: z.string().nullish(),
+  }),
+  answer: z.object({
+    text: z.string().optional(), verdict: z.string().optional(), feedback: z.string().optional(),
+    assignee: actor.nullish(), choice: z.string().optional(), note: z.string().optional(),
+  }).nullish(),
+});
+export const invitationRole = z.enum(["viewer", "member", "admin"]);
+export const invitation = z.object({ id: id("inv"), role: invitationRole, expires_at: z.string() });
+export const invitationPreview = z.object({
+  workspace_name: z.string(), role: invitationRole, expires_at: z.string(), current_role: z.string().nullish(),
+});
+export const createdInvitation = z.object({ invitation, token: z.string().regex(/^[a-zA-Z0-9_-]{43}$/) });
+export type InviteRole = z.infer<typeof invitationRole>;
+export type Decision = "accept" | "cancel" | "continue" | "reassign";
+export const position = z.string().regex(/^\d{19}$/);
+export function page<T>(row: z.ZodType<T>) {
+  return z.object({
+    items: z.array(row).max(30), next_cursor: z.string().max(512).nullish(), as_of: position.nullish(),
+  });
+}
+
+export type Actor = z.infer<typeof actor>;
+export type Membership = z.infer<typeof membership>;
+export type Agent = z.infer<typeof agent>;
+export type Item = z.infer<typeof workItem>;
+export type Question = z.infer<typeof question>;
+const scheduleFields = {
+  name: z.string(), title: z.string(), goal: z.string(), cron: z.string(), time_zone: z.string(),
+  assignee: actor.nullish(), department_id: id("dep").nullish(), missed: z.string(), overlap: z.string(),
+};
+export const recurring = z.object({
+  ...scheduleFields, id: id("trg"), revision: z.number().int().positive(), enabled: z.boolean(), originator: memberId,
+  switched_off: z.object({ reason: z.string(), by: actor.nullish(), at: z.string() }).nullish(),
+  last_fired_at: z.string().nullish(), next_fire_at: z.string().nullish(),
+  last: z.object({ id: itemId, key: z.string(), status: z.string(), summary: z.string().nullish() }).optional(),
+});
+export type Recurring = z.infer<typeof recurring>;
+const recurringOp = z.enum(["create", "edit", "pause", "resume", "delete"]);
+export type RecurringOp = z.infer<typeof recurringOp>;
+export const recurringReview = z.object({
+  review: z.string().min(1), expires_at: z.string(),
+  change: z.object({
+    ...scheduleFields, workspace: workspaceId, workspace_name: z.string(), member: memberId,
+    action: recurringOp, target_name: z.string().optional(), department_name: z.string().optional(),
+    agent_owner: actor.optional(), owner_type: z.string(),
+  }),
+});
+type RecurringCommand = {
+  action: RecurringOp; id?: string; revision?: number; title?: string; name?: string; goal?: string;
+  assignee?: string; expected_lead?: string; cron?: string; time_zone?: string; missed?: string; overlap?: string;
+};
+export type Action =
+  | { kind: "recurring"; command: RecurringCommand }
+  | { kind: "recurring"; proposal: string; review: string }
+  | { kind: "switch_agent"; agent: string; revision: number; enabled: boolean }
+  | { kind: "add_computer"; name: string }
+  | { kind: "add_computer"; proposal: string }
+  | { kind: "add_computer"; heca_key: string; proposal?: string }
+  | { kind: "leave"; proposal?: string; review: string; new_owner?: string }
+  | { kind: "new_workspace"; name: string; key_prefix: string; organization?: string; access?: Access }
+  | { kind: "grant_creation"; agent: string; grant: string; department?: string }
+  | { kind: "create_department"; grant?: string; fields: DepartmentFields }
+  | { kind: "edit_department"; grant?: string; department: string; revision: number; fields: Partial<DepartmentFields> }
+  | { kind: "archive_department"; department: string; revision: number }
+  | { kind: "settings"; name: string; revision: number; access?: Access;
+      coordinator?: { action: "remove" } | { action: "appoint"; agent: string; reads_all: true; grant?: string } }
+  | { kind: "create"; title: string; goal: string; assignee?: string }
+  | { kind: "comment"; item: string; text: string }
+  | { kind: "connect_nyxid" }
+  | { kind: "start"; item: string }
+  | { kind: "assign"; item: string; assignee: string }
+  | { kind: "route"; ask: string; assignee: string }
+  | { kind: "decide"; ask: string; choice: Decision; assignee?: string }
+  | { kind: "resume"; item: string; run: string }
+  | { kind: "cancel"; item: string; reason: string }
+  | { kind: "answer"; ask: string; text: string }
+  | { kind: "review"; ask: string; approve: boolean; feedback: string };

@@ -349,7 +349,7 @@ pub(crate) async fn create_my_oauth_client_with_id(
     let allowed_scopes = body
         .allowed_scopes
         .as_deref()
-        .map(oauth_client_service::validate_allowed_scopes_list)
+        .map(oauth_client_service::validate_developer_scopes)
         .transpose()?
         .unwrap_or_else(|| oauth_client_service::DEFAULT_ALLOWED_SCOPES.to_string());
 
@@ -521,7 +521,7 @@ pub async fn update_my_oauth_client(
     let validated_allowed_scopes = body
         .allowed_scopes
         .as_deref()
-        .map(oauth_client_service::validate_allowed_scopes_list)
+        .map(oauth_client_service::validate_developer_scopes)
         .transpose()?;
     require_platform_admin_for_broker_capability(
         &state,
@@ -1783,6 +1783,11 @@ mod tests {
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: true,
             first_party_management: false,
+            organization_directory_enabled: false,
+            identity_event_url: None,
+            identity_event_secret_encrypted: None,
+            identity_event_generation: None,
+            org_ids: Vec::new(),
             revocation_webhook_url: Some("https://ex.com/revoke".to_string()),
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,
@@ -1825,6 +1830,11 @@ mod tests {
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: false,
             first_party_management: false,
+            organization_directory_enabled: false,
+            identity_event_url: None,
+            identity_event_secret_encrypted: None,
+            identity_event_generation: None,
+            org_ids: Vec::new(),
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,

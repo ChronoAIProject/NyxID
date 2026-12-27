@@ -1,0 +1,1024 @@
+import { workspaceLimit } from "@/lib/assistant/workspace-limit";
+import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
+import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
+import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
+import { WorkspaceStop } from "@/components/assistant/workspace-stop";
+import { offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
+import { CreationNotice, CreationRepair } from "@/components/assistant/workspace-leadership";
+import { AddComputer, ComputerStatus, ConnectComputer } from "@/components/assistant/workspace-computer";
+import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
+import { lazy, Suspense, useState, type ReactNode } from "react";
+import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
+import { DepartmentRouting, Departments, DirectoryStatus } from "@/components/assistant/workspace-departments";
+import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker, WorkspaceSharingIssues } from "@/components/assistant/workspace-agents";
+import { toast } from "sonner";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
+import { History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
+import { RecurringWork, RecurringReview } from "@/components/assistant/workspace-recurring";
+import { AgentSwitch } from "@/components/assistant/workspace-switch";
+import { LeaveWorkspace } from "@/components/assistant/workspace-leave";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Textarea } from "@/components/ui/textarea";
+import { useAppForm } from "@/components/ui/form";
+import { useFeature } from "@/hooks/use-feature-flag";
+import {
+  useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceStream,
+  type Board, type Session, type WorkspacePages as Pages,
+} from "@/hooks/use-assistant-workspaces";
+import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
+import { ApiError } from "@/lib/api-error";
+import { translateErrorMessage } from "@/lib/error-messages";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { getFormattingLocale } from "@/lib/formatting-locale";
+import { useAuthStore } from "@/stores/auth-store";
+import * as schema from "@/schemas/assistant_workspaces";
+import type { Access, Action, Actor, Agent, Decision, Department, Item, Membership, Question } from "@/schemas/assistant_workspaces";
+
+const Activity = lazy(() => import("@/components/assistant/workspace-activity"));
+const WorkspaceMap = lazy(() => import("@/components/assistant/workspace-map"));
+const route = "/assistant/workspaces";
+
+function BoardSwitch({ workspace, map = false, activity = false }: { workspace: string; map?: boolean; activity?: boolean }) {
+  const style = (active: boolean) => `flex items-center gap-1.5 rounded-full px-3 py-1.5 type-secondary-emphasis focus-visible:outline-2 focus-visible:outline-violet-deep ${active ? "bg-lilac-soft text-violet-deep" : "text-muted-foreground hover:bg-overlay"}`;
+  return <nav aria-label={translateUi("Workspace view")} className="flex shrink-0 gap-1 rounded-full border border-hairline p-1">
+    <Link className={style(!map && !activity)} to={route} search={{ workspace }} aria-current={!map && !activity ? "page" : undefined}>
+      <List className="size-4" />{translateUi("List")}
+    </Link>
+    <Link className={style(map)} to={route} search={{ workspace, map: "team" }} aria-current={map ? "page" : undefined}>
+      <Network className="size-4" />{translateUi("Map")}
+    </Link>
+    <Link className={style(activity)} to={route} search={{ workspace, activity: 1 }} aria-current={activity ? "page" : undefined}>
+      <History className="size-4" />{translateUi("Activity")}
+    </Link>
+  </nav>;
+}
+const secondary = "type-secondary text-text-tertiary";
+const heading = "type-compact-page-title sm:type-page-title tracking-tight";
+const prose = "whitespace-pre-wrap [overflow-wrap:anywhere] type-body";
+const row = "flex min-w-0 items-center gap-3 border-b border-hairline py-3.5";
+
+function ModelLabel({ model }: { model?: string }) {
+  if (!model) return null;
+  return <p className="type-secondary text-text-secondary [overflow-wrap:anywhere]">
+    {translateUi("Model")} · <bdi>{model === "Default model" ? translateUi("Default model") : model}</bdi>
+  </p>;
+}
+
+function PublicDetails({ agent }: { agent: Agent }) {
+  return <div className="type-secondary text-text-secondary [overflow-wrap:anywhere]">
+    {agent.description && <p className="whitespace-pre-wrap">{agent.description}</p>}
+    <ModelLabel model={agent.model} />
+    <Capacity wait={agent.local_wait} />
+    {!!agent.skills?.length && <p>{translateUi("Skills")} · <bdi>{agent.skills.map(s => s.name).join(" · ")}</bdi></p>}
+  </div>;
+}
+
+const finished = ["completed", "failed", "canceled", "rejected"];
+
+/** Each status once. What is still open comes before everything that is finished. */
+function sections(statuses: string[]): string[] {
+  return Array.from(new Set(statuses)).sort((a, b) => Number(finished.includes(a)) - Number(finished.includes(b)));
+}
+
+function label(code: string): string {
+  const labels: Record<string, string> = {
+    owner: translateUi("Owner"), admin: translateUi("Admin"), member: translateUi("Member"), viewer: translateUi("Viewer"),
+    backlog: translateUi("Backlog"), queued: translateUi("Queued"), working: translateUi("In progress"),
+    waiting: translateUi("Waiting"), in_review: translateUi("In review"), completed: translateUi("Completed"),
+    failed: translateUi("Failed"), canceled: translateUi("Canceled"), rejected: translateUi("Rejected"),
+    asks: translateUi("Waiting for answers"), children: translateUi("Waiting for plan parts"),
+    authorization: translateUi("Waiting for authorization"), time: translateUi("Scheduled"), decision: translateUi("Decision needed"),
+    blocked: translateUi("Blocked"), not_before: translateUi("Scheduled"), unrouted: translateUi("Needs an assignee"),
+    capacity: translateUi("Waiting for capacity"), limit: translateUi("Limit reached"),
+    healthy: translateUi("Connected"), retrying: translateUi("Reconnecting"), suspended: translateUi("Suspended"),
+    stopped: translateUi("Workspace stopped"), active: translateUi("Active"), paused: translateUi("Paused"), archived: translateUi("Archived"),
+    submitted: translateUi("Submitted"), handed_off: translateUi("Handed off"), released: translateUi("Released"),
+    expired: translateUi("Expired"), revoked: translateUi("Revoked"), open: translateUi("Open"),
+    answered: translateUi("Answered"), approve: translateUi("Accepted"), request_changes: translateUi("Changes requested"),
+    review: translateUi("Review the result"), routing: translateUi("Assignment needed"),
+    runtime: translateUi("Runtime"), trigger: translateUi("Trigger"),
+    accept: translateUi("Accepted"), cancel: translateUi("Canceled"), continue: translateUi("Continue"), reassign: translateUi("Reassign"),
+    agent: translateUi("Agent"), department: translateUi("Department"), system: translateUi("System"), unknown: translateUi("Unknown"),
+  };
+  return Object.hasOwn(labels, code) ? labels[code]! : code.replaceAll("_", " ");
+}
+
+function problem(error: unknown, command?: Command | "new_workspace") {
+  if (error instanceof ApiError) {
+    const limit = workspaceLimit(error.errorResponse.error);
+    if (limit) return limit;
+    switch (error.errorResponse.error) {
+      case "already_answered": return translateUi("Someone already answered this question or the work closed.");
+      case "open_children": return translateUi("Finish the open plan parts first.");
+      case "workspace_stopped": return translateUi("This workspace is stopped by a platform administrator.");
+      case "invalid_state": return command === "start" ? translateUi("This workspace can’t start this item in its current state.") : translateUi("This action is unavailable at the current stage of work.");
+      case "already_exists": return command === "new_workspace"
+        ? translateUi("You already have a workspace with this prefix. Choose another one.")
+        : translateUi("This workspace already exists.");
+      case "idempotency_in_flight": return translateUi("This request is still in progress.");
+      case "idempotency_conflict": return translateUi("The earlier request had different details. Review the work and try again.");
+      case "partial": return translateUi("Some workspaces may be missing. Try again later.");
+      case "limit_reached": return translateUi("This workspace has reached a limit.");
+      case "not_independent": return translateUi("Someone who didn’t work on this item must review it.");
+      case "person_required": return translateUi("Sign in again to continue.");
+    }
+  }
+  switch (error instanceof ApiError ? error.status : 0) {
+    case 400: return translateUi("Check the details and try again.");
+    case 401: return translateUi("Sign in again to continue.");
+    case 403:
+      if (command === "cancel") return translateUi("Only the person who requested the work, a lead or an administrator can cancel it.");
+      if (command && ["answer", "accept", "revise", "route", "decide"].includes(command)) return translateUi("Only the person asked can respond.");
+      return translateUi("You don’t have access to this workspace or action.");
+    case 404: return translateUi("This workspace or work item could not be found.");
+    case 409: return translateUi("This action conflicts with the current state of the work.");
+    case 412: return translateUi("The work changed. Review the latest version before trying again.");
+    case 429: return translateUi("Too many requests. Wait a moment and try again.");
+    default: return translateUi("Workspaces cannot be reached right now");
+  }
+}
+
+type Load = { isPending: boolean; isError: boolean; error: unknown; refetch: () => Promise<unknown> };
+function Feedback({ query }: { query: Load }) {
+  if (query.isPending) return <p role="status" className={secondary}>{translateUi("Loading…")}</p>;
+  if (!query.isError) return null;
+  return <div role="alert" className="flex flex-wrap items-center gap-2 type-secondary">
+    {problem(query.error)}
+    <Button size="sm" onClick={() => void query.refetch()}>{translateUi("Retry")}</Button>
+  </div>;
+}
+
+function More({ query }: { query: Pages }) {
+  return query.hasNextPage ? (
+    <Button type="button" size="sm" className="mt-3" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>
+      {translateUi("Load more")}
+    </Button>
+  ) : null;
+}
+
+function ownerLabel(owner: Actor) {
+  return owner.type === "organization" ? translateUi("Organization") : translateUi("Personal");
+}
+
+function date(raw: string) {
+  const value = new Date(raw);
+  return Number.isNaN(value.getTime()) ? "" : value.toLocaleString(getFormattingLocale(), { dateStyle: "medium", timeStyle: "short" });
+}
+
+function Back({ workspace, children }: { workspace?: string; children: ReactNode }) {
+  return <Link to={route} search={workspace ? { workspace } : {}} className="inline-flex max-w-full items-center gap-2 type-action-link text-text-tertiary hover:text-foreground">
+    <ArrowLeft className="size-4 shrink-0" /><span className="truncate">{children}</span>
+  </Link>;
+}
+
+export function WorkspacesPage() {
+  useUiTranslation();
+  const user = useAuthStore((s) => s.user?.id);
+  const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
+  const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
+  const { workspace, item, recurring } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  if (!user || !enabled) return <p role="status" className={secondary}>{translateUi("Workspaces are not enabled for this account.")}</p>;
+  const session = { user, revision: getAssistantIdentityRevision() };
+  if ((workspace !== undefined && !schema.workspaceId.safeParse(workspace).success) ||
+      (item !== undefined && (!workspace || !schema.itemId.safeParse(item).success))) {
+    return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("This workspace or work item could not be found.")}</p></>;
+  }
+  if (recurring !== undefined) {
+    if (!workspace || item || !/^recurring-[a-f0-9-]{36}$/.test(recurring)) {
+      return <p role="alert">{translateUi("This workspace or work item could not be found.")}</p>;
+    }
+    return <RecurringReview key={JSON.stringify([session, workspace, recurring])}
+      board={{ ...session, workspace }} proposal={recurring} />;
+  }
+  return <div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
+    {setup && <PendingSetups key={JSON.stringify([user,session.revision,workspace])} owner={user} revision={session.revision} workspace={workspace} />}
+    {workspace ? <Workspace key={JSON.stringify([user,session.revision,workspace])} board={{ ...session, workspace }} item={item} /> : <Directory key={JSON.stringify(session)} session={session} />}
+  </div>;
+}
+
+function useReturnLink(user: string | undefined, revision: number, client_id?: string, return_to?: string) {
+  const link = useShareReturn({ user: user ?? "", revision }, client_id, return_to);
+  return link.isSuccess && link.isFetchedAfterMount && link.data && <div className="border-t border-hairline py-3">
+    <a href={link.data.href} rel="noreferrer" referrerPolicy="no-referrer"
+      className="inline-flex max-w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-sm focus-visible:outline-2 focus-visible:outline-violet-deep">
+      <span className="flex min-w-0 items-center gap-1.5 type-action-link text-violet-deep">
+        <ArrowLeft className="size-4 shrink-0" aria-hidden />
+        <bdi className="line-clamp-2">{translateUi("Back to {{name}}", { name: link.data.name })}</bdi>
+      </span>
+      <bdi dir="ltr" className="min-w-0 type-secondary text-text-secondary">{link.data.host}</bdi>
+    </a>
+  </div>;
+}
+
+const AgentSettings = lazy(() => import("@/components/assistant/workspace-agent-settings"));
+
+export function WorkspaceAgentPage() {
+  useUiTranslation();
+  const { agent, tab = "overview", client_id, return_to } = useSearch({ from: "/assistantLayout/assistant/workspaces/agent" });
+  const user = useAuthStore((s) => s.user?.id);
+  const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const revision = getAssistantIdentityRevision();
+  const returnLink = useReturnLink(user, revision, client_id, return_to);
+  if (!user) return null;
+  return <div className="mx-auto w-full max-w-xl space-y-5 [overflow-wrap:anywhere]">
+    <h1 className={heading}>{translateUi("Agent details")}</h1>
+    {engine && agent && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(agent) && (tab === "overview" || tab === "skills")
+      ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
+          <AgentSettings key={JSON.stringify([user, revision, agent, tab])} owner={user} id={agent} tab={tab} />
+        </Suspense>
+      : <p role="alert">{translateUi("This agent is not available to you.")}</p>}
+    {returnLink}
+  </div>;
+}
+
+export function WorkspaceSharePage() {
+  useUiTranslation();
+  const { workspace, client_id, return_to } = useSearch({ from: "/assistantLayout/assistant/workspaces/share" });
+  const user = useAuthStore((s) => s.user?.id);
+  const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
+  const sharing = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
+  const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const cma = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_CMA_AGENTS);
+  const revision = getAssistantIdentityRevision();
+  const returnLink = useReturnLink(user, revision, client_id, return_to);
+  if (!user) return null;
+  const message = !workspace || !schema.workspaceId.safeParse(workspace).success
+    ? translateUi("This link needs a valid workspace ID.")
+    : !enabled || (!cma && (!sharing || !engine))
+      ? translateUi("Agent sharing isn’t enabled for your account. Ask a NyxID administrator to enable it.")
+      : null;
+  return <div className="mx-auto w-full max-w-xl space-y-5 [overflow-wrap:anywhere]">
+    {enabled && <Back>{translateUi("Workspaces")}</Back>}
+    <h1 className={heading}>{translateUi("Workspace sharing")}</h1>
+    {message || !workspace ? <><p role="alert">{message}</p>{returnLink}</>
+      : <ShareWorkspace key={JSON.stringify([user, revision, workspace])}
+          board={{ user, revision, workspace }} local={sharing && engine} returnLink={returnLink} />}
+  </div>;
+}
+
+function ShareWorkspace({ board, local, returnLink }: { board: Board; local: boolean; returnLink: ReactNode }) {
+  // Recheck each step on entry, even if the board is still cached.
+  const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory, { staleTime: 0 });
+  const place = directory.data?.workspaces.find((p) => p.id === board.workspace);
+  const manage = place?.role === "admin" || place?.role === "owner";
+  const allowed = directory.isSuccess && directory.isFetchedAfterMount && place?.state === "active" && (manage || place.role === "member");
+  // Enter an open organization workspace as the person before checking its connections.
+  const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace, { enabled: allowed, staleTime: 0 });
+  const entered = allowed && info.isSuccess && info.isFetchedAfterMount && info.data.id === board.workspace && info.data.state === "active";
+  const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection, { enabled: entered && local, staleTime: 0 });
+  const connect = useWorkspaceChange(board);
+  const current = !allowed ? directory : !entered || !local ? info : connections;
+  if (!current.isFetchedAfterMount) return <><p role="status">{translateUi("Loading…")}</p>{returnLink}</>;
+  if (current.isError && !(current.error instanceof ApiError && [403, 404].includes(current.error.status))) {
+    return <><Feedback query={current} />{returnLink}</>;
+  }
+  if (!allowed || !entered || (local && !connections.isSuccess)) {
+    return <><p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p>{returnLink}</>;
+  }
+  return <>
+    <h2 className="type-section-heading">{info.data.name}</h2>
+    <WorkspaceStop stopped={info.data.stopped} />
+    {local ? <WorkspaceShareActions board={board} workspace={info.data} places={directory.data.workspaces}
+      connections={connections.rows} complete={!connections.hasNextPage} manage={manage} connect={connect}
+      more={<More query={connections} />} returnLink={returnLink} />
+      : <><WorkspaceCmaAgents board={board} name={info.data.name} stopped={!!info.data.stopped} />{returnLink}</>}
+  </>;
+}
+
+function Directory({ session }: { session: Session }) {
+  const places = useWorkspaceRead({ ...session, view: "mine" }, schema.directory);
+  const active = places.data?.workspaces.filter((p) => p.state !== "archived") ?? [];
+  const archived = places.data?.workspaces.filter((p) => p.state === "archived") ?? [];
+  return <>
+    <header>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className={heading}>{translateUi("Workspaces")}</h1>
+        {places.isSuccess && <WorkspaceForm session={session} organizations={places.data.can_create_for} />}
+      </div>
+      <p className={`mt-2 ${secondary}`}>{translateUi("Follow work, answer questions and review results with your agents.")}</p>
+    </header>
+    <InvitationLanding session={session} />
+    <Feedback query={places} />
+    {places.data?.partial && <p className={secondary}>{translateUi("Some workspaces may be missing. Try again later.")}</p>}
+    {places.isSuccess && (places.data.workspaces.length || places.data.partial ? <>
+      {!!active.length && <WorkspaceList places={active} organizations={places.data.organizations} />}
+      {!!archived.length && <details className="border-t border-hairline">
+        <summary className="cursor-pointer py-3 type-section-heading">{translateUi("Archived")} ({archived.length})</summary>
+        <WorkspaceList places={archived} organizations={places.data.organizations} />
+      </details>}
+    </> : <div className="py-16 text-center">
+      <Layers3 className="mx-auto mb-3 size-7 text-text-tertiary" />
+      <h2 className="type-section-heading">{translateUi("No workspaces yet")}</h2>
+      <p className={secondary}>{translateUi("Workspaces you join will appear here.")}</p>
+    </div>)}
+  </>;
+}
+
+function WorkspaceList({ places, organizations }: { places: Membership[]; organizations: Record<string, string> }) {
+  const [limit, setLimit] = useState(30);
+  return <div>
+    {places.slice(0, limit).map((place) => {
+      const Icon = place.owner.type === "organization" ? Building2 : UserRound;
+      return <Link key={place.id} to={route} search={{ workspace: place.id }} className={`${row} group hover:bg-overlay`}>
+        <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-overlay text-primary-text"><Icon className="size-5" /></span>
+        <span className="min-w-0 flex-1"><span className="block type-card-title">{place.name}</span>
+          <span className={secondary}>{ownerLabel(place.owner)}
+            {place.owner.id && organizations[place.owner.id] && ` · ${organizations[place.owner.id]}`}
+            {!place.entered && ` · ${translateUi("Open to members")}`}{place.state !== "active" && ` · ${label(place.state)}`}</span></span>
+        <span className="type-secondary">{label(place.role)}</span><ChevronRight className="size-4 shrink-0 text-text-tertiary group-hover:text-foreground" />
+      </Link>;
+    })}
+    {limit < places.length && <Button className="mt-4" onClick={() => setLimit(limit + 30)}>{translateUi("Load more")}</Button>}
+  </div>;
+}
+
+function Workspace({ board, item }: { board: Board; item?: string }) {
+  const { map, tree, activity } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
+  const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
+  const work = useWorkspacePages({ ...board, view: "work" }, schema.workItem);
+  if (!info.isSuccess || (!work.isSuccess && !((map || activity) && work.isFetchNextPageError))) return <>
+    <Back>{translateUi("Workspaces")}</Back><Feedback query={info} /><Feedback query={work} />
+  </>;
+  const role = directory.isSuccess ? directory.data.workspaces.find((place) => place.id === board.workspace)?.role : undefined;
+  return <>
+    <Feedback query={directory} />
+    <CapacityVisible value={!info.data.stopped && info.data.state === "active"}>
+    {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
+      <WorkspaceMap organization={directory.data?.organizations[info.data.owner.id ?? ""]} board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
+        work={work} workspace={info.data} role={role} label={label} problem={problem}
+        header={<><div className="min-w-0 flex-1"><div className={secondary}>{ownerLabel(info.data.owner)}{role && ` · ${label(role)}`}{info.data.state !== "active" && ` · ${label(info.data.state)}`}</div>
+          <h1 className={heading}>{info.data.name}</h1></div><BoardSwitch workspace={board.workspace} map /></>}
+        back={<Back>{translateUi("Workspaces")}</Back>} />
+    </Suspense> : <BoardView board={board} item={item} work={work} initial={work.data?.pages[0]?.as_of}
+      workspace={info.data} role={role} activity={!!activity} organization={directory.data?.organizations[info.data.owner.id ?? ""]} places={directory.data?.workspaces ?? []} />}
+    </CapacityVisible>
+  </>;
+}
+
+type Names = (actor?: Actor | null) => string;
+type WorkspaceInfo = ReturnType<typeof schema.workspace.parse>;
+function BoardView({ board, work, item, initial, workspace, role, places, activity, organization }: {
+  board: Board; work: Pages & { rows: Item[] }; item?: string; initial?: string | null;
+  workspace: WorkspaceInfo; role?: string; places: Membership[]; activity: boolean; organization?: string;
+}) {
+  const { name, owner } = workspace;
+  const manage = role === "admin" || role === "owner";
+  const participant = (manage || role === "member") && workspace.state === "active";
+  const writable = participant && !workspace.stopped;
+  const computers = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP) && writable ? workspace.computer_runtimes : undefined;
+  const live = useWorkspaceStream(board, initial);
+  const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
+  // Keep the full directory for names and sharing. Only assignment options
+  // use the service's decision for this person and the exact work item.
+  const agents = useWorkspacePages({ ...board, view: "agents",
+    filters: writable && !activity ? { may_start_for: item ?? "new" } : undefined }, schema.agent, { staleTime: 0 });
+  const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
+  const departments = useWorkspacePages({ ...board, view: "departments" }, schema.department);
+  const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection);
+  const connect = useWorkspaceChange(board);
+  const noAgents = agents.isSuccess && !agents.hasNextPage && !agents.rows.length;
+  const empty = noAgents && !work.rows.length && !work.hasNextPage;
+  const [shareFrom, setShareFrom] = useState<HTMLButtonElement | null>(null);
+  const setup = (emptyPicker: boolean) => participant && <PersonalWorkspaceAgents board={board} onShare={setShareFrom} workspace={workspace}
+    manage={manage} connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage}
+    connect={connect} empty={noAgents || emptyPicker} />;
+  const labels = workspaceLabels(agents.rows, members.rows, identity.data, organization);
+  const names = new Map([...labels.names, ...labels.people]);
+  const who: Names = (actor) => {
+    if (!actor) return translateUi("Unassigned");
+    if (actor.type === "department") {
+      const department = departments.rows.find((d) => d.id === actor.id);
+      if (department) return translateUi("Department · {{name}}", { name: department.name });
+    }
+    const found = names.get(actor.id ?? "");
+    if (!found && actor.type === "member") return translateUi("A person");
+    return found || [label(actor.type), actor.id?.slice(-6)].filter(Boolean).join(" · ");
+  };
+  const picker: Picker = {
+    agents, departments, who, labels, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
+    computers: new Set([...(workspace.computer_runtimes ?? []), ...connections.rows.filter(c => c.computer).map(c => c.runtime_id)]),
+    member: identity.isSuccess ? identity.data : null,
+  };
+  if (live === "refused") return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p></>;
+  return <>
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      {item ? <Back workspace={board.workspace}>{name}</Back> : <Back>{translateUi("Workspaces")}</Back>}
+      <span role="status" className={`flex items-center gap-2 ${secondary}`}>
+        <span className={`size-1.5 rounded-full ${live === "live" ? "bg-success" : "bg-warning"}`} />
+        {live === "limited" ? translateUi("Live update limit reached. Refreshing every 30 seconds.") :
+          live === "live" ? translateUi("Live") : live === "connecting" ? translateUi("Connecting…") : translateUi("Reconnecting")}
+      </span>
+    </div>
+    <WorkspaceStop stopped={workspace.stopped} />
+    <WorkspaceSharingIssues board={board} workspace={workspace} role={role} places={places} />
+    {identity.isError && <Feedback query={identity} />}
+    {participant && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
+      opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
+    {item ? <Detail key={item} board={board} id={item} picker={picker} writable={writable} /> : <>
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0"><div className={secondary}>{(activity && organization) || ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
+        <div className="flex flex-wrap items-center gap-2">
+          <BoardSwitch workspace={board.workspace} activity={activity} />
+          {!activity && <>
+          {manage && <WorkspaceForm session={board} workspace={workspace} picker={picker}>
+            <section className="border-t border-hairline pb-4 pt-4 [overflow-wrap:anywhere] md:pb-0">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="type-section-heading">{translateUi("People with access")}</h3>
+                {participant && <InvitationManager board={board} owner={role === "owner"} stopped={!!workspace.stopped} />}
+              </div>
+              <Feedback query={members} />
+              {members.rows.some((m) => m.active === undefined) && <p className={secondary}>{translateUi("Some entries couldn’t be loaded.")}</p>}
+              {members.rows.filter((m) => m.active).map((person) => <div key={person.id} className={row}>
+                <UserRound className="size-4 shrink-0 text-text-tertiary" />{person.display_name}
+              </div>)}
+              <More query={members} />
+            </section>
+          </WorkspaceForm>}
+          {picker.member && <LeaveWorkspace board={board} />}
+          {writable && <Change board={board} kind="create" picker={picker} />}
+          </>}
+        </div>
+      </header>
+      {activity ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
+        <Activity board={board} workspace={workspace} organization={organization} work={work} agents={agents}
+          members={members} departments={departments} me={picker.member} problem={problem} />
+      </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
+        <div className="min-w-0 space-y-6">
+          <RecurringWork board={board} agents={agents} departments={departments} who={who} label={label}
+            coordinator={workspace.coordinator} member={picker.member} manage={manage} participant={participant} writable={writable} />
+          {work.rows.length === 0 && <p className={secondary}>{translateUi("No work items yet.")}</p>}
+          {empty && setup(false)}
+          {noAgents && !workspace.sharing_issues?.length && !workspace.stopped && role === "viewer" && workspace.state === "active" && <p className={secondary}>
+            {translateUi("Ask a workspace administrator about adding agents.")}
+          </p>}
+          {sections(work.rows.map((w) => w.status)).map((status) => {
+            const rows = work.rows.filter((w) => w.status === status);
+            const Icon = status === "completed" ? CheckCircle2 : status === "working" ? CircleDot : status === "waiting" ? Clock3 : status === "queued" ? CircleDashed : Circle;
+            return <section key={status}>
+              <h2 className="flex items-center gap-2 type-section-heading">
+                <Icon className="size-4 text-primary-text" />{label(status)}<span className={secondary}>{rows.length}</span>
+              </h2>
+              {rows.map((entry) => <ItemLink key={entry.id} item={entry} board={board} picker={picker} />)}
+            </section>;
+          })}
+          <More query={work} />
+        </div>
+        <aside className="min-w-0 lg:border-l lg:border-hairline lg:pl-6">
+          <Departments board={board} editable={writable && manage} departments={departments}
+            agents={agents} who={who} owners={labels.lines} />
+          <h2 className="mb-2 type-section-heading">{translateUi("Agents")}</h2>
+          {!empty && setup(false)}
+          {computers && picker.member && connections.isSuccess &&
+            <AddComputer board={board} admin={manage} runtimes={computers} connections={connections.rows} more={connections.hasNextPage} />}
+          <Feedback query={agents} /><Feedback query={connections} />
+          {noAgents && <p className={secondary}>{translateUi("No agents in this workspace.")}</p>}
+          {agents.rows.map((a) => {
+            const connection = connections.rows.find((c) => c.runtime_id === a.runtime_id);
+            const led = departments.rows.find(d => d.state === "active" && d.leader?.type === "agent" && d.leader.id === a.id);
+            const coordinates = workspace.coordinator === a.id;
+            return <div key={a.id} className={row}>
+              <Bot className="size-4 shrink-0 text-text-tertiary" />
+              <div className="min-w-0"><p className="type-secondary-emphasis">{a.name}</p>
+                {labels.lines.has(a.id) && <p className={secondary}><bdi>{labels.lines.get(a.id)}</bdi></p>}
+                <AgentSwitch problem={problem} board={board} agent={a} member={picker.member} writable={writable} admin={manage}
+                  payingOwner={owner.type === "person" && owner.id === board.user} />
+                {computers?.includes(a.runtime_id) && a.state === "active" && a.owner.type === "member" &&
+                  picker.member && a.owner.id === picker.member &&
+                  <ConnectComputer board={board} agent={a.id} name={a.name} />}
+                <PublicDetails agent={a} />
+                <p className={secondary}>{a.enabled || a.state !== "active" ? label(a.state) : translateUi("Disabled")} · {picker.computers.has(a.runtime_id)
+                  ? <ComputerStatus key={a.last_seen_at} seen={a.last_seen_at} /> : connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</p>
+                {(coordinates || led) && <CreationRepair board={board} agent={a} department={coordinates ? undefined : led?.id}
+                  writable={writable} problem={problem} />}
+              </div>
+            </div>;
+          })}
+          <More query={agents} /><More query={connections} />
+        </aside>
+      </div>}
+    </>}
+  </>;
+}
+
+function stopReason(reason: string) {
+  switch (reason) {
+    case "unclaimed": return translateUi("No one picked up this work.");
+    case "declined": return translateUi("The assignee declined this work.");
+    case "assignee_gone": return translateUi("The assignee is no longer available.");
+    case "no_reviewer": return translateUi("No independent reviewer is available.");
+    case "blocker_failed": return translateUi("A task this work depends on failed.");
+    default: return workspaceLimit(`limit_${reason}`) ?? translateUi("Decision needed");
+  }
+}
+
+function waitFor(item: Item, picker: Picker) {
+  const wait = item.waiting_for;
+  if (wait?.type === "authorization" && wait.reason === "Waiting for you") {
+    const agent = picker.agents.rows.find((a) => a.id === item.assignee?.id);
+    if (!agent || agent.runtime_id !== picker.runtime || agent.owner.type !== "member" || !agent.owner.id) {
+      return translateUi("Decision needed");
+    }
+    return agent.owner.id === picker.member
+      ? translateUi("Waiting for you")
+      : translateUi("Waiting for {{value1}}", { value1: picker.who(agent.owner) });
+  }
+  return [wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until), ...item.holds.map(label)].filter(Boolean).join(" · ");
+}
+
+function ItemLink({ board, item, picker }: { board: Board; item: Item; picker: Picker }) {
+  return <Link to={route} search={{ workspace: board.workspace, item: item.id }} className={`${row} hover:bg-overlay`}>
+    <div className="min-w-0 flex-1">
+      <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
+      <p className={`mt-1 ${secondary}`}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
+      <Capacity wait={item.local_wait} />
+    </div><ChevronRight className="size-4 shrink-0 text-text-tertiary" />
+  </Link>;
+}
+
+function Section({ title, query, empty, children }: { title: string; query: Pages; empty: string; children: ReactNode[] }) {
+  return <section className="min-w-0 space-y-3 border-t border-hairline pt-5">
+    <h2 className="type-section-heading">{title}</h2>
+    <Feedback query={query} />
+    {!query.isPending && !query.isError && (children.length ? children : <p className={secondary}>{empty}</p>)}
+    <More query={query} />
+  </section>;
+}
+
+function ResumeWork({ board, item, run }: { board: Board; item: string; run: string }) {
+  const [open, setOpen] = useState(false);
+  const submit = useWorkspaceChange(board);
+  const title = translateUi("Resume work");
+  return <>
+    <Button className="mt-3" onClick={() => setOpen(true)}>{title}</Button>
+    <Dialog open={open} onOpenChange={(next) => { if (!submit.isPending) setOpen(next); }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{translateUi("Check what the agent already did. Starting again may repeat those actions.")}</DialogDescription>
+        </DialogHeader>
+        {submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error)}</p>}
+        <DialogFooter>
+          <Button variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
+          <Button variant="primary" isLoading={submit.isPending} onClick={() => submit.mutate({ kind: "resume", item, run }, {
+            onSuccess: () => setOpen(false),
+          })}>{title}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  </>;
+}
+
+type Picker = {
+  computers: Set<string>;
+  labels: ReturnType<typeof workspaceLabels>;
+  setup: ReactNode;
+  connections: Pages;
+  agents: Pages & { rows: Agent[] };
+  departments: Pages & { rows: Department[] };
+  who: Names;
+  member: string | null;
+  manage: boolean;
+  runtime?: string | null;
+};
+
+function ExpectedValues({ item }: { item: Item }) {
+  const fields = item.expected_values ?? [];
+  const values = item.result?.values ?? {};
+  const types = new Map([
+    ["number", translateUi("Number")], ["boolean", translateUi("True or false")],
+    ["choice", translateUi("Choice")], ["text", translateUi("Text")],
+  ]);
+  const returned = Object.entries(values);
+  return <>
+    {fields.length > 0 && <section className="space-y-2">
+      <h2 className="type-section-heading">{translateUi("Expected values")}</h2>
+      <dl className="space-y-2">
+        {fields.map(field => <div key={field.name} className={prose}>
+          <dt className="type-secondary-emphasis"><bdi>{field.name}</bdi>
+            {field.required && <> · {translateUi("Required")}</>}</dt>
+          <dd>{types.get(field.type) ?? translateUi("Other type")}
+            {!!field.choices?.length && <> · <bdi>{field.choices.join(" / ")}</bdi></>}</dd>
+          {field.description && <dd><bdi>{field.description}</bdi></dd>}
+        </div>)}
+      </dl>
+    </section>}
+    {returned.length > 0 && <section className="space-y-2">
+      <h2 className="type-section-heading">{translateUi("Returned values")}</h2>
+      <dl className="space-y-2">
+        {returned.map(([name, value]) => <div key={name} className={prose}>
+          <dt className="type-secondary-emphasis"><bdi>{name}</bdi></dt>
+          <dd><bdi>{value == null ? translateUi("Not provided")
+            : typeof value === "string" ? value : JSON.stringify(value)}</bdi></dd>
+        </div>)}
+      </dl>
+    </section>}
+  </>;
+}
+
+function Detail({ board, id, picker, writable }: { board: Board; id: string; picker: Picker; writable: boolean }) {
+  const { who, member } = picker;
+  const request = { ...board, item: id };
+  const detail = useWorkspaceRead({ ...request, view: "item" }, schema.workItem);
+  const questions = useWorkspacePages({ ...request, view: "questions" }, schema.question);
+  const parts = useWorkspacePages({ ...request, view: "parts" }, schema.workItem);
+  const runs = useWorkspacePages({ ...request, view: "runs" }, schema.run);
+  const messages = useWorkspacePages({ ...request, view: "messages" }, schema.message);
+  const comments = useWorkspacePages({ ...request, view: "comments" }, schema.comment);
+  if (!detail.isSuccess) return <Feedback query={detail} />;
+  const item = detail.data;
+  const canPlan = writable && (picker.manage || (!!member && (member === item.originator ||
+    (item.leader?.type === "member" && item.leader.id === member))));
+  const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
+  const open = !finished.includes(item.status);
+  return <>
+    <header>
+      <p className={secondary}>{item.key} · {label(item.status)} · {who(item.assignee)}</p>
+      {item.assignee?.type === "department" && <DirectoryStatus query={picker.departments} kind="departments" />}
+      <h1 className={`mt-1 ${heading}`}>{item.title}</h1>
+      <Link className="mt-2 inline-flex items-center gap-1.5 type-action-link text-primary-text"
+        to={route} search={{ workspace: board.workspace, item: item.id, map: "work" }}>
+        <Network className="size-4" />{translateUi("Show on map")}
+      </Link>
+      {waitFor(item, picker) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item, picker)}</p>}
+      {item.unknown_review && <p className={secondary}>{translateUi("Another kind of review")}</p>}
+      <Capacity wait={item.local_wait} />
+      {canPlan && <div className="mt-3 flex flex-wrap gap-2">
+        {canStart && <Change board={board} kind="start" target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
+        {["queued", "backlog", "working"].includes(item.status) &&
+          <Change board={board} kind="assign" target={id} picker={picker} current={item.assignee} working={item.status === "working"} />}
+      </div>}
+      {writable && item.status === "waiting" && item.waiting_for?.type === "authorization" && item.resume_run &&
+        <ResumeWork key={item.resume_run} board={board} item={id} run={item.resume_run} />}
+    </header>
+    <div className="grid gap-8 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+      <div className="min-w-0 space-y-6">
+        <section className="space-y-2">
+          <h2 className="type-section-heading">{translateUi("Goal")}</h2>
+          <p className={prose}>{item.goal}</p>
+          {item.acceptance_criteria.length > 0 && <ul className="list-disc space-y-1 pl-5 text-14">
+            {item.acceptance_criteria.map((line, i) => <li key={i}>{line}</li>)}
+          </ul>}
+        </section>
+        <ExpectedValues item={item} />
+        {(item.result || item.failure) && <section className="space-y-2 rounded-lg bg-overlay p-4">
+          <h2 className="type-section-heading">{item.failure?.code === "cannot_complete"
+            ? translateUi("The agent couldn’t complete this work") : translateUi("Result")}</h2>
+          <p className={prose}>{item.failure?.code === "delivery_timeout"
+            ? translateUi("The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.")
+            : item.failure?.message ?? item.result?.summary}</p>
+        </section>}
+        <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
+          {questions.rows.map((q) => <Ask key={q.id} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
+            answerable={writable && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
+        </Section>
+        <Section title={translateUi("Comments")} query={comments} empty={translateUi("No comments yet.")}>
+          {comments.rows.map((c) => <div key={c.id}>
+            <p className={secondary}>{who(c.author)} · {date(c.created_at)}</p><p className={prose}>{c.text}</p>
+          </div>)}
+        </Section>
+        {writable && <Change board={board} kind="comment" target={id} />}
+        <Section title={translateUi("Messages")} query={messages} empty={translateUi("No messages yet.")}>
+          {messages.rows.map((m) => <div key={m.id}>
+            <p className={secondary}>{who(m.from)} · {date(m.created_at)}</p><p className={prose}>{m.text}</p>
+          </div>)}
+        </Section>
+      </div>
+      <div className="min-w-0 space-y-6">
+        <Section title={translateUi("Plan parts")} query={parts} empty={translateUi("No plan parts yet.")}>
+          {parts.rows.map((part) => <ItemLink key={part.id} item={part} board={board} picker={picker} />)}
+        </Section>
+        <Section title={translateUi("Runs")} query={runs} empty={translateUi("No runs yet.")}>
+          {runs.rows.map((run) => <div key={run.id} className="space-y-1">
+            <p className="type-secondary-emphasis">{who(run.holder)} · {label(run.state)}</p>
+            <p className={secondary}>{date(run.started_at)}</p>
+            <ModelLabel model={run.model} />
+            {run.progress && <p className={prose}>{run.progress.percent != null && `${run.progress.percent}% · `}{run.progress.message}</p>}
+            {run.note && <p className={prose}>{run.note}</p>}
+            {run.result && <p className={prose}>{run.result.summary}</p>}
+            {run.failure?.code === "cannot_complete" && <p className="type-secondary-emphasis">{translateUi("The agent couldn’t complete this work")}</p>}
+            {run.failure && <p className={prose}>{run.failure.message}</p>}
+          </div>)}
+        </Section>
+        {writable && open && <Change board={board} kind="cancel" target={id} />}
+      </div>
+    </div>
+  </>;
+}
+
+function Ask({ board, question: q, picker, answerable, unknownReview }: { unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
+  const { who } = picker;
+  const reason = passReason(q.pass_reason);
+  const previous = q.state === "canceled" && q.to.type === "agent" ? q.to : q.escalated_from;
+  const options = q.body.options?.filter((v): v is Decision => !(unknownReview && v === "accept") && ["accept","cancel","continue","reassign"].includes(v));
+  return <article className="space-y-2 rounded-lg border border-hairline p-4">
+    <p className={secondary}>{who(q.from)} → {who(q.to)} · {label(q.state)}</p>
+    <Capacity wait={q.local_wait} />
+    {reason && <p className="type-secondary-emphasis">{[
+      q.state === "open" && (q.to.type === "member" && q.to.id === picker.member
+        ? translateUi("Waiting for you")
+        : translateUi("Waiting for {{value1}}", { value1: who(q.to) })),
+      previous && (q.state === "canceled"
+        ? who(previous)
+        : translateUi("Passed on by {{name}}", { name: who(previous) })),
+      reason,
+    ].filter(Boolean).join(" · ")}</p>}
+    {q.body.kind === "decision" && q.body.reason && <p className="type-secondary-emphasis">{stopReason(q.body.reason)}</p>}
+    {q.body.kind === "routing" && q.body.unclaimed && <p className="type-secondary-emphasis">{stopReason("unclaimed")}</p>}
+    <p className={prose}>{q.body.text ?? q.body.detail ?? q.body.declined_reason ?? label(q.body.kind)}</p>
+    {q.answer && <p className={prose}>{[q.answer.verdict && label(q.answer.verdict), q.answer.text,
+      q.answer.feedback, q.answer.choice && label(q.answer.choice), q.answer.note, q.answer.assignee && who(q.answer.assignee)].filter(Boolean).join(" · ")}</p>}
+    {answerable && q.body.kind === "routing" && <Change board={board} kind="route" target={q.id} picker={picker} />}
+    {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options} />}
+    {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} />}
+    {answerable && !unknownReview && q.body.kind === "review" && <div className="flex flex-wrap gap-2">
+      <Change board={board} kind="accept" target={q.id} />
+      <Change board={board} kind="revise" target={q.id} />
+    </div>}
+  </article>;
+}
+
+type Command = "start" | "assign" | "route" | "decide" | "create" | "comment" | "cancel" | "answer" | "accept" | "revise";
+function agentChoices(picker: Picker, current?: Actor | null) {
+  return picker.agents.rows.filter((a) => a.may_start?.allowed && current?.id !== a.id
+    && a.may_start.obstacles.every((reason) => ["paused", "offline", "disconnected"].includes(reason)))
+    .sort((a, b) => Number(!!a.may_start?.obstacles.length) - Number(!!b.may_start?.obstacles.length));
+}
+
+function agentLabel(agent: Agent, picker: Picker, duplicate: boolean) {
+  const owner = picker.labels.lines.get(agent.id) ?? (agent.owner.type === "workspace" ? translateUi("the workspace") : picker.who(agent.owner));
+  const computer = picker.computers.has(agent.runtime_id) && agent.owner.type === "member";
+  const product = computer
+    ? picker.member && agent.owner.id === picker.member ? translateUi("Your computer") : translateUi("{{name}}’s computer", { name: owner })
+    : agent.runtime_id === picker.runtime ? translateUi("NyxID") : translateUi("Other product");
+  const obstacles = agent.may_start?.obstacles;
+  const wait = obstacles?.includes("paused") ? translateUi("Paused")
+    : obstacles?.includes("offline") ? offlineLabel(agent.last_seen_at)
+    : obstacles?.includes("disconnected") ? translateUi("Waiting for a workspace connection")
+      : obstacles?.length ? translateUi("Work may have to wait") : null;
+  return [agent.name, product, !computer && owner, duplicate && agent.id.slice(-6), wait].filter(Boolean).join(" · ");
+}
+
+function decisionLabel(choice: Decision) {
+  if (choice === "accept") return translateUi("Accept result");
+  if (choice === "cancel") return translateUi("Cancel work");
+  return label(choice);
+}
+
+function Change({ board, kind, target = "", picker, choices = [], options = [], restart, current, working }: {
+  board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[];
+  options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
+}) {
+  const navigate = useNavigate();
+  const [open, setOpen] = useState(false);
+  const submit = useWorkspaceChange(board);
+  const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "" } });
+  const requested = form.watch("choice");
+  const choice = options.find((v) => v === requested);
+  const pick = kind === "create" || kind === "assign" || kind === "route" || choice === "reassign";
+  const agents = picker && pick ? agentChoices(picker, current) : [];
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const a of agents) {
+    if (seen.has(a.name)) duplicates.add(a.name);
+    seen.add(a.name);
+  }
+  const startingAgent = kind === "start" && current?.type === "agent";
+  const needsText = ["create","comment","answer","cancel","accept","revise"].includes(kind);
+  const assignee = form.watch("assignee");
+  const startingDepartment = kind === "start" && current?.type === "department";
+  const allowDepartments = pick && kind !== "route";
+  const departments = picker && allowDepartments
+    ? picker.departments.rows.filter((d) => d.state === "active" && d.routing !== "unknown" && current?.id !== d.id) : [];
+  const department = startingDepartment ? picker?.departments.rows.find((d) => d.id === current.id)
+    : departments.find((d) => d.id === assignee);
+  const agent = startingAgent ? picker?.agents.rows.find((a) => a.id === current.id) : agents.find((a) => a.id === assignee);
+  const selected = agent ?? department;
+  const missing = pick && !!assignee && !selected;
+  const blocked = missing || (pick && kind !== "create" && !selected) || (kind === "decide" && !choice)
+    || (startingAgent && !agent);
+  const title = {
+    start: restart ? translateUi("Start again") : translateUi("Start work"),
+    assign: current ? translateUi("Reassign work") : translateUi("Assign work"),
+    route: translateUi("Choose a worker"), decide: translateUi("Make a decision"),
+    create: translateUi("Create work"), comment: translateUi("Add comment"), answer: translateUi("Answer"),
+    accept: translateUi("Accept result"), revise: translateUi("Request changes"), cancel: translateUi("Cancel work"),
+  }[kind];
+  const field = {
+    start: "", assign: "", route: "", decide: "",
+    create: translateUi("Goal"), comment: translateUi("Comment"), answer: translateUi("Your answer"),
+    accept: translateUi("Feedback (optional)"), revise: translateUi("What should change?"), cancel: translateUi("Reason for canceling"),
+  }[kind];
+  const confirm = form.handleSubmit((values) => {
+    if (blocked) return;
+    const text = values.text.trim();
+    let action: Action;
+    switch (kind) {
+      case "start": action = { kind, item: target }; break;
+      case "assign": action = { kind, item: target, assignee: selected!.id }; break;
+      case "route": action = { kind, ask: target, assignee: selected!.id }; break;
+      case "decide": action = { kind, ask: target, choice: choice!, assignee: selected?.id }; break;
+      case "create": action = { kind, title: values.title.trim(), goal: text, assignee: selected?.id }; break;
+      case "comment": action = { kind, item: target, text }; break;
+      case "cancel": action = { kind, item: target, reason: text }; break;
+      case "answer": action = { kind, ask: target, text }; break;
+      default: action = { kind: "review", ask: target, approve: kind === "accept", feedback: text };
+    }
+    submit.mutate(action, { onError: (error) => {
+      // A permission refresh may remove the control and its dialog.
+      if (error instanceof ApiError && [403, 404, 409, 412].includes(error.status)) toast.error(translateErrorMessage(problem(error, kind)));
+    }, onSuccess: (id) => {
+      setOpen(false);
+      form.reset();
+      if (id) void navigate({ to: route, search: { workspace: board.workspace, item: id } });
+    } });
+  });
+  const variant = kind === "cancel" ? "destructive" : kind === "create" || kind === "accept" ? "primary" : "default";
+  return <>
+    <Button variant={variant} onClick={() => setOpen(true)}>{kind === "create" && <Plus />}{title}</Button>
+    <Dialog open={open} onOpenChange={(next) => { if (!submit.isPending) setOpen(next); }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{kind === "cancel" ? translateUi("This also cancels unfinished plan parts.") :
+            working ? translateUi("Reassigning stops the current run.") :
+            restart ? translateUi("Check what the agent already did. Starting again may repeat those actions.") : translateUi("Review the details before sending.")}</DialogDescription>
+        </DialogHeader>
+        {pick && picker && !agents.length && !departments.length && !picker.agents.hasNextPage &&
+          !picker.agents.isPending && !picker.agents.isError && <div className="space-y-2 rounded-lg bg-overlay p-3">
+            {picker.setup}
+            <Feedback query={picker.connections} /><More query={picker.connections} />
+          </div>}
+        <form onSubmit={(event) => void confirm(event)} className="space-y-4">
+          {kind === "decide" && <Label className="block space-y-2"><span>{translateUi("Decision")}</span>
+            <NativeSelect required {...form.register("choice")}>
+              <option value="">{translateUi("Choose an option")}</option>
+              {options.map((c) => <option key={c} value={c}>{decisionLabel(c)}</option>)}
+            </NativeSelect>
+          </Label>}
+          {kind === "create" &&
+            <Label className="block space-y-2"><span>{translateUi("Title")}</span>
+              <Input required maxLength={200} {...form.register("title")} /></Label>}
+          {pick && picker && <>
+            <Label className="block space-y-2"><span>{translateUi("Assign to")}</span>
+              <NativeSelect className="truncate" required={kind !== "create"} {...form.register("assignee")}>
+                <option value="">{kind === "create" ? translateUi("Unassigned") : allowDepartments
+                  ? translateUi("Choose an agent or department") : translateUi("Choose an agent")}</option>
+                {departments.length > 0 && <optgroup label={translateUi("Departments")}>
+                  {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+                </optgroup>}
+                {agents.length > 0 && <optgroup label={translateUi("Agents")}>
+                  {agents.map((a) => <option key={a.id} value={a.id}>{agentLabel(a, picker, duplicates.has(a.name))}</option>)}
+                </optgroup>}
+              </NativeSelect>
+            </Label>
+            {missing && <p role="alert" className={secondary}>{translateUi("The assignee is no longer available.")}</p>}
+            {!agents.length && picker.agents.hasNextPage && <p className={secondary}>{translateUi("No available agents on this page.")}</p>}
+          </>}
+          {(allowDepartments || startingDepartment) && picker && <>
+            <DirectoryStatus query={picker.departments} kind="departments" />
+            {(department || startingDepartment) && <div role="status" className="space-y-1 type-secondary text-text-secondary">
+              {startingDepartment && <p>{picker.who(current)}</p>}
+              {department && <DepartmentRouting routing={department.routing} />}
+              <p>{translateUi("The organization pays for its agents. Each personal agent’s owner pays for its work.")}</p>
+            </div>}
+          </>}
+          {(pick || startingAgent) && picker && <>
+            <DirectoryStatus query={picker.agents} kind="agents" />
+            {startingAgent && <p className={secondary}>{picker.who(current)}</p>}
+            {startingAgent && !selected && picker.agents.hasNextPage && <p className={secondary}>
+              {translateUi("Load more agents to check who pays before starting.")}
+            </p>}
+            {startingAgent && !selected && !picker.agents.hasNextPage && !picker.agents.isPending && !picker.agents.isError &&
+              <p role="alert" className={secondary}>{translateUi("The assignee is no longer available.")}</p>}
+            {pick && agent && picker.labels.lines.has(agent.id) && <p className={secondary}>
+              <bdi>{picker.labels.lines.get(agent.id)}</bdi>
+            </p>}
+            {agent && <PublicDetails agent={agent} />}
+            {agent && <p role="status" className={secondary}>
+              {agent.owner.type === "workspace"
+                ? translateUi("The organization pays for this agent’s work.")
+                : agent.owner.id === picker.member
+                  ? translateUi("You pay for this agent’s work.")
+                  : translateUi("The agent’s owner pays for this work.")}
+            </p>}
+          </>}
+          {needsText && <Label className="block space-y-2"><span>{field}</span>
+            {choices.length ? <NativeSelect required {...form.register("text")}>
+              <option value="">{translateUi("Select an answer")}</option>
+              {choices.map((choice) => <option key={choice} value={choice}>{choice}</option>)}
+            </NativeSelect> : <Textarea required={kind !== "accept"} maxLength={kind === "cancel" ? 2000 : 20000} {...form.register("text")} />}
+          </Label>}
+          {submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error, kind)}</p>}
+          <DialogFooter>
+            <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
+            <Button variant={variant} type="submit" disabled={submit.isPending || blocked}>{title}</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  </>;
+}
+
+function WorkspaceForm({ session, organizations = [], workspace, picker, children }: {
+  picker?: Picker;
+  session: Session; organizations?: { id: string; name: string }[]; workspace?: WorkspaceInfo; children?: ReactNode;
+}) {
+  const navigate = useNavigate();
+  const [open, setOpen] = useState(false);
+  const submit = useWorkspaceChange({ ...session, workspace: workspace?.id });
+  const title = workspace ? translateUi("Workspace settings") : translateUi("Create workspace");
+  const initialAccess: Access | "unknown" = workspace ? workspace.organization_access ?? "invite_only" : "members";
+  const defaults = {
+    name: workspace?.name ?? "", prefix: "", organization: workspace?.owner.type === "organization" ? workspace.owner.id : "",
+    access: initialAccess, revision: workspace?.revision ?? 0, coordinator: workspace?.coordinator ?? "",
+  };
+  const form = useAppForm({ defaultValues: defaults });
+  const organization = form.watch("organization");
+  const selected = form.watch("coordinator");
+  const changing = !!workspace && (workspace.coordinator ?? "") !== selected;
+  const candidates = picker?.agents.rows.filter(a => a.state === "active" && a.enabled) ?? [];
+  const appoint = changing && selected ? appointment(candidates.find(a => a.id === selected)) : undefined;
+  const changed = workspace && workspace.revision !== form.watch("revision");
+  const confirm = form.handleSubmit((values) => {
+    if (changed || appoint?.blocked) return;
+    const access = values.organization && values.access !== "unknown" && (!workspace || values.access !== initialAccess)
+      ? values.access : undefined;
+    const name = values.name.trim();
+    const action: Action = workspace
+      ? { kind: "settings", name, access, revision: values.revision,
+        coordinator: !changing ? undefined : selected
+          ? { action: "appoint", agent: selected, reads_all: true, grant: appoint?.grant }
+          : { action: "remove" } }
+      : { kind: "new_workspace", name, key_prefix: values.prefix.toUpperCase(), organization: values.organization || undefined, access };
+    submit.mutate(action, { onError: (error) => {
+      if (error instanceof ApiError && [403, 404].includes(error.status)) toast.error(translateErrorMessage(problem(error)));
+    }, onSuccess: (id) => {
+      setOpen(false);
+      if (id) void navigate({ to: route, search: { workspace: id } });
+    } });
+  });
+  return <>
+    <Button variant={workspace ? "default" : "primary"} onClick={() => {
+      form.reset(defaults);
+      submit.reset();
+      setOpen(true);
+    }}>{!workspace && <Plus />}{title}</Button>
+    <Dialog open={open} onOpenChange={(next) => { if (!submit.isPending) setOpen(next); }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{workspace?.stopped ? translateUi("This workspace is stopped by a platform administrator.") : workspace && workspace.state !== "active" ? label(workspace.state) : translateUi("Review the details before sending.")}</DialogDescription>
+        </DialogHeader>
+        {(!workspace || (workspace.state === "active" && !workspace.stopped)) && <form onSubmit={(event) => void confirm(event)}
+          className={workspace ? "flex-none! space-y-4" : "space-y-4"}>
+          {!workspace && <Label className="block space-y-2"><span>{translateUi("Owner")}</span>
+            <NativeSelect {...form.register("organization")}>
+              <option value="">{translateUi("Personal")}</option>
+              {organizations.map((org) => <option key={org.id} value={org.id}>{org.name}</option>)}
+            </NativeSelect>
+          </Label>}
+          <Label className="block space-y-2"><span>{translateUi("Workspace name")}</span>
+            <Input required maxLength={100} {...form.register("name")} />
+          </Label>
+          {!workspace && <Label className="block space-y-2"><span>{translateUi("Work item prefix")}</span>
+            <Input required maxLength={10} pattern="[a-zA-Z][a-zA-Z0-9]{1,9}" className="uppercase" aria-describedby="prefix-help" {...form.register("prefix")} />
+          </Label>}
+          {!workspace && <p id="prefix-help" className={secondary}>{translateUi("Use 2–10 letters or numbers, starting with a letter. For example, OPS gives you OPS-1.")}</p>}
+          {organization && <Label className="block space-y-2"><span>{translateUi("Who can enter")}</span>
+            <NativeSelect {...form.register("access")}>
+              {initialAccess === "unknown" && <option value="unknown" disabled>{translateUi("Unknown")}</option>}
+              <option value="members">{translateUi("All organization members")}</option>
+              <option value="invite_only">{translateUi("Invitation only")}</option>
+            </NativeSelect>
+          </Label>}
+          {workspace && picker && <div className="space-y-2">
+            <Label className="block space-y-2"><span>{translateUi("Coordinator")}</span>
+              <NativeSelect {...form.register("coordinator")}>
+                <option value="">{translateUi("No coordinator")}</option>
+                {workspace.coordinator && !candidates.some(a => a.id === workspace.coordinator) &&
+                  <option disabled value={workspace.coordinator}>{picker.who({ type: "agent", id: workspace.coordinator })}</option>}
+                {candidates.map(a => <option key={a.id} value={a.id}>{picker.who({ type: "agent", id: a.id })}</option>)}
+              </NativeSelect>
+            </Label>
+            <More query={picker.agents} />
+            {changing && selected && <p className={secondary}>{translateUi("The coordinator and the service that runs it can read all work in this workspace.")}</p>}
+            <CreationNotice choice={appoint} />
+          </div>}
+          {changed ? <p role="alert" className={secondary}>{translateUi("Settings changed. Reopen this dialog to review them.")}</p>
+            : submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error, workspace ? undefined : "new_workspace")}</p>}
+          <DialogFooter>
+            <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
+            <Button variant="primary" type="submit" disabled={submit.isPending || changed || appoint?.blocked}>{workspace ? translateUi("Save") : title}</Button>
+          </DialogFooter>
+        </form>}
+        {children}
+      </DialogContent>
+    </Dialog>
+  </>;
+}

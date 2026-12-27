@@ -15,7 +15,9 @@ import {
 } from "../../lib/performance/metrics";
 
 /** This installation's optional timing consent is independent of account analytics. */
-export function PerformanceConsentSettings() {
+export function PerformanceConsentSettings({
+  welcome = false,
+}: { welcome?: boolean } = {}) {
   const { t } = useAppLanguage();
   const configured = isPerformanceConfigured();
   const [enabled, setEnabled] = useState(
@@ -82,10 +84,16 @@ export function PerformanceConsentSettings() {
   if (!configured) return null;
   return (
     <SettingsGroup
-      title={t("Performance metrics")}
-      footer={t(
-        "Share launch, first frame, input readiness, chat response times, frame rate, JavaScript responsiveness, peak memory use, low-memory warnings, and system-reported memory terminations from this device. This setting is independent of account usage analytics and is off by default.",
-      )}
+      title={welcome ? undefined : t("Performance metrics")}
+      footer={
+        welcome
+          ? t(
+              "Optional. Share startup, chat response, frame and memory metrics from this device with PostHog. No messages or account IDs. Change this anytime in Privacy.",
+            )
+          : t(
+              "Share launch, first frame, input readiness, chat response times, frame rate, JavaScript responsiveness, peak memory use, low-memory warnings, and system-reported memory terminations from this device. This setting is independent of account usage analytics and is off by default.",
+            )
+      }
     >
       <SettingsRow
         icon={ChartColumn}

@@ -78,6 +78,17 @@ async fn start_driver(
     }
 }
 
+// Admission, retained operations and opening the request window precede
+// streaming. Only start the checkpoint clock when the model can emit text.
+async fn first_checkpoint(driver: &mut StreamDriver, control: &RetainedStreamControl) {
+    tokio::select! {
+        () = control.started.notified() => {}
+        result = &mut driver.task => panic!("driver exited before the model stream started: {result:?}"),
+    }
+    control.first.add_permits(1);
+    checkpoint(driver, true).await;
+}
+
 async fn checkpoint(driver: &mut StreamDriver, expected: bool) {
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(6), driver.writes.recv())
@@ -1301,8 +1312,7 @@ async fn retained_connected_publication_fences_each_normal_and_recovered_fragmen
             )
             .await;
             let frames = tokio::spawn(connected_frames(driver.events.resubscribe()));
-            f.control.first.add_permits(1);
-            checkpoint(&mut driver, true).await;
+            first_checkpoint(&mut driver, &f.control).await;
             f.control.second.add_permits(1);
             f.control.finish.add_permits(1);
             if recovered {
@@ -1509,8 +1519,7 @@ async fn ordinary_enrolled_continuation_preserves_prefix_without_predecessor_cur
         workers::instance(),
     )
     .await;
-    control.first.add_permits(1);
-    checkpoint(&mut driver, true).await;
+    first_checkpoint(&mut driver, &control).await;
     let a = engine::get(&f.state.db, &f.owner, &row.id).await.unwrap();
     let a_turn = a.active_turn.as_ref().unwrap();
     let a_key = a_turn
@@ -1693,8 +1702,14 @@ async fn retained_operational_settlement_keeps_independent_model_policy_fact() {
             let seen = seen.clone();
             let failure = inject.clone();
             Box::pin(async move {
+                if operational && at == "before_retained_model_send" {
+                    failure.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                // The turn's watcher also reports a saved refusal. Recording it
+                // once the failed read has ended the run leaves one outcome.
                 let boundary = if operational {
-                    "before_retained_model_send"
+                    "after_turn_execution"
                 } else {
                     "before_retained_acceptance"
                 };
@@ -1719,9 +1734,6 @@ async fn retained_operational_settlement_keeps_independent_model_policy_fact() {
                         .await
                         .unwrap()
                 );
-                if operational {
-                    failure.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
             })
         });
         // Keep the accepted model stream open without text so policy cleanup
@@ -2004,8 +2016,7 @@ async fn retained_shutdown_and_orphan_sweep_share_canonical_handoff_in_both_orde
             f.worker,
         )
         .await;
-        f.control.first.add_permits(1);
-        checkpoint(&mut driver, true).await;
+        first_checkpoint(&mut driver, &f.control).await;
         let live = engine::get(&f.f.state.db, &f.f.owner, &f.row.id)
             .await
             .unwrap();
@@ -2547,8 +2558,7 @@ async fn retained_direct_survivor_postcommit_read_failure_keeps_canonical_handof
             f.worker,
         )
         .await;
-        f.control.first.add_permits(1);
-        checkpoint(&mut driver, true).await;
+        first_checkpoint(&mut driver, &f.control).await;
         let current = engine::get(&f.f.state.db, &f.f.owner, &f.row.id)
             .await
             .unwrap();
@@ -2633,8 +2643,7 @@ async fn retained_enrolled_stop_shutdown_and_sweep_share_deterministic_receipt_i
             f.worker,
         )
         .await;
-        f.control.first.add_permits(1);
-        checkpoint(&mut driver, true).await;
+        first_checkpoint(&mut driver, &f.control).await;
         driver.task.abort();
         assert!(driver.task.await.unwrap_err().is_cancelled());
         let (stopped, stop, release) = pause_actual_stop_after_commit(&f).await;
@@ -2744,8 +2753,7 @@ async fn retained_orphan_postcommit_failure_preserves_earlier_middle_later_hooks
         f.worker,
     )
     .await;
-    f.control.first.add_permits(1);
-    checkpoint(&mut driver, true).await;
+    first_checkpoint(&mut driver, &f.control).await;
     driver.task.abort();
     assert!(driver.task.await.unwrap_err().is_cancelled());
     let (_, stop, release) = pause_actual_stop_after_commit(&f).await;

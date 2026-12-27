@@ -287,9 +287,21 @@ async fn admitted_binding_survives_stop_but_not_relink_or_sender_revocation() {
         )
         .await
         .unwrap();
+    let agents = db.collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME);
+    agents
+        .insert_one(doc! {"_id":"replacement","user_id":"owner","kind":"specialist"})
+        .await
+        .unwrap();
     relink(&db, "owner", "owner", "link", "replacement", None)
         .await
         .unwrap();
+    assert_eq!(
+        agents
+            .count_documents(doc! {"_id":"replacement","channel_link_revision":1_i64})
+            .await
+            .unwrap(),
+        1
+    );
     assert!(
         validate_delivery(&db, "owner", &o, conversation)
             .await

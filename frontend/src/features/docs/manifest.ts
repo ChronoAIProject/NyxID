@@ -34,7 +34,10 @@ export const DOCS_TABS: readonly DocTab[] = [
     groups: [
       {
         group: "Get Started",
-        pages: [{ slug: "nyxbot/getting-started/first-chat", title: "Your first NyxBot chat" }],
+        pages: [
+          { slug: "nyxbot/getting-started/first-chat", title: "Your first NyxBot chat" },
+          { slug: "nyxbot/getting-started/workspaces", title: "Workspaces" },
+        ],
       },
     ],
   },
@@ -85,6 +88,7 @@ export const DOCS_TABS: readonly DocTab[] = [
           { slug: "web/guides/approvals", title: "Set up approvals" },
           { slug: "web/guides/organizations", title: "Share credentials across an org" },
           { slug: "web/guides/developer-apps", title: "Register a developer app" },
+          { slug: "web/guides/connect-a-computer", title: "Connect your computer to a workspace" },
           { slug: "web/guides/channel-bots", title: "Connect a channel bot" },
           { slug: "web/guides/account-security", title: "Account & security" },
         ],

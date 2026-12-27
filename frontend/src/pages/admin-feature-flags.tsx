@@ -17,6 +17,7 @@ import {
   Search,
   SlidersHorizontal,
   Sunset,
+  Users,
 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/shared/page-header";
@@ -65,7 +66,8 @@ import {
   MAX_FEATURE_FLAG_OWNER_LENGTH,
 } from "@/schemas/admin-feature-flags";
 import { useAuthStore } from "@/stores/auth-store";
-import { canAdminWrite, canCreateFeatureFlags } from "@/types/api";
+import { canAdminWrite, canCreateFeatureFlags, hasAdminRead } from "@/types/api";
+import { FlagAccess } from "@/components/admin/feature-flags/flag-access";
 import { isGlobalOnlyFlag, isUserOnlyFlag } from "@/lib/feature-flags";
 import { FlagOrganizationEditor } from "@/components/admin/feature-flags/flag-organization-editor";
 import {
@@ -97,6 +99,8 @@ interface FlagRow {
   readonly tags: string[];
   readonly sunset: boolean;
   readonly defaultEnabled: boolean;
+  /** The flag that decides the default of this one, person by person. */
+  readonly follows?: string;
   readonly canEdit: boolean;
   global: ScopeState;
   orgs: Assignment[];
@@ -114,6 +118,8 @@ export function AdminFeatureFlagsPage() {
   const clearOverride = useClearAdminFeatureFlag();
   const currentUser = useAuthStore((s) => s.user);
   const canWrite = canCreateFeatureFlags(currentUser);
+  const [accessOpen, setAccessOpen] = useState(false);
+  const viewingAccess = accessOpen && hasAdminRead(currentUser);
   const [drafts, setDrafts] = useState<Record<string, ScopeState>>({});
   const draftVersions = useRef<Record<string, number>>({});
   const draftBaselines = useRef<Record<string, ScopeState>>({});
@@ -146,6 +152,7 @@ export function AdminFeatureFlagsPage() {
     sunset: flag.sunset ?? false,
     metadataUpdatedAt: flag.metadata_updated_at ?? null,
     defaultEnabled: flag.default_enabled,
+    follows: flag.follows,
     canEdit: flag.can_edit ?? canAdminWrite(currentUser),
     global:
       flag.global_override == null
@@ -372,31 +379,47 @@ export function AdminFeatureFlagsPage() {
     <div className="space-y-6">
       {rolloutReview.dialog}
       <PageHeader
-        title={translateUi("Feature Flags")}
-        description={translateUi("Organize rollouts, track every change, and keep finished work out of the way.")}
+        title={viewingAccess ? translateUi("Feature access") : translateUi("Feature Flags")}
+        description={viewingAccess
+          ? translateUi("Saved personal flags, including inherited settings. Other permissions may still apply.")
+          : translateUi("Organize rollouts, track every change, and keep finished work out of the way.")}
         actions={
-          canWrite && (
-            <AddCtaButton
-              id="create-feature-flag"
-              label={translateUi("Create feature flag")}
-              variant="subtle"
-              aria-expanded={createOpen}
-              aria-controls="create-feature-flag-form"
-              disabled={createOpen}
-              onClick={() => setCreateOpen(true)}
-            />
-          )
+          <>
+            {hasAdminRead(currentUser) && (
+              <Button
+                variant="outline"
+                onClick={() => setAccessOpen(!viewingAccess)}
+              >
+                {viewingAccess ? <Flag aria-hidden /> : <Users aria-hidden />}
+                {viewingAccess ? translateUi("Back to flags") : translateUi("Feature access")}
+              </Button>
+            )}
+            {canWrite && !viewingAccess && (
+              <AddCtaButton
+                id="create-feature-flag"
+                label={translateUi("Create feature flag")}
+                variant="subtle"
+                aria-expanded={createOpen}
+                aria-controls="create-feature-flag-form"
+                disabled={createOpen}
+                onClick={() => setCreateOpen(true)}
+              />
+            )}
+          </>
         }
       />
 
+      {viewingAccess && currentUser && (
+        <FlagAccess key={currentUser.id} actor={currentUser.id} />
+      )}
       {canWrite && (
         <CreateFlagForm
-          open={createOpen}
+          open={createOpen && !viewingAccess}
           onClose={() => setCreateOpen(false)}
         />
       )}
 
-      {canWrite && pendingCount > 0 && (
+      {!viewingAccess && canWrite && pendingCount > 0 && (
         <div className="sticky top-2 z-20 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-warning/30 bg-card px-3 py-2 shadow-sm">
           <span className="flex items-center gap-2 type-row-title text-foreground">
             <span
@@ -423,6 +446,7 @@ export function AdminFeatureFlagsPage() {
       )}
 
       <Tabs
+        className={viewingAccess ? "hidden" : undefined}
         value={lifecycle}
         onValueChange={(value) =>
           setFilters((current) => ({
@@ -838,7 +862,9 @@ function FlagTableRows({
                   ? translateUi("On globally")
                   : globalState === "disabled"
                     ? translateUi("Off globally")
-                    : translateUi("Default · {{value1}}", { value1: flag.defaultEnabled ? translateUi("on") : translateUi("off") })}
+                    : flag.follows
+                      ? translateUi("Follows {{value1}}", { value1: flag.follows })
+                      : translateUi("Default · {{value1}}", { value1: flag.defaultEnabled ? translateUi("on") : translateUi("off") })}
               </Badge>
               {targeted.length > 0 && (
                 <Badge
@@ -862,7 +888,9 @@ function FlagTableRows({
           </DataTableCellShell>
         </TableCell>
         <TableCell className="hidden text-muted-foreground md:table-cell">
-          {flag.defaultEnabled ? translateUi("Enabled") : translateUi("Disabled")}
+          {flag.follows
+            ? translateUi("Inherited")
+            : flag.defaultEnabled ? translateUi("Enabled") : translateUi("Disabled")}
         </TableCell>
         <TableCell className="hidden lg:table-cell">
           <span className="line-clamp-2 break-words" title={groupLabel}>
@@ -968,6 +996,9 @@ function FlagTableRows({
                   disabled={!canWrite}
                   onChange={(s) => stage("global", "", s)}
                 />
+                {flag.follows && (
+                  <p className="mt-2 type-secondary text-text-tertiary">{translateUi("Whoever has {{value1}} also has this flag. A value that you set here for everyone, an organization or a person wins.", { value1: flag.follows })}</p>
+                )}
                 {isUserOnlyFlag(flag.key) && (
                   <p className="mt-2 type-secondary text-text-tertiary">{translateUi("Per-person only: global and organization enables are refused. Enable individual people under By user.")}</p>
                 )}

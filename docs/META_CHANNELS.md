@@ -254,11 +254,12 @@ acceptance. NyxID never automatically resends such a request. Inspect the native
 inbox before taking any further action. A later refused part does not erase the
 accepted prefix.
 
-The webhook endpoint acknowledges promptly and dispatches in memory. Its 2xx
-confirms receipt, not durable callback delivery. Admission and duplicate
-suppression are transactional, but process loss before admission or before the
-agent callback can lose a DM. Callback failure is recorded and is not queued for
-automatic replay. Health separates failed callbacks from the last successful
+The webhook waits for [transactional admission](CHANNEL_BOT_RELAY.md#inbound-platform---agent)
+of every eligible DM across all target inboxes. Partial or uncertain
+admission requests redelivery. Previously committed DMs do not dispatch
+again. Only the original worker holds the content in memory. Process loss
+after admission can lose the DM before callback acceptance.
+Health separates failed callbacks from the last successful
 callback, Meta-window closure, control loss, suspended
 delivery, changed authority and unknown provider acceptance. An expired reply
 JWT returns an authentication error to its caller before bot-level attribution. Relay history and
@@ -273,6 +274,9 @@ verified and encrypted before adoption. Active Messenger subscriptions are read
 periodically; they are written only when missing or pending. A bounded separate
 worker claims due work atomically across replicas, processes at most 16 bots per
 pass with four concurrent jobs, and defers failures so other due rows progress.
+The worker checks for a due bot before attempting claims. A match or a failed
+read keeps the individual atomic checks. An empty result skips only bot claims,
+leaving grant reconciliation and session cleanup in place.
 It does not block the existing channel poll or billing cleanup.
 
 Disconnect disables local dispatch and sends first, then removes only that

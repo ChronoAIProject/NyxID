@@ -88,6 +88,7 @@ struct AssistantEgressGuard<'a> {
 /// A detached managed exchange retains the exact server-issued authority while
 /// owning its target and sharing the existing encryption provider.
 pub(crate) struct OwnedHttpEgressGuard {
+    funded_action: Option<Box<acks::FundedAction>>,
     db: Database,
     keys: std::sync::Arc<crate::crypto::aes::EncryptionKeys>,
     authority: Option<OwnedEgressAuthority>,
@@ -142,6 +143,7 @@ impl OwnedHttpEgressGuard {
                 .map(|chat| OwnedEgressAuthority::AssistantCatalog(Box::new(chat.clone())))
         };
         Ok(Self {
+            funded_action: None,
             db: db.clone(),
             keys,
             authority,
@@ -150,6 +152,29 @@ impl OwnedHttpEgressGuard {
             method: operation.0.to_owned(),
             path: operation.1.to_owned(),
         })
+    }
+
+    pub(crate) fn after_funding(mut self, action: Option<acks::FundedAction>) -> Self {
+        self.funded_action = action.map(Box::new);
+        self
+    }
+
+    pub(crate) async fn consume_funded_action(&mut self) -> AppResult<()> {
+        let Some(action) = self.funded_action.take() else {
+            return Ok(());
+        };
+        let Some(OwnedEgressAuthority::Assistant(admission)) = &self.authority else {
+            return Err(AppError::AssistantTurnRequired);
+        };
+        if !admission
+            .chat
+            .org_agent_access
+            .as_ref()
+            .is_some_and(|a| a.workspace().is_some())
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        Box::pin(action.consume(&self.db, &admission.chat)).await
     }
 
     pub(crate) fn shared_execution(

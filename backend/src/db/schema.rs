@@ -21,6 +21,9 @@ pub(super) async fn ensure_assistant_execution_indexes(
             IndexModel::builder().keys(doc! {"user_id": 1, "conversation_id": 1, "api_key_id": 1, "turn_id": 1, "kind": 1}).build(),
             IndexModel::builder().keys(doc! {"kind":1,"user_id":1,"agent_id":1,"profile":1}).build(),
             IndexModel::builder().keys(doc! {"kind":1,"status":1,"until":1}).build(),
+            IndexModel::builder().keys(doc! {"notice_due_at":1,"created_at":1})
+                .options(IndexOptions::builder().name("assistant_notice_due".to_owned())
+                    .partial_filter_expression(doc! {"pending":true}).build()).build(),
         ]).await?;
     Ok(())
 }
@@ -1352,6 +1355,23 @@ pub(super) async fn ensure_billing_indexes(db: &Database) -> mongodb::error::Res
                 .build(),
         )
         .await?;
+    // Match recover_pending_resale_intents even when no snapshots are pending.
+    // The coordinator leaves this index when materialization unsets the snapshot.
+    usage_meter
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "pending_platform_usage": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .name("pending_platform_usage_recovery".to_owned())
+                        .partial_filter_expression(doc! {
+                            "pending_platform_usage": { "$type": "object" }
+                        })
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     usage_meter
         .create_index(
             IndexModel::builder()
@@ -2007,6 +2027,7 @@ pub(crate) async fn ensure_service_pool_test_indexes(db: &Database) -> mongodb::
     crate::services::assistant_nyxagent::ensure_authority_indexes(db).await?;
     super::ensure_feature_flag_indexes(db).await?;
     crate::services::security_effect_service::ensure_indexes(db).await?;
+    crate::services::identity_event_service::ensure_indexes(db).await?;
     crate::services::coordination_service::ensure_indexes(db).await?;
     crate::services::service_concurrency_service::ensure_indexes(db).await?;
     Ok(())

@@ -668,7 +668,13 @@ pub async fn evaluate_for_chat(
         chat.and_then(|c| c.execution_group_id.as_ref().map(|_| actor)),
         api_key_id,
     )
-    .await?;
+    .await;
+    if chat.is_some_and(acks::ChatAuthority::workspace_report)
+        && matches!(&outcome, Ok(ApprovalOutcome::NeedsApproval(_)))
+    {
+        return Err(AppError::ApprovalUnsupported);
+    }
+    let outcome = outcome?;
     super::assistant_model_observer::evaluated_policy(actor, service_id, &outcome).await?;
     if let ApprovalOutcome::NeedsApproval(ref pending) = outcome
         && !pending.resolution.fresh_decision

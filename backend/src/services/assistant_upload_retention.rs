@@ -4,6 +4,7 @@ use super::{
     audit_service::{self, AuditActor},
     coordination_service::{LeaseStore, LeaseToken, cluster_lease_runtime},
 };
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -821,7 +822,7 @@ pub async fn sweep(db: &Database) -> AppResult<usize> {
 
 pub fn spawn(state: AppState) {
     let refresh_state = state.clone();
-    state.shutdown.clone().spawn_worker(async move {
+    state.shutdown.clone().spawn_recurring(DbJob::Uploads, async move {
         let mut interval = tokio::time::interval(StdDuration::from_secs(REFRESH_SECONDS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -836,7 +837,8 @@ pub fn spawn(state: AppState) {
             }
         }
     });
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::Uploads, async move {
         let mut interval = tokio::time::interval(StdDuration::from_secs(SWEEP_SECONDS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

@@ -2,6 +2,7 @@
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -62,7 +63,7 @@ pub(crate) fn keyed_fingerprint(
     material: &[u8],
 ) -> Option<String> {
     let key = key?;
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(b"nyxid-");
     mac.update(domain);
     mac.update(b"\0");

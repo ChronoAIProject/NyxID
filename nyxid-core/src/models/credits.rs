@@ -419,7 +419,7 @@ mod tests {
     }
     #[test]
     fn decimal_encoding_matches_bson_reference_at_boundaries_and_random_values() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(1672);
         let boundaries = [
             -MAX_PICO,
@@ -434,7 +434,7 @@ mod tests {
         ];
         for pico in boundaries
             .into_iter()
-            .chain((0..10_000).map(|_| rng.gen_range(-MAX_PICO..=MAX_PICO)))
+            .chain((0..10_000).map(|_| rng.random_range(-MAX_PICO..=MAX_PICO)))
         {
             let amount = Credits::from_pico(pico).unwrap();
             let reference: Decimal128 = amount.to_string().parse().unwrap();
@@ -456,19 +456,19 @@ mod tests {
 
     #[test]
     fn randomized_decimal_round_trips_and_conservation() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(1672);
         for _ in 0..10_000 {
-            let pico = rng.gen_range(-MAX_PICO..=MAX_PICO);
+            let pico = rng.random_range(-MAX_PICO..=MAX_PICO);
             let value = Credits::from_pico(pico).unwrap();
             assert_eq!(value.to_string().parse::<Credits>().unwrap(), value);
             assert_eq!(Credits::from_bson(value.into(), SCALE).unwrap(), value);
-            let rate = Credits::from_pico(rng.gen_range(0..=1_000_000_000_000_000_000)).unwrap();
-            let quantity = rng.gen_range(0..=1_000_000);
+            let rate = Credits::from_pico(rng.random_range(0..=1_000_000_000_000_000_000)).unwrap();
+            let quantity = rng.random_range(0..=1_000_000);
             let total = rate.checked_mul(quantity).unwrap();
-            let allowance = rate.checked_mul(rng.gen_range(0..=quantity)).unwrap();
+            let allowance = rate.checked_mul(rng.random_range(0..=quantity)).unwrap();
             let remainder = total.checked_sub(allowance).unwrap();
-            let grant = Credits::from_pico(rng.gen_range(0..=remainder.pico())).unwrap();
+            let grant = Credits::from_pico(rng.random_range(0..=remainder.pico())).unwrap();
             let wallet = remainder.checked_sub(grant).unwrap();
             assert_eq!(
                 Credits::checked_sum([allowance, grant, wallet]).unwrap(),

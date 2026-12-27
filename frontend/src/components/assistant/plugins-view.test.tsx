@@ -228,17 +228,32 @@ describe("PluginsView", () => {
     expect(JSON.parse(advanced.getAttribute("data-search") ?? "null")).toEqual({ tab: "services", action: "add-service" });
   });
 
-  it("creates a personal Chrono LLM model connection and keeps model setup paths explicit", async () => {
+  it("keeps personal hosted setup for legacy providers with no own-key flag", async () => {
     mockLoaded({ catalogRows: [...catalog, { ...catalog[1]!, slug: "chrono-llm", name: "Chrono LLM", platform_key: { available: true } } as CatalogEntry] });
     mocks.createConnect.mockResolvedValue("/connect/chrono-llm");
     const user = userEvent.setup();
     render(<PluginsView />);
     await user.click(screen.getByRole("button", { name: "Add a model connection" }));
     const picker = screen.getByRole("dialog");
-    expect(within(picker).getByRole("link", { name: "Custom OpenAI-compatible endpoint" })).toHaveAttribute("data-search", JSON.stringify({ tab: "services", action: "add-service" }));
+    expect(picker.querySelector('[data-to="/keys"]')).toBeNull();
     await user.click(within(picker).getByRole("button", { name: "Chrono LLM" }));
     expect(mocks.createConnect).toHaveBeenCalledWith({ serviceSlug: "chrono-llm", personal: true });
     expect(await screen.findByRole("dialog", { name: "Hosted connection" })).toBeInTheDocument();
+  });
+
+  it("excludes providers that reject personal keys only from the model picker", async () => {
+    const inference = { wire_protocol: "openai_completions", model_list: true, binding: "user" } as const;
+    mockLoaded({ catalogRows: [
+      { ...catalog[1]!, inference: { ...inference, accepts_own_keys: true } },
+      { ...catalog[1]!, slug: "chrono-llm-public", name: "Chrono LLM (public)", inference: { ...inference, accepts_own_keys: false } },
+    ], keyRows: [{ ...keys[0]!, catalog_service_slug: "chrono-llm-public" }] });
+    render(<PluginsView />);
+    const connected = screen.getByRole("button", { name: "Manage Chrono LLM (public)" });
+    expect(within(connected).getByText("AI model")).toBeVisible();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Add a model connection" }));
+    const picker = within(screen.getByRole("dialog"));
+    expect(picker.getByRole("button", { name: "OpenAI" })).toBeVisible();
+    expect(picker.queryByText("Chrono LLM (public)")).toBeNull();
   });
 
   it("keeps secondary org actions inside the same card without activating Manage", async () => {
@@ -263,7 +278,7 @@ describe("PluginsView", () => {
     await userEvent.setup().click(screen.getByRole("button", { name: "Add a model connection" }));
     const picker = screen.getByRole("dialog");
     expect(within(picker).getByRole("button", { name: "DeepSeek" })).toBeVisible();
-    expect(within(picker).getByRole("link", { name: "Custom OpenAI-compatible endpoint" }).querySelector("svg")).not.toBeNull();
+    expect(within(picker).getByRole("button", { name: "Custom OpenAI-compatible endpoint" }).querySelector("svg")).not.toBeNull();
   });
 
   it("connects from the keyboard", async () => {

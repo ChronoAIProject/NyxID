@@ -193,17 +193,6 @@ NyxID signs the grant snapshot, mode, IDs, scopes, app identity, and request con
 
 Deploy the backend and consent UI together before enabling this mode in callers. The dedicated incremental decision endpoint rejects requests on old backend replicas instead of silently replacing the grant. Old authorization servers that do not implement the mode must not be used as a fallback.
 
-### Aevatar Channel integration boundary
-
-Aevatar's Channel editor can use repeated `required_service_ids` on its own edit URL to carry the exact NyxID UserService IDs and focus `#services`. **That editor parameter is an Aevatar contract**, not a NyxID authorization request parameter. The caller must:
-
-1. Resolve and validate the IDs, and compare them with its effective grant and current channel selection. Already authorized services only need local selection.
-2. Save the unsaved editor draft and return location behind an opaque `state`, then start Authorization Code + PKCE with `include_granted_scopes=true`, the newly needed OAuth scopes in `scope`, and the missing IDs as `requested_service_ids`. Include the binding hash when the existing handle should be updated.
-3. Validate state, exchange the code, and re-read actual access before marking the missing services available. A redirect alone is not proof that access was granted. Refresh or replace locally cached credentials as appropriate.
-4. Restore the draft and preselect newly authorized required services. Persist Channel changes only when the user presses **Save changes**. Cancel, expiry, and conflict must preserve the draft and offer a fresh authorization attempt.
-
-This NyxID contract does not add the Services button, callback handling, or draft persistence to the separate Aevatar console repository.
-
 ## Related guides
 
 - [Developer apps](/docs/web/guides/developer-apps)

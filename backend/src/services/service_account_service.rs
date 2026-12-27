@@ -2,7 +2,7 @@ use chrono::{Duration, Utc};
 use futures::TryStreamExt;
 use mongodb::Database;
 use mongodb::bson::{self, doc};
-use rand::RngCore;
+use rand::Rng;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -33,14 +33,14 @@ pub struct ClientCredentialsResponse {
 /// Generate a client_id: "sa_" + 24 hex chars (12 random bytes).
 fn generate_client_id() -> String {
     let mut bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::crypto::os_rng().fill_bytes(&mut bytes);
     format!("sa_{}", hex::encode(bytes))
 }
 
 /// Generate a client_secret: "sas_" + 64 hex chars (32 random bytes).
 fn generate_client_secret() -> String {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::crypto::os_rng().fill_bytes(&mut bytes);
     format!("sas_{}", hex::encode(bytes))
 }
 
@@ -642,6 +642,7 @@ pub async fn authenticate_client_credentials(
     client_secret: &str,
     requested_scope: Option<&str>,
 ) -> AppResult<ClientCredentialsResponse> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     let sa = authenticate_client(db, client_id, client_secret).await?;
 
     #[cfg(test)]

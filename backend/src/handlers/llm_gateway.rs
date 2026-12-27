@@ -19,7 +19,12 @@ use crate::services::{
     llm_usage_service, notification_service, operation_descriptor, proxy_service, sse_parser,
 };
 
-use crate::services::llm_gateway_service::credential_class as llm_credential_class;
+use crate::services::llm_gateway_service::{
+    credential_class as llm_credential_class, resolve_provider_slug_with_fallback,
+};
+#[cfg(test)]
+use llm_gateway_service::gateway_protocol::force_stream_usage_bytes_for_provider;
+use llm_gateway_service::gateway_protocol::{Prepared, Protocol, ResponseFormat};
 
 fn resale_usage_from_optional_reported(
     metric: BillingMetric,
@@ -61,41 +66,6 @@ pub(crate) fn enforce_llm_billing_classification(
             .copied(),
         expected,
     )
-}
-
-fn supports_stream_options_include_usage(provider_slug: &str) -> bool {
-    matches!(provider_slug, "openai" | "deepseek" | "xai")
-}
-
-fn should_force_stream_usage(provider_slug: &str, path: &str, body: &serde_json::Value) -> bool {
-    supports_stream_options_include_usage(provider_slug)
-        && path.contains("chat/completions")
-        && body.get("stream").and_then(|value| value.as_bool()) == Some(true)
-}
-
-fn force_stream_usage_for_provider(
-    provider_slug: &str,
-    path: &str,
-    mut body: serde_json::Value,
-) -> serde_json::Value {
-    if should_force_stream_usage(provider_slug, path, &body) {
-        llm_usage_service::force_stream_options_include_usage(&mut body);
-    }
-    body
-}
-
-fn force_stream_usage_bytes_for_provider(
-    provider_slug: &str,
-    path: &str,
-    body_bytes: bytes::Bytes,
-) -> bytes::Bytes {
-    if body_bytes.is_empty()
-        || !supports_stream_options_include_usage(provider_slug)
-        || !path.contains("chat/completions")
-    {
-        return body_bytes;
-    }
-    llm_usage_service::force_stream_usage_bytes(body_bytes)
 }
 
 fn chatgpt_usage_callback(
@@ -466,18 +436,15 @@ async fn llm_proxy_request_inner(
         &headers,
     );
 
-    let operation_path = if !auth_user.assistant_operation_scopes.is_empty()
-        && provider_slug == "openai-codex"
-        && !body_bytes.is_empty()
-    {
-        let json: serde_json::Value = serde_json::from_slice(&body_bytes)
-            .map_err(|_| AppError::BadRequest("Invalid request JSON".into()))?;
-        llm_gateway_service::get_translator(&provider_slug)
-            .translate_request(&path, &json)?
-            .path
+    let protocol = Protocol::new(&provider_slug);
+    let scoped = if auth_user.assistant_operation_scopes.is_empty() {
+        None
     } else {
-        path.clone()
+        protocol.scoped_provider(&path, &body_bytes)?
     };
+    let operation_path = scoped
+        .as_ref()
+        .map_or_else(|| path.clone(), |p| p.path.clone());
     Box::pin(preflight_llm_deny_before_resolution(
         &state,
         &auth_user,
@@ -528,35 +495,14 @@ async fn llm_proxy_request_inner(
     let mut is_auto_connected_for_approval = false;
     let mut credential_source = None;
     let mut operation_user_service_id = None;
-    let (mut dispatch_path, dispatch_body, dispatch_headers, dispatch_base) =
-        if provider_slug == "openai-codex" && !body_bytes.is_empty() {
-            let translator = llm_gateway_service::get_translator(&provider_slug);
-            let json: serde_json::Value = serde_json::from_slice(&body_bytes)
-                .map_err(|_| AppError::BadRequest("Invalid model request".into()))?;
-            let translated = translator.translate_request(&path, &json)?;
-            (
-                translated.path,
-                bytes::Bytes::from(
-                    serde_json::to_vec(&translated.body)
-                        .map_err(|_| AppError::BadRequest("Invalid model request".into()))?,
-                ),
-                chatgpt_translator::execution_headers(),
-                translator.gateway_base_url().map(str::to_owned),
-            )
-        } else {
-            (
-                path.clone(),
-                force_stream_usage_bytes_for_provider(&provider_slug, &path, body_bytes.clone()),
-                Vec::new(),
-                None,
-            )
-        };
-    let projection = crate::services::assistant_service_execution::HttpProjection {
-        apply_agent_override: false,
-        replace_headers: provider_slug == "openai-codex",
-        base_url: dispatch_base,
-        extra_headers: dispatch_headers,
-        ..Default::default()
+    let Prepared {
+        path: mut dispatch_path,
+        body: dispatch_body,
+        projection,
+        subscription,
+    } = match scoped {
+        Some(prepared) => prepared,
+        None => protocol.provider(&path, &body_bytes)?,
     };
     let (target, resolved_via_user_service, master_credential, owner_for_approval) =
         match crate::services::assistant_service_execution::resolve_implicit_for_request(
@@ -631,40 +577,17 @@ async fn llm_proxy_request_inner(
     if llm_scope.identity.is_some() {
         crate::services::agent_operation_scope_service::validate_target(&target, method.as_str())?;
     }
-    let path = if provider_slug == "openai-codex" {
-        path
-    } else {
-        llm_scope.forwarding.clone().unwrap_or(path)
-    };
-    if provider_slug != "openai-codex" {
-        dispatch_path.clone_from(&path);
-    }
-    // Input limits check the bytes dispatch will send (Codex translation or
-    // stream-usage normalization are deterministic), before approvals and billing.
+    let path = protocol.provider_paths(path, llm_scope.forwarding.as_deref(), &mut dispatch_path);
+    let wire_body = protocol.provider_wire_body(&caller_path, &path, &body_bytes, &dispatch_body);
     if llm_scope.identity.is_some() {
-        if provider_slug == "openai-codex" && !body_bytes.is_empty() {
-            let json: serde_json::Value = serde_json::from_slice(&body_bytes)
-                .map_err(|e| AppError::BadRequest(format!("Invalid JSON body: {e}")))?;
-            let translated = llm_gateway_service::get_translator(&provider_slug)
-                .translate_request(&path, &json)?;
-            llm_scope.check_outbound(
-                &auth_user,
-                method.as_str(),
-                &translated.path,
-                query.as_deref(),
-                &serde_json::to_vec(&translated.body).unwrap_or_default(),
-                &headers,
-            )?;
-        } else {
-            llm_scope.check_outbound(
-                &auth_user,
-                method.as_str(),
-                &path,
-                query.as_deref(),
-                &force_stream_usage_bytes_for_provider(&provider_slug, &path, body_bytes.clone()),
-                &headers,
-            )?;
-        }
+        llm_scope.check_outbound(
+            &auth_user,
+            method.as_str(),
+            &dispatch_path,
+            query.as_deref(),
+            &wire_body,
+            &headers,
+        )?;
     }
 
     let mut target = target;
@@ -722,11 +645,7 @@ async fn llm_proxy_request_inner(
             ),
             llm_scope.guest,
         );
-        let permission_headers = if provider_slug == "openai-codex" {
-            chatgpt_translator::execution_header_map()
-        } else {
-            headers.clone()
-        };
+        let permission_headers = protocol.permission_headers(&headers);
         crate::services::execution_permission_dispatch::admit_http(
             &state,
             &auth_user,
@@ -889,16 +808,8 @@ async fn llm_proxy_request_inner(
     // Preserve selected credentials and Codex bearer synthesis. The shared
     // helper admits optional legacy tokens only for automatic no-auth routes.
     let delegated = if resolved_via_user_service {
-        // New path: target already carries the credential. For openai-codex,
-        // which reads the token via `extract_bearer_token`, synthesize a
-        // bearer DelegatedCredential from the resolved target when possible.
-        if provider_slug == "openai-codex" && target.auth_method == "bearer" {
-            vec![delegation_service::DelegatedCredential {
-                provider_slug: provider_slug.clone(),
-                injection_method: "bearer".to_string(),
-                injection_key: "Authorization".to_string(),
-                credential: target.credential.clone(),
-            }]
+        if let Some(bearer) = protocol.selected_bearer(&target) {
+            vec![bearer]
         } else if let Some(user_service_id) = operation_user_service_id.as_deref() {
             delegation_service::resolve_optional_auto_provision_credentials(
                 &state.db,
@@ -932,8 +843,6 @@ async fn llm_proxy_request_inner(
         })?
     };
 
-    // OpenAI Codex: use the specialized HTTP SSE transport with Responses API
-    // translation and Codex-specific headers.
     let egress_guard = assistant_decision
         .admission
         .as_ref()
@@ -990,39 +899,20 @@ async fn llm_proxy_request_inner(
                 return Err(error);
             }
         }
-        let response = if provider_slug == "openai-codex" && !body_bytes.is_empty() {
-            let body_json: serde_json::Value = serde_json::from_slice(&body_bytes)
-                .map_err(|e| AppError::BadRequest(format!("Invalid JSON body: {e}")))?;
+        let request_len = wire_body.len() as i64;
+        let response = if let Some(subscription) = subscription {
             let usage_context = llm_usage_service::UsageAuditContext {
                 db: state.db.clone(),
                 user_id: user_id_str.clone(),
                 provider_slug: Some(provider_slug.clone()),
                 service_id: Some(service_id.clone()),
-                model: body_json
-                    .get("model")
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string),
+                model: subscription.model.clone(),
                 path: path.clone(),
                 api_key_id: auth_user.api_key_id.clone(),
                 api_key_name: auth_user.api_key_name.clone(),
             };
 
-            // Path determines response format: chat/completions → Chat Completions,
-            // responses → Responses API passthrough
-            let is_chat_completions_path = path.contains("chat/completions");
-
-            let translator = llm_gateway_service::get_translator(&provider_slug);
-            let translated = translator.translate_request(&path, &body_json)?;
-
-            let request_len = serde_json::to_vec(&translated.body)
-                .map(|bytes| bytes.len() as i64)
-                .unwrap_or(body_bytes.len() as i64);
-
             let bearer_token = extract_bearer_token(&delegated)?;
-            let is_streaming = body_json
-                .get("stream")
-                .and_then(|s| s.as_bool())
-                .unwrap_or(false);
             let usage_complete = chatgpt_usage_callback(
                 state.billing.clone(),
                 metered.clone(),
@@ -1031,10 +921,7 @@ async fn llm_proxy_request_inner(
                     .route
                     .as_ref()
                     .and_then(|ctx| ctx.resale.as_ref().map(|spec| spec.metric)),
-                body_json
-                    .get("model")
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string),
+                subscription.model,
             );
 
             state.billing.mark_forwarded(&metered).await?;
@@ -1049,10 +936,10 @@ async fn llm_proxy_request_inner(
                 return Err(error);
             }
             chatgpt_translator::send_to_chatgpt(
-                &translated.body,
+                &subscription.body,
                 &bearer_token,
-                is_streaming,
-                is_chat_completions_path,
+                subscription.stream,
+                subscription.chat,
                 query.as_deref(),
                 Some(usage_context),
                 Some(usage_complete),
@@ -1061,16 +948,7 @@ async fn llm_proxy_request_inner(
             )
             .await?
         } else {
-            let body = if body_bytes.is_empty() {
-                None
-            } else {
-                Some(force_stream_usage_bytes_for_provider(
-                    &provider_slug,
-                    &path,
-                    body_bytes,
-                ))
-            };
-            let request_len = body.as_ref().map(|bytes| bytes.len() as i64).unwrap_or(0);
+            let body = (!wire_body.is_empty()).then_some(wire_body);
 
             let reqwest_method = convert_method(&method)?;
             let reqwest_headers = convert_headers(&headers);
@@ -1263,13 +1141,27 @@ async fn gateway_request_inner(
         crate::services::proxy_authorization::CanonicalPath::from_mcp_built(request.uri().path())?;
     }
     let model_cancellation = crate::downstream_disconnect::request_cancellation(&request);
-    let gateway_started_at = std::time::Instant::now();
+    let gateway_started_at = crate::mw::request_trace::start_exchange();
     let gateway_uri = request.uri().clone();
     let gateway_extensions = request.extensions().clone();
     llm_gateway_service::require_ordinary_purpose(auth_user.api_key_purpose)?;
     auth_user.ensure_llm_proxy_access()?;
+    // A report may reach only its admitted assistant bridge. Both endpoints
+    // revalidate the exact turn handle, actor, model and offering/connection.
+    let report = auth_user
+        .assistant_chat
+        .as_deref()
+        .filter(|chat| chat.workspace_report());
+    let route = if let Some(chat) = report {
+        if !chat.report_model_route(request.method(), &path) {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        "assistant.platform_model"
+    } else {
+        "llm.gateway"
+    };
     auth_user
-        .ensure_live_assistant_turn(&state.db, "llm.gateway")
+        .ensure_live_assistant_turn(&state.db, route)
         .await?;
     if path == "assistant-model-context" {
         return super::assistant_platform_models::context(&state, &auth_user, request).await;
@@ -1332,6 +1224,9 @@ async fn gateway_request_inner(
             AppError::ValidationError("'model' field is required in request body".to_string())
         })?;
 
+    if report.is_some() && !model.starts_with("nyxid/") {
+        return Err(AppError::AssistantTurnRequired);
+    }
     // Reserved platform IDs must never fall through to provider-name heuristics.
     if model.starts_with("nyxid/") {
         return Box::pin(super::platform_model_gateway::execute(
@@ -1430,7 +1325,7 @@ async fn gateway_provider_request(
     query: Option<String>,
     headers: axum::http::HeaderMap,
     body_bytes: bytes::Bytes,
-    mut body_json: serde_json::Value,
+    body_json: serde_json::Value,
     model: String,
     is_streaming: bool,
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
@@ -1456,7 +1351,6 @@ async fn gateway_provider_request(
     // For OpenAI models, fall back to openai-codex if openai is not connected.
     let (provider_slug, selected) =
         resolve_provider_slug_for_caller(&state, &auth_user, primary_slug).await?;
-    body_json = force_stream_usage_for_provider(&provider_slug, &path, body_json);
 
     let service = match selected {
         Some(service) => *service,
@@ -1470,26 +1364,14 @@ async fn gateway_provider_request(
 
     let service_id = service.id.clone();
 
-    // Get the translator
-    let translator = llm_gateway_service::get_translator(&provider_slug);
-
-    // Apply translation if needed
-    let (final_path, final_body_bytes, extra_headers) = if translator.needs_translation() {
-        let translated = translator.translate_request(&path, &body_json)?;
-
-        let translated_bytes = serde_json::to_vec(&translated.body).map_err(|e| {
-            AppError::Internal(format!("Failed to serialize translated request: {e}"))
-        })?;
-
-        (
-            translated.path,
-            Some(bytes::Bytes::from(translated_bytes)),
-            translated.extra_headers,
-        )
-    } else {
-        // M-2: body_bytes guaranteed non-empty (validated above), use directly
-        (path.clone(), Some(body_bytes.clone()), vec![])
-    };
+    let protocol = Protocol::new(&provider_slug);
+    let Prepared {
+        path: final_path,
+        body,
+        projection,
+        subscription,
+    } = protocol.gateway(&path, &body_json, &body_bytes)?;
+    let final_body_bytes = Some(body);
     drop(body_json);
 
     Box::pin(preflight_llm_deny_before_resolution(
@@ -1535,17 +1417,6 @@ async fn gateway_provider_request(
     // match UserService.slug, which is user-chosen at provision time.
     let mut credential_source = None;
     let mut operation_user_service_id = None;
-    let projection = crate::services::assistant_service_execution::HttpProjection {
-        apply_agent_override: false,
-        replace_headers: provider_slug == "openai-codex",
-        base_url: translator.gateway_base_url().map(str::to_owned),
-        extra_headers: if provider_slug == "openai-codex" {
-            chatgpt_translator::execution_headers()
-        } else {
-            extra_headers.clone()
-        },
-        ..Default::default()
-    };
     let (target, resolved_via_user_service, master_credential) =
         match crate::services::assistant_service_execution::resolve_implicit_for_request(
             &state,
@@ -1738,11 +1609,7 @@ async fn gateway_provider_request(
             ),
             llm_scope.guest,
         );
-        let permission_headers = if provider_slug == "openai-codex" {
-            chatgpt_translator::execution_header_map()
-        } else {
-            headers.clone()
-        };
+        let permission_headers = protocol.permission_headers(&headers);
         crate::services::execution_permission_dispatch::admit_http(
             &state,
             &auth_user,
@@ -1905,14 +1772,9 @@ async fn gateway_provider_request(
 
     // Match the provider route: selected credentials stay on their existing
     // path; automatic no-auth routes can add optional legacy provider tokens.
-    let delegated = if resolved_via_user_service {
-        if provider_slug == "openai-codex" && target.auth_method == "bearer" {
-            vec![delegation_service::DelegatedCredential {
-                provider_slug: provider_slug.clone(),
-                injection_method: "bearer".to_string(),
-                injection_key: "Authorization".to_string(),
-                credential: target.credential.clone(),
-            }]
+    let mut delegated = if resolved_via_user_service {
+        if let Some(bearer) = protocol.selected_bearer(&target) {
+            vec![bearer]
         } else if let Some(user_service_id) = billing_ctx.user_service_id.as_deref() {
             delegation_service::resolve_optional_auto_provision_credentials(
                 &state.db,
@@ -1950,27 +1812,7 @@ async fn gateway_provider_request(
     let reqwest_method = convert_method(&method)?;
     let mut reqwest_headers = convert_headers(&headers);
 
-    // Remove forwarded headers that the translator wants to override, so
-    // the translator's version takes precedence (reqwest appends, not replaces).
-    for (key, _) in &extra_headers {
-        if let Ok(name) = reqwest::header::HeaderName::from_bytes(key.as_bytes()) {
-            reqwest_headers.remove(&name);
-        }
-    }
-
-    // L-4: Extend delegated credentials immutably via iterator chaining
-    let delegated: Vec<_> =
-        delegated
-            .into_iter()
-            .chain(extra_headers.iter().map(|(key, value)| {
-                delegation_service::DelegatedCredential {
-                    provider_slug: provider_slug.clone(),
-                    injection_method: "header".to_string(),
-                    injection_key: key.clone(),
-                    credential: value.clone().into(),
-                }
-            }))
-            .collect();
+    protocol.apply_gateway_headers(&projection, &mut reqwest_headers, &mut delegated);
 
     // Construct usage context once -- all branches share the same fields.
     let usage_context = llm_usage_service::UsageAuditContext {
@@ -1989,8 +1831,6 @@ async fn gateway_provider_request(
         .map(|body| body.len() as i64)
         .unwrap_or(0);
 
-    // OpenAI Codex: use the specialized HTTP SSE transport and preserve query
-    // parameters on the translated request.
     let egress_guard = assistant_decision
         .admission
         .as_ref()
@@ -2047,17 +1887,8 @@ async fn gateway_provider_request(
                 return Err(error);
             }
         }
-        let response = if provider_slug == "openai-codex" {
+        let response = if let Some(subscription) = subscription {
             let bearer_token = extract_bearer_token(&delegated)?;
-            // final_body_bytes is already the translated Responses API body
-            let translated_body: serde_json::Value = serde_json::from_slice(
-                final_body_bytes.as_deref().unwrap_or(&[]),
-            )
-            .map_err(|e| AppError::Internal(format!("Failed to parse translated body: {e}")))?;
-
-            // Path determines response format: chat/completions → translate back
-            // to Chat Completions, responses → return Responses API as-is
-            let is_chat_completions_path = path.contains("chat/completions");
             let usage_complete = chatgpt_usage_callback(
                 state.billing.clone(),
                 metered.clone(),
@@ -2081,10 +1912,10 @@ async fn gateway_provider_request(
                 return Err(error);
             }
             chatgpt_translator::send_to_chatgpt(
-                &translated_body,
+                &subscription.body,
                 &bearer_token,
-                is_streaming,
-                is_chat_completions_path,
+                subscription.stream,
+                subscription.chat,
                 query.as_deref(),
                 Some(usage_context),
                 Some(usage_complete),
@@ -2134,10 +1965,8 @@ async fn gateway_provider_request(
                 .await?;
             llm_usage_service::warn_http_usage_encoding(&service_id, &downstream_response);
 
-            // If translator needs translation, parse and translate the response
-            if translator.needs_translation() && !downstream_response.status().is_redirection() {
-                if is_streaming {
-                    // Streaming: translate SSE events on the fly
+            match protocol.response(downstream_response.status().is_redirection(), is_streaming) {
+                ResponseFormat::Stream(translator) => {
                     build_translated_sse_response(
                         downstream_response,
                         translator,
@@ -2148,8 +1977,8 @@ async fn gateway_provider_request(
                         request_len,
                     )
                     .await?
-                } else {
-                    // Non-streaming: buffer and translate the full response
+                }
+                ResponseFormat::Json(translator) => {
                     build_translated_json_response(
                         downstream_response,
                         translator.as_ref(),
@@ -2160,17 +1989,18 @@ async fn gateway_provider_request(
                     )
                     .await?
                 }
-            } else {
-                build_filtered_response(
-                    downstream_response,
-                    location.as_ref(),
-                    Some(usage_context),
-                    idle_timeout_secs,
-                    metered.clone(),
-                    state.billing.clone(),
-                    request_len,
-                )
-                .await?
+                ResponseFormat::Passthrough => {
+                    build_filtered_response(
+                        downstream_response,
+                        location.as_ref(),
+                        Some(usage_context),
+                        idle_timeout_secs,
+                        metered.clone(),
+                        state.billing.clone(),
+                        request_len,
+                    )
+                    .await?
+                }
             }
         };
 
@@ -2248,16 +2078,11 @@ fn check_channel_guest_model_request(
 /// Assistant selection is resolved before legacy provider fallback. In
 /// particular an org primary must reach its exact consent gate instead of
 /// silently becoming a personal Codex request.
-type ProviderSelection = (
-    String,
-    Option<Box<crate::models::downstream_service::DownstreamService>>,
-);
-
 async fn resolve_provider_slug_for_caller(
     state: &AppState,
     auth: &AuthUser,
     primary: &str,
-) -> AppResult<ProviderSelection> {
+) -> AppResult<llm_gateway_service::ProviderSelection> {
     let Some(chat) = auth.assistant_chat.as_deref() else {
         return resolve_provider_slug_with_fallback(
             &state.db,
@@ -2275,10 +2100,7 @@ async fn resolve_provider_slug_for_caller(
             "turn_id":&chat.turn_id, "expires_at":{"$gt":bson::DateTime::now()},
         })
         .await?;
-    let mut slugs = vec![primary];
-    if primary == "openai" {
-        slugs.push("openai-codex");
-    }
+    let slugs = llm_gateway_service::provider_candidates(primary);
     let mut primary_available = None;
     for slug in slugs {
         let (service, _) =
@@ -2329,101 +2151,6 @@ async fn resolve_provider_slug_for_caller(
         return Ok((primary.to_owned(), primary_available));
     }
     resolve_provider_slug_with_fallback(&state.db, &chat.user_id, primary).await
-}
-
-/// Try primary slug, then fall back to openai-codex for OpenAI models.
-async fn resolve_provider_slug_with_fallback(
-    db: &mongodb::Database,
-    user_id: &str,
-    primary_slug: &str,
-) -> AppResult<ProviderSelection> {
-    use crate::models::provider_config::{COLLECTION_NAME as PROVIDER_CONFIGS, ProviderConfig};
-    use crate::models::user_provider_token::COLLECTION_NAME as USER_PROVIDER_TOKENS;
-    use futures::TryStreamExt;
-
-    // Both candidates share one provider batch and one owner-grant snapshot.
-    let mut candidate_slugs = vec![primary_slug];
-    if primary_slug == "openai" {
-        candidate_slugs.push("openai-codex");
-    }
-    let providers: Vec<ProviderConfig> = db
-        .collection::<ProviderConfig>(PROVIDER_CONFIGS)
-        .find(doc! { "slug": { "$in": candidate_slugs }, "is_active": true })
-        .await?
-        .try_collect()
-        .await?;
-    let primary_provider = providers.iter().find(|p| p.slug == primary_slug);
-    let mut primary_service = None;
-    if let Some(provider) = primary_provider
-        && let Ok(service) =
-            llm_gateway_service::resolve_llm_service_for_provider(db, provider).await
-    {
-        let grants =
-            crate::services::platform_key_service::OwnerGrants::load_for_listing(db, user_id)
-                .await?;
-        if crate::services::platform_key_service::available_with_grants(
-            &service,
-            Some(provider),
-            user_id,
-            &grants,
-        ) {
-            return Ok((primary_slug.to_owned(), Some(Box::new(service))));
-        }
-        // A new-path BYOK connection may not have a legacy provider token.
-        if crate::services::user_service_service::has_active_catalog_connection(
-            db,
-            user_id,
-            &service.id,
-        )
-        .await?
-        {
-            return Ok((primary_slug.to_owned(), Some(Box::new(service))));
-        }
-        primary_service = Some(Box::new(service));
-    }
-
-    // Only presence matters for routing. Credential resolution reads the
-    // selected provider's token independently at dispatch.
-    #[derive(serde::Deserialize)]
-    struct ConnectedProvider {
-        provider_config_id: String,
-    }
-    let fallback = providers
-        .iter()
-        .find(|p| primary_slug == "openai" && p.slug == "openai-codex");
-    let candidates = [primary_provider, fallback];
-    let ids: Vec<_> = candidates.iter().flatten().map(|p| &p.id).collect();
-    if !ids.is_empty() {
-        let connected: Vec<ConnectedProvider> = db
-            .collection::<ConnectedProvider>(USER_PROVIDER_TOKENS)
-            .find(doc! {
-                "user_id": user_id,
-                "provider_config_id": {"$in":ids},
-                "status": { "$in": ["active", "expired"] },
-            })
-            .projection(doc! {"_id":0,"provider_config_id":1})
-            .await?
-            .try_collect()
-            .await?;
-        for provider in candidates.into_iter().flatten() {
-            if connected
-                .iter()
-                .any(|token| token.provider_config_id == provider.id)
-            {
-                let selected = if provider.slug == primary_slug {
-                    primary_service
-                } else {
-                    None
-                };
-                return Ok((provider.slug.clone(), selected));
-            }
-        }
-    }
-
-    // Neither primary nor fallback available
-    Err(AppError::BadRequest(format!(
-        "Provider '{primary_slug}' not connected. Connect at /providers."
-    )))
 }
 
 /// Extract the bearer token from delegated credentials.
@@ -3530,6 +3257,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_gateway_status_and_first_service_follow_catalog_order() {
+        use crate::models::{
+            downstream_service::{self, test_helpers::dummy_service},
+            provider_config, user_service,
+        };
+        use crate::test_utils::{
+            connect_test_database_with_command_handler, test_app_state, test_auth_user,
+            test_user_service,
+        };
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{Arc, Mutex};
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let observer = reads.clone();
+        let db = connect_test_database_with_command_handler(
+            "llm_routes",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(event) = event
+                    && event.command_name == "find"
+                {
+                    observer.lock().unwrap().push(event.command);
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let actor = "00000000-0000-4000-8000-000000000001";
+        use crate::models::user::{self, UserType};
+        db.collection::<user::User>(user::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user(actor, UserType::Person))
+            .await
+            .unwrap();
+        let state = test_app_state(db.clone());
+        let base = state.config.base_url.trim_end_matches('/').to_owned();
+        let app = axum::Router::new().route(
+            "/api/v1/llm/status",
+            axum::routing::get(move || {
+                super::llm_status(axum::extract::State(state), test_auth_user(actor))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/api/v1/llm/status",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let now = bson::DateTime::now();
+        db.collection::<bson::Document>(provider_config::COLLECTION_NAME)
+            .insert_one(bson::doc! {
+                "_id":"p","name":"OpenAI","slug":"openai","provider_type":"api_key",
+                "is_active":true,"created_by":"test","created_at":now,"updated_at":now,
+            })
+            .await
+            .unwrap();
+        let catalog = db.collection::<downstream_service::DownstreamService>(
+            downstream_service::COLLECTION_NAME,
+        );
+        let connections = db.collection::<user_service::UserService>(user_service::COLLECTION_NAME);
+        for order in [["a", "b"], ["b", "a"]] {
+            catalog.delete_many(bson::doc! {}).await.unwrap();
+            for id in order {
+                let mut service = dummy_service();
+                service.id = id.into();
+                service.is_active = true;
+                service.slug = format!("llm-{id}");
+                service.provider_config_id = Some("p".into());
+                catalog.insert_one(service).await.unwrap();
+            }
+            for connected in ["", "a", "b", "ab"] {
+                connections.delete_many(bson::doc! {}).await.unwrap();
+                for id in order.into_iter().filter(|id| connected.contains(*id)) {
+                    connections
+                        .insert_one(test_user_service(id, actor, id, id, Some(id), None))
+                        .await
+                        .unwrap();
+                }
+                reads.lock().unwrap().clear();
+                let response = client.get(&url).send().await.unwrap();
+                assert_eq!(response.status(), 200);
+                let body: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(body["gateway_url"], format!("{base}/api/v1/llm/gateway/v1"));
+                assert_eq!(
+                    body["supported_models"],
+                    serde_json::json!([
+                        "gpt-*",
+                        "o1-*",
+                        "o3-*",
+                        "o4-*",
+                        "chatgpt-*",
+                        "claude-*",
+                        "gemini-*",
+                        "mistral-*",
+                        "codestral-*",
+                        "pixtral-*",
+                        "ministral-*",
+                        "open-mistral-*",
+                        "devstral-*",
+                        "magistral-*",
+                        "command-*",
+                        "embed-*",
+                        "rerank-*",
+                        "deepseek-*",
+                        "grok-*"
+                    ])
+                );
+                assert_eq!(body["providers"].as_array().unwrap().len(), 2);
+                for (row, id) in body["providers"].as_array().unwrap().iter().zip(order) {
+                    assert_eq!(
+                        row["status"],
+                        if connected.contains(id) {
+                            "ready"
+                        } else {
+                            "not_connected"
+                        }
+                    );
+                    assert_eq!(row["proxy_url"], format!("{base}/api/v1/llm/openai/v1"));
+                }
+                let count = |name: &str| {
+                    reads
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|cmd| cmd.get_str("find") == Ok(name))
+                        .count()
+                };
+                assert_eq!(count(provider_config::COLLECTION_NAME), 1);
+                assert_eq!(count(user_service::COLLECTION_NAME), 2);
+                reads.lock().unwrap().clear();
+                let route = super::resolve_provider_slug_with_fallback(&db, actor, "openai").await;
+                assert_eq!(count(provider_config::COLLECTION_NAME), 1);
+                assert_eq!(count(downstream_service::COLLECTION_NAME), 1);
+                assert_eq!(count(user_service::COLLECTION_NAME), 1);
+                if connected.contains(order[0]) {
+                    let (slug, selected) = route.unwrap();
+                    assert_eq!(slug, "openai");
+                    assert_eq!(selected.unwrap().id, order[0]);
+                } else {
+                    assert!(
+                        matches!(route, Err(crate::errors::AppError::BadRequest(message))
+                        if message == "Provider 'openai' not connected. Connect at /providers.")
+                    );
+                }
+            }
+        }
+        server.abort();
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn gateway_provider_selection_batches_grants_and_reuses_primary_and_fallback_providers() {
         use crate::models::{
             downstream_service::{
@@ -3807,6 +3684,22 @@ mod tests {
     }
 
     #[test]
+    fn differential_replay_stream_usage() {
+        let body = bytes::Bytes::from_static(br#"{"model":"gpt-4o-mini","stream":true}"#);
+        let record = || {
+            let rewritten =
+                force_stream_usage_bytes_for_provider("openai", "chat/completions", body.clone());
+            let output: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+            assert_eq!(output["stream_options"]["include_usage"], true);
+            serde_json::json!({
+                "input": {"provider":"openai","path":"chat/completions","body":body.as_ref()},
+                "prepared_body": rewritten.as_ref()
+            })
+        };
+        crate::differential_replay::compare("stream", record(), record());
+    }
+
+    #[test]
     fn force_stream_usage_bytes_only_for_supported_provider() {
         let body = bytes::Bytes::from_static(br#"{"model":"gpt-4o-mini","stream":true}"#);
         let forced =
@@ -3904,6 +3797,16 @@ mod tests {
             converted.get("authorization").map(|v| v.to_str().unwrap()),
             Some("Bearer tok123")
         );
+    }
+
+    #[test]
+    fn standalone_llm_gateway_drops_spoofed_assertions() {
+        let mut incoming = axum::http::HeaderMap::new();
+        incoming.insert("x-nyxid-identity-token", "spoof".parse().unwrap());
+        incoming.insert("x-nyxid-agent-id", "spoof".parse().unwrap());
+        let forwarded =
+            crate::services::proxy_service::collect_forward_headers(&convert_headers(&incoming));
+        assert!(forwarded.is_empty());
     }
 
     #[test]

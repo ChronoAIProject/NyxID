@@ -161,7 +161,7 @@ for (const theme of ["light", "dark"] as const)
             name: "Service fixture",
           });
           await targetBounds(
-            services.getByRole("button", { name: "Aevatar", exact: true }),
+            services.getByRole("button", { name: "GitHub", exact: true }),
             services,
             width,
           );

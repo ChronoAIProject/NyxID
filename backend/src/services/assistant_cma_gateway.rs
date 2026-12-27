@@ -416,6 +416,9 @@ pub(crate) fn catalog_execution_fingerprint(service: &DownstreamService) -> Stri
         "delegation_token_scope":service.delegation_token_scope,
         "proxy_operation_policy":service.proxy_operation_policy,
     });
+    if service.identity_include_principal {
+        projection["identity_include_principal"] = json!(true);
+    }
     if let Some(issuer) = &service.identity_token_issuer {
         projection["identity_token_issuer"] = json!(issuer);
     }
@@ -772,6 +775,7 @@ impl CatalogCmaGateway {
                 &self.jwt_keys,
                 &self.config,
                 &principal,
+                &super::identity_service::PrincipalClaims::delegated(),
                 service,
                 &self.db,
             )
@@ -1090,14 +1094,70 @@ impl CatalogCmaGateway {
         idempotency_key: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> CmaResult<(u16, Value)> {
+        // Only this request path revalidates native chat and leased watch
+        // authority before sending. Management-only requests have no key.
+        use super::identity_service::PrincipalClaims;
+        let caller = if let Some((chat, _)) = &self.native_authority {
+            PrincipalClaims::authenticated(
+                &crate::mw::auth::AuthMethod::ApiKey,
+                owner_id,
+                Some(&chat.api_key_id),
+                Some(chat),
+                None,
+            )
+        } else if let Some((watch, _)) = &self.watch_authority {
+            PrincipalClaims::key(&watch.api_key_id, owner_id, None, Some(&watch.agent_id))
+        } else {
+            PrincipalClaims::delegated()
+        };
+        let (response, base) = self
+            .exchange(
+                owner_id,
+                method,
+                segments,
+                cursor,
+                extra_query,
+                idempotency_key,
+                body,
+                &caller,
+            )
+            .await?;
+        let status = response.status().as_u16();
+        let body = bounded_body(response).await;
+        if !(200..300).contains(&status) {
+            return Err(map_status(status, body.as_ref().ok(), &base));
+        }
+        Ok((status, body?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange(
+        &self,
+        owner_id: &str,
+        method: reqwest::Method,
+        segments: &[&str],
+        cursor: Option<&str>,
+        extra_query: &[(&str, &str)],
+        idempotency_key: Option<&str>,
+        body: Option<Vec<u8>>,
+        caller: &super::identity_service::PrincipalClaims,
+    ) -> CmaResult<(reqwest::Response, Url)> {
         let (service, owner, base) = self.resolve(owner_id).await?;
         let url = endpoint_url_with_query(&base, segments, cursor, extra_query)?;
         let principal = super::identity_service::Principal::from(&owner);
+        if matches!(caller, super::identity_service::PrincipalClaims::Person)
+            && (!service.identity_include_principal
+                || self.native_authority.is_some()
+                || self.watch_authority.is_some())
+        {
+            return Err(CmaGatewayError::ConfigurationRequired);
+        }
         let assertion = zeroize::Zeroizing::new(
             super::identity_service::generate_identity_assertion(
                 &self.jwt_keys,
                 &self.config,
                 &principal,
+                caller,
                 &service,
                 &self.db,
             )
@@ -1180,12 +1240,7 @@ impl CatalogCmaGateway {
             .execute(request)
             .await
             .map_err(|e| catalog_http_error(&service, method.as_str(), url.path(), e))?;
-        let status = response.status().as_u16();
-        let body = bounded_body(response).await;
-        if !(200..300).contains(&status) {
-            return Err(map_status(status, body.as_ref().ok(), &base));
-        }
-        Ok((status, body?))
+        Ok((response, base))
     }
 
     async fn lifecycle(
@@ -1440,9 +1495,11 @@ mod native_policy_tests {
         let f = orchestrator_fixture("cma_watch_enrichment_authority").await;
         let reads = Arc::new(AtomicUsize::new(0));
         let observed = reads.clone();
+        let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new().route(
             "/api/v1/agents/agt_observed",
-            get(move || {
+            get(move |headers: axum::http::HeaderMap| {
+                tx.send(headers).unwrap();
                 observed.fetch_add(1, Ordering::SeqCst);
                 async {
                     Json(json!({
@@ -1459,6 +1516,7 @@ mod native_policy_tests {
         catalog.slug = "cma".into();
         catalog.base_url = base.clone();
         catalog.identity_propagation_mode = "jwt".into();
+        catalog.identity_include_principal = true;
         db.collection::<DownstreamService>("downstream_services")
             .insert_one(&catalog)
             .await
@@ -1584,6 +1642,16 @@ mod native_policy_tests {
             .await
             .unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        let claims = crate::services::identity_service::verified_assertion(
+            &f.state,
+            &received.try_recv().unwrap(),
+            catalog.identity_jwt_audience.as_deref().unwrap(),
+        );
+        assert_eq!(claims["principal_kind"], "agent");
+        assert_eq!(claims["owner_sub"], watch.user_id);
+        assert_eq!(claims["api_key_id"], watch.api_key_id);
+        assert_eq!(claims["agent_id"], watch.agent_id);
 
         // A same-ID lease expiry must stop the next supplemental provider read.
         watches
@@ -2385,6 +2453,25 @@ fn parse_transcript(body: &Value, agent_id: &str) -> CmaResult<CmaTranscript> {
     })
 }
 
+fn parse_agents(body: &Value, owner_id: &str) -> CmaResult<CmaPage<CmaAgent>> {
+    let items = page_items(body, "agents")?;
+    if items.len() > 8 {
+        return Err(CmaGatewayError::InvalidResponse);
+    }
+    let mut owned = Vec::with_capacity(items.len());
+    for value in items {
+        match parse_agent(value, owner_id, &id(value, "id")?) {
+            Ok(agent) => owned.push(agent),
+            Err(CmaGatewayError::ResourceNotOwned) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(CmaPage {
+        items: owned,
+        next_cursor: next_cursor(body)?,
+    })
+}
+
 fn parse_agent(body: &Value, owner_id: &str, agent_id: &str) -> CmaResult<CmaAgent> {
     let value = body.get("agent").unwrap_or(body);
     if id(value, "id")? != agent_id {
@@ -2637,22 +2724,7 @@ impl CmaGateway for CatalogCmaGateway {
                 None,
             )
             .await?;
-        let items = page_items(&body, "agents")?;
-        if items.len() > 8 {
-            return Err(CmaGatewayError::InvalidResponse);
-        }
-        let mut owned = Vec::with_capacity(items.len());
-        for value in items {
-            match parse_agent(value, owner_id, &id(value, "id")?) {
-                Ok(agent) => owned.push(agent),
-                Err(CmaGatewayError::ResourceNotOwned) => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(CmaPage {
-            items: owned,
-            next_cursor: next_cursor(&body)?,
-        })
+        parse_agents(&body, owner_id)
     }
     async fn write_agent_file(
         &self,
@@ -3777,6 +3849,9 @@ mod tests {
         changed.base_url = "https://another-deployment.example".into();
         assert_ne!(digest, catalog_execution_fingerprint(&changed));
         changed = original.clone();
+        changed.identity_include_principal = true;
+        assert_ne!(digest, catalog_execution_fingerprint(&changed));
+        changed = original.clone();
         changed.identity_jwt_audience = Some("other-audience".into());
         assert_ne!(digest, catalog_execution_fingerprint(&changed));
         changed = original.clone();
@@ -3799,3 +3874,5 @@ mod tests {
         ));
     }
 }
+
+pub(crate) mod workspace;

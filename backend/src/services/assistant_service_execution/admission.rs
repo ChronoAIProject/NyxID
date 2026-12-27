@@ -307,7 +307,21 @@ impl Admission {
         }
         let model =
             self.operation_identity["kind"] == "raw_inference" && !is_shared_chat(&self.chat);
-        let binding_matches = if model {
+        let binding_matches = if model
+            && self.chat.org_agent_access.is_none()
+            && !self.chat.guest
+            && service.user_id == self.chat.user_id
+        {
+            // Direct owner access above is local. The active row just read for
+            // this revalidation is also the first input to the live projection.
+            super::authority::personal_model_binding_matches(
+                db,
+                service,
+                &self.api_key_id,
+                &self.binding,
+            )
+            .await?
+        } else if model {
             super::authority::model_bindings_match(
                 db,
                 connection,

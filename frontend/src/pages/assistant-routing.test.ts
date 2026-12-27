@@ -21,27 +21,37 @@ describe("assistantChatSurface", () => {
     ).toBe("direct");
   });
 
-  it("keeps persisted actor ids on the canonical pipeline", () => {
+  it("opens guest threads in NyxAgent only when enabled", () => {
+    const guest = {
+      directEnabled: true,
+      drafting: false,
+      selectedConversationId: "org-guest-" + "a".repeat(32),
+    };
+    expect(assistantChatSurface({ ...guest, nyxagentEnabled: true })).toBe("nyxagent");
+    expect(assistantChatSurface(guest)).toBe("unavailable");
+  });
+
+  it("leaves retired conversations and disabled chat unavailable", () => {
     expect(
       assistantChatSurface({
         directEnabled: true,
         drafting: false,
         selectedConversationId: "nyxid-chat-existing",
       }),
-    ).toBe("actor");
+    ).toBe("unavailable");
     expect(
       assistantChatSurface({
         directEnabled: true,
         drafting: false,
         selectedConversationId: "chatc-legacy",
       }),
-    ).toBe("actor");
+    ).toBe("unavailable");
     expect(
       assistantChatSurface({
         directEnabled: false,
         drafting: false,
       }),
-    ).toBe("actor");
+    ).toBe("unavailable");
   });
 });
 

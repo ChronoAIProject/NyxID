@@ -4,6 +4,31 @@ use super::*;
 
 pub(crate) struct Snapshot(Vec<(&'static str, Document, Vec<Document>)>);
 
+// These fixed-size groups have no session. Keep the original filter and row
+// order even for an empty $in, as both are part of the digest and write fence.
+async fn read_rows(
+    db: &Database,
+    (collection, filter): (&'static str, Document),
+) -> AppResult<(&'static str, Document, Vec<Document>)> {
+    let empty = filter
+        .get_document("_id")
+        .ok()
+        .and_then(|id| id.get_array("$in").ok())
+        .is_some_and(Vec::is_empty);
+    let rows = if empty {
+        Vec::new()
+    } else {
+        db.collection::<Document>(collection)
+            .find(filter.clone())
+            .projection(projection(collection))
+            .sort(doc! {"_id":1})
+            .await?
+            .try_collect()
+            .await?
+    };
+    Ok((collection, filter, rows))
+}
+
 pub(super) fn key_digest(key: &crate::models::api_key::ApiKey) -> String {
     let mut value = serde_json::to_value(key).expect("key serialization");
     for field in [
@@ -97,29 +122,28 @@ impl Snapshot {
         key: &str,
         credential: Option<&str>,
     ) -> AppResult<Self> {
-        let services = db
-            .collection::<Document>("user_services")
-            .find(doc! {"_id":connection})
-            .projection(projection("user_services"))
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        let service = services.first().ok_or_else(refused)?;
+        // Both selectors are known at entry. Preserve service error precedence
+        // and the original digest order, irrespective of completion order.
+        let (services, bindings) = tokio::join!(
+            read_rows(db, ("user_services", doc! {"_id":connection})),
+            read_rows(
+                db,
+                (
+                    "agent_service_bindings",
+                    doc! {"api_key_id":key,"user_service_id":connection}
+                )
+            ),
+        );
+        let services = services?;
+        let service = services.2.first().ok_or_else(refused)?;
         let endpoint = service.get_str("endpoint_id").map_err(|_| refused())?;
         let catalog = service.get_str("catalog_service_id").ok();
-        let bindings = db
-            .collection::<Document>("agent_service_bindings")
-            .find(doc! {"api_key_id":key,"user_service_id":connection})
-            .projection(projection("agent_service_bindings"))
-            .sort(doc! {"_id":1})
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
+        let bindings = bindings?;
         let mut credentials = Vec::new();
         if let Ok(id) = service.get_str("api_key_id") {
             credentials.push(id.to_owned());
         }
-        for binding in &bindings {
+        for binding in &bindings.2 {
             if let Ok(id) = binding.get_str("user_api_key_id") {
                 credentials.push(id.to_owned());
             }
@@ -133,20 +157,7 @@ impl Snapshot {
             ),
             ("user_api_keys", doc! {"_id":{"$in":credentials}}),
         ];
-        let mut rows = Vec::new();
-        for (collection, filter) in specs {
-            rows.push((
-                collection,
-                filter.clone(),
-                db.collection::<Document>(collection)
-                    .find(filter)
-                    .projection(projection(collection))
-                    .sort(doc! {"_id":1})
-                    .await?
-                    .try_collect::<Vec<_>>()
-                    .await?,
-            ));
-        }
+        let mut rows = futures::future::try_join_all(specs.map(|spec| read_rows(db, spec))).await?;
         let actor = rows
             .iter()
             .find(|(name, _, _)| *name == "api_keys")
@@ -184,7 +195,7 @@ impl Snapshot {
             memberships,
         ));
         let owner = service.get_str("user_id").map_err(|_| refused())?;
-        for (collection, filter) in [
+        let policies = [
             ("users", doc! {"_id":{"$in":[&actor,owner]}}),
             (
                 "service_approval_configs",
@@ -194,23 +205,10 @@ impl Snapshot {
                 "notification_channels",
                 doc! {"user_id":{"$in":[&actor,owner]}},
             ),
-        ] {
-            let current = db
-                .collection::<Document>(collection)
-                .find(filter.clone())
-                .projection(projection(collection))
-                .sort(doc! {"_id":1})
-                .await?
-                .try_collect()
-                .await?;
-            rows.push((collection, filter, current));
-        }
-        rows.push(("user_services", doc! {"_id":connection}, services));
-        rows.push((
-            "agent_service_bindings",
-            doc! {"api_key_id":key,"user_service_id":connection},
-            bindings,
-        ));
+        ];
+        rows.extend(futures::future::try_join_all(policies.map(|spec| read_rows(db, spec))).await?);
+        rows.push(services);
+        rows.push(bindings);
         Ok(Self(rows))
     }
 

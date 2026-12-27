@@ -1379,6 +1379,10 @@ pub async fn set_primary_org(
 
 #[derive(Serialize)]
 pub struct RemovalImpact {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    personal: Option<Vec<org_service::removal_impact::PersonalItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    personal_truncated: Option<bool>,
     bots: Vec<String>,
     connections: Vec<String>,
 }
@@ -1396,7 +1400,19 @@ pub async fn removal_impact(
         require_org_member(&state.db, &actor, &org).await?;
     }
     let impact = org_service::removal_impact::preview(&state.db, &org, &member).await?;
+    let personal = if actor == member
+        && auth.session_id.is_some()
+        && crate::services::ownership_transfer_service::handover::gate(&state.db, &actor)
+            .await
+            .is_ok()
+    {
+        Some(org_service::removal_impact::personal(&state.db, &org, &actor).await?)
+    } else {
+        None
+    };
     Ok(Json(RemovalImpact {
+        personal_truncated: personal.as_ref().map(|p| p.truncated),
+        personal: personal.map(|p| p.items),
         bots: impact.bots,
         connections: impact.connections,
     }))
@@ -1482,13 +1498,70 @@ mod tests {
             .unwrap();
         for id in ["bot", "other"] {
             db.collection("nyxbot_channels")
-                .insert_one(doc! {"user_id":&member,"channel_bot_id":id,
+                .insert_one(doc! {"_id":id,"user_id":&member,"channel_bot_id":id,
                 "bot_owner_id":&org,"bot_label":"private","agent_id":"personal","status":"active"})
                 .await
                 .unwrap();
         }
         let state = test_app_state(db.clone());
         let path = || Path((org.clone(), member.clone()));
+        use crate::services::feature_flag_service as flags;
+        crate::services::security_readiness_service::ready_test_replica(&db).await;
+        db.collection(crate::models::nyxbot_channel::THREADS_COLLECTION_NAME)
+            .insert_one(doc! {"_id":"thread","channel_id":"bot","user_id":&member})
+            .await
+            .unwrap();
+        db.collection("triggers")
+            .insert_one(doc! {"_id":"report","user_id":&member,"label":"Daily",
+            "delivery":{"type":"assistant","deliver_to":{"type":"chat","chat_id":"thread"}}})
+            .await
+            .unwrap();
+        flags::set_platform_override(
+            &db,
+            flags::COMBINED_OFFER,
+            &flags::FlagTarget::Global,
+            true,
+            &member,
+        )
+        .await
+        .unwrap();
+        let mut authenticated = test_auth_user(&member);
+        authenticated.session_id = Some(Uuid::new_v4());
+        let Json(own) = super::removal_impact(State(state.clone()), authenticated, path())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(own).unwrap()["personal"],
+            serde_json::json!([{"kind":"specialist","id":"personal","name":"private"},{"kind":"automation","id":"report","name":"Daily"}])
+        );
+        db.collection("assistant_groups").insert_many((0..=super::org_service::removal_impact::LIMIT)
+            .map(|n|doc!{"user_id":&org,"_id":format!("group-{n}"),"member_agent_ids":["personal"]})).await.unwrap();
+        let mut self_view = test_auth_user(&member);
+        self_view.session_id = Some(Uuid::new_v4());
+        let Json(capped) = super::removal_impact(State(state.clone()), self_view, path())
+            .await
+            .unwrap();
+        assert_eq!(capped.personal_truncated, Some(true));
+        let mut administrator = test_auth_user(&admin);
+        administrator.session_id = Some(Uuid::new_v4());
+        let Json(other) = super::removal_impact(State(state.clone()), administrator, path())
+            .await
+            .unwrap();
+        assert!(
+            serde_json::to_value(other)
+                .unwrap()
+                .get("personal")
+                .is_none()
+        );
+        flags::set_platform_override(
+            &db,
+            flags::COMBINED_OFFER,
+            &flags::FlagTarget::Global,
+            false,
+            &member,
+        )
+        .await
+        .unwrap();
         for actor in [&admin, &member] {
             let Json(data) =
                 super::removal_impact(State(state.clone()), test_auth_user(actor), path())

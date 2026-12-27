@@ -7,6 +7,21 @@ use crate::models::service_billing::BillingMetric;
 
 pub const COLLECTION_NAME: &str = "usage_meter";
 
+/// Private admission evidence. The requester is an opaque reference to
+/// the verified creator. No publisher, free text or workspace input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceUsage {
+    pub workspace: String,
+    pub agent: String,
+    pub generation: i64,
+    pub receipt: String,
+    pub turn: String,
+    pub thread: Option<String>,
+    pub item: Option<String>,
+    pub question: Option<String>,
+    pub requester_hash: Option<String>,
+}
+
 /// Display dimensions captured from the authorized conversation at admission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct TurnUsageIdentity {
@@ -280,6 +295,8 @@ pub struct StuckRequestExit {
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct UsageMeterRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_execution: Option<Box<WorkspaceUsage>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stuck_request_exit: Option<StuckRequestExit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

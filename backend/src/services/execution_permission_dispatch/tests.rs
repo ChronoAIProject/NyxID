@@ -40,7 +40,7 @@ fn reference_effect_digest(mut fields: serde_json::Value, body: &[u8]) -> String
 
 #[tokio::test]
 async fn effect_digest_matches_canonical_byte_array() {
-    use rand::{Rng, RngCore, SeedableRng};
+    use rand::{Rng, RngExt, SeedableRng};
 
     let fields = json!({
         "method":"POST", "path":"a\"b", "query":null, "endpoint":null,
@@ -58,13 +58,13 @@ async fn effect_digest_matches_canonical_byte_array() {
         threshold - 1,
         threshold,
         threshold + 1,
-        rng.gen_range(2 * threshold..3 * threshold),
+        rng.random_range(2 * threshold..3 * threshold),
     ] {
         bodies.push(vec![0; len]);
         rng.fill_bytes(bodies.last_mut().unwrap());
     }
     for _ in 0..32 {
-        let mut body = vec![0; rng.gen_range(0..32768)];
+        let mut body = vec![0; rng.random_range(0..32768)];
         rng.fill_bytes(&mut body);
         bodies.push(body);
     }
@@ -800,6 +800,73 @@ async fn check_covered_mcp_calls(f: &Fixture, method: &str) {
             .all(|event| event["cause"] == "permission_covered")
     );
     f.no_prompts().await;
+}
+
+#[tokio::test]
+async fn connection_projection_rejects_missing_endpoint_or_catalog() {
+    let f = Fixture::new("projection_live_rows").await;
+    let db = &f.state.db;
+    let binding =
+        || super::super::assistant_service_execution::connection_binding(db, &f.connection, &f.key);
+    let original = binding().await.unwrap();
+    let services = db.collection::<bson::Document>("user_services");
+    let service = services
+        .find_one(doc! {"_id":&f.connection})
+        .await
+        .unwrap()
+        .unwrap();
+    for (name, id, expected) in [
+        (
+            "user_endpoints",
+            service.get_str("endpoint_id").unwrap(),
+            "Service destination unavailable",
+        ),
+        (
+            "downstream_services",
+            f.catalog.as_str(),
+            "Catalog service unavailable",
+        ),
+    ] {
+        let rows = db.collection::<bson::Document>(name);
+        let row = rows
+            .find_one_and_delete(doc! {"_id":id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(binding().await, Err(AppError::NotFound(message)) if message == expected));
+        rows.insert_one(row).await.unwrap();
+        assert_eq!(binding().await.unwrap(), original);
+    }
+    f.no_prompts().await;
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn snapshot_tracks_both_credential_and_policy_changes_without_an_override() {
+    let f = Fixture::new("execution_snapshot_rows").await;
+    let db = &f.state.db;
+    let load = || authority::Snapshot::load(db, &f.connection, &f.key, None);
+    let original = load().await.unwrap();
+    assert!(original.same(&load().await.unwrap()));
+    db.collection::<bson::Document>("downstream_services")
+        .update_one(
+            doc! {"_id":&f.catalog},
+            doc! {"$set":{"base_url":"https://example.org"}},
+        )
+        .await
+        .unwrap();
+    let changed = load().await.unwrap();
+    assert!(!original.same(&changed));
+    db.collection::<bson::Document>("service_approval_configs")
+        .update_one(
+            doc! {"user_id":&f.owner,"service_id":&f.catalog},
+            doc! {"$set":{"disabled":true}},
+        )
+        .await
+        .unwrap();
+    assert!(!changed.same(&load().await.unwrap()));
+    f.no_prompts().await;
+    f.cleanup().await;
 }
 
 #[tokio::test]

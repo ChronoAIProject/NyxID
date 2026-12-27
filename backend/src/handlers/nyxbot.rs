@@ -14,6 +14,7 @@
 use crate::models::nyxbot_gateway_release::ReleaseReason;
 use crate::services::assistant_links::AssistantPage;
 use crate::services::channel_inbound_diagnostics::{self as x_diagnostics, Outcome as XOutcome};
+use crate::services::job_health::mongo::DbJob;
 use crate::services::nyxbot_channel_key as channel_key;
 use crate::services::nyxbot_dispatch_identity as dispatch_identity;
 use crate::services::nyxbot_event_record as event_record;
@@ -755,7 +756,7 @@ async fn connect_inner(
     .await
 }
 
-struct GatewayConnection;
+pub(crate) struct GatewayConnection;
 #[async_trait::async_trait]
 impl crate::services::nyxbot_channel_connection_service::ConnectionTransport for GatewayConnection {
     async fn connect_gateway(
@@ -2224,22 +2225,43 @@ async fn settle_and_wake(
     Ok(())
 }
 
+#[path = "nyxbot_watch_page.rs"]
+mod watch_page;
+
 /// Resolve pending watches: link bots created from setup links, and report
 /// finished connect links, waking the thread that is waiting.
 pub(crate) async fn process_watches(state: &AppState) -> AppResult<()> {
-    let watches: Vec<NyxbotWatch> = state
+    let page: Vec<bson::Document> = state
         .db
-        .collection::<NyxbotWatch>(WATCHES)
+        .collection(WATCHES)
         .find(doc! {"status": "pending", "expires_at": {"$gt": bson::DateTime::now()}})
         .sort(doc! {"checked_at": 1, "created_at": 1})
         .limit(100)
         .await?
         .try_collect()
         .await?;
-    if watches.is_empty() {
+    if page.is_empty() {
         return Ok(());
     }
-    let ids: Vec<&str> = watches.iter().map(|watch| watch.id.as_str()).collect();
+    let ids: Vec<_> = page
+        .iter()
+        .filter_map(|row| row.get("_id").cloned())
+        .collect();
+    let watches: Vec<NyxbotWatch> = page
+        .into_iter()
+        .filter_map(|row| {
+            bson::from_document(row)
+                .map_err(|_| tracing::warn!("Skipping unreadable watch"))
+                .ok()
+        })
+        .collect();
+    let selected = match watch_page::candidates(&state.db, &watches).await {
+        Ok(selected) => Some(selected),
+        Err(_) => {
+            tracing::warn!("Watch page selection failed, checking watches individually");
+            None
+        }
+    };
     state
         .db
         .collection::<NyxbotWatch>(WATCHES)
@@ -2249,6 +2271,12 @@ pub(crate) async fn process_watches(state: &AppState) -> AppResult<()> {
         )
         .await?;
     for watch in watches {
+        if selected
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&watch.id))
+        {
+            continue;
+        }
         let Some(_claim) = state.shutdown.background() else {
             break;
         };
@@ -2281,7 +2309,8 @@ fn resolve<'a>(state: &'a AppState, watch: &'a NyxbotWatch) -> futures::future::
 pub fn spawn_live_dispatch(state: AppState) {
     use crate::services::assistant_live::LiveEvent;
     let mut events = state.assistant_live.subscribe();
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::WatchEvents, async move {
         loop {
             let received = tokio::select! {
                 () = state.shutdown.intake_stopped() => break,
@@ -4198,6 +4227,7 @@ async fn start_chat_turn(
         .map(|upload| upload.id().to_owned())
         .collect();
     let start = TurnStart {
+        guild: None,
         title_language: None,
         automation_work: None,
         automation_parent: None,

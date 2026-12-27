@@ -260,7 +260,13 @@ async fn corrupted_partition_refuses_publication_and_historical_digest_keeps_dat
                 .unwrap()
                 .contains(&"registry_digest_mismatch".into())
         );
-        assert_eq!(list(&db, &keys, &id, "families").await.len(), 52);
+        let families = list(&db, &keys, &id, "families").await;
+        assert_eq!(families.len(), observation::families().count());
+        assert!(
+            families
+                .iter()
+                .any(|family| family["collection"] == "guild_runs")
+        );
     })
     .await;
     db.drop().await.unwrap();

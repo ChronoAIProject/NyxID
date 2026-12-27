@@ -20,6 +20,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 const GATEWAY_SLUG: &str = "cmaeg";
 const GATEWAY_TIMEOUT_SECS: u64 = 20;
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_REPLY_TIMEOUT: Duration;
+}
 const MAX_GATEWAY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) static GATEWAY_HTTP_CLIENT: LazyLock<reqwest::Client> =
@@ -312,6 +316,10 @@ async fn exchange_at_base(
                 .ok()
                 .filter(|duration| !duration.is_zero())
                 .ok_or_else(|| AppError::Forbidden("Channel reply deadline expired".into()))?;
+            #[cfg(test)]
+            let remaining = TEST_REPLY_TIMEOUT
+                .try_with(|limit| remaining.min(*limit))
+                .unwrap_or(remaining);
             request = request.timeout(remaining.min(Duration::from_secs(GATEWAY_TIMEOUT_SECS)));
         }
         let response = match request.send().await {

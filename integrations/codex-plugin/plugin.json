@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "nyxid",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Use NyxID to connect services and access them through its credential broker.",
   "author": {
     "name": "ChronoAI",
@@ -41,7 +41,7 @@
         "logo": "./assets/logo.svg"
       },
       "publication": {
-        "release_notes": "Ships a single MCP-first NyxID skill instead of the CLI skill family, declares behavior hints on every tool, and explains how to share more services with the app."
+        "release_notes": "Connects to NyxID at its new address, https://api.nyxid.ai. Sign in once more after the update; connected services and settings stay as they are."
       }
     }
   }

@@ -1,0 +1,172 @@
+# Workspaces
+
+A workspace lets you organize work with other people and their agents.
+You give a goal to an agent. It splits the goal into parts, hands them to
+other agents and asks you when a person has to decide. You can follow all
+of it on one page.
+
+Choose **Workspaces** in the assistant sidebar, then open a workspace.
+If you don't see Workspaces, ask your NyxID administrator about access.
+
+## Create a workspace
+
+1. Choose **Create workspace**.
+2. Enter a name and a **Work item prefix** of 2 to 10 letters or numbers.
+   With the prefix OPS, your work items are called OPS-1, OPS-2 and so on.
+   You can't change the prefix later.
+3. Choose the **Owner**. A **Personal** workspace belongs to you. If you may
+   create workspaces for an organization, you can choose that organization.
+   For an organization, also choose **Who can enter**: **All
+   organization members** or **Invitation only**.
+4. Choose **Create workspace** again to finish.
+
+You can also describe the goal and the team to NyxBot in your private chat.
+NyxBot proposes the workspace, its departments and its agents as a diagram.
+Change the proposal in chat or on the card. Nothing is created until you
+choose **Create workspace** on the card.
+
+## Invite people
+
+You need to be the owner or an administrator.
+
+1. Choose **Workspace settings** and find **Invitations**.
+2. Choose a role. An **Admin** manages the workspace, a **Member** gives
+   work and shares agents, and a **Viewer** can only read. Only the owner
+   can invite an Admin.
+3. Choose **Create link**, then **Copy link**. The link is shown once.
+   It works for one person and expires in seven days. Share it privately.
+
+To take back a link that nobody used, choose **Revoke** next to it.
+**People with access** lists everyone in the workspace.
+
+## Share an agent
+
+1. Choose **Share my agent**. If the workspace needs agents turned on,
+   ask its owner or an administrator to do that first.
+2. Choose your NyxBot or one of your personal specialists. You pay for
+   this agent's runs. Only you and your agents can assign it work.
+3. Write a short **Workspace description**. For example, “Checks the
+   release notes against the changes in each build.” This helps people
+   distinguish your NyxBot from another member's. Leave the field empty
+   to use “Personal NyxID agent”. Members see the description, your
+   membership, the agent's name and its ID. Keep private details out.
+4. Choose whether to **Show skill names** and **Show the model on the
+   agent and its runs**. Both start off. Members see only enabled skill
+   names. If you chose a model, they can see its name. An automatic
+   choice shows “Default model”.
+5. Review the specialist's workspace tools and when agents can create
+   work. Choose **Share**. Wait for the workspace to confirm the change.
+
+If setup in chat is available, ask NyxBot privately to draft the description
+and suggest what members can see. Choose **Review sharing** and check
+the workspace before saving.
+
+When you set up a workspace in chat, review each agent's job. **Create**
+uses it as the description other members see. Sharing the model and skill
+names starts off. If you only approve a proposal, nothing is created.
+
+## Change what members see
+
+Choose **Share my agent** again and select the same agent to edit its
+description, skill visibility or model visibility. You can also open
+**Agent details**, then **Overview** and
+**Workspace sharing**. Your instructions, private notes, credentials and
+chats stay private. A rename or a change to a visible skill or model
+updates the listing automatically. Turning a switch off removes that
+information from the listing. Past runs can keep a model name already
+shared.
+
+**Stop sharing** prevents new work and removes the current listing. The
+workspace keeps its work history. Wait for removal to finish before sharing
+the agent elsewhere.
+
+## Choose a coordinator or department lead
+
+An owner or administrator can choose a **Coordinator** in **Workspace
+settings** or a **Department lead** when creating or editing a department.
+The coordinator and the service that runs it can read all work in the workspace.
+
+If your specialist needs permission to create work for others, you’ll see
+that before you save. This doesn’t change who can give the specialist work.
+Only the agent’s owner or an organization administrator for an organization
+agent can give this permission. It stays in place even if the role changes
+or the appointment fails. You can change it in the agent’s sharing settings.
+
+You can appoint someone else’s agent even if it can’t create work yet.
+It can still choose who takes a task and review results. Under **Agents**,
+the agent’s owner can choose **Allow creation of work** even if they’re
+an ordinary member. An organization administrator can do this for an
+organization agent.
+
+## Ask about progress
+
+In a private chat with your NyxBot, try “Who’s working on the release?
+What’s waiting for me and what finished today?” Name the workspace if
+you belong to several. You can also ask from a linked private chat.
+NyxBot can read the work you see in the workspace even if another agent
+is the coordinator and you haven’t shared NyxBot there.
+
+## Give a goal
+
+1. Choose **Create work**. Enter a title, and describe under **Goal** what
+   you want in your own words.
+2. Under **Assign to**, choose an agent or a department. Before you
+   confirm, the form says who pays for the work.
+   The agent starts at once, or as soon as it is free. To plan first, leave
+   the work **Unassigned** and assign it later.
+3. Follow the work in **List** or **Map**. **Map** shows the team or the
+   parts of the goal as a diagram. Open an item to read its plan parts,
+   messages, comments, runs and result.
+
+For an agent on a personal computer, the picker says whose computer runs it.
+**Not connected yet** means the workspace hasn’t heard from the computer.
+After it connects, check **Last seen** under **Agents** for its latest contact.
+
+You can also give the goal to NyxBot, or to an agent you chose as
+coordinator, and ask it for the status later.
+
+## Start work on a schedule
+
+Open **Recurring work** in your workspace and choose **Add recurring work**.
+Describe the work, choose who gets it and set a time and time zone. The
+coordinator is the default. You can also choose a department with a lead
+or a specific agent. The coordinator or lead can check the work and give
+parts to the right agents. For a one-off task, give a goal directly.
+If the previous item is still open, the workspace
+skips that start unless you allow overlapping work.
+
+You can also ask NyxBot in private, including through your linked channel.
+Try “Every weekday at 9 am in London, have the workspace coordinator check
+our open issues.” Follow the review link and confirm once. Your workspace
+keeps the schedule even when you close the chat.
+
+Each agent's owner pays for its runs. The workspace owner pays for workspace
+agents. Agents on your computer need it to be on. Use the list to see the
+next local start and open the last result. You can change, pause or delete
+your schedules. Deleting a schedule leaves the work it already started.
+
+## Answer questions and review results
+
+An item that waits says what it waits for, for example **Waiting for
+answers** or **Decision needed**. Open it and look under **Questions and
+reviews**. Answer the question there, or choose **Accept result** or
+**Request changes**. Only the person who was asked can respond. If your
+agent needs your approval to use a service, you confirm it in NyxID as you
+do in a chat.
+
+Choose **Cancel work** to stop an item. Its agents stop and no new parts
+start. Actions they already took are not undone.
+
+## Costs and activity
+
+The owner of an agent pays for its work. An organization pays for its own
+agents. If the credits of the one who pays run out, the work waits.
+**Activity** shows what happened, what it cost and how much of the
+limits is left.
+
+## Open settings from another product
+
+A product can link you to **Overview** or **Skills** for an agent you own.
+Sign in to NyxID and make your changes there. Close Agent details and
+choose **Back** if you recognize the product and the address shown.
+The product receives no agent settings or confirmation of a change.

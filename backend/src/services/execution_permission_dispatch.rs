@@ -399,6 +399,22 @@ impl RequestContext {
         }))
     }
 
+    /// A batch must never reuse another operation's decision or replay identity.
+    /// Carry only the authenticated key binding and the disconnect signal.
+    pub(crate) fn for_service_check(&self, chat: &acks::ChatAuthority) -> AppResult<Arc<Self>> {
+        let fresh = Self::enrolled(Some(VERSION), &self.actor, &chat.api_key_id, Some(chat))
+            .ok_or_else(refused)?;
+        let key = self.authenticated_key.get().ok_or_else(refused)?;
+        let _ = fresh.authenticated_key.set(key.clone());
+        if let Some(id) = self.source_credential.get() {
+            let _ = fresh.source_credential.set(id.clone());
+        }
+        if let Some(token) = self.cancellation.get() {
+            fresh.bind_cancellation(token.clone());
+        }
+        Ok(fresh)
+    }
+
     pub(crate) fn bind_key(&self, key: &crate::models::api_key::ApiKey, credential: Option<&str>) {
         let _ = self.authenticated_key.set(authority::key_digest(key));
         if let Some(credential) = credential {
@@ -750,7 +766,7 @@ fn stream_effect_digest(mut fields: serde_json::Value, body: &[u8]) -> String {
 
     fields["body"] = serde_json::Value::Null;
     let fields = super::mcp_service::canonical_json(fields);
-    let mut hash = Sha256::new();
+    let mut hash = digest_io::IoWrapper(Sha256::new());
     let mut writer = std::io::BufWriter::new(&mut hash);
     let mut serializer = serde_json::Serializer::new(&mut writer);
     let mut map = serializer
@@ -767,7 +783,7 @@ fn stream_effect_digest(mut fields: serde_json::Value, body: &[u8]) -> String {
     map.end().expect("hash writes cannot fail");
     writer.flush().expect("hash writes cannot fail");
     drop(writer);
-    format!("sha256:{}", hex::encode(hash.finalize()))
+    format!("sha256:{}", hex::encode(hash.0.finalize()))
 }
 
 fn target_digest(target: &proxy_service::ProxyTarget) -> String {
@@ -1300,6 +1316,7 @@ pub(crate) fn prepare<'a>(
                 .unwrap_or(contract::Gap::MissingPermission),
         ));
         context.observation.stage(diagnostics::Stage::Proposal);
+        super::assistant_everyday::checks::require_interactive()?;
         super::assistant_model_observer::before_approval_request(None).await?;
         chat.map_or_else(super::approval_service::ApprovalOptions::default, |c| {
             c.approval_options()

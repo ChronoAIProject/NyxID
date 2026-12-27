@@ -144,7 +144,11 @@ vi.mock("./nyxbot-agent-details", () => ({
     ) : null;
   },
 }));
-vi.mock("./nyxbot-home", () => ({ NyxBotHome: () => <div>Home</div> }));
+vi.mock("./nyxbot-home", () => ({
+  NyxBotHome: ({ onManageMemory }: { onManageMemory: () => void }) => (
+    <button onClick={onManageMemory}>Manage memory</button>
+  ),
+}));
 vi.mock("./onboarding/live-replay", () => ({ LiveReplay: () => null }));
 vi.mock("@/hooks/use-assistant-onboarding", () => ({
   useAssistantOnboarding: () => ({ data: state.onboarding }),
@@ -279,6 +283,23 @@ it.each([{}, { panel: "unknown", panelTab: "channels" }])("shows first-run Welco
   state.search = search;
   mount();
   expect(screen.getByRole("button", { name: "Skip for now" })).toBeVisible();
+});
+
+it("opens and reopens NyxBot memory from the Home card", async () => {
+  const user = userEvent.setup();
+  const rerender = mount();
+  function followNavigation() {
+    state.search = (state.navigations.at(-1)?.search ?? {}) as typeof state.search;
+    rerender();
+  }
+  for (let visit = 0; visit < 2; visit++) {
+    await user.click(screen.getByRole("button", { name: "Manage memory" }));
+    followNavigation();
+    expect(lastSheet()).toEqual({ agentId: nyxbot.id, tab: "memory", open: true });
+    await user.click(screen.getByRole("button", { name: "Close sheet" }));
+    followNavigation();
+    expect(lastSheet()?.open).toBe(false);
+  }
 });
 
 it("opens an agent's Channels tab without first-run Welcome", () => {

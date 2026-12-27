@@ -1,4 +1,5 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { appI18n } from "@/i18n";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   notificationSchema,
@@ -65,6 +66,10 @@ it.each([
     expect(row).toHaveTextContent(sentence);
     expect(row).toHaveTextContent("The release checklist is ready.");
     expect(row).toHaveTextContent("3 new");
+    const unread = within(row).getByText("Unread");
+    expect(unread).toHaveAttribute("aria-hidden", "true");
+    expect(unread.nextElementSibling?.tagName).toBe("TIME");
+    expect(row).toHaveAccessibleDescription("3 new");
     expect(
       container.querySelector(`[data-notification-avatar="${avatar}"]`),
     ).toBeTruthy();
@@ -305,3 +310,18 @@ it.each([
     expect(container.querySelector("time")).toBeTruthy();
   },
 );
+
+it("translates a private workspace limit notice while preserving ordinary message previews", async () => {
+  const preview = "Your agents reached the hourly start limit in Workspaces. Queued work continues when room opens.";
+  await appI18n.changeLanguage("zh-CN");
+  try {
+    render(<ul>
+      <NotificationRow item={fixture("agent_update", { preview, reason: "workspace_limit" })} onOpen={vi.fn()} />
+      <NotificationRow item={fixture("agent_update", { preview })} onOpen={vi.fn()} />
+    </ul>);
+    expect(screen.getByText(/你的智能体已达到工作区每小时的工作启动上限/)).toBeVisible();
+    expect(screen.getByText(preview)).toBeVisible();
+  } finally {
+    await appI18n.changeLanguage("en");
+  }
+});

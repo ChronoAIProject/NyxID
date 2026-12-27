@@ -1465,8 +1465,10 @@ export class NyxAgentHttpFixtures {
           "event",
           "The Telegram channel bot Helper the user just created is now linked to nyxbot.",
           NYXAGENT_FIXTURE_BOT_LINKED,
-          800,
         );
+        // The demo registration and the setup dialog's completion message
+        // can arrive in the same tick. Finish the synthetic event first.
+        this.settle(row);
       }
     }
     this.settleGroups();

@@ -553,8 +553,8 @@ pub async fn callback(
         } else {
             "social_oauth".to_string()
         };
-        emit_event(
-            state.telemetry.as_deref(),
+        crate::telemetry::observe_and_emit(
+            &state,
             &user.id,
             None,
             &tele_social,
@@ -834,8 +834,8 @@ pub async fn apple_callback(
         } else {
             "social_oauth".to_string()
         };
-        emit_event(
-            state.telemetry.as_deref(),
+        crate::telemetry::observe_and_emit(
+            &state,
             &user.id,
             None,
             &tele_social,
@@ -987,8 +987,8 @@ async fn finish_social_sign_in(
                 None,
             );
 
-            emit_event(
-                state.telemetry.as_deref(),
+            crate::telemetry::observe_and_emit(
+                state,
                 &user.id,
                 None,
                 tele_social,
@@ -1050,8 +1050,8 @@ async fn finish_social_sign_in(
                 None,
             );
 
-            emit_event(
-                state.telemetry.as_deref(),
+            crate::telemetry::observe_and_emit(
+                state,
                 &user.id,
                 None,
                 tele_social,

@@ -107,6 +107,7 @@ impl Grouping {
                 group.unpriced_rows += 1;
             }
             group.events += row.events;
+            group.funding_pending |= row.funding_pending;
         }
         Ok(Some(groups.into_values().collect()))
     }
@@ -132,6 +133,8 @@ pub struct UsageGroup {
     output_tokens: i64,
     tool_calls_by_service: BTreeMap<String, i64>,
     credits: Option<Credits>,
+    /// Any contributing row still has provisional funding.
+    funding_pending: bool,
     unpriced_rows: i64,
     events: i64,
 }

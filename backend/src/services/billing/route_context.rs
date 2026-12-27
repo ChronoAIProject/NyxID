@@ -48,6 +48,8 @@ pub enum NodeIntent {
 
 #[derive(Clone, Debug)]
 pub struct BillingRouteContext {
+    pub(crate) cleanup: Option<crate::services::async_service_operation::WorkspaceCleanup>,
+    pub(crate) workspace: Option<std::sync::Arc<crate::services::guild::organization::Payer>>,
     pub(crate) model_tariff: Option<Box<super::model_tariffs::SelectedTariff>>,
     pub(crate) org_channel_guest: Option<crate::services::org_channel_service::GuestPayer>,
     pub ingress: BillingIngress,
@@ -140,6 +142,10 @@ impl BillingRouteContext {
         mut self,
         chat: Option<&crate::services::assistant_acknowledgement_service::ChatAuthority>,
     ) -> Self {
+        self.workspace = chat
+            .and_then(|c| c.org_agent_access.as_ref())
+            .and_then(|a| a.workspace())
+            .map(|w| w.payer.clone());
         self.org_channel_guest = chat
             .and_then(|c| c.org_agent_access.as_ref())
             .and_then(|a| a.channel())
@@ -273,6 +279,8 @@ impl BillingRouteContext {
             requested_model_label: None,
             direct_model_execution: false,
             org_channel_guest: None,
+            cleanup: None,
+            workspace: None,
             user_service_id,
             catalog_service_id,
             service_slug,
@@ -640,6 +648,7 @@ mod tests {
     fn guest_1995_payer_is_agent_owner_and_owner_resource_billing_is_unchanged() {
         use crate::services::assistant_acknowledgement_service::ChatAuthority;
         let mut chat = ChatAuthority {
+            guild: None,
             key_version: 0,
             turn_usage: None,
             voice_parent_conversation_id: None,
@@ -722,6 +731,7 @@ mod tests {
     fn shared_recipient_never_uses_guest_owner_payer_override() {
         use crate::services::assistant_acknowledgement_service::ChatAuthority;
         let chat = ChatAuthority {
+            guild: None,
             key_version: 0,
             turn_usage: None,
             voice_parent_conversation_id: None,

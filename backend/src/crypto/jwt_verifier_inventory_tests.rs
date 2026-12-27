@@ -556,6 +556,27 @@ const ALLOWLIST: &[Verifier] = &[
         "see verify_consent_request_with_expiry decoding_key entry",
     ),
     v(
+        "services/assistant_workspaces.rs",
+        "introspect",
+        "decoding_key",
+        1,
+        "first-party Workspaces person or delegated token (nyxid-workspaces+jwt)",
+        "RS256 by kid, issuer, audience, purpose and reserved client pinned, zero leeway, \
+         Only the configured active confidential receiver may introspect. Live active \
+         person and personal flag on each use. Person requires exact authenticated session, \
+         expiry, revocation and MFA (300s maximum). Only recurring and workspace facts reads have the delegated \
+         marker, no session and a 20s maximum. Authority failures give 503. No OAuth grant \
+         or protected consent. No roles in the answer. Ordinary tokens require scope.",
+    ),
+    v(
+        "services/assistant_workspaces.rs",
+        "introspect",
+        "jsonwebtoken::decode",
+        1,
+        "first-party Workspaces person or delegated token",
+        "see assistant_workspaces introspect decoding_key entry",
+    ),
+    v(
         "services/resource_request_proof.rs",
         "introspect",
         "decoding_key",
@@ -649,6 +670,17 @@ const ALLOWLIST: &[Verifier] = &[
         "re-read only to persist the renewed delegation authority row; the source was \
          authorized by load_delegation, active user/clients, live consent and catalog \
          authority before minting",
+    ),
+    v(
+        "services/guild/directory.rs",
+        "connect",
+        "verify_token",
+        1,
+        "locally issued service account access token for the Guild runtime",
+        "authenticate_client_credentials checks the secret, active account, scopes and \
+         generation and persists the revocable token. Only its freshly issued token is \
+         read with the kid-selected key, issuer and audience checks. Match its subject \
+         to getMe and the active runtime principal. Any failure blocks registration.",
     ),
     v(
         "services/oauth_broker_service.rs",

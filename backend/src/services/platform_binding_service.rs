@@ -23,7 +23,7 @@ use mongodb::{
     bson::{self, doc},
     options::{IndexOptions, ReturnDocument},
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::Rng;
 use zeroize::Zeroizing;
 
 pub struct ReviewDecision {
@@ -366,7 +366,7 @@ pub async fn decide_for_actor(
         ));
     }
     let mut random = Zeroizing::new([0u8; 16]);
-    OsRng.fill_bytes(random.as_mut());
+    crate::crypto::os_rng().fill_bytes(random.as_mut());
     let confirmation = Zeroizing::new(format!("O-{}", hex::encode_upper(random.as_ref())));
     let confirmation_hmac = if approve {
         Some(confirmation_hash(key, &confirmation)?)

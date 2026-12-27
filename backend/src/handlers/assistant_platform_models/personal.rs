@@ -20,7 +20,15 @@ fn prepare(bound: &own::Bound, mut request: execution::Request) -> AppResult<ai:
         .ok_or_else(adapter::unavailable)?;
     object.remove("stream_options");
     object.remove("max_completion_tokens");
-    object.insert("max_tokens".into(), json!(request.max_output));
+    if bound.is_chatgpt() {
+        // The bridge budget was checked above. Codex rejects every output
+        // limit field. Keep the ordinary pool adapter's strict limit policy.
+        object.remove("max_tokens");
+        object.remove("temperature");
+        object.remove("top_p");
+    } else {
+        object.insert("max_tokens".into(), json!(request.max_output));
+    }
     let chat = ai::ChatRequest::parse(
         &Method::POST,
         "chat/completions",
@@ -137,8 +145,10 @@ pub(super) async fn execute(
             prepared.path, proof.bound.connection
         ))
         .header("content-type", "application/json")
-        .header("accept", "application/json")
         .header("accept-encoding", "identity");
+    if !proof.bound.is_chatgpt() {
+        builder = builder.header("accept", "application/json");
+    }
     for (name, value) in &prepared.headers {
         builder = builder.header(name, value);
     }
@@ -164,7 +174,8 @@ pub(super) async fn execute(
         let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
             .await
             .map_err(|_| adapter::unavailable())?;
-        let mut translator = ai::ResponseAdapter::new(&prepared);
+        let mut translator =
+            ai::ResponseAdapter::new(&prepared).with_native_streaming(proof.bound.is_chatgpt());
         translator
             .push(&bytes)
             .map_err(|_| adapter::unavailable())?;

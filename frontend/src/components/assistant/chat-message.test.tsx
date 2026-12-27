@@ -14,7 +14,7 @@ import {
   ChatMessageList,
 } from "@/components/assistant/chat-message";
 import {
-  AevatarAssistantMessageList,
+  DirectAssistantMessageList,
   ChannelUserEntry,
   NyxAgentThreadMessageList,
   NyxAgentAssistantEntry,
@@ -52,6 +52,28 @@ describe("handoff presentation authority", () => {
   it("shows the card for an eligible completed direct-user reply", () => {
     render(<NyxBotHandoffContext value={controller}><ChatMessageBubble message={{ ...BASE, content: handoff, origin: "user" }} feedbackEnabled={false} /></NyxBotHandoffContext>);
     expect(screen.getByRole("button", { name: "Continue with NyxBot" })).toBeVisible();
+  });
+});
+
+describe("hosted connections in a reply", () => {
+  const github = { id: "11111111-1111-4111-8111-111111111111", service_name: "GitHub", service_slug: "api-github" };
+  const notion = { id: "22222222-2222-4222-8222-222222222222", service_name: "Notion", service_slug: "notion" };
+  const newer = { ...github, id: "33333333-3333-4333-8333-333333333333" };
+  const href = (id: string) => `${window.location.origin}/connect/nyx_clk_ref_${id}`;
+  it.each(["complete", "error", "stopped", "streaming"] as const)(
+    "shows one server-authored action per service for a %s reply", (status) => {
+      const content = `[Connect GitHub](${href("corrupted")}) [Docs](https://example.test/)`;
+      render(<ChatMessageBubble message={{ ...BASE, status, content, connectLinks: [github, notion, newer] }} feedbackEnabled={false} />);
+      expect(screen.getByRole("link", { name: "Connect GitHub" })).toHaveAttribute("href", `/connect/nyx_clk_ref_${newer.id}`);
+      expect(screen.getByRole("link", { name: "Connect Notion" })).toHaveAttribute("href", `/connect/nyx_clk_ref_${notion.id}`);
+      expect(screen.getByRole("link", { name: "Docs" })).toHaveAttribute("href", "https://example.test/");
+      expect(screen.getAllByRole("link")).toHaveLength(3);
+    },
+  );
+  it("keeps a correct reference clickable before metadata arrives", () => {
+    const content = `[Connect GitHub](${href(github.id)})`;
+    render(<ChatMessageBubble message={{ ...BASE, content, status: "streaming" }} feedbackEnabled={false} />);
+    expect(screen.getByRole("link", { name: "Connect GitHub" })).toHaveAttribute("href", href(github.id));
   });
 });
 
@@ -115,7 +137,7 @@ describe("canonical chat presentation", () => {
     expect(retry).toHaveBeenCalledWith("failed-1");
 
     rerender(
-      <AevatarAssistantMessageList
+      <DirectAssistantMessageList
         session={{ ...session, conversationId: "aevatar-page" }}
         bottomInset={0}
       />,
@@ -632,6 +654,8 @@ describe("canonical chat presentation", () => {
     } as DOMRect);
     const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(600);
     const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
+    const clientWidth = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+    const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
     try {
       const history = Array.from({ length: longTranscriptSize }, (_, index): ChatMessage => ({
         ...BASE, id: `fixture-${index + 1}`, content: transcriptFixtureText(index + 1),
@@ -668,6 +692,8 @@ describe("canonical chat presentation", () => {
       rect.mockRestore();
       width.mockRestore();
       height.mockRestore();
+      clientWidth.mockRestore();
+      clientHeight.mockRestore();
     }
   });
 

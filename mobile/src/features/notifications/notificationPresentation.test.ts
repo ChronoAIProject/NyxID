@@ -24,6 +24,20 @@ import { setAppTranslationLanguage } from "../../i18n/appTranslation";
 const C = `nyxa-${"a".repeat(32)}`;
 const G = `nyxg-${"b".repeat(32)}`;
 const T = "7f6b2b3c-1c4a-4c33-9d1e-0a1b2c3d4e5f";
+test("result and failure notifications for one trigger prefer their own run over the thread", () => {
+  const source = { type: "trigger", id: T, trigger_id: T, conversation_id: C };
+  const url = `https://nyx.example/assistant?c=${C}`;
+  for (const [kind, runId] of [
+    ["automation_result", "22345678-1234-4123-8123-123456789abc"],
+    ["automation_problem", "32345678-1234-4123-8123-123456789abc"],
+  ]) {
+    const item = row({ kind, source: { ...source, run_id: runId }, url });
+    assert.deepEqual(notificationTarget(item, ["https://nyx.example"]), {
+      kind: "automationRun", triggerId: T, runId,
+    });
+  }
+  assert.equal(notificationTarget(row({ kind: "automation_result", source })).kind, "chat");
+});
 const row = (overrides: Record<string, unknown>) =>
   notificationSchema.parse({
     id: "n",

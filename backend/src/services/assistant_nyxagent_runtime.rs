@@ -33,6 +33,10 @@ use tokio::sync::oneshot;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
+#[cfg(test)]
+#[path = "assistant_turn_start_tests.rs"]
+mod turn_start_tests;
+
 #[path = "assistant_nyxagent_subscriber.rs"]
 mod subscriber;
 pub(crate) use subscriber::{cancel_background, record as window_record};
@@ -875,46 +879,68 @@ pub(crate) async fn turn_notes(
             }
         }
     }
-    if let Some(agent) = agent {
-        // Only the agent's own threads hear about its other chats.
-        if row.channel.is_none() && row.group_request_id.is_none() {
-            notes.push_str(&in_progress_note(state, row, agent).await);
+    let owner = row.user_id.as_str();
+    let other = async {
+        if let Some(agent) = agent
+            && row.channel.is_none()
+            && row.group_request_id.is_none()
+        {
+            return in_progress_note(state, row, agent).await;
         }
-        if row.group_request_id.is_none()
+        String::new()
+    };
+    let roster = super::assistant_model_policy::with_request_cohort(
+        owner.to_owned(),
+        row.policy_reason.is_some(),
+        team::roster_note(&state.db, owner),
+    );
+    let direct = async {
+        match previous_user_message {
+            Some(since) => team::direct_chats_note(&state.db, owner, since)
+                .await
+                .unwrap_or_default(),
+            None => String::new(),
+        }
+    };
+    let voice = async {
+        match previous_user_message {
+            Some(since) => {
+                super::assistant_voice::published_result_notes(&state.db, owner, &row.id, since)
+                    .await
+                    .unwrap_or_default()
+            }
+            None => String::new(),
+        }
+    };
+    if super::assistant_everyday::private_owner_message(row, agent) {
+        // No group note in this audience. Keep the cohort local to the roster
+        // and join two bounded chains before reading pending requests.
+        let ((other, direct), (roster, voice)) =
+            tokio::join!(async { (other.await, direct.await) }, async {
+                (roster.await, voice.await)
+            },);
+        notes.push_str(&other);
+        notes.push_str(&roster.unwrap_or_default());
+        notes.push_str(&direct);
+        notes.push_str(&voice);
+    } else {
+        notes.push_str(&other.await);
+        if let Some(agent) = agent
+            && row.group_request_id.is_none()
             && let Some(note) = group_note(state, row, agent).await
         {
             notes.push_str("\n\n");
             notes.push_str(&note);
         }
-    }
-    if row.is_subagent() {
-        return notes;
-    }
-    let owner = row.user_id.as_str();
-    notes.push_str(
-        &super::assistant_model_policy::with_request_cohort(
-            owner.to_owned(),
-            row.policy_reason.is_some(),
-            team::roster_note(&state.db, owner),
-        )
-        .await
-        .unwrap_or_default(),
-    );
-    if let Some(since) = previous_user_message {
-        notes.push_str(
-            &team::direct_chats_note(&state.db, owner, since)
-                .await
-                .unwrap_or_default(),
-        );
-        notes.push_str(
-            &crate::services::assistant_voice::published_result_notes(
-                &state.db, owner, &row.id, since,
-            )
-            .await
-            .unwrap_or_default(),
-        );
+        if row.is_subagent() {
+            return notes;
+        }
+        notes.push_str(&roster.await.unwrap_or_default());
+        notes.push_str(&direct.await);
+        notes.push_str(&voice.await);
     }
     if let Ok(requests) = team::pending_requests(&state.db, owner).await
+        && !requests.is_empty()
         && let Ok(summaries) = team::request_summaries(&state.db, owner, &requests).await
         && !summaries.is_empty()
     {
@@ -1638,6 +1664,13 @@ async fn drive_owner_turn(
         error: Some(error),
     }),
     };
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        &state.db,
+        &row,
+        "after_turn_execution",
+    )
+    .await;
     if row.active_turn.as_ref().is_some_and(|turn|turn.restart_admission.is_some())
         && result.error.as_ref().is_none_or(|error|error.disposition==engine::TurnFailureDisposition::Ordinary)
         && (result.response_id.is_none() || executor_lost(&result)) {
@@ -1668,6 +1701,10 @@ async fn drive_owner_turn(
             let _ = crate::services::machine_service::cancel_owned_conversation(&state, &row)
             .await;
         }
+    }
+    if super::guild::requester::report_only(&row) && Box::pin(super::guild::requester::before_publish(&state,&row)).await.is_err(){
+        result.text.clear();
+        result.error=Some(engine::TurnError::internal("credential_revoked","workspace_access"));
     }
     // Never echo the system-managed credential, even if an upstream reflects it.
     result.text = super::assistant_citation_markers::sanitize(&result.text)
@@ -1879,7 +1916,11 @@ tokio::task_local! {
     pub(crate) static WATCHER_GATE: std::sync::Arc<tokio::sync::Semaphore>;
 }
 
-async fn watch_stop(state: &AppState, row: &AssistantConversation, turn_id: &str) -> TurnError {
+pub(super) async fn watch_stop(
+    state: &AppState,
+    row: &AssistantConversation,
+    turn_id: &str,
+) -> TurnError {
     // Collaboration turns recheck live authority in a snapshot transaction;
     // do that every 5 s (20 polls) and only the stored stop flag in between.
     let mut polls: u32 = 0;
@@ -1915,7 +1956,13 @@ async fn watch_stop(state: &AppState, row: &AssistantConversation, turn_id: &str
                     .await
             }
         } else {
-            let read = engine::get(&state.db, &row.user_id, &row.id);
+            let read = async {
+                if super::guild::execution_thread(row) {
+                    Box::pin(super::guild::worker::watch(&state.db, row, turn_id)).await
+                } else {
+                    engine::get(&state.db, &row.user_id, &row.id).await
+                }
+            };
             #[cfg(test)]
             let read = engine::STOP_POLL.scope((), read);
             match read.await {
@@ -2046,6 +2093,59 @@ pub(crate) fn upstream_error_code(status: u16, envelope: &Value) -> &str {
         return code;
     }
     ""
+}
+
+/// NyxAgent uses the generic invalid_request envelope for a policy change.
+/// Never persist or reflect its message (which includes the upstream list).
+async fn response_refusal_code<'a>(
+    state: &AppState,
+    row: &AssistantConversation,
+    effort: Option<&str>,
+    status: u16,
+    envelope: &'a Value,
+) -> &'a str {
+    let code = upstream_error_code(status, envelope);
+    if status != 400
+        || code != "invalid_request"
+        || !envelope["error"]["message"]
+            .as_str()
+            .is_some_and(|message| {
+                message.starts_with("Unsupported reasoning.effort for this profile.")
+            })
+    {
+        return code;
+    }
+    let Some(effort) = effort else { return code };
+    super::assistant_nyxagent_model_cache::MODELS
+        .lock()
+        .await
+        .remove(&format!("{}:{}", state.db.name(), row.user_id));
+    if let Ok(filter) =
+        engine::WorkerFence::matching(row, doc! {"reasoning_effort":effort, "model":&row.model})
+        && let Ok(result) = state
+            .db
+            .collection::<AssistantConversation>(
+                crate::models::assistant_conversation::COLLECTION_NAME,
+            )
+            .update_one(filter, doc! {"$unset":{"reasoning_effort":""}})
+            .await
+        && result.modified_count == 1
+    {
+        super::audit_service::log_async(
+            state.db.clone(),
+            Some(row.user_id.clone()),
+            "assistant_reasoning_changed".into(),
+            Some(
+                json!({"scope":"conversation","conversation_id":row.id,"agent_id":row.agent_id,
+                    "old":effort,"new":null,"reason":"upstream_rejected"}),
+            ),
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+    "model_unavailable"
 }
 
 fn post_refusal(status: u16, code: &str, request_id: Option<String>) -> TurnError {
@@ -2181,7 +2281,7 @@ pub(crate) async fn execute_owner_turn(
         .await
         .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
     let mut tool_images = images::ToolImages::default();
-    let outcome = Box::pin(execute_turn_inner(
+    let outcome = super::job_health::mongo::scope(Box::pin(execute_turn_inner(
         state,
         egress,
         authority,
@@ -2196,7 +2296,7 @@ pub(crate) async fn execute_owner_turn(
         &mut tool_images,
         request_key_base,
         continuation.as_deref(),
-    ))
+    )))
     .await;
     if outcome_failure(&outcome)
         .is_some_and(|error| error.disposition != engine::TurnFailureDisposition::Ordinary)
@@ -2487,6 +2587,72 @@ impl Drop for CapacityNotice {
     }
 }
 
+// Two branches at most. A personal flag lookup can itself issue two reads.
+async fn optional_guidance(
+    db: &mongodb::Database,
+    row: &AssistantConversation,
+    agent: Option<&AssistantAgent>,
+) -> (bool, bool, bool) {
+    if row.guest_model_setup || row.guest_turn {
+        return (false, false, false);
+    }
+    let artifacts_eligible = row.group_id.is_none()
+        && row.collaboration.is_none()
+        && row.agent_owner_id.is_none()
+        && row.platform_thread.is_none()
+        && !row.invocation_controlled
+        && row.channel.is_none()
+        && row.reply_channel.is_none()
+        && row.group_request_id.is_none()
+        && row.active_turn.as_ref().is_some_and(|t| {
+            t.voice_request_id.is_none()
+                && t.trigger_run_id.is_none()
+                && t.invocation_id.is_none()
+                && t.platform_origin.is_none()
+                && t.channel_adapter_origin.is_none()
+                && t.asked_from.is_none()
+                && t.report_to.is_none()
+                && !t.with_nyxbot
+                && t.also_deliver.is_empty()
+        });
+    let ((outlines, artifacts), instruction) = tokio::join!(
+        async {
+            let outlines = super::skill_outline::enabled(db, &row.user_id)
+                .await
+                .unwrap_or(false);
+            let artifacts = artifacts_eligible
+                && super::generated_artifacts::enabled(db, &row.user_id)
+                    .await
+                    .unwrap_or(false);
+            (outlines, artifacts)
+        },
+        super::assistant_service_execution::instruction::prompt_applies(db, &row.user_id, agent),
+    );
+    (outlines, artifacts, instruction.unwrap_or(false))
+}
+
+async fn prompt_settings(
+    db: &mongodb::Database,
+    row: &AssistantConversation,
+) -> AppResult<(
+    (bool, bool, bool),
+    crate::models::assistant_settings::AssistantSettings,
+)> {
+    let (flags, settings) = tokio::join!(
+        super::assistant_system_skills_service::guidance_flags(
+            db,
+            &row.user_id,
+            row.guest_turn || row.guest_model_setup,
+        ),
+        super::assistant_settings_service::get(db, &row.user_id),
+    );
+    let flags = flags.unwrap_or_else(|_| {
+        tracing::debug!("Assistant guidance flag lookup failed; using disabled defaults");
+        (false, false, false)
+    });
+    Ok((flags, settings?))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_turn_inner(
     state: &AppState,
@@ -2506,6 +2672,7 @@ async fn execute_turn_inner(
         &super::execution_permission_dispatch::proposals::continuation::OwnerContinuation,
     >,
 ) -> Result<TurnResult, TurnError> {
+    let mut preparing = Some(Instant::now());
     let platform_plan = if row.model.starts_with("nyxid/") {
         if row.guest_turn {
             return Err(TurnError::new("model_unavailable"));
@@ -2528,9 +2695,13 @@ async fn execute_turn_inner(
             .await
             .map_err(proxy_turn_error)?;
         Some(
-            super::assistant_platform_model::selected_manifest(state, &row.user_id, &row.model)
-                .await
-                .map_err(proxy_turn_error)?,
+            super::assistant_platform_model::manifest_for(
+                state,
+                super::assistant_platform_model::turn_subject(row),
+                &row.model,
+            )
+            .await
+            .map_err(proxy_turn_error)?,
         )
     } else {
         None
@@ -2592,25 +2763,9 @@ async fn execute_turn_inner(
         notice: None,
     };
     let turn_id = &row.active_turn.as_ref().expect("claimed turn").turn_id;
-    let mut history = if row.collaboration.is_some() {
-        super::collaboration_group_service::runtime::history(
-            &state.db,
-            row,
-            20,
-            Some(row.message_count + 1),
-        )
+    let (mut history, previous) = Box::pin(engine::turn_history(&state.db, row))
         .await
-    } else {
-        engine::messages(
-            &state.db,
-            &row.user_id,
-            &row.id,
-            20,
-            Some(row.message_count + 1),
-        )
-        .await
-    }
-    .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
+        .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
     // Queued speech is visible to the human, but never becomes an instruction
     // until its own claim. Include earlier completed replies even if their
     // sequence is after the input that queued this turn.
@@ -2631,18 +2786,6 @@ async fn execute_turn_inner(
     // model: NyxAgent ends a turn on a card and answers repeats locally. Report
     // decisions made since the previous user message; a lookup failure only
     // omits the note.
-    let previous = engine::previous_user_message(
-        &state.db,
-        &row.user_id,
-        &row.id,
-        row.active_turn
-            .as_ref()
-            .and_then(|turn| turn.initiating_message_seq)
-            .or(Some(row.message_count)),
-    )
-    .await
-    .unwrap_or_default()
-    .map(|message| message.created_at);
     let mut decisions = match previous.filter(|_| !row.guest_turn) {
         Some(previous) => {
             acknowledgements::decided_since(&state.db, &row.user_id, &row.id, previous)
@@ -2683,6 +2826,13 @@ async fn execute_turn_inner(
         .and_then(|_| egress.checking_notice(row))
         .map(AbortOnDropHandle::new);
     decisions.push_str(&turn_notes(state, row, agent.as_ref(), previous).await);
+    if row.guild_run_id.is_some() {
+        decisions.push_str(
+            &Box::pin(super::guild::worker::authorization::model_note(state, row))
+                .await
+                .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?,
+        );
+    }
     // Authenticated channel provenance is required, including every retained
     // queued source. Never run with a partially rendered or omitted identity.
     let channel_notes = super::channel_turn_context::validated_turn_notes(&state.db, row)
@@ -2696,17 +2846,10 @@ async fn execute_turn_inner(
     );
     // Rollout-gated authoring rules are instructions, so they belong in the
     // stable (fingerprinted) part rather than the per-turn quoted context.
-    let (authoring, system_skills_enabled, platform_models) =
-        crate::services::assistant_system_skills_service::guidance_flags(
-            &state.db,
-            &row.user_id,
-            row.guest_turn || row.guest_model_setup,
-        )
-        .await
-        .unwrap_or_else(|_| {
-            tracing::debug!("Assistant guidance flag lookup failed; using disabled defaults");
-            (false, false, false)
-        });
+    let ((authoring, system_skills_enabled, platform_models), settings) =
+        Box::pin(prompt_settings(&state.db, row))
+            .await
+            .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
     let guidance = if !authoring {
         ""
     } else if row.is_subagent() {
@@ -2714,15 +2857,47 @@ async fn execute_turn_inner(
     } else {
         crate::services::assistant_skill_authoring::GUIDANCE
     };
-    let settings = crate::services::assistant_settings_service::get(&state.db, &row.user_id)
-        .await
-        .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
     decisions.push_str(&engine::call_time_note(
         row,
         settings.timezone.as_deref(),
         Utc::now(),
     ));
     let mut guidance = guidance.to_owned();
+    if super::assistant_everyday::private_owner_message(row, agent.as_ref()) {
+        decisions.push_str(super::assistant_everyday::GUIDANCE);
+    }
+    if Box::pin(super::assistant_workspaces::setup::guidance(state, row)).await {
+        guidance.push_str(super::assistant_workspaces::setup::GUIDANCE);
+        if super::assistant_workspaces::setup::runner_client(state).is_ok() {
+            guidance.push_str("Use workspace_computer for runner settings or workspace_add_computer to add an agent.\n");
+        }
+        if super::feature_flag_service::personal_flag_enabled(
+            &state.db,
+            &row.user_id,
+            super::feature_flag_service::WORKSPACE_CMA_FLAG_KEY,
+        )
+        .await
+        .unwrap_or(false)
+            && super::security_readiness_service::require_serving(
+                &state.db,
+                super::assistant_workspaces::setup::cma::READY,
+            )
+            .await
+            .is_ok()
+        {
+            guidance.push_str(super::assistant_workspaces::setup::cma::GUIDANCE);
+        }
+        if state.guild.is_some()
+            && Box::pin(super::guild::registration::can_draft(
+                &state.db,
+                &row.user_id,
+            ))
+            .await
+            .unwrap_or(false)
+        {
+            guidance.push_str(super::assistant_workspaces::setup::SHARING_GUIDANCE);
+        }
+    }
     if !row.is_subagent()
         && !row.guest_turn
         && !row.guest_model_setup
@@ -2730,14 +2905,14 @@ async fn execute_turn_inner(
         && state.billing.billing_enabled()
         && state.billing.lago_configured()
     {
-        guidance.push_str("\nWhen the owner asks about credits or how to add them, give a nyxid__settings_link with area billing and section billing/topup. Never guess the balance or issue automatic credit reminders.\n");
+        guidance.push_str("\nWhen the owner wants to add credits or asks for the link, give a nyxid__settings_link with area billing and section billing/topup. Never guess the balance or issue automatic credit reminders.\n");
     }
     if platform_models && !row.is_subagent() {
         if super::assistant_platform_model::own::enabled(&state.db, &row.user_id)
             .await
             .unwrap_or(false)
         {
-            guidance.push_str("\nFor questions about personal model keys or alternatives to buying credits, explain that the owner can choose a connected inference provider or custom endpoint in Model > Use your own key. Auto never uses personal keys. Give the owner a nyxid__settings_link with area agent_details, agent nyxbot and section overview. Use nyx__connect_service for a named provider setup request. Never request or accept a secret in chat. A specialist needs access to the selected connection.\n");
+            guidance.push_str("\nFor questions about personal model keys or alternatives to buying credits, explain that the owner can choose a connected inference provider or custom endpoint in Model > Use your own key. Auto never uses personal keys. Only for requested navigation or the private selection step, give a nyxid__settings_link with area agent_details, agent nyxbot and section overview. Use nyx__connect_service for a named provider setup request. Never request or accept a secret in chat. A specialist needs access to the selected connection.\n");
         }
         if !row.invocation_controlled
             && !row.guest_turn
@@ -2766,46 +2941,14 @@ async fn execute_turn_inner(
             guest.audience,
         ));
     }
-    // NYX template outlines (`assistant:skill-runs`, default off): owner turns only.
-    let outlines = !row.guest_model_setup
-        && !row.guest_turn
-        && Box::pin(crate::services::skill_outline::enabled(
-            &state.db,
-            &row.user_id,
-        ))
-        .await
-        .unwrap_or(false);
+    let (outlines, artifacts, service_instruction) =
+        Box::pin(optional_guidance(&state.db, row, agent.as_ref())).await;
     guidance.push_str(&crate::services::skill_outline::instructions(
         outlines, authoring,
     ));
-    if !row.guest_model_setup
-        && !row.guest_turn
-        && row.group_id.is_none()
-        && row.collaboration.is_none()
-        && row.agent_owner_id.is_none()
-        && row.platform_thread.is_none()
-        && !row.invocation_controlled
-        && row.channel.is_none()
-        && row.reply_channel.is_none()
-        && row.group_request_id.is_none()
-        && row.active_turn.as_ref().is_some_and(|t| {
-            t.voice_request_id.is_none()
-                && t.trigger_run_id.is_none()
-                && t.invocation_id.is_none()
-                && t.platform_origin.is_none()
-                && t.channel_adapter_origin.is_none()
-                && t.asked_from.is_none()
-                && t.report_to.is_none()
-                && !t.with_nyxbot
-                && t.also_deliver.is_empty()
-        })
-        && crate::services::generated_artifacts::enabled(&state.db, &row.user_id)
-            .await
-            .unwrap_or(false)
-    {
+    if artifacts {
         guidance.push_str(crate::services::generated_artifacts::GUIDANCE);
     }
-
     if row
         .active_turn
         .as_ref()
@@ -2813,16 +2956,7 @@ async fn execute_turn_inner(
     {
         guidance.push_str(crate::services::voice::runtime::TASK_GUIDANCE);
     }
-    if !row.guest_model_setup
-        && !row.guest_turn
-        && crate::services::assistant_service_execution::instruction::prompt_applies(
-            &state.db,
-            &row.user_id,
-            agent.as_ref(),
-        )
-        .await
-        .unwrap_or(false)
-    {
+    if service_instruction {
         guidance
             .push_str(crate::services::assistant_service_execution::instruction::PROMPT_GUIDANCE);
     }
@@ -3067,12 +3201,48 @@ async fn execute_turn_inner(
         );
     }
 
-    let mut continuations =
-        crate::services::assistant_continuation::Continuations::new(if row.guest_model_setup {
+    // Resolve once for this turn, before any continuation or refusal retries.
+    // Sealed requests already contain their selection on recovery.
+    let effort = if let Some(choice) = row
+        .reasoning_effort
+        .as_deref()
+        .filter(|_| engine::valid_legacy_model(&row.model))
+    {
+        use super::assistant_nyxagent_model_cache as profiles;
+        let destination = turn
+            .restart_admission
+            .as_deref()
+            .and_then(|a| a.reattach.as_ref())
+            .map(|d| contract::NyxAgentDestination(d.destination_hash.clone()));
+        let models = Box::pin(profiles::load(
+            &state.db,
+            &row.user_id,
+            request(
+                state,
+                egress,
+                authority,
+                credential,
+                "GET",
+                "v1/models?include_capabilities=true",
+                None,
+                None,
+                destination,
+                policy,
+            ),
+        ))
+        .await
+        .unwrap_or_default();
+        profiles::supported(&models, &row.model, choice)
+    } else {
+        None
+    };
+    let mut continuations = crate::services::assistant_continuation::Continuations::new(
+        if row.guest_model_setup || super::guild::requester::report_only(row) {
             0
         } else {
             settings.max_auto_continuations
-        });
+        },
+    );
     let mut expected_window = turn
         .restart_admission
         .as_ref()
@@ -3259,7 +3429,21 @@ async fn execute_turn_inner(
                 &request_input,
                 continuations.count == 0 || binding.is_none(),
             );
-            let mut body = engine::upstream_body(&row.model, &input, binding.as_deref(), &prompt);
+            // A legacy turn may already have been claimed with a blank model.
+            let model = engine::thread_model(
+                Some(&row.model),
+                agent
+                    .as_ref()
+                    .map_or(engine::DEFAULT_MODEL, |a| a.model.as_str()),
+            );
+            // Platform models require a matching, admitted manifest.
+            if row.model.trim().is_empty() && !engine::valid_legacy_model(model) {
+                return Err(TurnError::internal("model_unavailable", "prepare"));
+            }
+            let mut body = engine::upstream_body(model, &input, binding.as_deref(), &prompt);
+            if let Some(effort) = effort {
+                body["reasoning"] = json!({"effort":effort});
+            }
             if let Some(fact) = &handoff_fact {
                 body["instructions"] = json!(format!("{prompt}\n\n{fact}"));
             }
@@ -3515,6 +3699,15 @@ async fn execute_turn_inner(
             .await
             .map_err(|error| retained_guard_error(error, "permission_release"))?;
         }
+        if let Some(start) = preparing.take() {
+            state.jobs.assistant.engine_prepare.observe(start.elapsed());
+            state
+                .jobs
+                .mongodb
+                .phases
+                .engine_prepare
+                .observe(super::job_health::mongo::Usage::current());
+        }
         let dispatched = tokio::time::Instant::now();
         let dispatched_at = Utc::now();
         let mut first_byte = super::assistant_start_retry::FirstByteDeadline::new(
@@ -3596,7 +3789,7 @@ async fn execute_turn_inner(
             .map_err(|_| TurnError::internal("first_byte_timeout", "first_byte"))?
             .map_err(|_| TurnError::internal("invalid_stream", "upstream_response"))?;
             let envelope: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            let code = upstream_error_code(status, &envelope);
+            let code = Box::pin(response_refusal_code(state, row, effort, status, &envelope)).await;
             attempt.upstream_code = TurnError::new(code).upstream_code;
             let exact_capacity = status == 503 && code == "capacity_exceeded";
             if code == "image_input_unsupported" {
@@ -3899,6 +4092,12 @@ async fn execute_turn_inner(
             }
             continue;
         }
+        let engine_headers = Instant::now();
+        state
+            .jobs
+            .assistant
+            .engine_headers
+            .observe(dispatched.elapsed());
         // The short deadline belongs only to startup refusal retries. Accepted
         // work and its later continuations retain the normal response budget.
         start_retries = 0;
@@ -4000,6 +4199,8 @@ async fn execute_turn_inner(
                 decoded?;
                 if !first_output_recorded && !raw.is_empty() {
                     first_output_recorded = true;
+                    state.jobs.assistant.engine_text.observe(engine_headers.elapsed());
+                    let write = Instant::now();
                     if originally_retained {
                         super::assistant_turn_observability::first_output_owned(&state.db, row,
                             turn.restart_admission.as_ref().map(|_| request_key.as_str())).await
@@ -4007,6 +4208,7 @@ async fn execute_turn_inner(
                     } else {
                         let _ = super::assistant_turn_observability::first_output(&state.db, row).await;
                     }
+                    state.jobs.assistant.engine_output_write.observe(write.elapsed());
                 }
                 if let Some(mut created) = decoder.created.take() {
                     created.credential_api_key_id = credential.api_key_id.clone();

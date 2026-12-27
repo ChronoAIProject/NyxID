@@ -4,6 +4,8 @@ mod lark_diagnostics;
 mod retained_results;
 #[path = "mcp_retry_identity.rs"]
 mod retry_identity;
+#[cfg(test)]
+pub(crate) use retry_identity::workspace_call;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -659,19 +661,24 @@ fn tool_response_service_outcome(
         let (stage, code) = sto::classify_policy_refusal_response(policy_text);
         return sto::build(stage, None, Some(code), Some(operation), connection_id);
     }
+    let Some(status) = wire_status else {
+        return sto::build(
+            sto::ServiceToolStage::TransportUnknown,
+            None,
+            Some("provider_outcome_unknown"),
+            Some(operation),
+            connection_id,
+        );
+    };
     if let Some(code) = body_error_code {
         return sto::build(
             sto::ServiceToolStage::ResponseBody,
-            wire_status,
+            Some(status),
             Some(code),
             Some(operation),
             connection_id,
         );
     }
-    let Some(status) = wire_status else {
-        let (stage, code) = sto::classify_policy_refusal_response(policy_text);
-        return sto::build(stage, None, Some(code), Some(operation), connection_id);
-    };
     if resource_materialization_failed && (200..300).contains(&status) {
         return sto::build(
             sto::ServiceToolStage::ResponseBody,
@@ -2077,6 +2084,46 @@ pub(crate) async fn external_machine_oauth_source_for_test(
         .ok_or(crate::errors::AppError::MachineNotAllowed)
 }
 
+/// One tool call of a conversation key through the real handler, for tests in
+/// other modules. Returns the JSON-RPC answer.
+#[cfg(test)]
+pub(crate) async fn chat_tool_for_test(
+    state: &AppState,
+    auth: &crate::mw::auth::AuthUser,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    chat_tool_json_for_test(state, auth, tool, &arguments.to_string()).await
+}
+
+#[cfg(test)]
+pub(crate) async fn chat_tool_json_for_test(
+    state: &AppState,
+    auth: &crate::mw::auth::AuthUser,
+    tool: &str,
+    arguments_json: &str,
+) -> serde_json::Value {
+    let response = Box::pin(handle_tools_call(
+        state,
+        &McpAuthContext::from_watch_auth(auth.clone()),
+        None,
+        &JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".into(),
+            params: Some(serde_json::json!({"name":"nyx__call_tool",
+            "arguments":{"tool_name":tool,"arguments_json":arguments_json}})),
+        },
+        false,
+        crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+    ))
+    .await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
 #[cfg(test)]
 pub(super) async fn assert_oauth_service_scope(
     state: &AppState,
@@ -2775,8 +2822,8 @@ async fn handle_initialize(
         .and_then(|ci| ci.get("name"))
         .and_then(|n| n.as_str())
         .map(str::to_owned);
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        state,
         user_id,
         api_key_id,
         tele,
@@ -2833,6 +2880,20 @@ fn initialize_response(
     response
 }
 
+// Both tool listing and search use this catalog. NyxID connections do
+// not request workspace_read. Discovery must stay local even on a slow link.
+pub(crate) async fn chat_tool_service(
+    db: &mongodb::Database,
+    chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
+    computer: bool,
+) -> mcp_service::McpToolService {
+    use crate::services::{assistant_account_tools, guild::requester::goals};
+    let mut service =
+        assistant_account_tools::virtual_service_with_computer(db, chat, computer).await;
+    service.endpoints.retain(|e| e.name != goals::COORDINATOR);
+    service
+}
+
 async fn handle_tools_list(
     state: &AppState,
     auth: &McpAuthContext,
@@ -2840,6 +2901,16 @@ async fn handle_tools_list(
     request: &JsonRpcRequest,
 ) -> Response {
     use crate::services::channel_guest_access::guest_tools;
+    if let Some(chat) = auth.chat.as_ref().filter(|c| c.workspace_report()) {
+        use crate::services::guild::requester::goals;
+        use serde_json::json;
+        let mut names = Box::pin(goals::visible(&state.db, chat))
+            .await
+            .unwrap_or_default();
+        names.retain(|name| *name != goals::COORDINATOR);
+        let tools:Vec<_>=names.into_iter().map(|name|json!({"name":format!("nyxid__{name}"),"description":goals::description(name),"inputSchema":goals::schema(name)})).collect();
+        return rpc_success(request.id.clone(), json!({"tools":tools}));
+    }
     let add_on = auth
         .chat
         .as_ref()
@@ -2919,7 +2990,12 @@ async fn handle_tools_list(
         }
     } else if let Some(chat) = auth.chat.as_ref() {
         services.push(
-            crate::services::assistant_account_tools::virtual_service_for(&state.db, chat).await,
+            chat_tool_service(
+                &state.db,
+                chat,
+                crate::services::assistant_workspaces::setup::runner_client(state).is_ok(),
+            )
+            .await,
         );
     }
     // Session-backed clients get meta-tools + activated service tools only.
@@ -3447,6 +3523,17 @@ async fn handle_tools_call_inner(
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> Response {
     if let Some(chat) = auth.chat.as_ref() {
+        if chat.workspace_report()
+            && !request
+                .params
+                .as_ref()
+                .is_some_and(crate::services::guild::requester::goals::call)
+        {
+            return app_error_to_rpc(
+                request.id.clone(),
+                &crate::errors::AppError::AssistantTurnRequired,
+            );
+        }
         match crate::services::assistant_guest_model_setup::is_setup(
             &state.db,
             &chat.conversation_id,
@@ -3545,6 +3632,55 @@ async fn handle_tools_call_inner(
             }
         }
     }
+    use crate::services::guild::worker::authorization;
+    let call = if let Some(chat) = auth
+        .chat
+        .as_ref()
+        .filter(|c| c.guild.is_some() && !c.workspace_report())
+        && let Some((identity, card, args)) = request
+            .params
+            .as_ref()
+            .and_then(retry_identity::workspace_call)
+    {
+        match Box::pin(authorization::dispatch(
+            &state.db,
+            chat,
+            identity,
+            card.as_deref(),
+        ))
+        .await
+        {
+            Ok(value) => {
+                if chat
+                    .org_agent_access
+                    .as_ref()
+                    .is_some_and(|a| a.workspace().is_some())
+                {
+                    match Box::pin(authorization::reviews::bind(
+                        state,
+                        chat,
+                        value.with_arguments(state, args.clone()),
+                        args,
+                        card.as_deref(),
+                    ))
+                    .await
+                    {
+                        Ok(call) => Some(call),
+                        Err(error) => return app_error_to_rpc(request.id.clone(), &error),
+                    }
+                } else {
+                    Some(value.with_arguments(state, args))
+                }
+            }
+            // The agent has to read why, and which card an approved call needs.
+            Err(crate::errors::AppError::Conflict(text)) => {
+                return tool_result(request.id.clone(), &text, true);
+            }
+            Err(error) => return app_error_to_rpc(request.id.clone(), &error),
+        }
+    } else {
+        None
+    };
     let window = if let Some(chat) = &auth.chat {
         match crate::services::assistant_continuation::started(
             &state.db,
@@ -3573,6 +3709,10 @@ async fn handle_tools_call_inner(
                 Some(&chat_activity_digest(params)),
                 Some(&retry_identity::legacy_writer_digest(params)),
                 Some(&chat_retry_digest(params)),
+                chat.org_agent_access
+                    .as_ref()
+                    .is_some_and(|a| a.workspace().is_some())
+                    && retry_identity::workspace_read(params),
             )
             .await
             {
@@ -3609,14 +3749,20 @@ async fn handle_tools_call_inner(
             pending.clone(),
             crate::services::machine_activity_service::ACTIVITY_ID.scope(
                 activity.as_ref().map(|(_, id)| id.clone()),
-                Box::pin(dispatch_tools_call(
-                    state,
-                    auth,
-                    session_id,
-                    request,
-                    client_accepts_sse,
-                    billing_egress_permit,
-                )),
+                async {
+                    let dispatch = Box::pin(dispatch_tools_call(
+                        state,
+                        auth,
+                        session_id,
+                        request,
+                        client_accepts_sse,
+                        billing_egress_permit,
+                    ));
+                    match call {
+                        Some(call) => authorization::CALL.scope(call, dispatch).await,
+                        None => dispatch.await,
+                    }
+                },
             ),
         )
         .await;
@@ -3667,9 +3813,11 @@ async fn handle_tools_call_inner(
             &chat.conversation_id,
             chat.turn_id.as_deref().unwrap_or_default(),
             &id,
-            tool_succeeded(&response),
+            crate::services::assistant_nyxagent::ActivityResult::Tool {
+                ok: tool_succeeded(&response),
+                outcome: service_outcome.as_ref(),
+            },
             failure,
-            service_outcome.as_ref(),
         )
         .await;
     }
@@ -3718,8 +3866,8 @@ async fn dispatch_tools_call(
         );
         let known_account_tool = tool_name.strip_prefix("nyxid__").is_some_and(|name| {
             crate::services::assistant_account_tools::TOOL_NAMES.contains(&name)
-                || crate::services::assistant_team_tools::TOOL_NAMES.contains(&name)
-                || crate::services::assistant_team_tools::is_agent_tool(name)
+                || crate::services::assistant_everyday::class(name).is_some()
+                || crate::services::assistant_team_tools::is_team_tool(tool_name)
         });
         let _ = audit_service::log_actor_event(
             state.db.clone(),
@@ -3806,6 +3954,7 @@ async fn dispatch_tools_call(
             tool_name,
             &arguments,
             request.id.clone(),
+            billing_egress_permit,
         ))
         .await;
     }
@@ -4954,7 +5103,7 @@ fn dispatch_service_tool<'a>(
         let product_error_code = response.product_error_code();
         let body_error_code = response.response_body_error_code();
         let mut resource_materialization_failed = false;
-        let policy_text;
+        let mut policy_text = String::new();
         let (content, is_error, failure) = if is_policy_refusal {
             if let (Some((row, output)), Some(chat)) = (&resource, auth.chat.as_ref())
                 && let Ok(refusal) = serde_json::from_str::<serde_json::Value>(&response.text)
@@ -4979,11 +5128,6 @@ fn dispatch_service_tool<'a>(
             policy_text = response.text.clone();
             box_tool_future(|| service_tool_content(state, auth, tool_name, response, None)).await
         } else if let Some((row, output)) = &resource {
-            policy_text = if wire_status.is_none() {
-                response.text.clone()
-            } else {
-                String::new()
-            };
             let result = box_tool_future(|| {
                 materialize_resource_content(state, auth, row, *output, response)
             })
@@ -5004,11 +5148,6 @@ fn dispatch_service_tool<'a>(
                 }
             }
         } else {
-            policy_text = if wire_status.is_none() {
-                response.text.clone()
-            } else {
-                String::new()
-            };
             box_tool_future(|| service_tool_content(state, auth, tool_name, response, None)).await
         };
         if !is_error
@@ -5153,6 +5292,15 @@ fn mcp_exec_context<'a>(auth: &'a McpAuthContext) -> mcp_service::McpExecContext
     );
     restrictions.oauth_lineage = auth.oauth_lineage.clone();
     mcp_service::McpExecContext {
+        principal: Box::new(
+            crate::services::identity_service::PrincipalClaims::authenticated(
+                &auth.auth_method,
+                &auth.user_id,
+                auth.api_key_id.as_deref(),
+                auth.chat.as_ref(),
+                auth.org_agent_access.as_deref(),
+            ),
+        ),
         strict_response_utf8: false,
         execution_permission: auth.execution_permission.as_ref(),
         attachment_owner_key: auth.attachment_chat().is_some(),
@@ -5342,6 +5490,9 @@ async fn authorize_mcp_operation(
         approval_service::ApprovalOutcome::NeedsApproval(pending) => pending,
     };
 
+    if crate::services::assistant_everyday::checks::active() {
+        return Err(tool_result(request_id, "Approval required", true));
+    }
     if let Some(prepared) = prepared {
         let state = state.clone();
         let auth = auth.clone();
@@ -5923,19 +6074,29 @@ async fn webhook_service_gate(
     let Some(chat) = auth.chat.as_ref().filter(|chat| !chat.guest) else {
         return Ok(None);
     };
+    let workspace = chat
+        .org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some());
+    if service.source.is_user_service() && !workspace {
+        return Ok(None);
+    }
+    let facts = prepared.action_facts();
+    if workspace
+        && facts.class == acks::OwnerActionClass::Read
+        && crate::services::assistant_nyxagent::workspace_no_change(&state.db, chat)
+            .await
+            .is_err()
+    {
+        return Err(tool_result(
+            request_id,
+            &acks::unavailable().to_string(),
+            true,
+        ));
+    }
     if service.source.is_user_service() {
         return Ok(None);
     }
-    let effects = prepared.effects();
-    // Method overrides have unknown effects; they must never bypass a card.
-    let read_only = effects.reads && !prepared.carries_method_override();
-    let destructive = effects.destructive || prepared.carries_method_override();
-    let facts = acks::ActionFacts {
-        class: acks::service_action_class(read_only, destructive),
-        read_only,
-        destructive,
-        delegation: false,
-    };
     let summary = format!(
         "{} {} on {}",
         prepared.method(),
@@ -6083,6 +6244,17 @@ fn native_team_tool_result(
     value: &serde_json::Value,
     is_error: bool,
 ) -> Response {
+    // An older catalog or an outstanding confirmation can still name this tool.
+    if is_error
+        && name == "nyxid__guild_ask_coordinator"
+        && value["error"] == "workspace_read_required"
+    {
+        return tool_result(
+            request_id,
+            "Use the workspace contacts to ask the agent that gave you this work.",
+            true,
+        );
+    }
     if is_error
         && matches!(
             name,
@@ -6199,12 +6371,14 @@ fn handle_guest_skill<'a>(
     })
 }
 
+mod everyday;
 async fn handle_account_tool(
     state: &AppState,
     auth: &McpAuthContext,
     name: &str,
     args: &serde_json::Value,
     request_id: Option<serde_json::Value>,
+    permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> Response {
     if guest_turn(auth) {
         return guest_refused_for_tool(name, request_id);
@@ -6270,6 +6444,23 @@ async fn handle_account_tool(
         };
         let result = project_error(error, auth.chat.as_ref(), &state.config.frontend_url);
         return native_team_tool_result(request_id, name, &result.value, true);
+    }
+    if let Some(class) = name
+        .strip_prefix("nyxid__")
+        .and_then(crate::services::assistant_everyday::class)
+    {
+        let result = Box::pin(everyday::execute(
+            state, auth, &user, name, args, class, permit,
+        ))
+        .await
+        .unwrap_or_else(|error| {
+            crate::services::assistant_account_tools::error_result_for(
+                error,
+                auth.chat.as_ref(),
+                &state.config.frontend_url,
+            )
+        });
+        return tool_result(request_id, &result.value.to_string(), result.is_error);
     }
     if crate::services::assistant_team_tools::is_team_tool(name) {
         let Some(chat) = auth.chat.as_ref() else {
@@ -6679,6 +6870,10 @@ async fn handle_meta_call_tool(
                     ),
                 );
             }
+            if let Some(chat) = auth.chat.as_ref() {
+                let _ =
+                    crate::services::assistant_nyxagent::workspace_no_change(&state.db, chat).await;
+            }
             return tool_result(request_id, &message, true);
         }
     };
@@ -6778,6 +6973,7 @@ async fn handle_meta_call_tool(
             tool_name,
             &inner_args,
             request_id,
+            billing_egress_permit,
         ))
         .await;
     }
@@ -7330,7 +7526,7 @@ async fn handle_meta_call_tool(
     let wire_status = response.wire_downstream_status();
     let product_error_code = response.product_error_code();
     let body_error_code = response.response_body_error_code();
-    let policy_text = if is_policy_refusal || wire_status.is_none() {
+    let policy_text = if is_policy_refusal {
         response.text.clone()
     } else {
         String::new()
@@ -7794,7 +7990,12 @@ async fn load_all_services_for_meta_tools(
             return Ok(services);
         }
         services.push(
-            crate::services::assistant_account_tools::virtual_service_for(&state.db, chat).await,
+            chat_tool_service(
+                &state.db,
+                chat,
+                crate::services::assistant_workspaces::setup::runner_client(state).is_ok(),
+            )
+            .await,
         );
         Ok(services)
     } else {
@@ -8150,16 +8351,17 @@ async fn handle_meta_connect(
             return tool_result(request_id, &result.to_string(), true);
         }
     }
-    let connected = if let Some(catalog) = personal_hosted {
+    let connected = if let (Some(catalog), Some(chat)) = (personal_hosted, auth.chat.as_ref()) {
         crate::services::assistant_connection_service::hosted(
             &state.db,
-            &auth.user_id,
+            chat,
             catalog,
             &state.config.frontend_url,
             false,
             credential_label,
             auth.api_key_name.as_deref(),
             &scopes,
+            state.cli_pairing_hmac_key.as_slice(),
         )
         .await
     } else {
@@ -9763,6 +9965,25 @@ mod tests {
     };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn workspace_coordinator_denial_suggests_contacts_in_plain_text() {
+        let response = native_team_tool_result(
+            None,
+            "nyxid__guild_ask_coordinator",
+            &serde_json::json!({"error":"workspace_read_required"}),
+            true,
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(envelope["result"]["isError"], true);
+        assert_eq!(
+            envelope["result"]["content"][0]["text"],
+            "Use the workspace contacts to ask the agent that gave you this work."
+        );
+    }
 
     #[tokio::test]
     async fn mcp_post_accepts_body_above_global_default_below_proxy_limit() {
@@ -13838,6 +14059,7 @@ mod skill_authoring_discovery_tests {
         auth.is_api_key = true;
         auth.api_key_id = Some("chat-key".into());
         auth.chat = Some(ChatAuthority {
+            guild: None,
             key_version: 0,
             turn_usage: None,
             voice_parent_conversation_id: None,

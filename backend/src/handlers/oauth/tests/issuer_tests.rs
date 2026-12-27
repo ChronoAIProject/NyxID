@@ -42,6 +42,7 @@ async fn active(state: &AppState, client: &str, raw: &str) -> serde_json::Value 
     let response = Box::pin(introspect(
         State(state.clone()),
         None,
+        HeaderMap::new(),
         Form(serde_json::from_value(json!({"client_id":client,"token":raw})).unwrap()),
     ))
     .await;

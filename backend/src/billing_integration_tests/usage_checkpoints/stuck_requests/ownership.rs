@@ -34,7 +34,7 @@ async fn stuck_request_forwarding_stamps_generation_without_an_extra_command() {
             .unwrap()
             .unwrap();
     f.db.drop().await.unwrap();
-    assert_eq!(commands, 19);
+    assert_eq!(commands, 16);
     let owner = raw
         .get_document("forwarded_owner")
         .expect("forwarding must record its process generation");

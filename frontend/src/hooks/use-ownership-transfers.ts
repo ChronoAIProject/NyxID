@@ -1,8 +1,10 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
 import { useAuthStore } from "@/stores/auth-store";
 import type {
+  ClosedOwnershipTransfer,
   IncomingOwnershipTransfer,
+  OutgoingOwnershipTransfer,
   OwnershipResourceKind,
   OwnershipResource,
   OwnershipResourceList,
@@ -17,9 +19,9 @@ export function useOwnershipTransferPreview(
   id: string,
 ) {
   return useMutation({
-    mutationFn: (newOwnerId: string) =>
+    mutationFn: (newOwnerId: string | { new_owner_user_id: string; include_memory: boolean }) =>
       api.post<OwnershipTransferPreview>(`/ownership/${kind}/${id}/preview`, {
-        new_owner_user_id: newOwnerId,
+        ...(typeof newOwnerId === "string" ? { new_owner_user_id: newOwnerId } : newOwnerId),
       }),
   });
 }
@@ -100,18 +102,56 @@ export function useOwnershipDestinations(
 }
 
 export function useIncomingTransfers() {
+  const actorId = useAuthStore((state) => state.user?.id);
   return useQuery({
-    queryKey: ["ownership", "incoming"],
+    queryKey: ["ownership", "incoming", actorId],
+    gcTime: 0,
     queryFn: () => api.get<IncomingOwnershipTransfer[]>("/ownership/incoming"),
+  });
+}
+
+export function useOutgoingTransfers(kind?: OwnershipResourceKind, resourceId?: string) {
+  const actorId = useAuthStore((state) => state.user?.id);
+  return useInfiniteQuery({
+    queryKey: ["ownership", "outgoing", actorId, kind, resourceId],
+    enabled: Boolean(actorId),
+    gcTime: 0,
+    initialPageParam: "",
+    queryFn: ({ pageParam }) => {
+      const params = new URLSearchParams();
+      if (kind) params.set("resource_kind", kind);
+      if (resourceId) params.set("resource_id", resourceId);
+      if (pageParam) params.set("cursor", pageParam);
+      return api.get<{ items: OutgoingOwnershipTransfer[]; next_cursor: string | null }>(
+        `/ownership/outgoing${params.size ? `?${params}` : ""}`,
+      );
+    },
+    getNextPageParam: (page) => page.next_cursor,
+    select: (data) => data.pages.flatMap((page) => page.items),
+  });
+}
+
+export function useCloseTransfer(action: "decline" | "withdraw") {
+  const client = useQueryClient();
+  const direction = action === "decline" ? "incoming" : "outgoing";
+  return useMutation({
+    mutationFn: (invitation: string) =>
+      api.post<ClosedOwnershipTransfer>(
+        `/ownership/${direction}/${encodeURIComponent(invitation)}/${action}`,
+        {},
+      ),
+    onSettled: () => client.invalidateQueries({ queryKey: ["ownership"] }),
   });
 }
 
 export function useAcceptTransfer() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) => api.post<OwnershipTransferResult>(`/ownership/incoming/${encodeURIComponent(id)}/accept`, {}),
+    mutationFn: (input: string | { id: string; grant_mappings: Record<string, string> }) =>
+      api.post<OwnershipTransferResult>(`/ownership/incoming/${encodeURIComponent(typeof input === "string" ? input : input.id)}/accept`,
+        typeof input === "string" ? {} : { grant_mappings: input.grant_mappings }),
     onSuccess: async () => {
-      await Promise.all(["ownership", "catalog", "channel-bots", "services"].map(
+      await Promise.all(["ownership", "catalog", "channel-bots", "services", "keys", "external-api-keys", "assistant", "nyxbot", "triggers"].map(
         (key) => client.invalidateQueries({ queryKey: [key] }),
       ));
     },

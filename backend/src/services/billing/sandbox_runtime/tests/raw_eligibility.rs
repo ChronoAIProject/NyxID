@@ -309,6 +309,10 @@ async fn missing_entitlement_or_changed_local_proof_holds_a_debit() {
 pub(super) enum EntitlementProof {
     Missing,
     TimedOut,
+    WaitForCommit {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    },
     FleetUndrained,
     DisableRollout(&'static str),
     ReplacePrepaidPolicy,
@@ -389,6 +393,11 @@ impl LagoApi for EntitlementProbe {
         match &self.entitlement {
             EntitlementProof::Missing => Ok(Vec::new()),
             EntitlementProof::TimedOut => std::future::pending().await,
+            EntitlementProof::WaitForCommit { entered, release } => {
+                entered.notify_one();
+                release.notified().await;
+                self.provider.entitlements(subscription).await
+            }
             EntitlementProof::FleetUndrained => {
                 let entitlement = self.provider.entitlements(subscription).await?;
                 let changed = self

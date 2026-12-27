@@ -2,7 +2,7 @@
 //! permissions, scripts or owner fallback. Calls are made by an injected
 //! adapter using the approving person's signed identity.
 use super::{
-    agent_skill_service::{self as skills, OrnnCode, OrnnOutcome, OrnnReader, Preview},
+    agent_skill_service::{self as skills, OrnnCode, OrnnOutcome, OrnnReader, VerifiedPackage},
     assistant_agent_learning::GeneratedProposal,
 };
 use crate::{
@@ -833,7 +833,7 @@ pub(super) async fn verify(
     actor: &str,
     p: &LearningPublication,
     id: &str,
-) -> PublicationResult<Preview> {
+) -> PublicationResult<VerifiedPackage> {
     uuid::Uuid::parse_str(id).map_err(|_| PublicationError::Integrity)?;
     let meta = data(
         reader,
@@ -848,13 +848,14 @@ pub(super) async fn verify(
     {
         return Err(PublicationError::Integrity);
     }
-    let preview = skills::preview_checked(reader, id, &p.version)
+    let package = skills::verified_package(reader, id, &p.version, None)
         .await
         .map_err(preview_error)?;
-    if preview.reference.sha256 != p.sha256 || !preview.reference.dependencies.is_empty() {
+    let pin = &package.preview.reference;
+    if pin.sha256 != p.sha256 || !pin.dependencies.is_empty() {
         return Err(PublicationError::Integrity);
     }
-    Ok(preview)
+    Ok(package)
 }
 
 pub(super) async fn reconcile(

@@ -169,9 +169,9 @@ pub fn init_action_fingerprint_hmac_key(key: zeroize::Zeroizing<[u8; 32]>) {
 const CHANNEL_SENDER_ID_SUBKEY_DOMAIN: &[u8] = b"nyxid:channel-sender-id:v1";
 
 fn derive_channel_sender_id_subkey(action_key: &[u8; 32]) -> zeroize::Zeroizing<[u8; 32]> {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(action_key).expect("HMAC accepts a 32-byte key");
+    let mut mac = Hmac::<Sha256>::new_from_slice(action_key).expect("HMAC accepts a 32-byte key");
     mac.update(CHANNEL_SENDER_ID_SUBKEY_DOMAIN);
     let mut subkey = zeroize::Zeroizing::new([0u8; 32]);
     subkey.copy_from_slice(&mac.finalize().into_bytes());
@@ -209,9 +209,10 @@ pub(crate) fn channel_sender_id_key_from(
 pub fn fingerprint_sensitive_material(material: &str) -> String {
     match ACTION_FINGERPRINT_HMAC_KEY.get() {
         Some(key) => {
+            use crate::crypto::hmac_keys::HmacKeyInit;
             use hmac::{Hmac, Mac};
-            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_ref())
-                .expect("HMAC accepts a 32-byte key");
+            let mut mac =
+                Hmac::<Sha256>::new_from_slice(key.as_ref()).expect("HMAC accepts a 32-byte key");
             mac.update(material.as_bytes());
             format!("hmac-sha256:{}", hex::encode(mac.finalize().into_bytes()))
         }

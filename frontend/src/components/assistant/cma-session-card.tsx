@@ -123,7 +123,7 @@ export function FloatingCmaSessions() {
   const assistant = useRouterState({
     select: (state) =>
       !state.matches.some(
-        (match) => match.globalNotFound || match.status === "error",
+        (match) => match._notFound || match.status === "error",
       ) &&
       state.matches.some((match) =>
         match.routeId === `/${ASSISTANT_LAYOUT_ID}` && match.status === "success",

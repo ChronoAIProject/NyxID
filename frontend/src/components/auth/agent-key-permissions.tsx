@@ -39,7 +39,7 @@ export function AgentKeyPermissions({ apiKey }: { apiKey: AgentKeySummary }) {
                   : "",
                 ...apiKey.allowed_services.map(
                   (item) =>
-                    `${item.name}${item.auto_connected ? " (Platform)" : ""}`,
+                    item.auto_connected ? t("{{name}} (Platform)", { name: item.name }) : item.name,
                 ),
               ]
                 .filter(Boolean)
@@ -65,7 +65,7 @@ export function AgentKeyPermissions({ apiKey }: { apiKey: AgentKeySummary }) {
             : t("{{rate_limit_per_second}} requests/s", { rate_limit_per_second: apiKey.rate_limit_per_second })}{t("; burst ")}{apiKey.rate_limit_burst ?? t("default")}
         </dd>
         <dt>{t("Platform")}</dt>
-        <dd>{apiKey.platform ?? t("Not specified")}</dd>
+        <dd>{apiKey.platform === "generic" ? t("Generic") : apiKey.platform ?? t("Not specified")}</dd>
       </dl>
       {(apiKey.allow_all_services || apiKey.allow_all_nodes) && (
         <p role="note" className="text-warning">{t("Unrestricted")}{" "}

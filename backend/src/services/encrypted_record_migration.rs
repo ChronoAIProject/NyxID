@@ -77,6 +77,7 @@ enum Adapter {
     MetaConsentAssets,
     ChannelGuestReplyHandle,
     GeminiCallSignature,
+    GuildRun,
 }
 
 struct Entry {
@@ -298,6 +299,7 @@ const REGISTRY: &[Entry] = &[
         fields: &[
             "revocation_webhook_secret_encrypted",
             "connection_webhook_secret_encrypted",
+            "identity_event_secret_encrypted",
         ],
     },
     Entry {
@@ -403,6 +405,31 @@ const REGISTRY: &[Entry] = &[
         collection: "gemini_call_signatures",
         adapter: Adapter::GeminiCallSignature,
         fields: &["signature_encrypted"],
+    },
+    Entry {
+        collection: "guild_runs",
+        adapter: Adapter::GuildRun,
+        fields: &["sealed", "pending_arguments"],
+    },
+    Entry {
+        collection: "guild_links",
+        adapter: Adapter::GuildRun,
+        fields: &["sealed"],
+    },
+    Entry {
+        collection: "workspace_proposals",
+        adapter: Adapter::GuildRun,
+        fields: &["sealed"],
+    },
+    Entry {
+        collection: "guild_answers",
+        adapter: Adapter::GuildRun,
+        fields: &["sealed"],
+    },
+    Entry {
+        collection: "guild_reviews",
+        adapter: Adapter::GuildRun,
+        fields: &["sealed"],
     },
 ];
 
@@ -600,11 +627,28 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
     }
     let mode: Mode =
         bson::from_bson(row.get("mode").cloned().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let before_arguments = |entry: &Entry| {
+        (
+            entry.collection,
+            if entry.collection == "guild_runs" {
+                &entry.fields[..1]
+            } else {
+                entry.fields
+            },
+        )
+    };
+    let before_identity_events = |entry: &Entry| {
+        if entry.collection == "oauth_clients" {
+            &entry.fields[..2]
+        } else {
+            entry.fields
+        }
+    };
     let previous_fields = |entry: &Entry| {
         if entry.collection == "channel_bots" {
             &super::channel_bot_record::FIELDS[..6]
         } else {
-            entry.fields
+            before_identity_events(entry)
         }
     };
     let (collection, field_outcomes) = match row.get_str("registry_digest").ok() {
@@ -614,10 +658,60 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
                 .iter()
                 .map(|entry| (entry.collection, entry.fields)),
         )?,
+        Some("8cc61850ad26587694563b6293e8d9ed05a502ba8b4908d587fca75bb3f73a2a") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| entry.collection != "guild_reviews")
+                .map(|entry| (entry.collection, entry.fields)),
+        )?,
+        Some("354c526c20c231aef4c64c2047ad3e6ba8a53f4b4e01039b135e63c261e050d2") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| entry.collection != "guild_reviews")
+                .map(before_arguments),
+        )?,
+        Some("c44c16ce7179ec2113b60aad1c9fa5021e2fff4913688fcf60253c8fe69a90c7") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| entry.collection != "guild_answers")
+                .map(before_arguments),
+        )?,
+        Some("3741fce98ee0a2fda7230ad9f58c6a07dbed17194f2494ec533eec1eb1ea645b") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| entry.collection != "workspace_proposals")
+                .map(before_arguments),
+        )?,
+        Some("2358ebeae5a12eed7d75d48ee763e779c2e0157a52674c3f331584e7085b91e7") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| entry.collection != "guild_links")
+                .map(before_arguments),
+        )?,
+        Some("20af054cee07713d2adfb4cf2bb6666bd56eccbea9b5a21ade9691b1edf3e3fa") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::GuildRun))
+                .map(|entry| (entry.collection, entry.fields)),
+        )?,
+        Some("3e52e42149349fe4f6963bbff6e37496a114eace77b0d8cb2da78d12cae5069a") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::GuildRun))
+                .map(|entry| (entry.collection, before_identity_events(entry))),
+        )?,
         Some("804fae8a9107b7d2eaf7b37cbe34768ad53775c2cfba23874cfee39aff817fcb") => project_labels(
             &row,
             REGISTRY
                 .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::GuildRun))
                 .map(|entry| (entry.collection, previous_fields(entry))),
         )?,
         Some(previous_labels::BEFORE_GEMINI_SIGNATURES_DIGEST) => project_labels(
@@ -954,6 +1048,9 @@ async fn verify(
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::verify(keys, row)).await
         }
+        Adapter::GuildRun => {
+            Box::pin(super::guild::record::verify(entry.collection, keys, row)).await
+        }
         Adapter::GeminiCallSignature => {
             Box::pin(super::platform_model_execution::signatures::verify(
                 keys, row,
@@ -1155,6 +1252,15 @@ async fn migrate(
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::migrate(
                 db, keys, row,
+            ))
+            .await
+        }
+        Adapter::GuildRun => {
+            Box::pin(super::guild::record::rewrap(
+                entry.collection,
+                db,
+                keys,
+                row,
             ))
             .await
         }

@@ -557,13 +557,36 @@ async fn group_task_receipt_retries_and_rework_are_truthful_over_mounted_mcp() {
 #[tokio::test]
 async fn group_task_committed_retry_rechecks_live_authority_and_hides_private_metadata() {
     use crate::services::assistant_acknowledgement_service as acks;
-    let (state, mut calls, server, group, mut input) = fixture().await;
+    let (state, _calls, server, group, mut input) = fixture().await;
     input.assignee_agent_ids.truncate(1);
     let task = tasks::create(&state.db, OWNER, &group.id, input)
         .await
         .unwrap();
-    let assignment = next_call(&state, &mut calls, "receipt authority").await;
-    let row = call_thread(&state, &assignment).await;
+    // Admit the real assignment, but own its settlement here. A running
+    // response's watcher would cancel it when we exercise Stop below.
+    let due = schedules::due(&state.db, Utc::now()).await.unwrap();
+    let [assignment] = due.as_slice() else {
+        panic!("expected one assignment")
+    };
+    let claimed = schedules::claim(&state.db, assignment.get_str("_id").unwrap(), Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    let job = tasks::Job::new(&claimed).unwrap();
+    assert_eq!(job.task_id, task.id);
+    assert_eq!(job.role, tasks::JobRole::Assignment);
+    let mut request = crate::handlers::assistant_team::event_turn("");
+    request.conversation_id = None;
+    request.origin = TurnOrigin::Group;
+    request.group_id = Some(group.id.clone());
+    request.agent_id = Some(job.agent.clone());
+    request.text = tasks::prompt(&state.db, &job, &task).await.unwrap();
+    let row = tasks::with_job(
+        job,
+        engine::begin_turn(&state.db, OWNER, request, &state.encryption_keys),
+    )
+    .await
+    .unwrap();
     let keys = state
         .db
         .collection::<crate::models::api_key::ApiKey>(crate::models::api_key::COLLECTION_NAME);
@@ -727,8 +750,14 @@ async fn group_task_committed_retry_rechecks_live_authority_and_hides_private_me
             .unwrap(),
         id
     );
-    assignment.reply("submitted");
-    quiet(&state, &group.id).await;
+    save_reply(&state, &row, "submitted", None).await;
+    assert!(
+        engine::get(&state.db, OWNER, &row.id)
+            .await
+            .unwrap()
+            .active_turn
+            .is_none()
+    );
     assert!(
         tasks::receipt(&state.db, &chat, &task.id, delivered())
             .await

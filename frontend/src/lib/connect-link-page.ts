@@ -1,9 +1,16 @@
 import type { ConnectLinkPreview } from "@/schemas/connect-links";
+import { ApiError } from "@/lib/api-client";
 
 export function connectLinkErrorMessage(error: unknown): string {
   return error instanceof Error
     ? error.message
     : "The connection request failed.";
+}
+
+export function connectLinkNeedsRecovery(error: unknown): boolean {
+  return error instanceof ApiError &&
+    (error.errorResponse.error === "connect_link_not_found" ||
+      error.errorResponse.error === "connect_link_expired");
 }
 
 export function connectLinkNeedsOAuthCredentials(

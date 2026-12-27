@@ -1203,20 +1203,29 @@ async fn renew_job_with_source(
     let lease_id = lease_id.to_owned();
     let node_tx = node.clone();
     let authority=db.client().start_session().await?.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run2(async move |session|{
-        let result:AppResult<Box<ExternalAuthority>>=async {
+        let result:AppResult<Option<Box<ExternalAuthority>>>=async {
             let a=grants::admit_in_session(&db,&source,&job.node_id,Some((&grant,revision)),session).await?;
             // A still-live execution can accept a new authentication deadline
             // only from its exact original source child (OAuth same client and
             // protected consent). Shared sibling reads do not reach this path.
             let changed=db.collection::<Document>(machine_job::COLLECTION_NAME).update_one(doc!{"_id":&job.id,"state":"running","binding.lease_id":&lease_id,"binding.authentication_expires_at":{"$gt":bson::DateTime::now()},"expires_at":{"$gt":bson::DateTime::now()}},doc!{"$max":{"binding.authentication_expires_at":bson::DateTime::from_chrono(a.authentication_expires_at)}}).session(&mut *session).await?;
-            if changed.matched_count!=1{return Err(refused());}
+            if changed.matched_count!=1{
+                // The job can finish after the caller read it, for example
+                // while this transaction retried a write conflict. A finished
+                // job needs no renewal; its output read is admitted below.
+                let terminal=db.collection::<Document>(machine_job::COLLECTION_NAME).count_documents(doc!{"_id":&job.id,"binding.lease_id":&lease_id,"state":{"$ne":"running"}}).session(&mut *session).await?;
+                return if terminal==1 {Ok(None)} else {Err(refused())};
+            }
             let job=db.collection::<MachineJob>(machine_job::COLLECTION_NAME).find_one(doc!{"_id":&job.id}).session(&mut *session).await?.ok_or_else(refused)?;
             let (_,authority)=live_job_in_session(&db,&source,&job,&node_tx,session).await?;
             db.collection::<Document>(access::LEASES).update_one(doc!{"_id":&lease_id,"external_authority.expires_at_ms":{"$gt":Utc::now().timestamp_millis()}},doc!{"$set":{"external_authority":encode(&authority)?}}).session(&mut *session).await?;
             db.collection::<Document>(machine_job::COLLECTION_NAME).update_one(doc!{"_id":&job.id,"state":"running"},doc!{"$set":{"external_authority":encode(&authority)?}}).session(session).await?;
-            Ok(authority)
+            Ok(Some(authority))
         }.await;transactions::transaction_result(result)
     }).await.map_err(transactions::map_transaction_error)?;
+    let Some(authority) = authority else {
+        return Ok(());
+    };
     let result = send(
         state,
         &node,
@@ -1636,53 +1645,112 @@ pub async fn revoke_outbox(state: &AppState, row: Document) -> AppResult<()> {
     Ok(())
 }
 
+async fn running_on_page(
+    db: &Database,
+    leases: &[ExternalLease],
+) -> AppResult<std::collections::HashSet<String>> {
+    let ids: Vec<_> = leases
+        .iter()
+        .filter_map(|lease| lease.job_id.as_deref())
+        .collect();
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    #[derive(serde::Deserialize)]
+    struct Running {
+        _id: String,
+    }
+    Ok(db
+        .collection::<Running>(machine_job::COLLECTION_NAME)
+        .find(doc! {"_id":{"$in":ids},"state":"running"})
+        .projection(doc! {"_id":1})
+        .batch_size(128)
+        .await?
+        .map_ok(|job| job._id)
+        .try_collect()
+        .await?)
+}
+
+// Yield individual rows so a slow renewal does not hold up the next page.
+fn lease_candidates(
+    db: &Database,
+) -> impl futures::Stream<Item = AppResult<(ExternalLease, bool)>> {
+    async_stream::try_stream! {
+        let mut pages = db.collection::<Document>(access::LEASES)
+            .find(doc! {"kind":"external"}).batch_size(128).await?.try_chunks(128);
+        while let Some(rows) = pages.try_next().await.map_err(|error| error.1)? {
+            let page:Vec<ExternalLease> = rows.into_iter().filter_map(|row| {
+                bson::from_document(row)
+                    .map_err(|_| tracing::warn!("Skipping unreadable external lease")).ok()
+            }).collect();
+            let running = match running_on_page(db, &page).await {
+                Ok(running) => Some(running),
+                Err(_) => {
+                    tracing::warn!("External lease page selection failed, checking jobs individually");
+                    None
+                }
+            };
+            for lease in page {
+                let candidate = running.as_ref().is_none_or(|ids|
+                    lease.job_id.as_ref().is_some_and(|id| ids.contains(id)));
+                yield (lease, candidate);
+            }
+        }
+    }
+}
+
+async fn maintain_lease(state: &AppState, lease: ExternalLease, candidate: bool) -> AppResult<()> {
+    if lease.external_authority.expires_at_ms <= Utc::now().timestamp_millis() {
+        if let Some(job) = &lease.job_id {
+            finish_terminal(
+                &state.db,
+                job,
+                &lease.node_id,
+                &lease.external_authority.runtime_id,
+                "expired",
+            )
+            .await?;
+        }
+        state
+            .db
+            .collection::<Document>(access::LEASES)
+            .delete_one(doc! {"_id":&lease.id})
+            .await?;
+        return Ok::<(), AppError>(());
+    }
+    if !candidate {
+        return Ok(());
+    }
+    let Some(job_id) = &lease.job_id else {
+        return Ok(());
+    };
+    let Some(job) = state
+        .db
+        .collection::<MachineJob>(machine_job::COLLECTION_NAME)
+        .find_one(doc! {"_id":job_id,"state":"running"})
+        .await?
+    else {
+        return Ok(());
+    };
+    if let Ok(source) = source_for_job(&state.db, &job).await {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            renew_job_with_source(state, &source, &job),
+        )
+        .await;
+    }
+    Ok(())
+}
+
 /// Runs from the existing Machine maintenance loop. Expiry cannot resurrect
 /// jobs; the bounded retained metadata is independent of execution leases.
 pub async fn maintenance(state: &AppState) -> AppResult<()> {
-    let leases = state
-        .db
-        .collection::<ExternalLease>(access::LEASES)
-        .find(doc! {"kind":"external"})
-        .batch_size(128)
-        .await?;
-    leases
-        .map_err(AppError::from)
-        .try_for_each_concurrent(64, |lease| async move {
-            if lease.external_authority.expires_at_ms <= Utc::now().timestamp_millis() {
-                if let Some(job) = &lease.job_id {
-                    finish_terminal(
-                        &state.db,
-                        job,
-                        &lease.node_id,
-                        &lease.external_authority.runtime_id,
-                        "expired",
-                    )
-                    .await?;
-                }
-                state
-                    .db
-                    .collection::<Document>(access::LEASES)
-                    .delete_one(doc! {"_id":&lease.id})
-                    .await?;
-                return Ok::<(), AppError>(());
-            }
-            let Some(job_id) = &lease.job_id else {
-                return Ok(());
-            };
-            let Some(job) = state
-                .db
-                .collection::<MachineJob>(machine_job::COLLECTION_NAME)
-                .find_one(doc! {"_id":job_id,"state":"running"})
-                .await?
-            else {
-                return Ok(());
-            };
-            if let Ok(source) = source_for_job(&state.db, &job).await {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    renew_job_with_source(state, &source, &job),
-                )
-                .await;
+    let first = std::sync::OnceLock::new();
+    let errors = &first;
+    lease_candidates(&state.db)
+        .try_for_each_concurrent(64, |(lease, candidate)| async move {
+            if let Err(error) = maintain_lease(state, lease, candidate).await {
+                errors.get_or_init(|| error);
             }
             Ok(())
         })
@@ -1705,7 +1773,7 @@ pub async fn maintenance(state: &AppState) -> AppResult<()> {
         ).await?;
     }
     state.db.collection::<Document>(execution::CONFIRMATIONS).update_many(doc!{"state":{"$in":["pending","approved"]},"expires_at":{"$lte":bson::DateTime::from_chrono(now)}},doc!{"$set":{"state":"expired"}}).await?;
-    Ok(())
+    first.into_inner().map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

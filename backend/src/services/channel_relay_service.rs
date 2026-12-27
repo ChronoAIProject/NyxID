@@ -5,6 +5,7 @@
 //! messages to agent callback URLs with RS256 callback JWTs plus transitional
 //! HMAC signatures, and recording callback delivery status.
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use chrono::Utc;
 use futures::TryStreamExt;
 use hmac::{Hmac, Mac};
@@ -2429,6 +2430,7 @@ mod tests {
             contextual_record_writes: true,
             rate_limit_per_second: 10,
             rate_limit_burst: 30,
+            rate_limit_per_ip_per_second: 30,
             cma_creation_outcome_epoch: None,
             platform_service_rate_limit_per_second: 2,
             platform_service_rate_limit_burst: 10,

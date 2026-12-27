@@ -33,6 +33,7 @@ pub const DELEGATED_CATALOG_SCOPE_REQUIRED: &str = "delegated_catalog_scope_requ
 
 #[derive(Clone, Debug)]
 pub struct ExactServiceApprovalCaller {
+    pub principal: Box<super::identity_service::PrincipalClaims>,
     pub(crate) key_version: i64,
     pub delegation_restrictions: Box<crate::crypto::jwt::TokenRestrictionClaims>,
     pub assistant_group_id: Option<String>,
@@ -502,6 +503,7 @@ pub async fn redeem_request(
             }
         };
         let exec_ctx = mcp_service::McpExecContext {
+            principal: caller.principal.clone(),
             strict_response_utf8: false,
             execution_permission: None,
 
@@ -2000,6 +2002,7 @@ mod tests {
 
     fn caller() -> ExactServiceApprovalCaller {
         ExactServiceApprovalCaller {
+            principal: Box::new(crate::services::identity_service::PrincipalClaims::delegated()),
             key_version: 0,
             delegation_restrictions: Default::default(),
             assistant_group_id: None,

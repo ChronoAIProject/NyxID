@@ -1240,6 +1240,62 @@ Possible error keys in the redirect:
 
 ### Users
 
+#### GET /api/v1/users/me/preferences/analytics
+
+Returns the first-party person's analytics permission with `Cache-Control: no-store`.
+A browser cookie session also receives `web_pageviews: { "account_id": "...",
+"enabled": false, "revision": null }` until the person makes the separate account
+choice. Both account permissions, browser usage opt-in and the configured
+analytics destination are required for `web_pageview_session: { "token": "...",
+"epoch": "..." }`. DNT and GPC suppress the offer. The proof binds both
+revisions to the browser login. The pageview producer marks its permission
+read with `X-NyxID-Web-Pageview: 1` for operational observation. The marker
+does not grant permission.
+
+#### PUT /api/v1/users/me/preferences/analytics/web-pageviews
+
+A first-party browser cookie session can save `{ "account_id": "...",
+"enabled": true, "expected_revision": null }`. Use the revision displayed to
+the person or `null` for an unset choice. A conflict returns 409. Enabling
+requires enabled account usage analytics. The response contains `account_id`,
+`enabled` and the new independent `revision`, with `Cache-Control: no-store`.
+The public configuration's optional `web_pageviews_offered` flag describes
+availability.
+
+#### POST /api/v1/users/me/analytics/events
+
+Submits an event with the authenticated person's `account_id` and the expected
+consent `revision`. The web pageview event uses the existing bounded relay
+envelope:
+
+```json
+{
+  "account_id": "550e8400-e29b-41d4-a716-446655440000",
+  "revision": "account-consent-revision",
+  "event": {
+    "name": "web.page_view",
+    "props": {
+      "route": "assistant",
+      "session": "<server-issued token>",
+      "pageview_revision": "053ead3a-e4cb-48d2-9f7b-1a302e8d23ce"
+    }
+  }
+}
+```
+
+`route` is checked against the server's finite web route taxonomy. Public routes
+include a supported `locale` such as `"en"`; app routes omit it. The
+`session` is a proof from a preference response for that browser login,
+account and both consent revisions. `pageview_revision` is the exact revision
+of the separate web pageview choice. NyxID determines the vendor event, URL and timestamp.
+The signed UUIDv7 timestamp may be up to 30 seconds ahead of the receiving
+replica and must be less than 24 hours old. The exported pageview timestamp is
+at least the signed session start.
+Unknown routes, extra properties and malformed or invalid proofs are rejected.
+A 204 means the relay processed the request. Consent denial, saturation and
+vendor failure can all result in no delivery. Existing custom events use the
+same relay. See [Product analytics](TELEMETRY.md#event-data-and-limits).
+
 #### GET /api/v1/users/me/quick-access
 
 Returns the ordered account preference used by the Duo quick-access rail.
@@ -1930,6 +1986,7 @@ Update a downstream service. Only the provided fields are updated (partial updat
 | `identity_include_user_id`  | boolean | No | Include `X-NyxID-User-Id` header when propagating identity |
 | `identity_include_email`    | boolean | No | Include `X-NyxID-User-Email` header when propagating identity |
 | `identity_include_name`     | boolean | No | Include `X-NyxID-User-Name` header when propagating identity |
+| `identity_include_principal` | boolean | No | Admin only, HTTP catalog service. Enable [signed principal claims and ordinary key introspection fields](SECURITY.md#principal-claims). Defaults to false. This setting is read from the catalog and is excluded from connection identity resync. |
 | `identity_jwt_audience`     | string  | No | Custom JWT `aud` claim for identity assertions (defaults to service `base_url`) |
 | `identity_token_issuer` | string or null | No | HTTP catalog service assertion `iss`. Use an exact entry from `available_issuers`. Omit to preserve, send null to restore the default. Same write permissions as `identity_jwt_audience`. |
 
@@ -4112,7 +4169,59 @@ Deactivate a service binding.
 
 ---
 
+### Administrative handover
+
+The [takeover contract](ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+requires an organization Admin in a live first-party human session.
+GET `/api/v1/orgs/{org_id}/departed-members` returns former members.
+Append `/{member_id}/handovers` using the former member's user ID.
+
+| Method | Suffix | Result |
+| --- | --- | --- |
+| GET | `/recipients` | Active Members and Admins with `id` and `name` |
+| GET | `/inventory` | Personal choices with `kind`, `id` and `name` |
+| POST | `/preview` | Combined manifest for `new_owner_user_id`, `specialists` (all true), optional `automations`, `connections`, `channel_bots` and `exclude` |
+| POST | Collection | HTTP 202 with `invitation_id` and `pending` for the reviewed `preview_id`, `expected_version` and new v4 `request_id` |
+
+Incoming summaries include `takeover_admin` for these offers. The initiating
+Admin's paginated Sent list includes `takeover_org_id` and `invitation_id`.
+GET `/api/v1/handovers/outgoing/{invitation_id}` opens the review and POST
+`/api/v1/ownership/outgoing/{invitation_id}/withdraw` withdraws it. All
+three operations require current Admin authority. The `connect_bot`
+checklist action directs the recipient to connect their own bot.
+A first-party
+human reads their own source events at GET `/api/v1/handovers/history`.
+All four new lists return `items` and nullable `next_cursor`. Supply that
+value as `cursor`. The default `limit` is 25 and the range is 1 through 100.
+
 ### Third-party Connector Integration
+
+Only a first-party accepting human can request a handover connection.
+GET `/api/v1/handovers/receipts/{invitation_id}/{slot}` returns the
+reviewed grants, automation associations, consent version and compatible
+visible connections with their own versions. POST to the same route with
+`version` and optionally `connection_id` uses that connection's version
+to install immediately or returns a single-use `connect_url` for hosted
+setup when the ID is absent. A stale review returns 409.
+
+The internal binding fixes the receipt, invitation, opaque slot, actor,
+destination, consent and expiry. The raw token appears only in the hosted
+URL. No app callback or assistant intent participates. Provisioning preserves
+the exact slug. OAuth and device completion verify the pinned credential and
+epoch with the standard 30-minute pinned finalization grace. A slot reserves
+a fresh service ID before provisioning. A later attempt may resume that
+unreferenced pending placeholder. Other slug occupants appear by label
+in `blocked_by` during review. Review returns `unsupported` when additional
+scope requests are unavailable or the issued credential lacks scope evidence.
+`guest_policy_blocked` indicates that restoring the reviewed guest restrictions
+requires unavailable organization specialist channel authority. Confirmation
+returns 403 before minting a link or installing a grant. Recovery can pin a
+reserved placeholder only when the completion claim is absent or stale.
+`dropped` identifies absent members. Choices include key and endpoint labels
+and retained grant summaries. Authenticated completion and status return
+`handover_invitation` for local navigation to the checklist. No application
+callback participates. Completion commits with
+the [checklist install](ADMIN_OWNERSHIP_TRANSFERS.md#handovers).
 
 Service connect links are single use. `connect_links` stores string UUIDs
 and SHA-256 hashes of link tokens. Raw tokens appear only in the hosted URL
@@ -4221,6 +4330,16 @@ The CLI accepts the same value through `nyxid connect <service_slug> --endpoint-
 Creation returns HTTP 400 (`AppError::ValidationError`) for malformed/oversized scopes or non-empty scopes on API-key/no-auth services, providers with `supports_oauth_scopes = false`, and OpenAI-format device-code providers. An empty list preserves the existing behavior for every connection method.
 
 **Public preview:** `POST /api/v1/connect-links/preview` with `{ "token": "nyx_clk_<opaque-secret>" }` returns service and request details, including `connect_method` (`oauth`, `device_code`, `api_key`, or `none`) and `scopes: ["public_repo"]`. The `scopes` array is always present, possibly empty, including for legacy stored links. The hosted page displays these creator-selected permissions for human review; completion cannot edit them.
+
+For [assistant personal connections](#assistant-hosted-connection-intent-and-discovery),
+the same preview route also accepts `{ "token": "nyx_clk_ref_<link UUID>" }`.
+The response and rate limit are unchanged. A reference requires the link
+owner's first-party human session cookie or access token. Anonymous, delegated,
+API-key, service-account, relay and third-party callers, other owners, unknown
+IDs and references to ordinary links get `connect_link_not_found`. Ordinary
+tokens retain anonymous preview. The existing `/connect-links/complete`
+(including OAuth resume) and `/connect-links/cancel` accept the same reference
+with the same owner check. Expiry and completion checks still apply.
 
 **Polling response:**
 
@@ -4599,15 +4718,15 @@ Forward any HTTP request to a registered downstream service. NyxID resolves the 
 
 **Supported Methods:** GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS
 
-**Request:** The request body, query parameters, and allowed headers are forwarded to the downstream service. Only safe headers are forwarded (content-type, accept, accept-language, accept-encoding, content-length, user-agent, x-request-id, x-correlation-id).
+**Request:** NyxID forwards the body, query parameters and [allowed request headers](SECURITY.md#header-allowlists). The transport calculates Content-Length.
 
-**Identity Propagation:** If the service has `identity_propagation_mode` set to `headers` or `both`, NyxID injects identity headers (`X-NyxID-User-Id`, `X-NyxID-User-Email`, `X-NyxID-User-Name`) based on the service configuration. If set to `jwt` or `both`, a short-lived RS256-signed identity assertion JWT is added as `X-NyxID-Identity-Token` (60-second lifetime).
+For ordinary HTTP requests by UUID, slug or selected pool, NyxID matches `Idempotency-Key` case-insensitively and forwards one unchanged value on every direct or node attempt, including failover. Identical values collapse to one. Different values, invalid UTF-8 or a conflict with any non-overridable catalog or user default return HTTP 400 (`validation_error`) before dispatch. Overridable defaults yield to the caller. Defaults cannot supply a missing key. The proxy rejects credential injection under this name. Scheduled operations retain their separate server-owned replay policy. The resource-request proof still refuses requests carrying a key.
+
+**Identity Propagation:** If the service has `identity_propagation_mode` set to `headers` or `both`, NyxID injects identity headers (`X-NyxID-User-Id`, `X-NyxID-User-Email`, `X-NyxID-User-Name`) based on the service configuration. If set to `jwt` or `both`, a short-lived RS256-signed identity assertion JWT is added as `X-NyxID-Identity-Token` (60-second lifetime). A catalog administrator can opt in to [principal kind and agent IDs](SECURITY.md#principal-claims) with `identity_include_principal`.
 
 **Credential Delegation:** If the service has provider requirements configured, NyxID resolves the user's provider tokens and injects them into the outbound request. Required provider tokens cause the request to fail if missing; optional tokens are silently skipped.
 
 **Delegation Token Injection:** If the service has `inject_delegation_token: true`, NyxID generates a short-lived delegated access token (5-minute TTL) and injects it as the `X-NyxID-Delegation-Token` header. This allows the downstream service to call NyxID APIs on behalf of the user according to the admin-configured service scope. Proxy and LLM scopes retain their existing behavior; the service-only `account:read` scope adds GET-only management parity with explicit route-class and WebSocket exclusions. Other eligible scopes can be refreshed via `POST /api/v1/delegation/refresh` for long-running workflows, but refresh cannot re-add `account:read`; the service must receive a newly minted token from an eligible invocation. See [Token Exchange (Delegated Access)](#token-exchange-delegated-access) for details.
-
-**Assistant Forward Token (transitional, assistant mount only):** Not a new identity mode. On the `/api/v1/assistant/*` pass-through, a browser session authenticates with a cookie and therefore carries no bearer for `forward_access_token` to forward. While the `aevatar` service row has `forward_access_token: true`, NyxID mints a **delegated access token** for the session user (the same `delegated: true` capability token described under Delegation Token Injection, scoped `proxy`, 5-minute TTL, `act.sub = "aevatar"`) and sends it as `Authorization: Bearer` alongside the standard identity headers above (which flow unchanged). Aevatar reuses that bearer to call NyxID's LLM/proxy routes on the user's behalf; because it is a delegated token, `reject_delegated_tokens` keeps a leaked copy off every account-management, admin, and key surface while the proxy/LLM routes accept it. It is delivered in `Authorization` rather than `X-NyxID-Delegation-Token` only because Aevatar's currently deployed validator reads `Authorization`. Unlike identity/delegation *injection* (which log and continue on generation failure), a mint failure fails the assistant request: the token is required authentication for the downstream today. Flipping the row to `forward_access_token: false` (the identity-token rollout, with `inject_delegation_token: true`) retires this Authorization mint and hands over to the standard `X-NyxID-Delegation-Token` header with no code change.
 
 **Response:** The downstream service's response status code, allowed headers, and body are returned directly. Only a safe allowlist of response headers is forwarded.
 
@@ -5066,7 +5185,7 @@ Authorization endpoint. A first-party account session approves the grant for eve
 | `response_type`         | string | Yes      | Must be `code`                           |
 | `client_id`             | string | Yes      | UUID of the registered OAuth client      |
 | `redirect_uri`          | string | Yes      | Must match a registered redirect URI     |
-| `scope`                 | string | No       | Space-separated scopes. Ordinary authorization defaults to the client's configured `allowed_scopes`; incremental authorization preserves the existing grant when omitted and adds only the requested scopes when supplied. Additional scopes include `roles` (RBAC claims) and `groups` (group memberships). |
+| `scope`                 | string | No       | Space-separated scopes. Ordinary authorization defaults to the client's configured `allowed_scopes` except [organization memberships](OIDC.md#organization-memberships). Incremental authorization preserves the existing grant when omitted and adds only the requested scopes when supplied. Additional scopes include `roles` (RBAC claims) and `groups` (group memberships). |
 | `state`                 | string | No       | Opaque value for CSRF protection         |
 | `code_challenge`        | string | Yes      | PKCE code challenge (base64url-encoded SHA-256) |
 | `code_challenge_method` | string | No       | Must be `S256` if provided               |
@@ -5079,7 +5198,7 @@ Authorization endpoint. A first-party account session approves the grant for eve
 
 Incremental authorization requires a live consent for the current user and client. NyxID signs the existing grant and requested IDs, then asks the user to confirm additions. Existing A/B plus newly approved C/D produces A/B/C/D in the authorization code, refresh token, and broker binding. Existing unrestricted access stays unrestricted; a restricted grant cannot become unrestricted in this mode. Unknown, disabled, or inaccessible new service IDs are rejected. Concurrent grant changes or revocation invalidate stale decisions/codes and require restarting authorization; routine broker refresh-token rotation does not change the grant.
 
-`POST /oauth/par` accepts the same `include_granted_scopes`, `service_access_mode`, and repeated `requested_service_ids` form fields. Callers must start at the authorization/PAR endpoint, not construct a consent page URL or provide a grant snapshot themselves. See [incremental service access and the Aevatar integration contract](site/shared/concepts/oauth-oidc.md#adding-service-access-incrementally).
+`POST /oauth/par` accepts the same `include_granted_scopes`, `service_access_mode`, and repeated `requested_service_ids` form fields. Callers must start at the authorization/PAR endpoint, not construct a consent page URL or provide a grant snapshot themselves. See [incremental service access](site/shared/concepts/oauth-oidc.md#adding-service-access-incrementally).
 
 **Response (200):**
 
@@ -5211,6 +5330,9 @@ OpenID Connect UserInfo endpoint. Returns claims about the authenticated user. W
 
 The `roles`, `groups`, and `permissions` fields are only present when the corresponding scopes (`roles`, `groups`) were requested during authorization.
 
+For `org_memberships:read`, see [organization memberships](OIDC.md#organization-memberships)
+for the UserInfo array, client authorization and session revalidation rules.
+
 **Example:**
 
 ```bash
@@ -5222,6 +5344,57 @@ curl http://localhost:3001/oauth/userinfo \
 
 ### Token Introspection
 
+#### POST /oauth/organization-memberships
+
+An active confidential client with platform approval authenticates with HTTP
+Basic and sends JSON. This server-to-server check requires no user token.
+Send a required `checks` array of organization and subject pairs and an
+optional `people` array of subject IDs. The two arrays together must contain
+1–100 entries. Each identifier must be nonblank and at most 128 bytes.
+
+```json
+{"checks":[{"organization_id":"org-id","subject":"user-id"}]}
+```
+
+The response preserves order and duplicates. Each role is `admin`, `member`,
+`viewer` or `null`. Unknown or inactive people and organizations, missing
+memberships and revoked memberships all return the same null role. NyxID
+reads the primary in one batch and returns `Cache-Control: no-store`.
+
+```json
+{"memberships":[{"organization_id":"org-id","subject":"user-id","role":"member"}]}
+```
+
+When the request includes `people`, the response includes one answer per
+subject in request order, including duplicates. An active person who can
+sign in has `active: true` regardless of organization membership. Unknown,
+deleted, disabled and deleting accounts, organizations and service accounts
+all return `false`. Omitting `people` omits it from the response.
+
+```json
+{"checks":[],"people":["user-id"]}
+```
+
+```json
+{"memberships":[],"people":[{"subject":"user-id","active":true}]}
+```
+
+A person who is active again after their account was disabled also has
+`last_disabled_at`, the time of the most recent disable. Keep the value, or
+its absence, with a permission the person gave you. If a later answer has
+another value, the account was disabled in between. Accounts that are not
+active never have the field. It is also absent when NyxID has no recorded time.
+
+```json
+{"subject":"user-id","active":true,"last_disabled_at":"2026-12-24T16:00:00Z"}
+```
+
+Invalid requests return 400, invalid credentials or inactive or public
+clients return 401 `invalid_client`, and unapproved clients return 403.
+The shared limit is 60 requests per client per second. A 429 includes
+`Retry-After`. A 503 means the check could not complete. Retry errors and
+deny access until an authoritative check succeeds.
+
 #### POST /oauth/introspect
 
 An active JWT reports its signed `iss` even after a client switch. An agent
@@ -5230,7 +5403,7 @@ client's effective issuer and keeps the registered service ID as `aud`.
 
 Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662). Validates a token and returns its active status with associated claims. The request body is `application/x-www-form-urlencoded`.
 
-**Auth:** None (client authenticates via `client_id` and `client_secret` in the request body)
+**Auth:** The client's own ID and secret, with HTTP Basic or as `client_id` and `client_secret` in the request body. If both name a client, it has to be the same one, and the secret in the header counts.
 
 **Request Body (form-encoded):**
 
@@ -5238,8 +5411,8 @@ Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662)
 |-------------------|--------|----------|------------------------------------------|
 | `token`           | string | Yes      | The token to introspect                  |
 | `token_type_hint` | string | No       | `access_token` or `refresh_token`        |
-| `client_id`       | string | Yes      | OAuth client ID                          |
-| `client_secret`   | string | No       | OAuth client secret (required for confidential clients) |
+| `client_id`       | string | Without HTTP Basic | OAuth client ID                |
+| `client_secret`   | string | No       | OAuth client secret (required for confidential clients without HTTP Basic) |
 
 **Response (200) -- Active token:**
 
@@ -5248,6 +5421,7 @@ Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662)
   "active": true,
   "scope": "openid profile email roles",
   "username": "user@example.com",
+  "name": "Alice Example",
   "token_type": "access",
   "exp": 1717200000,
   "iat": 1717199100,
@@ -5260,6 +5434,8 @@ Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662)
 }
 ```
 
+`name` is the person's display name now. It is there only if the token has the scope `profile` and the person has set a name. Access tokens carry no name, so a server that gets the token of a person reads it here.
+
 **Response (200) -- Inactive/invalid token:**
 
 ```json
@@ -5268,7 +5444,11 @@ Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662)
 }
 ```
 
-The endpoint always returns 200. Invalid tokens, expired tokens, revoked tokens, and requests with invalid client credentials all return `{"active": false}`.
+Invalid tokens, expired tokens and revoked tokens all return 200 with `{"active": false}`.
+
+**Response (401) -- Unknown client:** `{"error": "invalid_client"}`. The client ID is unknown, the client is not active, or its secret is wrong or missing. This says nothing about the token. Keep the session and correct the client's settings.
+
+**Response (503) -- No answer:** NyxID could not read what it needs, usually with error 12900 (`oauth_authority_unavailable`). This says nothing about the token. Keep the session and ask again.
 
 **Example:**
 
@@ -6125,7 +6305,7 @@ Returns the OpenID Connect Provider metadata document. Relying parties use this 
   "grant_types_supported": ["authorization_code", "refresh_token"],
   "subject_types_supported": ["public"],
   "id_token_signing_alg_values_supported": ["RS256"],
-  "scopes_supported": ["openid", "profile", "email"],
+  "scopes_supported": ["openid", "profile", "email", "roles", "groups", "offline_access", "machine", "org_memberships:read"],
   "claims_supported": [
     "sub", "iss", "aud", "exp", "iat",
     "email", "email_verified", "name", "picture", "nonce"
@@ -6394,6 +6574,9 @@ flags, filtering the list to the caller's read scope. Each flag includes additiv
 `created_by` (null for built-ins) and `can_edit` fields. Runtime creator identity
 is immutable; changing or clearing the free-text `owner` does not change access.
 Built-in keys are reserved and cannot be claimed through creation.
+A flag that takes its default from another flag also has `follows` with the key
+of that flag. Whoever has the followed flag has this one too, unless an
+override of this flag says otherwise.
 
 `POST /api/v1/admin/feature-flags` creates a runtime flag:
 
@@ -6444,6 +6627,23 @@ contain only active accounts with `id`, `email`, nullable `display_name`, and
 nullable `slug`. A caller who cannot edit the referenced flag receives 403.
 Successful searches emit metadata-only audit events containing the flag key and
 target kind. Creation and existing writes retain audit events.
+
+`GET /api/v1/admin/feature-flag-access` is a read-only personal flag lookup
+for platform admins and operators with a privileged session. Flag-only roles
+do not gain directory access. Operator reads use the usual admin audit marker.
+Optional `mine=true` restricts results to the signed-in person. Otherwise
+`search` matches active people's name or email literally, ignoring case, or
+their exact ID (128 bytes maximum). Pass `next_cursor` as `after` to advance
+through pages of 20 people in ascending ID order.
+
+The response contains `flag_keys` (including runtime and sunset flags),
+`people` (each with `id`, `email`, `display_name` and `enabled_features`) and
+nullable `next_cursor`. Enabled keys use the saved personal flag rules from
+`/users/me`, including active memberships, individual overrides and the
+profile's availability check for workspaces. This
+describes flag state only. Organization-specific contexts, other permission
+checks and unsaved rollout edits are outside this view. The web page filters
+these results by flag and state within each page of people.
 
 `GET /users/me` includes `capabilities.read_feature_flags`,
 `create_feature_flags`, and `manage_all_feature_flags`. The admin navigation and
@@ -7526,12 +7726,15 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 
 | Field                       | Type     | Description                                                  |
 |-----------------------------|----------|--------------------------------------------------------------|
+| `organization_directory_enabled` | boolean | First-party platform-admin approval for [membership checks](#post-oauthorganization-memberships) and [extended UserInfo](OIDC.md#organization-memberships). Defaults to false. |
+| `identity_event_url` | string | A first-party platform admin sets the full public HTTPS [identity event](SECURITY.md#identity-events) endpoint (up to 2,048 bytes, without credentials, query or fragment). Setting it generates a fresh signing secret, including for the same address. Send an empty string to disable and erase the secret. Omit to preserve. |
 | `token_issuer` | string or null | Fixed issuer from `available_issuers` for client access and ID tokens. Null follows the address the app uses. |
 | `first_party_management`    | boolean  | A first-party platform-admin session can designate the client for management access. Defaults to false. |
 | `broker_capability_enabled` | boolean  | Grants or removes admin-provisioned OAuth broker capability  |
 | `is_active`                 | boolean  | Activates or deactivates the client                          |
 | `redirect_uris`             | string[] | Replacement redirect URI list                                |
 | `allowed_scopes`            | string[] | Replacement allowed scope list                               |
+| `org_ids`                   | string[] | Up to 100 additional organization UUIDs for [UserInfo](OIDC.md#organization-memberships). Replaces the list, normalizes and deduplicates UUIDs. Omit to preserve, send `[]` to clear. |
 | `client_name`               | string   | Replacement display name                                     |
 
 ```json
@@ -7541,6 +7744,13 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 ```
 
 **Response (200):** updated OAuth client metadata. `client_secret` is always `null`.
+Only a successful receiver configuration returns `identity_event_secret`.
+Save it on the receiving server. The CLI exposes these options through
+`nyxid admin oauth-client <id> --organization-directory-enabled true` and
+`--identity-event-url https://app.example.com/v1/identity/events` or
+`--clear-identity-event-url`. Setting a URL also requires
+`--identity-event-secret-file <new-path>`: the CLI creates the file with mode
+`0600` on Unix, saves the secret there and never prints it.
 
 **Errors:**
 - `1002 forbidden` -- User is not an admin
@@ -7981,6 +8191,19 @@ platform records without provable attribution. See the full
 **Errors:** `400` invalid window or model filter; `403` without Admin, Operator,
 or `nyxid:admin:usage:read` access; `503` (`12200`) when the bounded report
 times out.
+
+#### GET /api/v1/admin/usage/cohorts
+
+Returns the latest fully observed UTC registration-week cohort as disjoint,
+privacy-suppressed aggregate cells. Authorization uses existing admin usage
+read access and privileged-session enforcement. The response has
+`cohort_start`, `cohort_end`, `minimum_cell_size` and `cells`. Each cell has
+`account_kind`, `activity`, `funding`, `purchase`, `conversion` and `owners`.
+Owners are rounded down to a multiple of ten after suppressing small groups.
+The response is `no-store`. Unknown parameters return 400, exceeding the
+owner limit returns 409, a busy report returns 429 with `Retry-After`, and
+deadline exhaustion returns 503. See
+[observed usage cohorts](BILLING_ANALYTICS.md#observed-usage-cohorts).
 
 #### GET /api/v1/admin/usage/identities
 
@@ -9121,6 +9344,9 @@ View approval history, manage grants, and approve/reject requests via the web UI
 
 ### List Approval Requests (History)
 
+This endpoint lists service approval requests. The assistant Approvals page
+also reads [NyxBot action cards](chat/08-nyxagent-engine.md#acknowledgements).
+
 ```
 GET /api/v1/approvals/requests?status=pending&page=1&per_page=20
 Authorization: Bearer <access_token>
@@ -9520,6 +9746,11 @@ allowlist. The fields and authorization contract are defined in
 Both platform-admin Health routes retain the full projection independently of
 `can_write`, which only indicates permission to perform owner recovery actions.
 
+A full Health view can report `webhook_handoff_unconfirmed` with the UTC time
+of the newest unresolved message in the past 24 hours. The [webhook admission
+contract](CHANNEL_BOT_RELAY.md#inbound-platform---agent) describes timing and
+redelivery. NyxID never retries the callback.
+
 Full Discord Health responses also include optional `discord_intake`: receiving side
 (`nyxid_relay`, `native_gateway`, or intentional `interactions_only`),
 observed state, stable code/block reason, hand-over time when known, and last
@@ -9603,6 +9834,23 @@ status; completion still requires proof from the originating Telegram account.
 
 ## Webhooks
 
+### Workspace events
+
+`POST /guild/events` accepts a signed `application/cloudevents-batch+json`
+array of 1–100 events from one workspace. It uses a runtime signature without
+a user token. With [Workspaces](ENV.md#workspaces) unavailable the path is unregistered.
+The receiver limits requests by source IP, checks the declared length and
+caps the raw body at 1 MiB. Send one each of `webhook-id`, `webhook-timestamp`
+and `webhook-signature`. The current or configured previous secret must verify
+the exact bytes within 300 seconds of the timestamp.
+
+The receiver returns 202 after the entire batch has durable
+[receipts](chat/14-guild.md#signed-event-receipts), including on replay by
+event ID. Invalid batches return 400, failed authentication 401, oversized
+bodies 413, unsupported media 415 and throttled requests 429. A timeout or
+unconfirmed write returns 503. Retry with a fresh timestamp and signature.
+The server logs each refused signed batch by stage, without its content.
+
 ### Aurinko email channel
 
 The existing channel APIs accept `platform: "aurinko"`. The platform descriptor is available through `GET /api/v1/channel-platforms`, including account-token and signing-secret fields, setup instructions, and capabilities. Registration uses `POST /api/v1/channel-bots` with `label`, `bot_token`, `app_secret`, and optional `target_org_id`. Credential rotation uses the existing PATCH endpoint; `POST /api/v1/channel-bots/{id}/verify` repairs the bound subscription without changing its mailbox.
@@ -9621,7 +9869,7 @@ Triggers provide a provider-neutral inbound event relay. Every `/api/v1/triggers
 |---|---|
 | Create, `GET`/`PATCH`/`DELETE /triggers/{id}`, `rotate-secret`, `rotate-delivery-secret`, `deliveries` and `redeliver` on a webhook-source trigger with `webhook`, `agent` or `notification` delivery | A normal user token or agent API key |
 | The same routes on an automation: a trigger with `source: "schedule"` or `assistant` delivery, including a create or `PATCH` that sets `assistant` delivery | A first-party human session only. `GET /triggers` omits automations for other credentials. Automations belong to a person, so create refuses `target_org_id` |
-| `POST /triggers/preview`, `GET /triggers/setup/{id}`, `GET /triggers/{id}/runs`, `POST /triggers/{id}/run` and `POST /triggers/{id}/runs/{run_id}/cancel`, for every trigger | A first-party human session only |
+| `POST /triggers/preview`, `GET /triggers/setup/{id}`, `GET /triggers/{id}/runs`, `GET /triggers/{id}/runs/{run_id}`, `POST /triggers/{id}/run` and `POST /triggers/{id}/runs/{run_id}/cancel`, for every trigger | A first-party human session only |
 
 A first-party human session is an account login from the NyxID web app, mobile app or CLI, with no OAuth client ID, API key or delegation. See [Automations](NYXBOT_SCHEDULES.md#implementation-and-operations) for automation behaviour.
 
@@ -9675,6 +9923,14 @@ Create returns `trigger`, the one-time inbound `secret` (webhook-source triggers
 - `POST /api/v1/triggers/{id}/run` admits an immediate test run and returns its run metadata.
 - `GET /api/v1/triggers/{id}/runs` and `POST /api/v1/triggers/{id}/runs/{run_id}/cancel`; see [Automation coordinator completion](#automation-coordinator-completion).
 
+A [transferred automation](NYXBOT_SCHEDULES.md#transferred-automations)
+includes `transfer_setup` while paused. It contains `was_active`,
+`choose_delivery`, `rotate_webhook`, `connection_slug`, `connection_missing` and
+`reset_policies` (a list of `thread_policy` and/or `confirmation_policy`).
+An empty assistant `agent_id` requires an explicit personal target. PATCH with
+assistant delivery confirms the destination. Rotation clears the webhook
+setup requirement. Enabling checks the target and resolves any known slug.
+
 These automation routes are specified in [Automations](NYXBOT_SCHEDULES.md#implementation-and-operations).
 
 Changing a trigger's `delivery` through `PATCH` intentionally mints a replacement delivery secret. Use `rotate-delivery-secret` when only key rotation is intended. Receivers should follow the two-key `X-NyxID-Key-Id` rotation procedure documented above.
@@ -9691,6 +9947,11 @@ newly admitted assistant runs track
 specialist assignments and group handoffs through the coordinator's final reply.
 Existing runs retain their admission protocol. See [schedules and rollout](NYXBOT_SCHEDULES.md)
 for the default-off configuration, bounds and downgrade procedure.
+
+`GET /api/v1/triggers/{id}/runs/{run_id}` returns one run in the same
+format as a history entry. The server checks access to the trigger and
+matches the run against both the trigger and its owner. A missing or
+mismatched run returns 404.
 
 Run-history responses from `GET /api/v1/triggers/{id}/runs` add
 `coordinator_deadline` (RFC 3339), `wait_kind` and `can_cancel` for enrolled runs;
@@ -9924,6 +10185,24 @@ rejected. Every read and preview uses the acting person's live source access.
 
 | Method and path | Behavior |
 | --- | --- |
+| `GET /api/v1/assistant/nyxagent/key-requests/{id}` | First-party owner only. Review a [NyxBot key request](API_KEY_ISSUANCE.md#nyxbot-key-requests) including its action, name, service slugs, predecessor ID and expiry. New creation requests also return `service_access` with the reviewed service names and operation choices. Display the key name for rotation. No issuance. |
+| `POST /api/v1/assistant/nyxagent/key-requests/{id}` | First-party owner with write access. Send an empty JSON object to issue exactly the prepared key with its reviewed operation limits in one write. The successful response contains `id`, `expires_at` and one-time `full_key` with caching disabled. Unknown, foreign, expired or used requests cannot reveal a value. |
+| `GET /api/v1/assistant/nyxagent/workspaces/proposals/{id}/cma/{index}` | Read the signed-in owner's current review for one CMA agent of a paused setup. The zero-based agent index is bound to the approved version and workspace. |
+| `POST /api/v1/assistant/nyxagent/workspaces/proposals/{id}/cma/{index}` | Send the exact `review` and `expires_at` within 30 days. Omit expiry only to accept an existing active grant. Returns `linked` and `until`. The job separately checks registration. |
+| `GET /api/v1/assistant/nyxagent/workspaces/cma-agents` | [Personal CMA agents](chat/14-guild.md#personal-cma-agents). First-party session. Query `workspace` and optional `cursor`. Returns `items` (up to eight with agent, name, preset, share, latest grant, renewable, replaced, matching registration with workspace decision and opaque review), `now` and `next_cursor`. Grant endings include `removed_from_workspace`. Unrecognized values project as `unknown`. Reported grant state is separate from permission to start. The owner may revoke a reported active grant or unlink an active share even if other values are unfamiliar. A new end reason alone does not block renewal after `done`. |
+| `GET /api/v1/assistant/nyxagent/workspaces/cma-agents/{id}` | Read the signed-in owner's live review for a private CMA approval or action button. The opaque review binds the exact intent and current CMA and workspace details. |
+| `POST /api/v1/assistant/nyxagent/workspaces/cma-agents/{id}` | First-party decision with only `review` (4 KiB request limit). Consumes the matching request once and returns the same observed share and grant as the page. A stale decision cannot dispatch a change. |
+| `POST /api/v1/assistant/nyxagent/workspaces/cma-agents` | Closed JSON up to 4 KiB. Send `workspace`, `agent`, `review`, and `action` (`link`, `renew`, `stop` or `unlink`). Only link and renew also require `preset` (`autonomous` or `guarded`) and `expires_at` within 30 days. Returns `share` and `grant`. Stale review returns 412, unavailable deployment 503 `cma_not_available`, definite refusal 503 `cma_refused`. Refresh on uncertainty. |
+| `GET /api/v1/assistant/nyxagent/workspaces` | [Workspaces](chat/14-guild.md#assistant-workspaces) read by `view` (mine, workspace, identity, leave, work, members, agents, departments, connections, item, parts, runs, messages, comments, questions, invitations, team, work_tree, waits, [activity, usage, period_use](chat/14-guild.md#activity-and-costs)), with `workspace`, `item` and opaque `cursor` as applicable. Lists use pages of 30 except the membership snapshot. For `view=agents`, optional `may_start_for` takes a work item ID or `new`. Each agent then includes `may_start` with `allowed` and `obstacles` for the signed-in person. Agent rows may carry `leadership.status` (ready, grant, owner, administrator or unavailable). A grant includes `review` and `restricted_chat`. Connection rows can include the display-only boolean `computer`. Agent and team rows can include `last_seen_at` for display only. Team rows project `offline` from the service's explicit obstacle on the existing read. A connection alone says nothing about presence. Item and run failures expose the optional code `cannot_complete` or `delivery_timeout` with the public failure message. Other failure codes stay private. The workspace view includes optional `stopped` with timestamp `at` and plain text `reason`. A change refused during an [administrator stop](chat/14-guild.md#administrator-stops) returns 409 `workspace_stopped`. [Map snapshots](chat/14-guild.md#map-reads) use the same cursor and stream positions. Work tree items include the newest 20 open asks and an `asks_left_out` count for earlier ones. Visible rows may include a current [`local_wait`](chat/14-guild.md#waiting-for-an-agent) with owner-only limits and estimated time. Organization waits can indicate `provider_retry`, `organization_wait` or `needs_confirmation`. A sharing issue uses `confirmation` for settings review and `reconnect` for a disconnected agent. A funding wait may include the organization's name. Only organization administrators and maintainers of the agent receive the specific `funding` reason (`add_credits`, `wallet_suspended`, `payment_review`, `billing_setup`). Amounts are excluded. |
+| [Leave a workspace](chat/14-guild.md#leaving-and-switching-agents) | GET with `view=leave` and either `workspace` or a private `proposal`. Returns the workspace name and ID, `organization` (boolean), `owners` (eligible successors), `last_owner` and a session-bound `review`. POST `action.kind=leave` with the reviewed `review` and the same workspace or `action.proposal`. Supply `action.new_owner` only for a transfer, from the returned owners. `last_owner` prevents departure. `leave_unconfirmed` means the service could not confirm the outcome. Never automatically retry. |
+| [Connect a computer](chat/14-guild.md#connect-a-computer) | `view=workspace` optionally includes the person's `computer_runtimes`. GET `view=computer` with `workspace` and `agent` returns the verified name, last contact and settings for Claude Code and Codex with read or edit access. With a private `proposal` instead, returns the owner's selection or addition to review. POST `action.kind=add_computer` with workspace, request key and `action.name`, or `action.heca_key` (ID only) for Heca. GET with just `view=computer` and `workspace` lists eligible Heca key IDs and labels. Heca settings return only `id` and `heca: true`. A chat confirmation supplies `action.proposal` instead of workspace and name, plus the selected ID for Heca. Returns the agent ID and workspace. |
+| [Recurring work](chat/14-guild.md#recurring-work) | Read `view=recurring` with `workspace` and optional `cursor`, or with a chat `proposal` for review. POST `action.kind=recurring` with `command` for the page or `proposal` and `review` for a reviewed link. Commands have `action` create, edit, pause, resume or delete. Supply `id` and `revision` except on create. For create or edit include `name`, `title`, `goal`, `assignee`, five-field `cron`, IANA `time_zone` and optional `overlap` and `missed`. For a department, send its ID as `assignee` and its shown lead ID as `expected_lead`. The response gives the actual state or confirms deletion. |
+| Agent switches | The agent list includes `revision` and optional `switched_off.reason`. Send `action.kind=switch_agent`, `agent`, `revision` and `enabled` in the action. The revision supplies `If-Match`. The reply includes the actual agent state. Another switch may still keep it off. Refresh the list for assignment eligibility. |
+| Workspace response fields | `mine.partial` signals an incomplete directory. A missing department lead is null. `team` marks an unfamiliar lead with `unknown_leader`. Item detail marks an unfamiliar review policy with `unknown_review`. The optional `expected_values` and `result.values` expose [named fields](chat/14-guild.md#expected-values). A recognized limit returns `limit_<name>` in `error` and other limits return `limit_reached`. See [planning and invitations](chat/14-guild.md#planning-and-invitations). |
+| `POST /api/v1/assistant/nyxagent/workspaces` | JSON with UUID `key`, `workspace` (except new workspace or a chat departure) and `action` (kind new_workspace, settings, leave, recurring, switch_agent, grant_creation, create_department, edit_department, archive_department, create, comment, answer, review, decide, route, assign, start, resume, cancel, connect_nyxid, create_invitation, revoke_invitation, preview_invitation or accept_invitation). Resume takes `item` and the exact `run` from the item detail’s optional `resume_run` field. Preview and acceptance take an invitation ID and token in the request body. See [planning and invitations](chat/14-guild.md#planning-and-invitations). Each user action keeps its idempotency key across retries. Settings require the workspace revision. Optional `coordinator` takes `action=remove` or `action=appoint` with `agent`, `reads_all=true` and optional `grant`. Department creation and edits accept `grant` beside `fields`. It echoes the agent’s review when granting creation. For repair, `grant_creation` takes `agent`, `grant` and the `department` for a lead. [Department edits and archives](chat/14-guild.md#departments) require the department revision. Each becomes the upstream `If-Match`. Body limit 96 KiB, upstream replies 2 MiB and 10 seconds. |
+| `GET` and `POST /api/v1/assistant/nyxagent/workspaces/proposals…` | [Workspace setup proposals](#workspace-setup-proposals) in a private owner chat. |
+| `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. The page receives live, changed, gap, capacity, refused and retry signals. Their data is a sequence, or `none` without one. A capacity signal refreshes the board without moving the cursor. Resume after the last sequence. A full subscription pool returns 429 `stream_limit`. |
+| `POST /api/v1/assistant/nyxagent/workspaces/share-return` | [Check a return link](#open-the-sharing-choice-from-another-product) for the signed-in person. Read only. |
 | `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence |
 | `GET /api/v1/assistant/nyxagent/notifications/summary` | Unread and pending-decision counts plus bounded per-source markers |
 | `POST /api/v1/assistant/nyxagent/notifications/read` | Exactly one of `ids` (at most 100), `source: {type,id}`, or `all: true` with server `before` fence; idempotent |
@@ -10234,6 +10513,180 @@ conversation cursors for ordinary history discovery and uses a guest ID with
 `nyxid nyxbot history <id>` to read the guest transcript. A server without
 guest discovery continues to serve ordinary conversations.
 
+## Workspace setup proposals
+
+All routes under `/api/v1/assistant/nyxagent/workspaces/proposals` require
+the [owner's live session and flags](chat/14-guild.md#workspace-setup-in-chat).
+Responses are private and uncached.
+
+| Method and suffix | Request and result |
+|---|---|
+| GET `/inventory` | The same agents, services with operations, skills, machines, models and organizations as the inspect tool. |
+| GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. Optional `leave_button` names a ten-minute [departure review](chat/14-guild.md#leaving-and-switching-agents) in Full access. An approval card uses its acknowledgement ID instead. Optional `sharing` is this chat’s current private sharing draft (id, agent_id, agent_name, nullable workspace_id and description, optional show_skills, show_model and access, generation, expires_at). It grants nothing. |
+| GET `/{id}` | Current card. Optional `?version=…` selects an immutable earlier version. |
+| POST `/{id}/edit` | Supply version, digest, complete plan and optional daily_starts (1–100000, initially 30). Returns the revised card. |
+| POST `/{id}/confirm` | Supply version, digest and agent_ref. For an organization specialist also supply the reviewed organization.version as publication_version. Echo the reviewed agent’s `access` when set. An omitted choice can only confirm `owner`. |
+| POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
+| POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. |
+| POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. Only a paused workspace step with `prefix_taken` requires and accepts a different `key_prefix`. It returns the next approved version with only this change. |
+| POST `/{id}/stop` | Supply version and digest. The same owner permanently stops a running or paused setup. Returns the stopped card. |
+| GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
+
+An open draft prepared before creation became available has
+`refresh_required` while the capability is active. Save a new version and
+review it before creating. A reference with `creating` has a creation job.
+The card exposes `daily_starts`, `create_ready` and optional `progress` with
+status (running, paused, complete or stopped), start_goal, workspace_id
+and ordered steps (kind, index, status and safe reason). A prefix conflict
+includes `progress.suggested_prefix` when another version is possible. References include
+this status as `setup_status`, null before creation. Changed or unknown
+steps need human review and are excluded from retries. Stop preserves
+completed work and reports any uncertain dispatch. It removes the job from
+pending, revokes its lease and retains the result for seven days. Repeating
+Stop with the same decision is safe. A stopped job cannot resume.
+A reviewed personal agent can include `sharing` with its job as the public
+`description` and both `show_model` and `show_skills` false. Create uses
+that exact description. A version with no such choice keeps the fixed
+description. Connected rows can omit id when waiting for a key request. A live selected key has a runner note.
+
+The plan is at most 64 KiB and contains name, key_prefix, optional
+organization_id, goal, coordinator, agents and departments. An agent has
+a unique local `ref`, a one-line job and a kind. Use `id` for `nyxbot`,
+`specialist` or `connected` (parent key) and `name` for `new_specialist`
+or `cma`. Optional additions are services (id and optional endpoint_ids),
+skill_ids, machine_ids, model and mode. Omitted endpoint_ids grants all
+operations. Only the person may set `autopilot`. Model proposals can request
+`nyxmode` or `ask_every_time` for new specialists. Departments have a name,
+lead and agents. All positions use local agent refs. The lead belongs
+automatically. An agent can be in multiple departments, once per department.
+The coordinator belongs to none. Connected and CMA agents take no settings.
+Unknown fields fail.
+
+The card adds current_version, plan, agents with existing and added access,
+changes, audience, payer, confirmed_agents and can_approve to the reference.
+Reads preserve stale and approved snapshots. `needs_review` flags authority
+drift and `changed_agents` lists the affected refs. The card refreshes
+machine availability. Decisions against a stale version, digest or authority
+return 412. Each chat admits eight open drafts and each draft has up to
+32 versions. Blocked decisions return
+409. Expired records return 410 until removal. Missing or other owners'
+records return 404. Invalid input returns 400, refusal 403 and unavailability
+503. Errors carry an `error` code. Plan validation returns 400 with
+`error: invalid`, a `path` made only of schema names and array indexes, and
+the same closed `reason` as the draft tools. This includes `draft_limit` at
+`plan` and `version_limit` at `version`. No submitted text is echoed.
+
+## Personal workspace sharing
+
+### Open the sharing choice from another product
+
+Send the person's browser to `/assistant/workspaces/share?workspace=<id>`
+on the NyxID web origin. Use the workspace ID from your workspace service.
+To offer a way back, also supply your active OAuth application's `client_id`
+and a `return_to` matching one of its registered redirect URIs exactly,
+including path, port and query. Encode each parameter value once.
+
+```text
+/assistant/workspaces/share?workspace=wsp_00000000000000000000000000&client_id=studio&return_to=https%3A%2F%2Fstudio.example%2Fworkspaces
+```
+
+Sign-in preserves the address. The person chooses their agent and any
+workspace tools, then confirms sharing on NyxID. Other parameters are
+ignored. A person without access sees no workspace details. If no sharing
+option is enabled, the page says so. A verified **Back to** link shows
+the registered app name and destination host (the scheme for a native
+redirect without a host). A missing or unmatched pair omits the link.
+A missing or invalid workspace ID shows a short error. The verified link
+remains available on errors and after closing the dialog or sharing.
+NyxID never follows it automatically and
+sends no referrer, identity, workspace ID or result. Do not put secrets
+in the address. Your product receives no new permission.
+
+The page checks the optional pair with
+`POST /api/v1/assistant/nyxagent/workspaces/share-return` and a JSON body
+`{"client_id":"studio","return_to":"https://studio.example/workspaces"}`.
+This private read requires a first-party human session even when sharing
+is disabled. It returns HTTP 200 with `{"client_name":"Studio","return_to":"https://studio.example/workspaces"}`
+or JSON `null` for any invalid or unmatched pair. The limit is 30 checks
+per person per minute (HTTP 429). OAuth clients cannot call this or any
+other NyxAgent endpoint.
+
+### Open one agent's settings from another product
+
+Send the owner to `/assistant/workspaces/agent?agent=<id>&tab=skills`.
+Use the NyxID agent ID (the runtime's external ID). The optional tab
+accepts `overview` (default) or `skills`. Sign-in preserves this local
+address. Only the signed-in owner's live personal agents open. The
+[sharing address](#open-the-sharing-choice-from-another-product) rules for
+`client_id` and `return_to` apply unchanged, including on an unavailable
+agent. The person closes Agent details and chooses **Back** to visit the
+exact registered address. No referrer, result parameters, settings,
+authorization or OAuth scope go to the product.
+
+### Personal agent choice
+
+`/api/v1/assistant/nyxagent/agents/{id}/guild` requires a first-party
+human credential for the person who owns the live agent or an authorized
+[organization reviewer](#organization-agent-choice). A foreign or retired agent returns 404. The
+[sharing contract](chat/14-guild.md#personal-sharing-and-consent) describes
+directory disclosure, authority, billing and the standing child-work approval.
+
+| Method | Request and result |
+| --- | --- |
+| GET | Returns 200 with `enabled` (the owner's choice), nullable `workspace_id`, `tools`, `status`, `generation` (zero before first consent), nullable `description`, `show_skills`, `show_model`, `can_describe` and `can_show_details`. The initial choice is off. `shares` lists these choices by workspace, including archived generations with their workspace IDs. `can_share_multiple` reports serving support. Each entry also returns `access` (default `owner`) and `can_choose_access`. The additional `can_choose_department` indicates support for the department choice in sharing and proposal review. The original top-level fields represent a single row or the off state when there is no unambiguous choice. |
+| PUT | Requires a valid `workspace_id`. A specialist accepts optional `tools` of `off` (default), `read` or `read_and_create`. Omit it for NyxBot. Pass the selected workspace’s `generation` (zero for a new row, 409 on mismatch). When `can_describe`, optionally include `description` (plain text, up to 2,000 characters, blank clears, 400 for invalid text or detected credentials). Only send `show_skills` and `show_model` when `can_show_details`. When `can_choose_access`, send `access` as `owner` or `workspace` for the selected generation. Also accept `department` when `can_choose_department` is true. Omission preserves the same share’s disclosure and assignment choices. A private reconnect card includes its UUID as `reconnect_draft` to continue the source request once after confirmation. The draft remains with the requesting person even when the administrator confirms an organization publication. A plain save starts no turn. No other fields are accepted. Returns 202 after recording the choice and scheduling registration. |
+| DELETE | Append `/{workspace_id}?generation=N` to revoke that choice and schedule its archive (204). A stale version returns 409. The original path remains idempotent for a single choice and refuses ambiguous requests with 409. GET and DELETE remain available when new sharing is unavailable. |
+
+The workspace detail may include `sharing_issues` for the signed-in person's own agents and organization specialists they manage. For an organization share only an administrator can reconnect and the entry identifies the organization with `organization_id`. Each entry gives the local `agent_id`, name, current generation and reason. Only `reconnect` offers a sharing review. This information conveys no workspace access.
+
+Both visibility choices start off. When permitted, agents expose a display
+label in `model` and enabled skill names as `skills: [{name}]`. A run's
+optional `model` sits beside `usage`. Removing permission clears the agent
+listing's corresponding field and stops new disclosures. Already reported
+run labels can remain in history.
+
+PUT requires configuration, personal feature access and fleet readiness.
+A missing gate returns 404. An ineligible workspace returns 400. Verification
+failure, a conflicting change or an additional workspace before fleet support returns
+409. Status is `pending`, `active`, `disabled` (workspace switch), `paused` (local
+gate), `blocked` (workspace or member), `retrying`, `archiving` or `archived`
+(including never shared). No status grants authority on its own.
+
+### Organization agent choice
+
+On the same endpoint, an administrator or maintainer receives an
+`organization` object with id, can_publish, available, restricted_chat, unavailable_skills and version.
+The unavailable list names attachments excluded from workspace execution.
+The additional boolean `model_unavailable` explains when publication is
+unavailable because no approved model transport can run. The version
+binds the [default choice or exact explicit model route](chat/14-guild.md#organization-execution)
+without exposing credentials.
+A private sharing draft may select an existing specialist of the workspace's
+own organization. It carries organization_id, policy_version, restricted_chat, unavailable_skills
+and optional mode and tools. The card verifies the version and actor again.
+A draft grants no rights. Confirm publication in the private sharing dialog.
+
+The entry includes mode and requires_confirmation. A new choice uses workspace
+access. The owner choice restricts assignment to workspace administrators.
+A PUT includes the generation and an organization object with that exact
+version, mode (nyxmode, ask_every_time or autopilot), confirm_publication
+and confirm_restricted_chat. Confirm publication when publishing, widening
+or renewing a suspended share. Restricted direct chat requires separate
+confirmation. Only administrators can confirm publication. DELETE always
+specifies the workspace and generation. Administrators retain withdrawal
+when disconnected. See [organization ownership](chat/14-guild.md#organization-ownership).
+
+Under `/api/v1/assistant/nyxagent/workspaces/reviews`, GET lists up to 20 pending
+reviews for the current first-party person. Follow next with after, including
+for empty pages. Each checked entry includes `workspace_name` and `item_title`.
+An unavailable check omits that entry and sets `partial` on the page.
+GET /{id} returns the exact operation, summary and version
+for an eligible reviewer without caching. The request field contains JSON
+text so that the browser can display even large integer identifiers exactly.
+POST /{id} with version and a
+boolean allow records one decision (204). A lost race or changed version
+requires refreshing. A withdrawn or invisible request returns 404.
+
 ## Assistant agent avatars
 
 `PATCH /api/v1/assistant/nyxagent/agents/{id}` (first-party human sessions,
@@ -10268,12 +10721,32 @@ See [Editable pin controls and routes](AGENT_SKILLS.md#editable-pin-controls-and
 for request fields, authorization, validation limits, revision fences and
 publication-review behavior.
 
+When a new pin drops previously preloaded files, the successful
+`PUT /api/v1/assistant/nyxagent/agents/{id}/skills` or publication response
+(`/improve`, learning proposal approval or authored card decision) includes
+`preload_drops`, an array of `{skill_id, paths, reason}`. Reasons are
+`missing_file`, `missing_skill_md`, `invalid_text` and `byte_limit`.
+The field is absent when no files are dropped. The native skill setter and
+automatic publication return the same details. See [Preloading](AGENT_SKILLS.md#preloading).
+
 `GET /api/v1/assistant/nyxagent/conversations/{id}` accepts an optional `card`
 UUID alongside the existing `limit` and `before_seq` pagination parameters.
 It includes that acknowledgement in the history response even when the card is
 outside the normal recent-card window. The caller must have access to the
 conversation, and the selected card must belong to that same authorized
 conversation. Omitting `card` preserves the existing history request behavior.
+First-party history can qualify a workspace agent name in an event or
+card. `Accept-Language` selects the wording. The display label can take
+up to 60 seconds to reflect a name or membership change.
+A private workspace message card can include `confirmation.workspace_message.text`
+for the owner's [exact review](chat/08-nyxagent-engine.md#acknowledgements).
+For a [workspace authorization](chat/14-guild.md#permission-modes-and-waiting-for-a-person),
+only the signed-in owner can load the exact review link. The response contains
+the requested card alone, with no messages, active turn or other decisions.
+Approvals history keeps the owner's decision linked to its original work
+receipt after continuation. Viewing history grants no execution authority.
+The usual decision endpoint returns `continuation_owner=server`. Clients
+must not submit a chat turn to continue the work.
 
 History `activities[]` entries (on both `conversation.active_turn.activities`
 and `messages[].activities`) include an optional, additive metadata-only
@@ -10589,6 +11062,13 @@ spelling is preserved exactly: tab/CR/LF anywhere and leading/trailing C0/space
 are rejected rather than normalized into a match.
 
 ### Assistant hosted connection intent and discovery
+
+Chat `connect_url` values carry a public reference per link. Resolution is
+independent of turn status and transcript retention. The web transcript
+receives up to eight entries in `turn_metadata.connect_links`, oldest first,
+each with `id`, `service_slug` and `service_name`. See
+[setup links in chat](chat/05-frontend-ui.md#setup-links-in-chat). External MCP
+clients continue to receive the original secret-bearing URL.
 
 `nyx__connect_service` accepts `service_id` (catalog UUID), `service_slug`, or both matching the same authorized active catalog. Mismatch, missing and inaccessible catalogs are not-found-shaped; visibility and caller scope precede actionable results. When an eligible assistant chat key connects the owner's own credential (`use_platform_key` false or omitted on a credential-requiring catalog), it receives `pending_connection` with `connect_url`, `connect_link_id`, `catalog_service_id`, `service_slug` and expiry, and the link carries personal intent. Platform-key (`use_platform_key=true`) and credential-free connects keep their existing one-step behavior. Specialist keys remain denied with safe catalog guidance to NyxBot/Plugins and a separate grant step. Existing non-assistant credential/provisioning behavior is retained.
 

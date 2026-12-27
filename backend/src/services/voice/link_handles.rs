@@ -10,11 +10,11 @@ impl Default for LinkHandles {
     fn default() -> Self {
         Self {
             namespace: {
-                use rand::Rng;
+                use rand::RngExt;
                 const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
-                let mut rng = rand::thread_rng();
+                let mut rng = crate::crypto::os_rng();
                 (0..12)
-                    .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+                    .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
                     .collect()
             },
             urls: HashMap::new(),

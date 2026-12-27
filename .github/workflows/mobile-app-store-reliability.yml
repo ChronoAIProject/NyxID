@@ -11,8 +11,10 @@ permissions:
 jobs:
   import:
     if: >-
-      !github.event.repository.fork && github.ref_name == github.event.repository.default_branch &&
-      (github.event_name == 'workflow_dispatch' || vars.APP_STORE_RELIABILITY_ENABLED == 'true')
+      !github.event.repository.fork && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' || vars.APP_STORE_RELIABILITY_ENABLED == 'true' ||
+       vars.APP_STORE_RELIABILITY_ENABLED == '')
+    concurrency: mobile-app-store-reliability
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -24,6 +26,7 @@ jobs:
           node-version-file: .node-version
       - name: Import daily iOS crashes per 100 sessions
         env:
+          STORE_IMPORT_OPTIONAL: ${{ github.event_name == 'schedule' && vars.APP_STORE_RELIABILITY_ENABLED == '' }}
           PROD_APPLE_ASC_APP_ID: ${{ vars.PROD_APPLE_ASC_APP_ID }}
           ASC_API_KEY_ID: ${{ vars.ASC_API_KEY_ID }}
           ASC_API_KEY_ISSUER_ID: ${{ vars.ASC_API_KEY_ISSUER_ID }}

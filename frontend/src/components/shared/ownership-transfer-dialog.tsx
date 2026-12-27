@@ -1,6 +1,9 @@
+import { AutomationReview } from "./automation-transfer";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { useRef, useState } from "react";
+import { ConnectionTransferManifest } from "./connection-transfer-manifest";
+import { SpecialistReview } from "./specialist-transfer";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { toast } from "sonner";
 import { useAppForm } from "@/components/ui/form";
@@ -59,7 +62,8 @@ export function OwnershipTransferDialog({
     resolver: zodResolver(ownershipTransferSchema),
     defaultValues: { new_owner_user_id: "" },
   });
-  const [ownerType, setOwnerType] = useState<"person" | "org">("org");
+  const [includeMemory, setIncludeMemory] = useState(true);
+  const [ownerType, setOwnerType] = useState<"person" | "org">(kind === "automation" ? "person" : "org");
   const [selectedOwner, setSelectedOwner] = useState<SelectedOwner | null>(
     null,
   );
@@ -80,7 +84,9 @@ export function OwnershipTransferDialog({
     setError(null);
     try {
       const preview = await previewMutation.mutateAsync(
-        values.new_owner_user_id,
+        kind === "specialist"
+          ? { new_owner_user_id: values.new_owner_user_id, include_memory: includeMemory }
+          : values.new_owner_user_id,
       );
       setReview({ preview, requestId: crypto.randomUUID() });
     } catch (cause) {
@@ -99,6 +105,7 @@ export function OwnershipTransferDialog({
         new_owner_user_id: review.preview.new_owner_user_id,
         expected_version: review.preview.version,
         request_id: review.requestId,
+        ...(review.preview.specialist ? { include_memory: review.preview.specialist.include_memory } : {}),
       });
       toast.success(result?.pending
         ? translateUi("Transfer requested. The recipient can accept it in Organizations.")
@@ -120,15 +127,15 @@ export function OwnershipTransferDialog({
         if (!open && !busy.current) onClose();
       }}
     >
-      <DialogContent>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>
             {review ? translateUi("Review ownership transfer") : translateUi("Transfer ownership")}
           </DialogTitle>
-          <DialogDescription>{translateUi("Move ")}{resource.name}{translateUi(" to a specific person or organization.")}</DialogDescription>
+          <DialogDescription>{translateUi("Move ")}{resource.name}{kind === "automation" ? translateUi(" to another person.") : translateUi(" to a specific person or organization.")}</DialogDescription>
         </DialogHeader>
         {review ? (
-          <div className="space-y-4 text-14">
+          <div className="max-h-[60dvh] space-y-4 overflow-y-auto text-14">
             <dl className="space-y-2 rounded-md border p-3">
               <dt className="text-muted-foreground">{translateUi("Current owner")}</dt>
               <dd className="break-all">
@@ -146,17 +153,22 @@ export function OwnershipTransferDialog({
                   : translateUi("person")}
               </dt>
               <dd>
-                {review.preview.destination_name}
+                {review.preview.destination_name !== review.preview.new_owner_user_id && review.preview.destination_name}
                 <span className="block break-all text-13 text-muted-foreground">
                   {review.preview.new_owner_user_id}
                 </span>
               </dd>
             </dl>
+            {review.preview.automation && <AutomationReview manifest={review.preview.automation} />}
+            {review.preview.specialist && <SpecialistReview manifest={review.preview.specialist} />}
             <ul className="list-disc space-y-2 pl-5">
               {review.preview.effects.map((effect) => (
-                <li key={effect}>{effect}</li>
+                <li key={effect}>{translateUi(effect)}</li>
               ))}
             </ul>
+            {review.preview.connection && (
+              <ConnectionTransferManifest manifest={review.preview.connection} />
+            )}
             {kind === "channel_bot" && (
               <p>
                 {review.preview.routes_to_retire}{translateUi(" routes will be permanently retired.")}</p>
@@ -169,7 +181,7 @@ export function OwnershipTransferDialog({
                 <p className="font-medium">{translateUi("This resource cannot be transferred")}</p>
                 <ul className="mt-2 list-disc space-y-2 pl-5">
                   {review.preview.blockers.map((blocker) => (
-                    <li key={blocker}>{blocker}</li>
+                    <li key={blocker}>{translateUi(blocker)}</li>
                   ))}
                 </ul>
               </div>
@@ -185,7 +197,7 @@ export function OwnershipTransferDialog({
               <Label htmlFor="destination-type">{translateUi("Destination type")}</Label>
               <Select
                 value={ownerType}
-                disabled={pending}
+                disabled={pending || kind === "automation"}
                 onValueChange={(value) => {
                   setOwnerType(value as "person" | "org");
                   form.setValue("new_owner_user_id", "");
@@ -223,6 +235,13 @@ export function OwnershipTransferDialog({
                 </p>
               )}
             </div>
+            {kind === "specialist" && (
+              <Label className="flex items-center gap-2">
+                <input type="checkbox" checked={includeMemory} disabled={pending}
+                  onChange={(event) => setIncludeMemory(event.target.checked)} />
+                {translateUi("Include specialist memory notes")}
+              </Label>
+            )}
           </form>
         )}
         {error && (

@@ -21,6 +21,21 @@ it("reports images and data as unmetered for returned request-only usage", () =>
   expect(imageAndDataValue()?.textContent).toBe("Not metered · Not metered");
 });
 
+it("reports requests as unmetered when the selection has no request metric", () => {
+  render(<BillingUsageSummary rows={[
+    billingRow({ metric: "input_tokens", quantity: 1_200 }),
+    billingRow({ metric: "output_tokens", quantity: 300 }),
+  ]} />);
+  const activity = screen.getByText("Metered requests").parentElement;
+  expect(activity).toHaveTextContent("— Not metered");
+  expect(activity).not.toHaveTextContent("0 requests");
+});
+
+it("displays an explicit zero request count as a measurement", () => {
+  render(<BillingUsageSummary rows={[billingRow({ metric: "requests", quantity: 0 })]} />);
+  expect(screen.getByText("Metered requests").parentElement).toHaveTextContent("0 requests");
+});
+
 it("reports images and data as unmetered when no usage rows are returned", () => {
   render(<BillingUsageSummary rows={[]} />);
   expect(imageAndDataValue()?.textContent).toBe("Not metered · Not metered");

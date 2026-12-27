@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { openAccountMenu, openAssistant, SEEDED } from "./helpers";
+import { openAccountMenu, openAssistant, sendMessage } from "./helpers";
 
 const destinations = [
   { label: "Plugins", pathname: "/assistant/plugins" },
@@ -8,8 +8,8 @@ const destinations = [
 ] as const;
 
 const sources = [
-  { label: "bare", conversation: undefined },
-  { label: "selected chat", conversation: SEEDED.stripe.id },
+  { label: "bare", conversation: false },
+  { label: "selected chat", conversation: true },
 ] as const;
 
 async function expectPathname(page: Page, pathname: string): Promise<void> {
@@ -85,7 +85,11 @@ test.describe("assistant sidebar navigation", () => {
       test(`desktop: ${source.label} opens ${destination.label} on the first click`, async ({
         page,
       }) => {
-        await openAssistant(page, { conversation: source.conversation });
+        await openAssistant(page);
+        if (source.conversation) {
+          await sendMessage(page, "Check service access");
+          await expect(page).toHaveURL(/c=nyxa-/);
+        }
 
         if (destination.label === "Studio") {
           await openAccountMenu(page);
@@ -99,7 +103,11 @@ test.describe("assistant sidebar navigation", () => {
         page,
       }) => {
         await page.setViewportSize({ width: 390, height: 844 });
-        await openAssistant(page, { conversation: source.conversation });
+        await openAssistant(page);
+        if (source.conversation) {
+          await sendMessage(page, "Check service access");
+          await expect(page).toHaveURL(/c=nyxa-/);
+        }
         await page.getByRole("button", { name: "Open chats" }).click();
         await expect(
           page.getByRole("button", { name: "Close chats" }).first(),

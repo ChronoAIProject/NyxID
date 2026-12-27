@@ -1,6 +1,6 @@
 # Agent plugins: maintenance guide
 
-NyxID ships to agent stores as thin plugin packages around one hosted MCP server, `https://nyx-api.chrono-ai.fun/mcp`. Every behavior lives on that server: tools, OAuth sign-in, consent, tool annotations, connection flows. A package holds only a manifest, a pointer to the server, one MCP-first skill, and icons. It runs no local code.
+NyxID ships to agent stores as thin plugin packages around one hosted MCP server, `https://api.nyxid.ai/mcp`. Every behavior lives on that server: tools, OAuth sign-in, consent, tool annotations, connection flows. A package holds only a manifest, a pointer to the server, one MCP-first skill, and icons. It runs no local code.
 
 Server changes therefore reach every installed plugin when the backend deploys. A package only changes when its listing metadata or skill changes.
 
@@ -22,7 +22,7 @@ Each package's README, LICENSE and `assets/` stay hand-written.
 
 The Claude marketplace lists two plugins:
 - `nyxid` is the package submitted to the Claude directory. Its MCP server is registered as `plugin:nyxid:nyxid`.
-- `nyxid-cli` is the CLI skill bundle at the repository root, including the Aevatar family and the service skills.
+- `nyxid-cli` is the CLI skill bundle at the repository root, with the [four skills in the install manifest](../skills/INSTALL.md#skills-available).
 
 The Codex marketplace lists only `nyxid`.
 

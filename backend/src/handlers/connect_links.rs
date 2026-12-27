@@ -131,6 +131,8 @@ pub struct ConnectedServiceResponse {
 
 #[derive(Serialize, ToSchema)]
 pub struct ConnectLinkStatusResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handover_invitation: Option<String>,
     /// Present on hosted decline responses when this request's transition is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancelled_here: Option<bool>,
@@ -217,6 +219,8 @@ impl std::fmt::Debug for CompleteConnectLinkRequest {
 
 #[derive(Serialize, ToSchema)]
 pub struct CompleteConnectLinkResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handover_invitation: Option<String>,
     pub credential_verification: Option<crate::services::credential_verification::VerificationView>,
     pub id: String,
     pub status: String,
@@ -474,6 +478,23 @@ pub async fn cancel_connect_link(
     Ok(Json(status_response(view)?))
 }
 
+async fn resolve_chat_token(
+    state: &AppState,
+    auth: &AuthUser,
+    reference: &str,
+) -> AppResult<String> {
+    if crate::mw::auth::require_first_party_human(auth).is_err() {
+        return Err(AppError::ConnectLinkNotFound);
+    }
+    connect_link_service::resolve_chat_reference(
+        &state.db,
+        &auth.user_id.to_string(),
+        reference,
+        state.cli_pairing_hmac_key.as_slice(),
+    )
+    .await
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/connect-links/preview",
@@ -483,6 +504,7 @@ pub async fn cancel_connect_link(
 )]
 pub async fn preview_connect_link(
     State(state): State<AppState>,
+    auth: Result<crate::mw::auth::OptionalAuthUser, AppError>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<PreviewConnectLinkRequest>,
@@ -495,7 +517,16 @@ pub async fn preview_connect_link(
     {
         return Err(AppError::ConnectLinkRateLimited);
     }
-    let view = connect_link_service::preview(&state.db, &body.token).await?;
+    let token = if body.token.starts_with(connect_link_service::CHAT_PREFIX) {
+        let user = auth
+            .ok()
+            .and_then(|optional| optional.0)
+            .ok_or(AppError::ConnectLinkNotFound)?;
+        resolve_chat_token(&state, &user, &body.token).await?
+    } else {
+        body.token
+    };
+    let view = connect_link_service::preview(&state.db, &token).await?;
     connect_link_service::dispatch_terminal_webhook_if_needed(
         &state.db,
         &state.developer_webhook_dispatcher,
@@ -565,6 +596,10 @@ pub async fn cancel_hosted_connect_link(
     {
         return Err(AppError::ConnectLinkRateLimited);
     }
+    let mut body = body;
+    if body.token.starts_with(connect_link_service::CHAT_PREFIX) {
+        body.token = resolve_chat_token(&state, &auth_user, &body.token).await?;
+    }
     let (view, cancelled_here) = match connect_link_service::cancel_by_token(
         &state.db,
         &auth_user.user_id.to_string(),
@@ -632,6 +667,15 @@ pub async fn complete_connect_link(
         return Err(AppError::ConnectLinkRateLimited);
     }
     let actor_id = auth_user.user_id.to_string();
+    let mut body = body;
+    if body.token.starts_with(connect_link_service::CHAT_PREFIX) {
+        body.token = resolve_chat_token(&state, &auth_user, &body.token).await?;
+    }
+    if crate::mw::auth::require_first_party_human(&auth_user).is_err()
+        || auth_user.session_id.is_none()
+    {
+        connect_link_service::require_unbound(&state.db, &body.token).await?;
+    }
     let result = match connect_link_service::complete(
         &state.db,
         &state.encryption_keys,
@@ -839,6 +883,7 @@ fn completion_response(
 ) -> AppResult<CompleteConnectLinkResponse> {
     let callback_url = connect_link_service::terminal_callback_url(&view.link)?;
     Ok(CompleteConnectLinkResponse {
+        handover_invitation: view.link.handover_invitation,
         credential_verification: None,
         id: view.link.id,
         status: status.to_string(),
@@ -869,6 +914,7 @@ fn status_response(view: connect_link_service::LinkView) -> AppResult<ConnectLin
         _ => None,
     };
     Ok(ConnectLinkStatusResponse {
+        handover_invitation: view.link.handover_invitation,
         cancelled_here: None,
         id: view.link.id,
         status: status_name(view.link.status).to_string(),
@@ -1119,6 +1165,7 @@ mod tests {
 
         let Json(preview) = preview_connect_link(
             State(state),
+            Ok(crate::mw::auth::OptionalAuthUser(None)),
             ConnectInfo("127.0.0.1:43123".parse().unwrap()),
             HeaderMap::new(),
             Json(PreviewConnectLinkRequest { token }),
@@ -1187,6 +1234,11 @@ mod tests {
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: false,
             first_party_management: false,
+            organization_directory_enabled: false,
+            identity_event_url: None,
+            identity_event_secret_encrypted: None,
+            identity_event_generation: None,
+            org_ids: Vec::new(),
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,

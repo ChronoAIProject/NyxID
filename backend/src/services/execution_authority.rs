@@ -36,6 +36,8 @@ pub struct IdentityInjectionProjection {
     pub identity_include_user_id: bool,
     pub identity_include_email: bool,
     pub identity_include_name: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub identity_include_principal: bool,
     pub identity_jwt_audience: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity_token_issuer: Option<String>,
@@ -144,6 +146,7 @@ pub fn build_projection(
             identity_include_user_id: service.identity_include_user_id,
             identity_include_email: service.identity_include_email,
             identity_include_name: service.identity_include_name,
+            identity_include_principal: service.identity_include_principal,
             identity_jwt_audience: service.identity_jwt_audience.clone(),
             identity_token_issuer: service.identity_token_issuer.clone(),
             forward_access_token: service.forward_access_token,
@@ -275,6 +278,7 @@ mod tests {
                 identity_include_user_id: false,
                 identity_include_email: false,
                 identity_include_name: false,
+                identity_include_principal: false,
                 identity_jwt_audience: None,
                 identity_token_issuer: None,
                 forward_access_token: false,
@@ -467,6 +471,16 @@ mod tests {
             mcp_service::canonical_sha256(value),
             mcp_service::canonical_sha256(canonical)
         );
+    }
+
+    #[test]
+    fn principal_disclosure_binds_approval_without_changing_legacy_defaults() {
+        let mut p = sample_projection();
+        let before = digest(&p);
+        let identity = serde_json::to_value(&p.identity_injection).unwrap();
+        assert!(identity.get("identity_include_principal").is_none());
+        p.identity_injection.identity_include_principal = true;
+        assert_ne!(digest(&p), before);
     }
 
     #[test]

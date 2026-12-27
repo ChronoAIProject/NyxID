@@ -20,10 +20,11 @@
 //!     `expires_at` so in-flight requests can't beat the sweeper
 //!   - ack payloads are size-bounded before storage
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use chrono::{Duration, Utc};
 use hmac::{Hmac, Mac};
 use mongodb::bson::{Bson, DateTime as BsonDateTime, doc};
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -156,10 +157,10 @@ pub struct PollResponse {
 }
 
 fn generate_code() -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = crate::crypto::os_rng();
     (0..CODE_LEN)
         .map(|_| {
-            let idx = rng.gen_range(0..CODE_ALPHABET.len());
+            let idx = rng.random_range(0..CODE_ALPHABET.len());
             CODE_ALPHABET[idx] as char
         })
         .collect()

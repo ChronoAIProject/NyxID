@@ -18,6 +18,7 @@ pub(super) fn meter(owner: &str, quantity: i64) -> UsageMeterRow {
     UsageMeterRow {
         model_tariff: None,
         org_channel_guest: None,
+        workspace_execution: None,
         stuck_request_exit: None,
         rollup_pending: true,
         id: id.clone(),
@@ -130,6 +131,8 @@ async fn free_usage_is_visible_with_zero_cost_and_status_filters() {
     assert_eq!(result.rows.len(), 1);
     let row = &result.rows[0];
     assert!(!row.billable);
+    assert!(!row.funding_pending);
+    assert!(!result.totals.funding_pending);
     assert_eq!(row.quantity, 10);
     assert_eq!(row.events, 2);
     assert_eq!(row.estimated_credits_micros, Some(0));
@@ -500,6 +503,38 @@ fn costs(row: &BillingUsageRow) -> [Option<Credits>; 4] {
 }
 
 #[tokio::test]
+async fn funding_pending_survives_grouping_with_settled_and_released_legacy_usage() {
+    let db = crate::test_utils::connect_transaction_test_database("usage_pending_group").await;
+    let owner = insert_owner(&db).await;
+    let state = billing_route_state(db.clone(), Arc::new(FakeLago::default()), 0);
+    rate(&db, None, 1).await;
+    let mut legacy = meter(&owner, 1);
+    legacy.released = true;
+    let mut settled = meter(&owner, 1);
+    settled.funding = Some(UsageFunding {
+        settled: true,
+        total_charge: Some(Credits::from_micros(1)),
+        wallet_funded: Some(Credits::from_micros(1)),
+        ..Default::default()
+    });
+    let meters = db.collection::<UsageMeterRow>(USAGE_METER);
+    meters.insert_many([legacy, settled]).await.unwrap();
+    let usage = read_usage(&state, &owner).await;
+    assert!(!usage.totals.funding_pending);
+    assert!(!usage.rows[0].lago_acked);
+
+    let mut pending = reservation_priced(1, None, 1, &owner);
+    pending.status = UsageStatus::DeadLetter;
+    meters.insert_one(pending).await.unwrap();
+    let usage = read_usage(&state, &owner).await;
+    assert_eq!(usage.rows.len(), 1);
+    assert_eq!(usage.rows[0].events, 3);
+    assert!(usage.rows[0].funding_pending);
+    assert!(usage.totals.funding_pending);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn historical_usage_is_priced_per_row_from_reservation_rates() {
     use crate::models::usage_meter::AllowanceConsumptionAllocation;
     let Some(db) = connect_test_database("billing_usage_reservation_rate").await else {
@@ -749,6 +784,203 @@ async fn retired_rate_still_prices_historical_usage() {
         ]
     );
     assert_eq!(result.rows[0].estimated_credits_micros, Some(300));
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn no_auth_platform_auto_connection_preserves_proxy_identity_and_no_auth_metering() {
+    use crate::models::downstream_service::{PlatformKeyAudience, PlatformKeyConfig};
+    use crate::services::caller_token_approval::{ApprovalRequest, prepare_update};
+    use crate::services::identity_service::IdentityAssertionClaims;
+    use crate::services::unified_key_service::auto_provision_no_auth_services;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let db = crate::test_utils::connect_transaction_test_database("no_auth_proxy").await;
+    let first = insert_owner(&db).await;
+    let second = insert_owner(&db).await;
+    let state = billing_route_state(db.clone(), Arc::new(FakeLago::default()), 0);
+    let server = MockServer::start().await;
+    Mock::given(path("/probe"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
+    catalog.id = Uuid::new_v4().to_string();
+    catalog.base_url = server.uri();
+    catalog.service_category = "internal".into();
+    catalog.platform_key = Some(PlatformKeyConfig {
+        enabled: true,
+        audience: PlatformKeyAudience::Public,
+        ..Default::default()
+    });
+    catalog.identity_propagation_mode = "jwt".into();
+    catalog.identity_include_user_id = true;
+    catalog.forward_access_token = true;
+    let mut approval = doc! {};
+    prepare_update(
+        &catalog,
+        &mut approval,
+        Some(&ApprovalRequest {
+            target_id: None,
+            destination_url: server.uri(),
+            approved: true,
+        }),
+    )
+    .unwrap();
+    let services = db.collection::<DownstreamService>(DOWNSTREAM_SERVICES);
+    services.insert_one(&catalog).await.unwrap();
+    services
+        .update_one(doc! { "_id": &catalog.id }, doc! { "$set": approval })
+        .await
+        .unwrap();
+    let (_, private) = crate::routes::build_router();
+    let app = private.with_state(state.clone());
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_audience(&[&catalog.base_url]);
+    validation.set_issuer(&[&state.config.jwt_issuer]);
+    for owner in [&first, &second] {
+        auto_provision_no_auth_services(&db, owner).await.unwrap();
+        let row = db
+            .collection::<UserService>(USER_SERVICES)
+            .find_one(doc! { "user_id": owner, "catalog_service_id": &catalog.id })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.source.as_deref(),
+            Some(crate::models::user_service::AUTO_PROVISION_SOURCE)
+        );
+        assert!(row.credential_binding.is_none() && row.api_key_id.is_none());
+        assert_eq!(row.auth_method, "none");
+        assert!(row.auth_key_name.is_empty());
+        assert_eq!(row.identity_propagation_mode, "jwt");
+        assert!(row.identity_include_user_id && row.forward_access_token);
+        let token = route_access_token(&state, owner);
+        let request = route_request(
+            Method::GET,
+            &format!("/api/v1/proxy/s/{}/probe", row.slug),
+            &token,
+            Body::empty(),
+        );
+        call_mounted_route(&app, request).await;
+        let requests = server.received_requests().await.unwrap();
+        let headers = &requests.last().unwrap().headers;
+        assert!(headers["authorization"] == format!("Bearer {token}"));
+        assert_eq!(headers.get_all("authorization").iter().count(), 1);
+        let jwt = headers["X-NyxID-Identity-Token"].to_str().unwrap();
+        let identity = jsonwebtoken::decode::<IdentityAssertionClaims>(
+            jwt,
+            state.jwt_keys.decoding_key(jwt).unwrap(),
+            &validation,
+        )
+        .unwrap();
+        assert_eq!(&identity.claims.sub, owner);
+        let usage = db
+            .collection::<UsageMeterRow>(USAGE_METER)
+            .find_one(doc! { "user_service_id": &row.id })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&usage.actor_user_id, owner);
+        assert_eq!(usage.credential_class, CredentialClass::NoAuth);
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn no_auth_platform_member_revocation_and_manual_org_connection() {
+    use crate::models::downstream_service::{PlatformKeyAudience, PlatformKeyConfig};
+    use crate::models::org_membership::{COLLECTION_NAME as MEMBERSHIPS, OrgMembership, OrgRole};
+    use crate::services::unified_key_service::auto_provision_no_auth_services;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let db = crate::test_utils::connect_transaction_test_database("no_auth_org").await;
+    let member = insert_owner(&db).await;
+    let org = Uuid::new_v4().to_string();
+    db.collection::<User>(USERS)
+        .insert_one(test_user(&org, UserType::Org))
+        .await
+        .unwrap();
+    db.collection::<OrgMembership>(MEMBERSHIPS)
+        .insert_one(crate::test_utils::test_membership(
+            &org,
+            &member,
+            OrgRole::Member,
+            None,
+        ))
+        .await
+        .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(path("/probe"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
+    catalog.id = Uuid::new_v4().to_string();
+    catalog.base_url = server.uri();
+    catalog.service_category = "internal".into();
+    catalog.platform_key = Some(PlatformKeyConfig {
+        enabled: true,
+        audience: PlatformKeyAudience::Restricted,
+        allowed_owner_ids: vec![org.clone()],
+        ..Default::default()
+    });
+    let services = db.collection::<DownstreamService>(DOWNSTREAM_SERVICES);
+    services.insert_one(&catalog).await.unwrap();
+    let manual =
+        insert_route_service(&db, &org, "manual", &server.uri(), Some(&catalog.id), None).await;
+    let rows = db.collection::<UserService>(USER_SERVICES);
+    auto_provision_no_auth_services(&db, &member).await.unwrap();
+    let personal = rows
+        .find_one(doc! { "user_id": &member, "catalog_service_id": &catalog.id })
+        .await
+        .unwrap()
+        .expect("automatic personal connection");
+    let state = billing_route_state(db.clone(), Arc::new(FakeLago::default()), 0);
+    let token = route_access_token(&state, &member);
+    let (_, private) = crate::routes::build_router();
+    let app = private.with_state(state);
+    let request = |row: &UserService| {
+        route_request(
+            Method::GET,
+            &format!("/api/v1/proxy/s/{}/probe", row.slug),
+            &token,
+            Body::empty(),
+        )
+    };
+    for row in [&manual, &personal] {
+        call_mounted_route(&app, request(row)).await;
+    }
+
+    services
+        .update_one(
+            doc! { "_id": &catalog.id },
+            doc! { "$set": { "platform_key.allowed_owner_ids": [] } },
+        )
+        .await
+        .unwrap();
+    let refused = app.clone().oneshot(request(&personal)).await.unwrap();
+    assert_eq!(refused.status(), axum::http::StatusCode::NOT_FOUND);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    auto_provision_no_auth_services(&db, &member).await.unwrap();
+    assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
+    assert_eq!(rows.find_one(doc! {}).await.unwrap().unwrap().id, manual.id);
+    assert_eq!(
+        db.collection::<UserEndpoint>(USER_ENDPOINTS)
+            .count_documents(doc! { "_id": &personal.endpoint_id })
+            .await
+            .unwrap(),
+        0
+    );
+    services
+        .update_one(
+            doc! { "_id": &catalog.id },
+            doc! { "$set": { "platform_key.allowed_owner_ids": [&org] } },
+        )
+        .await
+        .unwrap();
+    call_mounted_route(&app, request(&manual)).await;
     db.drop().await.unwrap();
 }
 

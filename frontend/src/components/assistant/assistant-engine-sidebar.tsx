@@ -4,7 +4,6 @@ import { useConnectionDown } from "@/hooks/use-connection-down";
 import { useRosterActivity } from "@/hooks/use-agent-activity";
 import { lazy, Suspense, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { AssistantMobileThreadsContext } from "./assistant-threads-context";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
   AssistantSidebar,
@@ -23,7 +22,6 @@ import { useOrgGuestConversations } from "@/hooks/use-org-guest-conversations";
 import { selectedAgentOf, useNyxBotAgents } from "@/hooks/use-nyxbot-agents";
 import { useNyxBotGroups } from "@/hooks/use-nyxbot-groups";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
-import { chatHistoryApi } from "@/lib/assistant/chat-history-api";
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
 import { isDirectConversationId, isNyxAgentConversationId } from "@/lib/assistant/conversation-ids";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
@@ -31,7 +29,8 @@ import { groupWithDisplayNames } from "@/lib/assistant/nyxbot-labels";
 import { parseAssistantSearch } from "@/lib/assistant/search";
 import { useAuthStore } from "@/stores/auth-store";
 import { orgGuestConversationId } from "@/schemas/org-guest-conversation";
-import { translateUi } from "@/i18n/use-ui-translation";
+import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { translateErrorMessage } from "@/lib/error-messages";
 import type { Conversation } from "@/types/assistant";
 
 const NewAgentDialog = lazy(() => import("./nyxbot-agent-forms").then((m) => ({ default: m.NewAgentDialog })));
@@ -39,18 +38,16 @@ const AgentDetailsSheet = lazy(() => import("./nyxbot-agent-details").then((m) =
 const NewGroupDialog = lazy(() => import("./nyxbot-group-forms").then((m) => ({ default: m.NewGroupDialog })));
 
 export function AssistantEngineSidebar({
-  engine,
   guestAgentId,
   ...props
 }: ComponentProps<typeof AssistantSidebar> & {
-  readonly engine: "actor" | "direct" | "nyxagent";
   readonly guestAgentId?: string;
 }) {
+  const { t } = useUiTranslation();
   const userId = useAuthStore((state) => state.user?.id);
   const mobileDrawer = useContext(AssistantMobileThreadsContext);
   const [mobileBrowse, setMobileBrowse] = useState<{ owner?: string; agent?: string; workspace: boolean }>();
   const browse = mobileBrowse?.owner === userId ? mobileBrowse : undefined;
-  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const search = useRouterState({
     select: (state) => parseAssistantSearch(state.location.search as Record<string, unknown>),
@@ -105,21 +102,12 @@ export function AssistantEngineSidebar({
   const guestThreads: Conversation[] = guest.isError ? [] : (guest.data?.pages ?? [])
     .flatMap((page) => page.conversations.map((conversation) => ({
       ...conversation,
-      title: translateUi("Guest conversation"),
+      title: t("Guest conversation"),
       channel: {
         ...conversation.channel,
         channel_agent_id: conversation.channel.nyxbot_channel_id,
       },
     })));
-  const actorKey = ["assistant", "actor", userId, "sidebar"];
-  // The earlier engines' chats are not listed in NyxAgent mode, so they are
-  // not fetched either.
-  const actors = useQuery({
-    queryKey: actorKey,
-    queryFn: ({ signal }) => chatHistoryApi.listConversationMetas(signal),
-    enabled: engine !== "actor" && !nyxagentEnabled,
-    retry: false,
-  });
   useSyncExternalStore(
     directAssistantTransport.subscribeState,
     directAssistantTransport.getRevision,
@@ -128,15 +116,6 @@ export function AssistantEngineSidebar({
   // Chats from the earlier engines (NyxAgent mode lists threads under their
   // agent instead).
   const rows = new Map<string, Conversation>();
-  for (const row of nyxagentEnabled ? [] : (actors.data ?? [])) {
-    rows.set(row.id, {
-      id: row.id,
-      title: row.title,
-      created_at: row.createdAt,
-      last_message_at: row.updatedAt,
-      message_count: row.messageCount,
-    });
-  }
   if (directEnabled && !nyxagentEnabled) {
     for (const row of directAssistantTransport.getConversationsSnapshot()) {
       const turn = directAssistantTransport.getHistorySnapshot(row.id)?.activeTurn;
@@ -167,7 +146,7 @@ export function AssistantEngineSidebar({
         destroyedTruncated: agents.data?.destroyed_truncated,
         loading: agents.isPending || agents.isFetching,
         loadError: agents.error
-          ? (agents.data ? "Could not refresh agents." : "Could not load agents.")
+          ? (agents.data ? t("Could not refresh agents.") : t("Could not load agents."))
           : undefined,
         onRetry: () => { void agents.refetch(); },
         selectedAgentId: selectedAgent?.id,
@@ -210,20 +189,17 @@ export function AssistantEngineSidebar({
   // Offline, the window's banner says it once; the lists refresh when the
   // connection returns. A dropped connection is not a sent message here.
   const online = !useConnectionDown();
-  const loadFailure = (what: string, error: Error) =>
-    error.message.startsWith("Connection interrupted")
-      ? `Could not load ${what}. Check your connection; they reload when it's back.`
-      : `Could not load ${what}. ${error.message}`;
-  const loadError = !online
+  const loadError = !online || !groups.error
     ? undefined
-    : groups.error
-        ? loadFailure("crews", groups.error)
-        : undefined;
+    : groups.error.message.startsWith("Connection interrupted")
+      ? t("Could not load crews. Check your connection; they reload when it's back.")
+      : t("Could not load crews. {{error}}", { error: translateErrorMessage(groups.error.message) });
 
   return (
     <>
       <AssistantSidebar
         {...props}
+        onNewChat={nyxagentEnabled || directEnabled ? props.onNewChat : undefined}
         agents={agentsModel}
         groups={groupsModel}
         notice={props.notice ?? loadError}
@@ -241,15 +217,12 @@ export function AssistantEngineSidebar({
           } else if (isDirectConversationId(id)) {
             if (rows.get(id)?.active_turn) return;
             await directAssistantTransport.deleteConversation(id);
-          } else if (engine !== "actor") {
-            await chatHistoryApi.deleteConversation(id);
-            await queryClient.invalidateQueries({ queryKey: actorKey });
           } else {
             await props.onDelete(id);
             return;
           }
           // Let the owning page perform its route cleanup after successful deletion.
-          if (id === props.activeConversationId) props.onNewChat();
+          if (id === props.activeConversationId) props.onNewChat?.();
         }}
       />
       {inviteToken && nyxagentEnabled ? <GroupInviteDialog token={inviteToken} onClose={closeInvite} onJoined={(group) => {closeInvite(); goTo({ g: group.id });}} /> : null}

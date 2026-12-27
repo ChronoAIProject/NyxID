@@ -169,6 +169,7 @@ pub async fn receive_trigger(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use axum::{
         Router,
         body::Bytes,

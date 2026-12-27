@@ -854,6 +854,7 @@ async fn stale_evidence_never_deletes_an_effective_operation_body() {
 #[test]
 fn approval_refuses_non_owner_guest_and_non_orchestrator() {
     let mut chat = crate::services::assistant_acknowledgement_service::ChatAuthority {
+        guild: None,
         key_version: 0,
         turn_usage: None,
         voice_parent_conversation_id: None,
@@ -891,6 +892,7 @@ fn approval_refuses_non_owner_guest_and_non_orchestrator() {
     };
     let agent = crate::models::assistant_agent::AssistantAgent {
         org_maintainer_user_ids: None,
+        channel_link_revision: 0,
         org_user_ids: None,
         org_access_revision: 0,
         org_use_revision: 0,
@@ -920,6 +922,7 @@ fn approval_refuses_non_owner_guest_and_non_orchestrator() {
         created_by: "user".into(),
         model: "default".into(),
         model_choice: None,
+        reasoning_effort: None,
         owner_model_route: None,
         guest_model_notices: Default::default(),
         guest_approval_refusals: Default::default(),
@@ -1978,6 +1981,7 @@ async fn started_learned_publication(name: &str) -> StartedLearned {
             creation_turn_id: None,
             voice_request_id: None,
             continuation_receipt_id: None,
+            workspace_origin: None,
             trigger_run_id: None,
             created_at: now,
             decided_at: Some(now),
@@ -2370,6 +2374,7 @@ async fn approval_card_is_consumed_once_and_replay_cannot_consume_again() {
             creation_turn_id: None,
             voice_request_id: None,
             continuation_receipt_id: None,
+            workspace_origin: None,
             trigger_run_id: None,
             created_at: now,
             decided_at: Some(now),

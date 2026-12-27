@@ -19,6 +19,7 @@ const LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Default)]
 pub(crate) struct Monitor {
+    pub(crate) metrics: Arc<crate::services::job_health::mongo::Metrics>,
     pools: Arc<Mutex<HashMap<ServerAddress, Pool>>>,
     local: tokio::sync::watch::Sender<Progress>,
 }
@@ -153,6 +154,10 @@ impl Pool {
     }
 }
 
+fn checked_out(pools: &HashMap<ServerAddress, Pool>) -> usize {
+    pools.values().map(|pool| pool.checked_out.len()).sum()
+}
+
 /// One monitor per client, with independent accounting for each server pool.
 /// Dropping the client releases its handler; the weak timer then exits.
 pub(super) fn install(options: &mut ClientOptions) -> Monitor {
@@ -165,16 +170,16 @@ pub(super) fn install(options: &mut ClientOptions) -> Monitor {
     if options.command_event_handler.is_none() {
         commands::install(options, monitor.clone(), max);
     }
+    let server_metrics = monitor.metrics.clone();
     let heartbeats = pools.clone();
     options.sdam_event_handler = Some(EventHandler::callback(move |event| {
         let (server, ok) = match event {
             SdamEvent::ServerHeartbeatSucceeded(e) => (e.server_address, true),
             SdamEvent::ServerHeartbeatFailed(e) => (e.server_address, false),
             SdamEvent::ServerClosed(e) => {
-                heartbeats
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&e.address);
+                let mut pools = heartbeats.lock().unwrap_or_else(|e| e.into_inner());
+                pools.remove(&e.address);
+                server_metrics.set_in_use(checked_out(&pools));
                 return;
             }
             _ => return,
@@ -188,6 +193,7 @@ pub(super) fn install(options: &mut ClientOptions) -> Monitor {
             pool.heartbeat_failed = Some(Instant::now());
         }
     }));
+    let metrics = monitor.metrics.clone();
     let events = pools.clone();
     options.cmap_event_handler = Some(EventHandler::callback(move |event| {
         let now = Instant::now();
@@ -205,6 +211,7 @@ pub(super) fn install(options: &mut ClientOptions) -> Monitor {
                 None
             }
             CmapEvent::ConnectionCheckedOut(e) => {
+                metrics.checkout(false, e.duration);
                 let pool = pools.entry(e.address).or_default();
                 pool.acquire(e.connection_id, max, now);
                 let _ = restart::PROBE_AGE.try_with(|age| {
@@ -216,11 +223,14 @@ pub(super) fn install(options: &mut ClientOptions) -> Monitor {
                 });
                 pool.warning(now, e.duration).then_some(e.duration)
             }
-            CmapEvent::ConnectionCheckoutFailed(e) => pools
-                .entry(e.address)
-                .or_default()
-                .warning(now, e.duration)
-                .then_some(e.duration),
+            CmapEvent::ConnectionCheckoutFailed(e) => {
+                metrics.checkout(true, e.duration);
+                pools
+                    .entry(e.address)
+                    .or_default()
+                    .warning(now, e.duration)
+                    .then_some(e.duration)
+            }
             CmapEvent::ConnectionCheckedIn(e) => {
                 if let Some(pool) = pools.get_mut(&e.address) {
                     pool.release(e.connection_id, max);
@@ -240,6 +250,8 @@ pub(super) fn install(options: &mut ClientOptions) -> Monitor {
             }
             _ => None,
         };
+        // Publish under the existing lock so close/check-in cannot race a stale gauge.
+        metrics.set_in_use(checked_out(&pools));
         drop(pools);
         if let Some(duration) = slow {
             tracing::warn!(

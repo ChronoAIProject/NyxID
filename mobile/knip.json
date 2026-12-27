@@ -1,0 +1,6 @@
+{
+  "entry": ["index.ts!"],
+  "expo": false,
+  "metro": false,
+  "ignoreDependencies": ["expo-dev-client", "@xterm/xterm", "@xterm/addon-fit"]
+}

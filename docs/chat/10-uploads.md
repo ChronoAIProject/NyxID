@@ -158,6 +158,14 @@ conversation and message fences. Tool files use `tool_image_days` retention,
 including its conversation-lifetime default, and the existing conversation,
 group and owner purge paths remove roots and all their chunks.
 
+The two [managed Lark Base writes](../API_DISCOVERY.md#managed-lark-base-writes)
+accept tool images and tool PDFs. A tool PDF must have stored type
+`application/pdf` and decrypted bytes starting with `%PDF-`. NyxID checks
+the signature before requesting approval and sends the original bytes without
+rendering or extracting pages. Other non-image tool files are ineligible for
+these writes. The producing-turn fence applies even if the owner can still
+download the retained file.
+
 ### CMA video files
 
 In a live, private Web owner turn, the resolved CMA catalog's `GET /api/v1/agents/{id}/files/download`
@@ -513,6 +521,11 @@ The official [Obtain resource files in messages](https://open.larksuite.com/docu
 API (`/reference/im-v1/message-resource/get`) lists these alternatives. These
 bot-app permissions are separate from the service connection's permissions
 for writing files to Base.
+
+Tool PDFs use the existing `assistant:attachment-writes` flag independently of
+`assistant:channel-media`. During a rolling upgrade, replicas without tool PDF
+support refuse these files before approval or any Base request. Both versions
+use the same attachment storage, write ledger and reservations.
 
 For rollback, disable both `assistant:channel-media` and
 `assistant:attachment-writes`. The flags stop new admission/calls; normal turn

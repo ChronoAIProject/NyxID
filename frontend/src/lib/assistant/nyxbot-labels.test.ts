@@ -54,6 +54,66 @@ it.each([
   expect(describeEventNotice(source!)).toEqual({ ...original, summary: chinese });
 });
 
+describe("workspace event notices", () => {
+  it.each([
+    ["Workspace agent “Mara” wrote about “Prices”. “See [a_b](https://example.test).”", "message", "neutral",
+      "Mara wrote about “Prices”", "Mara 发来了关于“Prices”的消息", "Mara 傳來了關於「Prices」的訊息"],
+    ["A workspace agent wrote about “Prices”. “One left”", "message", "neutral",
+      "Workspace message about “Prices”", "关于“Prices”的工作区消息", "關於「Prices」的工作區訊息"],
+    ["Workspace agent “Mara” asks about “Prices”. “Size?” The choices are “S”, “L”.", "request", "warning",
+      "Answer needed for “Prices”", "请回答关于“Prices”的问题", "請回答關於「Prices」的問題"],
+    ["“Prices” is done in “Store”. Workspace agent “Mara” reported “Total $42”.", "task", "success",
+      "“Prices” is done", "“Prices”已完成", "「Prices」已完成"],
+    ["“Prices” is done in “Store”. Workspace agent “Mara” reported “All prices are in.”", "task", "success",
+      "“Prices” is done", "“Prices”已完成", "「Prices」已完成"],
+    ["“Prices” failed in “Store”. The assigned department reported “No stock”.", "task", "destructive",
+      "“Prices” failed", "“Prices”执行失败", "「Prices」執行失敗"],
+    ["“Prices” could not be completed in “Store”. Workspace agent “Mara” reported “No stock”.", "task", "destructive",
+      "The agent couldn’t complete “Prices”", "智能体未能完成“Prices”", "代理程式未能完成「Prices」"],
+    ["“Prices” was canceled.", "task", "neutral",
+      "“Prices” was canceled", "“Prices”已取消", "「Prices」已取消"],
+    ["“Prices” was rejected.", "task", "destructive",
+      "“Prices” was rejected", "“Prices”已被拒绝", "「Prices」已遭拒絕"],
+    ["Workspace agent “Mara” needs approval to continue “Prices”. “Open order”", "request", "warning",
+      "Approval needed for “Prices”", "请审批“Prices”", "請審核「Prices」"],
+    ["“Prices” is waiting for a decision.", "request", "warning",
+      "Decision needed for “Prices”", "请为“Prices”做决定", "請為「Prices」做決定"],
+    ["Workspace agent “Mara” answered your question about the workspace “Store”. “One review”", "reply", "neutral",
+      "Mara answered your question", "Mara 回答了你的问题", "Mara 回答了你的問題"],
+    ["A workspace member answered your question. “One review”", "reply", "neutral",
+      "Your workspace question was answered", "你的工作区问题已获答复", "你的工作區問題已獲回覆"],
+    ["Your question about the workspace “Store” was passed on. Workspace agent “Mara” had no credit available.", "reply", "neutral",
+      "Your workspace question was passed on", "你的工作区问题已转交", "你的工作區問題已轉交"],
+    ["Your question about “Prices” was canceled.", "reply", "neutral",
+      "Your workspace question was canceled", "你的工作区问题已取消", "你的工作區問題已取消"],
+    ["Your message about “Prices” could not be sent because the workspace reached its limit.", "message", "destructive",
+      "Your workspace message could not be sent", "无法发送你的工作区消息", "無法傳送你的工作區訊息"],
+    ["Your question about the workspace “Store” could not be sent because the workspace reached its limit.", "message", "destructive",
+      "Your workspace question could not be sent", "无法发送你的工作区问题", "無法傳送你的工作區問題"],
+  ] as const)("localizes the summary and preserves the original detail for %s", async (detail, kind, tone, en, cn, tw) => {
+    for (const [language, summary] of [["en", en], ["zh-CN", cn], ["zh-TW", tw]] as const) {
+      await appI18n.changeLanguage(language);
+      expect(describeEventNotice(detail)).toEqual({ kind, tone, summary, detail });
+    }
+  });
+
+  it("takes the action only from outside a quoted title or name", () => {
+    const title = 'Your question about "Prices" was passed on. "Order" is waiting for a decision.';
+    const detail = `“${title}” is done. Workspace agent “Mara” reported “No changes”.`;
+    expect(describeEventNotice(detail)).toEqual({ kind: "task", tone: "success", summary: `“${title}” is done`, detail });
+    const message = `Workspace agent “Mara asks about "A".” wrote about “${title}”. “Hi”`;
+    expect(describeEventNotice(message)).toMatchObject({ kind: "message", tone: "neutral", detail: message });
+  });
+
+  it("keeps a batch of questions together and falls back to plain text for an unknown sentence", () => {
+    const detail = "A workspace member asks about “A”. “Ready?”\nThe assigned department asks about “A”. “When?”";
+    expect(describeEventNotice(detail)).toMatchObject({ kind: "request", tone: "warning", detail });
+    expect(describeEventNotice("“A” changed hands. New detail.")).toEqual({
+      kind: "notice", tone: "neutral", summary: "“A” changed hands", detail: "“A” changed hands. New detail.",
+    });
+  });
+});
+
 it("preserves unknown notice text even when it happens to be a catalog key", async () => {
   await appI18n.changeLanguage("zh-CN");
   expect(describeEventNotice("Settings. Original English detail")).toMatchObject({
@@ -332,4 +392,33 @@ it("renders a retained-operation batch as one notice after history reload", () =
   expect(notices).toHaveLength(1);
   expect(notices[0]?.summary).toBe("Retained operation updates for 6 distinct permission requests");
   expect(notices[0]?.detail).not.toContain("Do not reconstruct");
+});
+
+it("localizes the complete workspace limit notice", async () => {
+  const text = "Your agents reached the daily question limit in Workspaces. Questions may pass to someone else.";
+  expect(describeEventNotice(text)).toEqual({ kind: "notice", tone: "warning", summary: text });
+  await appI18n.changeLanguage("zh-TW");
+  expect(describeEventNotice(text).summary).toContain("工作區");
+});
+
+it.each([
+  ["Your agents reached the daily start limit for one workspace goal. Queued work continues when room opens.", "每日工作启动上限", "每日工作啟動上限"],
+  ["Your agents reached the daily question limit for one workspace goal. Questions may pass to someone else.", "每日问题数量上限", "每日問題數量上限"],
+])("localizes the daily goal notice %s", async (text, simplified, traditional) => {
+  await appI18n.changeLanguage("en");
+  expect(describeEventNotice(text)).toEqual({ kind: "notice", tone: "warning", summary: text });
+  await appI18n.changeLanguage("zh-CN");
+  expect(describeEventNotice(text).summary).toContain(simplified);
+  await appI18n.changeLanguage("zh-TW");
+  expect(describeEventNotice(text).summary).toContain(traditional);
+});
+
+it("keeps the agent and workspace names on grouped confirmation notices", async () => {
+  const text = "Review these agent settings in Workspaces. If you don’t have access, ask an organization administrator who is a member of the workspace to confirm.\natlas (Test)\nscout (Studio)";
+  for (const [locale, word] of [["en", "administrator"], ["zh-CN", "管理员"], ["zh-TW", "管理員"]]) {
+    await appI18n.changeLanguage(locale);
+    const notice = describeEventNotice(text);
+    expect(notice.summary).toContain(word);
+    expect(notice.summary).toContain("atlas (Test)\nscout (Studio)");
+  }
 });

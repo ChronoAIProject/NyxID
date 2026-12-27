@@ -44,6 +44,7 @@ mod thread;
 use crate::services::channel_media_service as media;
 use crate::services::channel_platform::{FetchedMedia, MediaCapabilities};
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -469,7 +470,7 @@ impl PlatformAdapter for SlackAdapter {
         use super::super::channel_platform::WebhookPolicy;
         match self.handle_challenge(body) {
             Some(challenge) => WebhookPolicy::Challenge(challenge),
-            None => WebhookPolicy::Immediate(None),
+            None => WebhookPolicy::Inline,
         }
     }
 

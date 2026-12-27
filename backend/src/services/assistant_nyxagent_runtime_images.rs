@@ -137,9 +137,9 @@ impl ToolImages {
         }
         let platform = if row.model.starts_with("nyxid/") {
             Some(
-                crate::services::assistant_platform_model::selected_manifest(
+                crate::services::assistant_platform_model::manifest_for(
                     state,
-                    &row.user_id,
+                    crate::services::assistant_platform_model::turn_subject(row),
                     &row.model,
                 )
                 .await

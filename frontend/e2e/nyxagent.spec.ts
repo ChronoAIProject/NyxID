@@ -5,13 +5,12 @@ import {
   stopButton,
   composerInput,
   conversationRow,
-  SEEDED,
 } from "./helpers";
 
 // The Stop reset note (`contextResetCopy("stopped")` in nyxagent-transport.ts).
 const RESET_NOTICE =
   "The turn was stopped, so the assistant continues in a fresh context with a recap. Check what the stopped turn finished before rerunning it.";
-const GREETING = /^Good (morning|afternoon|evening), Dannick$/;
+const GREETING = /^Good (morning|afternoon|evening), Dannick\. Here is what got done\.$/;
 
 test.beforeEach(async ({ page }) => {
   await page.route("**/api/v1/assistant/nyxagent/machines?**", (route) => route.fulfill({ json: [] }));
@@ -96,7 +95,7 @@ test("the home composer starts a NyxBot thread: durable reload, connect link, re
   await expect(homeHeading(page)).toBeVisible();
   // Model routing is server-side: no profile selector.
   await expect(page.getByRole("combobox", { name: "Profile" })).toHaveCount(0);
-  await expect(composerInput(page)).toHaveAttribute("data-placeholder", "Message NyxBot");
+  await expect(composerInput(page)).toHaveAttribute("data-placeholder", "Ask NyxBot to get something done");
   await sendMessage(page, "List connected services");
   await expect(page).toHaveURL(/c=nyxa-[a-f0-9]{32}/);
   await expect(page.getByLabel("Conversation controls").getByRole("heading", { name: "NyxBot", exact: true })).toBeVisible();
@@ -172,12 +171,9 @@ test("Stop and reload retain one inline reset note between the failed reply and 
 test("legacy chats are no longer listed with NyxAgent enabled", async ({ page }) => {
   await openAssistant(page, { faults: { nyxagentEnabled: true } });
   await expect(homeHeading(page)).toBeVisible();
-  // No "Chats" section, no generic New chat, none of the earlier engines' chats.
+  // The sidebar starts new NyxBot chats without listing retired conversations.
   await expect(nav(page).getByText("Chats", { exact: true })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "New chat", exact: true })).toHaveCount(0);
-  for (const seeded of Object.values(SEEDED)) {
-    await expect(conversationRow(page, seeded.title)).toHaveCount(0);
-  }
+  await expect(page.getByRole("button", { name: "New chat", exact: true })).toBeVisible();
   await expect(nav(page).getByRole("button", { name: "NyxBot — your personal agent" })).toBeVisible();
 
   // The workspace pages use the same NyxAgent sidebar.
@@ -185,9 +181,6 @@ test("legacy chats are no longer listed with NyxAgent enabled", async ({ page })
   await expect.poll(() => new URL(page.url()).pathname).toBe("/assistant/plugins");
   await expect(nav(page).getByRole("button", { name: /^researcher, specialist/ })).toBeVisible();
   await expect(nav(page).getByText("Chats", { exact: true })).toHaveCount(0);
-  for (const seeded of Object.values(SEEDED)) {
-    await expect(conversationRow(page, seeded.title)).toHaveCount(0);
-  }
 });
 
 test("images a tool returns show under the reply during the turn and after reload", async ({

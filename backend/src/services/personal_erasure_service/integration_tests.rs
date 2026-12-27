@@ -59,11 +59,11 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 
 #[tokio::test]
 async fn prior_completed_jobs_reconcile_combined_inventory_once() {
-    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 12);
-    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 13);
+    assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 13);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 16);
     let (db, first_owner) = tests::fixture().await;
     let mut owners = vec![first_owner];
-    for _ in 0..6 {
+    for _ in 0..8 {
         let owner = uuid::Uuid::new_v4().to_string();
         db.collection::<User>(USERS)
             .insert_one(test_user(&owner, UserType::Person))
@@ -73,7 +73,7 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
     }
     let state = test_app_state(db.clone());
     let mut job_ids = Vec::new();
-    for (owner, prior_revision) in owners.iter().zip(6_i32..=12) {
+    for (owner, prior_revision) in owners.iter().zip(6_i32..=14) {
         let accepted = accept(&db, owner, owner, None).await.unwrap();
         let mut domains = accepted.domains;
         for domain in &mut domains {
@@ -111,6 +111,12 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
         "browser_sso_grants",
         "assistant_group_tasks",
         "zoho_lark_transfers",
+        crate::models::workspace_cma_link::COLLECTION_NAME,
+        crate::models::workspace_proposal::COLLECTION_NAME,
+        crate::models::guild_answer::COLLECTION_NAME,
+        crate::models::guild_link::COLLECTION_NAME,
+        crate::models::guild_run::COLLECTION_NAME,
+        crate::models::guild_share::COLLECTION_NAME,
     ];
     let mut bystanders = Vec::new();
     for collection in collections {
@@ -125,6 +131,14 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
                 doc! {"_id": uuid::Uuid::new_v4().to_string(), "user_id": owner}
             })
             .collect();
+        if collection == crate::models::guild_share::COLLECTION_NAME {
+            for owner in &owners {
+                let agent = uuid::Uuid::new_v4().to_string();
+                for workspace in ["first", "second"] {
+                    rows.push(doc!{"_id":uuid::Uuid::new_v4().to_string(),"user_id":owner,"agent_id":&agent,"workspace_id":workspace,"desired":false,"may_be_live":false});
+                }
+            }
+        }
         rows.push(bystander.clone());
         db.collection::<Document>(collection)
             .insert_many(rows)
@@ -226,7 +240,7 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
     let mut snapshots = Vec::new();
     for (job_id, owner) in job_ids.iter().zip(&owners) {
         let repaired = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
-        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(13));
+        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(16));
         assert_eq!(repaired.get_str("status"), Ok("complete"));
         let fence = admission
             .find_one(doc! {"_id": owner})

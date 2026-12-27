@@ -158,6 +158,9 @@ use crate::{
 
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
 pub const CAPABILITIES: &[&str] = &[
+    super::catalog_spec_sync::GITHUB_FILE_WRITE,
+    super::ownership_transfer_service::consent::READINESS,
+    super::ownership_transfer_service::connection::FLAG,
     super::saved_login_service::receipt_create::READINESS,
     super::agent_skillset_service::READINESS,
     super::skill_template_catalog_service::READINESS,
@@ -166,6 +169,27 @@ pub const CAPABILITIES: &[&str] = &[
     super::device_code_service::USER_CODE_READINESS,
     super::billing::schedules::recipients::READINESS,
     super::assistant_wake_service::READINESS,
+    super::guild::READINESS,
+    super::guild::VALUES_READINESS,
+    super::guild::CARD_READINESS,
+    super::guild::REPLAY_READINESS,
+    super::guild::MULTI_SHARE_READINESS,
+    super::assistant_workspaces::setup::READINESS,
+    super::assistant_workspaces::setup::CREATE_READY,
+    super::assistant_workspaces::setup::cma::READY,
+    super::assistant_workspaces::setup::cma::planning::READY,
+    super::assistant_workspaces::setup::reconnect::READY,
+    super::guild::REQUESTER_READINESS,
+    super::guild::RECOVERY_READINESS,
+    super::guild::MODES_READINESS,
+    super::guild::ARGUMENTS_READINESS,
+    super::guild::ANSWERS_READINESS,
+    super::guild::GOALS_READINESS,
+    super::guild::LIVE_READINESS,
+    super::guild::ASSIGNMENT_READINESS,
+    super::guild::ORG_STORAGE_READINESS,
+    super::guild::ORG_EXECUTION_READINESS,
+    super::guild::ORG_CONSENT_READINESS,
     TURN_HANDOFF,
     TEAM_HANDOFF,
     CHAT_HANDOFF,
@@ -186,6 +210,11 @@ pub const CAPABILITIES: &[&str] = &[
     "assistant:generated-artifacts",
     "assistant:org-agents",
     super::feature_flag_service::ORG_AGENT_ACCESS_FLAG_KEY,
+    super::feature_flag_service::COMBINED_OFFER,
+    super::ownership_transfer_service::takeover::READINESS,
+    super::ownership_transfer_service::reconnect::READINESS,
+    super::feature_flag_service::AUTOMATION_TRANSFER,
+    super::feature_flag_service::SPECIALIST_TRANSFER,
     super::org_channel_service::FLAG,
     super::channel_guest_access::FLAG,
     super::org_channel_service::GUEST_GRANTS_READINESS,
@@ -654,7 +683,14 @@ async fn rows(db: &Database) -> AppResult<Vec<SecurityReplica>> {
     Ok(rows)
 }
 
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_REPORT_RUNTIME: Runtime; }
+
 pub async fn report(db: &Database, capability: &str) -> AppResult<Readiness> {
+    #[cfg(test)]
+    if let Ok(local) = TEST_REPORT_RUNTIME.try_with(Runtime::clone) {
+        return report_for(db, &local, capability).await;
+    }
     report_for(db, runtime()?, capability).await
 }
 
@@ -1032,6 +1068,12 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
     ];
     let required = if key == super::assistant_platform_model::own::FLAG {
         return super::assistant_platform_model::own::require_ready(db).await;
+    } else if key == super::feature_flag_service::ADMIN_TAKEOVER {
+        &[
+            super::ownership_transfer_service::takeover::READINESS,
+            super::feature_flag_service::COMBINED_OFFER,
+            super::ownership_transfer_service::reconnect::READINESS,
+        ][..]
     } else if key == super::billing::transfers::FLAG {
         &[super::billing::transfers::READINESS][..]
     } else if key == super::saved_login_service::receipt_create::FLAG {
@@ -1046,6 +1088,16 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
         &model_capabilities[..]
     } else if key == super::feature_flag_service::TURN_HANDOFF_FLAG_KEY {
         &[TURN_HANDOFF][..]
+    } else if key == super::feature_flag_service::WORKSPACE_ORG_AGENTS_FLAG_KEY {
+        &[
+            super::guild::ORG_STORAGE_READINESS,
+            super::guild::ORG_EXECUTION_READINESS,
+            super::guild::ORG_CONSENT_READINESS,
+        ][..]
+    } else if key == super::feature_flag_service::WORKSPACE_SETUP_FLAG_KEY {
+        &[super::assistant_workspaces::setup::READINESS][..]
+    } else if key == super::feature_flag_service::ASSISTANT_GUILD_FLAG_KEY {
+        &[super::guild::READINESS][..]
     } else if known_capability(key) {
         &individual[..]
     } else {

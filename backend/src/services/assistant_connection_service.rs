@@ -188,40 +188,13 @@ struct LegacyConnectionMetadata {
     created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Metadata only, bounded before facts and label hydration. The actor's
-/// live membership scopes govern visibility; a specialist is additionally
-/// restricted to its existing grants. No credential material is loaded.
-pub async fn existing_connections(
+pub(crate) async fn retain_existing_connections(
     db: &Database,
-    actor: &str,
-    catalog: &DownstreamService,
-    selected: Option<&[String]>,
-) -> AppResult<ExistingConnections> {
-    use super::user_service_service::{self, CredentialSource, ServiceSelection};
+    rows: &mut Vec<UserService>,
+) -> AppResult<()> {
     use futures::TryStreamExt;
-    use std::collections::{HashMap, HashSet};
-    const LIMIT: usize = 10;
-    let memberships = super::org_service::list_memberships_for_member(db, actor, false).await?;
-    let candidates = user_service_service::list_user_services_with_sources_selected_in_group(
-        db,
-        actor,
-        false,
-        true,
-        &memberships,
-        ServiceSelection {
-            ids: selected,
-            catalog_service_id: Some(&catalog.id),
-        },
-    )
-    .await?;
-    let mut rows: Vec<UserService> = candidates
-        .into_iter()
-        .filter(|entry| {
-            !matches!(&entry.source, CredentialSource::Org { allowed: false, .. })
-                && entry.service.deleted_at.is_none()
-        })
-        .map(|entry| entry.service)
-        .collect();
+    use std::collections::HashSet;
+
     // Older deletes left inactive rows without deleted_at after removing the
     // endpoint. Retain disabled rows only while their owner-bound endpoint exists.
     let disabled_endpoints: Vec<_> = rows
@@ -245,6 +218,44 @@ pub async fn existing_connections(
             row.is_active || retained.contains(&(row.endpoint_id.as_str(), row.user_id.as_str()))
         });
     }
+    Ok(())
+}
+
+/// Metadata only, bounded before facts and label hydration. The actor's
+/// live membership scopes govern visibility; a specialist is additionally
+/// restricted to its existing grants. No credential material is loaded.
+pub async fn existing_connections(
+    db: &Database,
+    actor: &str,
+    catalog: &DownstreamService,
+    selected: Option<&[String]>,
+) -> AppResult<ExistingConnections> {
+    use super::user_service_service::{self, CredentialSource, ServiceSelection};
+    use futures::TryStreamExt;
+    use std::collections::HashMap;
+    const LIMIT: usize = 10;
+    let memberships = super::org_service::list_memberships_for_member(db, actor, false).await?;
+    let candidates = user_service_service::list_user_services_with_sources_selected_in_group(
+        db,
+        actor,
+        false,
+        true,
+        &memberships,
+        ServiceSelection {
+            ids: selected,
+            catalog_service_id: Some(&catalog.id),
+        },
+    )
+    .await?;
+    let mut rows: Vec<UserService> = candidates
+        .into_iter()
+        .filter(|entry| {
+            !matches!(&entry.source, CredentialSource::Org { allowed: false, .. })
+                && entry.service.deleted_at.is_none()
+        })
+        .map(|entry| entry.service)
+        .collect();
+    retain_existing_connections(db, &mut rows).await?;
     // Specialist grants name UserService IDs, so legacy rows cannot be in scope.
     let legacy = if selected.is_none() {
         db.collection::<LegacyConnectionMetadata>(
@@ -388,21 +399,27 @@ pub async fn org_refusal(
 #[allow(clippy::too_many_arguments)]
 pub async fn hosted(
     db: &Database,
-    actor: &str,
+    chat: &super::assistant_acknowledgement_service::ChatAuthority,
     catalog: &DownstreamService,
     frontend: &str,
     platform: bool,
     label: Option<&str>,
     requested_by: Option<&str>,
     scopes: &[String],
+    signing_key: &[u8],
 ) -> AppResult<Value> {
+    let actor = chat.user_id.as_str();
+    let turn = chat
+        .turn_id
+        .as_deref()
+        .ok_or(AppError::AssistantTurnRequired)?;
     let locked = super::feature_flag_service::personal_flag_enabled(
         db,
         actor,
         super::feature_flag_service::HOSTED_CONNECT_INTENT_FLAG_KEY,
     )
     .await?;
-    let created = super::connect_link_service::create(
+    let created = super::connect_link_service::create_catalog_link(
         db,
         super::connect_link_service::CreateInput {
             user_id: actor.into(),
@@ -417,10 +434,27 @@ pub async fn hosted(
             ttl_secs: None,
             oauth_client_id: None,
         },
+        Some(signing_key),
     )
     .await?;
+    let reference = super::connect_link_service::chat_reference(&created.link.id);
+    let entry =
+        doc! {"id": &created.link.id, "service_slug": &catalog.slug, "service_name": &catalog.name};
+    let saved = db
+        .collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &chat.conversation_id, "user_id": actor, "active_turn.turn_id": turn,
+            "active_turn.stop_requested": {"$ne": true}},
+            doc! {"$push": {"active_turn.connect_links": {"$each": [entry], "$slice": -8}}},
+        )
+        .await;
+    if !matches!(&saved, Ok(update) if update.matched_count == 1) {
+        super::connect_link_service::cancel(db, actor, &created.link.id).await?;
+        saved?;
+        return Err(AppError::AssistantTurnRequired);
+    }
     Ok(
-        json!({"status":"pending_connection","connect_url":super::connect_link_service::build_connect_url(frontend,&created.raw_token)?,
+        json!({"status":"pending_connection","connect_url":super::connect_link_service::build_connect_url(frontend,&reference)?,
         "connect_link_id":created.link.id,"expires_at":created.link.expires_at.to_rfc3339(),"service_id":catalog.id,"catalog_service_id":catalog.id,"service_slug":catalog.slug,"scopes":created.link.scopes,
         "instructions":CONNECT_PRESENTATION_INSTRUCTIONS}),
     )

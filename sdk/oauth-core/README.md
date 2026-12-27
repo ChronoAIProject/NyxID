@@ -4,9 +4,28 @@ Core OAuth SDK for NyxID.
 
 ## Install
 
+For basic redirect login, install the published package in your app.
+
 ```bash
 npm install @nyxids/oauth-core
 ```
+
+The examples below target the **0.9.0 workspace**. The npm release `0.1.0`
+lacks `getAccessToken()`, `refreshToken()`, incremental consent and the service
+and webhook APIs. Check the installed version with `npm ls @nyxids/oauth-core`.
+
+To use the workspace API in another app, build and pack the local SDK from
+the NyxID repository root.
+
+```bash
+cd sdk
+npm ci
+npm run build
+npm pack -w @nyxids/oauth-core -w @nyxids/oauth-react
+```
+
+In your app, run `npm install` with the path to the generated core `.tgz`
+in `sdk/`. For React, pass both tarball paths in the same command.
 
 ## Usage
 

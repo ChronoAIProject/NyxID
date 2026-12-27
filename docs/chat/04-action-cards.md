@@ -1,5 +1,9 @@
 # Assistant Action Cards
 
+> The actor chat transport is retired. References to its producer and
+> continuation protocol below are historical. See the [wire contract](02-wire-contract.md)
+> for current endpoints. Shared actions and their public manifest remain available.
+
 Last verified against `fcb79b18` (2026-08-01).
 
 Assistant action cards are a typed NyxIdChat protocol for asking the browser to perform a sensitive NyxID-owned journey and report only a safe outcome. The model does not receive credentials, raw connector responses, or browser form data.

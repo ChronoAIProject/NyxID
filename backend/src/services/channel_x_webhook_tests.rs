@@ -953,6 +953,7 @@ async fn x_webhook_setup_failures_preserve_polling_and_revoked_connections_canno
 
 #[tokio::test]
 async fn x_crc_endpoint_returns_json_using_live_platform_secret() {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use axum::http::{Request, StatusCode};
     use base64::{Engine, engine::general_purpose::STANDARD};
     use hmac::{Hmac, Mac};

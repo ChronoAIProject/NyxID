@@ -12,6 +12,7 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
+from ci_gate_reuse import GitHubApi
 from deploy_acceptance import (
     CHECKS_REPORT_NAME,
     deployment_operation_id,
@@ -28,6 +29,7 @@ from deploy_acceptance import (
     time_limit,
 )
 from deploy_images import DIGEST, DeployError, RestoreError, Rollout, TARGETS, https_url, load_target, mask, resolve_commit
+from production_images import verify_image
 
 
 INVOCATIONS = "/api/v1/assistant/nyxagent/invocations"
@@ -271,23 +273,65 @@ def github_read(endpoint):
     return json.loads(response.stdout)
 
 
-def prior_images(target, sha, read=github_read):
+def github_pages(endpoint):
+    return GitHubApi(os.environ["GITHUB_REPOSITORY"])("repos/{repo}/" + endpoint)
+
+
+def successful_production_deploy(run, read):
+    attempt = run["run_attempt"]
+    response = read(f"actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100")
+    if response["total_count"] != len(response["jobs"]):
+        return False
+    jobs = [job for job in response["jobs"] if job["name"] == "deploy-production"]
+    if len(jobs) != 1:
+        return False
+    job = jobs[0]
+    return (job["run_id"] == run["id"] and job["run_attempt"] == attempt
+            and job["head_sha"] == run["head_sha"] and job["status"] == "completed"
+            and job["conclusion"] == "success")
+
+
+def prior_images(target, sha, read=None):
     workflow = "publish-dev-images.yml" if target.name == "staging" else "publish-images.yml"
-    runs = read(f"actions/workflows/{workflow}/runs?branch={target.branch}&head_sha={sha}&per_page=1")
-    if not runs["workflow_runs"]:
+    production = target.name == "production"
+    endpoint = f"actions/workflows/{workflow}/runs?branch={target.branch}&head_sha={sha}&per_page=1"
+    runs = (read or github_read)(endpoint)
+    if len(runs["workflow_runs"]) != 1:
         return None
     run = runs["workflow_runs"][0]
-    if (run["head_sha"] != sha or run["head_branch"] != target.branch or run["conclusion"] != "success"
+    if (run["head_sha"] != sha or run["head_branch"] != target.branch
+            or (not production and run["conclusion"] != "success")
             or run["event"] not in ("push", "workflow_dispatch")):
         return None
+    if production and (run["path"] != f".github/workflows/{workflow}"
+                       or type(run["run_attempt"]) is not int or run["run_attempt"] < 1
+                       or type(run["id"]) is not int or run["id"] < 1):
+        return None
     prefix = f"nyxbot-{target.name}-passed-{run['run_attempt']}-"
+    read = read or (github_pages if production else github_read)
     artifacts = read(f"actions/runs/{run['id']}/artifacts?per_page=100")
+    if production:
+        if artifacts["total_count"] != len(artifacts["artifacts"]):
+            return None
+        # A successful NyxBot probe can coexist with a blocked smoke check.
+        acceptance = [item for item in artifacts["artifacts"]
+                      if item["name"] == f"release-acceptance-production-pass-{run['run_attempt']}"
+                      and item["expired"] is False]
+        if len(acceptance) != 1:
+            return None
     pairs = []
     for artifact in artifacts["artifacts"]:
         match = re.fullmatch(prefix + r"([a-f0-9]{64})-([a-f0-9]{64})", artifact["name"])
         if match and artifact["expired"] is False:
             pairs.append({"backend": "sha256:" + match[1], "frontend": "sha256:" + match[2]})
-    return pairs[0] if len(pairs) == 1 else None
+    if len(pairs) != 1:
+        return None
+    if production:
+        if not successful_production_deploy(run, read):
+            return None
+        for role, digest in pairs[0].items():
+            verify_image(role, digest, sha, run["id"], run["run_attempt"])
+    return pairs[0]
 
 
 def rollback(target, sha, observed, record):

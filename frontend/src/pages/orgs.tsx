@@ -24,6 +24,8 @@ import { useMembershipDecision, useOrgs, usePendingOrgInvitations } from "@/hook
 import { CreateOrgDialog } from "@/components/orgs/create-org-dialog";
 import { OrgAvatar } from "@/components/orgs/org-avatar";
 import { RoleBadge } from "@/components/orgs/role-badge";
+import { HandOver } from "@/components/shared/handover-dialog";
+import { HandoverHistory } from "@/components/shared/handover-history";
 import { IncomingOwnershipTransfers } from "@/components/shared/incoming-ownership-transfers";
 
 function OrgsLoading() {
@@ -199,7 +201,9 @@ export function OrgsPage() {
         </div>
       )}
 
+      <HandOver />
       <IncomingOwnershipTransfers />
+      <HandoverHistory />
       <CreateOrgDialog open={createOpen} onOpenChange={setCreateOpen} />
     </div>
   );

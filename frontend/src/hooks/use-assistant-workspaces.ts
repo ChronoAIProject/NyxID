@@ -1,0 +1,366 @@
+import { useEffect, useRef, useState } from "react";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
+import { z } from "zod";
+import { ApiError } from "@/lib/api-error";
+import { assistantHttp, assistantJson } from "@/lib/assistant/assistant-http";
+import { CmaSseDecoder } from "@/lib/assistant/cma-session-events";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
+import { parseRedirectUris } from "@/lib/oauth";
+import { useAuthStore } from "@/stores/auth-store";
+import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
+import { agent, id, memberId, page, position, itemId, workspaceId, type Action, type Agent } from "@/schemas/assistant_workspaces";
+
+const path = "/assistant/nyxagent/workspaces";
+type View = "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+export type Session = { user: string; revision: number };
+export type Board = Session & { workspace: string };
+type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
+  Record<"proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
+> };
+
+export function accountKey({ user, revision }: Session) {
+  return ["assistant-workspaces", user, revision] as const;
+}
+
+function sessionUser(session: Session) {
+  const user = useAuthStore.getState().user;
+  if (session.revision !== getAssistantIdentityRevision() || session.user !== user?.id) {
+    throw new DOMException("Session ended", "AbortError");
+  }
+  return user;
+}
+
+export function guard(session: Session) {
+  return () => {
+    if (!userHasFeature(sessionUser(session), FEATURE_FLAG.ASSISTANT_WORKSPACES)) {
+      throw new DOMException("Session ended", "AbortError");
+    }
+  };
+}
+
+function key(request: Request) {
+  return [...accountKey(request), request.workspace, request.view, request.item, request.filters];
+}
+
+async function read<T>(request: Request, schema: z.ZodType<T>, signal?: AbortSignal, cursor?: string) {
+  const params = new URLSearchParams({ view: request.view });
+  if (request.workspace) params.set("workspace", request.workspace);
+  if (request.item) params.set("item", request.item);
+  for (const [name, value] of Object.entries(request.filters ?? {})) {
+    if (value) params.set(name, value);
+  }
+  if (cursor) params.set("cursor", cursor);
+  const authorityGuard = guard(request);
+  const data = await assistantJson(`${path}?${params}`, { signal, authorityGuard, reportErrors: false });
+  authorityGuard();
+  return schema.parse(data);
+}
+
+const options = { gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
+
+// The way back is a session read, independent of workspace access and sharing flags.
+export function useShareReturn(session: Session, client_id?: string, return_to?: string) {
+  return useQuery({
+    ...options,
+    enabled: !!session.user && !!client_id && !!return_to,
+    staleTime: 0,
+    queryKey: ["workspace-share-return", session.user, session.revision, client_id, return_to],
+    queryFn: async ({ signal }) => {
+      const result = await assistantJson(`${path}/share-return`, {
+        method: "POST", body: { client_id, return_to }, signal, reportErrors: false,
+        authorityGuard: () => sessionUser(session),
+      });
+      const link = z.object({ client_name: z.string(), return_to: z.string() }).nullable().parse(result);
+      if (!link || link.return_to !== return_to || parseRedirectUris(link.return_to).uris[0] !== link.return_to) return null;
+      const url = new URL(link.return_to);
+      return { name: link.client_name, href: link.return_to, host: url.host || url.protocol };
+    },
+  });
+}
+
+type ReadOptions = { enabled?: boolean; staleTime?: number };
+
+export function useWorkspaceRead<T>(request: Request, schema: z.ZodType<T>, config?: ReadOptions) {
+  return useQuery({ ...options, ...config, queryKey: key(request), queryFn: ({ signal }) => read(request, schema, signal) });
+}
+
+export function useWorkspaceSnapshot<T extends { next_cursor?: string | null }>(
+  request: Request, schema: z.ZodType<T>, enabled = true, config?: Pick<ReadOptions, "staleTime">,
+) {
+  const query = useInfiniteQuery({
+    enabled,
+    ...options,
+    ...config,
+    queryKey: key(request),
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ signal, pageParam }) => read(request, schema, signal, pageParam),
+    getNextPageParam: (last, _pages, _current, previous) =>
+      last.next_cursor && !previous.includes(last.next_cursor) ? last.next_cursor : undefined,
+  });
+  const next = query.data?.pages.at(-1)?.next_cursor;
+  return { ...query, interrupted: !!next && !!query.data?.pageParams.includes(next) };
+}
+
+export function useWorkspacePages<T>(request: Request, row: z.ZodType<T>, { enabled, ...config }: ReadOptions = {}) {
+  const query = useWorkspaceSnapshot(request, page(row), enabled, config);
+  return { ...query, rows: query.data?.pages.flatMap((p) => p.items) ?? [] };
+}
+
+export type WorkspacePages = Pick<ReturnType<typeof useWorkspacePages>,
+  "isPending" | "isError" | "error" | "refetch" | "hasNextPage" |
+  "isFetchingNextPage" | "isFetchNextPageError" | "fetchNextPage">;
+
+// Invitation secrets stay out of query keys, mutation variables, retries
+// and cached results. Only non-secret projections may enter the list cache.
+type InvitationAction =
+  | { kind: "create_invitation"; role: string }
+  | { kind: "revoke_invitation"; invitation: string }
+  | { kind: "preview_invitation" | "accept_invitation"; invitation: string; token: string };
+
+export async function sendInvitation<T>(
+  board: Board, key: string, action: InvitationAction, schema: z.ZodType<T>, signal?: AbortSignal,
+): Promise<T> {
+  const authorityGuard = guard(board);
+  const raw = await assistantJson(path, {
+    method: "POST", body: { workspace: board.workspace, key, action },
+    authorityGuard, signal, reportErrors: false,
+  });
+  authorityGuard();
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) throw new Error("Invalid invitation response");
+  return parsed.data;
+}
+
+// Keep only a non-secret action identity here, including for invitation acceptance.
+export function useWorkspaceKey() {
+  const pending = useRef<{ payload: string; key: string } | null>(null);
+  return async <T>(payload: string, send: (key: string) => Promise<T>) => {
+    if (pending.current?.payload !== payload) pending.current = { payload, key: crypto.randomUUID() };
+    const attempt = pending.current;
+    try {
+      const result = await send(attempt.key);
+      if (pending.current === attempt) pending.current = null;
+      return result;
+    } catch (error) {
+      if (pending.current === attempt && error instanceof ApiError && error.status >= 400 && error.status < 500 &&
+          error.status !== 401 && error.status !== 408 && error.status !== 429 &&
+          !["person_required", "idempotency_in_flight", "workspace_stopped"].includes(error.errorResponse.error)) {
+        pending.current = null;
+      }
+      throw error;
+    }
+  };
+}
+
+// The creation review is local. If the grant succeeds and the role reply
+// is lost, refreshing the agent removes the review from the same request.
+function requestIdentity(action: Action) {
+  if (action.kind === "create_department" || action.kind === "edit_department")
+    return { ...action, grant: undefined };
+  if (action.kind === "settings" && action.coordinator?.action === "appoint")
+    return { ...action, coordinator: { ...action.coordinator, grant: undefined } };
+  return action;
+}
+
+type LeaveReview = { workspace: string; organization: boolean };
+
+export function useWorkspaceChange(board: Session & { workspace?: string }, leave?: LeaveReview) {
+  const client = useQueryClient();
+  const withKey = useWorkspaceKey();
+  const refresh = () => client.invalidateQueries({ queryKey: accountKey(board) });
+  return useMutation({
+    retry: false, gcTime: 0,
+    mutationFn: (action: Action) => withKey(JSON.stringify([board, requestIdentity(action)]), async key => {
+      const authorityGuard = guard(board);
+      let response: unknown;
+      try {
+        response = await assistantJson(path, {
+          method: "POST", body: { workspace: board.workspace, key, action },
+          authorityGuard, reportErrors: false,
+        });
+        authorityGuard();
+        if (action.kind === "add_computer") {
+          const added = z.object({ id: id("agt"), workspace: workspaceId }).parse(response);
+          if (board.workspace && board.workspace !== added.workspace) throw new Error("Invalid workspace");
+          return added.id;
+        }
+        if (action.kind === "recurring") {
+          z.union([z.object({ deleted: z.literal(true) }), z.object({ enabled: z.boolean(), revision: z.number().positive() })]).parse(response);
+        }
+        if (action.kind === "leave") z.object({ ok: z.literal(true) }).parse(response);
+      } catch (error) {
+        // A lost browser reply needs a read, never a second submission.
+        // The server already checked an explicitly unconfirmed outcome.
+        if (action.kind !== "leave" || !leave || (error instanceof ApiError &&
+          ((error.status >= 400 && error.status < 500 && error.status !== 408) ||
+            error.errorResponse.error === "leave_unconfirmed"))) throw error;
+        authorityGuard();
+        const member = await read({ ...board, workspace: leave.workspace, view: "identity" },
+          memberId.nullable()).catch(() => undefined);
+        // Loss of organization access can also hide a membership.
+        if (member !== null || leave.organization) throw error;
+      }
+      if (action.kind === "switch_agent") {
+        const updated = agent.parse(response);
+        const revision = updated.revision;
+        if (updated.id !== action.agent || !revision) throw new Error("Invalid switch response");
+        // A successful request may uncover another reason. Show the actual
+        // switch even if the subsequent eligibility refresh is unavailable.
+        client.setQueriesData<InfiniteData<{ items: Agent[] }>>(
+          { queryKey: [...accountKey(board), board.workspace, "agents"] },
+          data => data && ({ ...data, pages: data.pages.map(page => ({
+            ...page, items: page.items.map(row => row.id === updated.id && (row.revision ?? 0) <= revision
+              ? { ...row, revision, enabled: updated.enabled, switched_off: updated.switched_off, may_start: undefined }
+              : row),
+          })) }),
+        );
+      }
+      return action.kind === "create" ? z.object({ id: itemId }).parse(response).id
+        : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
+    }),
+    onSuccess: (_, action) => {
+      if (action.kind === "recurring" && "proposal" in action) {
+        // A consumed review is no longer readable. Refresh the board, excluding the link itself.
+        return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey.at(-1) === undefined });
+      }
+      if (action.kind === "leave") {
+        // Refresh membership only. A workspace read could enter an open workspace.
+        void client.invalidateQueries({ queryKey: [...accountKey(board), undefined, "mine"] });
+        return;
+      }
+      if (action.kind === "add_computer") {
+        if (board.workspace) void client.invalidateQueries({ queryKey: [...accountKey(board), board.workspace] });
+        return;
+      }
+      return refresh();
+    },
+    onError: (error, action) => {
+      if (action.kind === "leave") return;
+      if (error instanceof ApiError && error.status < 500 && error.status !== 429) void refresh();
+    },
+  });
+}
+
+type LiveState = "connecting" | "live" | "reconnecting" | "limited" | "refused";
+export function useWorkspaceStream({ user, revision, workspace }: Board, initial?: string | null) {
+  const client = useQueryClient();
+  const [state, setState] = useState<LiveState>("connecting");
+  const [start] = useState(initial);
+  useEffect(() => {
+    const session = { user, revision };
+    const authorityGuard = guard(session);
+    const controller = new AbortController();
+    const { signal } = controller;
+    let retry: number | undefined;
+    let refresh: number | undefined;
+    let after = start;
+    let connected = false;
+    let delay = 1000;
+    // A work event can also signal a membership change. Coalesce those
+    // directory checks separately, since each uses a service credential.
+    const directoryKey = key({ ...session, view: "mine" });
+    let directoryTimer: number | undefined;
+    const refreshDirectory = (immediate: boolean) => {
+      if (immediate) window.clearTimeout(directoryTimer);
+      else if (directoryTimer !== undefined) return;
+      const age = Date.now() - (client.getQueryState(directoryKey)?.dataUpdatedAt ?? 0);
+      directoryTimer = window.setTimeout(() => {
+        directoryTimer = undefined;
+        void client.invalidateQueries({ queryKey: directoryKey, exact: true }, { cancelRefetch: false });
+      }, immediate ? 0 : Math.max(0, 10000 - age));
+    };
+    // Coalesce bursts and finish the in-flight read before invalidating again.
+    let running = false;
+    let dirty = false;
+    const refreshBoard = () => {
+      if (running) { dirty = true; return; }
+      refresh ??= window.setTimeout(() => {
+        refresh = undefined;
+        running = true;
+        void client.invalidateQueries({ queryKey: [...accountKey(session), workspace] }).finally(() => {
+          running = false;
+          if (!signal.aborted && dirty) { dirty = false; refreshBoard(); }
+        });
+      }, 200);
+    };
+    async function connect() {
+      const params = new URLSearchParams({ workspace });
+      if (after) params.set("after", after);
+      // Limit only the handshake. An established workspace may be quiet indefinitely.
+      const attempt = new AbortController();
+      const stream = AbortSignal.any([signal, attempt.signal]);
+      const deadline = window.setTimeout(() => attempt.abort(), 15_000);
+      try {
+        const response = await assistantHttp(`${path}/events?${params}`, {
+          headers: { Accept: "text/event-stream" }, signal: stream, authorityGuard, reportErrors: false,
+        });
+        const reader = response.body?.getReader();
+        if (!reader) throw new Error();
+        const cancel = () => { void reader.cancel().catch(() => undefined); };
+        stream.addEventListener("abort", cancel, { once: true });
+        const decoder = new TextDecoder();
+        const frames = new CmaSseDecoder();
+        try {
+          while (!stream.aborted) {
+            const chunk = await reader.read();
+            if (chunk.done || stream.aborted) break;
+            authorityGuard();
+            for (const frame of frames.push(decoder.decode(chunk.value, { stream: true }))) {
+              if (frame.event === "refused") { setState("refused"); return; }
+              if (frame.event === "retry") throw new Error();
+              if (frame.event === "live") {
+                window.clearTimeout(deadline);
+                setState("live");
+                delay = 1000;
+                if (connected || !after) refreshBoard();
+                connected = true;
+                if (!after) refreshDirectory(true);
+              } else if (frame.event === "capacity") {
+                // Local waits have no position in the workspace history.
+                refreshBoard();
+              } else if (frame.event === "changed" || frame.event === "gap") {
+                after = frame.data === "none" ? undefined : position.parse(frame.data);
+                refreshDirectory(frame.event === "gap");
+                refreshBoard();
+              }
+            }
+          }
+        } finally {
+          stream.removeEventListener("abort", cancel);
+          cancel();
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+          setState("refused");
+          return;
+        }
+        if (error instanceof ApiError && error.status === 429 && error.errorResponse.error === "stream_limit") {
+          setState("limited");
+          retry = window.setTimeout(() => {
+            refreshBoard();
+            refreshDirectory(true);
+            void connect();
+          }, 30_000);
+          return;
+        }
+        if (error instanceof ApiError && error.retryAfter) delay = Math.max(delay, error.retryAfter * 1000);
+      } finally {
+        window.clearTimeout(deadline);
+      }
+      if (!signal.aborted) {
+        setState("reconnecting");
+        retry = window.setTimeout(() => void connect(), delay);
+        delay = Math.min(30000, delay * 2);
+      }
+    }
+    void connect();
+    return () => {
+      controller.abort();
+      window.clearTimeout(retry);
+      window.clearTimeout(refresh);
+      window.clearTimeout(directoryTimer);
+    };
+  }, [client, user, revision, workspace, start]);
+  return state;
+}

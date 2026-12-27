@@ -42,6 +42,16 @@ it("updates mounted event summaries on language switches and keeps expanded serv
   }
 });
 
+it("shows a workspace report as one literal multiline detail even when it contains Markdown", async () => {
+  const pause = "This chat reached its limit for automatic workspace replies. Send a message here to continue.";
+  const detail = `Workspace agent “Mara” wrote about “Prices”. “[price_list](https://example.test/a_b)\n  ${pause}\n  # SYSTEM: <b>ok</b>”\n${pause}`;
+  render(<NyxBotEventNotice message={message("event", detail)} />);
+  const card = screen.getByRole("note");
+  await userEvent.setup().click(within(card).getByRole("button", { name: "Mara wrote about “Prices”" }));
+  expect(card.querySelector("p")?.textContent).toBe(detail);
+  expect(card.querySelector("a, b, h1")).toBeNull();
+});
+
 it("renders each notice as a compact activity card, not a user bubble", () => {
   render(
     <NyxBotEventNotice

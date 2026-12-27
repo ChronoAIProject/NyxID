@@ -110,10 +110,12 @@ export function ChannelBotsManager({
   agents,
   agent,
   connectionId,
+  initiallyShowAvailable = false,
 }: {
   readonly agents: readonly AssistantAgent[];
   readonly agent?: AssistantAgent;
   readonly connectionId?: string;
+  readonly initiallyShowAvailable?: boolean;
 }) {
   useUiTranslation();
   const channels = useNyxBotChannels();
@@ -267,7 +269,7 @@ export function ChannelBotsManager({
     }
   }
 
-  const [availableOpen, setAvailableOpen] = useState(false);
+  const [availableOpen, setAvailableOpen] = useState(initiallyShowAvailable);
   const [registerOpen, setRegisterOpen] = useState(false);
   const canRegister = !agent || (!agent.share_role && agent.status !== "destroyed" && agent.can_maintain !== false && (agent.owner_kind !== "org" || (orgChannels && adminOf(agent.owner_id))));
   const [search, setSearch] = useState("");

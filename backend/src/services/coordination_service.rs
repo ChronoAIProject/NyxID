@@ -233,9 +233,14 @@ impl ClusterLeaseRuntime {
     {
         let renewal = async {
             let mut deadline = lease_deadline(token.dispatched_at, self.ttl);
-            let mut ticks = tokio::time::interval(self.renew_interval);
+            if Instant::now() >= deadline {
+                return;
+            }
+            let mut ticks = tokio::time::interval_at(
+                token.dispatched_at + self.renew_interval,
+                self.renew_interval,
+            );
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticks.tick().await;
             loop {
                 if within_lease(deadline, ticks.tick()).await.is_none() {
                     return;
@@ -389,15 +394,11 @@ impl LeaseStore {
             .collection::<CoordinationLease>(LEASE_COLLECTION_NAME)
             .update_one(
                 active_lease_filter(&token.name, &token.holder, &token.lease_id),
-                vec![doc! {
-                    "$set": {
-                        "updated_at": "$$NOW",
-                        "expires_at": date_add_now(ttl_ms),
-                    }
-                }],
+                renewal_update(ttl_ms),
             )
             .await?;
-        Ok(result.modified_count == 1)
+        // Acquisition and renewal can share the same MongoDB millisecond.
+        Ok(result.matched_count == 1)
     }
 
     pub async fn release(db: &mongodb::Database, token: &LeaseToken) -> AppResult<bool> {
@@ -449,6 +450,9 @@ impl LeaseStore {
         token: &LeaseToken,
         checkpoint: Bson,
     ) -> AppResult<bool> {
+        let now = DateTime::now();
+        #[cfg(test)]
+        let now = TEST_LEASE_WRITE_AT.try_with(|at| *at).unwrap_or(now);
         let result = db
             .collection::<CoordinationLease>(LEASE_COLLECTION_NAME)
             .update_one(
@@ -456,11 +460,12 @@ impl LeaseStore {
                 doc! { "$set": {
                     "checkpoint": checkpoint,
                     "record_kind": "checkpoint",
-                    "updated_at": bson::DateTime::now(),
+                    "updated_at": now,
                 }},
             )
             .await?;
-        Ok(result.modified_count == 1)
+        // Rewriting an identical checkpoint still confirms the live holder.
+        Ok(result.matched_count == 1)
     }
 }
 
@@ -1060,15 +1065,10 @@ impl EventDedupStore {
                     "state": event_state(EventDedupState::Claimed),
                     "$expr": { "$gt": ["$expires_at", "$$NOW"] },
                 },
-                vec![doc! {
-                    "$set": {
-                        "updated_at": "$$NOW",
-                        "expires_at": date_add_now(ttl_ms),
-                    }
-                }],
+                renewal_update(ttl_ms),
             )
             .await?;
-        Ok(result.modified_count == 1)
+        Ok(result.matched_count == 1)
     }
 
     pub async fn commit(
@@ -1129,10 +1129,29 @@ fn hash_parts(parts: &[&str]) -> String {
     hex::encode(digest.finalize())
 }
 
+// Pin only the values written by the test. Expiry predicates always use server time.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_LEASE_WRITE_AT: DateTime;
+}
+
+fn renewal_update(ttl_ms: i64) -> Vec<Document> {
+    let now = Bson::String("$$NOW".into());
+    #[cfg(test)]
+    let now = TEST_LEASE_WRITE_AT
+        .try_with(|at| Bson::DateTime(*at))
+        .unwrap_or(now);
+    vec![doc! {"$set": {"updated_at": &now, "expires_at": date_add(&now, ttl_ms)}}]
+}
+
 fn date_add_now(amount_ms: i64) -> Document {
+    date_add(&Bson::String("$$NOW".into()), amount_ms)
+}
+
+fn date_add(start: &Bson, amount_ms: i64) -> Document {
     doc! {
         "$dateAdd": {
-            "startDate": "$$NOW",
+            "startDate": start,
             "unit": "millisecond",
             "amount": amount_ms,
         }
@@ -1426,15 +1445,32 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn acquisition_delay_counts_even_before_the_first_renewal_tick() {
+    async fn expired_acquisition_never_enters_work() {
         let (runtime, token) = lease();
-        advance(runtime.ttl - Duration::from_secs(1)).await;
+        advance(runtime.ttl + Duration::from_secs(1) + Duration::from_micros(500)).await;
+        let mut entries = 0;
         let result = runtime
-            .run_with_renewal(&token, tokio::time::sleep(Duration::from_secs(1)), || {
+            .run_with_renewal(&token, async { entries += 1 }, || {
                 std::future::ready(Ok(true))
             })
             .await;
         assert_eq!(result, None);
+        assert_eq!(entries, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_acquisition_renews_on_the_dispatch_schedule() {
+        let (runtime, token) = lease();
+        advance(runtime.ttl - Duration::from_secs(1)).await;
+        let mut renewals = 0;
+        let result = runtime
+            .run_with_renewal(&token, std::future::pending::<()>(), || {
+                renewals += 1;
+                std::future::ready(Ok(false))
+            })
+            .await;
+        assert_eq!(result, None);
+        assert_eq!(renewals, 1);
         assert!(token.dispatched_at.elapsed() < runtime.ttl);
     }
 

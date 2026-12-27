@@ -176,8 +176,11 @@ Each platform component has independent allowance -> grant -> wallet funding,
 settlement, ledger reference and Lago event. The primary transaction identity remains
 unchanged; additional rows append `:component:{metric_code}`. A durable primary-row
 `pending_platform_usage` snapshot lets reconciliation finish partially materialized
-component settlements. Repeated opens/settlements reuse the same identities. Estimates
-use an opt-in bound on ordinary POST text-generation gateway, token-capturing or
+component settlements. The `pending_platform_usage_recovery` partial index on
+`usage_meter.pending_platform_usage` matches the recovery query's BSON object
+predicate. Missing and null snapshots have no entry. Materialization unsets the
+snapshot, removing its entry. Repeated opens/settlements reuse the same identities.
+Estimates use an opt-in bound on ordinary POST text-generation gateway, token-capturing or
 token-resale proxy (including pool gateway ingress), and NyxAgent egress routes:
 chat completions, completions, Responses (including compact), Messages and Gemini
 generate/streamGenerateContent. Input is request bytes / 4 rounded up (minimum one
@@ -608,7 +611,12 @@ erasure fence, `BILLING_ENABLED`, provider configuration, personal billing rollo
 and exact-accounting cutover. Organizations and service accounts are not automatic
 targets. Disabled-rollout rows leave the active due queue; provider coordination
 checkpoints remain intact. Discovery/login re-enrolls later enablement, and
-disabled logins skip enqueue transactions. Discovery skips already queued owners.
+disabled logins skip enqueue transactions. Discovery reads existing wallet and
+setup owner keys by page and checks personal rollout and erasure candidates
+only for owners missing both. Each selected person is checked again before
+enqueue. The checkpoint follows the source page, including skipped owners.
+If candidate selection fails, the worker checks every owner individually,
+records individual failures and advances normally. Due setups still run.
 Eligible failures retain safe categories and retry with exponential delay from 5 to 300 seconds. No arbitrary retry cutoff
 can discard an uncertain provider effect. Lease loss/drain stops at owner boundaries;
 the current ensure protocol keeps its financial lease and checkpoint safeguards.

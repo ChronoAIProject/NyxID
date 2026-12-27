@@ -65,6 +65,7 @@ async fn reapprove(f: &Fixture) -> PlatformSetup {
     )
     .await
     .unwrap()
+    .0
 }
 
 async fn approve_observed(f: &Fixture) {
@@ -642,6 +643,7 @@ async fn second_setup(f: &Fixture) -> PlatformSetup {
     )
     .await
     .unwrap()
+    .0
 }
 
 #[tokio::test]

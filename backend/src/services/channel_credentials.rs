@@ -231,6 +231,21 @@ pub(crate) async fn audit_failure(
     code: &'static str,
     cause: &str,
 ) {
+    let (recommendation, data) = failure_details(db, bot, code, cause).await;
+    if let Err(error) =
+        super::audit_service::log_system_event(db.clone(), "channel_bot_failed", Some(data)).await
+    {
+        tracing::warn!(%error, bot_id = %bot.id, "channel bot failure audit failed");
+    }
+    super::channel_bot_health::notify_failure(db, bot, &recommendation);
+}
+
+pub(super) async fn failure_details(
+    db: &mongodb::Database,
+    bot: &ChannelBot,
+    code: &'static str,
+    cause: &str,
+) -> (super::channel_bot_health::Recommendation, serde_json::Value) {
     let mut failed = bot.clone();
     failed.status = "failed".into();
     failed.diagnostics.failure_reason = Some(code.into());
@@ -240,13 +255,11 @@ pub(crate) async fn audit_failure(
     let recommendation = super::channel_bot_health::recommend(
         &super::channel_bot_health::HealthFacts::for_bot(&failed, chrono::Utc::now(), gateway),
     );
-    if let Err(error) = super::audit_service::log_system_event(db.clone(), "channel_bot_failed", Some(serde_json::json!({
+    let data = serde_json::json!({
         "bot_id": bot.id, "owner_user_id": bot.user_id, "platform": bot.platform, "cause": cause,
         "failure_reason": code, "recommended_action": recommendation.action,
-    }))).await {
-        tracing::warn!(%error, bot_id = %bot.id, "channel bot failure audit failed");
-    }
-    super::channel_bot_health::notify_failure(db, bot, &recommendation);
+    });
+    (recommendation, data)
 }
 
 pub struct ConnectionStart {

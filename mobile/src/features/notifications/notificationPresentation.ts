@@ -1,5 +1,6 @@
 import { translateApp } from "../../i18n/appTranslation";
 import { formatRelativeTimeFromMs } from "../../lib/time";
+import { notificationRunTarget } from "../../lib/notifications/notificationDestination";
 import {
   isNotificationKind,
   type AssistantNotification,
@@ -161,6 +162,7 @@ export type NotificationTarget =
   /** The agent's details page, where its Connected channels are listed. */
   | { kind: "agent"; agentId: string }
   | { kind: "automation"; triggerId: string }
+  | { kind: "automationRun"; triggerId: string; runId: string }
   | { kind: "automations"; agentId?: string }
   | { kind: "none" };
 
@@ -268,17 +270,26 @@ export function notificationRefsTarget(
 }
 
 /**
- * Where a tap goes. The server's canonical link decides first, so a row
+ * An automation run takes precedence over its thread. Otherwise the server's
+ * canonical link decides first, so a row
  * whose references name nothing the app can open (an organization bot's
  * public transcript, keyed by a hidden thread) still lands on its exact
  * page. The references remain the fallback for links the app cannot read
  * and refine a generic automations link to the run's own trigger.
  */
 export function notificationTarget(
-  item: Pick<AssistantNotification, "source"> & { url?: string | null },
+  item: Pick<AssistantNotification, "source"> & {
+    kind?: NotificationKind;
+    url?: string | null;
+  },
   frontendUrls: string | readonly string[] = [],
 ): NotificationTarget {
-  const refs = notificationRefsTarget(item.source);
+  const { source, kind } = item;
+  if (source.type === "trigger") {
+    const run = notificationRunTarget(kind, source.trigger_id ?? source.id, source.run_id);
+    if (run) return run;
+  }
+  const refs = notificationRefsTarget(source);
   const link = notificationLinkTarget(item.url, frontendUrls);
   if (!link || link.kind === "none") return refs;
   if (link.kind === "automations" && refs.kind === "automation") return refs;

@@ -27,12 +27,18 @@ export const orgsQueryKeys = {
 // Queries
 // ─────────────────────────────────────────────────────────────────────────────
 
+export interface PersonalItem {
+  readonly kind: "specialist" | "automation";
+  readonly id: string;
+  readonly name: string;
+}
+
 export function useRemovalImpact(orgId: string, memberId?: string) {
   return useQuery({
     queryKey: [...orgsQueryKeys.detail(orgId), "removal-impact", memberId],
     enabled: Boolean(memberId),
     queryFn: () =>
-      api.get<{ bots: string[]; connections: string[] }>(
+      api.get<{ bots: string[]; connections: string[]; personal?: PersonalItem[]; personal_truncated?: boolean }>(
         `/orgs/${orgId}/members/${memberId}/removal-impact`,
       ),
     retry: false,

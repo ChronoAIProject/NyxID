@@ -83,6 +83,13 @@ pub fn no_auth_platform_service(service: &DownstreamService) -> bool {
     service.auth_method == "none" && service.provider_config_id.is_none()
 }
 
+/// Only ordinary AI services take the no-auth path during provisioning.
+/// Tools keep their own platform credential rules.
+pub(super) fn no_auth_platform_ai_service(service: &DownstreamService) -> bool {
+    service.offering_kind == crate::models::downstream_service::OfferingKind::AiService
+        && no_auth_platform_service(service)
+}
+
 /// The exact fields needed for metadata-only platform ACL checks. Listings can
 /// project these fields without loading unrelated catalog configuration.
 #[derive(serde::Deserialize)]
@@ -437,9 +444,8 @@ fn available_view_with_grants(
     })
 }
 
-/// Automatic connections have narrower ownership rules than explicit bindings:
-/// public keys belong to active people; restricted keys require a direct owner
-/// grant. Keep this separate from the execution ACL used by explicit org rows.
+/// Stored keys require direct grants for restricted automatic connections.
+/// No-auth AI services use the execution ACL for personal connections only.
 pub fn auto_provisionable_with_grants(
     service: &DownstreamService,
     provider: Option<&ProviderConfig>,
@@ -449,14 +455,19 @@ pub fn auto_provisionable_with_grants(
     let Some(config) = &service.platform_key else {
         return false;
     };
-    grants.active_owner_ids.contains(owner_id)
-        && match config.audience {
-            PlatformKeyAudience::Public => !grants.org_owner_ids.contains(owner_id),
-            PlatformKeyAudience::Restricted => {
-                config.allowed_owner_ids.iter().any(|id| id == owner_id)
-            }
-        }
-        && available_with_grants(service, provider, owner_id, grants)
+    if !grants.active_owner_ids.contains(owner_id) {
+        return false;
+    }
+    if no_auth_platform_ai_service(service) {
+        return !grants.org_owner_ids.contains(owner_id)
+            && !super::retired_service_service::is_retired(service)
+            && no_auth_available_with_grants(service, owner_id, grants);
+    }
+    let granted = match config.audience {
+        PlatformKeyAudience::Public => !grants.org_owner_ids.contains(owner_id),
+        PlatformKeyAudience::Restricted => config.allowed_owner_ids.iter().any(|id| id == owner_id),
+    };
+    granted && available_with_grants(service, provider, owner_id, grants)
 }
 
 pub async fn require(

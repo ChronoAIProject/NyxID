@@ -1011,6 +1011,14 @@ pub(crate) fn legacy_refusal(row: &ApprovalRequest) -> AppResult<()> {
     }
 }
 
+fn review_header<'a>(name: &str, value: &'a str) -> &'a str {
+    if name.eq_ignore_ascii_case("idempotency-key") || secret_key(name) {
+        "[redacted]"
+    } else {
+        value
+    }
+}
+
 fn secret_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace('-', "_");
     [
@@ -1088,7 +1096,7 @@ async fn review(
     let mut body =
         serde_json::from_slice::<serde_json::Value>(effect.body).unwrap_or(serde_json::Value::Null);
     redact(&mut body);
-    let inputs=serde_json::to_string(&json!({"query":query,"body":body,"headers":effect.headers.iter().map(|(k,v)|(k,if secret_key(k){"[redacted]"}else{v.as_str()})).collect::<std::collections::BTreeMap<_,_>>()})).map_err(encoding)?;
+    let inputs=serde_json::to_string(&json!({"query":query,"body":body,"headers":effect.headers.iter().map(|(k,v)|(k,review_header(k,v))).collect::<std::collections::BTreeMap<_,_>>()})).map_err(encoding)?;
     let destination = effect
         .target
         .target_id

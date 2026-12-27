@@ -45,6 +45,12 @@ fn all_track_and_vendor_dispatch_paths_are_reviewed() {
     let expected: Inventory = [
         // Startup-only validated destination construction; performs no I/O.
         ("config.rs", "parse_inner", 1),
+        // Loopback receiver for the real pageview route and both consent gates.
+        (
+            "handlers/analytics_route_tests.rs",
+            "pageview_relay_delivers_only_current_cookie_offer_with_device_permission",
+            1,
+        ),
         // Local test capture exercises successful provider exchange through
         // live account/device consent and verifies pre-auth dispatch denial.
         (

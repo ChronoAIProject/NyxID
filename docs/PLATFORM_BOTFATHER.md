@@ -290,7 +290,15 @@ Groups, bots/self, edits and forwarded controls cannot establish personal proof.
 Slack human uploads and control-shaped Discord question arguments receive fixed
 supported-input help and admit no model, FAQ queue or personal media work.
 
-Native delivery retains main's short receipt-bound deadline and encrypted reply
+For native entry webhooks, the same majority transaction commits the
+configuration- and credential-fenced receipt, any encrypted reply handle and
+metadata under the receipt ID. Admission precedes the HTTP answer. Only the
+worker with a new receipt and metadata may start a direct or gateway
+handoff. Existing message metadata prevents redispatch even after the
+short-lived receipt expires. Health reports aged unconfirmed handoffs.
+See [webhook admission](CHANNEL_BOT_RELAY.md#inbound-platform---agent).
+
+Native delivery retains its short receipt-bound deadline and encrypted reply
 handles. A result that outlives that authority is refused for the chat and remains
 available in its saved NyxID thread; it cannot adopt a later credential or newer
 receipt. Inspect the actual runtime and delivery state when recovering a failure.
@@ -321,6 +329,19 @@ actual usage. Before-forward holds are refundable. An independent database-only 
 consume bounded reply admission and do not dispatch another model call.
 
 ## Expiry, revocation and recovery
+
+In Studio → Bot Setups, an open setup offers **Pause setup** or, while paused,
+**Resume setup**. `POST /api/v1/onboarding/setups/{id}/resume` takes the saved
+`revision` and returns a paused setup to `collecting`. It keeps the answers,
+limits and planned resources. Approval, customer testing and activation are
+still required before serving customers. Cancelled and expired setups stay closed.
+
+Pause, resume and cancellation compare the owner, revision and stored state
+atomically. Repeating a request that has already reached its target returns
+the current setup without a revision, audit or side effect. A stale request
+cannot change a different state. While awaiting approval, preparing the same
+resource plan or publishing the same facts also leaves the revision unchanged.
+Replaying the same approval digest and revision records no additional audit.
 
 Draft expiry ends draft authority; TTL deletion cannot restore personal routing.
 Edits, pause/cancel, unlink/replacement and profile changes invalidate prior

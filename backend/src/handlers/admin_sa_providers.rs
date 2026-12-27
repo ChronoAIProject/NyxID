@@ -14,7 +14,7 @@ use crate::services::{
     service_account_connection_audit::{self, Event},
     service_account_service, unified_key_service, user_token_service,
 };
-use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
+use crate::telemetry::{TelemetryContext, TelemetryEvent};
 
 // --- Request types ---
 
@@ -232,8 +232,8 @@ pub async fn disconnect_sa_provider(
     )
     .await?;
     for event in &result.deleted_services {
-        emit_event(
-            state.telemetry.as_deref(),
+        crate::telemetry::observe_and_emit(
+            &state,
             &auth_user.user_id.to_string(),
             auth_user.api_key_id.as_deref(),
             &tele,

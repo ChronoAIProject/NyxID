@@ -20,12 +20,13 @@ pub struct ResolvedBillingOwner {
     pub pays: PaysFrom,
 }
 
-/// Only a live server-verified organization channel guest selects OrgWallet
+/// A verified organization guest or workspace execution selects OrgWallet
 /// for platform credentials. Ordinary execution keeps the billing principal
 /// and Personal classification, including for organization-owned API keys.
 #[derive(Clone, Copy)]
-pub enum ExecutionLane<'a> {
+pub(crate) enum ExecutionLane<'a> {
     Ordinary,
+    OrgWorkspace(&'a crate::services::guild::organization::Payer),
     OrgChannelGuest(&'a crate::services::org_channel_service::GuestPayer),
 }
 
@@ -44,6 +45,16 @@ impl BillingOwnerResolver {
         credential_class: CredentialClass,
         access: Option<&crate::services::org_agent_service::RequestAccess>,
     ) -> AppResult<ResolvedBillingOwner> {
+        if let Some(work) = access.and_then(|a| a.workspace()) {
+            return self
+                .resolve_for_execution(
+                    principal,
+                    resource_owner,
+                    credential_class,
+                    ExecutionLane::OrgWorkspace(&work.payer),
+                )
+                .await;
+        }
         if let Some(shared) = access.and_then(|a| a.shared()) {
             if shared.actor() != principal
                 || (resource_owner != shared.owner() && resource_owner != principal)
@@ -112,13 +123,23 @@ impl BillingOwnerResolver {
         .await
     }
 
-    pub async fn resolve_for_execution(
+    pub(crate) async fn resolve_for_execution(
         &self,
         billing_principal_user_id: &str,
         resource_owner_id: &str,
         credential_class: CredentialClass,
         lane: ExecutionLane<'_>,
     ) -> AppResult<ResolvedBillingOwner> {
+        if let ExecutionLane::OrgWorkspace(payer) = lane {
+            Box::pin(payer.validate(&self.db, billing_principal_user_id, resource_owner_id))
+                .await?;
+            return Ok(ResolvedBillingOwner {
+                owner_id: payer.owner().into(),
+                pays: PaysFrom::OrgWallet {
+                    org_id: payer.owner().into(),
+                },
+            });
+        }
         if let ExecutionLane::OrgChannelGuest(guest) = lane {
             if billing_principal_user_id != guest.org_id() || resource_owner_id != guest.org_id() {
                 return Err(AppError::Forbidden(

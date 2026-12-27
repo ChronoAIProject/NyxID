@@ -260,7 +260,9 @@ impl Gateway {
         conversation_id: Option<&str>,
         spec: &nyxid_machine::gateway::Environment,
     ) -> Result<BTreeMap<String, String>> {
-        let token = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+        let mut entropy = Zeroizing::new([0u8; 32]);
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, entropy.as_mut());
+        let token = Zeroizing::new(hex::encode(entropy.as_slice()));
         self.jobs
             .upgrade()
             .context("machine stopped")?

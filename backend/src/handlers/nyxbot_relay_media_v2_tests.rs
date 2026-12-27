@@ -1109,6 +1109,7 @@ async fn whatsapp_relay_delivered_reply_releases_chat_for_next_text() {
 }
 
 async fn whatsapp_relay_turns() {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     let (mut state, calls, upstream) = setup("wa_relay_turns").await;

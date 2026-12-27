@@ -22,40 +22,69 @@ fn state_name(state: WriteState) -> &'static str {
     }
 }
 
-fn conflict(row: &LarkBaseWrite) -> AppError {
+#[derive(Clone)]
+pub(super) struct Reservations {
+    pub(super) keys: Vec<String>,
+    pub(super) images_only: bool,
+}
+
+impl Reservations {
+    fn noun(&self) -> &'static str {
+        if self.images_only {
+            "photo"
+        } else {
+            "attachment"
+        }
+    }
+
+    fn subject(&self) -> &'static str {
+        if self.images_only {
+            "Photo"
+        } else {
+            "Attachment"
+        }
+    }
+}
+
+fn conflict(row: &LarkBaseWrite, batch: &Reservations) -> AppError {
     diagnostic::failure(Failure::Ledger(row.state), None, None);
     if matches!(row.state, WriteState::Dispatching | WriteState::Uncertain) {
         diagnostic::outcome(diagnostic::Outcome::Uncertain);
     }
     match row.state {
         WriteState::Succeeded => AppError::Conflict(format!(
-            "Photo already belongs to record {}; use bitable_record_update to change its fields",
+            "{} already belongs to record {}; use bitable_record_update to change its fields",
+            batch.subject(),
             row.record_id.as_deref().unwrap_or("unknown")
         )),
         WriteState::Uploading | WriteState::Dispatching if row.deadline_at > Utc::now() => {
-            AppError::Conflict("A Base write for this photo is in progress; try again shortly".into())
+            AppError::Conflict(format!(
+                "A Base write for this {} is in progress; try again shortly",
+                batch.noun()
+            ))
         }
         WriteState::Uncertain | WriteState::Dispatching => AppError::Conflict(
-            "Base write outcome unknown; check the Base; NyxID will not create it again".into()
+            "Base write outcome unknown; check the Base; NyxID will not create it again".into(),
         ),
-        WriteState::Uploading => AppError::Conflict(
-            "A previous Base upload for this photo expired or its authority changed; try again shortly".into()
-        ),
-        WriteState::FailedPreDispatch | WriteState::FailedDefinite => AppError::Internal(
-            "Inactive Base write reached the reservation conflict path".into()
-        ),
+        WriteState::Uploading => AppError::Conflict(format!(
+            "A previous Base upload for this {} expired or its authority changed; try again shortly",
+            batch.noun()
+        )),
+        WriteState::FailedPreDispatch | WriteState::FailedDefinite => {
+            AppError::Internal("Inactive Base write reached the reservation conflict path".into())
+        }
     }
 }
 
 pub(super) async fn claim(
     db: &Database,
     proposed: &LarkBaseWrite,
-    photos: &[String],
+    batch: &Reservations,
 ) -> AppResult<Claim> {
     let mut session = db.client().start_session().await?;
     let db = db.clone();
     let proposed = proposed.clone();
-    let photos = photos.to_vec();
+    let batch = batch.clone();
     session.start_transaction().and_run2(async move |session| {
         let result: AppResult<Claim> = async {
             crate::services::erasure_admission::fence_in_session(&db, &proposed.user_id, session).await?;
@@ -65,8 +94,8 @@ pub(super) async fn claim(
             if let Some(row) = &existing {
                 let same_authority = row.principal == proposed.principal && row.contract_digests == proposed.contract_digests;
                 if row.state == WriteState::Succeeded {
-                    if row.logical_request_sha256 != proposed.logical_request_sha256 { return Err(conflict(row)); }
-                    return Ok(Claim::Replay(row.record_id.clone().ok_or_else(|| conflict(row))?));
+                    if row.logical_request_sha256 != proposed.logical_request_sha256 { return Err(conflict(row, &batch)); }
+                    return Ok(Claim::Replay(row.record_id.clone().ok_or_else(|| conflict(row, &batch))?));
                 }
                 if row.state == WriteState::Dispatching && row.deadline_at <= Utc::now() {
                     terminal_in_session(&db, session, row, WriteState::Uncertain, "deadline", None).await?;
@@ -75,7 +104,7 @@ pub(super) async fn claim(
                 }
                 if !(matches!(row.state, WriteState::FailedPreDispatch | WriteState::FailedDefinite)
                     || row.state == WriteState::Uploading && row.deadline_at <= Utc::now() && same_authority) {
-                    return Err(conflict(row));
+                    return Err(conflict(row, &batch));
                 }
                 next.id = row.id.clone();
                 next.created_at = row.created_at;
@@ -84,12 +113,12 @@ pub(super) async fn claim(
             // Check holders before inserting/replacing the incoming write. A
             // stale dispatching holder must commit its uncertainty while the
             // incoming call is refused, without activating a partial attempt.
-            for key in &photos {
+            for key in &batch.keys {
                 let reservations = db.collection::<LarkBaseWritePhoto>(PHOTOS);
                 if let Some(photo) = reservations.find_one(doc! {"photo_key":key}).session(&mut *session).await?
                     && photo.write_id != next.id {
                     let holder = calls.find_one(doc! {"_id":&photo.write_id}).session(&mut *session).await?
-                        .ok_or_else(|| AppError::Conflict("Photo is reserved by another Base write".into()))?;
+                        .ok_or_else(|| AppError::Conflict(format!("{} is reserved by another Base write", batch.subject())))?;
                     if holder.state == WriteState::Dispatching && holder.deadline_at <= Utc::now() {
                         if !terminal_in_session(&db, session, &holder, WriteState::Uncertain, "deadline", None).await? {
                             return Err(AppError::Conflict("Base write attempt changed; try again shortly".into()));
@@ -100,7 +129,7 @@ pub(super) async fn claim(
                         reservations.delete_one(doc! {"_id":&photo.id,"write_id":&photo.write_id,"attempt":&photo.attempt})
                             .session(&mut *session).await?;
                     } else {
-                        return Err(conflict(&holder));
+                        return Err(conflict(&holder, &batch));
                     }
                 }
             }
@@ -111,11 +140,11 @@ pub(super) async fn claim(
             } else {
                 calls.insert_one(&next).session(&mut *session).await?;
             }
-            for key in &photos {
+            for key in &batch.keys {
                 let reservations = db.collection::<LarkBaseWritePhoto>(PHOTOS);
                 if let Some(photo) = reservations.find_one(doc! {"photo_key":key}).session(&mut *session).await? {
                     if photo.write_id != next.id {
-                        return Err(AppError::Conflict("Base write photo reservation changed; try again shortly".into()));
+                        return Err(AppError::Conflict(format!("Base write {} reservation changed; try again shortly", batch.noun())));
                     }
                     reservations.update_one(doc! {"_id":&photo.id,"write_id":&next.id,"attempt":&photo.attempt},
                         doc! {"$set":{"attempt":&next.attempt,"expires_at":bson::Bson::Null}}).session(&mut *session).await?;
@@ -172,23 +201,23 @@ pub(super) async fn save_file(
 pub(super) async fn barrier(
     db: &Database,
     row: &LarkBaseWrite,
-    photos: &[String],
+    batch: &Reservations,
     body_digest: &str,
 ) -> AppResult<()> {
     let mut session = db.client().start_session().await?;
     let db = db.clone();
     let row = row.clone();
-    let photos = photos.to_vec();
+    let batch = batch.clone();
     let body_digest = body_digest.to_owned();
     session.start_transaction().and_run2(async move |session| {
         let result: AppResult<()> = async {
             // Writing every reservation couples the parent barrier to any
             // concurrent release/reacquire transaction (Astra r5 #1).
-            for key in &photos {
+            for key in &batch.keys {
                 if db.collection::<LarkBaseWritePhoto>(PHOTOS).update_one(doc! {
                     "photo_key":key,"write_id":&row.id,"attempt":&row.attempt
                 },doc! {"$set":{"attempt":&row.attempt}}).session(&mut *session).await?.matched_count != 1 {
-                    return Err(AppError::Conflict("Base write photo reservation changed".into()));
+                    return Err(AppError::Conflict(format!("Base write {} reservation changed", batch.noun())));
                 }
             }
             if db.collection::<LarkBaseWrite>(COLLECTION).update_one(doc! {

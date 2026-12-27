@@ -78,6 +78,7 @@ fn scan(stream: TokenStream, file: &str, function: &str, found: &mut Inventory) 
             | "spawn_on"
             | "spawn_local_on"
             | "on_upgrade"
+            | "spawn_recurring"
             | "spawn_worker"
             | "spawn_cleanup"
             | "spawn_joined"
@@ -437,6 +438,20 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Subscription (b): dedicated remote observer, durable cursor; existing Reconnect action resumes without executing work.",
     ),
     (
+        "handlers/assistant_workspaces.rs",
+        "events",
+        "sse",
+        1,
+        "Subscription (b). The browser resumes from its last cursor and rereads the snapshot on gaps. The shutdown middleware closes the observer.",
+    ),
+    (
+        "services/assistant_workspaces/stream.rs",
+        "start",
+        "tokio::spawn",
+        1,
+        "The subscription guard spans the upstream observer. Dropping the HTTP body or stopping intake cancels it, including idle reads and renewals. It owns no durable work.",
+    ),
+    (
         "handlers/assistant_direct.rs",
         "attach_in_flight_permit",
         "body_stream",
@@ -726,6 +741,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
+        "services::assistant_workspaces::setup::spawn",
+        1,
+        "Recovery sweep for workspace setup jobs enters the shutdown runtime. Drain stops new claims, finishes the current step and releases the job. An expired lease lets another replica continue.",
+    ),
+    (
+        "main.rs",
+        "server_run",
         "services::billing::account_reconciliation::spawn",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
@@ -757,6 +779,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "services::billing::usage_rollup::spawn_worker",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",
+    ),
+    (
+        "main.rs",
+        "server_run",
+        "services::guild::spawn",
+        1,
+        "The shutdown runtime tracks Guild listeners, registration and work leases. Drain stops new claims, settles or releases held work and preserves durable retries.",
     ),
     (
         "main.rs",
@@ -820,6 +849,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "body_stream",
         1,
         "Work (a): bounded result/transfer body; middleware retains work through EOF/Drop.",
+    ),
+    (
+        "services/assistant_stream_replay.rs",
+        "retain_stream",
+        "tokio::spawn",
+        1,
+        "In-memory replay window fed by the turn's event broadcast; ends when the broadcast closes, on turn.completed or when the byte budget is exhausted. No database I/O, external effect or durable execution ownership.",
     ),
     (
         "services/assistant_tool_files.rs",
@@ -918,6 +954,27 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::task::spawn_blocking",
         1,
         "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",
+    ),
+    (
+        "services/guild/sync.rs",
+        "spawn",
+        "super::worker::spawn",
+        1,
+        "The shutdown runtime joins both the change listener and the lease dispatcher. The dispatcher stops intake before draining its in-flight workers.",
+    ),
+    (
+        "services/guild/worker.rs",
+        "spawn",
+        "super::asks::spawn",
+        1,
+        "The shutdown runtime joins the answer dispatcher. It stops intake, returns a job it has just taken and drains its running answers.",
+    ),
+    (
+        "services/guild/worker.rs",
+        "spawn",
+        "super::credit::spawn",
+        1,
+        "The shutdown runtime stops and joins the funding change listener. Durable waiters keep their backstop deadline.",
     ),
     (
         "services/hmac_lifecycle_service.rs",
@@ -1062,7 +1119,7 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "services/skill_template_catalog_service/reconcile.rs",
         "spawn_worker",
-        "method::spawn_worker",
+        "method::spawn_recurring",
         1,
         "runtime is shutdown::process(); each tick retains Work through leased reconciliation and stops taking work during drain.",
     ),

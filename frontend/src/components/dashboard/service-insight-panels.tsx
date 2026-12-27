@@ -133,10 +133,12 @@ const shortDay = (day: string) =>
 
 /** Where charged credits came from, in the order NyxID spends them. */
 function fundingParts(source: {
+  readonly fundingPending: boolean;
   readonly allowance: string;
   readonly grant: string;
   readonly wallet: string;
 }) {
+  if (source.fundingPending) return [];
   return (
     [
       ["Free allowance", source.allowance],

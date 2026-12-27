@@ -290,6 +290,11 @@ pub async fn publish(
     Ok(card)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_BATCH_TIMEOUT: std::time::Duration;
+}
+
 impl BillingService {
     /// Immutable codes make retries safe and retain historical provider charges.
     /// Admission still verifies the effective subscription, never just this marker.
@@ -314,11 +319,12 @@ impl BillingService {
         }
         // Bound the complete batch below its lease. A crash leaves pending/failed
         // versions available after expiry; no new price is invented on recovery.
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            self.sync_sandbox_rate_batch(lago),
-        )
-        .await;
+        let timeout = std::time::Duration::from_secs(60);
+        #[cfg(test)]
+        let timeout = TEST_BATCH_TIMEOUT
+            .try_with(|limit| *limit)
+            .unwrap_or(timeout);
+        let result = tokio::time::timeout(timeout, self.sync_sandbox_rate_batch(lago)).await;
         if result.is_ok() {
             self.db
                 .collection::<Document>(COLLECTION_NAME)
@@ -330,7 +336,7 @@ impl BillingService {
         } else {
             tracing::warn!(
                 plan_code = %self.config.lago_plan_code,
-                timeout_secs = 60,
+                timeout_secs = timeout.as_secs(),
                 "CMA rate synchronization timed out; retaining lease and pending versions for retry"
             );
         }

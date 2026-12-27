@@ -59,7 +59,7 @@ Request restricted access, including the preferences in the CLI command:
 
 ```sh
 nyxid login --agent-key --no-wait --output json --profile mail-agent \
-  --base-url https://nyx-api.chrono-ai.fun \
+  --base-url https://api.nyxid.ai \
   --key-source new --key-name "Mail assistant" \
   --scopes read,proxy \
   --service-permission 'api-google-gmail::https://www.googleapis.com/auth/gmail.readonly' \

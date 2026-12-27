@@ -1,0 +1,148 @@
+name: Build and push a native platform image
+description: Publish one platform by digest for the production and public matrices
+inputs:
+  component:
+    description: Image component
+    required: true
+  platform:
+    description: Native Linux platform
+    required: true
+  file:
+    description: Component Dockerfile
+    required: true
+  build-args:
+    description: Additional Docker build arguments
+    required: true
+  crash-artifacts-sentry:
+    description: Optional upload credentials for the amd64 frontend
+    default: ''
+outputs:
+  image:
+    description: GHCR image repository
+    value: ${{ steps.repo.outputs.image }}
+  digest:
+    description: Platform manifest digest
+    value: ${{ steps.published.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    - name: Compute lowercase image repo
+      id: repo
+      shell: bash
+      run: |
+        owner="${GITHUB_REPOSITORY_OWNER,,}"
+        platform="${{ inputs.platform }}"
+        echo "platform_pair=${platform//\//-}" >> "$GITHUB_OUTPUT"
+        echo "image=ghcr.io/${owner}/nyxid/${{ inputs.component }}" >> "$GITHUB_OUTPUT"
+
+    - name: Ensure Ubuntu archive DNS
+      shell: bash
+      run: bash "$GITHUB_WORKSPACE/.github/scripts/ensure-ubuntu-archive-dns.sh"
+
+    - name: Use anonymous Docker Hub pulls
+      shell: bash
+      run: docker logout || true
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+    - name: Log in to GitHub Container Registry
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    # Labels only -- release tags are applied by merge on the manifest list.
+    - name: Extract metadata (labels)
+      id: meta
+      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+      with:
+        images: ${{ steps.repo.outputs.image }}
+        labels: |
+          org.opencontainers.image.title=nyxid-${{ inputs.component }}
+          org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          org.opencontainers.image.licenses=Apache-2.0
+
+    - name: Compute short git hash
+      id: git
+      shell: bash
+      run: echo "hash=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+    - name: Verify dev server for an identical rollup tree
+      id: dev
+      if: >-
+        github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        inputs.component == 'backend' && inputs.platform == 'linux/amd64'
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: python3 .github/scripts/promote_backend.py
+
+    - name: Package verified server with main release identity
+      id: promote
+      if: steps.dev.outcome == 'success' && steps.dev.outputs.verified == 'true'
+      continue-on-error: true
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+      with:
+        context: .
+        file: ${{ runner.temp }}/Dockerfile.backend
+        platforms: ${{ inputs.platform }}
+        labels: ${{ steps.meta.outputs.labels }}
+        build-args: |
+          NYXID_GIT_HASH=${{ steps.git.outputs.hash }}
+          ${{ inputs.build-args }}
+        outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+        cache-from: type=registry,ref=${{ steps.repo.outputs.image }}:buildcache-${{ steps.repo.outputs.platform_pair }}
+        provenance: false
+
+    - name: Validate repackaged digest
+      id: repackaged
+      if: steps.promote.outcome == 'success'
+      env:
+        DIGEST: ${{ steps.promote.outputs.digest }}
+      shell: bash
+      run: |
+        if [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Build and push by digest
+      id: build
+      if: steps.repackaged.outputs.digest == ''
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+      env:
+        CRASH_ARTIFACTS_SENTRY: ${{ inputs.crash-artifacts-sentry }}
+      with:
+        context: .
+        file: ${{ inputs.file }}
+        platforms: ${{ inputs.platform }}
+        labels: ${{ steps.meta.outputs.labels }}
+        secret-envs: ${{ inputs.crash-artifacts-sentry != '' && 'crash_artifacts_sentry=CRASH_ARTIFACTS_SENTRY' || '' }}
+        # Build-args: git hash for backend/node-agent surface tagging
+        # (stamped on /health). Telemetry config is fetched at runtime
+        # from the backend's /api/v1/public/config endpoint, so no
+        # build-args for telemetry are needed here.
+        build-args: |
+          NYXID_GIT_HASH=${{ steps.git.outputs.hash }}
+          ${{ inputs.build-args }}
+        outputs: type=image,name=${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+        # Image layer caches exceed the shared 10 GB Actions cache budget and
+        # evicted the Rust release caches, so every component now writes a
+        # per-platform registry cache (backend did first). Only this trusted
+        # publish workflow writes it. Imports use the registry exclusively so
+        # retired Actions cache indexes cannot reference pruned blobs.
+        cache-from: |
+          type=registry,ref=${{ steps.repo.outputs.image }}:buildcache-${{ steps.repo.outputs.platform_pair }}
+        cache-to: type=registry,ref=${{ steps.repo.outputs.image }}:buildcache-${{ steps.repo.outputs.platform_pair }},mode=max,ignore-error=true
+        provenance: false
+
+    - name: Select published digest
+      id: published
+      env:
+        DIGEST: ${{ steps.repackaged.outputs.digest || steps.build.outputs.digest }}
+      shell: bash
+      run: |
+        [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+        echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"

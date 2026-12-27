@@ -191,9 +191,10 @@ separate Telegram-plus-push behavior. The editor and NyxBot tool description mak
 this distinction explicit.
 
 The full result stays in the selected thread, including dedicated threads. Push
-contains a 200-character preview, `conversation_id`, and the canonical
-`AssistantPage::Conversation` URL as `deeplink`, consumed by the mobile tap
-handler to open that thread. A provider acceptance
+contains a 200-character preview, `trigger_id`, `run_id`, `conversation_id`,
+and the canonical `AssistantPage::Conversation` URL as `deeplink`. The mobile
+app opens the identified run and offers a link to its thread. Earlier clients
+can still follow the conversation link. A provider acceptance
 on one registered device satisfies this destination; it is not a device read
 receipt. Configured devices receive the notification; an uncertain response ends
 that attempt. Partial acceptance never authorizes a batch retry.
@@ -448,6 +449,7 @@ next three times; create/patch also return `next_runs`, `next_run_at`, the last
 terminal run and any pause reason. `POST /triggers/{id}/run` admits an immediate
 test occurrence without moving the schedule. `GET /triggers/{id}/runs` returns
 100 metadata rows per page and a `(before, before_id)` cursor, preserving ties.
+`GET /triggers/{id}/runs/{run_id}` reads the selected run directly across pages.
 The web UI exposes older pages and thread links. Human web management and
 NyxBot-only tools share trigger validation and persistence.
 
@@ -479,6 +481,13 @@ pauses future work with a reason. A database/transient lookup error defers work
 instead of disabling the trigger. Owner timezone is an additive NyxBot setting;
 `owner_timezone` on create_schedule saves an explicitly supplied answer when
 NyxBot asks. Web settings default the field from the browser.
+
+On the web, confirming automation preferences sends only changed fields in
+one atomic `PUT /assistant/nyxagent/settings`. The Automations page reports a
+successful save and closes the editor. A failed save leaves the draft open for
+retry. When NyxBot settings saves several sections together, the review names
+the successful and failed sections separately. Only failed drafts need a retry.
+
 On iOS and Android, Settings → Automation preferences shows the owner timezone,
 minimum interval, and hourly and daily run budgets for NyxAgent accounts. A
 save sends the changed fields to the first-party owner settings endpoint.
@@ -662,6 +671,29 @@ an owned, pending, unexpired, unused watch. Creation validates and consumes the
 watch in the trigger-insert transaction, so concurrent submissions cannot reuse
 it. No instruction or label enters the URL. The Triggers developer page remains
 available for inbound secrets and replay.
+
+### Transferred automations
+
+[Ownership transfer](ADMIN_OWNERSHIP_TRANSFERS.md#automations) preserves
+label, source, verification mode, instruction, overlap,
+schedule including timezone and bounds, occurrence count and next due cursor.
+The new automation is disabled with `pause_reason=ownership_transferred`.
+The `transfer_setup` response records whether it was on and outstanding
+setup. Schedules keep their policies. Webhooks keep per-run and dedicated
+threads. Home resets to a dedicated thread and destructive-only confirmation
+resets to approval for every changing action. Each reset appears in
+`reset_policies` until activation. The recipient can choose another setting
+through the editor and its warnings. The paused automation has no scheduled job. Only a human owner can edit or enable it
+during review. Choose a live personal agent if missing, save a destination
+for cleared chat delivery, reconnect missing services and rotate webhook
+verification before enabling. Resume rechecks the owner's settings and
+computes future work from the schedule and retained count without catch-up.
+The transfer note clears on successful activation.
+For combined handovers with a reconnect slot, activation requires the
+checklist install and checks the saved service ID for current destination
+ownership and active status. Renaming the service preserves the association.
+A missing or inactive connection reopens the slot for a fresh review.
+Only a confirmed install can reassociate a still-paused automation.
 
 ## Performance measurements
 

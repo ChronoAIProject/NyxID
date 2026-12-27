@@ -52,6 +52,18 @@ async fn recorded_flags_enable_globally_for_users_and_orgs_under_overlap_but_ref
  {
     let families = [
         (
+            flags::ASSISTANT_GUILD_FLAG_KEY,
+            vec![crate::services::guild::READINESS],
+        ),
+        (
+            flags::WORKSPACE_ORG_AGENTS_FLAG_KEY,
+            vec![
+                crate::services::guild::ORG_STORAGE_READINESS,
+                crate::services::guild::ORG_EXECUTION_READINESS,
+                crate::services::guild::ORG_CONSENT_READINESS,
+            ],
+        ),
+        (
             flags::ORG_AGENT_ACCESS_FLAG_KEY,
             vec![flags::ORG_AGENT_ACCESS_FLAG_KEY],
         ),
@@ -149,6 +161,22 @@ async fn recorded_clear_that_enables_preserves_cohort_prerequisites_and_disable_
     use crate::services::execution_permission_enrollment as enrollment;
     for (flag, capability) in [
         (
+            flags::ASSISTANT_GUILD_FLAG_KEY,
+            crate::services::guild::READINESS,
+        ),
+        (
+            flags::WORKSPACE_ORG_AGENTS_FLAG_KEY,
+            crate::services::guild::ORG_STORAGE_READINESS,
+        ),
+        (
+            flags::WORKSPACE_ORG_AGENTS_FLAG_KEY,
+            crate::services::guild::ORG_EXECUTION_READINESS,
+        ),
+        (
+            flags::WORKSPACE_ORG_AGENTS_FLAG_KEY,
+            crate::services::guild::ORG_CONSENT_READINESS,
+        ),
+        (
             crate::services::org_service_approvers::FLAG,
             crate::services::org_service_approvers::FLAG,
         ),
@@ -218,6 +246,58 @@ async fn recorded_clear_that_enables_preserves_cohort_prerequisites_and_disable_
                     .unwrap();
                 insert_activation(&db, capability).await.unwrap();
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn clearing_a_deny_needs_readiness_when_the_followed_flag_is_on() {
+    let (flag, guild) = (
+        flags::WORKSPACE_SETUP_FLAG_KEY,
+        flags::ASSISTANT_GUILD_FLAG_KEY,
+    );
+    let (db, actor, org, sibling) = fixture().await;
+    let targets = [
+        (FlagTargetKind::Global, None),
+        (FlagTargetKind::Org, Some(org)),
+        (FlagTargetKind::User, Some(actor.user_id.clone())),
+    ];
+    let readiness = crate::services::assistant_workspaces::setup::READINESS;
+    remove_test_replica_capability(&db, &sibling, readiness).await;
+    for followed in [false, true] {
+        let person = Some(actor.user_id.clone());
+        set(
+            &db,
+            &actor,
+            guild,
+            FlagTargetKind::User,
+            person,
+            Some(followed),
+        )
+        .await
+        .unwrap();
+        for (kind, id) in &targets {
+            set(&db, &actor, flag, *kind, id.clone(), Some(false))
+                .await
+                .unwrap();
+            let cleared = set(&db, &actor, flag, *kind, id.clone(), None).await;
+            if !followed {
+                cleared.unwrap();
+                continue;
+            }
+            assert!(
+                matches!(cleared, Err(AppError::SecurityReadinessUnavailable)),
+                "{kind:?}"
+            );
+            // The refused clear kept the deny, which would hide the next target.
+            db.collection::<SecurityReplica>(COLLECTION_NAME)
+                .replace_one(doc! {"_id":&sibling.id}, &sibling)
+                .await
+                .unwrap();
+            set(&db, &actor, flag, *kind, id.clone(), None)
+                .await
+                .unwrap();
+            remove_test_replica_capability(&db, &sibling, readiness).await;
         }
     }
 }

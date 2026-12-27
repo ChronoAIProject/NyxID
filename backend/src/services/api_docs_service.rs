@@ -1,6 +1,7 @@
 #[cfg(test)]
 use super::url_validation::is_private_or_internal_ip;
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -9,6 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::{AppError, AppResult};
 use crate::models::downstream_service::DownstreamService;
+
+mod mounted;
+mod public_specs;
+use public_specs::PublicSpecCache;
 
 const OPENAPI_PROBE_PATHS: &[&str] = &[
     "/openapi.json",
@@ -44,12 +49,21 @@ const MAX_CONCURRENT_YAML_PARSES: usize = 4;
 const YAML_PARSE_QUEUE_WAIT: Duration = Duration::from_secs(10);
 
 static SPEC_CACHE: LazyLock<DashMap<String, CachedSpecEntry>> = LazyLock::new(DashMap::new);
+static PUBLIC_SPEC_CACHE: OnceLock<PublicSpecCache> = OnceLock::new();
+
+pub(crate) fn configure_public_spec_cache(config: &crate::config::AppConfig) {
+    PUBLIC_SPEC_CACHE.get_or_init(|| PublicSpecCache::new(config));
+}
+
 static YAML_PARSE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_YAML_PARSES)));
 #[derive(Clone)]
 pub(crate) struct FetchedSpec {
     pub value: Arc<serde_json::Value>,
     pub byte_len: usize,
+    // Clones of this document share the parse, never request-specific bindings.
+    pub(super) mcp_endpoints:
+        Arc<std::sync::OnceLock<Option<super::mcp_service::ParsedMcpEndpoints>>>,
 }
 
 impl FetchedSpec {
@@ -57,7 +71,11 @@ impl FetchedSpec {
         let byte_len = serde_json::to_vec(&*value)
             .expect("JSON value serializes")
             .len();
-        Self { value, byte_len }
+        Self {
+            value,
+            byte_len,
+            mcp_endpoints: Default::default(),
+        }
     }
 }
 
@@ -65,6 +83,71 @@ impl FetchedSpec {
 struct CachedSpecEntry {
     spec: FetchedSpec,
     expires_at: Instant,
+}
+
+// Even when the next request can retry immediately, callers queued behind
+// the same failed fetch share its fallback. Cancellation only drops the lock.
+#[derive(Default)]
+struct SpecSlot<T> {
+    cache: tokio::sync::Mutex<T>,
+    failures: AtomicUsize,
+}
+
+impl<T> SpecSlot<T> {
+    async fn acquire(&self) -> AppResult<tokio::sync::MutexGuard<'_, T>> {
+        let seen = self.failures.load(Ordering::Relaxed);
+        let guard = self.cache.lock().await;
+        if self.failures.load(Ordering::Relaxed) != seen {
+            return Err(AppError::BadRequest("Spec fetch failed".into()));
+        }
+        Ok(guard)
+    }
+
+    fn record_failure(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// A local refusal and an HTTP response can both be BadRequest. Keep the
+// distinction until the MCP cache has decided whether to delay the retry.
+#[derive(Debug)]
+enum SpecLoadError {
+    Http(reqwest::StatusCode),
+    Oversized,
+    Invalid(AppError),
+    Transient(AppError),
+}
+
+impl SpecLoadError {
+    fn parse(error: AppError) -> Self {
+        match error {
+            AppError::BadRequest(_) => Self::Invalid(error),
+            _ => Self::Transient(error),
+        }
+    }
+
+    fn into_error(self) -> AppError {
+        match self {
+            Self::Http(status) => AppError::BadRequest(format!("Spec returned HTTP {status}")),
+            Self::Oversized => AppError::BadRequest(format!(
+                "Spec response exceeded the {MAX_SPEC_RESPONSE_BYTES} byte limit"
+            )),
+            Self::Invalid(error) | Self::Transient(error) => error,
+        }
+    }
+
+    fn retry_at(&self, log_url: &str) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Transient(_) => return None,
+            Self::Http(status) => tracing::warn!(
+                url = %log_url, status = status.as_u16(), "Mounted spec returned unsuccessful status"
+            ),
+            Self::Invalid(_) => tracing::warn!(url = %log_url, "Invalid mounted spec"),
+            // The body reader logs the limit for all callers.
+            Self::Oversized => {}
+        }
+        Some(tokio::time::Instant::now() + SPEC_CACHE_TTL)
+    }
 }
 
 impl CachedSpecEntry {
@@ -162,18 +245,22 @@ pub fn is_auto_discovered_asyncapi_spec_url(base_url: &str, spec_url: &str) -> b
 /// pinning, response-size limit, redirect policy, 60s cache). Returns the
 /// cached Arc, always as a JSON value.
 pub async fn fetch_spec_json(url: &str) -> AppResult<Arc<serde_json::Value>> {
-    Ok(fetch_json_spec_internal(url, None).await?.value)
+    fetch_json_spec(url).await
 }
 
 /// Like [`fetch_spec_json`] but partitions the cache by `scope` (e.g. the
 /// owning `user_id`). Use this for user-supplied spec URLs so two users
 /// pointing at the same private URL don't share a cached payload.
 pub async fn fetch_spec_json_scoped(url: &str, scope: &str) -> AppResult<Arc<serde_json::Value>> {
-    Ok(fetch_spec_with_size_scoped(url, scope).await?.value)
+    Ok(
+        fetch_json_spec_internal(url, Some(scope), SpecUse::Discovery)
+            .await?
+            .value,
+    )
 }
 
-pub(crate) async fn fetch_spec_with_size_scoped(url: &str, scope: &str) -> AppResult<FetchedSpec> {
-    fetch_json_spec_internal(url, Some(scope)).await
+pub(crate) async fn fetch_mcp_spec(url: &str, owner_id: &str) -> AppResult<FetchedSpec> {
+    fetch_json_spec_internal(url, Some(owner_id), SpecUse::Mcp(PUBLIC_SPEC_CACHE.get())).await
 }
 
 pub async fn fetch_downstream_openapi_spec(
@@ -860,7 +947,9 @@ fn is_probe_url(base_url: &str, spec_url: &str, candidate_paths: &[&str]) -> boo
 }
 
 async fn fetch_json_spec(url: &str) -> AppResult<Arc<serde_json::Value>> {
-    Ok(fetch_json_spec_internal(url, None).await?.value)
+    Ok(fetch_json_spec_internal(url, None, SpecUse::Discovery)
+        .await?
+        .value)
 }
 
 /// Build the DashMap cache key. Unscoped callers share the global URL-keyed
@@ -873,7 +962,17 @@ fn build_cache_key(url: &str, scope: Option<&str>) -> String {
     }
 }
 
-async fn fetch_json_spec_internal(url: &str, scope: Option<&str>) -> AppResult<FetchedSpec> {
+#[derive(Clone, Copy)]
+enum SpecUse<'a> {
+    Discovery,
+    Mcp(Option<&'a PublicSpecCache>),
+}
+
+async fn fetch_json_spec_internal(
+    url: &str,
+    scope: Option<&str>,
+    usage: SpecUse<'_>,
+) -> AppResult<FetchedSpec> {
     if let Some(spec) = hosted_catalog_spec_for_url(url)? {
         let cache_key = build_cache_key(url, scope);
         if let Some(cached) = get_cached_spec(&cache_key) {
@@ -885,15 +984,55 @@ async fn fetch_json_spec_internal(url: &str, scope: Option<&str>) -> AppResult<F
     }
 
     let (url, client) = validate_spec_fetch_target(url)?;
+    fetch_remote_spec(url, client, scope, usage).await
+}
+
+async fn fetch_remote_spec(
+    url: url::Url,
+    client: reqwest::Client,
+    scope: Option<&str>,
+    usage: SpecUse<'_>,
+) -> AppResult<FetchedSpec> {
+    if let SpecUse::Mcp(Some(cache)) = usage
+        && cache.matches(&url)
+    {
+        return cache.fetch(url, client).await;
+    }
+
     let cache_key = build_cache_key(url.as_ref(), scope);
     if let Some(spec) = get_cached_spec(&cache_key) {
         return Ok(spec);
     }
 
-    // Pre-compute the redacted URL once -- validated targets strip userinfo
-    // but query strings may still carry signed-URL secrets.
+    if matches!(usage, SpecUse::Mcp(_)) {
+        return mounted::fetch(url, client, &cache_key).await;
+    }
     let log_url = crate::services::url_validation::url_host_for_logs(url.as_ref());
-    let response = client
+    load_remote_spec(url, client, &cache_key, &log_url)
+        .await
+        .map_err(SpecLoadError::into_error)
+}
+
+async fn load_remote_spec(
+    url: url::Url,
+    client: reqwest::Client,
+    cache_key: &str,
+    log_url: &str,
+) -> Result<FetchedSpec, SpecLoadError> {
+    let response = request_spec(url, client, log_url)
+        .await
+        .map_err(SpecLoadError::Transient)?;
+    let spec = read_spec_response(response, log_url).await?;
+    cache_spec(cache_key, spec.clone());
+    Ok(spec)
+}
+
+async fn request_spec(
+    url: url::Url,
+    client: reqwest::Client,
+    log_url: &str,
+) -> AppResult<reqwest::Response> {
+    client
         .get(url)
         .timeout(SPEC_FETCH_TIMEOUT)
         .send()
@@ -904,31 +1043,35 @@ async fn fetch_json_spec_internal(url: &str, scope: Option<&str>) -> AppResult<F
             }
             tracing::warn!(url = %log_url, "Failed to fetch downstream API spec");
             AppError::BadRequest("Failed to fetch spec".into())
-        })?;
+        })
+}
 
+async fn read_spec_response(
+    response: reqwest::Response,
+    log_url: &str,
+) -> Result<FetchedSpec, SpecLoadError> {
     if !response.status().is_success() {
-        return Err(AppError::BadRequest(format!(
-            "Spec returned HTTP {}",
-            response.status()
-        )));
+        return Err(SpecLoadError::Http(response.status()));
     }
-
-    let body = read_spec_body(response, &log_url).await?;
+    let body = read_spec_body(response, log_url).await?;
     let byte_len = body.len();
-    let spec = FetchedSpec {
-        value: Arc::new(parse_spec_body(body).await?),
+    let value = parse_spec_body(body).await.map_err(SpecLoadError::parse)?;
+    Ok(FetchedSpec {
+        value: Arc::new(value),
         byte_len,
-    };
-    cache_spec(&cache_key, spec.clone());
-    Ok(spec)
+        mcp_endpoints: Default::default(),
+    })
 }
 
 /// Read a spec response body, refusing it once it exceeds the size limit.
-async fn read_spec_body(mut response: reqwest::Response, log_url: &str) -> AppResult<bytes::Bytes> {
+async fn read_spec_body(
+    mut response: reqwest::Response,
+    log_url: &str,
+) -> Result<bytes::Bytes, SpecLoadError> {
     let mut body = BytesMut::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         tracing::warn!(url = %log_url, error = %error.without_url(), "Failed to read downstream API spec body");
-        AppError::BadRequest("Failed to read spec body".to_string())
+        SpecLoadError::Transient(AppError::BadRequest("Failed to read spec body".to_string()))
     })? {
         if body.len() + chunk.len() > MAX_SPEC_RESPONSE_BYTES {
             tracing::warn!(
@@ -936,10 +1079,7 @@ async fn read_spec_body(mut response: reqwest::Response, log_url: &str) -> AppRe
                 limit_bytes = MAX_SPEC_RESPONSE_BYTES,
                 "Downstream API spec exceeded size limit"
             );
-            return Err(AppError::BadRequest(format!(
-                "Spec response exceeded the {} byte limit",
-                MAX_SPEC_RESPONSE_BYTES
-            )));
+            return Err(SpecLoadError::Oversized);
         }
         body.extend_from_slice(&chunk);
     }
@@ -1209,7 +1349,7 @@ fn get_cached_spec(url: &str) -> Option<FetchedSpec> {
     }
 
     drop(entry);
-    SPEC_CACHE.remove(url);
+    SPEC_CACHE.remove_if(url, |_, entry| !entry.is_fresh(now));
     None
 }
 
@@ -1259,6 +1399,7 @@ impl SpecCacheTestGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         SPEC_CACHE.clear();
+        mounted::clear();
         Self { _lock: lock }
     }
 }
@@ -1267,6 +1408,7 @@ impl SpecCacheTestGuard {
 impl Drop for SpecCacheTestGuard {
     fn drop(&mut self) {
         SPEC_CACHE.clear();
+        mounted::clear();
     }
 }
 
@@ -1537,7 +1679,10 @@ paths:
         let response = reqwest::get(format!("{}/over-limit.yaml", server.uri()))
             .await
             .unwrap();
-        let err = read_spec_body(response, "test").await.unwrap_err();
+        let err = read_spec_body(response, "test")
+            .await
+            .unwrap_err()
+            .into_error();
         assert!(
             matches!(&err, AppError::BadRequest(message) if message.contains("byte limit")),
             "{err:?}"

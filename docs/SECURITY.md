@@ -34,7 +34,7 @@ This document details NyxID's security architecture, threat mitigations, and ope
 Server-held credential fields use **AES-256-GCM** (Galois/Counter Mode). Passwords and session tokens use hashes; account/profile metadata is not universally encrypted at the application layer:
 
 - **Key size:** 256 bits (32 bytes); the local KEK comes from `ENCRYPTION_KEY` (64 hex characters), while AWS/GCP KMS providers wrap DEKs through KMS
-- **Nonce:** Random 96-bit (12-byte) nonce generated per encryption operation via `OsRng`
+- **Nonce:** Each encryption uses a fresh 96-bit (12-byte) nonce from the operating system's random number generator.
 - **Authentication:** GCM provides authenticated encryption -- tampering is detected on decryption
 
 ### Ciphertext Formats
@@ -192,7 +192,7 @@ Supported HTTP and WebSocket body handoffs transfer the guarded allocation throu
 |---|---|---|---|
 | Key-provider DEKs and record-field plaintext | `Zeroizing<Vec<u8>>` / `Zeroizing<String>`; `crypto::guarded_utf8` transfers decoded allocations | Cryptographic/parser scratch state and the consumers below | Context-bound record readers and recipient-specific protocol decoders |
 | Proxy credentials, identity/delegation JWTs and header lists | `SecretText`, `SecretHeaders`, `Zeroizing<String>` | reqwest/tungstenite `HeaderValue` owns header bytes; sensitive headers redact Debug but do not clear those bytes | Direct HTTP/WS and node HTTP/WS request construction; execution-authority header projection |
-| URLs and immediate protocol formatting | Guarded credential inputs; `SecretText` at converted URL/query boundaries | Parsed reqwest `Url`, URL encoding, and immediate `format!` URL/header strings | Channel, voice and social token protocols, including `handlers/assistant.rs` authorization forwarding |
+| URLs and immediate protocol formatting | Guarded credential inputs; `SecretText` at converted URL/query boundaries | Parsed reqwest `Url`, URL encoding, and immediate `format!` URL/header strings | Channel, voice and social token protocols |
 | HTTP authentication helpers | Guarded token inputs where the caller supplies them | reqwest `bearer_auth` formats a bearer string; `basic_auth` formats and Base64-encodes plaintext | HTTP authentication headers, HTTP encoders, TLS and connection buffers |
 | Node text frames and Discord IDENTIFY/RESUME | Guarded JSON/text moved into `Bytes::from_owner` | Tungstenite 0.29.0 copies payloads into ordinary `out_buffer: Vec<u8>` and drains it without zeroizing; server node frames are unmasked, while Discord client frames use reversible RFC 6455 XOR masking | Axum/tungstenite frame writer, node WebSocket writer and Discord Gateway authentication |
 | Opaque node binary frames | Existing stream/tunnel byte owners | Opaque proxy-upload, WebSocket, SSH and Machine binary data | `NodeOutboundMessage::Binary`; server-injected credential protocol envelopes use guarded text |
@@ -328,7 +328,7 @@ This prevents CRLF injection attacks where a malicious display name like `"Alice
 ### Short-Lived Identity JWTs
 
 Identity assertion JWTs have a 60-second TTL to minimize the replay window. Claims include:
-- `sub` -- User ID
+- `sub` -- Existing user or service account subject
 - `iss` -- NyxID issuer
 - `aud` -- Target service (scoped, preventing cross-service reuse)
 - `jti` -- Unique token ID
@@ -352,11 +352,26 @@ For every other destination, including another owner's node, the assertion carri
 ### Claim Minimization
 
 Each service explicitly opts into which claims to include:
-- `identity_include_user_id` -- User ID
+- `identity_include_user_id` -- User ID header. The assertion always includes `sub`.
 - `identity_include_email` -- Email address
 - `identity_include_name` -- Display name
+- `identity_include_principal` -- [Signed caller kind and verified agent identifiers](#principal-claims)
 
-Services only receive the identity information they need.
+### Principal claims
+
+A platform administrator can set `identity_include_principal` on an HTTP catalog service. The default is false because a persistent key ID lets receivers correlate requests. This switch applies to signed identity tokens in `jwt` or `both` mode and to [active ordinary key introspection](AGENT_ISOLATION.md#service-bound-agent-key-introspection). It adds no plain headers. User connections cannot set or override it. Changing it takes effect on the next resolution, including for existing connections. A change to the catalog base URL or destination targets clears the switch unless an administrator explicitly enables it for the new destination.
+
+| Field | Meaning |
+| --- | --- |
+| `principal_kind` | `person` for a session or ordinary user access token, `service_account` for client credentials, `agent` for key, relay or delegated calls and server operations on behalf of an owner |
+| `api_key_id` | Authenticated parent key ID, including login children, scheduled keys and verified relay bindings. Matches ordinary key introspection's `jti`. The assertion's own `jti` stays unique per issuance. |
+| `owner_sub` | The person or organization responsible for a keyed agent. For an ordinary key this equals `sub`. For a shared specialist it identifies the agent owner while `sub` remains the actor. |
+| `org_id` | Organization subject for an organization-owned key or an organization-bound agent. Using an organization connection alone does not establish this binding. |
+| `agent_id` | Durable agent ID from the verified assistant thread. It survives key replacement. Names and credential IDs cannot substitute for it. |
+
+These fields identify the caller without granting authority or proving a human is present. Shared and guest turns carry `agent` when an assertion is permitted. They never identify a guest as a signed-in person. Calls without a verified key omit the key and agent identifiers. The proxy ignores incoming identity-token and agent headers. Receivers verify the signature, issuer, audience, expiry and expected `nyx_service_id` before reading claims. A missing kind means unknown. A service requiring an agent binding must reject missing evidence. Deploy readers and all issuing replicas before enabling the switch. Older issuers omit these claims.
+
+The [destination rule](#identity-assertion-destination) still applies. A linked connection must resolve to the catalog base URL before any catalog-defined target selection. A private endpoint override, custom connection or another owner's node cannot acquire the new fields. The same checks apply before direct and node dispatch for HTTP, WebSocket and MCP. Shared connections still require identity propagation to be disabled. Standalone LLM gateway requests do not send an identity token. Model calls through the proxy use its normal policy. Request-bound resource proofs remain separate.
 
 ---
 
@@ -382,12 +397,12 @@ Proxy paths are validated on the original encoded request URI before Axum wildca
 ### Header Allowlists
 
 **Request headers forwarded to downstream:**
-`git-protocol`, `content-type`, `accept`, `accept-language`, `accept-encoding`, `user-agent`, `x-request-id`, `x-correlation-id`, `idempotency-key`, `traceparent`, `tracestate`, `last-event-id`, `prefer`, `x-trace-id`, `range`, `accept-profile`, `content-profile`, `range-unit`, `if-range`, `if-none-match`, `if-modified-since`, `http-referer`, `x-title`, `linkedin-version`, `x-restli-protocol-version`; plus `x-openclaw-*`, `x-amz-*`, `x-goog-*`, `x-openrouter-*`. Trace headers are validated. Caller `content-length` is dropped so transport can recalculate it after transforms.
+`git-protocol`, `content-type`, `accept`, `accept-language`, `accept-encoding`, `user-agent`, `x-request-id`, `x-correlation-id`, `idempotency-key`, `traceparent`, `tracestate`, `last-event-id`, `prefer`, `x-trace-id`, `range`, `accept-profile`, `content-profile`, `range-unit`, `if-range`, `if-none-match`, `if-modified-since`, `acting-as`, `acting-run`, `fencing-token`, `http-referer`, `x-title`, `linkedin-version`, `x-restli-protocol-version`; plus `x-openclaw-*`, `x-amz-*`, `x-goog-*`, `x-openrouter-*`. Trace headers are validated. Caller `content-length` is dropped so transport can recalculate it after transforms.
 
 Caller `Authorization` and `Cookie` are stripped; credential injection builds downstream authentication separately. See `ALLOWED_FORWARD_HEADERS` and `ALLOWED_FORWARD_HEADER_PREFIXES` in `proxy_service.rs` for the authoritative request list and signer-managed exclusions.
 
 **Response headers returned to client:**
-`ALLOWED_RESPONSE_HEADERS` and `forwardable_response_header` in `backend/src/services/proxy_http_response.rs` define response filtering. The list includes `content-type`, `content-length`, `content-encoding`, `content-language`, `content-disposition`, `cache-control`, `etag`, `last-modified`, `expires`, `vary`, `x-request-id`, `x-correlation-id`, `accept-ranges`, `content-range`, `content-profile`, `range-unit`, `retry-after`, `preference-applied`, `location`, `operation-location`, and `content-location`. Location values have additional async/URL handling. Downstream CORS headers are not forwarded; NyxID owns CORS. See the implementation for transport-specific filtering.
+`ALLOWED_RESPONSE_HEADERS` and `forwardable_response_header` in `backend/src/services/proxy_http_response.rs` define response filtering. The list includes `content-type`, `content-length`, `content-encoding`, `content-language`, `content-disposition`, `cache-control`, `etag`, `last-modified`, `expires`, `vary`, `x-request-id`, `x-correlation-id`, `accept-ranges`, `content-range`, `content-profile`, `range-unit`, `retry-after`, `preference-applied`, `location`, `operation-location`, `content-location`, and `stream-id`. Location values have additional async/URL handling. Downstream CORS headers are not forwarded; NyxID owns CORS. See the implementation for transport-specific filtering.
 
 Only explicitly marked NyxID public resources allow shared caching. For all
 other HTTP responses, including forwarded streams, errors and 304s, NyxID
@@ -497,7 +512,15 @@ device onboarding creation/revocation), catalog service
 creation/update/deactivation (including platform-key, credential, inference,
 default-header, billing-price and skill-curation changes), and connection
 credential-binding, platform-connection activation/cosmetics and per-user
-default-header changes.
+default-header changes. [Combined handover acceptance](ADMIN_OWNERSHIP_TRANSFERS.md#handovers)
+uses intents for both owner audits and all gateway release events. Combined
+administrative handovers also enqueue [offer, cancellation and acceptance
+events](ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover) for the
+organization and each distinct party. Combined
+and individual specialist transfers enqueue gateway release queued, settled
+and review-required events, including matching provisional and in-progress
+setup releases. The individual specialist transfer chains its own audits
+in the transaction, so release events reach the chain after those audits.
 The relay chains each stable audit UUID once and deletes the intent on receipt.
 Preserve the original bounded non-secret audit facts. See the
 [audit key and metadata reference](ENV.md#audit-log-hash-chain-optional)
@@ -507,6 +530,44 @@ Revocations commit CAE notification intents with the source write. Validate
 and pin destination addresses. An ambiguous dispatch stays uncertain, and
 terminal CAE rows expire 30 days after completion. Integrity exposes bounded
 queue health.
+
+#### Identity events
+
+A first-party platform admin [configures a receiver](API.md#patch-apiv1adminoauth-clientsclient_id)
+independently of directory approval. Both changes commit an audit intent.
+A receiver gets platform-wide invalidations containing identifiers only.
+Deploy supporting writers and readers across the fleet before enabling either
+setting. Older writers omit these events and older readers apply the ordinary
+UserInfo allowlist.
+
+The source transaction records a UUID `event_id`, RFC 3339 `occurred_at`,
+`event_type` and `data` for each active receiver. The server observes its
+configured public signing key set on startup and commits changes with the
+receiver's last observed fingerprint.
+
+| Event | Data fields |
+| --- | --- |
+| `session.revoked` | `user_id`, `session_id` |
+| `user.tokens_revoked`, `user.disabled` | `user_id` |
+| `oauth_consent.revoked` | `user_id`, `client_id` |
+| `agent_key.revoked`, `agent_key.rotated` | `user_id`, `key_id` of the old key |
+| `organization_member.removed`, `organization_member.role_changed` | `user_id`, `organization_id` |
+| `organization.deleted` | `organization_id` |
+| `signing_keys.changed` | Empty object |
+
+The leased sender validates and pins the destination and posts JSON with
+`X-NyxID-Delivery-Id` equal to the event ID, `X-NyxID-Timestamp` in Unix
+seconds and `X-NyxID-Signature` equal to `sha256=` followed by the hex
+HMAC-SHA256 of the timestamp, a period and the exact body using the issued
+secret as UTF-8. Verify within five minutes and deduplicate by event ID.
+Return 204 after recording the invalidation. Failed and uncertain attempts
+retry with the same ID and bytes and a fresh signature. Delivery stops on
+success, receiver withdrawal or replacement, or after 24 hours. Integrity
+reports `identity_events.oldest_pending_age_seconds` (null for an empty queue)
+and `failed` for retained failures. `failed_at_least` is true when the count
+exceeds the display limit of 1,000. See [retention](security/PERSONAL_ERASURE_INVENTORY.md#ownership-and-retained-lifecycle-evidence).
+
+#### Admin user actions
 
 All admin user management actions are recorded in the audit log with:
 
@@ -562,7 +623,7 @@ All RBAC operations (role CRUD, role assignment/revocation, group CRUD, member a
 
 Both the introspection (`POST /oauth/introspect`) and revocation (`POST /oauth/revoke`) endpoints require client authentication via `client_id` and `client_secret` in the request body.
 
-- **Introspection:** Returns `{"active": false}` if client authentication fails (never reveals token validity to unauthorized callers)
+- **Introspection:** Returns 401 `invalid_client` if client authentication fails. The answer is the same for every token, so it never reveals token validity to unauthorized callers
 - **Revocation:** Returns `200 OK` regardless of authentication result (per RFC 7009, to prevent information leakage)
 
 ### Introspection Response Security
@@ -570,6 +631,7 @@ Both the introspection (`POST /oauth/introspect`) and revocation (`POST /oauth/r
 - The response includes RBAC claims (`roles`, `groups`, `permissions`) only when the token was issued with those scopes
 - The `username` field (user email) is fetched from the database, not from the token, ensuring it reflects the current state
 - Revoked refresh tokens return `{"active": false}` (checked against the database)
+- A failed read returns 503, never `{"active": false}`, because a receiver ends the session on an inactive token
 
 ### Revocation Limitations
 
@@ -686,7 +748,7 @@ When processing a Telegram callback, the handler verifies that `callback_query.m
 | Entropy        | ~41 bits (36^8 combinations)                       |
 | Expiry         | 5 minutes                                          |
 | Usage          | Single-use (cleared after successful linking)      |
-| Generation     | `rand::thread_rng()` with `gen_range(0..36)`       |
+| Generation     | OS randomness with `random_range(0..36)`           |
 
 ### Idempotency
 
@@ -891,7 +953,7 @@ Dual-layer rate limiting protects against abuse:
 
 | Setting                  | Default | Environment Variable        |
 |--------------------------|---------|------------------------------|
-| Per-IP limit             | 30/sec  | `RATE_LIMIT_BURST`           |
+| Per-IP limit             | [Burst capacity](ENV.md#rate-limiting) | `RATE_LIMIT_PER_IP_PER_SECOND` |
 | Global sustained rate    | 10/sec  | `RATE_LIMIT_PER_SECOND`      |
 | Global burst capacity    | 30      | `RATE_LIMIT_BURST`           |
 
@@ -952,7 +1014,7 @@ Production global, per-IP and per-agent enforcement includes MongoDB-backed shar
 | Disabled user continued access | Live active-user/session checks; ordinary OAuth tokens also check their original consent revision and active client |
 | RBAC system role tampering      | System roles protected from deletion/rename; `is_system` not modifiable via API |
 | Unauthorized RBAC modification  | All RBAC endpoints require `is_admin = true` (database check, not JWT claim) |
-| Token introspection info leak   | Returns `{"active": false}` for unauthenticated callers |
+| Token introspection info leak   | Returns 401 `invalid_client` for unauthenticated callers, the same for every token |
 | Consent IDOR                    | User ID taken from auth context, not request parameters |
 | Delegated token scope escalation | OAuth-client scopes exclude `account:read`; verified claims gate GET-only management parity and denied route classes |
 | Chained token exchange          | Delegated tokens explicitly rejected as subject tokens for exchange |

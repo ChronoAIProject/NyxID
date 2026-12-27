@@ -60,7 +60,7 @@ describe("login permission dropdown", () => {
     expect(read).toBeInTheDocument();
     fireEvent.click(read);
     expect(read).toBeChecked();
-    expect(screen.getByRole("status")).toHaveTextContent("1 selected");
+    expect(screen.getByRole("status")).toHaveTextContent("1 permission filter");
     expect(
       screen.getByRole("button", { name: "Remove NyxID: read" }),
     ).toBeInTheDocument();
@@ -90,7 +90,7 @@ describe("login permission dropdown", () => {
     );
     const group = screen.getByRole("group", { name: "NyxID" });
     await user.click(within(group).getByText("Select all 2"));
-    expect(screen.getByRole("status")).toHaveTextContent("2 selected");
+    expect(screen.getByRole("status")).toHaveTextContent("2 permission filters");
     await user.click(within(group).getByText("read", { exact: true }));
     expect(
       screen.getByRole("checkbox", { name: "NyxID: read" }),
@@ -101,10 +101,10 @@ describe("login permission dropdown", () => {
     expect(
       screen.getByRole("checkbox", { name: "NyxID: All 2 permissions" }),
     ).toBePartiallyChecked();
-    expect(screen.getByRole("status")).toHaveTextContent("1 selected");
+    expect(screen.getByRole("status")).toHaveTextContent("1 permission filter");
     await user.click(within(group).getByText("Select all 2"));
     await user.click(within(group).getByText("Select all 2"));
-    expect(screen.getByRole("status")).toHaveTextContent("0 selected");
+    expect(screen.getByRole("status")).toHaveTextContent("0 permission filters");
   });
   it("supports keyboard selection, return to search, and leaving the picker", async () => {
     const user = userEvent.setup();
@@ -129,7 +129,7 @@ describe("login permission dropdown", () => {
       screen.queryByRole("checkbox", { name: "NyxID: read" }),
     ).not.toBeInTheDocument();
     await user.click(screen.getByRole("checkbox", { name: "NyxID: write" }));
-    expect(screen.getByRole("status")).toHaveTextContent("2 selected");
+    expect(screen.getByRole("status")).toHaveTextContent("2 permission filters");
     act(() =>
       screen.getByRole("button", { name: "Outside the picker" }).focus(),
     );

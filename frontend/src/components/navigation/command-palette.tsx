@@ -124,7 +124,7 @@ export function CommandPalette({
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }) {
-  useUiTranslation();
+  const { t } = useUiTranslation();
   const navigate = useNavigate();
   const user = useAuthStore((state) => state.user);
   const listId = useId();
@@ -146,13 +146,14 @@ export function CommandPalette({
   const filtered = useMemo(() => {
     const visibleItems = getVisibleCommandItems(user);
     if (!query.trim()) return visibleItems.slice(0, 8);
-    const q = query.toLowerCase();
+    const q = query.trim().toLowerCase();
     return visibleItems.filter(
       (item) =>
         item.label.toLowerCase().includes(q) ||
+        t(item.label).toLowerCase().includes(q) ||
         (item.to?.toLowerCase().includes(q) ?? false),
     );
-  }, [query, user]);
+  }, [query, user, t]);
 
   const handleSelect = useCallback(
     (item: CommandItem) => {
@@ -286,7 +287,7 @@ export function CommandPalette({
                   )}
                 >
                   <item.icon aria-hidden="true" className="h-4 w-4 shrink-0 text-current" />
-                  <span className="flex-1">{translateUi(item.label)}</span>
+                  <span className="flex-1">{t(item.label)}</span>
                   {item.group === "action" && (
                     <span className="type-secondary-strong uppercase tracking-[1.5px] text-muted-foreground">{translateUi("Action")}</span>
                   )}

@@ -244,7 +244,7 @@ pub(crate) async fn allocate_worker_in_session(
         });
     }
     for _ in 0..LABEL_ALLOCATION_ATTEMPTS {
-        let label = format!("worker-{}", hex::encode(rand::random::<[u8; 5]>()));
+        let label = format!("worker-{}", hex::encode(crate::crypto::random_bytes::<5>()));
         let worker = provisioned_worker(pool, &label, Utc::now());
         if workers
             .find_one(doc! {"_id": &worker.id})

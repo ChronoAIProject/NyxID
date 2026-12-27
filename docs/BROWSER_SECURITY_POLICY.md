@@ -13,6 +13,7 @@ stops inheriting `add_header` when a child defines one.
 | `BACKEND_URL` | Internal HTTP(S) origin, default `http://backend:3001`; no path, credentials, query or fragment. |
 | `NYXID_PUBLIC_ORIGIN` | Public frontend HTTP(S) origin, default `http://localhost:8080`. HTTPS enables `Strict-Transport-Security: max-age=31536000`. Compose production supplies `FRONTEND_URL`. |
 | `NYXID_BROWSER_CONNECT_ORIGINS` | Up to 16 additional HTTP(S) origins separated by spaces; matching WS(S) origins are derived. Set for custom API origins; analytics uses the same-origin relay. These are destinations, never directive text. |
+| `NYXID_PUBLIC_PAGE_HITS` | Defaults to off. Exactly `true` enables mixed-format access logging with anonymous records for qualifying public documents. |
 | Backend `BASE_URL` | Trusted public backend URL. HTTPS enables backend HSTS; request `Host` and forwarded proto headers never enable it. |
 
 HSTS has neither `includeSubDomains` nor `preload`. A TLS terminator should
@@ -66,15 +67,20 @@ expiration of the HttpOnly session. Failed revocation is reported as an error.
 | Vite SPA chunks, prerendered legal theme | Self scripts; legal theme is a hashed external asset. Script inline handlers and eval are forbidden. Zod's interpreter is initialized through an exact Vite alias before any schema executes, including split chunks and standalone/wizard builds. |
 | Styles / fonts | Self styles and existing React/Radix inline styles; Google Fonts CSS and `fonts.gstatic.com` font bytes. Font loading uses an ordinary stylesheet without inline `onload`. Style `unsafe-inline` does not admit scripts. |
 | Images and previews | Self and HTTPS images plus data/blob previews; self/blob media. No executable blob worker/script source. |
-| Landing hero | Exact UnicornStudio 2.1.4 CDN path, SHA-384 SRI, anonymous CORS; scene data from `assets.unicorn.studio` or the precise Google storage path. |
+| Landing hero | Website A loads the hero, GSAP and Lenis from same-origin bundles. WebGL renders the mark with a CSS fallback. |
 | Managed WhatsApp signup | Facebook SDK at `connect.facebook.net`, Facebook frame origins and graph connection. Existing origin-checked SDK messaging and backend exchange remain. |
 | Telegram provider login | Exact Telegram widget loader path and `oauth.telegram.org` frame/connect origin. No string callback/eval: bounded JSON, schema, exact owned frame WindowProxy and exact origin, one accepted callback, cleanup on close. Backend Telegram hash verification remains authoritative. |
-| Telegram bot setup | Browser `api.telegram.org/bot…/getMe` validation. Bearer bot tokens are not logged by this policy harness. |
-| Aevatar onboarding | Fixed `aevatar-console-backend-api.aevatar.ai` connection origin. |
+| Telegram bot setup | Onboarding links to the native NyxID setup screen. The browser no longer sends bot credentials to an external chat runtime. |
 | API / OAuth popup | Self and explicit runtime API origin; popups retain their own backend response policy. OAuth completion scripts continue to use their handler-specific CSP. |
-| Product analytics | Authenticated same-origin NyxID relay only: a fresh `GET /api/v1/users/me/preferences/analytics` gates each `POST /api/v1/users/me/analytics/events`. Account permission, account-bound device opt-in and DNT retain their existing gates. No browser vendor SDK, anonymous events, autocapture, pageviews, replay, remote config, flags, surveys or lazy vendor scripts. No third-party analytics origin in the default CSP; a custom backend ingestion host never widens browser policy. |
+| Product analytics | Authenticated same-origin NyxID relay only: a fresh `GET /api/v1/users/me/preferences/analytics` gates each `POST /api/v1/users/me/analytics/events`. Account permission, account-bound device opt-in, DNT and GPC gate custom events and typed web pageviews. Web pageviews also require their own affirmative account choice. The server constructs vendor URLs from the trusted deployment origin and a fixed path. No browser vendor SDK, anonymous events, autocapture, replay, remote config, flags, surveys or lazy vendor scripts. No third-party analytics origin in the default CSP; a custom backend ingestion host never widens browser policy. |
 | Voice / dictation | Self websocket transports, plus explicit deployment WS(S) origins. Microphone allowed only for self; both PCM paths load the shipped self AudioWorklet through `worker-src 'self'`. Voice WebRTC uses negotiated media, which CSP does not turn into an HTTP allowlist. |
 | Standalone credential accept | Backend-packaged HTML, script bytes and release manifest, independently generated strict SRI CSP and `no-referrer`. Both Docker builds use the same Node, npm lockfile, source commit and epoch inputs. Release publication must additionally compare actual shipped manifests (see RELEASE_INTEGRITY.md). |
+
+When operators opt in, successful published HTML requests produce
+[minimal anonymous hit records](TELEMETRY.md#anonymous-public-page-hits) in
+the existing nginx access sink. Those requests generate one record each, and the
+browser makes no additional request. By default nginx keeps the existing
+operational access format for every request.
 
 ## Reproducible production harness
 
@@ -119,8 +125,12 @@ NYXID_CHROME_EXECUTABLE=/path/to/chrome \
 npm exec playwright test -- --config playwright.production.config.ts
 ```
 
-The analytics probe restores an authenticated fixture account and submits real
-reply feedback through the built UI. It verifies fresh consent admission, the
+To test the opt-in format, start the same harness with `--public-page-hits`
+and pass `NYXID_PUBLIC_PAGE_HITS=true` to Playwright. The default test mode
+asserts ordinary access records for the same public requests.
+
+The analytics probe restores an authenticated fixture account, observes its
+pageview and submits real reply feedback through the built UI. It verifies fresh consent admission, the
 exact revision-bound relay body, device off/account off/DNT/withdrawal behavior,
 and zero vendor data or script egress, including with a custom ingestion host.
 Anonymous pages never send analytics. The microphone probe uses Chromium's fake
@@ -129,8 +139,9 @@ module and WebSocket handshake. Successful MFA verification is one-shot: a faile
 session refresh retries only the session check, a 401 restarts login with a new
 challenge, and uncertain network/server POST results check the session before
 any challenge reuse. Successful and failed MFA refreshes, real
-Telegram loader/frame messages, actual Unicorn scene, OAuth popup, managed
-Meta flow, packaged credential page and legal theme all run under enforcement.
+Telegram loader/frame messages, the local WebGL hero and scroll effects, OAuth
+popup, managed Meta flow, packaged credential page and legal theme all run
+under enforcement.
 The font transport serves the authenticated real TTF fixture, with its actual
 content type and CORS response; it does not claim to be a WOFF2 file.
 

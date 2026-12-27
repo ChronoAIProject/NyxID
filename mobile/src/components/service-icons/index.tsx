@@ -86,7 +86,6 @@ import ApiTodoistIcon from "./api-todoist";
 import ApiZoomIcon from "./api-zoom";
 
 import AwsCostExplorerIcon from "./aws-cost-explorer";
-import AevatarIcon from "./aevatar";
 import CmaIcon from "./cma";
 import AgentEventGatewayIcon from "./cmaeg";
 import CmaTriggerGithubObserverStagingIcon from "./cma-trigger-github-observer-staging";
@@ -194,7 +193,6 @@ export const SPEC_CATALOG_SLUGS = [
 type Slug = (typeof SPEC_CATALOG_SLUGS)[number];
 export const CUSTOM_SERVICE_SLUGS = [
   "api-zoho-mail",
-  "aevatar",
   "cma",
   "cmaeg",
   "cma-trigger-github-observer-staging",
@@ -301,7 +299,6 @@ const CATALOG_ICONS = {
   "api-zoom": ApiZoomIcon,
 
   "aws-cost-explorer": AwsCostExplorerIcon,
-  aevatar: AevatarIcon,
   cma: CmaIcon,
   cmaeg: AgentEventGatewayIcon,
   "cma-trigger-github-observer-staging": CmaTriggerGithubObserverStagingIcon,

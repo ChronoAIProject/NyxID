@@ -1,0 +1,263 @@
+{
+  "guild-launch-grant-give": {
+    "grant_id": "ggr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "share_id": "gsh_11111111111111111111111111111111",
+    "guild_workspace_id": "ws_alpha",
+    "agent_id": "agt_one",
+    "mapping_version": 1,
+    "access": "owner",
+    "state": "active",
+    "end": null,
+    "granted_at": "2026-12-10T08:00:00Z",
+    "expires_at": "2026-12-31T08:00:00Z",
+    "daily_limit": 5,
+    "total_limit": 20,
+    "used_today": 0,
+    "used_total": 0,
+    "usage_day": "2026-12-10",
+    "resets_at": "2026-12-11T00:00:00Z"
+  },
+  "guild-launch-grant-give-limits-unconfigured": {
+    "type": "https://spec.chrono-ai.fun/cma/1.0/problems/guild-launch-limits-unconfigured",
+    "title": "guild launch limits unconfigured",
+    "status": 503,
+    "detail": "guild launch limits are not configured",
+    "code": "guild_launch_limits_unconfigured"
+  },
+  "guild-launch-grant-give-second": {
+    "type": "https://spec.chrono-ai.fun/cma/1.0/problems/guild-launch-grant-active",
+    "title": "guild launch grant active",
+    "status": 409,
+    "detail": "guild share already has an active launch grant",
+    "code": "guild_launch_grant_active"
+  },
+  "guild-launch-grant-give-stale-version": {
+    "type": "https://spec.chrono-ai.fun/cma/1.0/problems/guild-share-version-conflict",
+    "title": "guild share version conflict",
+    "status": 409,
+    "detail": "guild share changed since it was read",
+    "code": "guild_share_version_conflict"
+  },
+  "guild-launch-grant-list-after-share-change": {
+    "items": [
+      {
+        "grant_id": "ggr_11111111111111111111111111111111",
+        "share_id": "gsh_11111111111111111111111111111111",
+        "guild_workspace_id": "ws_alpha",
+        "agent_id": "agt_one",
+        "mapping_version": 1,
+        "access": "owner",
+        "state": "ended",
+        "end": {
+          "reason": "share_changed",
+          "at": "2026-12-10T08:00:00Z",
+          "phase": "stopping"
+        },
+        "granted_at": "2026-12-05T08:00:00Z",
+        "expires_at": "2026-12-31T08:00:00Z",
+        "daily_limit": 5,
+        "total_limit": 20,
+        "used_today": 1,
+        "used_total": 3,
+        "usage_day": "2026-12-10",
+        "resets_at": "2026-12-11T00:00:00Z"
+      },
+      {
+        "grant_id": "ggr_22222222222222222222222222222222",
+        "share_id": "gsh_11111111111111111111111111111111",
+        "guild_workspace_id": "ws_alpha",
+        "agent_id": "agt_one",
+        "mapping_version": 1,
+        "access": "owner",
+        "state": "ended",
+        "end": {
+          "reason": "revoked",
+          "at": "2026-12-06T08:00:00Z",
+          "phase": "stopping"
+        },
+        "granted_at": "2026-12-03T08:00:00Z",
+        "expires_at": "2026-12-31T08:00:00Z",
+        "daily_limit": 5,
+        "total_limit": 20,
+        "used_today": 1,
+        "used_total": 3,
+        "usage_day": "2026-12-10",
+        "resets_at": "2026-12-11T00:00:00Z"
+      },
+      {
+        "grant_id": "ggr_33333333333333333333333333333333",
+        "share_id": "gsh_11111111111111111111111111111111",
+        "guild_workspace_id": "ws_alpha",
+        "agent_id": "agt_one",
+        "mapping_version": 1,
+        "access": "owner",
+        "state": "ended",
+        "end": {
+          "reason": "revoked",
+          "at": "2026-12-06T08:00:00Z",
+          "phase": "stopping"
+        },
+        "granted_at": "2026-12-02T08:00:00Z",
+        "expires_at": "2026-12-31T08:00:00Z",
+        "daily_limit": 5,
+        "total_limit": 20,
+        "used_today": 1,
+        "used_total": 3,
+        "usage_day": "2026-12-10",
+        "resets_at": "2026-12-11T00:00:00Z"
+      }
+    ],
+    "next": null
+  },
+  "guild-launch-grant-list-empty": {
+    "items": [],
+    "next": null
+  },
+  "guild-launch-grant-list-given": {
+    "items": [
+      {
+        "grant_id": "ggr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "share_id": "gsh_11111111111111111111111111111111",
+        "guild_workspace_id": "ws_alpha",
+        "agent_id": "agt_one",
+        "mapping_version": 1,
+        "access": "owner",
+        "state": "active",
+        "end": null,
+        "granted_at": "2026-12-10T08:00:00Z",
+        "expires_at": "2026-12-31T08:00:00Z",
+        "daily_limit": 5,
+        "total_limit": 20,
+        "used_today": 0,
+        "used_total": 0,
+        "usage_day": "2026-12-10",
+        "resets_at": "2026-12-11T00:00:00Z"
+      }
+    ],
+    "next": null
+  },
+  "guild-launch-grant-revoke": {
+    "grant_id": "ggr_11111111111111111111111111111111",
+    "share_id": "gsh_11111111111111111111111111111111",
+    "guild_workspace_id": "ws_alpha",
+    "agent_id": "agt_one",
+    "mapping_version": 1,
+    "access": "owner",
+    "state": "ended",
+    "end": {
+      "reason": "revoked",
+      "at": "2026-12-10T08:00:00Z",
+      "phase": "stopping"
+    },
+    "granted_at": "2026-12-05T08:00:00Z",
+    "expires_at": "2026-12-31T08:00:00Z",
+    "daily_limit": 5,
+    "total_limit": 20,
+    "used_today": 1,
+    "used_total": 3,
+    "usage_day": "2026-12-10",
+    "resets_at": "2026-12-11T00:00:00Z"
+  },
+  "guild-share-cancel": {
+    "share_id": "gsh_11111111111111111111111111111111",
+    "guild_workspace_id": "ws_alpha",
+    "current_agent_id": "agt_one",
+    "agent_lineage": [
+      "agt_one"
+    ],
+    "state": "cancelled",
+    "mapping_version": 2,
+    "created_at": "2026-12-01T00:00:00Z",
+    "updated_at": "2026-12-03T00:00:00Z"
+  },
+  "guild-share-create": {
+    "share_id": "gsh_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "guild_workspace_id": "ws_alpha",
+    "current_agent_id": "agt_one",
+    "agent_lineage": [
+      "agt_one"
+    ],
+    "state": "active",
+    "mapping_version": 1,
+    "created_at": "2026-12-02T00:00:00Z",
+    "updated_at": "2026-12-02T00:00:00Z"
+  },
+  "guild-share-create-existing": {
+    "share_id": "gsh_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "guild_workspace_id": "ws_alpha",
+    "current_agent_id": "agt_one",
+    "agent_lineage": [
+      "agt_one"
+    ],
+    "state": "active",
+    "mapping_version": 1,
+    "created_at": "2026-12-02T00:00:00Z",
+    "updated_at": "2026-12-02T00:00:00Z"
+  },
+  "guild-share-list": {
+    "items": [
+      {
+        "share_id": "gsh_11111111111111111111111111111111",
+        "guild_workspace_id": "ws_alpha",
+        "current_agent_id": "agt_one",
+        "agent_lineage": [
+          "agt_one"
+        ],
+        "state": "active",
+        "mapping_version": 1,
+        "created_at": "2026-12-01T00:00:00Z",
+        "updated_at": "2026-12-01T00:00:00Z"
+      }
+    ],
+    "next": "gsh_11111111111111111111111111111111"
+  },
+  "guild-share-list-binding-key": {
+    "type": "https://spec.chrono-ai.fun/cma/1.0/problems/guild-share-owner-session-required",
+    "title": "guild share owner session required",
+    "status": 403,
+    "detail": "Guild shares require a verified personal sign-in.",
+    "code": "guild_share_owner_session_required"
+  },
+  "guild-share-list-foreign": {
+    "items": [],
+    "next": null
+  },
+  "guild-share-list-unavailable": {
+    "type": "https://spec.chrono-ai.fun/cma/1.0/problems/guild-share-unavailable",
+    "title": "guild share unavailable",
+    "status": 503,
+    "detail": "guild share dependency is unavailable",
+    "code": "guild_share_unavailable"
+  },
+  "guild-share-read": {
+    "share_id": "gsh_11111111111111111111111111111111",
+    "guild_workspace_id": "ws_alpha",
+    "current_agent_id": "agt_one",
+    "agent_lineage": [
+      "agt_one"
+    ],
+    "state": "active",
+    "mapping_version": 1,
+    "created_at": "2026-12-01T00:00:00Z",
+    "updated_at": "2026-12-01T00:00:00Z"
+  },
+  "guild-share-read-absent": {
+    "type": "https://spec.chrono-ai.fun/cma/1.0/problems/guild-share-not-found",
+    "title": "guild share not found",
+    "status": 404,
+    "detail": "guild share not found",
+    "code": "guild_share_not_found"
+  },
+  "guild-share-restore": {
+    "share_id": "gsh_11111111111111111111111111111111",
+    "guild_workspace_id": "ws_alpha",
+    "current_agent_id": "agt_one",
+    "agent_lineage": [
+      "agt_one"
+    ],
+    "state": "active",
+    "mapping_version": 3,
+    "created_at": "2026-12-01T00:00:00Z",
+    "updated_at": "2026-12-03T00:00:00Z"
+  }
+}

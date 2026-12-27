@@ -1562,7 +1562,10 @@ retirement retain their own exact proofs and remain responsible for their resour
 
 An independent worker runs every 30 seconds, handles at most ten obligations per
 pass with two concurrent operations per replica, and uses 120-second database-time
-leases. Retries back off from 30 seconds to one hour. Every completion is fenced
+leases. After retiring stale setups it checks the claim predicate once. An
+empty result skips only the due claims. A match or a failed read leaves the
+remaining claim budget available. Each claim checks its own deadline and lease.
+Retries back off from 30 seconds to one hour. Every completion is fenced
 by claim, revision, state and lease. Recovery reads `/channel-records/{record_id}`
 and validates owner, provider, binding and the captured relay or native source. It never creates a record
 or replaces the captured deletion version with an observed version. Destination

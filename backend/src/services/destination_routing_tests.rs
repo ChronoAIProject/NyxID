@@ -58,7 +58,10 @@ impl Echo {
         ])
         .unwrap();
         let cert = reqwest::Certificate::from_pem(key.cert.pem().as_bytes()).unwrap();
-        let config = tokio_rustls::rustls::ServerConfig::builder()
+        let provider = tokio_rustls::rustls::crypto::CryptoProvider::get_default().unwrap();
+        let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![key.cert.der().clone()],
@@ -608,6 +611,7 @@ pub(crate) async fn mcp_call(
         &state.token_exchange_cache,
         &state.cloud_response_cache,
         &mcp_service::McpExecContext {
+            principal: Box::new(crate::services::identity_service::PrincipalClaims::Person),
             strict_response_utf8: false,
             execution_permission: None,
 

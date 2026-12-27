@@ -413,16 +413,7 @@ pub(super) async fn review_v2(
     let headers = effect
         .headers
         .iter()
-        .map(|(k, v)| {
-            (
-                k,
-                if secret_key(k) {
-                    "[redacted]"
-                } else {
-                    v.as_str()
-                },
-            )
-        })
+        .map(|(k, v)| (k, review_header(k, v)))
         .collect::<std::collections::BTreeMap<_, _>>();
     let mut inputs = json!({"query":query,"headers":headers,"body":serde_json::from_slice::<serde_json::Value>(effect.body).unwrap_or_default()});
     redact(&mut inputs);

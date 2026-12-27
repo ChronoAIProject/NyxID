@@ -2,6 +2,8 @@
 //! messages actually reach its agent. Both exist so nothing goes quiet
 //! without the owner being able to tell why.
 
+#[path = "nyxbot_delivery_page.rs"]
+mod delivery_page;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::TryStreamExt;
 use mongodb::bson::{self, doc};
@@ -512,6 +514,12 @@ pub(crate) async fn check_deliveries(state: &AppState) -> AppResult<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    let quiet = delivery_page::quiet(&state.db, &rows)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!("Delivery page selection failed, checking routes individually");
+            Default::default()
+        });
     let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
     state
         .db
@@ -522,6 +530,9 @@ pub(crate) async fn check_deliveries(state: &AppState) -> AppResult<()> {
         )
         .await?;
     for row in rows {
+        if quiet.contains(&row.id) {
+            continue;
+        }
         if let Err(error) = check_delivery(state, &row).await {
             tracing::debug!(%error, "NyxBot delivery check deferred");
             continue;

@@ -175,9 +175,9 @@ rows retain only an opaque actor ID.
 | `assistant_group_mention_notifications` | `user_id` | `personal_erasure_owner_assistant_group_mention_notifications_user_id` | One insert per mentioned participant (`collaboration_group_service::notifications::enqueue`), with seven-day TTL (`collaboration_group_service::ensure_indexes`); local cleanup needs `user_id`. | Awaited before listeners; a large build can delay startup, following `billing::usage_rollup::ensure_indexes`. |
 
 Two diagnostic predicates receive no additional index:
-`assistant_wire_logs.user_id` is opt-in diagnostic capture (request header plus
-a default-off flag, `handlers::assistant::upstream_echo_collector`) with a 15-minute
-TTL (`assistant_wire_log_service::WIRE_LOG_TTL_SECS` and `assistant_wire_log_service::store`).
+`assistant_wire_logs.user_id` covers previously captured diagnostics. Capture has
+ended. Existing rows remain subject to export, erasure and the TTL index on
+`expires_at` until they expire.
 `invocation_diagnostics.actor_user_id` is default-off, access-token failed-request
 handle issuance (`AppConfig::from_env`,
 `handlers::invocation_diagnostics::HttpInvocation::finish`), with a 60-second TTL
@@ -299,6 +299,14 @@ per-effect reconciliation disclosure.
 
 ## Durable phases and completion
 
+The personal worker checks for preparations, accepted or pending jobs,
+provider effects, uncertain issuance and retained vendor evidence before
+attempting claims. The completed-job repair schedule runs independently.
+The telemetry worker also checks for historical intents, including completed
+children that need a parent, and compares the current destination inventory
+before claiming work. A failed selection falls back to the live checks.
+Polling intervals, server-time leases and checkpoint fences apply throughout.
+
 ### Upgrade compatibility and repair cadence
 
 An in-flight job whose `local_inventory` checkpoint was completed by an older
@@ -307,14 +315,14 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 12 and includes personal group tasks,
+The base local inventory revision is 13 and includes personal group tasks,
 Browser SSO stores, crash reports, `billing_wallet_setups`,
 `billing_country_tax_states`, `billing_lago_customer_claims` and
 `saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
 acting person's `user_id` using the owner-first unique index. Account exports
-exclude these private provider signatures as secret material. The effective revision is 13. It adds one to the
-base revision for personal `zoho_lark_transfers` receipts. Completed jobs below
-revision 13 receive combined local inventory repair under their surviving
+exclude these private provider signatures as secret material. The effective revision is 16. It includes personal
+`zoho_lark_transfers` receipts, `workspace_cma_links`, `workspace_proposals`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
+revision 16 receive combined local inventory repair under their surviving
 admission barrier. Removing a Lark transfer receipt leaves the external Drive
 file with its owner.
 
@@ -436,6 +444,15 @@ alongside the job's progress.
 
 ## Ownership and lifecycle rules
 
+Specialist proposals keep the memory inclusion bit under the existing pending
+ownership selectors and 24-hour expiry. The shared receipt retains the opaque
+source and destination specialist IDs, replay invitation ID, mapping digest and choice with the transfer ID. Erasure
+uses the existing ownership lifecycle. Agent data and channel links follow
+their respective owners. Retired source threads stay with their original owner.
+The agent's `channel_link_revision` follows the agent's erasure selector.
+A paused destination link retains its ownership generation and gateway release
+proofs, claim, retry schedule, count and fixed failure code under the channel selector.
+
 Cleanup uses explicit owner and child-join predicates with bounded domain
 adapters. The table describes their ownership and retention rules. The
 model-reference appendix is discovery input, not a complete collection registry
@@ -443,6 +460,14 @@ or authority for blanket deletion.
 
 | Group | Ownership / action | Retained or shared state |
 | --- | --- | --- |
+| Personal CMA workspace links | `workspace_cma_links` has a unique owner-first `(user_id, share_id)` index. | Erasure fences receipt writes and removes the grant reference and time. Short-lived encrypted card and button requests expire after ten minutes in `workspace_proposals` and follow its erasure path. CMA controls the external grant. |
+| Workspace setup proposals | `workspace_proposals` uses the person's `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences edits and decisions and removes the pointer and every encrypted revision and sharing draft. Drafts expire after seven days. Creation keeps the approved version and receipts through interruptions and for seven days after completion or an owner stop. |
+| Workspace action reviews | `guild_reviews` belongs to the organization. | Decisions remove sealed requests. A live membership reference can validate only one approval. It cannot resolve after erasure. Organization deletion clears reviews. |
+| Workspace answers | `guild_answers` uses the agent owner’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences admission and removes the sealed reply and retry state. Finished answers expire after 90 days. |
+| Workspace requests | `guild_links` uses the agent owner’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure closes creation and removes private routes, sealed create requests and pending input. Terminal links expire after 90 days. |
+| Workspace runs | `guild_runs` uses the agent owner’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure closes work admission. Remove attempts, their permitted model labels and sealed retry bodies under the same barrier. Terminal attempts expire after 90 days. |
+| Workspace registration | `guild_shares` uses the agent owner’s `user_id` with an owner-first `(user_id, _id)` index. | Each agent and workspace has an independent row. Organization shares and their work receipts survive a member’s erasure. Personal disable or erasure revokes every choice and clears all workspace descriptions and disclosure switches in the account transaction. Local cleanup and orphan removal wait for confirmed remote archive, disconnection or membership removal after any attempted publication. The workspace retains its own history. |
+| Workspace ingress | `guild_events` has no person or agent binding and needs no account erasure or owner index. | [Shared event receipts](../chat/14-guild.md#signed-event-receipts) expire after 90 days. |
 | Account authority | Person `_id`; session, challenge, refresh, approval, code, pairing, MCP and OAuth authority rows join the person or an owned key. Revoke/fence first, purge only after no remaining consumer needs their evidence. | Immutable security audit stays intact. OAuth client/grant relations can belong to other people. |
 | Unified services / API keys | `user_services`, `user_endpoints`, `user_api_keys`, key credentials and agent service bindings use real polymorphic ownership and child joins. Reuse disconnect/revocation lifecycle and preserve encrypted retry material before purge. | `credential_user_id` is not necessarily resource ownership. Do not remove org-owned connections. All of the person's same-grant connections are already within personal erasure scope. |
 | Provider credentials | Person-owned `user_provider_credentials` and provider tokens plus states bound to actual credential/target owner. Revoke token or grant according to supported provider semantics, with durable outcomes. | `provider_configs` and `platform_credentials` are shared configuration; creator/updater attribution is not ownership. |
@@ -465,7 +490,56 @@ The shared prepaid policy has no person selector. See
 [CMA billing recovery](../CMA_BILLING.md#ledger-and-provider-recovery)
 for collection names and model locations.
 
-Pending ownership transfers expire after 24 hours. Local erasure matches the initiating user and either owner. Account export excludes this transient offer. Completed transfers retain their separate attribution receipt.
+[Handovers](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers) use the same three
+owner selectors. The partial receipt index on `accepted_by`, descending
+`created_at` and `new_owner_user_id` covers `resource_kind: handover`.
+For later automation transfers, partial indexes on specialist `resource_id`
+and handover `handover.items.source_id` each continue with `previous_owner_user_id`
+and `new_owner_user_id` to resolve the exact specialist mapping.
+Receipt indexes also lead with each owner followed by kind. The repeated
+`handover.reconnect` entries contain opaque slots, slug, provider and catalog IDs,
+required scopes, reviewed operation and guest restrictions, automation slots and
+the reserved service ID and the installed connection ID. The trigger setup
+invitation follows trigger cleanup. The local return invitation follows the
+link owner's retention. The reservation inside the binding expires with it.
+Pending `connect_links.handover` bindings have partial indexes on sender,
+actor and receipt followed by status, in addition to the owner index.
+Erasure admission for either person or the destination fences publication and
+cancels pending links in the same transaction, removing the binding. Terminal
+links follow owner retention. The self-only warning persists no inventory.
+Erasure removes pending drafts and offers including selections, exclusions,
+item slots, revisions, kind counts, the required-action indicator and memory choices. Both
+parties fence publication. Retained shared receipts contain ID mappings,
+slot references, original service slugs and action codes. No profile,
+instructions, notes, webhook URLs or credentials enter these fields.
+Destination assets follow their new owner independently.
+
+[Administrative handovers](../ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+use the same indexed actor, previous owner and new owner fields. Each person
+fences admission. Pending `handover.takeover` holds the organization ID,
+membership ID, revoked BSON time and eligibility revision. The bot selection
+and temporary `takeover_notices` outcome queue expire with the invitation
+or disappear with any party's local cleanup. The queue has a partial index
+on its first entry. Receipt connection and new-bot setup slots use the
+existing retention policy. The new-bot action exposes only an opaque slot
+and any affected specialist references to the recipient.
+The source history reads retained audit metadata. Names resolve at read time.
+
+Pending ownership transfers expire after 24 hours. The same TTL applies to
+`tool_transfer`, `accepted_at` and the optional `closed` decision (outcome and invitation-bound
+keyed actor fingerprint). Local erasure uses `actor_user_id` and
+`new_owner_user_id` indexes followed by `expires_at`. The
+`previous_owner_user_id, expires_at, invitation_id` index covers source
+erasure and outgoing pages. The `platform_authority, expires_at, invitation_id`
+index serves platform listings. The fingerprint has no account lookup or
+independent retention. [Account export](../ACCOUNT_DATA_EXPORT.md#export-ownership)
+excludes the invitation. Completed transfers retain their separate attribution
+receipt and chained owner events remain immutable.
+
+After [connection transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#connections),
+the sender owns the tombstone. The recipient owns all three fresh rows.
+Erasing either person preserves the other owner's resources and the opaque
+receipt. The accepting person's attribution follows service history redaction.
 
 Personal group tasks are owned by `user_id`. Group deletion removes the tasks
 and pending scheduler work in the group deletion transaction. Local-inventory
@@ -494,6 +568,12 @@ the first three rows. `HistoryActor.id` can be an API-key id, so cleanup uses
 `person_id`, never an assumed actor-id/person-id equivalence. Current writers
 store `name`; legacy `display_name`, `email` and `email_address` aliases at those
 same actor paths are also covered. Missing or null name fields remain so.
+
+[Automation transfers](../ADMIN_OWNERSHIP_TRANSFERS.md#automations) fence
+both people before acceptance. The recipient owns the fresh trigger including
+`schedule_state.transfer_setup`. Sender runs, deliveries and images retain
+their owner. Erasure follows each record independently. Shared receipts retain
+the invitation and trigger IDs, policy reset list and webhook setup indicator.
 
 The other retained/shared attribution models carry opaque ids only:
 `downstream_services` (creator/owner), `catalog_skill_revisions` and
@@ -547,6 +627,12 @@ nyxid-core/src/models/approval_grant.rs: COLLECTION_NAME=approval_grants | user_
 nyxid-core/src/models/approval_request.rs: COLLECTION_NAME=approval_requests | actor_user_id, user_id
 nyxid-core/src/models/assistant_acknowledgement.rs: COLLECTION_NAME=assistant_acknowledgements | user_id
 nyxid-core/src/models/assistant_action_receipt.rs: COLLECTION_NAME=assistant_action_receipts | user_id
+nyxid-core/src/models/guild_answer.rs: COLLECTION_NAME=guild_answers | user_id
+nyxid-core/src/models/guild_link.rs: COLLECTION_NAME=guild_links | user_id
+nyxid-core/src/models/workspace_cma_link.rs: COLLECTION_NAME=workspace_cma_links | user_id
+nyxid-core/src/models/workspace_proposal.rs: COLLECTION_NAME=workspace_proposals | user_id
+nyxid-core/src/models/guild_run.rs: COLLECTION_NAME=guild_runs | user_id
+nyxid-core/src/models/guild_share.rs: COLLECTION_NAME=guild_shares | user_id
 nyxid-core/src/models/assistant_agent.rs: COLLECTION_NAME=assistant_agents | created_by, org_maintainer_user_ids, org_user_ids, user_id
 nyxid-core/src/models/assistant_agent_credential.rs: COLLECTION_NAME=assistant_agent_credentials | user_id
 nyxid-core/src/models/assistant_agent_learning.rs: CONFIG_COLLECTION_NAME=assistant_agent_learning, MEMBERS_COLLECTION_NAME=assistant_agent_learning_members, RUNS_COLLECTION_NAME=assistant_agent_learning_runs, PROPOSALS_COLLECTION_NAME=assistant_agent_learning_proposals, REJECTIONS_COLLECTION_NAME=assistant_agent_learning_rejections, ROOTS_COLLECTION_NAME=assistant_agent_learning_skill_roots, PUBLICATION_TARGETS_COLLECTION_NAME=assistant_learning_publication_targets, MIGRATIONS_COLLECTION_NAME=assistant_learning_migrations, AUTHORED_CLAIMS_COLLECTION_NAME=assistant_authored_draft_claims | actor_id, member_user_id, owner_id
@@ -700,6 +786,7 @@ and checks target, bystander and retained rows through job completion.
 
 | Records | Ownership and disposition |
 | --- | --- |
+| `identity_event_outbox` | Indexed `user_id` names the affected subject when present. Retain invalidations through account erasure so receivers can drop stale authority. Exclude internal delivery state from export. Delete on acknowledgement. A TTL removes pending and failed receipts 48 hours after creation. |
 | Public deployment proofs and activations, Discord control installation/current history | Shared deployment provenance retains opaque sponsor/activator/requester identifiers. The sponsor is an organization; an actor identifier confers no resource ownership or export access. |
 | Public probe consents | `actor_user_id` is personal consent; the local inventory erases it. Probe financial evidence retains the organization's sponsor and metering references. |
 | Manager ingress/delivery and public sessions | Restricted replay, admission and recovery bookkeeping retains external platform identifiers. Public-session bindings clear after the fixed lifetime and confirmed remote cleanup; public turns separately expire through their `expires_at` TTL. |

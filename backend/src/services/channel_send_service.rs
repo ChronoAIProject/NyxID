@@ -134,13 +134,13 @@ pub fn is_concrete_platform_address(id: &str) -> bool {
     !id.is_empty() && id != "*"
 }
 
-pub fn is_addressable(conversation: &ChannelConversation) -> bool {
+pub fn is_addressable(
+    conversation: &ChannelConversation,
+    adapter: Option<&dyn super::channel_platform::PlatformAdapter>,
+) -> bool {
     conversation.platform != "device"
-        && !(conversation.platform == "x"
-            && super::channel_adapters::x::is_public_conversation(
-                &conversation.platform_conversation_id,
-            ))
         && is_concrete_platform_address(&conversation.platform_conversation_id)
+        && adapter.is_none_or(|a| a.is_addressable_target(&conversation.platform_conversation_id))
 }
 
 pub async fn list_agent_conversations(

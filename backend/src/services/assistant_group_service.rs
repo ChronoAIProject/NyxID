@@ -1679,16 +1679,75 @@ pub async fn set_seen(db: &Database, owner: &str, thread_id: &str, seq: i64) -> 
     Ok(())
 }
 
-/// Groups with members waiting to answer, or with followers still waiting
-/// for a quiet group (so their summaries and expiry never depend on another
-/// member turn), for the retry sweep.
+fn pending_request_filter() -> bson::Document {
+    doc! {"collaboration":null,"pending_agent_ids.0":{"$exists":true}}
+}
+
+fn pending_personal_filter() -> bson::Document {
+    doc! {"collaboration":null,"created_by_user_id":null,
+    "$or":[{"pending_agent_ids.0":{"$exists":true}},{"followers.0":{"$exists":true}}]}
+}
+
+// Create the additional indexes outside startup admission. The selector can
+// run while the build is pending, including on a mixed fleet.
+pub(crate) async fn index_pending_requests(db: &Database) -> mongodb::error::Result<()> {
+    use crate::models::assistant_group::REQUESTS_COLLECTION_NAME;
+    use mongodb::{IndexModel, options::IndexOptions};
+    for (collection, name, keys, filter) in [
+        (
+            REQUESTS_COLLECTION_NAME,
+            "assistant_legacy_pending_requests",
+            doc! {"group_id":1,"created_at":1},
+            pending_request_filter(),
+        ),
+        (
+            GROUPS,
+            "assistant_personal_pending_wakes",
+            doc! {"pending_checked_at":1,"_id":1},
+            pending_personal_filter(),
+        ),
+    ] {
+        db.collection::<bson::Document>(collection)
+            .create_index(
+                IndexModel::builder()
+                    .keys(keys)
+                    .options(
+                        IndexOptions::builder()
+                            .name(name.to_owned())
+                            .partial_filter_expression(filter)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Personal groups store their queue on the group. Organization groups
+/// store it on requests. Deduplicate requests before joining so a busy
+/// group cannot consume more than one slot in the oldest-first rotation.
 pub async fn with_pending(db: &Database) -> AppResult<Vec<AssistantGroup>> {
+    use crate::models::assistant_group::REQUESTS_COLLECTION_NAME;
     let rows: Vec<AssistantGroup> = db
         .collection::<AssistantGroup>(GROUPS)
-        .find(doc! {"collaboration": null, "$or": [{"pending_agent_ids.0": {"$exists": true}}, {"followers.0": {"$exists": true}}, {"created_by_user_id": {"$type": "string"}}]})
-        .sort(doc! {"pending_checked_at": 1})
-        .hint(mongodb::options::Hint::Name(super::assistant_wake_service::GROUP_PENDING_INDEX.into()))
-        .limit(50)
+        .aggregate([
+            doc! {"$match":pending_personal_filter()},
+            doc! {"$sort":{"pending_checked_at":1}},
+            doc! {"$limit":50},
+            doc! {"$unionWith":{"coll":REQUESTS_COLLECTION_NAME,"pipeline":[
+                {"$match":pending_request_filter()},
+                {"$sort":{"group_id":1}},
+                {"$group":{"_id":"$group_id"}},
+                {"$lookup":{"from":GROUPS,"localField":"_id","foreignField":"_id","as":"group"}},
+                {"$unwind":"$group"},
+                {"$replaceWith":"$group"},
+                {"$match":{"collaboration":null,"created_by_user_id":{"$type":"string"}}}
+            ]}},
+            doc! {"$sort":{"pending_checked_at":1}},
+            doc! {"$limit":50},
+        ])
+        .with_type::<AssistantGroup>()
         .await?
         .try_collect()
         .await?;

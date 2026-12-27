@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, configure, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -43,6 +43,9 @@ vi.mock("@/hooks/use-auth-device", () => ({
     close: vi.fn(),
   }),
 }));
+
+// These tests submit real forms; on a slow runner one submit can take longer than the default second.
+configure({ asyncUtilTimeout: 5_000 });
 
 const originalAuth = useAuthStore.getState();
 const originalSolutions = { ...websiteRelease.solutions };

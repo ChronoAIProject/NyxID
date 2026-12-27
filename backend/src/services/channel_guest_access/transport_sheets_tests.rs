@@ -25,6 +25,7 @@ fn bot(f: &Fixture, platform: &str, id: &str) -> ChannelBot {
 }
 
 async fn slack_message(bot: &ChannelBot, event: Value) -> InboundMessage {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     let body = serde_json::to_vec(&json!({"type":"event_callback","event":event})).unwrap();
     let timestamp = chrono::Utc::now().timestamp().to_string();

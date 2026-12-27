@@ -1460,18 +1460,69 @@ pub(crate) async fn restrict_callback(
     body: bytes::Bytes,
 ) -> AppResult<bytes::Bytes> {
     let Some(chat) = chat else { return Ok(body) };
-    if !is_setup(db, &chat.conversation_id).await? {
+    let report = chat.workspace_report();
+    if !report && !is_setup(db, &chat.conversation_id).await? {
         return Ok(body);
     }
     if chat.guest || !chat.turn_live || chat.turn_stopped {
         return Err(AppError::AssistantTurnRequired);
     }
+    if report && super::guild::requester::live(db).await? {
+        return scoped_generation(
+            true,
+            true,
+            target.service.inference.is_some(),
+            method,
+            path,
+            body,
+        );
+    }
+    restrict_generation(
+        report,
+        target.service.inference.is_some(),
+        method,
+        path,
+        body,
+    )
+}
+
+pub(crate) fn restrict_generation(
+    report: bool,
+    inference: bool,
+    method: &str,
+    path: &str,
+    body: bytes::Bytes,
+) -> AppResult<bytes::Bytes> {
+    scoped_generation(report, false, inference, method, path, body)
+}
+
+pub(crate) fn retain_workspace_tools(tools: &mut Vec<serde_json::Value>, path: &str) {
+    tools.retain(|tool| {
+        let name = match path {
+            "chat/completions" => tool["function"]["name"].as_str(),
+            _ => tool["name"].as_str(),
+        };
+        matches!(tool["type"].as_str(), None | Some("function"))
+            && name.is_some_and(|name| {
+                name == "nyx__call_tool" || super::guild::requester::goals::native(name)
+            })
+    });
+}
+
+fn scoped_generation(
+    report: bool,
+    workspace: bool,
+    inference: bool,
+    method: &str,
+    path: &str,
+    body: bytes::Bytes,
+) -> AppResult<bytes::Bytes> {
     let mut parsed: serde_json::Value =
         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-    if target.service.inference.is_none()
-        || method != "POST"
-        || !execution::stateless_model_transport(path, &parsed)
-    {
+    if !inference || method != "POST" || !execution::stateless_model_transport(path, &parsed) {
+        if report {
+            return Err(AppError::AssistantTurnRequired);
+        }
         return Err(AppError::Forbidden(
             "Visitor setup only admits stateless model generation".into(),
         ));
@@ -1481,9 +1532,25 @@ pub(crate) async fn restrict_callback(
         .strip_prefix("v1/")
         .unwrap_or(path.trim_matches('/'));
     if !matches!(path, "responses" | "chat/completions" | "messages") {
+        if report {
+            return Err(AppError::AssistantTurnRequired);
+        }
         return Err(AppError::Forbidden(
             "Visitor setup requires a generation callback".into(),
         ));
+    }
+    if workspace && let Some(tools) = parsed["tools"].as_array_mut() {
+        retain_workspace_tools(tools, path);
+        if !tools.is_empty() {
+            parsed["tool_choice"] = if path == "messages" {
+                json!({"type":"auto"})
+            } else {
+                json!("auto")
+            };
+            return serde_json::to_vec(&parsed)
+                .map(bytes::Bytes::from)
+                .map_err(|_| AppError::AssistantTurnRequired);
+        }
     }
     parsed["tools"] = json!([]);
     parsed["tool_choice"] = if path == "messages" {
@@ -1491,6 +1558,11 @@ pub(crate) async fn restrict_callback(
     } else {
         json!("none")
     };
+    if report {
+        return serde_json::to_vec(&parsed)
+            .map(bytes::Bytes::from)
+            .map_err(|_| AppError::AssistantTurnRequired);
+    }
     // Token knobs are not route identity. Never modify model, target, semantic
     // headers or prompt; this remains NyxAgent's genuine configured owner call.
     let object = parsed.as_object_mut().expect("validated generation object");
@@ -1881,6 +1953,55 @@ async fn org_follow_setup_revocation(change: &str) {
         );
     }
     db.drop().await.unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_return_limits_all_generation_formats_to_workspace_functions() {
+    for path in ["responses", "chat/completions", "messages"] {
+        let tool = |name: &str| match path {
+            "messages" => json!({"name":name, "input_schema":{"type":"object"}}),
+            "chat/completions" => json!({"type":"function","function":{"name":name}}),
+            _ => {
+                json!({"type":"function","name":name,"parameters":{"type":"object","properties":{}}})
+            }
+        };
+        let allowed = tool("nyxid__guild_list_contacts");
+        let wrapper = tool("nyx__call_tool");
+        let mut tools = vec![
+            allowed.clone(),
+            wrapper.clone(),
+            tool("nyxid__machine_command"),
+        ];
+        if path != "messages" {
+            tools.push(json!({"type":"web_search","external_web_access":true}));
+        }
+        let mut body = json!({"model":"example","store":false,"tools":tools});
+        if path == "responses" {
+            body["stream"] = json!(true);
+            body["input"] = json!([{"role":"user","content":[{"type":"input_text","text":"Report the result."}]}]);
+            body["client_metadata"] = json!({"session_id":"session","thread_id":"thread","turn_id":"turn","root_turn_id":"root"});
+            body["include"] = json!(["reasoning.encrypted_content"]);
+            body["reasoning"] = json!({"effort":"medium","summary":"auto"});
+        }
+        let bytes =
+            scoped_generation(true, true, true, "POST", path, body.to_string().into()).unwrap();
+        let projected: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(projected["tools"], json!([allowed, wrapper]));
+        if path == "responses" {
+            for field in ["input", "client_metadata", "include", "reasoning", "stream"] {
+                assert_eq!(projected[field], body[field]);
+            }
+        }
+        assert_eq!(
+            projected["tool_choice"],
+            if path == "messages" {
+                json!({"type":"auto"})
+            } else {
+                json!("auto")
+            }
+        );
+    }
 }
 
 #[cfg(test)]

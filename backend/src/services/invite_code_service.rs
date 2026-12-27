@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use mongodb::bson::{self, doc};
 use mongodb::options::ReturnDocument;
-use rand::Rng;
+use rand::RngExt;
 use uuid::Uuid;
 
 use crate::errors::{AppError, AppResult};
@@ -67,10 +67,10 @@ const CODE_INSERT_MAX_ATTEMPTS: usize = 5;
 
 /// Generate a code like "NYX-XXXXXXXX" (8 random alphanumeric uppercase chars).
 pub fn generate_code() -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = crate::crypto::os_rng();
     let suffix: String = (0..CODE_SUFFIX_LEN)
         .map(|_| {
-            let idx = rng.gen_range(0..CODE_CHARSET.len());
+            let idx = rng.random_range(0..CODE_CHARSET.len());
             CODE_CHARSET[idx] as char
         })
         .collect();

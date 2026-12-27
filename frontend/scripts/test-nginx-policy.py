@@ -62,7 +62,6 @@ class PolicyInputs(unittest.TestCase):
         connect = spa.split("connect-src ", 1)[1].split('"', 1)[0].split()
         self.assertEqual(set(connect), {
             "'self'", "http://localhost:8080", "ws://localhost:8080",
-            "https://api.telegram.org", "https://aevatar-console-backend-api.aevatar.ai",
             "https://www.facebook.com", "https://connect.facebook.net", "https://graph.facebook.com",
             "https://assets.unicorn.studio", "https://storage.googleapis.com/unicornstudio-production/",
             "https://oauth.telegram.org",
@@ -79,6 +78,15 @@ class PolicyInputs(unittest.TestCase):
         self.assertNotIn("@@", "".join(files.values()))
         self.assertNotIn("$nyxid_referrer_policy", "".join(files.values()))
         self.assertNotIn("location = /privacy", files["default.conf"])
+
+    def test_public_hit_format_requires_explicit_opt_in(self):
+        for env in ({}, {"NYXID_PUBLIC_PAGE_HITS": "false"}, {"NYXID_PUBLIC_PAGE_HITS": "true; injected"}):
+            config = self.render(env)["default.conf"]
+            self.assertIn("access_log /var/log/nginx/access.log nyxid_frontend;", config)
+            self.assertNotIn("access_log /var/log/nginx/access.log nyxid_public_page_hit", config)
+        config = self.render({"NYXID_PUBLIC_PAGE_HITS": "true"})["default.conf"]
+        self.assertIn("access_log /var/log/nginx/access.log nyxid_frontend if=$nyxid_operational_log;", config)
+        self.assertIn("access_log /var/log/nginx/access.log nyxid_public_page_hit if=$nyxid_public_page_hit;", config)
 
     def test_export_preserves_length_and_propagates_abort(self):
         config = self.render({})["default.conf"]

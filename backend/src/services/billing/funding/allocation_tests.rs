@@ -916,6 +916,105 @@ pub(super) async fn pause_allowance_extra(period: &str) {
         resume.notified().await;
     }
 }
+
+#[tokio::test]
+async fn owner_usage_flags_provisional_wallet_share_until_extra_allowance_settles() {
+    use crate::handlers::billing::{UsageQuery, get_usage};
+    use crate::test_utils::{test_app_state, test_auth_user};
+    use axum::extract::{Query, State};
+
+    let (db, mut ctx, wallet, mut layers) =
+        super::pool_tests::fixture("usage_funding_pending").await;
+    ctx.pool_attempt = None;
+    db.collection::<Document>("usage_allowances")
+        .update_one(doc! {}, doc! { "$set": { "quantity": 100_000_i64 } })
+        .await
+        .unwrap();
+    // Half a microcredit per token. The estimate uses less than the actual turn.
+    layers[0].estimated_quantity = 57_951;
+    layers[0].credits_per_unit_pico = Some(500_000);
+    layers[0].reserved_credits = pico(57_951 * 500_000);
+    let hold = reserve_and_open_ordinary(&db, &ctx, &wallet, layers)
+        .await
+        .unwrap();
+    assert_eq!(hold.total_reserved_credits, Credits::ZERO);
+    let meter = finalize(&db, &ctx.billing_request_id, 74_292).await;
+    let period = meter.funding.as_ref().unwrap().allowance_reservations[0]
+        .period_id
+        .clone();
+    let state = test_app_state(db.clone());
+    let read = || async {
+        get_usage(
+            State(state.clone()),
+            test_auth_user(&wallet.owner_id),
+            Query(UsageQuery {
+                group_by: Some("turn".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0
+    };
+    assert!(read().await.totals.funding_pending);
+
+    // Stop after the reserved units are consumed but before the extra allocation.
+    let (arrived, resume): ExtraBarrier = Default::default();
+    EXTRA_BARRIERS
+        .lock()
+        .unwrap()
+        .insert(period, (arrived.clone(), resume.clone()));
+    let task_db = db.clone();
+    let task = tokio::spawn(async move { settle_usage_funding(&task_db, &meter).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified())
+        .await
+        .unwrap();
+    let during = read().await;
+    resume.notify_one();
+    let settlement = task.await.unwrap().unwrap();
+    let after = read().await;
+
+    for (usage, pending) in [(&during, true), (&after, false)] {
+        assert_eq!(usage.rows.len(), 1);
+        assert_eq!(usage.rows[0].funding_pending, pending);
+        assert_eq!(usage.totals.funding_pending, pending);
+        assert_eq!(
+            serde_json::to_value(usage).unwrap()["groups"][0]["funding_pending"],
+            pending
+        );
+        assert_eq!(usage.totals.estimated_credits_micros, Some(37_146));
+        assert_eq!(usage.totals.grant_credits, Some(Credits::ZERO));
+        assert_eq!(
+            usage.totals.estimated_credits,
+            Some(
+                usage
+                    .totals
+                    .wallet_credits
+                    .unwrap()
+                    .checked_add(usage.totals.allowance_credits.unwrap())
+                    .unwrap()
+            )
+        );
+    }
+    assert_eq!(during.totals.wallet_credits_micros, Some(8_170));
+    assert_eq!(during.totals.allowance_credits_micros, Some(28_975));
+    assert_eq!(after.totals.wallet_credits, Some(Credits::ZERO));
+    assert_eq!(
+        after.totals.allowance_credits,
+        Some(Credits::from_micros(37_146))
+    );
+    assert_eq!(settlement.wallet_charge_credits, Credits::ZERO);
+    assert_eq!(settlement.lago_billable_quantity_micros, 0);
+    let saved = db
+        .collection::<BillingWallet>(WALLETS)
+        .find_one(doc! { "_id": &wallet.id })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.balance_credits, wallet.balance_credits);
+    db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn competing_extra_allowance_consumption_uses_recorded_quantity_for_exact_wallet_remainder() {
     let (db, mut ctx, wallet, mut layers) =

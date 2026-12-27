@@ -146,17 +146,25 @@ pub async fn reconcile_active_dispatch(
     .await
 }
 
-pub async fn begin(db: &Database, user: &str, revision: &str) -> Option<String> {
+pub async fn begin(
+    db: &Database,
+    user: &str,
+    revision: &str,
+    pageview_revision: Option<&str>,
+) -> Option<String> {
     let durable = super::transaction_service::durable_database(db);
     let db = &durable;
     tokio::time::timeout(std::time::Duration::from_millis(250), async {
         let mut transaction = db.client().start_session().await?;
         transaction.start_transaction().read_concern(ReadConcern::snapshot()).write_concern(WriteConcern::majority()).await?;
         // Serialize admission with withdrawal and deletion on the source row.
-        let result = db.collection::<Document>("users").update_one(doc! {
+        let mut filter = doc! {
             "_id":user,"is_active":true,"user_type":{"$ne":"org"},"platform_personal_deleting":{"$ne":true},
             "profile_config.analytics.enabled":true,"profile_config.analytics.revision":revision
-        },doc! {"$inc":{"analytics_dispatch_sequence":1_i64}}).session(&mut transaction).await?;
+        };
+        super::analytics_consent_service::require_web_pageview_revision(&mut filter, pageview_revision);
+        let result = db.collection::<Document>("users").update_one(filter,
+            doc! {"$inc":{"analytics_dispatch_sequence":1_i64}}).session(&mut transaction).await?;
         if result.matched_count != 1 { return Err(AppError::Unauthorized("Analytics permission changed".into())); }
         // The source-row write above serializes concurrent admissions. Bound
         // retained uncertainty per account; losing vendor connectivity must
@@ -402,6 +410,76 @@ pub async fn attest_account_drained(
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn pageview_permission_is_independent_and_fences_stale_dispatches() {
+        use crate::models::user::UserType;
+        use crate::services::analytics_consent_service as consent;
+        use crate::test_utils::{connect_transaction_test_database, test_user};
+
+        let db = connect_transaction_test_database("web_pageview_permission").await;
+        let id = uuid::Uuid::new_v4().to_string();
+        db.collection::<crate::models::user::User>("users")
+            .insert_one(test_user(&id, UserType::Person))
+            .await
+            .unwrap();
+        let usage = consent::set(&db, &id, true).await.unwrap();
+        assert!(
+            consent::read_preferences(&db, &id)
+                .await
+                .unwrap()
+                .web_pageviews
+                .is_none()
+        );
+        let ungranted = uuid::Uuid::new_v4().to_string();
+        assert!(
+            consent::permitted_relay_revision(&db, &id, Some(&ungranted))
+                .await
+                .is_none()
+        );
+        assert!(
+            begin(&db, &id, &usage.revision, Some(&ungranted))
+                .await
+                .is_none()
+        );
+
+        let granted = consent::set_web_pageviews(&db, &id, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            consent::permitted_relay_revision(&db, &id, Some(&granted.revision)).await,
+            Some(usage.revision.clone())
+        );
+        let dispatch = begin(&db, &id, &usage.revision, Some(&granted.revision))
+            .await
+            .unwrap();
+        settle(&db, &dispatch, true).await.unwrap();
+        let withdrawn = consent::set_web_pageviews(&db, &id, false, Some(&granted.revision))
+            .await
+            .unwrap();
+        assert_eq!(consent::read(&db, &id).await.unwrap(), usage);
+        assert!(
+            begin(&db, &id, &usage.revision, Some(&granted.revision))
+                .await
+                .is_none()
+        );
+        assert!(begin(&db, &id, &usage.revision, None).await.is_some());
+
+        assert!(
+            consent::set_web_pageviews(&db, &id, true, Some(&granted.revision))
+                .await
+                .is_err()
+        );
+        let regranted = consent::set_web_pageviews(&db, &id, true, Some(&withdrawn.revision))
+            .await
+            .unwrap();
+        assert_ne!(regranted.revision, granted.revision);
+        assert!(
+            begin(&db, &id, &usage.revision, Some(&granted.revision))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn active_uncertain_cap_repair_resumes_capture_without_granting_erasure_drain() {
         crate::test_utils::init_test_audit_chain_hmac_key();
         let db =
@@ -463,7 +541,7 @@ mod tests {
                 .get_str("generation"),
             Ok(generation.as_str())
         );
-        assert!(begin(&db, &user, &consent.revision).await.is_none());
+        assert!(begin(&db, &user, &consent.revision, None).await.is_none());
         let actor = super::super::audit_service::AuditActor::from_auth_user(
             &crate::test_utils::test_auth_user(&uuid::Uuid::new_v4().to_string()),
         );
@@ -534,7 +612,7 @@ mod tests {
                 .unwrap(),
             31
         );
-        let resumed = begin(&db, &user, &renewed.revision)
+        let resumed = begin(&db, &user, &renewed.revision, None)
             .await
             .expect("repaired slot resumes opted-in capture");
         assert_ne!(&resumed, generation);
@@ -621,7 +699,7 @@ mod tests {
             .await
             .unwrap();
         for _ in 0..40 {
-            let dispatch = begin(&db, &id, &permission.revision)
+            let dispatch = begin(&db, &id, &permission.revision, None)
                 .await
                 .expect("permitted dispatch");
             settle(&db, &dispatch, true).await.unwrap();
@@ -635,7 +713,7 @@ mod tests {
         );
         let mut outstanding = Vec::new();
         for n in 0..32 {
-            let dispatch = begin(&db, &id, &permission.revision)
+            let dispatch = begin(&db, &id, &permission.revision, None)
                 .await
                 .expect("within uncertainty budget");
             if n % 2 == 0 {
@@ -649,7 +727,7 @@ mod tests {
                 .unwrap()
                 .database(db.name());
         assert!(
-            begin(&independent, &id, &permission.revision)
+            begin(&independent, &id, &permission.revision, None)
                 .await
                 .is_none()
         );
@@ -665,7 +743,7 @@ mod tests {
         // requests remain as proof and cannot be overwritten by later work.
         settle(&db, &outstanding[1], true).await.unwrap();
         assert!(
-            begin(&independent, &id, &permission.revision)
+            begin(&independent, &id, &permission.revision, None)
                 .await
                 .is_some()
         );

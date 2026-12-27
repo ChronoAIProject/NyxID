@@ -145,6 +145,41 @@ pub fn ensure_person_user(user: &User) -> AppResult<()> {
     }
 }
 
+pub(crate) fn set_display_name(
+    set_doc: &mut bson::Document,
+    display_name: Option<&str>,
+) -> AppResult<()> {
+    if let Some(name) = display_name {
+        if name.len() > 200 {
+            return Err(AppError::ValidationError(
+                "Display name must be 200 characters or less".to_string(),
+            ));
+        }
+        set_doc.insert("display_name", name);
+        set_doc.insert(crate::models::user::PROVIDER_DISPLAY_NAME, bson::Bson::Null);
+    }
+
+    Ok(())
+}
+
+pub(super) fn active_user_filter(id: impl Into<bson::Bson>) -> bson::Document {
+    let id = id.into();
+    doc! {"_id":id,"is_active":true,"platform_personal_deleting":{"$ne":true}}
+}
+
+/// Legacy user records without an explicit type are people.
+pub(super) fn active_person_filter(id: impl Into<bson::Bson>) -> bson::Document {
+    let mut filter = active_user_filter(id);
+    filter.insert(
+        "$or",
+        vec![
+            doc! {"user_type":"person"},
+            doc! {"user_type":{"$exists":false}},
+        ],
+    );
+    filter
+}
+
 /// Result of a successful registration.
 pub struct RegisterResult {
     pub user_id: String,

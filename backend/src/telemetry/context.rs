@@ -131,6 +131,49 @@ pub async fn emit_event(
     client.track(auth_user_id, event, &ctx, api_key_id).await;
 }
 
+/// Observe the server outcome through this process's metrics handle, even
+/// after a WebSocket upgrade or when optional vendor analytics is disabled.
+pub(crate) async fn observe_and_emit(
+    state: &crate::AppState,
+    actor_id: &str,
+    api_key_id: Option<&str>,
+    ctx: &TelemetryContext,
+    event: TelemetryEvent,
+) {
+    // Recognize server milestone types before the optional vendor permission gate.
+    // The private counter receives a closed label, without event properties or identity.
+    use crate::services::job_health::product::Milestone;
+    let milestone = match &event {
+        TelemetryEvent::UserSignedUp { .. } => Some(Milestone::Signup),
+        TelemetryEvent::UserEmailVerified => Some(Milestone::EmailVerified),
+        TelemetryEvent::AuthLoggedIn { method, .. } if method == "agent_key" => {
+            Some(Milestone::AgentLogin)
+        }
+        TelemetryEvent::AuthLoggedIn { .. } => Some(Milestone::Login),
+        TelemetryEvent::MfaChallengeSucceeded { .. } => Some(Milestone::MfaSucceeded),
+        TelemetryEvent::MfaChallengeFailed { .. } => Some(Milestone::MfaFailed),
+        TelemetryEvent::KeyCreated { .. } | TelemetryEvent::ApiKeyCreated { .. } => {
+            Some(Milestone::KeyCreated)
+        }
+        TelemetryEvent::KeyDeleted { .. } | TelemetryEvent::ApiKeyDeleted { .. } => {
+            Some(Milestone::KeyDeleted)
+        }
+        TelemetryEvent::ServiceDisconnected { .. } => Some(Milestone::ServiceDisconnected),
+        TelemetryEvent::McpSessionStarted { .. } => Some(Milestone::McpStarted),
+        TelemetryEvent::SshTunnelOpened { .. } => Some(Milestone::SshOpened),
+        TelemetryEvent::NodeConnected { .. } => Some(Milestone::NodeConnected),
+        TelemetryEvent::ApprovalDecided { .. } => Some(Milestone::ApprovalDecided),
+        TelemetryEvent::ProxySuccess { .. } => Some(Milestone::ProxyUpstreamSuccess),
+        TelemetryEvent::ProxyError { .. } => Some(Milestone::ProxyError),
+        _ => None,
+    };
+    if let Some(milestone) = milestone {
+        state.jobs.requests.record_milestone(milestone);
+    }
+
+    emit_event(state.telemetry.as_deref(), actor_id, api_key_id, ctx, event).await;
+}
+
 /// Axum extractor: return the request-scoped `TelemetryContext` if the
 /// telemetry middleware stashed one, or `TelemetryContext::default()`
 /// otherwise. Never errors. Handlers declare it in their signature:

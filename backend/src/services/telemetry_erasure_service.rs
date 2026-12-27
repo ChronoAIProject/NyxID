@@ -1,5 +1,6 @@
 //! Leased, fenced and bounded vendor erasure. Never dispatch while the source
 //! account exists: deletion must succeed before a vendor person can be removed.
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     errors::{AppError, AppResult},
     models::telemetry_erasure_job::{COLLECTION_NAME, TelemetryErasureJob},
@@ -62,7 +63,7 @@ pub async fn register_destinations(db: &Database, clients: &ErasureClients) -> A
 
 pub fn spawn_worker(db: crate::db::DbHandle, clients: ErasureClients) {
     let clients = Arc::new(clients);
-    crate::services::shutdown::process().spawn_worker(async move {
+    crate::services::shutdown::process().spawn_recurring(DbJob::PersonalErasure, async move {
         let mut timer = tokio::time::interval(Duration::from_secs(30));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -270,15 +271,35 @@ pub(crate) async fn completion_evidence(db: &Database, user: &str) -> AppResult<
         }
     }
 }
+const BACKFILL: &str = "telemetry-erasure-parent-backfill";
+
+/// Completed children can be the only surviving record of an intent.
+/// They still need the bounded walk, even without pending claims.
+async fn has_intents(db: &Database) -> AppResult<bool> {
+    Ok(jobs(db)
+        .aggregate([
+            doc! {"$sort":{"_id":1}},
+            doc! {"$limit":1},
+            doc! {"$project":{"_id":1}},
+            doc! {"$unionWith":{"coll":"security_remediation_progress","pipeline":[
+                {"$match":{"_id":BACKFILL,"cursor":{"$gt":""}}},{"$project":{"_id":1}}
+            ]}},
+            doc! {"$limit":1},
+        ])
+        .await?
+        .try_next()
+        .await?
+        .is_some())
+}
+
 /// Bounded restartable scan also discovers legacy per-destination-only jobs,
 /// including completed ones. The cursor advances after idempotent parent upsert.
 async fn backfill_intents(db: &Database) -> AppResult<()> {
     let durable = super::transaction_service::durable_database(db);
     let db = &durable;
     let progress = db.collection::<Document>("security_remediation_progress");
-    let key = "telemetry-erasure-parent-backfill";
     let cursor = progress
-        .find_one(doc! {"_id":key})
+        .find_one(doc! {"_id":BACKFILL})
         .await?
         .and_then(|row| row.get_str("cursor").ok().map(str::to_owned))
         .unwrap_or_default();
@@ -291,19 +312,44 @@ async fn backfill_intents(db: &Database) -> AppResult<()> {
         .try_collect()
         .await?;
     let mut next = String::new();
+    let mut parents = Vec::new();
     for row in &rows {
         let user = row
             .get_str("user_id")
             .map_err(|_| AppError::Internal("Invalid legacy erasure intent".into()))?;
-        ensure_job(db, user, None).await?;
         next = row
             .get_str("_id")
             .map_err(|_| AppError::Internal("Invalid erasure identifier".into()))?
             .to_owned();
+        let parent = job_id(user, None);
+        if next != parent {
+            parents.push((user, parent));
+        }
+    }
+    if !parents.is_empty() {
+        let ids: Vec<_> = parents.iter().map(|(_, id)| id).collect();
+        let existing: Vec<Document> = async {
+            jobs(db)
+                .find(doc! {"_id":{"$in":ids}})
+                .projection(doc! {"_id":1})
+                .await?
+                .try_collect()
+                .await
+        }
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!("Telemetry parent selection failed, checking each intent");
+            Vec::new()
+        });
+        for (user, id) in parents {
+            if !existing.iter().any(|p| p.get_str("_id") == Ok(id.as_str())) {
+                ensure_job(db, user, None).await?;
+            }
+        }
     }
     // Repeating the bounded walk covers concurrent legacy inserts behind cursor.
     progress
-        .update_one(doc! {"_id":key}, doc! {"$set":{"cursor":next}})
+        .update_one(doc! {"_id":BACKFILL}, doc! {"$set":{"cursor":next}})
         .upsert(true)
         .await?;
     Ok(())
@@ -523,12 +569,24 @@ pub async fn operator_reconcile_empty_inventory(
 async fn claim(db: &Database) -> AppResult<Option<TelemetryErasureJob>> {
     let token = uuid::Uuid::new_v4().to_string();
     let (_, revision) = inventory(db).await?;
-    let row=jobs(db).find_one_and_update(doc! {"$and":[
+    let due = doc! {"$and":[
         {"$or":[{"status":{"$in":["pending","in_flight","accepted","operator_action","failed"]}},{"status":"completed","completion_verified_at":null},
             {"destination_id":null,"inventory_revision":{"$ne":revision}}]},
         {"$or":[{"lease_expires_at":null},{"$expr":{"$lte":["$lease_expires_at","$$NOW"]}}]},
         {"$or":[{"retry_at":null},{"$expr":{"$lte":["$retry_at","$$NOW"]}}]}
-    ]},vec![doc! {"$set":{"status":"in_flight","lease_token":token,"lease_expires_at":{"$add":["$$NOW",LEASE_MS]},"updated_at":"$$NOW","attempts":{"$add":[{"$ifNull":["$attempts",0]},1]}}}])
+    ]};
+    // A changed destination inventory can reopen a verified parent. Use
+    // the claim's predicate, including its server clock, on both reads.
+    match jobs(db)
+        .find_one(due.clone())
+        .projection(doc! {"_id":1})
+        .await
+    {
+        Ok(None) => return Ok(None),
+        Ok(Some(_)) => {}
+        Err(_) => tracing::warn!("Telemetry erasure selection failed, attempting the live claim"),
+    }
+    let row=jobs(db).find_one_and_update(due,vec![doc! {"$set":{"status":"in_flight","lease_token":token,"lease_expires_at":{"$add":["$$NOW",LEASE_MS]},"updated_at":"$$NOW","attempts":{"$add":[{"$ifNull":["$attempts",0]},1]}}}])
         .sort(doc! {"created_at":1}).return_document(ReturnDocument::After).await?;
     row.map(bson::from_document)
         .transpose()
@@ -730,6 +788,12 @@ async fn process(
 pub(crate) async fn drain_once(db: &Database, clients: &ErasureClients) -> AppResult<()> {
     let durable = super::transaction_service::durable_database(db);
     let db = &durable;
+    if !has_intents(db).await.unwrap_or_else(|_| {
+        tracing::warn!("Telemetry erasure selection failed, checking intents individually");
+        true
+    }) {
+        return Ok(());
+    }
     backfill_intents(db).await?;
     for _ in 0..BATCH_SIZE {
         let Some(_work) = super::shutdown::process().background() else {
@@ -1207,7 +1271,7 @@ mod tests {
         // `begin` is a majority-write transaction bounded by its production
         // 250 ms deadline; require a responsive server before measuring it.
         crate::test_utils::await_responsive_majority_io(&db).await;
-        let held = dispatch::begin(&db, &user, &permission.revision)
+        let held = dispatch::begin(&db, &user, &permission.revision, None)
             .await
             .unwrap();
         let child = ensure_job(&db, &user, Some("historical-project"))
@@ -1367,7 +1431,8 @@ mod tests {
         let mut config = test_app_config();
         config.telemetry_dsn = Some("test-ingest".into());
         config.telemetry_host = Some(clients.0.values().next().unwrap().api_host.clone());
-        let telemetry = TelemetryClient::from_config(&config, Some(db.clone())).unwrap();
+        let telemetry =
+            TelemetryClient::from_config(&config, Some(db.clone()), Default::default()).unwrap();
         let root = crate::test_utils::with_manual_clock(async {
             telemetry
                 .track(
@@ -1526,9 +1591,10 @@ mod durability_tests {
         }
         commands.lock().unwrap().clear();
         register_destinations(&weak, &clients).await.unwrap();
-        let dispatch = super::super::analytics_dispatch_service::begin(&weak, &user, "revision")
-            .await
-            .unwrap();
+        let dispatch =
+            super::super::analytics_dispatch_service::begin(&weak, &user, "revision", None)
+                .await
+                .unwrap();
         assert!(
             super::super::analytics_dispatch_service::has_unsettled(&weak, &user)
                 .await
@@ -1726,4 +1792,44 @@ mod empty_inventory_tests {
         );
         db.drop().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn telemetry_erasure_reads_quiet_pages_and_rechecks_the_inventory() {
+    use crate::services::job_health::mongo::page_tests::{add, budget, database, id};
+    let db = database("quiet_telemetry_erasure").await;
+    let (_, revision) = inventory(&db).await.unwrap();
+    let now = bson::DateTime::now();
+    for (from, to) in [(0, 0), (0, 1), (1, 100), (100, 300)] {
+        add(&db,COLLECTION_NAME,(from..to).map(|i|doc! {"_id":job_id(&id(i),None),"user_id":id(i),"status":"completed","completion_verified_at":now,"inventory_revision":&revision,"created_at":now,"updated_at":now})).await;
+        eprintln!("telemetry {to}");
+        budget(
+            DbJob::PersonalErasure,
+            drain_once(&db, &ErasureClients::default()),
+            if to == 0 { 1 } else { 6 },
+        )
+        .await
+        .unwrap();
+    }
+
+    // An inventory change on a verified parent must reopen it in this pass.
+    let parent = job_id(&id(299), None);
+    jobs(&db)
+        .update_one(
+            doc! {"_id":&parent},
+            doc! {"$set":{"inventory_revision":"previous"}},
+        )
+        .await
+        .unwrap();
+    drain_once(&db, &ErasureClients::default()).await.unwrap();
+    assert!(
+        jobs(&db)
+            .find_one(
+                doc! {"_id":&parent,"status":"operator_action","inventory_revision":&revision}
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
+    db.drop().await.unwrap();
 }

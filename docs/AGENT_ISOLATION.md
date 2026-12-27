@@ -462,6 +462,12 @@ RBAC `permissions`. `exp` is the earlier parent/child credential expiry; it is
 omitted only for a nonexpiring credential. The resource server must validate
 the audience and credential type before accepting permissions.
 
+With [principal claims](SECURITY.md#principal-claims) enabled on the catalog,
+successful ordinary key evidence also returns `principal_kind: agent`,
+`api_key_id` equal to `jti`, `owner_sub` equal to `sub`, and `org_id` for an
+organization-owned key. The same field names apply to signed proxy assertions.
+The opt-in does not widen introspection eligibility.
+
 Verification reuses the live API-key authentication constructor and requires an
 active owner, a general-purpose key with `proxy` scope, an active owner-bound
 HTTP connection to the catalog, and a current key service grant. Connection IDs

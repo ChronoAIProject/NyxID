@@ -14,9 +14,9 @@ async function viewport(page: Page, height: number, offsetTop = 0) {
   }, { height, offsetTop });
 }
 
-for (const engine of ["actor", "NyxAgent", "group"] as const) {
+for (const engine of ["NyxAgent", "group"] as const) {
   test(`mobile composer and transcript handle keyboard resize (${engine})`, async ({ page }) => {
-    await openAssistant(page, { faults: { nyxagentEnabled: engine !== "actor" } });
+    await openAssistant(page, { faults: { nyxagentEnabled: true } });
     if (engine === "group") {
       await page.getByRole("region", { name: "Crews", exact: true }).getByRole("button", { name: "New crew" }).click();
       const dialog = page.getByRole("dialog", { name: "New crew", exact: true });

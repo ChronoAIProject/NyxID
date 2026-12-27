@@ -34,6 +34,11 @@ pub(crate) fn redact_key(text: &str, key: &str) -> String {
 /// access; specialist threads carry exactly their agent's grants.
 #[derive(Clone, Debug)]
 pub enum KeyAuthority {
+    OrgWorkspace(
+        AgentGrants,
+        crate::models::agent_operation_scope::OperationScopes,
+        String,
+    ),
     OrgChannelGuest(
         AgentGrants,
         crate::models::agent_operation_scope::OperationScopes,
@@ -58,6 +63,31 @@ pub enum KeyAuthority {
 }
 
 impl KeyAuthority {
+    pub(crate) fn workspace(agent: &AssistantAgent) -> Self {
+        let mut grants = agent.grants.clone();
+        grants.account_read = false;
+        Self::OrgWorkspace(
+            grants,
+            agent.operation_scopes.clone(),
+            agent.user_id.clone(),
+        )
+    }
+
+    /// Use the grants fenced in the admission transaction. The caller's
+    /// agent snapshot may have been read before a concurrent grant edit.
+    pub(crate) fn into_workspace(self, organization: &str) -> AppResult<Self> {
+        match self {
+            Self::Subagent(mut grants, scopes, owner, _)
+            | Self::OrgWorkspace(mut grants, scopes, owner)
+                if owner == organization =>
+            {
+                grants.account_read = false;
+                Ok(Self::OrgWorkspace(grants, scopes, owner))
+            }
+            _ => Err(AppError::AssistantTurnRequired),
+        }
+    }
+
     pub fn is_shared(&self) -> bool {
         match self {
             Self::Shared(..) => true,
@@ -107,7 +137,9 @@ impl KeyAuthority {
                 "allow_all_services":false,"allow_all_nodes":false,"allow_auto_connected_services":false,
                 "allowed_service_ids":[],"allowed_platform_service_ids":[],"allowed_node_ids":[],"scopes":ASSISTANT_SCOPES,
             },
-            Self::Shared(grants, scopes, owner) | Self::OrgChannelGuest(grants, scopes, owner) => {
+            Self::OrgWorkspace(grants, scopes, owner)
+            | Self::Shared(grants, scopes, owner)
+            | Self::OrgChannelGuest(grants, scopes, owner) => {
                 doc! {
                     "assistant_agent_owner_id": owner,
                     "assistant_operation_scopes": bson::to_bson(scopes).expect("operation scope serialization"),
@@ -190,6 +222,38 @@ pub async fn authority_in_session(
 }
 
 pub(crate) async fn authority_with_access(
+    db: &Database,
+    conversation: &AssistantConversation,
+    session: &mut ClientSession,
+    snapshot: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
+    turn_admission: bool,
+) -> AppResult<KeyAuthority> {
+    if super::guild::requires_authority(conversation) {
+        Box::pin(super::guild::worker::check_turn(db, conversation)).await?;
+    }
+    resolve_key_authority(db, conversation, session, snapshot, turn_admission).await
+}
+
+/// Only a synthesis, result correction or authorization continuation may resolve an idle execution
+/// key. Admission consumes the checkpoint in this transaction before dispatch.
+pub(super) async fn synthesis_authority(
+    db: &Database,
+    conversation: &AssistantConversation,
+    session: &mut ClientSession,
+    claim: &super::guild::worker::ClaimInput,
+) -> AppResult<KeyAuthority> {
+    if conversation.guild_run_id.as_deref() != claim.prior_run()
+        || claim.prior_run().is_none()
+        || conversation.active_turn.is_some()
+        || !conversation.automation_thread
+        || (claim.checkpoint.is_none() && claim.children.is_empty() && !claim.correction())
+    {
+        return Err(AppError::AssistantTurnRequired);
+    }
+    resolve_key_authority(db, conversation, session, None, true).await
+}
+
+async fn resolve_key_authority(
     db: &Database,
     conversation: &AssistantConversation,
     session: &mut ClientSession,
@@ -349,6 +413,11 @@ pub(crate) async fn authority_with_access(
             .await?
             .ok_or_else(destroyed)?
     };
+    if super::guild::execution_thread(conversation)
+        && super::guild::organization::owned_thread(db, conversation, session).await?
+    {
+        return Ok(KeyAuthority::workspace(&agent));
+    }
     if let Some(shared) = snapshot.and_then(|a| a.shared()) {
         let mut grants = agent.grants.clone();
         grants.account_read = false;
@@ -495,6 +564,23 @@ pub(crate) async fn allows_implicit_model_transport(
     let (Some(key_id), Some(catalog)) = (auth.api_key_id.as_deref(), catalog) else {
         return Ok(false);
     };
+    if let Some(work) = auth.org_agent_access.as_ref().and_then(|a| a.workspace()) {
+        if work.route.profile.starts_with("nyxid/")
+            || !match catalog {
+                ModelCatalogRef::Id(id) => {
+                    work.route.catalog == id && work.route.connection.is_none()
+                }
+                ModelCatalogRef::Slug(slug) => {
+                    work.route.slug == slug && work.route.connection.is_some()
+                }
+            }
+        {
+            return Ok(false);
+        }
+        work.payer
+            .validate(db, work.payer.owner(), &auth.user_id.to_string())
+            .await?;
+    }
     let mut filter = match catalog {
         ModelCatalogRef::Id(id) => doc! {"_id": id},
         ModelCatalogRef::Slug(slug) => doc! {"slug": slug},
@@ -717,13 +803,23 @@ pub async fn exists(db: &Database, user_id: &str) -> AppResult<bool> {
 }
 
 /// A generation boundary must not invalidate another family's pending work.
-/// Called only for invocation-controlled transitions, within admission's txn.
+/// Checked inside admission. Only a child synthesis for the same admitted
+/// organization run can proceed with watches parked by its earlier turns.
 pub(crate) async fn require_invocation_boundary_clear(
     db: &Database,
     owner: &str,
     conversation: &str,
+    synthesis: Option<&str>,
     session: &mut ClientSession,
 ) -> AppResult<()> {
+    let mut watches = doc! {"user_id":owner,"conversation_id":conversation,
+    "state":{"$in":["submitting","waiting","cancelling","ready","queued"]}};
+    if let Some(run) = synthesis {
+        watches.extend(
+            doc! {"$nor":[{"workspace_owner":owner,"workspace_parent":run,
+            "state":{"$in":["waiting","ready","queued"]}}]},
+        );
+    }
     let checks = [
         (
             crate::models::assistant_acknowledgement::COLLECTION_NAME,
@@ -735,7 +831,7 @@ pub(crate) async fn require_invocation_boundary_clear(
         ),
         (
             crate::models::async_service_operation::COLLECTION_NAME,
-            doc! {"user_id":owner,"conversation_id":conversation,"state":{"$in":["submitting","waiting","cancelling","ready","queued"]}},
+            watches,
         ),
         (
             crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME,
@@ -901,6 +997,7 @@ pub async fn load_or_provision_in_session(
         None,
         ApiKeyPurpose::General,
         false,
+        Default::default(),
         Some(&mut *session),
     )
     .await?;
@@ -1237,6 +1334,9 @@ pub(crate) async fn validate_claimed(
     row: &AssistantConversation,
     credential: &AssistantCredential,
 ) -> AppResult<()> {
+    if super::guild::requires_authority(row) {
+        Box::pin(super::guild::worker::check_turn(db, row)).await?;
+    }
     let mut filter = super::assistant_nyxagent::WorkerFence::capture(row)?.filter();
     if let Some(turn) = row
         .active_turn
@@ -1337,6 +1437,8 @@ async fn ordinary_private_thread(
             "collaboration": null, "group_id": null, "group_request_id": null,
             "shared_agent_thread": {"$ne": true}, "guest_turn": {"$ne": true},
             "guest_model_setup": {"$ne": true}, "automation_thread": {"$ne": true},
+            "guild_run_id": null, "active_turn.guild": null,
+            "active_turn.events.guild_input": {"$exists": false},
             "voice_parent_conversation_id": null,
             "channel": null, "platform_thread": null,
             "platform_cleanup_pending": {"$ne": true},

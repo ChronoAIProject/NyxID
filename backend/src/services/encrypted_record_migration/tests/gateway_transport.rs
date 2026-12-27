@@ -35,7 +35,7 @@ fn gateway_transport_authenticates_exact_bytes_scope_and_the_rewrap_winner() {
         // Re-serializing this JSON would change its hash and drop the duplicate member.
         let bytes = "{ \"name\":\"α\", \"name\":\"β\", \"credentials\":{} }\n".as_bytes();
         use sha2::{Digest, Sha256};
-        let hash = format!("sha256:{:x}", Sha256::digest(bytes));
+        let hash = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
         let legacy = hex::decode(LEGACY_REQUEST).unwrap();
         let mut source = prepared.clone();
         source.remove("secret_context_versions");

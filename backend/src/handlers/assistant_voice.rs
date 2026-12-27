@@ -6,6 +6,7 @@ mod socket;
 pub use dictation::{dictation_options, dictation_stream};
 pub use socket::stream;
 // First-party browser voice adapter and durable request dispatch.
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -263,20 +264,23 @@ fn require_origin(
 }
 
 pub(crate) fn spawn_dispatch(state: AppState) {
-    state.shutdown.clone().spawn_worker(Box::pin(async move {
-        loop {
-            tokio::select! {
-                () = state.shutdown.intake_stopped() => break,
-                () = crate::services::voice::dispatch_wakeup() => {},
+    state.shutdown.clone().spawn_recurring(
+        DbJob::Voice,
+        Box::pin(async move {
+            loop {
+                tokio::select! {
+                    () = state.shutdown.intake_stopped() => break,
+                    () = crate::services::voice::dispatch_wakeup() => {},
+                }
+                let Some(_work) = state.shutdown.background() else {
+                    break;
+                };
+                if sweep(&state).await.is_err() {
+                    tracing::warn!("Voice request dispatch deferred to reconciliation");
+                }
             }
-            let Some(_work) = state.shutdown.background() else {
-                break;
-            };
-            if sweep(&state).await.is_err() {
-                tracing::warn!("Voice request dispatch deferred to reconciliation");
-            }
-        }
-    }));
+        }),
+    );
 }
 
 #[cfg(test)]

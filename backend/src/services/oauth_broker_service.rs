@@ -1213,6 +1213,11 @@ mod tests {
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled,
             first_party_management: false,
+            organization_directory_enabled: false,
+            identity_event_url: None,
+            identity_event_secret_encrypted: None,
+            identity_event_generation: None,
+            org_ids: Vec::new(),
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,
@@ -1519,6 +1524,11 @@ mod tests {
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: true,
             first_party_management: false,
+            organization_directory_enabled: false,
+            identity_event_url: None,
+            identity_event_secret_encrypted: None,
+            identity_event_generation: None,
+            org_ids: Vec::new(),
             revocation_webhook_url: Some(webhook_url.to_string()),
             revocation_webhook_secret_encrypted: Some(encrypted_secret),
             connection_webhook_url: None,
@@ -2685,8 +2695,10 @@ mod tests {
 
         use hmac::Mac as _;
         type HmacSha256 = hmac::Hmac<sha2::Sha256>;
-        let mut mac =
-            <HmacSha256 as hmac::Mac>::new_from_slice(raw_secret.as_bytes()).expect("HMAC key");
+        let mut mac = <HmacSha256 as crate::crypto::hmac_keys::HmacKeyInit>::new_from_slice(
+            raw_secret.as_bytes(),
+        )
+        .expect("HMAC key");
         mac.update(&captured.body);
         let expected_signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
         assert_eq!(captured.signature, expected_signature);

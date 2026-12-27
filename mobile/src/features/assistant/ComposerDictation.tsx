@@ -301,6 +301,7 @@ function DictationInline({
             {capturing ? (
               <DictationWaveform
                 subscribe={dictation.subscribeLevel}
+                active={phase === "listening"}
                 height={22}
               />
             ) : (

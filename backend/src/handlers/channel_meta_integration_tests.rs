@@ -1,5 +1,6 @@
 //! Full relay contracts with raw signed Meta batches and real reply-token auth.
 use super::*;
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::services::channel_adapters::meta::{self, tests::fixture};
 use crate::services::channel_platform::PlatformAdapter;
 use axum::{
@@ -15,7 +16,7 @@ use wiremock::{
     matchers::{method, path, query_param},
 };
 
-async fn configure(state: &AppState, bot: &ChannelBot) {
+pub(in crate::handlers) async fn configure(state: &AppState, bot: &ChannelBot) {
     let descriptor = crate::services::channel_meta_service::adapter(&bot.platform)
         .unwrap()
         .platform_credentials()
@@ -62,14 +63,14 @@ fn signed(body: &[u8]) -> HeaderMap {
     );
     headers
 }
-fn event(asset: &str, sender: &str, mid: &str) -> serde_json::Value {
+pub(in crate::handlers) fn event(asset: &str, sender: &str, mid: &str) -> serde_json::Value {
     serde_json::json!({"sender":{"id":sender},
         "recipient":{"id":asset},
         "timestamp":Utc::now().timestamp_millis(),
         "message":{"mid":mid,
             "text":"Synthetic customer question"}})
 }
-async fn route(state: &AppState, bot: &ChannelBot, callback: &str) {
+pub(in crate::handlers) async fn route(state: &AppState, bot: &ChannelBot, callback: &str) {
     let agent = uuid::Uuid::new_v4().to_string();
     state
         .db

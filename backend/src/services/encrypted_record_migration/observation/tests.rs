@@ -106,9 +106,11 @@ async fn fixture(f: &Family, keys: &EncryptionKeys, current: bool) -> Document {
             }
         }
         Adapter::CatalogCa => {
-            let ca =
-                ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
-                    .unwrap();
+            let ca = ssh_key::PrivateKey::random(
+                &mut ssh_key::rand_core::OsRng,
+                ssh_key::Algorithm::Ed25519,
+            )
+            .unwrap();
             let public = ca.public_key().to_openssh().unwrap();
             let bytes = crate::services::ssh_ca_record_service::encrypt(
                 keys,

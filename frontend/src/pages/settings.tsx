@@ -28,10 +28,12 @@ import { api, apiFetch, apiClient, ApiError } from "@/lib/api-client";
 import { validateAccountExport } from "@/lib/account-export";
 import { ACCOUNT_DELETION_POLICY_VERSION } from "@/lib/account-deletion-policy";
 import { AccountDeletionDisclosure } from "@/components/shared/account-deletion-disclosure";
-import { disableTelemetry } from "@/lib/telemetry";
+import { disableTelemetry, isDntActive } from "@/lib/telemetry";
 import {
   readAnalyticsConsent,
   saveAnalyticsConsent,
+  saveWebPageviewConsent,
+  webPageviewDisclosure,
 } from "@/lib/analytics-consent";
 import type { User, Session } from "@/types/api";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -1082,6 +1084,9 @@ function PrivacyTab() {
   const persistenceError = useConsentStore((s) => s.persistenceError);
   const setConsent = useConsentStore((s) => s.setConsent);
   const accountId = useAuthStore((s) => s.user?.id);
+  const { data: config } = usePublicConfig({ analyticsOnly: true });
+  const pendingPageviewChoice = useConsentStore((s) => s.pendingWebPageviewChoice);
+  const [savingPageviews, setSavingPageviews] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
   const permission = useQuery({
@@ -1094,6 +1099,9 @@ function PrivacyTab() {
     permission.data?.diagnostics_available &&
     consentEnabled &&
     devicePolicy === 2;
+  const canEnablePageviews = config?.web_pageviews_offered === true
+    && permission.data?.enabled === true && consentEnabled && !isDntActive();
+  const canWritePageviews = !savingPageviews && !permission.isFetching && !permission.isError;
   async function handleToggle(next: boolean, policy: 1|2 = 1) {
     if (!accountId) return;
     setSaving(true);
@@ -1106,6 +1114,19 @@ function PrivacyTab() {
       );
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handlePageviewToggle(next: boolean) {
+    if (!accountId || !permission.data?.web_pageviews || savingPageviews) return;
+    setSavingPageviews(true);
+    try {
+      await saveWebPageviewConsent(accountId, next, permission.data.web_pageviews.revision);
+    } catch {
+      toast.error(translateUi("Could not save your web pageview choice. Try again in Settings → Privacy."));
+    } finally {
+      await permission.refetch();
+      setSavingPageviews(false);
     }
   }
 
@@ -1275,6 +1296,40 @@ function PrivacyTab() {
           />
         }
       />
+      {permission.data?.web_pageviews && (config?.web_pageviews_offered || permission.data.web_pageviews.revision || pendingPageviewChoice !== null) && (
+        <GroupedRow
+          title={translateUi("Web pageview analytics")}
+          description={
+            <>
+              <span>{webPageviewDisclosure()}</span>
+              {permission.data.web_pageviews.enabled && !canEnablePageviews && (
+                <span role="status" className="mt-1 block">
+                  {translateUi("Web pageviews are enabled in your account but inactive in this browser.")}
+                </span>
+              )}
+            </>
+          }
+          accessory={
+            <>
+              {pendingPageviewChoice !== null && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  isLoading={savingPageviews}
+                  disabled={!canWritePageviews || (pendingPageviewChoice && !canEnablePageviews)}
+                  onClick={() => void handlePageviewToggle(pendingPageviewChoice)}
+                >{translateUi("Retry web pageview choice")}</Button>
+              )}
+              <Switch
+                checked={permission.data.web_pageviews.enabled && pendingPageviewChoice === null}
+                disabled={!canWritePageviews || pendingPageviewChoice === false || (!permission.data.web_pageviews.enabled && !canEnablePageviews)}
+                onCheckedChange={(next) => void handlePageviewToggle(next)}
+                aria-label={translateUi("Allow web pageviews")}
+              />
+            </>
+          }
+        />
+      )}
         {permission.data?.diagnostics_offered === true && (
           <GroupedRow
             title={translateUi("Crash diagnostics")}

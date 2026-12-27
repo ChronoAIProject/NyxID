@@ -80,6 +80,17 @@ export function createAutomationsApi(request: JsonRequest) {
         );
       return row;
     },
+    async runDetail(id: string, runId: string, signal?: AbortSignal) {
+      const path = `${automationPath(id)}/runs/${automationIdSchema.parse(runId)}`;
+      const run = automationRunSchema.parse(
+        await request(path, { method: "GET", signal }),
+      );
+      if (run.id !== runId)
+        throw localizedError(
+          "The server returned a different run. Please reload.",
+        );
+      return run;
+    },
     async runs(
       id: string,
       cursor?: AutomationRunsCursor,

@@ -1,4 +1,5 @@
 //! Advance the validated chain independently of financial settlement.
+use crate::services::job_health::mongo::DbJob;
 use std::time::Duration;
 
 use mongodb::{
@@ -35,24 +36,26 @@ pub(crate) fn spawn(db: &Database, config: &AppConfig) -> Option<tokio::task::Jo
     }
     let db = durable_database(db);
     let issuer = config.jwt_issuer.clone();
-    Some(shutdown::process().spawn_worker(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        while let Some(_work) = shutdown::process().tick(&mut interval).await {
-            for _ in 0..PASS_LIMIT {
-                match process(&db, &issuer).await {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(_) => {
-                        tracing::warn!(
-                            "Sandbox usage validation will retry after a storage or state error"
-                        );
-                        break;
+    Some(
+        shutdown::process().spawn_recurring(DbJob::SandboxValidation, async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while let Some(_work) = shutdown::process().tick(&mut interval).await {
+                for _ in 0..PASS_LIMIT {
+                    match process(&db, &issuer).await {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(_) => {
+                            tracing::warn!(
+                                "Sandbox usage validation will retry after a storage or state error"
+                            );
+                            break;
+                        }
                     }
                 }
             }
-        }
-    }))
+        }),
+    )
 }
 
 pub(in crate::services::billing) async fn process(

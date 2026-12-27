@@ -1,4 +1,4 @@
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 
 /// Length of a generated API key in bytes (before encoding).
@@ -30,7 +30,7 @@ pub fn agent_key_display_prefix(secret: &str) -> Option<&str> {
 /// - `hash`: SHA-256 hash of the full key, stored for verification
 pub fn generate_api_key() -> (String, String, String) {
     let mut bytes = [0u8; API_KEY_LENGTH];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::crypto::os_rng().fill_bytes(&mut bytes);
 
     let hex_encoded = hex::encode(bytes);
     let full_key = format!("nyx_{hex_encoded}");
@@ -46,7 +46,7 @@ pub fn generate_api_key() -> (String, String, String) {
 /// PKCE code verifiers, and other one-time-use secrets.
 pub fn generate_random_token() -> String {
     let mut bytes = [0u8; RANDOM_TOKEN_LENGTH];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::crypto::os_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

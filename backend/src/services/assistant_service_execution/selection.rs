@@ -293,7 +293,7 @@ pub async fn bind_owner_selection(
             &memberships,
         )
         .await?;
-    if row.shared_agent_thread {
+    let shared = if row.shared_agent_thread {
         let agent = row
             .agent_id
             .as_ref()
@@ -321,7 +321,10 @@ pub async fn bind_owner_selection(
                 );
             }
         }
-    }
+        Some(access)
+    } else {
+        None
+    };
     let choices: Vec<_> =
         if let Some(exact) = visible.iter().find(|item| item.service.id == reference) {
             vec![exact]
@@ -349,6 +352,11 @@ pub async fn bind_owner_selection(
             if usable.is_empty() { matching } else { usable }
         };
     if choices.is_empty() {
+        if let Some(access) = shared
+            && let Some(refusal) = access.selection_refusal(db, reference).await?
+        {
+            return Err(refusal);
+        }
         return Err(AppError::ServiceSelectionInvalid {
             reason: "connection_unavailable",
             message: "The selected connection no longer exists or is not accessible. Reconnect it or restore access in Connections. Use the connection ID, not a credential key or catalog service ID; no other account was selected.",

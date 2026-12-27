@@ -14,7 +14,7 @@ export type LoginRequestHints = RequestedPermissions & {
   expiry_days: "7" | "30" | "90" | "365" | "none";
   platform: "generic" | "codex" | "claude-code" | "openclaw";
   show_details: boolean;
-  errors: string[];
+  errors: (string | { message: string; parameter: string })[];
   query: string;
 };
 
@@ -67,15 +67,16 @@ export function parseLoginRequestHints(
   }
   for (const name of new Set(params.keys())) {
     if (!singles.includes(name) && !Object.hasOwn(lists, name))
-      result.errors.push(
-        `Unsupported request parameter: ${name.slice(0, 64)}.`,
-      );
+      result.errors.push({
+        message: "Unsupported request parameter: {{parameter}}.",
+        parameter: name.slice(0, 64),
+      });
   }
   const single = (name: string): string | undefined => {
     const values = params.getAll(name);
     if (!values.length) return undefined;
     if (values.length !== 1 || hasControls(values[0] ?? "")) {
-      result.errors.push(`Invalid or duplicate ${name}.`);
+      result.errors.push({ message: "Invalid or duplicate {{parameter}}.", parameter: name });
       return undefined;
     }
     return values[0];
@@ -101,7 +102,7 @@ export function parseLoginRequestHints(
     const value = single(name);
     if (value === undefined) continue;
     if (!(choices as readonly string[]).includes(value))
-      result.errors.push(`Invalid ${name}.`);
+      result.errors.push({ message: "Invalid {{parameter}}.", parameter: name });
     else Object.assign(result, { [name]: value });
   }
   const name = single("key_name");
@@ -126,12 +127,12 @@ export function parseLoginRequestHints(
     if (!params.has(name)) continue;
     const rawValues = params.getAll(name).join(",");
     if (rawValues.length > limit || hasControls(rawValues)) {
-      result.errors.push(`Invalid or oversized ${name}.`);
+      result.errors.push({ message: "Invalid or oversized {{parameter}}.", parameter: name });
       continue;
     }
     const values = [...new Set(rawValues.split(",").map((v) => v.trim()))];
     if (values.some((v) => !v)) {
-      result.errors.push(`Empty ${name} value.`);
+      result.errors.push({ message: "Empty {{parameter}} value.", parameter: name });
       continue;
     }
     result[name] = values;

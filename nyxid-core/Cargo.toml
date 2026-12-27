@@ -15,11 +15,11 @@ hex = "0.4.3"
 mongodb.workspace = true
 nyxid-machine = { path = "../machine" }
 nyxid-permissions = { path = "../permissions" }
-rand = "0.8.5"
+rand = "0.10.4"
 serde.workspace = true
 serde_bytes = "0.11"
 serde_json.workspace = true
-sha2 = "0.10.9"
+sha2 = "0.11"
 thiserror = "2.0.18"
 tracing.workspace = true
 utoipa = { version = "5.4", features = ["axum_extras", "uuid", "chrono"] }

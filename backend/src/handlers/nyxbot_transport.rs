@@ -107,8 +107,28 @@ pub(super) async fn reconcile(state: &AppState) -> AppResult<()> {
     // the final decision still uses the existing live per-person resolver.
     let mut forward = vec![doc! {"platform": {"$in": ["telegram", "telegram-new"]}}];
     let mut backward = Vec::new();
-    for (platform, flag) in feature_flag_service::NYXBOT_GATEWAY_FLAGS {
-        match feature_flag_service::flag_enabled_people(&state.db, flag).await? {
+    let targets = match feature_flag_service::gateway_targets(&state.db).await {
+        Ok(targets) => targets.into_iter().map(Some).collect(),
+        Err(_) => {
+            tracing::warn!("Transport page selection failed, checking flags individually");
+            let mut targets = Vec::new();
+            for (_, flag) in feature_flag_service::NYXBOT_GATEWAY_FLAGS {
+                // An unreadable pilot cannot select a move in either direction.
+                targets.push(
+                    feature_flag_service::flag_enabled_people(&state.db, flag)
+                        .await
+                        .ok(),
+                );
+            }
+            targets
+        }
+    };
+    for ((platform, _), people) in feature_flag_service::NYXBOT_GATEWAY_FLAGS
+        .iter()
+        .zip(targets)
+    {
+        let Some(people) = people else { continue };
+        match people {
             None => {
                 forward.push(doc! {"platform": platform});
                 backward.push(doc! {"platform": platform});
@@ -125,7 +145,7 @@ pub(super) async fn reconcile(state: &AppState) -> AppResult<()> {
     // Pending preparations must retain their key references until they finish
     // or the stale reaper clears them. In particular, relay retries become due
     // sooner than the stale interval and must not orphan a previous key.
-    if let Some(row) = channels.find_one_and_update(
+    if !backward.is_empty() && let Some(row) = channels.find_one_and_update(
         doc! {"status": "active", "transport": "gateway", "pending_route_api_key_id": null, "$and": [
             {"$or": backward}, {"$or": [{"relay_attempted_at": null}, {"relay_attempted_at": {"$lte": recheck}}]}
         ]}, doc! {"$set": {"relay_attempted_at": bson::DateTime::now()}},

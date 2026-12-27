@@ -1,7 +1,9 @@
+import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { useCardTranslation } from "@/components/assistant/card-language";
 import type { translateUi as translate } from "@/i18n/use-ui-translation";
 import { AssistantLinkModal } from "./assistant-link-modals";
 import { useCreateAssistantConnectLink } from "@/hooks/use-connect-links";
+import { KeyServiceAccess } from "@/components/shared/key-service-access";
 import { DecisionReceipt } from "./decision-receipt";
 import { STATUS_CARD_MAX_W } from "@/lib/assistant/banner";
 import { AuthoredSkillCard } from "./authored-skill-card";
@@ -18,9 +20,46 @@ import { ASSISTANT_BOX } from "./ui/surfaces";
 import { TimeLeft, URGENT_THRESHOLD_MS, remainingLabel } from "./blocks/approval-card";
 import { cn } from "@/lib/utils";
 import { actionRiskLabel, confirmationReason } from "@/lib/assistant/nyxbot-labels";
+import { ComputerDecision } from "./workspace-computer";
+import { LeaveDecision } from "./workspace-leave";
+import { CmaDecision } from "./workspace-setup/cma-decision";
 import type { NyxAgentAcknowledgement, NyxAgentAccessMode } from "@/schemas/assistant-nyxagent";
 
+// Only the card's fixed labels are translated. Names, identifiers and
+// preload paths are literal values from the original review.
+function skillReview(translateUi: typeof translate, row: NyxAgentAcknowledgement) {
+  if (row.kind !== "skills" && row.tool_name !== "nyxid__set_agent_skills") return;
+  const [header = "", ...lines] = row.summary.split("\n");
+  const selection = /^Skills for (.+) at revision (\d+):$/.exec(header);
+  const proposal = /^Skill for (.+):$/.exec(header);
+  if (!lines.length || (!selection && !proposal)) return;
+  const heading = selection
+    ? translateUi("Skills for {{agent}} · Revision {{revision}}", { agent: selection[1], revision: selection[2] })
+    : translateUi("Requested skill for {{agent}}", { agent: proposal?.[1] });
+  const details = lines.map((line) => {
+    if (line === "  Disabled") return translateUi("Disabled");
+    if (line === "  Preload off") return translateUi("Preload off");
+    if (line.startsWith("  Preload ")) return translateUi("Preload {{paths}}", { paths: line.slice("  Preload ".length) });
+    if (line.startsWith("  Keep available preload files ")) return translateUi("Keep available preload files {{paths}}", { paths: line.slice("  Keep available preload files ".length) });
+    return line.trimStart();
+  });
+  return {
+    heading,
+    summary: [heading, ...details].join("\n"),
+    preview: <div className="my-2 break-words">
+      {details.map((detail, i) => <p key={i} dir="auto" className={lines[i]?.startsWith("  ")
+        ? "type-secondary text-muted-foreground" : "mt-2 type-row-title text-foreground"}>{detail}</p>)}
+    </div>,
+  };
+}
+
 function title(translateUi: typeof translate, row: NyxAgentAcknowledgement): string {
+  const key = row.confirmation?.key_request;
+  if (key) {
+    return row.tool_name === "nyxid__request_key_rotation"
+      ? translateUi("Prepare a replacement for “{{name}}”?", { name: key.name })
+      : translateUi("Prepare the Agent Key “{{name}}”?", { name: key.name });
+  }
   // A specialist's request that NyxBot decides.
   if (row.decider === "orchestrator") {
     if (row.kind === "service") {
@@ -63,18 +102,8 @@ export function NyxAgentAcknowledgementCard({
     if (!["pending", "allowed"].includes(acknowledgement.status)) return;
     // A pending card shows the time left, so it ticks every 30 s; an allowed
     // action only needs to wake at its deadline.
-    const step = acknowledgement.status === "pending" ? 30_000 : Number.POSITIVE_INFINITY;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = () => {
-      const delay = Math.min(step, deadline - Date.now());
-      if (!(delay > 0) || delay > 2_147_483_647) return;
-      timer = setTimeout(() => {
-        setNow(Date.now());
-        schedule();
-      }, delay);
-    };
-    schedule();
-    return () => clearTimeout(timer);
+    if (!Number.isFinite(deadline)) return;
+    return scheduleDeadline(deadline, setNow, acknowledgement.status === "pending" ? 30_000 : undefined);
   }, [acknowledgement.expires_at, acknowledgement.status]);
   const expired = acknowledgement.decided_by !== "access_mode" &&
     (acknowledgement.status === "pending" || (acknowledgement.status === "allowed" && acknowledgement.kind === "action")) &&
@@ -82,16 +111,39 @@ export function NyxAgentAcknowledgementCard({
 
   const confirmationsBypassed = ownerConfirmationBypassed(acknowledgement, accessMode);
   if (acknowledgement.authored_skill) return <AuthoredSkillCard acknowledgement={acknowledgement} confirmationsBypassed={confirmationsBypassed} deciding={deciding} onDecision={onDecision} />;
-  const label = title(translateUi, acknowledgement);
+  if (!expired && acknowledgement.status === "pending" && acknowledgement.tool_name === "nyxid__workspace_add_computer") {
+    return <ComputerDecision proposal={acknowledgement.id} key={acknowledgement.id}
+      disabled={deciding} deny={() => onDecision("deny")} />;
+  }
+  if (!expired && acknowledgement.status === "pending" && acknowledgement.tool_name === "nyxid__workspace_leave") {
+    return <LeaveDecision proposal={acknowledgement.id} key={acknowledgement.id}
+      disabled={deciding} deny={() => onDecision("deny")} />;
+  }
+  if (!expired && acknowledgement.status === "pending" &&
+      (acknowledgement.tool_name === "nyxid__workspace_cma_link" || acknowledgement.tool_name === "nyxid__workspace_cma_end")) {
+    return <CmaDecision id={acknowledgement.id} key={acknowledgement.id}
+      disabled={deciding} deny={() => onDecision("deny")} />;
+  }
+  const key = acknowledgement.confirmation?.key_request;
+  const message = acknowledgement.confirmation?.workspace_message?.text;
+  const messagePreview = message && (
+    <blockquote dir="auto" className="my-3 whitespace-pre-wrap break-words border-l-2 border-line pl-3 type-body text-foreground">{message}</blockquote>
+  );
+  const skills = skillReview(translateUi, acknowledgement);
+  const label = skills?.heading ?? title(translateUi, acknowledgement);
   const routed = acknowledgement.decider === "orchestrator";
   if (acknowledgement.status !== "pending" || confirmationsBypassed || expired) {
     const row = expired && !confirmationsBypassed ? { ...acknowledgement, status: "expired" as const } : acknowledgement;
-    const receiptSummary = row.automation_update
+    const receiptSummary = row.tool_name === "nyxid__workspace_leave" ? translateUi("Leave workspace")
+      : row.tool_name === "nyxid__workspace_add_computer" ? translateUi("Add an agent from your computer")
+      : row.automation_update
       ? translateUi("Update automation: {{name}}", { name: row.automation_update.current.label })
-      : undefined;
+      : key ? translateUi("Agent Key “{{name}}”", { name: key.name }) : skills?.summary;
     return <section lang={language} className={`${STATUS_CARD_MAX_W} ml-[30px] space-y-2`}>
       <DecisionReceipt acknowledgement={row} summary={receiptSummary}
         retired={confirmationsBypassed && acknowledgement.status === "pending"} />
+      {messagePreview}
+      {key?.services.length ? <KeyServiceAccess services={key.services} t={translateUi} /> : null}
       {row.status === "allowed" && row.automation_update?.stale ? (
         <p role="alert" className="text-13 text-stop">
           {translateUi("This automation changed after this confirmation was requested. This approval can no longer be used.")}
@@ -145,6 +197,8 @@ export function NyxAgentAcknowledgementCard({
         <TimeLeft label={remainingLabel(translateUi, remainingMs)} urgent={remainingMs < URGENT_THRESHOLD_MS} />
       </div>
       <h3 className="mt-2.5 break-words type-assistant-request-title-compact text-foreground">{label}</h3>
+      {messagePreview}
+      {skills?.preview}
       {acknowledgement.confirmation?.image_publication ? <div className="mt-3"><PublicationPreview preview={acknowledgement.confirmation.image_publication} /></div> : null}
       {acknowledgement.confirmation ? (
         <p className="mt-1.5 break-words text-15 text-muted-foreground">
@@ -164,6 +218,15 @@ export function NyxAgentAcknowledgementCard({
           {confirmationReason(acknowledgement.confirmation, translateUi, acknowledgement.tool_name)}
         </p>
       ) : null}
+      {key && (
+        <div className="my-3.5 space-y-3 type-body text-muted-foreground">
+          {key.services.length > 0 ? <>
+            <KeyServiceAccess services={key.services} t={translateUi} />
+            <p>{translateUi("This key lasts 90 days and has no machine access.")}</p>
+          </> : <p>{translateUi("Issuing the replacement disables the old key immediately. Access and expiry stay the same.")}</p>}
+          <p>{translateUi("Allowing prepares a private link. Only you can issue the key there.")}</p>
+        </div>
+      )}
       {/*
         Help is selected by kind first and by `routed` (NyxBot decides) after.
         The `skills` and `operations` kinds exist only for a specialist's
@@ -174,7 +237,7 @@ export function NyxAgentAcknowledgementCard({
         allowing it attaches nothing and wakes nobody. Orchestrator-card help
         (the `routed` branch) is unchanged.
       */}
-      <p className="my-3.5 border-y border-line py-3 type-body text-muted-foreground">
+      {!key && <p className="my-3.5 border-y border-line py-3 type-body text-muted-foreground">
         {acknowledgement.kind === "skills"
           ? routed
             ? translateUi("Allowing this proposal asks NyxBot to resolve the exact version. Adding or re-pinning the skill follows NyxBot's permission mode.")
@@ -188,7 +251,7 @@ export function NyxAgentAcknowledgementCard({
             ? translateUi("This confirmation applies once, to this action only.")
             : translateUi("This permission applies to this chat only.")}
         {routed ? "" : translateUi(" Allowing lets the assistant continue as soon as it finishes its reply.")}
-      </p>
+      </p>}
       {acknowledgement.review_path ? <a className="mb-3.5 inline-block rounded-sm type-secondary-emphasis text-violet-deep underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep" href={acknowledgement.review_path}>{translateUi("Open request")}</a> : null}
       {error ? (
         <p role="alert" className="mb-3.5 type-body text-stop">
@@ -199,7 +262,8 @@ export function NyxAgentAcknowledgementCard({
         <div className="mb-3.5 space-y-2"><ConnectOwnAction slug={acknowledgement.connect_own.service_slug} /></div>
       ) : null}
   </>;
-  if (pinned && (acknowledgement.kind === "account" || label.length > 200 || label.split("\n").length > 3)) {
+  const reviewText = message ? [label, message].join("\n") : skills?.summary ?? label;
+  if (pinned && (key?.services.length || acknowledgement.kind === "account" || reviewText.length > 200 || reviewText.split("\n").length > 3)) {
     return <DecisionReview title={translateUi("Review action")} busy={deciding} onDeny={() => void decide("deny")} actions={actions}
       summary={<><p className="line-clamp-2 break-words">{label}</p>{error ? <p role="alert" className="text-destructive">{translateUi(error)}</p> : null}</>}
     ><div>{content}</div></DecisionReview>;

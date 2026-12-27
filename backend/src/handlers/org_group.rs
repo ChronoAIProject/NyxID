@@ -237,6 +237,7 @@ async fn start_member(
     )
     .await?;
     let start = engine::TurnStart {
+        guild: None,
         title_language: None,
         automation_work: None,
         automation_parent: None,

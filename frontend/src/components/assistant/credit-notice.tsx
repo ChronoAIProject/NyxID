@@ -1,3 +1,4 @@
+import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { useEffect, useReducer, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { X } from "lucide-react";
@@ -49,10 +50,8 @@ export function CreditNotice({ person, status, children }: {
       fallback.delete(key);
       try { localStorage.removeItem(key); } catch { /* Optional storage. */ }
     }
-    const remaining = until - Date.now();
     if (until <= now) return;
-    const timer = window.setTimeout(() => setNow(Date.now()), remaining);
-    return () => window.clearTimeout(timer);
+    return scheduleDeadline(until, setNow);
   }, [key, level, saved, now, until]);
 
   if (!person || !status || !level || level === "sufficient" || until > now) return children ?? null;

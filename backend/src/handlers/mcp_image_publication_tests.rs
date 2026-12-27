@@ -604,6 +604,52 @@ async fn image_publication_receipt_failures_never_resubmit_or_derive_error_links
             "{scenario}: {result}"
         );
         assert_eq!(result["verification"], verification, "{scenario}: {result}");
+        if scenario == "lost_create" {
+            use crate::services::assistant_nyxagent as engine;
+            let db = &t.f.state.db;
+            let read_turn = || async {
+                engine::get(db, &t.f.owner, &t.f.row.id)
+                    .await
+                    .unwrap()
+                    .active_turn
+                    .unwrap()
+            };
+            let turn = read_turn().await;
+            let call = turn.activities.last().unwrap();
+            let outcome = call.service_outcome.as_ref().unwrap();
+            assert_eq!(outcome.stage, "transport_unknown");
+            assert_eq!(
+                outcome.error_code.as_deref(),
+                Some("provider_outcome_unknown")
+            );
+            assert!(outcome.downstream_status.is_none());
+            // Apply the recorded receipt to an outstanding workspace action.
+            db.collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id": &t.f.row.id},
+                    doc! {"$set":{"active_turn.workspace_actions":[&call.id]}},
+                )
+                .await
+                .unwrap();
+            engine::activity_finished_for_turn_with_outcome(
+                db,
+                &t.f.owner,
+                &t.f.row.id,
+                &turn.turn_id,
+                &call.id,
+                engine::ActivityResult::Tool {
+                    ok: false,
+                    outcome: Some(outcome),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                read_turn().await.workspace_actions.as_deref(),
+                Some(std::slice::from_ref(&call.id))
+            );
+        }
         if state != "created" {
             assert!(result["post_url"].is_null(), "{result}");
             assert!(result["image"].is_null(), "{result}");

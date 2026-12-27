@@ -63,11 +63,18 @@ export function managedConnectPlatform(value: unknown): ChannelPlatform | undefi
   return typeof value === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(value) ? value as ChannelPlatform : undefined;
 }
 
-export function channelBotRegistrationPayload(data: CreateChannelBotRequest, descriptor: ChannelPlatformDescriptor): CreateChannelBotRequest {
-  const fields = Object.fromEntries(descriptor.registration.fields.flatMap(({ name }) => {
-    const value = data[name as ChannelCredentialField]?.trim();
+export function channelCredentialPayload(
+  data: Readonly<Record<string, string | undefined>>,
+  fields: readonly Pick<ChannelRegistrationField, "name">[],
+) {
+  return Object.fromEntries(fields.flatMap(({ name }) => {
+    const value = data[name]?.trim();
     return value ? [[name, value]] : [];
   }));
+}
+
+export function channelBotRegistrationPayload(data: CreateChannelBotRequest, descriptor: ChannelPlatformDescriptor): CreateChannelBotRequest {
+  const fields = channelCredentialPayload(data, descriptor.registration.fields);
   return { platform: data.platform, label: data.label.trim(), target_org_id: data.target_org_id || undefined, ...fields };
 }
 export type ChannelMutableField = Exclude<ChannelCredentialField, "phone_number_id" | "waba_id" | "public_key">;

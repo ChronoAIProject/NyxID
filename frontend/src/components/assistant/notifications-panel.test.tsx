@@ -28,7 +28,7 @@ function row(id: string, extra: Record<string, unknown> = {}) {
     source: { type: "conversation", id: "nyxa-1", label: "Research", conversation_id: "nyxa-1" },
     title: `Row ${id}`, preview: `Preview of ${id}`, url: `${window.location.origin}/assistant?c=nyxa-1`,
     read: false, resolved: false,
-    created_at: "2026-11-10T08:00:00Z", updated_at: new Date().toISOString(),
+    created_at: "2026-11-10T08:00:00Z", updated_at: "2026-11-10T08:05:00Z",
     ...extra,
   };
 }
@@ -81,6 +81,13 @@ beforeEach(() => {
     requests.push({ endpoint, method, body });
     if (endpoint === "/assistant/nyxagent/notifications/read") {
       if (body && typeof body === "object" && "ids" in body) for (const id of (body as { ids: string[] }).ids) readIds.add(id);
+      if (body && typeof body === "object" && "all" in body && "before" in body) {
+        for (const page of Object.values(pages)) {
+          for (const item of page.items) {
+            if (String(item.updated_at) <= String(body.before)) readIds.add(String(item.id));
+          }
+        }
+      }
       return new Response(null, { status: 204 });
     }
     if (endpoint === "/assistant/nyxagent/notifications/summary") return json(summary);
@@ -122,11 +129,49 @@ describe("NotificationsPanel", () => {
     ]);
     expect(rows[0]).toHaveAttribute("data-unread");
     expect(rows[0]).toHaveTextContent("3 new");
+    expect(rows[0]).toHaveAccessibleDescription("3 new");
+    expect(within(rows[0]!).getByText("Unread")).toBeVisible();
     expect(rows[0]).toHaveTextContent("Preview of n-1");
     expect(rows[1]).not.toHaveAttribute("data-unread");
+    expect(within(rows[1]!).queryByText("Unread")).not.toBeInTheDocument();
     expect(rows[1]).toHaveTextContent("Needs you");
     expect(rows[2]).toHaveTextContent("Preview of n-3");
     expect(rows[2]!.querySelector("[data-notification-context]")).toBeNull();
+  });
+
+  it("uses each chat row's read state independently of coalesced and filter counts", async () => {
+    const user = userEvent.setup();
+    mocks.current = { panelTab: "chats" };
+    summary = { ...summary, unread_count: 2, by_kind: { chat_update: 2 } };
+    pages.first!.items = [
+      row("telegram-single", { kind: "chat_update", platform: "telegram", title: "Telegram reply" }),
+      row("telegram-history", { kind: "chat_update", platform: "telegram", title: "Earlier replies", count: 2, read: true }),
+      row("telegram-group", { kind: "chat_update", platform: "telegram", title: "Group replies", count: 4 }),
+    ];
+    renderPanel();
+
+    const list = await screen.findByRole("list", { name: "Notifications" });
+    const single = within(list).getByRole("button", { name: "Telegram reply, unread" });
+    const history = within(list).getByRole("button", { name: "Earlier replies" });
+    const group = within(list).getByRole("button", { name: "Group replies, unread" });
+    expect(within(single).getByText("Unread")).toBeVisible();
+    expect(single).not.toHaveAccessibleDescription();
+    expect(within(history).queryByText("Unread")).not.toBeInTheDocument();
+    expect(history).toHaveAccessibleDescription("2 updates");
+    expect(within(group).getByText("Unread")).toBeVisible();
+    expect(group).toHaveAccessibleDescription("4 new");
+
+    await user.click(single);
+    expect(await within(list).findByRole("button", { name: "Telegram reply" })).not.toHaveTextContent("Unread");
+    expect(within(group).getByText("Unread")).toBeVisible();
+    await user.click(group);
+    const readGroup = await within(list).findByRole("button", { name: "Group replies" });
+    expect(within(readGroup).queryByText("Unread")).not.toBeInTheDocument();
+    expect(readGroup).toHaveAccessibleDescription("4 updates");
+    expect(readRequests().map((request) => request.body)).toEqual([
+      { ids: ["telegram-single"] },
+      { ids: ["telegram-group"] },
+    ]);
   });
 
   it("keeps the four filters on one scrollable line and mark-all on its own line", async () => {
@@ -183,6 +228,7 @@ describe("NotificationsPanel", () => {
     await waitFor(() => expect(readRequests()).toHaveLength(1));
     expect(readRequests()[0]?.body).toEqual({ all: true, before: "2026-11-10T08:10:00Z" });
     expect(await screen.findByRole("status")).toHaveTextContent("All notifications marked as read.");
+    expect(screen.queryByText("Unread")).not.toBeInTheDocument();
   });
 
   it("offers a clearly global mark-all action in an empty filtered view when the summary has other unread notifications", async () => {

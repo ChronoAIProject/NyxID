@@ -9,7 +9,7 @@ Use NyxID when the user wants to call an API that needs their credentials, see w
 
 ## Tools
 
-The plugin connects ChatGPT and Codex to NyxID's MCP server at `https://nyx-api.chrono-ai.fun/mcp`. The user signs in to NyxID in the browser the first time a tool is used. The core tools are:
+The plugin connects ChatGPT and Codex to NyxID's MCP server at `https://api.nyxid.ai/mcp`. The user signs in to NyxID in the browser the first time a tool is used. The core tools are:
 
 - `nyx__list_connected_services` lists the user's connected services and whether each is currently available.
 - `nyx__discover_services` lists catalog services the user has not connected yet. Use its optional `query` or `category` filters.

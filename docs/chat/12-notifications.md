@@ -18,7 +18,7 @@ must not expose the retained source through the feed.
 | `automation_result` | A trigger run completes, including result delivery | One row per run |
 | `automation_problem` | A run fails, an actionable admission wait expires, result delivery fails or becomes unknown, or a trigger auto-pauses | One row per run or existing pause notice |
 | `needs_decision` | An assistant acknowledgement is pending | One row per card |
-| `agent_update` | Background agent/event replies, specialist reports and public group replies settle | One unread coalesced row per visible source |
+| `agent_update` | Background agent/event replies, specialist reports and public group replies settle, or a private [workspace notice](14-guild.md#waiting-for-an-agent) arrives for a limit, funding, publication confirmation or an action needing review | One unread coalesced row per visible source |
 | `chat_update` | A channel bot's reply settles in a private chat, group or topic | One unread row per channel conversation |
 | `group_mention` | A collaboration message mentions the person | One unread row per group |
 
@@ -30,6 +30,10 @@ notification rather than a second generic agent update. Technical overlap skips,
 missed historical windows and the owner's explicit cancellation do not produce
 an actionable problem. Reason codes come from the existing run and delivery
 states; notifications introduce no replacement failure taxonomy.
+
+A workspace limit uses `agent_update` with reason `workspace_limit`.
+Its source is the fixed event in the agent owner's private NyxBot conversation.
+The notification panel and transcript localize the same fixed message.
 
 For `agent_update`, `chat_update` and `group_mention`, a new event increments
 `count`, replaces only the latest source identifiers, and advances `updated_at`
@@ -296,7 +300,12 @@ keep pagination available until that cursor is exhausted, bound automatic traver
 to five empty pages and prevent repeated cursors from causing automatic loops.
 
 On web the panel is URL-driven at `/assistant?panel=notifications`, preserving
-Back behavior. Opening a visible thread marks its matching notification rows
+Back behavior. Each unread row shows a localized **Unread** badge beside its
+age, including single updates and automation results. The badge follows the
+row's `read` field and disappears when the row is marked read. The row button's
+accessible name includes the unread state once. For coalesced rows, the count
+chip remains visible and supplies a separate accessible description.
+Opening a visible thread marks its matching notification rows
 seen after a debounce; hidden tabs do not auto-read. Sidebar dots derive from
 the summary. Collaboration groups keep their existing transcript unread/mention
 badge and skip a duplicate notification dot.
@@ -308,6 +317,9 @@ Mobile provides a separate Notifications screen with a `FlatList`, pull to
 refresh, cursor pagination and the same filters. It refreshes on focus, app
 foreground, push receipt and notification live frames. Push taps use the existing
 canonical assistant-link router and mark the supplied `notification_id` seen.
+On mobile, automation result and problem rows with both `source.trigger_id`
+and `source.run_id` open the exact run before following any thread link.
+Older rows and pause notices without a run keep their original destinations.
 Approvals Activity remains separate.
 
 iOS filters show text labels without counts. Android filters show counts as
@@ -419,6 +431,8 @@ No provider prose or preview enters delivery diagnostics.
 The body uses the current source's title and at most 200 preview characters.
 Data includes `type` and `kind` (both the push kind), `notification_id`,
 canonical `deeplink`, and `conversation_id` when the row's source records one.
+Automation result and problem pushes also include `trigger_id` and `run_id`
+when both are known.
 An automation whose own destination is `deliver_to: notification` suppresses the feed's push,
 including its problem result; the run still appears in the feed. Existing pause
 notice push must likewise retain only one external delivery.
@@ -432,7 +446,9 @@ Owners who want a report in a channel chat select automation `deliver_to: chat`.
 what they missed, or an automation asks for a digest, NyxBot calls it. It is
 available only with the notification flag on, in the owner's NyxBot threads,
 including trigger turns for scheduled digests. Specialists, guests, collaboration
-execution threads and external plugin clients cannot use it.
+execution threads and external plugin clients cannot use it. When the tool
+is unavailable, NyxBot reports that it cannot read notifications here.
+It does not infer an empty feed or offer a settings link.
 
 Arguments are optional RFC3339 `since`, a `kinds` subset, `unread_only` (default
 true) and `limit` (1–50). Results use the same authorized, bounded metadata,

@@ -215,7 +215,7 @@ pub(crate) fn validate_submit_input(input: &SubmitTaskInput) -> AppResult<()> {
 }
 
 fn mint_conversation_id() -> String {
-    format!("conv_{}", hex::encode(rand::random::<[u8; 8]>()))
+    format!("conv_{}", hex::encode(crate::crypto::random_bytes::<8>()))
 }
 
 pub(super) async fn count_tasks_in_session(

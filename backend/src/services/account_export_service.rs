@@ -359,6 +359,12 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "assistant_agent_private_notes" => Some(("assistant", "assistant_agent_private_notes")),
         "assistant_agent_shares" => Some(("assistant", "assistant_agent_shares")),
         "assistant_agent_sharing" => Some(("assistant", "assistant_agent_sharing")),
+        "workspace_cma_links" => Some(("assistant", "workspace_cma_links")),
+        "workspace_proposals" => Some(("assistant", "workspace_proposals")),
+        "guild_answers" => Some(("assistant", "guild_answers")),
+        "guild_links" => Some(("assistant", "guild_links")),
+        "guild_runs" => Some(("assistant", "guild_runs")),
+        "guild_shares" => Some(("assistant", "guild_shares")),
         "assistant_agents" => Some(("assistant", "assistant_agents")),
         "assistant_artifact_deliveries" => Some(("assistant", "assistant_artifact_deliveries")),
         "assistant_async_operations" => Some(("assistant", "assistant_async_operations")),
@@ -625,6 +631,8 @@ const PROFILE_FIELDS: &[&str] = &[
     "last_login_at",
     "profile_config.security.skip_mfa_for_approved_sign_ins",
     "profile_config.analytics.enabled",
+    "profile_config.web_pageviews.enabled",
+    "profile_config.web_pageviews.changed_at",
     "profile_config.services_view",
     "profile_config.service_views",
     "profile_config.quick_access",
@@ -704,6 +712,65 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
         ],
         "assistant_agent_shares" => &["role", "created_at"],
         "assistant_agent_sharing" => &["owner_id", "updated_at"],
+        "workspace_cma_links" => &["user_id", "share_id", "grant_id", "source_id", "granted_at"],
+        "workspace_proposals" => &[
+            "user_id",
+            "proposal_id",
+            "phase",
+            "generation",
+            "conversation_id",
+            "turn_id",
+            "created_at",
+            "expires_at",
+            "approved_at",
+        ],
+        "guild_answers" => &[
+            "user_id",
+            "agent_id",
+            "workspace_id",
+            "item",
+            "ask",
+            "revision",
+            "phase",
+            "created_at",
+        ],
+        "guild_links" => &[
+            "user_id",
+            "agent_id",
+            "workspace_id",
+            "item",
+            "phase",
+            "conversation_id",
+            "turn_id",
+            "created_at",
+        ],
+        "guild_runs" => &[
+            "user_id",
+            "agent_id",
+            "workspace_id",
+            "item",
+            "phase",
+            "reason",
+            "conversation_id",
+            "turn_id",
+            "created_at",
+            "admitted_at",
+            "model_label",
+        ],
+        "guild_shares" => &[
+            "access",
+            "user_id",
+            "agent_id",
+            "workspace_id",
+            "desired",
+            "tools",
+            "description",
+            "show_skills",
+            "show_model",
+            "status",
+            "created_at",
+            "updated_at",
+        ],
         "assistant_agents" => &[
             "user_id",
             "name",
@@ -1497,6 +1564,8 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "last_login_at",
             "profile_config.security.skip_mfa_for_approved_sign_ins",
             "profile_config.analytics.enabled",
+            "profile_config.web_pageviews.enabled",
+            "profile_config.web_pageviews.changed_at",
             "profile_config.services_view",
             "profile_config.service_views",
             "profile_config.quick_access",
@@ -2813,6 +2882,7 @@ mod tests {
                     {"kind": "crew", "id": "nyxg-0123456789abcdef0123456789abcdef"},
                 ]},
                 "analytics": {"enabled": true, "revision": 3_i32},
+                "web_pageviews": {"enabled": false, "revision": "private-revision", "changed_at": bson::DateTime::now()},
             },
         };
         let value = safe_item(&row, PROFILE_FIELDS);
@@ -2823,6 +2893,17 @@ mod tests {
                 {"kind": "agent", "id": "6f9619ff-8b86-4011-b42d-00c04fc964ff"},
                 {"kind": "crew", "id": "nyxg-0123456789abcdef0123456789abcdef"},
             ])
+        );
+        assert_eq!(value["profile_config"]["web_pageviews"]["enabled"], false);
+        assert!(
+            value["profile_config"]["web_pageviews"]
+                .get("revision")
+                .is_none()
+        );
+        assert!(
+            value["profile_config"]["web_pageviews"]
+                .get("changed_at")
+                .is_some()
         );
         // Sibling settings outside the allowlist stay out.
         assert!(

@@ -96,6 +96,7 @@ pub fn default_inference(slug: &str) -> Option<ServiceInference> {
     use InferenceWireProtocol::*;
     let (wire_protocol, realtime, accepts_own_keys) = match slug {
         "llm-openai" => (OpenaiResponses, true, true),
+        "llm-openai-codex" => (OpenaiResponses, false, true),
         "llm-anthropic" => (AnthropicMessages, false, true),
         "llm-xai" => (OpenaiCompletions, true, true),
         "llm-deepseek" | "llm-mistral" | "llm-openrouter" => (OpenaiCompletions, false, true),
@@ -105,7 +106,7 @@ pub fn default_inference(slug: &str) -> Option<ServiceInference> {
     Some(ServiceInference {
         wire_protocol,
         accepts_own_keys,
-        model_list: true,
+        model_list: slug != "llm-openai-codex",
         realtime,
         voice: super::inference_voice::default_voice(slug),
     })
@@ -132,6 +133,7 @@ fn legacy_openai_voice_choices() -> Vec<VoiceChoice> {
 pub async fn backfill(db: &mongodb::Database) -> AppResult<()> {
     for slug in [
         "llm-openai",
+        "llm-openai-codex",
         "llm-anthropic",
         "llm-deepseek",
         "llm-mistral",

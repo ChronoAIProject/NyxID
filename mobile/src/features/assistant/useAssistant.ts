@@ -90,6 +90,9 @@ export function useAssistant(
   }>();
   const [recoveryRequired, setRecoveryRequired] = useState(false);
   const [online, setOnline] = useState(true);
+  const connected = useRef(true);
+  const streamReader = useRef<AbortController | undefined>(undefined);
+  const wakeReader = useRef<(() => void) | undefined>(undefined);
   const [foreground, setForeground] = useState(
     AppState.currentState === "active",
   );
@@ -121,7 +124,7 @@ export function useAssistant(
   const cancelStream = useRef<((outcome?: "cancelled" | "error") => void) | undefined>(undefined);
   const streamHistory = useRef<((page: AssistantHistory) => void) | undefined>(undefined);
   const sendLock = useRef(false);
-  const sendOperation = useRef<object | undefined>(undefined);
+  const sendOperation = useRef<{ stopAccepted?: boolean } | undefined>(undefined);
   const decisionLock = useRef(false);
   const approvalKeys = useRef(new Map<string, string>());
   const authEpoch = getAuthEpoch();
@@ -167,7 +170,10 @@ export function useAssistant(
   }, []);
 
   useEffect(() => {
-    if (authEpoch !== accountEpoch.current) cancelHistory();
+    if (authEpoch !== accountEpoch.current) {
+      cancelHistory();
+      cancelStream.current?.();
+    }
   }, [authEpoch, cancelHistory]);
 
   const refreshIndex = useCallback(
@@ -390,11 +396,12 @@ export function useAssistant(
     const subscription = AppState.addEventListener("change", (state) =>
       setForeground(state === "active"),
     );
-    const unsubscribe = NetInfo.addEventListener((state) =>
-      setOnline(
-        state.isConnected !== false && state.isInternetReachable !== false,
-      ),
-    );
+    const unsubscribe = NetInfo.addEventListener((state) => {
+      connected.current = state.isConnected !== false && state.isInternetReachable !== false;
+      if (connected.current) wakeReader.current?.();
+      else streamReader.current?.abort();
+      setOnline(connected.current);
+    });
     return () => {
       mounted.current = false;
       epoch.current += 1;
@@ -408,11 +415,12 @@ export function useAssistant(
   useEffect(() => {
     if (!active || deniedUse) {
       cancelHistory();
-      cancelStream.current?.(deniedUse || !online ? "error" : "cancelled");
+      if (deniedUse || !focused || !foreground)
+        cancelStream.current?.(deniedUse ? "error" : "cancelled");
       return;
     }
     void recover();
-  }, [active, deniedUse, online, recover, cancelHistory]);
+  }, [active, deniedUse, focused, foreground, recover, cancelHistory]);
 
   useEffect(() => {
     // Refocusing can rerun this with the previous chat in the same commit that
@@ -540,12 +548,14 @@ export function useAssistant(
         attachmentIds: uploads?.attachmentIds,
       });
       const localEpoch = epoch.current;
-      const operation = {};
+      const operation: NonNullable<typeof sendOperation.current> = {};
       const controller = new AbortController();
       const cancel = (outcome: "cancelled" | "error" = "cancelled") => {
         sample?.finish(outcome);
         controller.abort();
       };
+      cancelHistory();
+      setLoading(false);
       cancelStream.current = cancel;
       sendOperation.current = operation;
       sendLock.current = true;
@@ -578,8 +588,17 @@ export function useAssistant(
         if (controller.signal.aborted || epoch.current !== localEpoch ||
             page.conversation.id !== id || reply.terminal) return;
         const turn = page.conversation.active_turn;
+        if (turn && reply.turnId && turn.turn_id !== reply.turnId) {
+          settled = true;
+          setLive(undefined);
+          cancel();
+          return;
+        }
         const saved = !turn && savedLiveReply(page.messages, reply);
         if (saved) {
+          // The accepted Stop leaves this reader in charge of its terminal
+          // event, even when the saved reply becomes visible first.
+          if (operation.stopAccepted) return;
           settled = true;
           sample?.finish(saved.status === "completed" ? "completed" : saved.error_code === "cancelled" ? "cancelled" : "error");
           controller.abort();
@@ -603,7 +622,8 @@ export function useAssistant(
             attachmentIds: uploads?.attachmentIds,
           },
           (event) => {
-            if (!mounted.current || epoch.current !== localEpoch || controller.signal.aborted) return;
+            if (!mounted.current || epoch.current !== localEpoch || controller.signal.aborted ||
+                accountEpoch.current !== getAuthEpoch()) return;
             const previous = reply;
             reply = applyAssistantEvent(reply, event);
             if (reply === previous) return;
@@ -620,9 +640,14 @@ export function useAssistant(
             setLive(reply);
           },
           controller,
-          (responseId) => {
+          (responseId, turnId) => {
+            if (controller.signal.aborted || epoch.current !== localEpoch ||
+                accountEpoch.current !== getAuthEpoch()) return;
+            cancelHistory();
+            setLoading(false);
             admitted = true;
             sample?.admitted();
+            if (turnId) reply = { ...reply, turnId };
             if (!id && responseId) {
               id = responseId;
               reply = { ...reply, conversationId: id };
@@ -631,6 +656,35 @@ export function useAssistant(
             adoptKnownDraft();
           },
           sample ? () => sample.finish("timeout") : undefined,
+          {
+            position: (turn) => {
+              if (!id || !mounted.current || epoch.current !== localEpoch || settled ||
+                  controller.signal.aborted || accountEpoch.current !== getAuthEpoch() ||
+                  reply.terminal || (reply.turnId && reply.turnId !== turn)) return undefined;
+              return { conversation: id, cursor: reply.recovery ? null : reply.cursor };
+            },
+            refresh: async () => id && refreshHistory(id, undefined, true),
+            onReader: (attempt) => {
+              if (sendOperation.current !== operation) return;
+              streamReader.current = attempt;
+              if (!connected.current) attempt?.abort();
+            },
+            waitForConnection: async (signal) => {
+              if (connected.current || signal.aborted) return;
+              await new Promise<void>((resolve, reject) => {
+                function finish() {
+                  clearTimeout(timer);
+                  signal.removeEventListener("abort", finish);
+                  if (wakeReader.current === finish) wakeReader.current = undefined;
+                  if (connected.current || signal.aborted) resolve();
+                  else reject(localizedError("The connection was interrupted. Refresh history before sending again."));
+                }
+                const timer = setTimeout(finish, 30_000);
+                wakeReader.current = finish;
+                signal.addEventListener("abort", finish, { once: true });
+              });
+            },
+          },
         );
       } catch (cause) {
         if (settled) return true;
@@ -686,7 +740,7 @@ export function useAssistant(
       }
       return !keepDraft;
     },
-    [agentId, agent, restricted, recoveryRequired, refreshHistory, refreshIndex],
+    [agentId, agent, restricted, recoveryRequired, cancelHistory, refreshHistory, refreshIndex],
   );
 
   useEffect(() => {
@@ -912,9 +966,11 @@ export function useAssistant(
     const id = selected.current;
     if (!id || mutating) return;
     continuations.current.delete(id);
+    const operation = sendOperation.current;
     setMutating(true);
     try {
       await assistantApi.stop(id);
+      if (operation && sendOperation.current === operation) operation.stopAccepted = true;
       if (mounted.current && selected.current === id)
         await refreshHistory(id, undefined, true);
     } catch (cause) {

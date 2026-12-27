@@ -739,6 +739,13 @@ pub async fn enqueue_now(db: &Database, trigger: &Trigger) -> AppResult<TriggerR
         .map_err(transactions::map_transaction_error)
 }
 
+pub async fn get_run(db: &Database, trigger: &Trigger, run_id: &str) -> AppResult<TriggerRun> {
+    db.collection::<TriggerRun>(RUNS)
+        .find_one(doc! { "_id": run_id, "trigger_id": &trigger.id, "user_id": &trigger.user_id })
+        .await?
+        .ok_or(AppError::TriggerNotFound)
+}
+
 pub async fn history(
     db: &Database,
     trigger: &Trigger,

@@ -55,14 +55,16 @@ export function useUpdateAdminOAuthClient() {
   const queryClient = useQueryClient();
 
   return useMutation({
+    // A receiver update returns a one-time secret.
+    gcTime: 0,
     mutationFn: async ({
       clientId,
       data,
     }: {
       readonly clientId: string;
       readonly data: UpdateAdminOAuthClientRequest;
-    }): Promise<AdminOAuthClient> => {
-      return api.patch<AdminOAuthClient>(
+    }): Promise<AdminOAuthClient & { readonly identity_event_secret?: string }> => {
+      return api.patch<AdminOAuthClient & { readonly identity_event_secret?: string }>(
         `/admin/oauth-clients/${encodeURIComponent(clientId)}`,
         data,
       );

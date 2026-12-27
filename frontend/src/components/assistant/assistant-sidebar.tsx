@@ -69,6 +69,7 @@ import {
   AutomationsGlyph,
   HomeGlyph,
   MachinesGlyph,
+  WorkspacesGlyph,
   PluginsGlyph,
 } from "@/components/assistant/sidebar-nav-glyphs";
 import { Button } from "@/components/ui/button";
@@ -990,7 +991,7 @@ function AgentsLoadState({ model, compact = false }: {
     );
   }
   if (model.agents.length) return null;
-  const label = model.loading ? "Loading agents..." : "No agents to show.";
+  const label = model.loading ? translateUi("Loading agents...") : translateUi("No agents to show.");
   return compact ? (
     <span role="status" aria-label={label} className={RAIL_BUTTON}>
       {model.loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : null}
@@ -1077,7 +1078,12 @@ function GroupsSection({ model }: { readonly model: SidebarGroups }) {
   return (
     <div className="flex flex-col">
       {[...sections.entries()].map(([owner, groups]) => {
-        const label = `${owner === "personal" ? "Personal" : (groups[0]?.owner?.name ?? "Organization")} crews`;
+        const organization = groups[0]?.owner?.name;
+        const label = owner === "personal"
+          ? translateUi("Personal crews")
+          : organization
+            ? translateUi("{{organization}} crews", { organization })
+            : translateUi("Organization crews");
         return (
           <section key={owner} aria-label={label}>
             <OwnerLabel>{label}</OwnerLabel>
@@ -1118,6 +1124,13 @@ function GroupsSection({ model }: { readonly model: SidebarGroups }) {
   );
 }
 
+const workspacesDestination = {
+  view: "workspaces",
+  to: "/assistant/workspaces",
+  get label() { return translateUi("Workspaces"); },
+  icon: WorkspacesGlyph,
+} as const;
+
 const learnDestination = {
   view: "learn",
   to: "/assistant/learn",
@@ -1147,10 +1160,11 @@ export function AssistantSidebar({
     | "approvals"
     | "automations"
     | "machines"
+    | "workspaces"
     | "sandboxes";
   readonly deletingId?: string;
   readonly notice?: string;
-  readonly onNewChat: () => void;
+  readonly onNewChat?: () => void;
   readonly onSelect: (conversationId: string) => void;
   readonly onDelete: (conversationId: string) => void | Promise<void>;
   readonly onRename?: (conversationId: string, title: string) => Promise<void>;
@@ -1169,6 +1183,7 @@ export function AssistantSidebar({
   );
   const counts = useAssistantWorkspaceCounts();
   const workspacePreview = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_PREVIEW);
+  const workspaces = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const pluginsActive = activeView === "plugins";
   const approvalsActive = activeView === "approvals";
   const nyxbotAgent = agents?.agents.find((agent) => agent.kind === "nyxbot");
@@ -1283,7 +1298,7 @@ export function AssistantSidebar({
             {translateUi("New chat")}
           </button>
         ) : <div className="pt-1" />
-      ) : (
+      ) : onNewChat ? (
         <div className="pb-2.5">
           {/* No loading state: "New chat" is navigation only — it issues no
               requests. The conversation is allocated lazily by the first send. */}
@@ -1295,7 +1310,7 @@ export function AssistantSidebar({
           >
             <Plus />{translateUi("New chat")}</Button>
         </div>
-      )}
+      ) : null}
 
       <GroupLabel>{translateUi("Workspace")}</GroupLabel>
       <div className="flex flex-col">
@@ -1334,6 +1349,7 @@ export function AssistantSidebar({
               get label() { return translateUi("Machines"); },
               icon: MachinesGlyph,
             },
+            ...(workspaces ? [workspacesDestination] : []),
           ] as const
         ).map((item) => (
           <Link
@@ -1379,7 +1395,7 @@ export function AssistantSidebar({
           <span className="min-w-0 flex-1 truncate">{translateUi("Approvals")}</span>
           {(counts.data?.pendingApprovals ?? 0) > 0 && (
             <span className="grid h-5 min-w-5 place-items-center rounded-full bg-quiet px-1.5 type-assistant-count text-ask dark:bg-line">
-              {counts.data?.pendingApprovals}
+              {counts.data?.pendingApprovals}{counts.data?.morePending ? "+" : ""}
             </span>
           )}
         </Link>
@@ -1569,10 +1585,10 @@ function SidebarRail({
   onSelect,
 }: {
   readonly conversations: readonly Conversation[];
-  readonly onNewChat: () => void;
+  readonly onNewChat?: () => void;
   readonly agents?: SidebarAgents;
   readonly groups?: SidebarGroups;
-  readonly activeView: "chat" | "learn" | "plugins" | "approvals" | "automations" | "machines" | "sandboxes";
+  readonly activeView: "chat" | "learn" | "plugins" | "approvals" | "automations" | "machines" | "workspaces" | "sandboxes";
   readonly activeConversationId: string | undefined;
   readonly pendingApprovals: number;
   readonly accountOpen: boolean;
@@ -1582,11 +1598,13 @@ function SidebarRail({
   const homeActive = agents ? Boolean(agents.homeActive) : false;
   const iconClass = (active: boolean) => cn("h-4 w-4", active && "text-nyx-secondary-400");
   const linkClass = (active: boolean) => cn(RAIL_BUTTON, active && "bg-overlay-strong text-foreground");
+  const workspaces = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const destinations = [
     learnDestination,
     { view: "automations", to: "/assistant/automations", get label() { return translateUi("Automations"); }, icon: AutomationsGlyph },
     { view: "machines", to: "/assistant/machines", get label() { return translateUi("Machines"); }, icon: MachinesGlyph },
-    { view: "plugins", to: "/assistant/plugins", label: "Plugins", icon: PluginsGlyph },
+    ...(workspaces ? [workspacesDestination] : []),
+    { view: "plugins", to: "/assistant/plugins", label: translateUi("Plugins"), icon: PluginsGlyph },
   ] as const;
   const liveAgents = (agents?.agents ?? []).filter((agent) => agent.status !== "destroyed");
   return (
@@ -1638,7 +1656,7 @@ function SidebarRail({
           </RailItem>
           {agents ? <CreateAgentMenu agents={agents} onNewCrew={groups?.onNewGroup} compact /> : null}
           {agents ? <AgentsLoadState model={agents} compact /> : null}
-          {!agents ? (
+          {!agents && onNewChat ? (
             <>
               <RailItem label={translateUi("New chat")}>
                 <button data-icon-button="" type="button" aria-label={translateUi("New chat")} onClick={onNewChat} className={RAIL_BUTTON}><Plus className="h-4 w-4" /></button>

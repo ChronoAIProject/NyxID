@@ -70,8 +70,12 @@ impl SettlementState {
         before: &EventRecord,
         after: &EventRecord,
     ) {
+        Self::assert_receipt_held_at(before, after, before.next_application_fact);
+    }
+
+    pub(super) fn assert_receipt_held_at(before: &EventRecord, after: &EventRecord, cursor: u32) {
         assert_eq!(after.financial_status, FinancialStatus::Held);
-        assert_eq!(after.next_application_fact, before.next_application_fact);
+        assert_eq!(after.next_application_fact, cursor);
         assert_eq!(after.payload_digest, before.payload_digest);
         assert_eq!(after.receipt_id, before.receipt_id);
         assert_eq!(after.has_applied_facts, before.has_applied_facts);

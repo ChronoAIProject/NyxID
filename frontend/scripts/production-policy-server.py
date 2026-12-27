@@ -109,6 +109,7 @@ def main():
     parser.add_argument("--port", type=int, default=18089)
     parser.add_argument("--upstream-port", type=int, default=18489)
     parser.add_argument("--public-origin")
+    parser.add_argument("--public-page-hits", action="store_true", help="enable the anonymous hit format")
     parser.add_argument("--connect-origins", help="explicit HTTP(S) deployment origins; defaults include fixture API and upstream WebSocket origin")
     args = parser.parse_args()
     if args.connect_origins is None:
@@ -141,11 +142,14 @@ def main():
     spec = importlib.util.spec_from_file_location("policy", frontend / "scripts/render-nginx.py")
     policy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(policy)
-    template = (frontend / "nginx.conf.template").read_text().replace("/var/log/nginx/access.log", str(output / "access.log"))
+    template = (frontend / "nginx.conf.template").read_text()
     files = policy.render({"BACKEND_URL": f"http://127.0.0.1:{args.upstream_port}",
                            "NYXID_PUBLIC_ORIGIN": args.public_origin or f"http://127.0.0.1:{args.port}",
-                           "NYXID_BROWSER_CONNECT_ORIGINS": args.connect_origins},
+                           "NYXID_BROWSER_CONNECT_ORIGINS": args.connect_origins,
+                           "NYXID_PUBLIC_PAGE_HITS": "true" if args.public_page_hits else "false"},
                           template, output, dist, dist / "legal-cache.conf", args.port, public_routing=(dist / "public-routing.conf").read_text())
+    files["default.conf"] = files["default.conf"].replace(
+        "/var/log/nginx/access.log", policy.path_literal(output / "access.log"))
     for name, data in files.items():
         (output / name).write_text(data)
     if args.frontend_image:
@@ -159,6 +163,7 @@ def main():
                    "--env", f"BACKEND_URL=http://127.0.0.1:{args.upstream_port}",
                    "--env", f"NYXID_PUBLIC_ORIGIN={args.public_origin or f'http://127.0.0.1:{args.port}'}",
                    "--env", f"NYXID_BROWSER_CONNECT_ORIGINS={args.connect_origins}",
+                   "--env", f"NYXID_PUBLIC_PAGE_HITS={'true' if args.public_page_hits else 'false'}",
                    "--entrypoint", "/bin/sh", args.frontend_image, "-c",
                    'python3 /etc/nginx/nyxid/render-nginx.py --port "$1" && exec nginx -g "daemon off;"',
                    "--", str(args.port)]

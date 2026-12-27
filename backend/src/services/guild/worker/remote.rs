@@ -1,0 +1,799 @@
+use super::*;
+use guild_client::contract::runtime::AgentState;
+use tokio::time::Instant;
+
+// The first admission freezes the name. Only a freshly checked share
+// authorizes a new disclosure. Retries replay the same submission.
+async fn report_model(db: &Database, row: &Run, share: Option<&Share>) -> Option<String> {
+    if row.model_label.is_some()
+        && share.is_some_and(|s| s.show_model)
+        && registration::capability_ready(db, super::super::CARD_READINESS)
+            .await
+            .unwrap_or(false)
+    {
+        row.model_label.clone()
+    } else {
+        None
+    }
+}
+
+fn agent(row: &Run, directory: &Directory) -> AppResult<Client> {
+    Ok(directory
+        .client
+        .as_agent(&AgentId::try_from(row.remote_id.clone()).map_err(|_| invalid())?))
+}
+
+pub(in crate::services::guild) fn held(row: &Run) -> AppResult<Held> {
+    Ok(Held {
+        workspace_id: WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| invalid())?,
+        run_id: RunId::try_from(row.run_id.clone().ok_or_else(invalid)?).map_err(|_| invalid())?,
+        fence: Fence(
+            row.fence
+                .ok_or_else(invalid)?
+                .try_into()
+                .map_err(|_| invalid())?,
+        ),
+    })
+}
+
+pub(super) enum Eligibility {
+    Ready,
+    Stopped,
+    Ineligible,
+}
+
+pub(super) async fn eligible(
+    db: &Database,
+    row: &Run,
+    directory: &Directory,
+) -> AppResult<Eligibility> {
+    let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| invalid())?;
+    let Some(binding) = directory
+        .binding(workspace.clone(), &row.user_id, row.owner_kind)
+        .await
+        .map_err(|_| invalid())?
+        .filter(|b| b.publish)
+    else {
+        return Ok(Eligibility::Ineligible);
+    };
+    if binding.stopped {
+        return Ok(Eligibility::Stopped);
+    }
+    let id = AgentId::try_from(row.remote_id.clone()).map_err(|_| invalid())?;
+    let a = directory
+        .client
+        .get_agent(&workspace, &id, &Default::default())
+        .await
+        .map_err(|e| {
+            directory.rejected(&e);
+            invalid()
+        })?;
+    Ok(
+        if a.id == id
+            && a.runtime_id.as_str() == row.runtime_id
+            && a.external_id == row.agent_id
+            && a.enabled
+            && a.state == AgentState::Active
+            && a.owner == binding.owner
+            && a.max_concurrent_runs == limits::active_per_agent()
+            && store::share(db, row).await?.is_some_and(|s| {
+                binding.matches(&s) && a.access == super::super::assignment::remote(s.access)
+            })
+        {
+            Eligibility::Ready
+        } else {
+            Eligibility::Ineligible
+        },
+    )
+}
+
+fn matches_run(row: &Run, run: &guild_client::contract::work::Run) -> bool {
+    run.work_item_id.as_str() == row.item
+        && run
+            .runtime_id
+            .as_ref()
+            .is_some_and(|r| r.as_str() == row.runtime_id)
+        && matches!(&run.holder,Party::Agent(a) if a.as_str()==row.remote_id)
+        && run.state == RunState::Active
+        && run.fence.0 > 0
+        && run.fence.0 <= 9_007_199_254_740_991
+        && run
+            .lease_expires_at
+            .is_some_and(|at| at.0.as_second() > Utc::now().timestamp())
+        && run.accepts_guidance
+}
+
+pub(super) fn delay(directory: &Directory, e: &guild_client::Error) -> Option<Duration> {
+    directory.retry_after(e).map(|after| {
+        after.saturating_add(Duration::from_millis(
+            2000 + u64::from(rand::random::<u16>() % 1000),
+        ))
+    })
+}
+fn too_old(row: &Run) -> bool {
+    row.sent_at.is_none_or(|at| {
+        Utc::now() - at.to_chrono()
+            >= chrono::TimeDelta::days(limits::REPLAY_DAYS) - chrono::TimeDelta::minutes(1)
+    })
+}
+
+pub(super) async fn claim(
+    state: &AppState,
+    db: &Database,
+    row: &Run,
+    directory: &Directory,
+) -> AppResult<Option<Run>> {
+    if too_old(row) {
+        end(db, row, "claim_unknown").await?;
+        return Ok(None);
+    }
+    let ws = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| invalid())?;
+    let item = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
+    let request = Claim {
+        lease_seconds: Some(limits::LEASE_SECONDS),
+        accepts_guidance: true,
+    };
+    if store::share(db, row).await?.is_none()
+        || jobs(db).find_one(store::local(row)).await?.is_none()
+    {
+        return Err(invalid());
+    }
+    let Some(_claim) = state.shutdown.background() else {
+        defer(db, row, Duration::ZERO).await?;
+        return Ok(None);
+    };
+    // The kit accepts precisely 201, including on same-key recovery.
+    let briefing = match agent(row, directory)?
+        .claim_work_item(&ws, &item, &request, &row.id)
+        .await
+    {
+        Ok(b) => b,
+        Err(error) => {
+            if let Some(wait) = delay(directory, &error) {
+                defer(db, row, wait).await?
+            } else {
+                // A stop can race the eligibility check. The receiver
+                // reoffers the item with the same checkpoint on resume.
+                if !super::super::directory::stopped_conflict(&error) {
+                    authorization::claim_refused(db, row).await?;
+                }
+                end(db, row, "claim_refused").await?
+            }
+            return Ok(None);
+        }
+    };
+    let w = &briefing.work_item;
+    let r = &briefing.run;
+    if !matches_run(row, r)
+        || w.id != item
+        || w.workspace_id != ws
+        || w.root_id.as_str() != row.root
+        || w.run_id.as_ref() != Some(&r.id)
+        || w.fence != Some(r.fence)
+    {
+        end(db, row, "invalid_claim").await?;
+        return Ok(None);
+    }
+    let earlier = usage::earlier(db, row, &briefing).await?;
+    let live_messages = requester::live(db).await?;
+    let peers: Vec<_> = briefing
+        .peers
+        .iter()
+        .take(limits::CONTACTS)
+        .map(|peer| {
+            let agent = match &peer.assignee {
+                Some(guild_client::contract::common::Assignee::Agent(id)) => Some(id.to_string()),
+                _ => None,
+            };
+            (peer.work_item_id.to_string(), agent)
+        })
+        .collect();
+    let input = input::briefing(&briefing);
+    let sealed = store::seal(state, row, "briefing", &input).await?;
+    let initial = row.sent_at.ok_or_else(invalid)?.to_chrono()
+        + chrono::TimeDelta::seconds(lease_window() as i64);
+    Ok(Some(
+        change(
+            db,
+            row,
+            doc! {"phase":"held","run_id":r.id.as_str(),"fence":r.fence.0 as i64,
+            "checkpoint":briefing.continuation.as_deref().and_then(|s|uuid::Uuid::parse_str(s).ok()).map(|id|id.to_string()),
+            "external_spend_reporter":r.spend_reporter.is_some(),
+            "earlier_usage":bson::to_bson(&earlier).map_err(|_|invalid())?,
+            "live_messages":live_messages,"peers":bson::to_bson(&peers).map_err(|_|invalid())?,
+            "expects_values":!w.expected_values.is_empty(),
+            "creator_hash":input::creator_hash(&w.created_by),
+            "originator_hash":super::super::routing::digest(w.originator.as_str()),
+            "parent_hash":w.parent_id.as_ref().map(|id|super::super::routing::digest(id.as_str())),
+            "sealed":sealed,"remote_until":DateTime::from_chrono(initial)},
+        )
+        .await?,
+    ))
+}
+
+fn lease_window() -> u64 {
+    u64::from(limits::LEASE_SECONDS) - limits::SAFETY_SECONDS
+}
+
+#[derive(Clone)]
+pub(super) struct Session {
+    pub client: Client,
+    pub directory: Directory,
+    pub held: Held,
+    pub next: Instant,
+    pub cutoff: Instant,
+}
+pub(in crate::services::guild) fn ends(error: &guild_client::Error) -> bool {
+    error.ends_run()
+        || matches!(error,guild_client::Error::Status{status,..} if matches!(status.as_u16(),403|404))
+        || matches!(error,guild_client::Error::Refused(r) if matches!(r.problem.status,403|404))
+}
+
+enum Renewal {
+    Active(Box<Session>),
+    Retry(Duration),
+    Lost,
+}
+
+impl Session {
+    pub async fn resume(state: &AppState, db: &Database, row: &Run) -> AppResult<Option<Self>> {
+        match Self::beat(state, db, row).await? {
+            Renewal::Active(session) => return Ok(Some(*session)),
+            Renewal::Lost => turn::lost(db, row).await?,
+            Renewal::Retry(delay) => defer(db, row, delay).await?,
+        }
+        Ok(None)
+    }
+
+    // Independent of model start, message retrieval and steering. Temporary
+    // failures preserve this worker epoch until the last confirmed W9 cutoff.
+    pub async fn maintain(
+        state: &AppState,
+        db: &Database,
+        row: &Run,
+        current: tokio::sync::watch::Sender<Session>,
+    ) -> AppResult<()> {
+        loop {
+            let (next, cutoff) = {
+                let session = current.borrow();
+                (session.next, session.cutoff)
+            };
+            let renew = async {
+                tokio::time::sleep_until(next).await;
+                loop {
+                    let latest = store::owned(db, row).await?;
+                    if latest.phase == "finishing" {
+                        return std::future::pending().await;
+                    }
+                    if store::revoked(db, &latest).await? {
+                        return Ok(Renewal::Lost);
+                    }
+                    match Self::beat(state, db, &latest).await? {
+                        Renewal::Retry(wait) => tokio::time::sleep(wait).await,
+                        result => return Ok::<_, AppError>(result),
+                    }
+                }
+            };
+            match tokio::time::timeout_at(cutoff, Box::pin(renew)).await {
+                Ok(Ok(Renewal::Active(session))) => {
+                    current.send_replace(*session);
+                }
+                result => {
+                    let latest = store::owned(db, row).await?;
+                    if latest.phase == "finishing" {
+                        return std::future::pending().await;
+                    }
+                    if matches!(result, Ok(Ok(Renewal::Lost))) {
+                        return turn::lost(db, &latest).await;
+                    }
+                    return turn::freeze(db, &latest).await;
+                }
+            }
+        }
+    }
+
+    async fn beat(state: &AppState, db: &Database, row: &Run) -> AppResult<Renewal> {
+        let Ok(directory) = Directory::connect(state).await else {
+            return Ok(Renewal::Retry(Duration::from_secs(5)));
+        };
+        let client = agent(row, &directory)?;
+        let held = held(row)?;
+        let mut body = Heartbeat {
+            model: None,
+            lease_seconds: Some(limits::LEASE_SECONDS),
+            progress: None,
+            percent: None,
+            usage: usage::snapshot(db, row).await?,
+            continuation: None,
+        };
+        let sent = Instant::now();
+        // Database time is sampled BEFORE the call. A slow response cannot
+        // extend authorization on this process or on another replica.
+        let mut filter = store::lease(row);
+        filter.insert("revoked", doc! {"$ne":true});
+        if jobs(db)
+            .update_one(filter, doc! {"$currentDate":{"heartbeat_sent":true}})
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(invalid());
+        }
+        if row.model_label.is_some() {
+            body.model = report_model(db, row, store::share(db, row).await?.as_ref()).await;
+        }
+        match client.heartbeat_run(&held, &body).await {
+            Ok(run)
+                if matches_run(row, &run) && run.id == held.run_id && run.fence == held.fence =>
+            {
+                let lease = lease_window().min(
+                    (run.lease_expires_at.unwrap().0.as_second() - Utc::now().timestamp()).max(0)
+                        as u64,
+                );
+                let until = sent + Duration::from_secs(lease);
+                if until <= Instant::now() {
+                    return Ok(Renewal::Retry(Duration::from_secs(1)));
+                }
+                let result = jobs(db)
+                    .update_one(
+                        store::lease(row),
+                        vec![doc! {"$set":{
+                        "remote_until":{"$add":["$heartbeat_sent",lease as i64*1000]}}}],
+                    )
+                    .await?;
+                if result.matched_count != 1 {
+                    return Err(invalid());
+                }
+                Ok(Renewal::Active(Box::new(Self {
+                    client,
+                    directory,
+                    held,
+                    next: sent
+                        + Duration::from_secs(limits::HEARTBEAT_SECONDS)
+                            .min(Duration::from_secs(lease / 2)),
+                    cutoff: until,
+                })))
+            }
+            Err(error) if !ends(&error) => Ok(Renewal::Retry(
+                delay(&directory, &error).unwrap_or(Duration::from_secs(5)),
+            )),
+            _ => Ok(Renewal::Lost),
+        }
+    }
+}
+
+/// End local generation before the final metered heartbeat. A concurrent
+/// resume can leave the lease active, so use ordinary interrupted-run
+/// recovery in that case. Never fabricate a revocation from a notice.
+pub(super) async fn stop(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
+    if row.phase == "running" {
+        if row.reason.is_none() {
+            turn::latch(db, row, "turn_lost").await?;
+        }
+        turn::stop(db, row).await?;
+    }
+    let latest = store::owned(db, row).await?;
+    if Session::resume(state, db, &latest).await?.is_some() {
+        defer(db, &latest, Duration::ZERO).await?;
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Finish {
+    Submit(Submit),
+    Fail(Fail),
+    Release(Release),
+    Pause(Pause),
+}
+
+fn failure(code: &str, usage: Option<Usage>, retryable: bool) -> Finish {
+    let message = match code {
+        "cannot_complete" => "The agent could not provide the requested result fields.",
+        "confirmation_required" => "This work needed confirmation. The action was not taken.",
+        "timeout" => "This work reached its time limit.",
+        "delivery_timeout" => {
+            "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again."
+        }
+        _ => "This work could not be completed safely.",
+    };
+    Finish::Fail(Fail {
+        failure: Failure {
+            code: code.into(),
+            message: message.into(),
+        },
+        retryable,
+        usage,
+    })
+}
+
+/// An explicit result protocol. Never infer success or failure from prose.
+fn blocked(text: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Blocked {
+        nyxid_work: String,
+        reason: String,
+    }
+    let body = values::unfence(text);
+    if !body.starts_with('{') {
+        return None;
+    }
+    let object: serde_json::Value = serde_json::from_str(body).ok()?;
+    object.get("nyxid_work")?;
+    // Reparse strictly so duplicate keys also fail closed.
+    Some(match serde_json::from_str::<Blocked>(body) {
+        Ok(result)
+            if result.nyxid_work == "blocked"
+                && !result.reason.trim().is_empty()
+                && result.reason.chars().count() <= 500
+                && !crate::services::assistant_team_service::looks_secret(&result.reason) =>
+        {
+            result.reason
+        }
+        _ => "This work could not be completed safely.".into(),
+    })
+}
+
+pub(super) async fn settle(
+    state: &AppState,
+    db: &Database,
+    row: &Run,
+    reason: Option<&str>,
+) -> AppResult<()> {
+    if let Some(reason) = reason {
+        turn::latch(db, row, reason).await?
+    }
+    let current;
+    let row = if reason == Some(authorization::WAIT) || reason.is_none() {
+        turn::stop(db, row).await?;
+        // Settlement can advance running to settled while we stop.
+        current = store::owned(db, row).await?;
+        &current
+    } else {
+        turn::cleanup(db, row).await?;
+        row
+    };
+    let usage = usage::snapshot(db, row).await?;
+    let stop = match reason {
+        Some("turn_lost" | "shutdown" | "access_lost") if row.admitted_at.is_some() => {
+            recovery::guarded(db, row).await?
+        }
+        Some(authorization::WAIT) if row.credit_reason.as_deref() == Some("publication") => {
+            let mut filter = store::local(row);
+            filter.insert(
+                "actions_settled_for",
+                row.turn_id.as_deref().ok_or_else(invalid)?,
+            );
+            if jobs(db).find_one(filter).await?.is_some() {
+                None
+            } else {
+                recovery::guarded(db, row).await?
+            }
+        }
+        Some(recovery::ACTIONS) => Some(recovery::ACTIONS),
+        Some(recovery::LIMIT) => Some(recovery::LIMIT),
+        _ => None,
+    };
+    let mut intent = if let Some(stop) = stop {
+        recovery::require_ready(db).await?;
+        // Permanent failure would close the item. Only the person can
+        // authorize a fresh attempt here. This runtime never sends Resume.
+        let message = if stop == recovery::ACTIONS {
+            "This work was interrupted after it started taking actions. Check what happened, then resume the work to start it again."
+        } else {
+            "This work was interrupted too many times. Resume the work to start it again."
+        };
+        Finish::Pause(Pause {
+            until: WaitFor::Authorization {
+                reason: message.into(),
+                url: None,
+            },
+            continuation: None,
+            usage,
+        })
+    } else {
+        match reason {
+            Some("shutdown" | "capacity" | "turn_lost" | "access_lost") => {
+                Finish::Release(Release {
+                    reason: "Worker unavailable".into(),
+                    counts: false,
+                    continuation: None,
+                    usage,
+                })
+            }
+            Some(authorization::WAIT) => Finish::Pause(authorization::pause(state, row, usage)?),
+            Some(code) => failure(code, usage, false),
+            None => {
+                let result = engine::post_turn_reply(
+                    db,
+                    &row.user_id,
+                    row.conversation_id.as_deref().ok_or_else(invalid)?,
+                    row.turn_id.as_deref().ok_or_else(invalid)?,
+                )
+                .await?;
+                let interrupted = result
+                    .as_ref()
+                    .is_none_or(|r| r.status != "completed" || r.text.trim().is_empty());
+                if let Some(reply) = result.filter(|r| {
+                    r.status == "completed"
+                        && !r.text.trim().is_empty()
+                        && (row.expects_values
+                            || r.text.chars().count() <= limits::MAX_SUMMARY_CHARS)
+                        && !crate::services::assistant_team_service::looks_secret(&r.text)
+                }) {
+                    if let Some(reason) = blocked(&reply.text) {
+                        Finish::Fail(Fail {
+                            failure: Failure {
+                                code: "cannot_complete".into(),
+                                message: reason,
+                            },
+                            retryable: false,
+                            usage,
+                        })
+                    } else {
+                        let result = if !row.expects_values {
+                            Submission {
+                                summary: reply.text,
+                                output: None,
+                            }
+                        } else if let Some(result) = values::submission(&reply.text) {
+                            result
+                        } else {
+                            return values::correct(state, db, row, &[]).await;
+                        };
+                        Finish::Submit(Submit {
+                            result,
+                            artifacts: vec![],
+                            model: None,
+                            usage,
+                            continuation: None,
+                        })
+                    }
+                } else {
+                    let retryable = interrupted && recovery::guarded(db, row).await?.is_none();
+                    failure("turn_failed", usage, retryable)
+                }
+            }
+        }
+    };
+    // Older replicas reconstruct the label at send time. Use their format
+    // during overlap. Once activated, seal even an omitted label.
+    let mut submit_fixed = false;
+    if let Finish::Submit(submit) = &mut intent
+        && registration::capability_ready(db, super::super::REPLAY_READINESS).await?
+    {
+        submit.model = report_model(db, row, store::share(db, row).await?.as_ref()).await;
+        submit_fixed = true;
+    }
+    let sealed = store::seal(state, row, "finish", &intent).await?;
+    let mut filter = store::local(row);
+    filter.insert("revoked", doc! {"$ne":true});
+    filter.insert("phase", &row.phase);
+    if reason.is_none() {
+        filter.extend(store::delivery(row));
+    }
+    let stored = jobs(db)
+        .find_one_and_update(
+            filter,
+            doc! {"$set":{"phase":"finishing","sealed":sealed,"submit_fixed":submit_fixed,"restart_pause":stop.is_some()}},
+        )
+        .return_document(mongodb::options::ReturnDocument::After)
+        .await?
+        .ok_or_else(invalid)?;
+    send_finish(state, db, &stored, true).await
+}
+
+pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
+    send_finish(state, db, row, false).await
+}
+
+async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) -> AppResult<()> {
+    if too_old(row) {
+        return end(db, row, "finish_unknown").await;
+    }
+    if store::revoked(db, row).await? {
+        return turn::lost(db, row).await;
+    }
+    let mut action: Finish = store::open(state, row, "finish").await?;
+    let directory = Directory::connect(state).await.map_err(|_| invalid())?;
+    let client = agent(row, &directory)?;
+    let held = held(row)?;
+    let mut key = if row.finish_attempt == 0 {
+        format!("finish-{}", row.id)
+    } else {
+        format!("finish-{}-{}", row.id, row.finish_attempt)
+    };
+    if jobs(db).find_one(store::local(row)).await?.is_none() {
+        return Err(invalid());
+    }
+    if row.value_attempt > 0 {
+        key.push_str(&format!("-values-{}", row.value_attempt));
+    }
+    let result = match &mut action {
+        Finish::Submit(submit) => {
+            let share = store::observed(db, row).await?;
+            if share.is_none() && !store::pending(db, row).await? {
+                return end(db, row, "authority_lost").await;
+            }
+            let organization = !row.owner_kind.is_person() && !row.has_children;
+            if organization && delivery_expired(row) {
+                return end(db, row, "finish_unknown").await;
+            }
+            let Some(share) = share.filter(|s| s.status == guild_share::Status::Active) else {
+                if organization && first {
+                    // Nothing was sent. Return the result to normal delivery.
+                    let waiting = change(db, row, doc! {"phase":"settled","sealed":null}).await?;
+                    return store::wait_to_deliver(db, &waiting).await;
+                }
+                // No background heartbeat on a sealed retry. Preserve the
+                // original key and result across an uncertain submission.
+                if !organization && expired(row).is_some() {
+                    return end(db, row, "finish_unknown").await;
+                }
+                if let Some(session) = Session::resume(state, db, row).await? {
+                    if organization {
+                        return store::wait_to_deliver(db, row).await;
+                    }
+                    return defer(
+                        db,
+                        row,
+                        limits::SYNC_SWEEP
+                            .min(session.next.saturating_duration_since(Instant::now())),
+                    )
+                    .await;
+                }
+                return Ok(());
+            };
+            if !row.submit_fixed {
+                submit.model = report_model(db, row, Some(&share)).await;
+            } else if submit.model.is_some()
+                && !registration::capability_ready(db, super::super::CARD_READINESS).await?
+            {
+                return defer(db, row, limits::SYNC_SWEEP).await;
+            }
+            client.submit_run(&held, submit, &key).await
+        }
+        Finish::Pause(pause) => client.pause_run(&held, pause, &key).await,
+        Finish::Fail(fail) => client.fail_run(&held, fail, &key).await,
+        Finish::Release(release) => client.release_run(&held, release, &key).await,
+    };
+    match result {
+        Ok(work) if work.id.as_str() == row.item && work.workspace_id == held.workspace_id => {
+            let reason = match &action {
+                Finish::Submit(_) => "submitted",
+                Finish::Release(_) => "released",
+                Finish::Pause(_)
+                    if !row.restart_pause && row.reason.as_deref() == Some(authorization::WAIT) =>
+                {
+                    if !matches!(work.waiting_for, Some(WaitFor::Authorization { .. })) {
+                        return turn::lost(db, row).await;
+                    }
+                    return authorization::parked(db, row).await;
+                }
+                Finish::Pause(_) => "restart_required",
+                // Keep the automatic repeat budget across a retryable failure.
+                Finish::Fail(f) if f.retryable => "released",
+                Finish::Fail(f) => &f.failure.code,
+            };
+            end(db, row, reason).await
+        }
+        Err(e) => {
+            if super::super::directory::stopped_conflict(&e) && matches!(action, Finish::Pause(_)) {
+                return stop(state, db, row).await;
+            }
+            if ends(&e) {
+                return turn::lost(db, row).await;
+            }
+            if let Some(wait) = delay(&directory, &e) {
+                return defer(db, row, wait).await;
+            }
+            if matches!(action, Finish::Submit(_))
+                && let guild_client::Error::Refused(problem) = &e
+                && problem.problem.code == guild_client::contract::error::ErrorCode::InvalidRequest
+                && (row.expects_values
+                    || problem
+                        .problem
+                        .errors
+                        .iter()
+                        .any(|e| e.field.starts_with("/result/output/values")))
+            {
+                return values::correct(state, db, row, &problem.problem.errors).await;
+            }
+            if matches!(action, Finish::Submit(_))
+                && e.code() == Some(guild_client::contract::error::ErrorCode::OpenChildren)
+            {
+                // This key is definitively refused. Return to the held lease,
+                // without restarting the model or repeating that submission.
+                let refused = change(
+                    db,
+                    row,
+                    doc! {"phase":"settled","sealed":null,
+                    "open_children":null,"delivery_wait_at":null,"finish_attempt":i64::from(row.finish_attempt)+1},
+                )
+                .await?;
+                return defer(db, &refused, Duration::ZERO).await;
+            }
+            end(db, row, "finish_refused").await
+        }
+        _ => end(db, row, "finish_unknown").await,
+    }
+}
+
+/// A definitive refusal may reveal a child created outside this runtime.
+/// List once per refusal. Subsequent wakes use the local signed receipt index.
+pub(super) async fn children_closed(
+    db: &Database,
+    row: &Run,
+    session: &Session,
+) -> AppResult<bool> {
+    if row.finish_attempt > limits::OPEN_CHILDREN_ATTEMPTS {
+        turn::latch(db, row, "child_unavailable").await?;
+        return Ok(false);
+    }
+    let ids = if let Some(ids) = &row.open_children {
+        ids.clone()
+    } else {
+        let parent = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
+        let query = WorkItemQuery {
+            parent_id: Some(parent.clone()),
+            limit: Some(200),
+            ..Default::default()
+        };
+        let page = session
+            .client
+            .list_work_items(&session.held.workspace_id, &query)
+            .await
+            .map_err(|e| {
+                session.directory.rejected(&e);
+                AppError::Internal("Workspace reconciliation deferred".into())
+            })?;
+        if page.next_cursor.is_some()
+            || page.items.is_empty()
+            || page.items.iter().any(|w| {
+                w.workspace_id != session.held.workspace_id
+                    || w.parent_id.as_ref() != Some(&parent)
+                    || w.root_id.as_str() != row.root
+            })
+        {
+            turn::latch(db, row, "child_unavailable").await?;
+            return Ok(false);
+        }
+        let ids: Vec<_> = page
+            .items
+            .into_iter()
+            .filter(|w| !w.status.is_terminal())
+            .map(|w| w.id.to_string())
+            .collect();
+        change(db, row, doc! {"open_children":&ids}).await?;
+        ids
+    };
+    if ids.is_empty() {
+        return Ok(true);
+    }
+    let closed = db
+        .collection::<Document>(guild_event::COLLECTION_NAME)
+        .distinct(
+            "route.item",
+            doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,
+            "route.item":{"$in":&ids},"event_type":"work_item.moved",
+            "route.status":{"$in":["completed","failed","canceled","rejected"]}},
+        )
+        .await?;
+    if !row.owner_kind.is_person() && !closed.is_empty() {
+        // Persist the remaining set so the same receipt cannot restart the clock.
+        let remaining: Vec<_> = ids
+            .iter()
+            .filter(|id| !closed.iter().any(|v| v.as_str() == Some(id.as_str())))
+            .collect();
+        if remaining.len() < ids.len() {
+            change(
+                db,
+                row,
+                doc! {"open_children":remaining,"delivery_wait_at":null},
+            )
+            .await?;
+        }
+    }
+    Ok(closed.len() == ids.len())
+}

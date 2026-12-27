@@ -665,7 +665,11 @@ variable part.
 
 Read-only CMA proxy requests (`GET`, `HEAD`, `OPTIONS` under
 `/api/v1/proxy/s/cma/...`) forward CMA's response directly without requiring a
-NyxID creation record.
+NyxID creation record. The entire `/api/v1/guild-shares` path family is
+reserved for [personal CMA links](14-guild.md#personal-cma-agents). Ordinary
+proxy and MCP admission reject even reads of that family. Workspace chat
+tools use scoped native agent inventory and prepare an encrypted request.
+Only an interactive owner decision can read or write the share or grant.
 
 Mutating and creation routes targeting an existing parent (`POST /api/v1/agents`
 with `sandbox_id` or `workspace_id`, `POST /api/v1/workspaces/{id}/agents`,

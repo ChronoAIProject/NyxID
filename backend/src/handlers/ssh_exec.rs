@@ -20,7 +20,7 @@ use crate::services::{
     audit_service, node_metrics_service, node_routing_service, node_service, operation_descriptor,
     ssh_service,
 };
-use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
+use crate::telemetry::{TelemetryContext, TelemetryEvent};
 
 use super::ssh_tunnel::authorize_ssh_access_for_connection;
 
@@ -540,8 +540,8 @@ pub async fn ssh_exec(
                     // Telemetry: ssh.tunnel_opened with mode="exec". Exec is a
                     // one-shot command invocation -- no corresponding
                     // `ssh.tunnel_closed` event fires for this path.
-                    emit_event(
-                        state.telemetry.as_deref(),
+                    crate::telemetry::observe_and_emit(
+                        &state,
                         &user_id,
                         auth_user.api_key_id.as_deref(),
                         &tele,

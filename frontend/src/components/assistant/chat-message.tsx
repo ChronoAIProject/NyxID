@@ -51,6 +51,8 @@ import { ToolImage } from "@/components/assistant/blocks/tool-image";
 import { UserMessageBubble } from "@/components/ui/user-message-bubble";
 import { authorizationBlockerToConnectCard } from "@/lib/assistant/chat-authorization";
 import { sanitizeAssistantMessageContent } from "@/lib/assistant/chat-content";
+import { HostedConnectContext } from "@/lib/assistant/hosted-connect-link";
+import { Button } from "@/components/ui/button";
 import type { ChatMessage, ChatSessionState } from "@/lib/assistant/chat-types";
 import { cn } from "@/lib/utils";
 import { ACCORDION_MAX_W, BANNER_CHEVRON, BANNER_DESTRUCTIVE, BANNER_FRAME, BANNER_ICON, BANNER_NEUTRAL, BANNER_ROW, STATUS_CARD_MAX_W } from "@/lib/assistant/banner";
@@ -824,6 +826,10 @@ export function ChatMessageBubble({
   useUiTranslation();
   const streaming = message.status === "streaming";
   const handoffController = useContext(NyxBotHandoffContext);
+  const issued = message.role === "assistant" ? message.connectLinks : undefined;
+  const links = issued?.length
+    ? [...new Map(issued.map((link) => [link.service_slug, link])).values()]
+    : [];
   const replyAvatar = useContext(ReplyAvatarContext);
   const credit = useContext(CreditContext);
   const capacityNote = streaming && message.systemNote === "capacity_wait";
@@ -960,7 +966,22 @@ export function ChatMessageBubble({
         ) : null}
         {capacityNote ? (
           <p role="note" className="text-14 text-foreground">{CAPACITY_ACKNOWLEDGEMENT}</p>
-        ) : content ? (contentOverride ?? <TextBlock text={content} streaming={streaming} handoffMessageId={message.id} allowHandoff={handoffController?.eligible === true && message.role === "assistant" && message.status === "complete" && message.origin === "user" && !message.via} />) : null}
+        ) : (
+          <HostedConnectContext.Provider value={links.length > 0}>
+            {content ? (contentOverride ?? <TextBlock text={content} streaming={streaming} handoffMessageId={message.id} allowHandoff={handoffController?.eligible === true && message.role === "assistant" && message.status === "complete" && message.origin === "user" && !message.via} />) : null}
+          </HostedConnectContext.Provider>
+        )}
+        {links.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {links.map((link) => (
+              <Button key={link.id} asChild size="sm" className="h-auto max-w-full whitespace-normal py-1 text-center">
+                <a href={`/connect/nyx_clk_ref_${link.id}`} target="_blank" rel="noopener noreferrer">
+                  {translateUi("Connect {{value1}}", { value1: link.service_name || link.service_slug })}
+                </a>
+              </Button>
+            ))}
+          </div>
+        )}
         {message.status === "error" && errorMessage ? (
           <div role={billing ? "alert" : undefined} className={cn("mt-2", STATUS_CARD_MAX_W, BANNER_FRAME, BANNER_DESTRUCTIVE)}>
             <div className={BANNER_ROW}>
@@ -1450,7 +1471,8 @@ export function ChatMessageList({
         terminalAssistant.images?.length
       ) &&
       !(terminalAssistant.artifacts?.length ||
-        terminalAssistant.authorizationBlockers?.length),
+        terminalAssistant.authorizationBlockers?.length ||
+        terminalAssistant.connectLinks?.length),
   );
   useEffect(() => {
     if (!emptyTerminal) return;

@@ -212,7 +212,7 @@ it("combines concise permissions and models in one menu and saves the selected p
   await user.click(trigger);
   expect(screen.queryByRole("menuitemradio")).not.toBeInTheDocument();
   expect(screen.queryByRole("menuitemcheckbox", { name: "Thinking mode" })).not.toBeInTheDocument();
-  expect(screen.getByRole("menuitem", { name: /Reasoning/ })).toHaveAttribute("aria-disabled", "true");
+  expect(screen.queryByText("Reasoning")).not.toBeInTheDocument();
   await user.click(screen.getByRole("menuitem", { name: /^Permissions/ }));
   expect(screen.getAllByRole("menuitemradio")).toHaveLength(3);
   expect(screen.getByRole("menuitemradio", { name: "Auto" })).toHaveAttribute("aria-checked", "true");
@@ -222,6 +222,34 @@ it("combines concise permissions and models in one menu and saves the selected p
     { method: "PUT", endpoint: "/assistant/nyxagent/settings", body: { access_mode: "autopilot" } },
   ]));
   expect(await screen.findByRole("button", { name: /Model and permissions: Default model, Full access/ })).toBeVisible();
+});
+
+function offerEfforts(efforts: string[]) {
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (request) => request.endpoint.endsWith("/models")
+    ? json([{ id: "nyxagent/chat", label: "chat", available: true,
+        default_reasoning_effort: "high", supported_reasoning_efforts: efforts }])
+    : original(request);
+}
+
+it("shows a single advertised effort as read-only", async () => {
+  offerEfforts(["high"]);
+  const user = renderWith(<ComposerSettings model="nyxagent/chat" onDraftModelChange={vi.fn()} />);
+  await user.click(await screen.findByRole("button", { name: /Default model, Auto/ }));
+  expect(await screen.findByRole("menuitem", { name: /Reasoning High/ })).toHaveAttribute("aria-disabled", "true");
+});
+
+it.each([["Extra high", "xhigh"], ["Use model default", null]] as const)("saves %s for this thread", async (label, effort) => {
+  offerEfforts(["high", "xhigh", "future"]);
+  const user = renderWith(<ComposerSettings conversationId={thread} model="nyxagent/chat" reasoningEffort="future" onDraftModelChange={vi.fn()} />);
+  await user.click(await screen.findByRole("button", { name: /Default model, Auto/ }));
+  await user.click(await screen.findByRole("menuitem", { name: /Reasoning future/ }));
+  expect(screen.getByRole("menuitemradio", { name: "future" })).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("menuitemradio", { name: /High.*default/i })).toBeVisible();
+  await user.click(screen.getByRole("menuitemradio", { name: label }));
+  await waitFor(() => expect(writes).toEqual([
+    { method: "PATCH", endpoint: `/assistant/nyxagent/conversations/${thread}/model`, body: { model: "nyxagent/chat", reasoning_effort: effort } },
+  ]));
 });
 
 it("changes an existing thread's model from the combined menu", async () => {

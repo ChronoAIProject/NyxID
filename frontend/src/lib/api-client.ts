@@ -22,6 +22,7 @@ interface RequestOptions {
   readonly authorityGuard?: () => void;
   readonly apiBaseUrl?: string;
   readonly credentials?: RequestCredentials;
+  readonly referrerPolicy?: ReferrerPolicy;
   readonly method?: string;
   readonly body?: unknown;
   readonly headers?: Record<string, string>;
@@ -36,6 +37,8 @@ interface RequestOptions {
    * that authenticate against NyxID itself must NOT set this.
    */
   readonly preserveSessionOn401?: boolean;
+  /** Optional analytics requests surface errors only to their caller. */
+  readonly analyticsOnly?: boolean;
   /**
    * Foreground operations only: an HTTP 402 `insufficient_credits` opens the
    * out-of-credits dialog for this operation key. The `ApiError` is still
@@ -106,6 +109,8 @@ export function buildFetchConfig(options: RequestOptions): RequestInit {
       ...headers,
     },
     credentials: options.credentials ?? "include",
+    ...(options.analyticsOnly && { redirect: "error" }),
+    ...(options.referrerPolicy && { referrerPolicy: options.referrerPolicy }),
     signal,
   };
 
@@ -162,7 +167,7 @@ export async function apiFetch(
 ): Promise<Response> {
   const userAtRequest = useAuthStore.getState().user;
   const authRevision = getAuthRevision();
-  const actorId = options.creditsDenial ? currentCreditsActor() : null;
+  const actorId = options.creditsDenial && !options.analyticsOnly ? currentCreditsActor() : null;
   options.authorityGuard?.();
   const response = await fetch(
     apiUrl(endpoint, options.apiBaseUrl),
@@ -178,6 +183,7 @@ export async function apiFetch(
 
   if (
     response.status === 401 &&
+    !options.analyticsOnly &&
     !options.preserveSessionOn401 &&
     !NO_AUTH_STATE_CLEAR_ENDPOINTS.has(endpoint)
   ) {
@@ -202,15 +208,11 @@ export async function apiFetch(
 
   if (!response.ok) {
     const error = await responseApiError(response, options.errorFormat);
-    const errorBody = error.errorResponse;
     options.authorityGuard?.();
-    redirectToConsentIfRequired(errorBody);
-    reportCreditsDenialHttp(
-      options.creditsDenial,
-      response.status,
-      errorBody,
-      actorId,
-    );
+    if (!options.analyticsOnly) {
+      redirectToConsentIfRequired(error.errorResponse);
+      reportCreditsDenialHttp(options.creditsDenial, response.status, error.errorResponse, actorId);
+    }
     throw error;
   }
 

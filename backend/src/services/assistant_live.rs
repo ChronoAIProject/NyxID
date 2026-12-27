@@ -105,7 +105,7 @@ pub enum LiveEvent {
         id: String,
         user_id: String,
     },
-    /// An approval request affecting this user was created or changed status.
+    /// An approval request or owner action card was created or changed status.
     /// Metadata-only: carries no request identifier or payload.
     Approvals {
         user_id: String,
@@ -169,6 +169,8 @@ pub struct AssistantLive {
     /// Whether this process's change stream is open right now. Browsers are
     /// only promised live updates (and slow their polls) while it is.
     open: watch::Sender<bool>,
+    #[cfg(test)]
+    pub(crate) stream_lifetime: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -214,6 +216,8 @@ impl AssistantLive {
             sender,
             owners: Arc::default(),
             open,
+            #[cfg(test)]
+            stream_lifetime: None,
         }
     }
 
@@ -370,16 +374,17 @@ impl AssistantLive {
         let live = self.clone();
         let worker_db = db.clone();
         crate::services::shutdown::process().spawn_worker_joined(&mut workers, async move {
-            org_group_worker(pending, |id| {
-                live.publish_resolved(
-                    &worker_db,
-                    LiveEvent::OrgGroup {
-                        id,
-                        user_id: String::new(),
-                    },
-                )
-            })
-            .await;
+            crate::services::job_health::mongo::DbJob::LiveGroupResolution
+                .scope(org_group_worker(pending, |id| {
+                    live.publish_resolved(
+                        &worker_db,
+                        LiveEvent::OrgGroup {
+                            id,
+                            user_id: String::new(),
+                        },
+                    )
+                }))
+                .await;
         });
         let mut resume: Option<ResumeToken> = None;
         let mut backoff = 1;
@@ -477,7 +482,17 @@ fn pipeline() -> Vec<Document> {
                         1,
                     ]}},
                 ]},
-                {"ns.coll": {"$in": [GROUPS, GROUP_MESSAGES, crate::models::assistant_settings::COLLECTION_NAME]}},
+                // A rotation stamp alone cannot change the visible group.
+                {"ns.coll": GROUPS, "$nor": [{
+                    "operationType": "update",
+                    "updateDescription.removedFields": {"$size":0},
+                    "updateDescription.truncatedArrays": {"$size":0},
+                    "$expr":{"$and":[
+                        {"$eq":[{"$type":"$updateDescription.updatedFields.pending_checked_at"},"date"]},
+                        {"$eq":[{"$size":{"$objectToArray":{"$ifNull":["$updateDescription.updatedFields",{}]}}},1]}
+                    ]}
+                }]},
+                {"ns.coll": {"$in": [GROUP_MESSAGES, crate::models::assistant_settings::COLLECTION_NAME]}},
                 {"ns.coll": CHANNEL_THREADS,"$or":[
                     {"operationType":{"$in":["insert","replace"]}},
                     {"updateDescription.updatedFields.follow_state":{"$exists":true}},
@@ -490,6 +505,15 @@ fn pipeline() -> Vec<Document> {
                     {"updateDescription.updatedFields.members":{"$exists":true}},
                     {"updateDescription.updatedFields.agent_id":{"$exists":true}},
                 ]},
+                {"ns.coll": crate::models::assistant_acknowledgement::COLLECTION_NAME,
+                    "fullDocument.kind": "action",
+                    "fullDocument.decider": {"$in": ["user", null]},
+                    "fullDocument.decided_by": {"$in": ["user", null]},
+                    "fullDocument.conversation_id": super::channel_guest_access::exclude_hosted_conversations(),
+                    "$or": [
+                        {"operationType": {"$in": ["insert", "replace"]}},
+                        {"updateDescription.updatedFields.status": {"$exists": true}},
+                    ]},
                 {"ns.coll": crate::models::approval_request::COLLECTION_NAME, "$or": [
                     {"fullDocument.assistant_group.group_id": {"$type":"string"}},
                     {"operationType": {"$in": ["insert", "replace"]}},
@@ -626,6 +650,9 @@ fn decode(change: &ChangeStreamEvent<Document>) -> Option<LiveEvent> {
     }
     let full = change.full_document.as_ref()?;
     let user_id = full.get_str("user_id").ok()?.to_owned();
+    if collection == crate::models::assistant_acknowledgement::COLLECTION_NAME {
+        return Some(LiveEvent::Approvals { user_id });
+    }
     let key = change
         .document_key
         .as_ref()?
@@ -967,6 +994,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_rotation_only_is_quiet_and_mixed_changes_still_wake() {
+        use crate::services::job_health::mongo::{
+            DbJob,
+            page_tests::{add, budget, database},
+        };
+        let db = database("group_rotation_stream").await;
+        let groups = db.collection::<Document>(GROUPS);
+        for n in [0, 1, 50, 150] {
+            groups.delete_many(doc! {}).await.unwrap();
+            add(
+                &db,
+                GROUPS,
+                (0..n).map(|i| doc! {"_id":i.to_string(),"user_id":"owner","name":"before"}),
+            )
+            .await;
+            let mut stream = budget(
+                DbJob::AssistantLive,
+                db.watch()
+                    .pipeline(pipeline())
+                    .full_document(FullDocumentType::UpdateLookup)
+                    .into_future(),
+                1,
+            )
+            .await
+            .unwrap();
+            groups
+                .update_many(
+                    doc! {},
+                    doc! {"$set":{"pending_checked_at":bson::DateTime::now()}},
+                )
+                .await
+                .unwrap();
+            // A mixed change is a barrier behind all of the stamps.
+            groups
+                .insert_one(doc! {"_id":"barrier","user_id":"owner","name":"first"})
+                .await
+                .unwrap();
+            groups
+                .update_one(
+                    doc! {"_id":"barrier"},
+                    doc! {"$set":{"pending_checked_at":bson::DateTime::now(),"name":"next"}},
+                )
+                .await
+                .unwrap();
+            groups.update_one(doc!{"_id":"barrier"},doc!{"$set":{"pending_checked_at":bson::DateTime::from_millis(1)},"$unset":{"name":""}}).await.unwrap();
+            budget(
+                DbJob::AssistantLive,
+                async {
+                    for _ in 0..3 {
+                        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(
+                            event.document_key.unwrap().get_str("_id").unwrap(),
+                            "barrier"
+                        );
+                    }
+                },
+                3,
+            )
+            .await;
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn pending_supervisor_fallback_change_stream_is_metadata_only() {
         let db = crate::test_utils::connect_transaction_test_database(
             "assistant_live_supervisor_fallback",
@@ -1183,6 +1278,36 @@ mod tests {
                 user_id: "owner".into()
             }
         );
+        let cards =
+            db.collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME);
+        cards
+            .insert_many([
+                doc! {"_id":"auto","user_id":"automatic","conversation_id":"nyxa-1","kind":"action",
+                "decider":"user","decided_by":"access_mode","status":"allowed"},
+                doc! {"_id":"card","user_id":"actor","conversation_id":"nyxa-1","kind":"action",
+                "decider":"user","status":"pending"},
+            ])
+            .await
+            .unwrap();
+        cards
+            .update_one(
+                doc! {"_id":"card"},
+                doc! {"$set":{"status":"denied","decided_by":"user"}},
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                event,
+                LiveEvent::Approvals {
+                    user_id: "actor".into()
+                }
+            );
+        }
         runner.abort();
     }
 }

@@ -682,6 +682,9 @@ fn constrained_headers(
                 | "if-modified-since"
                 | "if-match"
                 | "if-unmodified-since"
+                | "acting-as"
+                | "acting-run"
+                | "fencing-token"
                 | "http-referer"
                 | "x-title"
         ) || ["x-openclaw-", "x-amz-", "x-goog-", "x-openrouter-"]
@@ -2034,7 +2037,13 @@ mod tests {
 
     #[test]
     fn precondition_2113_durable_grants_require_declared_constrained_headers() {
-        for name in ["if-match", "if-unmodified-since"] {
+        for name in [
+            "if-match",
+            "if-unmodified-since",
+            "acting-as",
+            "acting-run",
+            "fencing-token",
+        ] {
             let mut endpoint = endpoint();
             let mut headers = HeaderMap::new();
             headers.insert(name, "revision-one".parse().unwrap());
@@ -2362,6 +2371,8 @@ mod tests {
         let mut catalog = dummy_service();
         catalog.id = endpoint.service_id.clone();
         catalog.slug = "durable-catalog".into();
+        catalog.base_url = "https://durable.invalid".into();
+        catalog.identity_include_principal = true;
         catalog.requires_user_credential = false;
         db.collection(DOWNSTREAM_SERVICES)
             .insert_one(catalog)
@@ -2378,15 +2389,17 @@ mod tests {
             ))
             .await
             .unwrap();
+        let mut service = test_user_service(
+            &connection,
+            &owner,
+            "durable-test",
+            &user_endpoint,
+            Some(&endpoint.service_id),
+            Some(&node.id),
+        );
+        service.identity_propagation_mode = "jwt".into();
         db.collection(USER_SERVICES)
-            .insert_one(test_user_service(
-                &connection,
-                &owner,
-                "durable-test",
-                &user_endpoint,
-                Some(&endpoint.service_id),
-                Some(&node.id),
-            ))
+            .insert_one(service)
             .await
             .unwrap();
         db.collection::<ServiceEndpoint>(SERVICE_ENDPOINTS)
@@ -2442,7 +2455,22 @@ mod tests {
             );
             let agent = async {
                 if delivered {
-                    assert!(rx.recv().await.is_some());
+                    let Some(crate::services::node_ws_manager::NodeOutboundMessage::Text(frame)) =
+                        rx.recv().await
+                    else {
+                        panic!("expected node request");
+                    };
+                    let frame: Value = serde_json::from_str(&frame).unwrap();
+                    let headers = crate::services::identity_service::node_headers(&frame);
+                    let claims = crate::services::identity_service::verified_assertion(
+                        &state,
+                        &headers,
+                        "https://durable.invalid",
+                    );
+                    assert_eq!(claims["principal_kind"], "agent");
+                    assert_eq!(claims["api_key_id"], key.id);
+                    assert_eq!(claims["owner_sub"], owner);
+                    assert!(claims.get("agent_id").is_none());
                     state.node_ws_manager.unregister_connection(&node.id);
                 }
             };

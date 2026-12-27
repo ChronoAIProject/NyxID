@@ -35,7 +35,6 @@ export const FEATURE_FLAG = {
   OWN_MODEL_KEYS: "assistant:own-model-keys",
   INFERENCE_PLATFORM_MODELS: "inference:platform-models",
   SERVICE_MONITORING: "services:monitoring",
-  AEVATAR_CHAT_WIRE_LOG: "experimental:aevatar-chat-wire-log",
   DIRECT_CHAT_ENGINE: "experimental:direct-chat-engine",
   ASSISTANT_VOICE: "assistant:voice",
   VOICE_AGENT_KEY: "assistant:voice-agent-key",
@@ -53,6 +52,11 @@ export const FEATURE_FLAG = {
   SHARED_AGENTS: "assistant:shared-agents",
   // Default off: the Notifications bell, feed, sidebar unread markers and push switches.
   ASSISTANT_NOTIFICATIONS: "assistant:notifications",
+  ASSISTANT_GUILD: "assistant:guild",
+  ASSISTANT_WORKSPACE_ORG_AGENTS: "assistant:workspace-org-agents",
+  ASSISTANT_WORKSPACES: "assistant:workspaces",
+  ASSISTANT_WORKSPACE_SETUP: "assistant:workspace-setup",
+  ASSISTANT_WORKSPACE_CMA_AGENTS: "assistant:workspace-cma-agents",
   // Default off: personalised blob avatars, moods and the avatar editor.
   ASSISTANT_AVATARS: "assistant:avatars",
   MACHINE_CAPABILITIES: "assistant:machine-capabilities",

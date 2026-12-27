@@ -1004,6 +1004,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
     assert!(key.allowed_service_ids.is_empty());
     assert!(key.allowed_platform_service_ids.is_empty());
     let chat = ChatAuthority {
+        guild: None,
         key_version: 0,
         turn_usage: None,
         voice_parent_conversation_id: None,
@@ -1048,6 +1049,7 @@ async fn schedule_specialist_authority_threads_and_guest_refusal() {
     .await;
     assert!(refused);
     let guest = ChatAuthority {
+        guild: None,
         key_version: 0,
         turn_usage: None,
         voice_parent_conversation_id: None,
@@ -1541,6 +1543,7 @@ async fn confirmation_waits_and_resumes(kind: &str) {
             automation_update: None,
             voice_request_id: None,
             continuation_receipt_id: None,
+            workspace_origin: None,
             skill_selection: None,
             operation_selection: None,
             operation_contract_digest: None,

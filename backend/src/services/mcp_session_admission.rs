@@ -4,7 +4,7 @@ use std::time::Duration;
 use chrono::Utc;
 use mongodb::bson::{self, doc};
 use mongodb::error::{Error, ErrorKind, WriteFailure};
-use rand::{Rng, seq::IteratorRandom};
+use rand::{RngExt, seq::IteratorRandom};
 use tokio::time::Instant;
 
 use crate::errors::AppError;
@@ -95,7 +95,7 @@ impl McpSessionStore {
                             || is_claim_race(&error)) =>
                 {
                     let ceiling = 4_u64 << attempt.min(4);
-                    let delay = Duration::from_millis(rand::thread_rng().gen_range(0..=ceiling));
+                    let delay = Duration::from_millis(rand::rng().random_range(0..=ceiling));
                     if attempt + 1 == SESSION_CREATE_ATTEMPTS || Instant::now() + delay >= deadline
                     {
                         return Err(if is_claim_race(&error) || is_write_conflict(&error) {
@@ -135,7 +135,7 @@ impl McpSessionStore {
         .await?;
         let slot = (0..MAX_PER_USER_SESSIONS as i32)
             .filter(|n| !occupied.contains(n))
-            .choose(&mut rand::thread_rng());
+            .choose(&mut rand::rng());
         let Some(slot) = slot else {
             transaction.abort_transaction().await?;
             return self
@@ -301,24 +301,24 @@ impl McpSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::api_key_mutation_service;
 
-    // A slow database can exhaust a creator's wait budget, which callers see
-    // as a retryable 429. Retry only that outcome, as a client would.
-    async fn create_retrying(store: &McpSessionStore, owner: &str) -> Option<String> {
-        for _ in 0..100 {
+    /// A slow host can exhaust the wait budget for the tail of a queue. That
+    /// refusal is the retryable capacity error, so retry it the way an MCP
+    /// client honours `Retry-After`.
+    async fn create_until_admitted(store: &McpSessionStore, owner: &str) -> String {
+        for _ in 0..40 {
             match store.create(owner).await {
-                Ok(id) => return id,
-                Err(error) => {
-                    match crate::services::api_key_mutation_service::map_transaction_error(error) {
-                        AppError::ServiceConcurrencyLimited => {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                        other => panic!("unexpected session admission error: {other}"),
+                Ok(id) => return id.expect("available slot"),
+                Err(error) => match api_key_mutation_service::map_transaction_error(error) {
+                    AppError::ServiceConcurrencyLimited => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                     }
-                }
+                    error => panic!("unexpected admission error: {error:?}"),
+                },
             }
         }
-        panic!("session admission kept exhausting its wait budget");
+        panic!("admission stayed contended");
     }
 
     #[tokio::test]
@@ -333,14 +333,13 @@ mod tests {
             McpSessionStore::with_db(db.clone()),
             McpSessionStore::with_db(db.clone()),
         ];
-        let results = join_all(
-            (0..MAX_PER_USER_SESSIONS).map(|i| create_retrying(&stores[i % stores.len()], &owner)),
+        let ids: HashSet<_> = join_all(
+            (0..MAX_PER_USER_SESSIONS)
+                .map(|i| create_until_admitted(&stores[i % stores.len()], &owner)),
         )
-        .await;
-        let ids: HashSet<_> = results
-            .into_iter()
-            .map(|result| result.expect("available slot"))
-            .collect();
+        .await
+        .into_iter()
+        .collect();
         assert_eq!(ids.len(), MAX_PER_USER_SESSIONS);
         assert_eq!(stores[0].create(&owner).await.unwrap(), None);
 

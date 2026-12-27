@@ -57,10 +57,20 @@ pub(crate) fn personal_control(
 }
 
 pub fn unavailable(row: &AssistantConversation, turn_id: &str) -> Option<&'static str> {
+    unavailable_for(row, turn_id, false)
+}
+
+/// A private channel is eligible only for an internal requester delivery.
+/// The reservation also verifies the saved transport binding and generation.
+pub(crate) fn unavailable_for(
+    row: &AssistantConversation,
+    turn_id: &str,
+    requester: bool,
+) -> Option<&'static str> {
     if row.guest_turn
         || row.group_id.is_some()
         || row.voice_parent_conversation_id.is_some()
-        || row.channel.is_some()
+        || (!requester && row.channel.is_some())
     {
         return Some("steer_unsupported");
     }
@@ -75,7 +85,7 @@ pub fn unavailable(row: &AssistantConversation, turn_id: &str) -> Option<&'stati
     }) {
         return Some("no_active_turn");
     }
-    if turn.origin == TurnOrigin::Channel || turn.voice_request_id.is_some() {
+    if (!requester && turn.origin == TurnOrigin::Channel) || turn.voice_request_id.is_some() {
         return Some("steer_unsupported");
     }
     match &turn.running_response {
@@ -150,12 +160,16 @@ pub async fn set_running_response(
     row: &AssistantConversation,
     response: Option<&RunningResponse>,
 ) -> AppResult<bool> {
+    let guild = super::guild::requires_authority(row);
+    if guild {
+        Box::pin(super::guild::worker::check_turn(db, row)).await?;
+    }
     let mut filter = super::assistant_nyxagent::WorkerFence::capture(row)?.filter();
     filter.insert("active_turn.stop_requested", false);
     if let Some(response) = response {
         filter.insert("credential_api_key_id", &response.credential_api_key_id);
     }
-    Ok(db
+    let updated=db
         .collection::<AssistantConversation>(CONVERSATIONS)
         .update_one(
             filter,
@@ -163,13 +177,35 @@ pub async fn set_running_response(
         )
         .await?
         .matched_count
-        == 1)
+        == 1;
+    if updated && super::guild::execution_thread(row) && response.is_some() {
+        super::guild::worker::response_started(db, row).await?;
+    }
+    Ok(updated)
 }
 
 pub enum Admission {
     Dispatch(AssistantMessage),
     Replay(AssistantMessage),
     Refused(&'static str),
+}
+
+pub(crate) enum WorkspaceInput {
+    Worker(crate::models::guild_turn::Input),
+    Return(super::guild::requester::Admission),
+}
+
+impl WorkspaceInput {
+    pub(crate) fn input(&self) -> &crate::models::guild_turn::Input {
+        match self {
+            Self::Worker(input) => input,
+            Self::Return(admission) => &admission.input,
+        }
+    }
+
+    pub(crate) fn requester(&self) -> bool {
+        matches!(self, Self::Return(a) if a.input.creator.is_some())
+    }
 }
 
 /// The write before dispatch is also an at-most-once barrier. If this process
@@ -187,6 +223,7 @@ pub(crate) async fn reserve(
     reserve_with_desktop(db, owner, id, turn_id, client_id, text, None).await
 }
 
+#[cfg(test)]
 pub(crate) async fn reserve_with_desktop(
     db: &Database,
     owner: &str,
@@ -196,6 +233,26 @@ pub(crate) async fn reserve_with_desktop(
     text: &str,
     desktop: Option<super::machine_desktop_service::handoff::Continuation>,
 ) -> AppResult<Admission> {
+    reserve_input(db, owner, id, turn_id, client_id, text, desktop, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reserve_input(
+    db: &Database,
+    owner: &str,
+    id: &str,
+    turn_id: &str,
+    client_id: &str,
+    text: &str,
+    desktop: Option<super::machine_desktop_service::handoff::Continuation>,
+    guild: Option<(WorkspaceInput, usize)>,
+) -> AppResult<Admission> {
+    // The handler sends the original input upstream. Persist only the plain
+    // notice for a workspace return, including on an uncertain dispatch.
+    let text = match &guild {
+        Some((WorkspaceInput::Return(a), _)) => a.notice.text.as_str(),
+        _ => text,
+    };
     let db = db.clone();
     let (owner, id, turn_id, client_id, text) = (
         owner.to_owned(),
@@ -217,7 +274,30 @@ pub(crate) async fn reserve_with_desktop(
             let Some(mut row) = conversations.find_one(doc! {"_id": &id, "user_id": &owner}).session(&mut *session).await? else {
                 return Ok(Admission::Refused("not_found"));
             };
-            if let Some(reason) = unavailable(&row, &turn_id) { return Ok(Admission::Refused(reason)); }
+            let requester=guild.as_ref().is_some_and(|(source,_)|source.requester());
+            if let Some(reason) = unavailable_for(&row, &turn_id,requester) { return Ok(Admission::Refused(reason)); }
+            if let Some((source,limit))=&guild {
+                let input = source.input();
+                if desktop.is_some(){return Err(AppError::AssistantTurnRequired)}
+                let turn=row.active_turn.as_ref().ok_or(AppError::AssistantTurnRequired)?;
+                if turn.events.iter().filter(|e|e.guild_input.is_some()).count()>=(*limit).min(super::guild::MAX_LIVE_INPUTS) {
+                    return Ok(Admission::Refused("steer_limit"))
+                }
+                if let WorkspaceInput::Return(a) = source {
+                    Box::pin(super::guild::requester::steering(&db,session,&mut row,input,a.epoch)).await?;
+                }else{
+                    if input.creator.is_some() || row.guild_run_id.as_deref()!=Some(&input.source_id){return Err(AppError::AssistantTurnRequired)}
+                    super::guild::worker::check_turn(&db,&row).await?;
+                }
+                let turn=row.active_turn.as_mut().ok_or(AppError::AssistantTurnRequired)?;
+                let mut event=super::assistant_team_service::event("message",String::new(),None);
+                event.guild_input=Some(Box::new(input.clone()));
+                turn.events.push(event);
+            } else if super::guild::requires_authority(&row) && !super::guild::execution_thread(&row){
+                return Err(AppError::AssistantTurnActive)
+            } else if super::guild::requires_authority(&row) {
+                return Err(AppError::AssistantTurnRequired)
+            }
             if let Some(desktop) = &desktop {
                 if super::machine_desktop_service::handoff::source_turn(&row, &desktop.desktop).as_deref() != Some(turn_id.as_str()) {
                     return Err(AppError::AssistantTurnRequired);
@@ -240,7 +320,7 @@ pub(crate) async fn reserve_with_desktop(
                 platform_origin: None,
                 retry_claimed_by: None,
                 activity_count: None,
-                author: Some(crate::models::assistant_message::MessageAuthor::Owner),
+                author: guild.is_none().then_some(crate::models::assistant_message::MessageAuthor::Owner),
                 report_to: None,
                 continuation_of: None,
                 specialist_id: None,
@@ -251,11 +331,14 @@ pub(crate) async fn reserve_with_desktop(
                 })),
                 voice: None, execution_pending: false, id: Uuid::new_v4().to_string(),
                 conversation_id: id.clone(), user_id: owner.clone(), seq: row.message_count + 1,
-                turn_id: turn_id.clone(), role: "user".into(), text: text.clone(), status: "completed".into(),
+                turn_id: turn_id.clone(), role: if guild.is_some(){"event"}else{"user"}.into(), text: text.clone(), status: "completed".into(),
                 error_code: None, created_at: now, activities: vec![], activity_total: 0, attachments: vec![], origin: row.active_turn.as_ref().map(|turn| turn.origin), via: None,
                     retry_of: None,
                         upstream_error_code: None,
-                        turn_metadata: None,
+                        turn_metadata: match &guild {
+                            Some((WorkspaceInput::Return(a),_))=>a.notice.metadata(),
+                            _=>None,
+                        },
                         error_detail: None,
             };
             row.message_count += 1;

@@ -882,6 +882,62 @@ it("privacy hides diagnostics when not offered and orders offered rows account b
   expect(screen.queryByRole("button", { name: "Review updated analytics" })).not.toBeInTheDocument();
 });
 
+it("can retry a failed pageview decline in Privacy while usage analytics stays on", async () => {
+  const consent = useConsentStore.getState();
+  useConsentStore.setState({ accountId: "owner", enabled: true, asked: true });
+  consent.setPendingWebPageviewChoice(false);
+  let choice = { account_id: "owner", enabled: false, revision: null as string | null };
+  const send = transport.getMockImplementation()!;
+  const put = vi.fn();
+  transport.mockImplementation(async (url, options) => {
+    const headers = { "Content-Type": "application/json" };
+    if (url === "/api/v1/users/me/preferences/analytics" && options?.method === "GET") {
+      return new Response(JSON.stringify({ account_id: "owner", enabled: true, revision: "usage", web_pageviews: choice }), { headers });
+    }
+    if (url === "/api/v1/users/me/preferences/analytics/web-pageviews" && options?.method === "PUT") {
+      put(JSON.parse(String(options.body)));
+      choice = { ...choice, revision: "declined" };
+      return new Response(JSON.stringify(choice), { headers });
+    }
+    return send(url, options);
+  });
+  try {
+    await open("/settings", "privacy");
+    const retry = await screen.findByRole("button", { name: "Retry web pageview choice" });
+    await waitFor(() => expect(retry).toBeEnabled());
+    await userEvent.click(retry);
+    await waitFor(() => expect(retry).not.toBeInTheDocument());
+    expect(put).toHaveBeenCalledExactlyOnceWith({ account_id: "owner", enabled: false, expected_revision: null });
+    expect(screen.getByRole("switch", { name: "Allow account usage analytics" })).toBeChecked();
+    expect(screen.getByRole("switch", { name: "Allow usage analytics on this browser" })).toBeChecked();
+  } finally {
+    consent.setPendingWebPageviewChoice(null);
+    useConsentStore.setState(consent);
+  }
+});
+
+it("explains when a saved pageview opt-in is inactive without clearing the account choice", async () => {
+  const original = useConsentStore.getState();
+  useConsentStore.setState({ accountId: "owner", enabled: false, asked: true });
+  const send = transport.getMockImplementation()!;
+  transport.mockImplementation(async (url, options) => {
+    if (url !== "/api/v1/users/me/preferences/analytics") return send(url, options);
+    return new Response(JSON.stringify({
+      account_id: "owner", enabled: false, revision: "usage-off",
+      web_pageviews: { account_id: "owner", enabled: true, revision: "pageview-saved" },
+    }), { headers: { "Content-Type": "application/json" } });
+  });
+  try {
+    await open("/settings", "privacy");
+    expect(await screen.findByText("Web pageviews are enabled in your account but inactive in this browser.")).toBeVisible();
+    expect(screen.getByRole("switch", { name: "Allow web pageviews" })).toBeChecked();
+    expect(screen.getByRole("switch", { name: "Allow account usage analytics" })).not.toBeChecked();
+    expect(transport.mock.calls.some(([, options]) => options?.method === "PUT")).toBe(false);
+  } finally {
+    useConsentStore.setState(original);
+  }
+});
+
 it.each(["2",null])("account re-enable retains an acknowledged policy from account=%s or device",async(accountPolicy)=>{
   useConsentStore.getState().setConsent(false,2);
   transport.mockImplementation(async (_url,options)=>new Response(JSON.stringify({account_id:"owner",enabled:options?.method==="PUT",policy_version:accountPolicy,current_policy_version:"2",diagnostics_offered:true,diagnostics_status:"consent_required",diagnostics_available:false,revision:"r",changed_at:null}),{headers:{"Content-Type":"application/json"}}));

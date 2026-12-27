@@ -24,8 +24,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "list_cma_resources",
     "cma_save_attachment",
     "cma_guide",
+    "create_key_request",
     "list_agent_keys",
     "get_agent_key",
+    "get_agent_key_operations",
+    "request_key_rotation",
     "update_agent_key",
     "delete_agent_key",
     "list_agent_key_bindings",
@@ -59,6 +62,7 @@ pub fn read_only(name: &str) -> bool {
             | "cma_guide"
             | "list_agent_keys"
             | "get_agent_key"
+            | "get_agent_key_operations"
             | "list_agent_key_bindings"
             | "list_channel_adapters"
             | "list_channel_bots"
@@ -75,6 +79,7 @@ pub fn destructive(name: &str) -> bool {
     matches!(
         name,
         "delete_agent_key"
+            | "request_key_rotation"
             | "unbind_agent_key_credential"
             | "delete_channel_bot"
             | "delete_channel_route"
@@ -99,6 +104,8 @@ pub fn schema(name: &str) -> Value {
     };
     match name {
         "get_agent_key"
+        | "get_agent_key_operations"
+        | "request_key_rotation"
         | "update_agent_key"
         | "delete_agent_key"
         | "list_agent_key_bindings"
@@ -115,6 +122,35 @@ pub fn schema(name: &str) -> Value {
         _ => {}
     }
     match name {
+        "list_my_services" => {
+            add("for_key", boolean.clone(), false);
+            add("service_id", string.clone(), false);
+        }
+        "create_key_request" => {
+            add("name", string.clone(), true);
+            add(
+                "services",
+                json!({
+                    "type":"array","minItems":1,"maxItems":super::assistant_key_request::MAX_SERVICES,
+                    "items":{"type":"object","required":["id"],"additionalProperties":false,
+                        "properties":{"id":string,"all_operations":{"type":"boolean","const":true},"read_only":{"type":"boolean","const":true},
+                        "endpoint_ids":{"type":"array","minItems":1,"maxItems":256,"items":string}}}
+                }),
+                false,
+            );
+            add(
+                "allowed_service_ids",
+                json!({"type":"array","description":"Legacy all-operations access only. Prefer services.","minItems":1,"maxItems":super::assistant_key_request::MAX_SERVICES,"items":string}),
+                false,
+            );
+        }
+        "request_key_rotation" => {
+            add(
+                "state_version",
+                json!({"type":"integer","minimum":0,"maximum":i64::MAX}),
+                true,
+            );
+        }
         "update_agent_key" => {
             add("name", string.clone(), false);
             add(
@@ -199,7 +235,18 @@ fn description(name: &str) -> String {
         return super::assistant_cma_tools::description(name);
     }
     let purpose = match name {
-        "list_agent_keys" => "List agent keys without secrets.",
+        "list_agent_keys" => {
+            "List the owner's active agent keys without secrets. Excludes managed chat keys. Use the returned IDs for key settings and bindings."
+        }
+        "create_key_request" => {
+            "Prepare a personal 90-day proxy key without nodes. Ask which services if unclear. Use list_my_services with for_key:true. Pass services with 1–8 entries, each with id and exactly one of read_only:true, endpoint_ids or all_operations:true. Never broaden read-only access. Give the owner the private link to issue and see the key once."
+        }
+        "request_key_rotation" => {
+            "Prepare a replacement in private NyxBot chat using the exact ID and state_version from get_agent_key. Only when the owner issues it at the returned link does it replace the old key. Access and expiry stay unchanged."
+        }
+        "get_agent_key_operations" => {
+            "Inspect an ordinary agent key's service and operation permissions. Input limits and explicit rules are counted without values."
+        }
         "get_agent_key" => "Inspect an agent key's permissions and settings.",
         "update_agent_key" => {
             "Update agent key permissions, bindings scope and non-secret \
@@ -223,7 +270,7 @@ fn description(name: &str) -> String {
             "Inspect an authorized bot's credential source/connection ID, read-only health, authenticated receive/outbound timestamps and recovery recommendation. Does not Verify, Resubscribe or send. Use channel_setup_guide for the built-in procedure; historical traffic does not prove current automatic replies."
         }
         "update_channel_bot" => {
-            "Update a channel bot label or public app id. Enter credentials in the UI."
+            "Update a channel bot label or public app ID directly. Only the owner can enter credentials during secure setup."
         }
         "delete_channel_bot" => "Delete a channel bot and its routes.",
         "list_channel_routes" => {
@@ -231,12 +278,14 @@ fn description(name: &str) -> String {
             administered organizations' bots (or of one bot)."
         }
         "set_channel_route" => {
-            "Create or update a bot conversation's agent route and \
+            "Set a bot conversation's agent route and \
                 default/agent-initiated settings. Assistant chat keys cannot be \
                 route agents."
         }
         "delete_channel_route" => "Delete a channel conversation's agent route.",
-        "list_my_services" => "List connected services, including disabled services and is_active.",
+        "list_my_services" => {
+            "List connected services, including disabled services and is_active. In private NyxBot chat use for_key:true for eligible personal connections. Add service_id for their published operation IDs."
+        }
         "set_service_enabled" => "Enable or disable a connected service without deleting it.",
         "delete_service" => "Delete a connected service and its stored credential.",
         "list_nodes" => "List credential nodes without secrets.",
@@ -244,13 +293,12 @@ fn description(name: &str) -> String {
         "list_approval_configs" => "List per-service approval settings.",
         "set_approval_mode" => "Set a connected service's approval requirement and mode.",
         "list_pending_approvals" => {
-            "Read pending approvals. Decisions must be made in the NyxID UI."
+            "Check pending service requests and, in private owner chat with NyxBot, the owner's pending action card count. Report both scopes. Only the person can decide."
         }
         _ => "Unknown account tool.",
     };
     format!(
-        "{purpose} {} Key creation/rotation, credentials, approval decisions, org \
-                administration and billing are available only in the UI.",
+        "{purpose} {}",
         if destructive(name) {
             "Destructive: NyxID shows the user a single-use confirmation card unless their \
             access mode is Full access; retry with its acknowledgement_id."
@@ -305,7 +353,12 @@ pub fn virtual_service(chat: &acks::ChatAuthority) -> McpToolService {
     }
     // Gated authoring is appended only by the actor-aware discovery helper.
     service.endpoints.retain(|e| {
-        e.name != super::assistant_skill_authoring::TOOL_NAME
+        (super::assistant_key_request::eligible(chat)
+            || !matches!(
+                e.name.as_str(),
+                "create_key_request" | "request_key_rotation"
+            ))
+            && e.name != super::assistant_skill_authoring::TOOL_NAME
             && e.name != "list_notifications"
             && (!chat.guest || e.name != "task_status")
     });
@@ -318,11 +371,31 @@ pub fn virtual_service(chat: &acks::ChatAuthority) -> McpToolService {
     service
 }
 
+#[cfg(test)]
 pub async fn virtual_service_for(
     db: &mongodb::Database,
     chat: &acks::ChatAuthority,
 ) -> McpToolService {
+    virtual_service_with_computer(db, chat, false).await
+}
+
+pub async fn virtual_service_with_computer(
+    db: &mongodb::Database,
+    chat: &acks::ChatAuthority,
+    computer: bool,
+) -> McpToolService {
     let mut service = virtual_service(chat);
+    if super::assistant_everyday::visible(db, chat)
+        .await
+        .unwrap_or(false)
+    {
+        // Chat search trims the tail at the wire budget. Among equal
+        // description matches, keep these compact account schemas ahead
+        // of detailed key and team schemas.
+        service
+            .endpoints
+            .splice(..0, super::assistant_everyday::endpoints());
+    }
     if super::agent_skillset_service::visible(db, chat)
         .await
         .unwrap_or(false)
@@ -332,6 +405,47 @@ pub async fn virtual_service_for(
             .extend(super::assistant_team_tools::skillset_endpoint());
     }
 
+    if let Ok(names) = Box::pin(super::guild::requester::goals::visible(db, chat)).await {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::endpoints_for(&names));
+    }
+    if Box::pin(super::assistant_workspaces::operations::delegated::visible(
+        db, chat,
+    ))
+    .await
+    .unwrap_or(false)
+    {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::endpoints_for(&[
+                "workspace_recurring",
+            ]));
+    }
+    if Box::pin(super::assistant_workspaces::setup::visible(db, chat))
+        .await
+        .unwrap_or(false)
+    {
+        let sharing = super::guild::registration::can_draft(db, &chat.user_id)
+            .await
+            .unwrap_or(false);
+        let cma = super::assistant_workspaces::setup::cma::visible(db, chat)
+            .await
+            .unwrap_or(false);
+        let visible: Vec<_> = super::assistant_workspaces::setup::TOOLS
+            .iter()
+            .copied()
+            .filter(|name| *name != "workspace_recurring")
+            .filter(|name| !super::assistant_workspaces::setup::cma::owns(name) || cma)
+            .filter(|name| {
+                computer || !matches!(*name, "workspace_computer" | "workspace_add_computer")
+            })
+            .filter(|name| *name != "draft_workspace_share" || sharing)
+            .collect();
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::endpoints_for(&visible));
+    }
     if super::assistant_group_task::proposal::visible(db, chat)
         .await
         .unwrap_or(false)
@@ -448,6 +562,9 @@ fn account_service() -> McpToolService {
 }
 
 fn matches_schema(value: &Value, schema: &Value) -> bool {
+    if schema["type"] == "object" {
+        return super::assistant_team_tools::matches_spec(value, schema);
+    }
     if let Some(values) = schema["enum"].as_array()
         && !values.contains(value)
     {
@@ -496,6 +613,14 @@ fn matches_schema(value: &Value, schema: &Value) -> bool {
 pub fn validate_arguments(name: &str, args: &Value) -> AppResult<()> {
     if !TOOL_NAMES.contains(&name) {
         return Err(AppError::NotFound("Account tool not found".into()));
+    }
+    if name == "create_key_request" {
+        super::assistant_key_request::validate_choices(args)?;
+    }
+    if name == "list_my_services" && args.get("service_id").is_some() && args["for_key"] != true {
+        return Err(AppError::ValidationError(
+            "Use for_key:true to list key operations.".into(),
+        ));
     }
     let schema = schema(name);
     let valid = args.as_object().is_some_and(|args| {
@@ -697,7 +822,9 @@ fn error_result_inner(
         | AppError::ApprovalUnsupported
         | AppError::MachineFileNotFound
         | AppError::SecureBrowserScreenshotRefused => body.message.as_str(),
-        _ => "The account operation could not be completed. Review it in the NyxID UI.",
+        _ => {
+            "The account operation could not be confirmed. Check the current state with a permitted read before reporting the result. Do not repeat an uncertain change."
+        }
     };
     ToolResult {
         permission_request: None,
@@ -721,7 +848,7 @@ fn bounded_list(mut items: Vec<Value>) -> Value {
     json!({"items": items, "total": total, "truncated": total > items.len()})
 }
 fn key_view(key: &ApiKey) -> Value {
-    json!({"id": key.id, "name": short(&key.name), "key_prefix": key.key_prefix,
+    json!({"id": key.id, "state_version":key.state_version, "expires_at":key.expires_at, "name": short(&key.name), "key_prefix": key.key_prefix,
         "platform": key.platform, "description": key.description.as_deref().map(short),
         "scopes": key.scopes, "allow_all_services": key.allow_all_services,
         "allow_auto_connected_services": key.allow_auto_connected_services,
@@ -861,11 +988,29 @@ impl AccountTools<'_> {
                 permission_request: request,
             });
         }
+        if name == "list_my_services"
+            && args["for_key"] == true
+            && !super::assistant_key_request::eligible(chat)
+        {
+            return Err(AppError::Forbidden("Use a private NyxBot chat.".into()));
+        }
         // One card answers every reason to confirm (webhook policy and the
         // governing access mode) and is consumed exactly once.
         let facts = acks::ActionFacts::of(acks::classify_owner_action(tool_name, args));
         let gate = acks::confirmation_needed(self.db, chat, facts, false).await?;
-        let summary = if gate != acks::Gate::Proceed {
+        let request = Box::pin(super::assistant_key_request::prepare(
+            self.db,
+            self.node_dispatch.local_manager(),
+            chat,
+            name,
+            args,
+            gate,
+        ))
+        .await?;
+        let args = request.as_ref().map_or(args, |p| &p.arguments);
+        let summary = if let Some(plan) = &request {
+            Some(plan.summary.clone())
+        } else if gate != acks::Gate::Proceed {
             Some(self.action_summary(&chat.user_id, name, args).await?)
         } else {
             None
@@ -884,7 +1029,11 @@ impl AccountTools<'_> {
                 });
             }
         }
-        let value = self.dispatch(chat, auth, name, args).await?;
+        let value = if let Some(plan) = &request {
+            Box::pin(plan.reserve(self.db, chat, &self.config.frontend_url)).await?
+        } else {
+            self.dispatch(chat, auth, name, args).await?
+        };
         if let Some(auto) = gate.auto_allowed() {
             acks::record_auto_allowed(
                 self.db,
@@ -1197,6 +1346,7 @@ impl AccountTools<'_> {
         let user = chat.user_id.as_str();
         match name {
             "list_agent_keys"
+            | "get_agent_key_operations"
             | "get_agent_key"
             | "update_agent_key"
             | "delete_agent_key"
@@ -1216,7 +1366,7 @@ impl AccountTools<'_> {
             }
             "list_nodes" | "delete_node" => Box::pin(self.dispatch_nodes(chat, auth, name, args)),
             "list_approval_configs" | "set_approval_mode" | "list_pending_approvals" => {
-                Box::pin(self.dispatch_approvals(user, auth, name, args))
+                Box::pin(self.dispatch_approvals(chat, auth, name, args))
             }
             _ => Box::pin(async { Err(AppError::NotFound("Account tool not found".into())) }),
         }
@@ -1228,9 +1378,35 @@ impl AccountTools<'_> {
                 key_service::list_api_keys(self.db, user)
                     .await?
                     .iter()
+                    .filter(|key| key.platform.as_deref() != Some(ASSISTANT_PLATFORM))
                     .map(key_view)
                     .collect(),
             )),
+            "get_agent_key_operations" => {
+                let key = super::assistant_key_request::ordinary_key(
+                    self.db,
+                    user,
+                    text(args, "api_key_id"),
+                )
+                .await?;
+                let rows = Box::pin(super::agent_operation_scope_service::key_options(
+                    self.db, user, &key.id,
+                ))
+                .await?;
+                let permissions = rows.into_iter().map(|row| {
+                    json!({
+                        "service_id": row.service_id,
+                        "service": short(&row.service_slug),
+                        "all_operations": row.all_operations,
+                        "explicit_rule_count": row.rules.len(),
+                        "input_limit_count": row.inputs.len(),
+                        "selected_count": row.endpoint_ids.len(),
+                        "selected_endpoint_ids": row.endpoint_ids.iter().take(MAX_ITEMS).collect::<Vec<_>>(),
+                        "selected_truncated": row.endpoint_ids.len() > MAX_ITEMS,
+                    })
+                });
+                Ok(bounded_list(permissions.collect()))
+            }
             "get_agent_key" => Ok(key_view(
                 &key_service::get_api_key(self.db, user, text(args, "api_key_id")).await?,
             )),
@@ -1538,6 +1714,16 @@ impl AccountTools<'_> {
         args: &Value,
     ) -> AppResult<Value> {
         match name {
+            "list_my_services" if args["for_key"] == true => {
+                let rows = Box::pin(super::assistant_key_request::inventory(
+                    self.db,
+                    self.node_dispatch.local_manager(),
+                    user,
+                    args["service_id"].as_str(),
+                ))
+                .await?;
+                Ok(bounded_list(rows))
+            }
             "list_my_services" => {
                 let providers = platform_key_service::load_providers(self.db).await?;
                 let services =
@@ -1674,11 +1860,12 @@ impl AccountTools<'_> {
 
     async fn dispatch_approvals(
         &self,
-        user: &str,
+        chat: &acks::ChatAuthority,
         auth: &AuthUser,
         name: &str,
         args: &Value,
     ) -> AppResult<Value> {
+        let user = chat.user_id.as_str();
         match name {
             "list_approval_configs" => {
                 let rows = approval_service::list_service_approval_configs(self.db, user).await?;
@@ -1727,14 +1914,51 @@ impl AccountTools<'_> {
                 let (rows, total) =
                     approval_service::list_requests(self.db, user, &[], &["pending"], 1, 100)
                         .await?;
-                Ok(
-                    json!({"total": total, "items": rows.iter().map(|row| json!({"id": row.id,
+                let mut result = json!({"total": total, "items": rows.iter().map(|row| json!({"id": row.id,
                     "service_id": row.service_id, "service_name": short(&row.service_name),
-                    "status": row.status, "created_at": row.created_at.to_rfc3339()})).collect::<Vec<_>>()}),
-                )
+                    "status": row.status, "created_at": row.created_at.to_rfc3339()})).collect::<Vec<_>>()});
+                result["action_cards"] = Box::pin(self.pending_cards(chat)).await?;
+                Ok(result)
             }
             _ => Err(AppError::NotFound("Account tool not found".into())),
         }
+    }
+
+    async fn pending_cards(&self, chat: &acks::ChatAuthority) -> AppResult<Value> {
+        use super::{assistant_action_cards as cards, assistant_nyxagent as engine};
+        use crate::models::assistant_conversation::TurnOrigin;
+
+        let excluded = || json!({"included":false,"note":"Only service requests were checked. The owner can check action cards in a private NyxBot chat with list_pending_approvals."});
+        if !chat.is_orchestrator()
+            || chat.guest
+            || chat.guild.is_some()
+            || chat.invocation_controlled
+        {
+            return Ok(excluded());
+        }
+        let thread = engine::get(self.db, &chat.user_id, &chat.conversation_id).await?;
+        if thread.guest_turn
+            || thread.channel.is_some()
+            || thread.group_id.is_some()
+            || thread.collaboration.is_some()
+            || thread.platform_thread.is_some()
+            || thread.credential_api_key_id != chat.api_key_id
+            || engine::live_turn(&thread, chrono::Utc::now()).is_none_or(|turn| {
+                turn.stop_requested
+                    || turn.origin != TurnOrigin::User
+                    || turn.voice_request_id.is_some()
+                    || Some(&turn.turn_id) != chat.turn_id.as_ref()
+            })
+        {
+            return Ok(excluded());
+        }
+        let (pending, next) =
+            cards::list(self.db, &chat.user_id, cards::Tab::Pending, 100, None).await?;
+        Ok(
+            json!({"included":true, "count":pending.len(), "truncated":next.is_some(),
+            "earliest_expiry":pending.first().map(|card| card.expires_at.to_rfc3339()),
+            "note":"total and items cover service requests only. Report action cards separately. A truncated count is a lower bound, even when zero. Decisions belong to the owner."}),
+        )
     }
 }
 
@@ -1781,6 +2005,13 @@ mod search_tests {
         ] {
             let found = crate::services::mcp_service::search_all_tools(&services, query);
             assert_eq!(found.matches[0].name, "nyxid__spawn_subagent", "{query}");
+        }
+        for query in ["create an agent key", "create key", "create_key_request"] {
+            let found = crate::services::mcp_service::search_all_tools(&services, query);
+            assert_eq!(
+                found.matches[0].name, "nyxid__create_key_request",
+                "{query}"
+            );
         }
     }
 
@@ -1912,6 +2143,7 @@ mod search_tests {
                 execution_permission: None,
                 business_system_success: false,
                 collaboration_thread: false,
+                guild: None,
                 channel_adapter_origin: None,
                 invocation_controlled: false,
                 invocation_id: None,

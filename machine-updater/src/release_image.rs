@@ -60,7 +60,7 @@ async fn manifest_digest(
         );
         body.extend_from_slice(&chunk);
     }
-    let digest = format!("sha256:{:x}", Sha256::digest(&body));
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
     ensure!(digest == claimed, "Manifest digest mismatch");
     let manifest: serde_json::Value = serde_json::from_slice(&body)?;
     ensure!(manifest["schemaVersion"] == 2, "Unsupported image manifest");
@@ -192,7 +192,7 @@ mod tests {
             .mount(&server)
             .await;
         let body = r#"{"schemaVersion":2,"manifests":[]}"#;
-        let digest = format!("sha256:{:x}", Sha256::digest(body));
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(body)));
         Mock::given(method("GET"))
             .and(path(format!("/v2/{REPOSITORY}/manifests/0.41.0")))
             .and(header("authorization", "Bearer fixture"))

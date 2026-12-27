@@ -30,6 +30,7 @@ use crate::{
 /// never contains key material.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssistantTurnFence {
+    pub(crate) guild: Option<super::guild::Authority>,
     pub channel_adapter_origin: Option<crate::models::channel_adapter::TurnAuthority>,
     pub invocation_id: Option<String>,
     pub invocation_controlled: bool,
@@ -74,6 +75,47 @@ pub async fn enforce_turn_gate(
     user_agent: Option<&str>,
     route: &str,
 ) -> AppResult<()> {
+    if let Some(guild) = &fence.guild {
+        fence.require_live()?;
+        let super::guild::Authority::Worker(guild) = guild else {
+            // Only model callbacks (including the turn-bound model bridge) and
+            // workspace tools. Model egress checks the same live receipt again.
+            if !matches!(
+                route,
+                "proxy.uuid"
+                    | "proxy.slug"
+                    | "assistant.platform_model"
+                    | "assistant.model_resolution"
+                    | "assistant.service_execution"
+                    | "assistant.service_egress"
+                    | "assistant.service_failure"
+                    | "execution_permission.drain"
+                    | "execution_permission.egress"
+            ) && !(route == "mcp.tools.call" && super::guild::requester::live(db).await?)
+            {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            let row = super::assistant_nyxagent::get(db, user_id, &fence.conversation_id).await?;
+            if !super::guild::requester::report_only(&row)
+                || row.active_turn.as_ref().map(|t| &t.turn_id) != fence.turn_id.as_ref()
+                || Some(row.credential_api_key_id.as_str()) != api_key_id
+            {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            return Box::pin(super::guild::requester::check_turn(db, &row)).await;
+        };
+        return Box::pin(super::guild::worker::authorize(
+            db,
+            guild,
+            user_id,
+            &fence.conversation_id,
+            fence
+                .turn_id
+                .as_deref()
+                .ok_or(AppError::AssistantTurnRequired)?,
+        ))
+        .await;
+    }
     if super::channel_guest_access::is_hosted_conversation(&fence.conversation_id) {
         fence.require_live()?;
         super::channel_guest_access::require_live_request(
@@ -274,6 +316,13 @@ pub async fn effective_access_mode(
     db: &Database,
     chat: &ChatAuthority,
 ) -> AppResult<crate::models::assistant_settings::AccessMode> {
+    if let Some(access) = chat.org_agent_access.as_ref().and_then(|a| a.workspace()) {
+        Box::pin(access.payer.validate(db, &chat.user_id, &chat.user_id)).await?;
+        return access
+            .agent
+            .access_mode_override
+            .ok_or(AppError::AssistantTurnRequired);
+    }
     if chat
         .org_agent_access
         .as_ref()
@@ -286,7 +335,7 @@ pub async fn effective_access_mode(
     effective_mode_for_agent(db, &chat.user_id, &chat.agent_id).await
 }
 
-async fn effective_mode_for_agent(
+pub(super) async fn effective_mode_for_agent(
     db: &Database,
     user: &str,
     agent: &str,
@@ -359,6 +408,8 @@ pub async fn retire_full_access_confirmations(
     let ordinary = doc! {
         "kind": "action", "decider": "user", "status": "pending",
         "machine_context": bson::Bson::Null,
+        // An outstanding server continuation still needs an explicit outcome.
+        "continuation_receipt_id": bson::Bson::Null,
         "confirmation.reason": {"$nin":["org_connection","delegation"]},
         "tool_name": {"$ne": super::zoho_lark_transfer::chat::TOOL},
         "confirmation.mandatory": {"$ne": bson::to_bson(&crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive).expect("closed confirmation kind")},
@@ -477,6 +528,9 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
         });
     }
     let name = tool.strip_prefix("nyxid__")?;
+    if let Some(class) = super::assistant_everyday::class(name) {
+        return Some(class);
+    }
     if matches!(name, "read_tool_result" | "skillset_read") {
         return Some(Read);
     }
@@ -497,7 +551,16 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
             Sensitive
         });
     }
-    if !team::TOOL_NAMES.contains(&name) && !team::AGENT_TOOL_NAMES.contains(&name) {
+    if tool == super::assistant_workspaces::setup::ADD_COMPUTER {
+        return Some(Change);
+    }
+    if tool == super::assistant_workspaces::setup::LEAVE {
+        return Some(Destructive);
+    }
+    if !team::TOOL_NAMES.contains(&name)
+        && !team::AGENT_TOOL_NAMES.contains(&name)
+        && !super::guild::requester::goals::TOOLS.contains(&name)
+    {
         return None;
     }
     let grants = |fields: &[&str]| {
@@ -508,6 +571,9 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
             _ => true,
         })
     };
+    if name == "settings_link" && !team::webhook_prefill(args) {
+        return Some(Read);
+    }
     Some(if team::read_only(name) {
         Read
     } else if team::destructive(name)
@@ -675,7 +741,70 @@ pub async fn confirmation_needed_with_org(
     policy_floor: bool,
     org_instruction: OrgInstructionRequirement,
 ) -> AppResult<Gate> {
+    confirmation_gate(db, chat, facts, policy_floor, org_instruction, false, false).await
+}
+
+/// Preserve a Full access receipt for an ordinary change without making
+/// Auto ask, or reading the governing mode a second time.
+pub(super) async fn confirmation_for_recorded_change(
+    db: &Database,
+    chat: &ChatAuthority,
+) -> AppResult<Gate> {
+    confirmation_gate(
+        db,
+        chat,
+        ActionFacts::of(OwnerActionClass::Change),
+        false,
+        OrgInstructionRequirement::None,
+        true,
+        false,
+    )
+    .await
+}
+
+/// Only the already prepared workspace operation can use normal mode on a
+/// workspace return. External services and all other actions stay closed.
+pub(crate) async fn workspace_confirmation(
+    db: &Database,
+    chat: &ChatAuthority,
+    facts: ActionFacts,
+    tool: &str,
+) -> AppResult<Gate> {
+    if !super::guild::requester::goals::native(tool) || !super::guild::requester::live(db).await? {
+        return Err(AppError::ApprovalUnsupported);
+    }
+    confirmation_gate(
+        db,
+        chat,
+        facts,
+        false,
+        OrgInstructionRequirement::None,
+        false,
+        true,
+    )
+    .await
+}
+
+async fn confirmation_gate(
+    db: &Database,
+    chat: &ChatAuthority,
+    facts: ActionFacts,
+    policy_floor: bool,
+    org_instruction: OrgInstructionRequirement,
+    receipt_for_change: bool,
+    workspace: bool,
+) -> AppResult<Gate> {
     let webhook = webhook_confirmation_required(chat, facts.read_only, facts.destructive);
+    if chat.workspace_report()
+        && !workspace
+        && (!facts.read_only
+            || webhook
+            || policy_floor
+            || facts.delegation
+            || org_instruction == OrgInstructionRequirement::Required)
+    {
+        return Err(AppError::ApprovalUnsupported);
+    }
     let effective = if chat.guest
         || (facts.class == OwnerActionClass::Read
             && !webhook
@@ -687,6 +816,18 @@ pub async fn confirmation_needed_with_org(
     } else {
         Some(effective_access_mode(db, chat).await?)
     };
+    // A mode change cannot convert the exact paused action into an
+    // unguarded write. Redeem the original decision through its usual gate.
+    if chat.guild.is_some() && super::guild::worker::authorization::needs_card() {
+        return Ok(Gate::Ask(ConfirmationNeed {
+            org_instruction,
+            class: facts.class,
+            mode: effective,
+            webhook,
+            policy: policy_floor,
+            delegation: facts.delegation,
+        }));
+    }
     if effective == Some(crate::models::assistant_settings::AccessMode::Autopilot) {
         if facts.delegation || org_instruction == OrgInstructionRequirement::Required {
             return Ok(Gate::Ask(ConfirmationNeed {
@@ -707,6 +848,7 @@ pub async fn confirmation_needed_with_org(
         };
         if webhook
             || policy_floor
+            || receipt_for_change
             || matches!(
                 facts.class,
                 OwnerActionClass::Sensitive | OwnerActionClass::Destructive
@@ -779,8 +921,19 @@ pub async fn record_auto_allowed_for_activity(
     link: Option<&str>,
     activity_id: Option<String>,
 ) {
-    record_auto_allowed_from_origin(db, chat, tool, args, auto, summary, link, activity_id, None)
-        .await;
+    record_auto_allowed_from_origin(
+        db,
+        chat,
+        tool,
+        args,
+        auto,
+        summary,
+        link,
+        activity_id,
+        None,
+        None,
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -804,6 +957,31 @@ pub(crate) async fn record_auto_allowed_with_origin(
         link,
         super::machine_activity_service::activity_id(),
         origin,
+        None,
+    )
+    .await;
+}
+
+pub(crate) async fn record_workspace_action(
+    db: &Database,
+    chat: &ChatAuthority,
+    tool: &str,
+    args: &Value,
+    auto: &AutoAllowed,
+    summary: &str,
+    label: crate::models::assistant_message::WorkspaceAgentLabel,
+) {
+    record_auto_allowed_from_origin(
+        db,
+        chat,
+        tool,
+        args,
+        auto,
+        summary,
+        None,
+        super::machine_activity_service::activity_id(),
+        None,
+        Some(Box::new(label)),
     )
     .await;
 }
@@ -819,6 +997,7 @@ async fn record_auto_allowed_from_origin(
     link: Option<&str>,
     activity_id: Option<String>,
     origin: Option<&RequestOrigin>,
+    workspace_label: Option<Box<crate::models::assistant_message::WorkspaceAgentLabel>>,
 ) {
     if chat.guest {
         return;
@@ -850,6 +1029,9 @@ async fn record_auto_allowed_from_origin(
         confirmation: Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
                 mandatory: None,
+                key_request: super::assistant_key_request::card(tool, args),
+                workspace_label,
+                workspace_message: None,
                 image_publication: None,
                 risk: auto.class.as_str().into(),
                 access_mode: Some(auto.mode),
@@ -880,6 +1062,7 @@ async fn record_auto_allowed_from_origin(
             .unwrap_or_else(|| chat.turn_id.clone()),
         voice_request_id: origin.and_then(|source| source.voice_request_id.clone()),
         continuation_receipt_id: None,
+        workspace_origin: None,
         trigger_run_id: origin.and_then(|source| source.trigger_run_id.clone()),
         request_excerpt: None,
         reason: None,
@@ -928,6 +1111,7 @@ pub async fn confirm_action(
         summary,
         InvalidCard::Refuse,
         None,
+        None,
     )
     .await
 }
@@ -950,6 +1134,7 @@ pub async fn confirm_action_for_automation_update(
         summary,
         InvalidCard::Refuse,
         Some(review),
+        None,
     )
     .await
 }
@@ -973,7 +1158,30 @@ pub async fn confirm_action_with(
     summary: &str,
     on_invalid: InvalidCard,
 ) -> AppResult<Option<Value>> {
-    confirm_action_inner(db, chat, tool, args, need, summary, on_invalid, None).await
+    confirm_action_inner(db, chat, tool, args, need, summary, on_invalid, None, None).await
+}
+
+pub(crate) async fn confirm_workspace_action(
+    db: &Database,
+    chat: &ChatAuthority,
+    tool: &str,
+    args: &Value,
+    need: &ConfirmationNeed,
+    summary: &str,
+    label: crate::models::assistant_message::WorkspaceAgentLabel,
+) -> AppResult<Option<Value>> {
+    confirm_action_inner(
+        db,
+        chat,
+        tool,
+        args,
+        need,
+        summary,
+        InvalidCard::Refuse,
+        None,
+        Some(Box::new(label)),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -986,7 +1194,22 @@ async fn confirm_action_inner(
     summary: &str,
     on_invalid: InvalidCard,
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
+    mut workspace_label: Option<Box<crate::models::assistant_message::WorkspaceAgentLabel>>,
 ) -> AppResult<Option<Value>> {
+    super::assistant_everyday::checks::require_interactive()?;
+    if chat.workspace_report()
+        && !(super::guild::requester::goals::native(tool)
+            && super::guild::requester::live(db).await?)
+    {
+        return Err(AppError::ApprovalUnsupported);
+    }
+    let message = tool == "nyxid__guild_send_message";
+    let mut approval = chat.approval_options();
+    if chat.workspace_report() && !chat.execution_voice_task {
+        // Only the live native workspace operations checked above can ask
+        // for a private review on a return.
+        approval.allow_request = true;
+    }
     if let Some(id) = args["acknowledgement_id"].as_str() {
         if let Some(expected) = automation_update.as_ref()
             && let Some(card) = db
@@ -1031,10 +1254,31 @@ async fn confirm_action_inner(
             .await?;
             return Ok(Some(stale_automation_refusal(&card)));
         }
+        if BEFORE_FUNDING.try_with(|_| ()).is_ok() {
+            let allowed=db.collection::<bson::Document>(ACKS)
+                .find_one(doc!{"_id":id,"user_id":&chat.user_id,"conversation_id":&chat.conversation_id,
+                    "api_key_id":&chat.api_key_id,"kind":"action","tool_name":tool,
+                    "arguments_digest":arguments_digest(args),"invocation_id":&chat.invocation_id,
+                    "status":"allowed","decided_by":"user","expires_at":{"$gt":bson::DateTime::now()}})
+                .projection(doc!{"_id":1}).await?.is_some();
+            if !allowed {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            BEFORE_FUNDING
+                .with(|cell| {
+                    cell.set(FundedAction {
+                        tool: tool.into(),
+                        args: args.clone(),
+                        id: id.into(),
+                    })
+                })
+                .map_err(|_| AppError::AssistantTurnRequired)?;
+            return Ok(None);
+        }
         if consume_action(db, chat, id, tool, args).await? {
             return Ok(None);
         }
-        if let Err(error) = chat.approval_options().require_request_support() {
+        if let Err(error) = approval.require_request_support() {
             return Ok(Some(json!(error.response_body())));
         }
         if on_invalid == InvalidCard::Refuse {
@@ -1078,15 +1322,20 @@ async fn confirm_action_inner(
             })));
         }
     }
-    if let Err(error) = chat.approval_options().require_request_support() {
+    if let Err(error) = approval.require_request_support() {
         return Ok(Some(json!(error.response_body())));
     }
     let summary = if need.webhook {
+        if let Some(label) = &mut workspace_label {
+            let offset = "Webhook automation requests: ".len() as u32;
+            label.start += offset;
+            label.end += offset;
+        }
         format!("Webhook automation requests: {summary}. Review this action before allowing it.")
     } else {
         summary.to_owned()
     };
-    let (card, _) = request_tracked_with_options(
+    let (card, _) = request_tracked_with_origin(
         db,
         chat,
         Request {
@@ -1102,6 +1351,13 @@ async fn confirm_action_inner(
             crate::models::assistant_acknowledgement::ActionConfirmation {
                 mandatory: (tool == super::zoho_lark_transfer::chat::TOOL)
                     .then_some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
+                key_request: super::assistant_key_request::card(tool, args),
+                workspace_label,
+                workspace_message: if message {
+                    Some(crate::models::assistant_acknowledgement::WorkspaceMessageReview {
+                        text: args["text"].as_str().ok_or(AppError::AssistantTurnRequired)?.to_owned(),
+                    })
+                } else { None },
                 image_publication: if tool == "nyxid.service_execution" {
                     args["operation"]["image_publication_review"]
                         .as_object()
@@ -1132,6 +1388,8 @@ async fn confirm_action_inner(
             },
         ),
         automation_update,
+        None,
+        approval,
     )
     .await?;
     Ok(Some(refusal(&card)))
@@ -1289,6 +1547,19 @@ mod access_mode_tests {
             ),
             ("nyxid__delete_schedule", none.clone(), Destructive),
             ("nyxid__message_subagent", none.clone(), Change),
+            (
+                "nyxid__settings_link",
+                json!({"area":"agent_details"}),
+                Read,
+            ),
+            ("nyxid__settings_link", json!({"area":"automations"}), Read),
+            (
+                "nyxid__settings_link",
+                json!({"area":"triggers","instruction":"test"}),
+                Change,
+            ),
+            ("nyxid__machine_setup_link", none.clone(), Change),
+            ("nyxid__channel_bot_setup_link", none.clone(), Change),
             ("nyxid__list_schedules", none.clone(), Read),
         ] {
             assert_eq!(
@@ -1306,6 +1577,7 @@ mod access_mode_tests {
         let none = json!({});
         let native = crate::services::assistant_account_tools::TOOL_NAMES
             .iter()
+            .chain(crate::services::assistant_everyday::NAMES)
             .chain(crate::services::assistant_team_tools::TOOL_NAMES)
             .chain(crate::services::assistant_team_tools::AGENT_TOOL_NAMES)
             .map(|name| format!("nyxid__{name}"));
@@ -1353,6 +1625,7 @@ mod access_mode_tests {
     #[test]
     fn webhook_policy_floor_remains_independent_of_owner_mode() {
         let mut chat = ChatAuthority {
+            guild: None,
             key_version: 0,
             turn_usage: None,
             voice_parent_conversation_id: None,
@@ -1398,6 +1671,7 @@ mod access_mode_tests {
 
 #[derive(Clone)]
 pub struct ChatAuthority {
+    pub(crate) guild: Option<super::guild::Authority>,
     pub(crate) turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
     pub(crate) key_version: i64,
     pub(crate) voice_parent_conversation_id: Option<String>,
@@ -1446,6 +1720,19 @@ pub struct ChatAuthority {
     pub with_nyxbot: bool,
 }
 impl ChatAuthority {
+    pub(crate) fn workspace_report(&self) -> bool {
+        matches!(self.guild, Some(super::guild::Authority::Report))
+    }
+
+    pub(crate) fn report_model_route(&self, method: &http::Method, path: &str) -> bool {
+        self.platform_model_context.is_some()
+            && matches!(
+                (method, path),
+                (&http::Method::GET, "assistant-model-context")
+                    | (&http::Method::POST, "chat/completions")
+            )
+    }
+
     pub(crate) fn is_org_channel_guest(&self) -> bool {
         self.guest
             && self
@@ -1459,7 +1746,7 @@ impl ChatAuthority {
     /// the same transport-independent options as every other caller.
     pub(crate) fn approval_options(&self) -> super::approval_service::ApprovalOptions {
         super::approval_service::ApprovalOptions {
-            allow_request: !self.execution_voice_task,
+            allow_request: !self.execution_voice_task && !self.workspace_report(),
         }
     }
 
@@ -1502,6 +1789,7 @@ impl ChatAuthority {
 
     pub fn turn_fence(&self) -> AssistantTurnFence {
         AssistantTurnFence {
+            guild: self.guild.clone(),
             channel_adapter_origin: self.channel_adapter_origin.clone(),
             invocation_id: self.invocation_id.clone(),
             invocation_controlled: self.invocation_controlled,
@@ -1991,6 +2279,9 @@ pub(crate) async fn bound_thread_for_key(
             super::assistant_team_service::agent_for_conversation(db, &conversation).await?;
         (conversation, agent)
     };
+    if super::guild::requires_authority(&conversation) {
+        Box::pin(super::guild::worker::check_turn(db, &conversation)).await?;
+    }
     if agent.destroyed_at.is_some() {
         return Err(not_found());
     }
@@ -2110,7 +2401,9 @@ async fn chat_with_override(
     {
         return Err(AppError::AssistantTurnRequired);
     }
-    let resolved = if access.is_none() {
+    let resolved = if access.is_none() && super::guild::execution_thread(&conversation) {
+        Box::pin(super::guild::organization::conversation(db, &conversation)).await?
+    } else if access.is_none() {
         match super::org_channel_service::conversation_access(db, &conversation).await? {
             Some(access) => Some(access),
             None if agent.user_id != user => {
@@ -2169,7 +2462,15 @@ async fn chat_with_override(
     let (report_to, with_nyxbot) = live
         .map(|turn| (turn.report_to.clone(), turn.with_nyxbot))
         .unwrap_or((None, false));
+    let workspace = access.and_then(|a| a.workspace());
+    let mode = workspace.map_or(agent.access_mode_override, |w| w.agent.access_mode_override);
     let chat = ChatAuthority {
+        guild: if super::guild::requester::report_only(&conversation) {
+            Some(super::guild::Authority::Report)
+        } else {
+            live.and_then(|t| t.guild.as_deref().cloned())
+                .map(super::guild::Authority::Worker)
+        },
         key_version: version,
         turn_usage: live.and_then(|_| super::billing::turn_usage_identity(&conversation)),
         voice_parent_conversation_id: conversation.voice_parent_conversation_id.clone(),
@@ -2229,12 +2530,12 @@ async fn chat_with_override(
         turn_live,
         report_to,
         with_nyxbot,
-        machine_node_ids: if shared || org_guest {
+        machine_node_ids: if shared || org_guest || workspace.is_some() {
             Vec::new()
         } else {
             agent.machine_node_ids.clone()
         },
-        saved_login_ids: if shared || org_guest {
+        saved_login_ids: if shared || org_guest || workspace.is_some() {
             Vec::new()
         } else {
             agent.saved_login_ids.clone()
@@ -2252,7 +2553,7 @@ async fn chat_with_override(
         guest: conversation.guest_turn,
         confirmation_policy,
     };
-    Ok(Some((chat, agent.access_mode_override)))
+    Ok(Some((chat, mode)))
 }
 
 fn not_found() -> AppError {
@@ -2753,7 +3054,7 @@ pub const DECISION_NOTE_LIMIT: i64 = 10;
 
 /// Identifier-only rendering: slugs and tool names, never free-form names or
 /// summaries, so owner-controlled text cannot enter the instructions.
-fn identifier(value: Option<&str>) -> String {
+pub(crate) fn identifier(value: Option<&str>) -> String {
     let cleaned: String = value
         .unwrap_or_default()
         .chars()
@@ -3023,7 +3324,31 @@ pub(crate) async fn request_in_session(
     AssistantAcknowledgement,
     Option<super::assistant_activity_decision::ActivityBinding>,
 )> {
-    let candidate = prepare_request_candidate(db, chat, request, None, None, None).await?;
+    let confirmation = if super::assistant_workspaces::setup::signed_card_tool(request.tool) {
+        let link = matches!(
+            request.tool,
+            Some(
+                super::assistant_workspaces::setup::cma::LINK
+                    | super::assistant_workspaces::setup::ADD_COMPUTER
+            )
+        );
+        let leave = request.tool == Some(super::assistant_workspaces::setup::LEAVE);
+        Some(
+            crate::models::assistant_acknowledgement::ActionConfirmation {
+                mandatory: None,
+                key_request: None,
+                workspace_label: None,
+                workspace_message: None,
+                image_publication: None,
+                risk: if leave { "destructive" } else { "change" }.into(),
+                reason: if link { "delegation" } else { "access_mode" }.into(),
+                access_mode: Some(effective_access_mode(db, chat).await?),
+            },
+        )
+    } else {
+        None
+    };
+    let candidate = prepare_request_candidate(db, chat, request, None, confirmation, None).await?;
     let (row, _, binding) =
         request_candidate_in_session(db, chat, &candidate, origin, approval, session).await?;
     Ok((row, binding))
@@ -3251,6 +3576,15 @@ async fn prepare_request_candidate(
     confirmation: Option<crate::models::assistant_acknowledgement::ActionConfirmation>,
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
 ) -> AppResult<AssistantAcknowledgement> {
+    if chat.workspace_report()
+        && !(request.kind == "action"
+            && request
+                .tool
+                .is_some_and(super::guild::requester::goals::native)
+            && super::guild::requester::live(db).await?)
+    {
+        return Err(AppError::ApprovalUnsupported);
+    }
     if request.kind != "action" && !chat.is_orchestrator() && !chat.guest && !chat.involved() {
         use super::assistant_access_policy as policy;
         let area =
@@ -3374,6 +3708,7 @@ async fn prepare_request_candidate(
         creation_turn_id: None,
         voice_request_id: None,
         continuation_receipt_id: None,
+        workspace_origin: None,
         trigger_run_id: None,
         created_at: now,
         decided_at: None,
@@ -3510,6 +3845,25 @@ async fn request_candidate_inner(
     approval.require_request_support()?;
     let mut row = candidate.clone();
     row.routing = routing;
+    if origin.is_none() && row.decider == "user" && conversation.guild_run_id.is_none() {
+        // Capture only a live, eligible source. Unrelated services can still
+        // ask for approval when workspace access is unavailable.
+        row.workspace_origin = Box::pin(super::guild::requester::goals::decision::capture(
+            db,
+            chat,
+            &conversation,
+            None,
+        ))
+        .await;
+        if row
+            .tool_name
+            .as_deref()
+            .is_some_and(super::guild::requester::goals::native)
+            && row.workspace_origin.is_none()
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
+    }
     row.meta_contexts = selected.contexts;
     row.eligibility_revision = access.as_ref().map_or(0, |a| a.eligibility_revision());
     row.org_maintain_revision = access.as_ref().map_or(0, |a| a.maintain_revision());
@@ -3594,6 +3948,16 @@ async fn request_candidate_inner(
     "arguments_digest": &row.arguments_digest,
     "invocation_id": &row.invocation_id,
     "decider": &row.decider, "routing": routing_bson(row.routing.as_ref())};
+    if row
+        .tool_name
+        .as_deref()
+        .is_some_and(super::guild::requester::goals::native)
+    {
+        filter.insert(
+            "workspace_origin",
+            bson::to_bson(&row.workspace_origin).map_err(|_| not_found())?,
+        );
+    }
     if row.machine_context.is_some() {
         // Explicit human machine-context requests reuse only a still-pending
         // card; a denied or expired request can always be retried while
@@ -3660,10 +4024,26 @@ async fn request_candidate_inner(
         }
         return Ok((existing, false));
     }
+    if conversation.guild_run_id.is_some() {
+        if chat.guild.is_none() {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        Box::pin(super::guild::worker::authorization::request(
+            db, session, chat, &mut row,
+        ))
+        .await?;
+    }
     db.collection::<AssistantAcknowledgement>(ACKS)
         .insert_one(&row)
         .session(&mut *session)
         .await?;
+    if chat
+        .org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some())
+    {
+        return Ok((row, true));
+    }
     Box::pin(
         super::assistant_notification_service::record_card_pending_in_session(
             db,
@@ -3977,6 +4357,7 @@ fn choose_reply(
 ) -> Option<AssistantAcknowledgement> {
     let mut matches = pending.into_iter().filter(|ack| {
         mandatory_confirmation(ack).is_none()
+            && !super::assistant_workspaces::setup::signed_card_tool(ack.tool_name.as_deref())
             && ack.machine_context.is_none()
             && match code {
                 Some(code) => confirm_code(&ack.id) == code,
@@ -4270,6 +4651,73 @@ pub(crate) async fn decide_in_session(
     reason: Option<&str>,
     voice: Option<&super::voice::confirmation::DecisionFence>,
 ) -> AppResult<AssistantAcknowledgement> {
+    decide_inner(
+        db,
+        session,
+        user,
+        conversation,
+        id,
+        allow,
+        decider,
+        reason,
+        voice,
+        false,
+    )
+    .await
+}
+
+// The owner decision consumes the card. A model retry can never redeem it.
+pub(crate) async fn claim_workspace_card(
+    db: &Database,
+    session: &mut ClientSession,
+    owner: &str,
+    conversation: &str,
+    id: &str,
+    expected: &str,
+) -> AppResult<()> {
+    let row = Box::pin(decide_inner(
+        db,
+        session,
+        owner,
+        Some(conversation),
+        id,
+        true,
+        Decider::User,
+        None,
+        None,
+        true,
+    ))
+    .await?;
+    if row.arguments_digest.as_deref() != Some(expected) || row.status != "allowed" {
+        return Err(not_found());
+    }
+    let used = db
+        .collection::<bson::Document>(ACKS)
+        .update_one(
+            doc! {"_id":id,"user_id":owner,"status":"allowed"},
+            doc! {"$set":{"status":"used"}},
+        )
+        .session(&mut *session)
+        .await?;
+    if used.modified_count != 1 {
+        return Err(not_found());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decide_inner(
+    db: &Database,
+    session: &mut ClientSession,
+    user: &str,
+    conversation: Option<&str>,
+    id: &str,
+    allow: bool,
+    decider: Decider,
+    reason: Option<&str>,
+    voice: Option<&super::voice::confirmation::DecisionFence>,
+    signed_card: bool,
+) -> AppResult<AssistantAcknowledgement> {
     let by_nyxbot = decider != Decider::User;
     let allow_operation_widening = matches!(decider, Decider::User | Decider::NyxbotOwnerConfirmed);
     let reason = reason.map(|reason| super::assistant_nyxagent::excerpt(reason, 300));
@@ -4286,6 +4734,14 @@ pub(crate) async fn decide_in_session(
         .session(&mut *session)
         .await?
         .ok_or_else(not_found)?;
+    if allow
+        && signed_card
+            != super::assistant_workspaces::setup::signed_card_tool(row.tool_name.as_deref())
+    {
+        return Err(AppError::Forbidden(
+            "Review this action on the workspace card".into(),
+        ));
+    }
     if mandatory_confirmation(&row).is_some() && (voice.is_some() || by_nyxbot) {
         return Err(AppError::Forbidden(
             "Review the complete archive request on its owner card".into(),
@@ -4370,6 +4826,7 @@ pub(crate) async fn decide_in_session(
             .await?;
     }
     let chat = ChatAuthority {
+        guild: None,
         key_version: target.credential_version_floor(),
         turn_usage: None,
         voice_parent_conversation_id: target.voice_parent_conversation_id.clone(),
@@ -4569,7 +5026,7 @@ pub(crate) async fn decide_in_session(
     row.decided_at = Some(now);
     row.decided_by = Some(if by_nyxbot { "orchestrator" } else { "user" }.into());
     row.reason = reason.clone();
-    if allow && row.kind == "action" {
+    if allow && row.kind == "action" && target.guild_run_id.is_none() {
         row.expires_at = now + Duration::seconds(ACTION_SECONDS);
     }
     if target.collaboration.is_some() {
@@ -4578,7 +5035,14 @@ pub(crate) async fn decide_in_session(
         }
         super::collaboration_group_service::runtime::queue_decision(db, &target, session).await?;
     }
-    row.continuation_receipt_id = if target.collaboration.is_some() {
+    row.continuation_receipt_id = if target.guild_run_id.is_some() {
+        Some(
+            Box::pin(super::guild::worker::authorization::decide(
+                db, session, &target, &row,
+            ))
+            .await?,
+        )
+    } else if target.collaboration.is_some() {
         None
     } else if row.invocation_id.is_some() {
         Box::pin(super::assistant_invocation_service::decision_in_session(
@@ -4785,6 +5249,53 @@ pub(crate) async fn decide_and_apply_machine_context(
 #[path = "assistant_skill_notifications.rs"]
 pub mod skill_notifications;
 
+/// A workspace tool checks the exact card before pricing. Its one-use
+/// write is deferred only across the service admission that returns this
+/// handle. No egress is allowed until consume repeats the normal fences.
+pub(crate) struct FundedAction {
+    tool: String,
+    args: Value,
+    id: String,
+}
+tokio::task_local! {
+    static BEFORE_FUNDING: std::cell::OnceCell<FundedAction>;
+}
+
+impl FundedAction {
+    pub(crate) async fn prepare<T>(
+        chat: &ChatAuthority,
+        check: impl std::future::Future<Output = AppResult<T>>,
+    ) -> AppResult<(T, Option<Self>)> {
+        if !chat
+            .org_agent_access
+            .as_ref()
+            .is_some_and(|a| a.workspace().is_some())
+            || !super::guild::worker::authorization::retrying()
+        {
+            return Ok((check.await?, None));
+        }
+        BEFORE_FUNDING
+            .scope(Default::default(), async {
+                let result = check.await?;
+                let pending = BEFORE_FUNDING.with(|cell| {
+                    cell.get().map(|r| Self {
+                        tool: r.tool.clone(),
+                        args: r.args.clone(),
+                        id: r.id.clone(),
+                    })
+                });
+                Ok((result, pending))
+            })
+            .await
+    }
+    pub(crate) async fn consume(self, db: &Database, chat: &ChatAuthority) -> AppResult<()> {
+        if !consume_action_with_reason(db, chat, &self.id, &self.tool, &self.args, None).await? {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        Ok(())
+    }
+}
+
 /// Atomically consume a digest-bound action. Failures never fall through to execution.
 pub async fn consume_action(
     db: &Database,
@@ -4841,6 +5352,15 @@ async fn consume_action_with_reason(
                     "status": "allowed",
                     "decided_by": {"$ne": "access_mode"},
                     "expires_at": {"$gt": bson::DateTime::now()}};
+            if conversation.guild_run_id.is_none() && super::guild::requester::goals::native(&tool) {
+                use super::guild::requester::goals::decision;
+                let action = decision::Action { id: &id, tool: &tool, digest: &digest };
+                let Some(origin) = Box::pin(decision::capture(&db, &chat, &conversation, Some(action))).await else {
+                    return Ok(false);
+                };
+                filter.extend(doc! {"requester_agent_id":&chat.agent_id,"decided_by":"user",
+                    "workspace_origin": bson::to_bson(&origin).map_err(|_| not_found())?});
+            }
             if let Some(reason) = reason.as_deref() {
                 filter.insert("confirmation.reason", reason);
             }
@@ -4850,6 +5370,10 @@ async fn consume_action_with_reason(
                 doc! {"$set": {"status": "used", "activity_execution": bson::to_bson(&super::assistant_activity_decision::execution(&chat)).expect("execution metadata")}},
             ).session(&mut *session).await?;
             if result.modified_count == 1 {
+                if conversation.guild_run_id.is_some() {
+                    if chat.guild.is_none(){return Err(AppError::AssistantTurnRequired)}
+                    Box::pin(super::guild::worker::authorization::consume(&db,session,&chat,&id)).await?;
+                }
                 super::assistant_activity_decision::bind(&db, &chat, "acknowledgement", &id, true, Some(session)).await?;
             }
             Ok(result.modified_count == 1)
@@ -4937,6 +5461,15 @@ pub(crate) async fn consume_action_in_session(
         .session(&mut *session)
         .await?;
     if result.modified_count == 1 {
+        if conversation.guild_run_id.is_some() {
+            if chat.guild.is_none() {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            Box::pin(super::guild::worker::authorization::consume(
+                db, session, chat, id,
+            ))
+            .await?;
+        }
         super::assistant_activity_decision::bind(
             db,
             chat,
@@ -5081,7 +5614,7 @@ mod reply_selection_tests {
             if typed {
                 archive.confirmation = Some(crate::models::assistant_acknowledgement::ActionConfirmation {
                     mandatory: Some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
-                    image_publication: None, risk: "sensitive".into(), access_mode: None,
+                    key_request: None, workspace_message: None, workspace_label: None, image_publication: None, risk: "sensitive".into(), access_mode: None,
                     reason: "policy".into(),
                 });
             }

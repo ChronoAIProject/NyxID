@@ -227,7 +227,10 @@ fn fingerprint(value: &impl Serialize) -> AppResult<String> {
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
-async fn active_client(reads: &mut AuthorityReads<'_>, client_id: &str) -> AppResult<OauthClient> {
+pub(super) async fn active_client(
+    reads: &mut AuthorityReads<'_>,
+    client_id: &str,
+) -> AppResult<OauthClient> {
     match reads
         .read(
             crate::models::oauth_client::COLLECTION_NAME,
@@ -241,6 +244,31 @@ async fn active_client(reads: &mut AuthorityReads<'_>, client_id: &str) -> AppRe
             Err(denied())
         }
     }
+}
+
+/// Read only memberships the client can see. The owning principal counts
+/// only when the join finds an active organization for that ID.
+pub async fn userinfo_org_memberships(
+    db: &Database,
+    client_id: &str,
+    user_id: &str,
+) -> AppResult<Option<Vec<super::organization_directory::Membership>>> {
+    let client = active_client(&mut AuthorityReads::new(db), client_id).await?;
+    if !super::oauth_client_service::requests_org_memberships(&client.allowed_scopes) {
+        return Ok(None);
+    }
+    let mut filter = doc! {"member_user_id":user_id};
+    if !client.organization_directory_enabled {
+        let mut ids = client.org_ids;
+        ids.extend(client.created_by);
+        filter.insert("org_user_id", doc! {"$in":ids});
+    }
+    let audience = super::organization_directory::Audience::Userinfo {
+        names: client.organization_directory_enabled,
+    };
+    super::organization_directory::lookup(db, filter, audience)
+        .await
+        .map(Some)
 }
 
 async fn source_session(
@@ -403,7 +431,7 @@ async fn validate_claims_with_reads(
     let mut session_reads = AuthorityReads::for_route(reads.db, reads.route_class);
     let user = reads.required::<User>(
         crate::models::user::COLLECTION_NAME,
-        doc! {"_id":&claims.sub,"is_active":true,"platform_personal_deleting":{"$ne":true}},
+        super::auth_service::active_user_filter(claims.sub.as_str()),
     );
     if claims.act.is_none()
         && claims.client_id.is_none()

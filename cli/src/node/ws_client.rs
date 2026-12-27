@@ -255,8 +255,8 @@ impl ReconnectBackoff {
             self.0.reset();
         }
         let upper_ms = self.0.next_delay().as_millis() as u64;
-        use rand::Rng;
-        Duration::from_millis(rand::thread_rng().gen_range(upper_ms / 2..=upper_ms))
+        use rand::RngExt;
+        Duration::from_millis(rand::rng().random_range(upper_ms / 2..=upper_ms))
     }
 }
 
@@ -5032,7 +5032,7 @@ mod tests {
         http::{HeaderMap, StatusCode},
         routing::post,
     };
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};

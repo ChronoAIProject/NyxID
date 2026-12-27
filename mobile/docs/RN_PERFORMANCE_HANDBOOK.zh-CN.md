@@ -72,7 +72,7 @@ QA 看板提供冷启动、首帧、首屏内容、可交互、聊天卡顿、�
 
 **构建配置**。在对应环境的移动端构建配置中设置 `DEV_PERFORMANCE_POSTHOG_TOKEN` 与 `DEV_PERFORMANCE_POSTHOG_HOST`，或对应的 `PROD_` 变量。Project Settings 里的公开项目 token 以 `phc_` 开头；host 使用实际 HTTPS 接收域名，例如美国区 `https://us.i.posthog.com` 或欧洲区 `https://eu.i.posthog.com`。每个环境独立配置，留空时隐藏性能开关。首次安装需要包含新原生模块的构建。
 
-本机开关在设置的隐私页，默认关闭。选择绑定本机配置的接收项目。撤回会使仍在测量或准备发送的样本失效；已经交给网络的请求可能送达。性能客户端使用内存匿名身份、关闭回放、自动采集和地理位置解析，每个事件即时发送一次，离线失败直接丢弃。跨设备撤回不在本版范围内。开发环境抽取所有符合条件的交互，生产环境对每次符合条件的交互独立抽样 10%。系统内存信号在已授权设备上独立收集，不按交互再抽样。交互采样最多同时发送 8 条；抽中的事件仍可能因关闭、退出或传输失败而缺失。
+首次使用 NyxBot 时，可直接在移动端欢迎页选择是否分享性能指标，也可随时在隐私设置更改。两处共用本机开关，默认关闭。继续、跳过和重看引导不会改变选择。正式版 AAB 和 IPA 构建发现性能配置无效时，会打印配置项名称并保留本地包大小报告。选择绑定本机配置的接收项目。撤回会使仍在测量或准备发送的样本失效；已经交给网络的请求可能送达。性能客户端使用内存匿名身份、关闭回放、自动采集和地理位置解析，每个事件即时发送一次，离线失败直接丢弃。跨设备撤回不在本版范围内。开发环境抽取所有符合条件的交互，生产环境对每次符合条件的交互独立抽样 10%。系统内存信号在已授权设备上独立收集，不按交互再抽样。交互采样最多同时发送 8 条；抽中的事件仍可能因关闭、退出或传输失败而缺失。
 
 每条事件包含 `surface=mobile`、`environment`、`platform`、原生 App 版本 `client_version` 和构建号 `build_number`。
 
@@ -104,11 +104,13 @@ NyxBot 首页的首屏内容和输入框测量共用页面遮挡条件。附件�
 
 **iOS 每百次会话崩溃次数**使用事件 `mobile.store_reliability`，筛选 `source=app_store_connect` 和 `metric=crashes_per_100_sessions`。取同日 iPhone、iPad 和 iPod touch 的 `App Crashes` 次数，除以 `App Sessions Standard` 会话数，再乘以 100。例如 1.5 表示每百次会话发生 1.5 次崩溃。Apple 只提供同意共享且满足隐私门槛的汇总样本。导入处理过去 14 天的报告，等待五天完整性窗口，分子或分母缺失的日期留空。绘图按 `report_date` 取最近一次上报，以包含 Apple 的迟报和修订。[Apple 崩溃报告](https://developer.apple.com/documentation/analytics-reports/app-crashes) · [Apple 会话报告](https://developer.apple.com/documentation/analytics-reports/app-sessions)
 
-默认分支上的 **App Store crash rate** 工作流需要该 App 已开启持续分析报告请求（`ONGOING`）。配置有读取该报告权限的 App Store Connect 团队密钥。在仓库 Variables 设置 `PROD_APPLE_ASC_APP_ID`、`ASC_API_KEY_ID`、`ASC_API_KEY_ISSUER_ID`、`PROD_PERFORMANCE_POSTHOG_HOST`，在 Secrets 设置 PEM 格式的 `ASC_API_KEY_P8` 和 `PROD_PERFORMANCE_POSTHOG_TOKEN`。手动运行一次后，将变量 `APP_STORE_RELIABILITY_ENABLED` 设为 `true` 可每日导入。
+默认分支上的 **App Store crash rate** 工作流需要该 App 已开启持续分析报告请求（`ONGOING`）。配置有读取该报告权限的 App Store Connect 团队密钥。在仓库 Variables 设置 `PROD_APPLE_ASC_APP_ID`、`ASC_API_KEY_ID`、`ASC_API_KEY_ISSUER_ID`、`PROD_PERFORMANCE_POSTHOG_HOST`，在 Secrets 设置 PEM 格式的 `ASC_API_KEY_P8` 和 `PROD_PERFORMANCE_POSTHOG_TOKEN`。每日任务使用开关 `APP_STORE_RELIABILITY_ENABLED`。
 
 **Google Play 崩溃率和 ANR 率**使用事件 `mobile.store_reliability`，筛选 `source=google_play_vitals`。两个 `metric` 分别是 `user_perceived_crash_rate` 和 `user_perceived_anr_rate`。每条记录给出洛杉矶日期 `report_date` 的用户百分比 `rate_pct`。例如 0.5 表示 0.5%。`population_count` 是 Play 对该指标的近似用户数，有值时随记录返回。使用各指标、日期的最新观测绘图，缺失日期留空。[Play 崩溃率](https://developers.google.com/play/developer/reporting/reference/rest/v1beta1/vitals.crashrate) · [Play ANR 率](https://developers.google.com/play/developer/reporting/reference/rest/v1beta1/vitals.anrrate)
 
-默认分支上的 **Google Play Android vitals** 工作流读取最近七个已发布日。服务账号需要在 Google Cloud 启用 Play Developer Reporting API，并在 Play Console 获得该 App 的「查看应用信息（只读）」权限。在仓库 Secrets 设置 `PLAY_SERVICE_ACCOUNT_JSON` 和 `PROD_PERFORMANCE_POSTHOG_TOKEN`，在 Variables 设置 `PROD_PERFORMANCE_POSTHOG_HOST`，手动运行工作流核对返回数据后，将 `PLAY_VITALS_ENABLED` 设为 `true` 以启用每天的同步。默认应用为 `fun.chronoai.nyxid`，可通过变量 `PROD_ANDROID_PACKAGE` 指定发布包名。
+默认分支上的 **Google Play Android vitals** 工作流读取最近七个已发布日。服务账号需要在 Google Cloud 启用 Play Developer Reporting API，并在 Play Console 获得该 App 的「查看应用信息（只读）」权限。在仓库 Secrets 设置 `PLAY_SERVICE_ACCOUNT_JSON` 和 `PROD_PERFORMANCE_POSTHOG_TOKEN`，在 Variables 设置 `PROD_PERFORMANCE_POSTHOG_HOST`。每日任务使用开关 `PLAY_VITALS_ENABLED`。默认应用为 `fun.chronoai.nyxid`，可通过变量 `PROD_ANDROID_PACKAGE` 指定发布包名。
+
+两个工作流仅在上游默认分支运行。开关未设置时，每日任务在配置齐全后自动导入，缺项会在 Actions 摘要中列出参数名并跳过。设为 `true` 后缺项会报错，设为 `false` 可暂停定时同步。手动运行也要求完整配置。商店统计不依赖 App 内的性能分享开关。发布后请分别核对导入摘要和生产项目中的 `mobile.store_reliability` 事件，区分配置缺失和商店尚未提供样本。
 
 **包大小图**从标准 Android AAB 和 iOS IPA 发布脚本自动取数，只传构建元数据；独立于用户的本机开关，失败不阻断出包。QA 可在 mobile/ 中运行 `APP_ENV=dev node scripts/performance-artifact.js --kind apk --configuration debug --version 1.0.4 --build 112502 --file /path/to/build.apk`。同一种产物按构建号看变化，再用分发平台提供的拆包报告估算用户下载量。
 

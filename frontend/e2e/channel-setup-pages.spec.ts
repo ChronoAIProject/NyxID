@@ -540,6 +540,38 @@ for (const width of [390, 1440]) {
   });
 }
 
+test("Telegram creation preserves the NyxBot handoff when a pending request resumes", async ({ page }) => {
+  await mockDashboard(page, { enabledFeatures: ["assistant:nyxagent-engine"] });
+  await page.route("**/api/v1/channel-platforms", (route) =>
+    route.fulfill({ json: { platforms: channelPlatforms } }),
+  );
+  const id = "3c638c7f-210a-44fc-9b67-f6c878d67c54";
+  let connected = false;
+  await page.route("**/api/v1/channel-bots/telegram-new**", (route) =>
+    route.fulfill({ json: {
+      available: true,
+      manager_username: "NyxSetupBot",
+      request: {
+        id, status: connected ? "connected" : "waiting_telegram", revision: 1,
+        owner_user_id: "test-user", label: "Telegram bot",
+        expires_at: "2099-09-16T10:00:00Z",
+        telegram_bot_id: connected ? "123456" : null,
+        bot_username: connected ? "example_bot" : null,
+        channel_bot_id: connected ? "my-new-bot" : null,
+        auto_connect: true,
+      },
+    } }),
+  );
+  await page.goto("/nyxbot/onboarding?step=channel&channel=telegram");
+  await page.getByRole("link", { name: "Connect channel" }).click();
+  await expect(page).toHaveURL(/channel-bots\/connect\/telegram-new\?.*request_id=/);
+  expect(new URL(page.url()).searchParams.get("onboarding")).toBe("nyxbot");
+  connected = true;
+  await page.reload();
+  await page.getByRole("button", { name: "Continue to connection setup" }).click();
+  await expect(page).toHaveURL(/assistant\?panel=nyxbot&panelTab=channels/);
+});
+
 test("a shared setup link resumes after sign-in for a user who has not completed AI Services onboarding", async ({
   page,
 }) => {

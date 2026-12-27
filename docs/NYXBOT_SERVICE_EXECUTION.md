@@ -15,6 +15,12 @@ personal newest first, then organization membership order and newest within
 each organization. Custom `connection:<id>` groups are singletons. Unrelated
 providers/models never compete.
 
+Discovery reads organization connections in batches of up to 100 memberships,
+applying the requested catalog, connection IDs and enabled-state filters first.
+Only matching owners need display metadata and only inheriting memberships need
+current role scopes. These reads are local to each check. Dispatch revalidates
+authority independently.
+
 An exact named call is never silently moved to another credential. An out-of-order
 proposal receives an exact eligible preferred candidate. A candidate must permit
 the requested operation and inputs. Same catalog and URL do not establish
@@ -39,7 +45,9 @@ Details → Connections** and applies across the owner's agents.
 An invalid command or unavailable selection fails turn admission with the existing
 `validation_error` / 1008 response and an additive `details.reason`:
 `invalid_selector`, `connection_unavailable`, `connection_disabled`,
-`connection_access_denied`, or `ambiguous_selection`. Guidance names the repair
+`connection_access_denied`, `ambiguous_selection`, or
+[`not_shared_with_you` for an ineligible shared-agent grant](chat/12-shared-agents-and-groups.md#selection-is-stable-across-transports).
+Guidance names the restriction or repair
 (enable/reconnect the connection, restore access, or choose an exact connection)
 instead of silently ignoring a command and repeating the selection prompt.
 Missing and inaccessible IDs are indistinguishable unless the owner can already
@@ -55,6 +63,15 @@ catalog fences still apply, and consent-card expiry is unchanged. During a mixed
 rollout, use the web picker or put `/service <UUID>` alone on the first line;
 older admission replicas do not recognize inline requests or attributed channel
 commands. Upgrade all admission replicas for those forms to work consistently.
+
+In a private owner message, [connection checks](chat/08-nyxagent-engine.md#nyxid-account-tools)
+use recent responses or a server-selected free read on the exact personal
+connection. Each probe retains ordinary order, operation scope, permission
+and consent checks. A check cannot raise a card, follow a redirect or spend
+credits. Only status and guidance reach the model. Mounted operations keep
+their live identity and restrictions. The stored catalog route classifies the
+read. When no probe qualifies, NyxBot can choose a small free read through
+ordinary tools under the usual permissions.
 
 ## Protected organization use and connecting a personal account
 

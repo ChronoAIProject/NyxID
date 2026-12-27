@@ -75,6 +75,33 @@ pub async fn update_callback_status(
     Ok(())
 }
 
+/// A local refusal before the first send has a known outcome. Do not
+/// overwrite evidence of a completed callback, even on a late error.
+pub(super) async fn fail_unsent(
+    db: &mongodb::Database,
+    message: &ChannelMessage,
+    reason: &'static str,
+) {
+    let _=db.collection::<Document>(collection(message))
+        .update_one(
+            doc! {"_id":&message.id,"user_id":&message.user_id,"callback_status":"pending"},
+            doc! {"$set":{"callback_status":"failed","callback_failure_reason":reason,"updated_at":bson::DateTime::now()}},
+        ).await;
+}
+
+/// Drain reached its cleanup deadline during a send. Release only our own
+/// handoff for ordering, preserving the unknown outcome for Health.
+pub(super) async fn interrupted(db: &mongodb::Database, collection: &str, id: &str) {
+    let _ = db
+        .collection::<Document>(collection)
+        .update_one(
+            doc! {"_id":id,"callback_status":{"$in":["pending","dispatching"]}},
+            doc! {"$set":{"callback_failure_reason":super::channel_bot_health::HANDOFF_INTERRUPTED,
+            "updated_at":bson::DateTime::now()}},
+        )
+        .await;
+}
+
 /// Mark a callback failed and keep the HTTP status its URL answered with
 /// (`None` when it never answered), so owners can tell a refusal from an
 /// outage. Status code only, never the response body.
@@ -224,6 +251,19 @@ pub async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Result<()
     use mongodb::options::IndexOptions;
     for name in [COLLECTION_NAME, NOTIFICATIONS_COLLECTION] {
         let col = db.collection::<Document>(name);
+        let health = IndexOptions::builder()
+            .name("webhook_handoff_health_v1".to_owned())
+            .partial_filter_expression(doc! {
+                "direction":"inbound","callback_status":{"$in":["pending","dispatching"]}
+            })
+            .build();
+        col.create_index(
+            IndexModel::builder()
+                .keys(doc! {"channel_bot_id":1,"user_id":1,"callback_status":1,"created_at":1})
+                .options(health)
+                .build(),
+        )
+        .await?;
         for key in ["channel_bot_id", "conversation_id"] {
             let mut keys = doc! {"user_id": 1};
             keys.insert(key, 1);

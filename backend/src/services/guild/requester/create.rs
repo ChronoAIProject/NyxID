@@ -1,0 +1,708 @@
+//! Server-only entry point. Tool classification and interactive approval
+//! happen upstream. No model-supplied creator, run, route or retry identity.
+use super::super::assignment::Refusal;
+use super::*;
+use crate::crypto::aes::RecordContext;
+use crate::models::assistant_settings::AccessMode;
+use crate::services::{audit_service, security_effect_service};
+use access::Access;
+use guild_client::contract::common::Limits;
+use guild_client::contract::values::{ExpectedValue, ValueType};
+use zeroize::Zeroizing;
+
+pub(crate) const FINAL_ROUND: &str = "This is the last round. You cannot give out more parts or wait for an answer. Finish with the results you have.";
+pub(super) const PARTS_FULL: &str = "You cannot give out more parts. The part limit has been reached. Finish with the results you have.";
+
+fn budgets(owner: &str, workspace: &str, root: &str, item: &str) -> [(Document, u32); 2] {
+    let tree = doc! {"user_id":owner,"workspace_id":workspace,"root":root,"parent":{"$ne":null},"communication":null};
+    let mut direct = tree.clone();
+    direct.insert("parent.item", item);
+    [
+        (direct, limits::CHILDREN_PER_PARENT),
+        (tree, limits::DESCENDANTS_PER_ROOT),
+    ]
+}
+
+// The note is advisory. save rechecks the immutable links after deduplication
+// under the owner fence, including reservations made during this turn.
+async fn parts_full(db: &Database, run: &Run) -> AppResult<bool> {
+    for (filter, max) in budgets(&run.user_id, &run.workspace_id, &run.root, &run.item) {
+        if links(db)
+            .count_documents(filter)
+            .limit(u64::from(max))
+            .await?
+            >= u64::from(max)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(in crate::services::guild) async fn part_notice(
+    db: &Database,
+    run: &Run,
+    round: i32,
+) -> AppResult<Option<&'static str>> {
+    Ok(if round >= limits::SYNTHESIS_ROUNDS {
+        Some(FINAL_ROUND)
+    } else if parts_full(db, run).await? {
+        Some(PARTS_FULL)
+    } else {
+        None
+    })
+}
+
+pub(crate) struct Request {
+    pub workspace: Option<WorkspaceId>,
+    pub operation: Uuid,
+    pub target: AgentId,
+    pub title: String,
+    pub goal: String,
+    pub expected_values: Vec<ExpectedValue>,
+    pub criteria: Vec<String>,
+    pub coordination: bool,
+}
+
+pub(super) async fn check_values(
+    db: &Database,
+    expected: &[ExpectedValue],
+    agent: &guild_client::contract::runtime::Agent,
+) -> AppResult<()> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    if !registration::capability_ready(db, super::super::VALUES_READINESS).await? {
+        return Err(AppError::ValidationError(
+            "Workspace values are not ready yet. Try again later.".into(),
+        ));
+    }
+    if !agent.returns_values() {
+        return Err(AppError::ValidationError(Refusal::Values.message().into()));
+    }
+    Ok(())
+}
+
+fn valid_values(entries: &[ExpectedValue]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    entries.len() <= 30
+        && entries.iter().all(|v| {
+            !v.name.is_empty()
+                && v.name.len() <= 64
+                && v.name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                && seen.insert(&v.name)
+                && v.kind != ValueType::Unknown
+                && (v.kind == ValueType::Choice) != v.choices.is_empty()
+                && v.choices.len() <= 50
+                && v.choices
+                    .iter()
+                    .all(|s| !s.trim().is_empty() && s.chars().count() <= 200)
+                && v.description.chars().count() <= 500
+        })
+        && serde_json::to_string(entries)
+            .is_ok_and(|s| s.len() <= 64 * 1024 && !team::looks_secret(&s))
+}
+
+pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
+    let title = super::super::one_line(&request.title);
+    if guild_client::contract::common::name_problem(&title).is_some()
+        || title.chars().count() > 200
+        || request.goal.trim().is_empty()
+        || request.goal.chars().count() > limits::MAX_SUMMARY_CHARS
+        || !valid_values(&request.expected_values)
+        || request.criteria.len() > 50
+        || request
+            .criteria
+            .iter()
+            .any(|s| s.trim().is_empty() || s.chars().count() > 1000)
+        || std::iter::once(&title)
+            .chain([&request.goal])
+            .chain(&request.criteria)
+            .any(|s| team::looks_secret(s))
+    {
+        return Err(invalid());
+    }
+    Ok(CreateWorkItem {
+        title,
+        goal: request.goal.clone(),
+        acceptance_criteria: request.criteria.clone(),
+        expected_values: request.expected_values.clone(),
+        assignee: Some(Assignee::Agent(request.target.clone())),
+        start: true,
+        limits: Limits {
+            max_depth: Some(limits::MAX_DEPTH),
+            max_children: Some(limits::CHILDREN_PER_PARENT),
+            max_descendants: Some(limits::DESCENDANTS_PER_ROOT),
+            max_messages: Some(limits::MAX_LINE_MESSAGES),
+            ..Default::default()
+        },
+        priority: Default::default(),
+        labels: vec![],
+        department_id: None,
+        project_id: None,
+        parent_id: None,
+        blocked_by: vec![],
+        originator_subject: None,
+        creator_ref: None,
+        follows_id: None,
+        review: Default::default(),
+        due_at: None,
+        not_before: None,
+        resources: vec![],
+        input: None,
+        extensions: Default::default(),
+    })
+}
+
+async fn fingerprint(db: &Database, body: &mut CreateWorkItem) -> AppResult<String> {
+    if live(db).await? {
+        body.limits.max_follow_ups = Some(limits::FOLLOW_UPS);
+    }
+    Ok(digest(&serde_json::to_string(body).map_err(|_| invalid())?))
+}
+
+// Explain the limit before requesting approval. A repeated tool call can
+// still retrieve the last reservation, subject to the checks in save.
+pub(super) async fn check_parts(
+    db: &Database,
+    run: &Run,
+    mut body: CreateWorkItem,
+) -> AppResult<()> {
+    if parts_full(db, run).await? {
+        let hash = fingerprint(db, &mut body).await?;
+        let same = doc! {"user_id":&run.user_id,"workspace_id":&run.workspace_id,
+        "conversation_id":&run.conversation_id,"turn_id":&run.turn_id,
+        "communication":null,"digest":hash};
+        if links(db).find_one(same).await?.is_none() {
+            return Err(AppError::ValidationError(PARTS_FULL.into()));
+        }
+    }
+    Ok(())
+}
+
+async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<(u32, String)> {
+    let mut id = run.item.clone();
+    let mut depth = None;
+    let mut original = row.originator.clone();
+    for steps in 0..limits::MAX_DEPTH {
+        // The agent sees its own assignment. Only the runtime may see
+        // ancestors held by its other agents. A foreign root can be hidden.
+        let client = if steps == 0 {
+            &access.client
+        } else {
+            &access.directory.client
+        };
+        let w = match client.get_work_item(&access.workspace, &id).await {
+            Ok(item) => item,
+            Err(e)
+                if steps > 0
+                    && (matches!(&e,guild_client::Error::Refused(r) if r.problem.status==404)
+                        || matches!(&e,guild_client::Error::Status{status,..} if status.as_u16()==404)) =>
+            {
+                return Ok((depth.ok_or_else(invalid)?, original.ok_or_else(invalid)?));
+            }
+            Err(e) => return Err(access.error(e)),
+        };
+        if w.id.as_str() != id
+            || w.workspace_id != access.workspace
+            || w.root_id.as_str() != run.root
+            || w.originator.as_str() != original.get_or_insert_with(|| w.originator.to_string())
+            || w.depth >= limits::MAX_DEPTH
+            || (w.depth == 0) != (id == run.root)
+            || w.depth.checked_add(steps) != Some(*depth.get_or_insert(w.depth))
+            || w.limits
+                .max_depth
+                .is_some_and(|limit| limit <= depth.unwrap_or_default())
+            || matches!(&w.created_by,Actor::Agent(a) if a.as_str()==row.target)
+            || matches!(&w.assignee,Some(Assignee::Agent(a)) if a.as_str()==row.target)
+            || (steps == 0
+                && (w.run_id.as_ref().map(|r| r.as_str()) != run.run_id.as_deref()
+                    || w.fence.map(|f| f.0 as i64) != run.fence
+                    || !matches!(&w.assignee,Some(Assignee::Agent(a)) if a==&access.creator)))
+        {
+            return Err(invalid());
+        }
+        match w.parent_id {
+            None if id == run.root && w.depth == 0 => return Ok((steps, w.originator.to_string())),
+            Some(p) if w.depth > 0 && p != w.id && (w.depth == 1) == (p.as_str() == run.root) => {
+                id = p.to_string()
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Err(invalid())
+}
+
+#[cfg(test)]
+pub(crate) async fn reserve(
+    state: &AppState,
+    thread: &AssistantConversation,
+    request: Request,
+) -> AppResult<String> {
+    Ok(reserve_for(state, thread, request, None).await?.0)
+}
+
+/// The tool owns the first attempt from the reservation transaction. If the
+/// caller disappears, the existing leased consumer recovers the same request.
+pub(super) async fn reserve_for(
+    state: &AppState,
+    thread: &AssistantConversation,
+    request: Request,
+    selected: Option<(&Share, &goals::Scope)>,
+) -> AppResult<(String, Option<Link>)> {
+    let db = &state.db;
+    let mut body = body(&request)?;
+    let hash = fingerprint(db, &mut body).await?;
+    let turn = chat::live_turn(thread, Utc::now())
+        .filter(|t| !t.stop_requested)
+        .ok_or_else(invalid)?;
+    let share = access::creator(db, thread, request.workspace.as_ref()).await?;
+    // Recheck the selection used for the card before taking the first send.
+    let inline = selected.is_some();
+    if let Some((expected, _)) = selected
+        && (share.id != expected.id
+            || share.generation != expected.generation
+            || share.remote_id != expected.remote_id
+            || share.member_id != expected.member_id
+            || share.runtime_id != expected.runtime_id
+            || share.tools != Tools::ReadAndCreate)
+    {
+        return Err(invalid());
+    }
+    let remote = share.remote_id.as_deref().ok_or_else(invalid)?;
+    if !state.encryption_keys.contextual_record_writes()
+        || turn.voice_request_id.is_some()
+        || turn.channel_adapter_origin.is_some()
+        || turn.invocation_id.is_some()
+        || turn.automation_work.is_some()
+        || turn.report_to.is_some()
+        || !turn.also_deliver.is_empty()
+        || request.coordination != (remote == request.target.as_str())
+    {
+        return Err(invalid());
+    }
+    let id = Uuid::new_v4().to_string();
+    let mut link:Link=bson::from_document(doc!{"_id":&id,"user_id":&thread.user_id,"agent_id":&share.agent_id,
+        "runtime_id":&share.runtime_id,"workspace_id":&share.workspace_id,"remote_id":remote,
+        "member_id":&share.member_id,"generation":share.generation,"creator_ref":Uuid::new_v4().to_string(),
+        "operation":request.operation.to_string(),"digest":hash,"target":request.target.as_str(),
+        "conversation_id":&thread.id,"turn_id":&turn.turn_id,"credential_id":&thread.credential_api_key_id,
+        "created_at":DateTime::now(),"phase":"creating"}).map_err(|_|invalid())?;
+    link.owner_kind = share.owner_kind();
+    if inline {
+        link.epoch = 1;
+    }
+    let access = Access::load(state, &link).await?;
+    if let Some(m) = &turn.guild {
+        if m.round >= limits::SYNTHESIS_ROUNDS {
+            return Err(AppError::ValidationError(FINAL_ROUND.into()));
+        }
+        if request.coordination || turn.origin != TurnOrigin::Trigger {
+            return Err(invalid());
+        }
+        worker::check_turn(db, thread).await?;
+        let run = db
+            .collection::<Run>(guild_run::COLLECTION_NAME)
+            .find_one(doc! {"_id":&m.run_id,"epoch":m.worker_epoch,
+            "workspace_id":&link.workspace_id,"generation":link.generation,"turn_id":&link.turn_id})
+            .await?
+            .ok_or_else(invalid)?;
+        link.child_card = worker::authorization::retrying();
+        if !link.child_card && access.mode(db, &link).await? == AccessMode::AskEveryTime {
+            return Err(AppError::ApprovalUnsupported);
+        }
+        let (depth, originator) = ancestry(&access, &link, &run).await?;
+        link.originator = Some(originator);
+        let origin = links(db)
+            .find_one(
+                doc! {"workspace_id":&link.workspace_id,"user_id":&link.user_id,"item":&run.root},
+            )
+            .await?;
+        body.parent_id = Some(run.item.clone().try_into().map_err(|_| invalid())?);
+        body.limits = Default::default();
+        link.parent = Some(Parent {
+            run: run.id,
+            item: run.item,
+            round: m.round,
+            depth,
+            origin_link: origin.map(|l| l.id),
+        });
+        link.root = Some(run.root);
+        let target = Box::pin(access.target(&link)).await?.agent;
+        check_values(db, &body.expected_values, &target).await?;
+    } else {
+        let target = Box::pin(access.target(&link)).await?.agent;
+        check_values(db, &body.expected_values, &target).await?;
+        if access.info.coordinator.as_ref().unwrap_or(&access.creator) != &request.target {
+            return Err(invalid());
+        }
+        link.source_event = turn.origin == TurnOrigin::Event;
+        let direct;
+        let prior = if let Some((_, scope)) = selected {
+            link.destination.clone_from(&scope.destination);
+            scope.prior.as_deref()
+        } else if access::cause(thread)?.is_some() {
+            direct = Box::pin(access::source(db, thread)).await?;
+            Some(&direct)
+        } else {
+            None
+        };
+        if let Some(prior) = prior {
+            if prior.workspace_id != link.workspace_id
+                || prior.generation != link.generation
+                || prior.remote_id != link.remote_id
+                || prior.runtime_id != link.runtime_id
+            {
+                return Err(invalid());
+            }
+            let previous = Box::pin(access.read(prior)).await?;
+            link.follows_id = Some(previous.id.to_string());
+            body.follows_id = Some(previous.id);
+            link.destination.clone_from(&prior.destination);
+        }
+        match turn.origin {
+            TurnOrigin::Event if prior.is_some() || selected.is_some() => {}
+            TurnOrigin::User if thread.channel.is_none() || link.destination.is_some() => {}
+            TurnOrigin::Channel => {
+                link.destination = Some(
+                    access::destination(
+                        db,
+                        &thread.user_id,
+                        turn.asked_from.as_ref().ok_or_else(invalid)?,
+                    )
+                    .await?,
+                )
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    body.creator_ref = Some(link.creator_ref.clone());
+    let plain = Zeroizing::new(serde_json::to_vec(&body).map_err(|_| invalid())?);
+    let generation = link.generation.to_string();
+    let path = super::super::record::path("create", &generation);
+    let context = RecordContext::new(guild_link::COLLECTION_NAME, &id, &thread.user_id, &path)?;
+    link.sealed = Some(bson::Binary {
+        subtype: bson::spec::BinarySubtype::Generic,
+        bytes: state
+            .encryption_keys
+            .encrypt_record(&plain, &context)
+            .await?,
+    });
+    // A one-use approval may predate a live return. The server selected
+    // its original line before consumption. Fence the current marker too.
+    let source_item = match selected {
+        Some((_, scope)) => scope.prior.as_ref().and_then(|row| row.item.as_deref()),
+        None => thread
+            .guild_continuation
+            .as_ref()
+            .map(|m| m.work_item_id.as_str()),
+    };
+    let saved = transaction_service::run_db_only(
+        db,
+        &(db, &link, thread, source_item),
+        |tx, (db, row, thread, item)| Box::pin(save(db, tx, row, thread, *item)),
+    )
+    .await?;
+    if let Some(config) = &state.guild {
+        let _ = config.wake.send(());
+    }
+    let first = (inline && saved == link.id).then_some(link);
+    Ok((saved, first))
+}
+
+async fn save(
+    db: &Database,
+    tx: &mut ClientSession,
+    row: &Link,
+    thread: &AssistantConversation,
+    source_item: Option<&str>,
+) -> AppResult<String> {
+    access::fence(db, tx, row, thread).await?;
+    let mut identity =
+        doc! {"user_id":&row.user_id,"conversation_id":&row.conversation_id,"turn_id":&row.turn_id};
+    identity.insert("communication", bson::Bson::Null);
+    identity.insert(
+        "$or",
+        vec![
+            doc! {"operation":&row.operation},
+            doc! {"digest":&row.digest,"workspace_id":&row.workspace_id},
+        ],
+    );
+    // One root per turn across all workspaces, even if the destination
+    // changes. A held item can have several different children.
+    if row.parent.is_none() {
+        identity.remove("$or");
+    }
+    // An operation key from another workspace must fail even when a
+    // separate request in this workspace has the same body.
+    let mut matches = links(db).find(identity).limit(2).session(&mut *tx).await?;
+    if let Some(old) = matches.next(&mut *tx).await.transpose()? {
+        if old.workspace_id != row.workspace_id
+            || old.remote_id != row.remote_id
+            || old.follows_id != row.follows_id
+            || old.digest != row.digest
+            || old.generation != row.generation
+            || matches.next(&mut *tx).await.transpose()?.is_some()
+        {
+            return Err(invalid());
+        }
+        return Ok(old.id);
+    }
+    let filter = doc! {"_id":&row.conversation_id,"user_id":&row.user_id,"agent_id":&row.agent_id,
+    "credential_api_key_id":&row.credential_id,"active_turn.turn_id":&row.turn_id,"active_turn.stop_requested":false};
+    let live = db
+        .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+        .find_one_and_update(filter, doc! {"$inc":{"async_operation_generation":1_i64}})
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(invalid)?;
+    if row.parent.is_none() {
+        access::same_line(thread, &live)?;
+        if source_item != row.follows_id.as_deref() {
+            return Err(invalid());
+        }
+    }
+    if !access::matches(row, &live) {
+        return Err(invalid());
+    }
+    if let Some(parent) = &row.parent {
+        let marker = live
+            .active_turn
+            .as_ref()
+            .and_then(|t| t.guild.as_ref())
+            .ok_or_else(invalid)?;
+        let mut filter = worker::live(&parent.run, marker.worker_epoch, row.generation);
+        filter.extend(doc! {"phase":"running","turn_id":&row.turn_id,"agent_id":&row.agent_id});
+        if db
+            .collection::<Run>(guild_run::COLLECTION_NAME)
+            .update_one(filter, doc! {"$set":{"has_children":true}})
+            .session(&mut *tx)
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(invalid());
+        }
+        for (filter, max) in budgets(
+            &row.user_id,
+            &row.workspace_id,
+            row.root.as_deref().ok_or_else(invalid)?,
+            &parent.item,
+        ) {
+            if links(db).count_documents(filter).session(&mut *tx).await? >= u64::from(max) {
+                return Err(AppError::ValidationError(PARTS_FULL.into()));
+            }
+        }
+    }
+    let actor = audit_service::AuditActor {
+        user_id: row.user_id.clone(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    let intent = audit_service::required::intent(
+        Some(&actor),
+        "assistant.guild.create_reserved",
+        Some(json!({
+            "agent_id":row.agent_id,"workspace_id":row.workspace_id,"target_agent_id":row.target,
+            "owner_kind":row.owner_kind, "automated":row.parent.is_some(),
+            "generation":row.generation,"link_id":row.id,"creation_class":"change",
+            "decision":if row.child_card{"approved_child_card"}else if row.parent.is_some(){"standing_child_approval"}else{"authorized_root"},
+            "parent":row.parent.as_ref().map(|p|&p.item)
+        })),
+    )?;
+    security_effect_service::enqueue_in_session(db, tx, &[intent]).await?;
+    let mut saved = bson::to_document(row).map_err(|_| invalid())?;
+    saved.insert("creator_hash", digest(&row.creator_ref));
+    let mut due = DateTime::now();
+    if row.epoch == 1 {
+        due = DateTime::from_millis(due.timestamp_millis() + limits::LOCAL_LEASE_MS);
+        saved.insert("lease_until", due);
+    }
+    saved.insert("due_at", due);
+    db.collection::<Document>(guild_link::COLLECTION_NAME)
+        .insert_one(saved)
+        .session(tx)
+        .await?;
+    Ok(row.id.clone())
+}
+
+pub(super) fn refusal(reason: Option<&str>) -> Option<&'static str> {
+    Some(match reason? {
+        "limit_children" | "limit_descendants" => PARTS_FULL,
+        code if let Some(message) = super::super::refusals::message(code) => message,
+        "limit_reached" => "This line of workspace work reached its limit. Do not retry.",
+        "workspace_stopped" => Refusal::Workspace.message(),
+        "owner_refused" => Refusal::Owner.message(),
+        "values_required" => Refusal::Values.message(),
+        "reviewer_refused" => Refusal::Reviewer.message(),
+        "target_stopped" => Refusal::Stopped.message(),
+        "giver_refused" => Refusal::Giver.message(),
+        "requester_refused" => Refusal::Requester.message(),
+        "target_unavailable" => Refusal::Unavailable.message(),
+        "create_refused" => "The workspace refused this assignment.",
+        _ => return None,
+    })
+}
+
+pub(super) fn retry(row: &Link, after: Duration) -> Duration {
+    let shift = row.epoch.saturating_sub(1).clamp(0, 8) as u32;
+    after.saturating_add(limits::RETURN_RETRY * (1 << shift))
+}
+
+pub(super) struct Created {
+    pub item: WorkItem,
+    pub wait: Option<&'static str>,
+}
+
+pub(super) async fn send(
+    state: &AppState,
+    db: &Database,
+    row: &Link,
+    inline: bool,
+) -> AppResult<(Option<Duration>, Option<Created>)> {
+    match Box::pin(attempt(state, db, row, inline)).await {
+        Ok((Some(after), _)) => Ok((Some(retry(row, after)), None)),
+        Err(AppError::RateLimitedWithRetry { retry_after }) => {
+            Ok((Some(retry(row, Duration::from_secs(retry_after))), None))
+        }
+        other => other,
+    }
+}
+
+async fn attempt(
+    state: &AppState,
+    db: &Database,
+    row: &Link,
+    inline: bool,
+) -> AppResult<(Option<Duration>, Option<Created>)> {
+    if Utc::now() - row.created_at.to_chrono()
+        >= chrono::TimeDelta::days(limits::REPLAY_DAYS) - chrono::TimeDelta::minutes(1)
+    {
+        store::close(db, row, "create_unknown").await?;
+        return Ok((None, None));
+    }
+    let thread = access::thread(db, row).await?;
+    access::local(db, row, &thread).await?;
+    let access = Access::load(state, row).await?;
+    let target = if row.dispatched {
+        None
+    } else {
+        match Box::pin(access.target(row)).await {
+            Ok(t) => Some(t),
+            Err(access::TargetError::Retry(after)) => return Ok((Some(after), None)),
+            Err(access::TargetError::Refused(r)) => {
+                let reason = match r {
+                    Refusal::Workspace => "workspace_stopped",
+                    Refusal::Owner => "owner_refused",
+                    Refusal::Values => "values_required",
+                    Refusal::Reviewer => "reviewer_refused",
+                    Refusal::Stopped => "target_stopped",
+                    Refusal::Giver => "giver_refused",
+                    Refusal::Requester => "requester_refused",
+                    Refusal::Unavailable => "target_unavailable",
+                };
+                store::refuse(db, row, reason, inline).await?;
+                return Ok((None, None));
+            }
+        }
+    };
+    let generation = row.generation.to_string();
+    let path = super::super::record::path("create", &generation);
+    let context = RecordContext::new(guild_link::COLLECTION_NAME, &row.id, &row.user_id, &path)?;
+    let bytes = state
+        .encryption_keys
+        .decrypt_record(&row.sealed.as_ref().ok_or_else(invalid)?.bytes, &context)
+        .await?;
+    let body: CreateWorkItem = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if !body.expected_values.is_empty() {
+        if !registration::capability_ready(db, super::super::VALUES_READINESS).await? {
+            return Ok((Some(retry(row, Duration::ZERO)), None));
+        }
+        if target.as_ref().is_some_and(|t| !t.agent.returns_values()) {
+            store::refuse(db, row, "values_required", inline).await?;
+            return Ok((None, None));
+        }
+    }
+    let wait = target.and_then(|t| t.wait);
+    if body.follows_id.as_ref().map(|i| i.as_str()) != row.follows_id.as_deref()
+        || (row.follows_id.is_some() && !live(db).await?)
+    {
+        return Err(invalid());
+    }
+    let mut client = access.client.clone();
+    let mut parent = None;
+    if row.parent.is_some() {
+        let run = access::parent(db, row).await?;
+        if !row.child_card && access.mode(db, row).await? == AccessMode::AskEveryTime {
+            return Err(invalid());
+        }
+        ancestry(&access, row, &run).await?;
+        client = client.during(&worker::held(&run)?);
+        parent = Some(run);
+    } else if access
+        .info
+        .coordinator
+        .as_ref()
+        .unwrap_or(&access.creator)
+        .as_str()
+        != row.target
+    {
+        return Err(invalid());
+    }
+    if thread
+        .active_turn
+        .as_ref()
+        .is_some_and(|t| t.turn_id == row.turn_id && t.stop_requested)
+    {
+        return Err(invalid());
+    }
+    store::dispatch(db, row).await?;
+    let w = match client
+        .create_work_item(&access.workspace, &body, &row.id)
+        .await
+    {
+        Ok(w) => w,
+        Err(e) => {
+            let retry = access.directory.retry_after(&e);
+            if let Some(run) = parent
+                && e.ends_run()
+            {
+                worker::lost(db, &run).await?;
+                return Ok((None, None));
+            }
+            if let Some(wait) = retry {
+                return Ok((Some(wait), None));
+            }
+            let reason = super::super::refusals::remote(&e).unwrap_or("create_refused");
+            store::refuse(db, row, reason, inline).await?;
+            return Ok((None, None));
+        }
+    };
+    access.check(row, &w)?;
+    if !matches!(&w.assignee,Some(Assignee::Agent(a)) if a.as_str()==row.target) {
+        return Err(invalid());
+    }
+    // A replayed receipt is authoritative even if the target is now
+    // stopped. Its current status can only supply a waiting hint.
+    let wait = if row.dispatched {
+        Box::pin(access.target(row)).await.ok().and_then(|t| t.wait)
+    } else {
+        wait
+    };
+    let result = links(db)
+        .update_one(
+            owned(row),
+            doc! {"$set":{"item":w.id.as_str(),"root":w.root_id.as_str(),"phase":"linked",
+            "sealed":null,"due_at":DateTime::now(),"lease_until":null},
+            "$pull":{"pending":{"item":{"$ne":w.id.as_str()}}}},
+        )
+        .await?;
+    Ok((
+        None,
+        (result.matched_count == 1).then_some(Created { item: w, wait }),
+    ))
+}

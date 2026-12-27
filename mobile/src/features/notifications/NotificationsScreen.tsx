@@ -507,6 +507,12 @@ export function NotificationsScreen({
         case "agent":
           navigation.push("AgentDetail", { agentId: target.agentId });
           return;
+        case "automationRun":
+          navigation.push("AutomationRunDetail", {
+            id: target.triggerId,
+            runId: target.runId,
+          });
+          return;
         case "automation":
           navigation.push("AutomationDetail", { id: target.triggerId });
           return;

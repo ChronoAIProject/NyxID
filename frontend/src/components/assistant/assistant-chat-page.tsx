@@ -48,6 +48,7 @@ import {
   type VoiceView,
 } from "./voice-caption-state";
 import { LazyVoicePanel as VoicePanel } from "./lazy-voice-panel";
+import { workspaceSetupEnabled } from "@/hooks/use-workspace-setup";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { useNyxBotSettings } from "@/hooks/use-nyxbot-agents";
 import { NyxBotHome } from "./nyxbot-home";
@@ -87,8 +88,6 @@ import { AssistantShell } from "@/components/assistant/assistant-shell";
 import { AssistantEngineSidebar } from "@/components/assistant/assistant-engine-sidebar";
 import { useNyxAgentAssistantChat } from "@/hooks/use-assistant-nyxagent";
 import { Button } from "@/components/ui/button";
-import { AssistantWireLogAction } from "@/components/assistant/assistant-wire-log-panel";
-import { ChatActorControls } from "@/components/assistant/chat-actor-controls";
 import { NyxAgentComposer } from "@/components/assistant/nyxagent-composer";
 import { CreditContext, useCreditNotice } from "@/hooks/use-credit-notice";
 import { ChatComposer } from "@/components/assistant/chat-composer";
@@ -104,12 +103,10 @@ import {
   DirectModeBanner,
   DIRECT_MODE_COPY,
 } from "@/components/assistant/direct-chat-controls";
-import { useAssistantChat } from "@/hooks/use-assistant-chat";
 import { useDirectAssistantChat } from "@/hooks/use-assistant-direct";
-import { isLegacyConversationId } from "@/lib/assistant/conversation-ids";
 import { markChatActivity } from "@/lib/assistant/connect-watch";
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
-import { parseAssistantSearch } from "@/lib/assistant/search";
+import { parseAssistantSearch, type AssistantSearch } from "@/lib/assistant/search";
 import { PinnedSkillsetOverview } from "./skillset-overview";
 import { skillsetWorkflowState } from "@/lib/assistant/skillset-workflow-status";
 import {
@@ -121,33 +118,8 @@ import { FirstRunIntro } from "./onboarding/first-run-intro";
 import { GuidedTour } from "./onboarding/guided-tour";
 import type { NextStep } from "@/schemas/assistant-onboarding";
 import { useAuthStore } from "@/stores/auth-store";
-import type { Conversation } from "@/types/assistant";
 
-const MockScenariosAction = import.meta.env.DEV
-  ? lazy(() =>
-      import("@/components/assistant/mock-scenarios-action").then((module) => ({
-        default: module.MockScenariosAction,
-      })),
-    )
-  : null;
-
-function sidebarConversation(
-  conversation: ReturnType<
-    typeof useAssistantChat
-  >["visibleConversations"][number],
-): Conversation {
-  return {
-    id: conversation.id,
-    title: conversation.title,
-    created_at: conversation.createdAt,
-    last_message_at: conversation.updatedAt,
-    message_count: conversation.messageCount,
-    llm_route: conversation.llmRoute,
-    llm_model: conversation.llmModel,
-  };
-}
-
-export function AevatarAssistantMessageList({ session, bottomInset, footer, notice, projectionVersion, emptyDescription }: { readonly session: ChatSessionState | null; readonly bottomInset: number; readonly footer?: React.ReactNode; readonly notice?: React.ReactNode; readonly projectionVersion?: string; readonly emptyDescription?: React.ReactNode }) {
+export function DirectAssistantMessageList({ session, bottomInset, footer, notice, projectionVersion, emptyDescription }: { readonly session: ChatSessionState | null; readonly bottomInset: number; readonly footer?: React.ReactNode; readonly notice?: React.ReactNode; readonly projectionVersion?: string; readonly emptyDescription?: React.ReactNode }) {
   useUiTranslation(); return <ChatMessageList session={session} bottomInset={bottomInset} footer={footer} notice={notice} projectionVersion={projectionVersion} emptyDescription={emptyDescription} />; }
 
 export function VoiceMessageGroupContent({
@@ -232,231 +204,10 @@ export function ChannelUserEntry({
   );
 }
 
-export function NyxAgentThreadMessageList({ session, bottomInset, renderMessage, projectionVersion, notice, introduction, emptyDescription, focusMessageId }: { readonly session: ChatSessionState | null; readonly bottomInset: number; readonly renderMessage?: (message: import("@/lib/assistant/chat-types").ChatMessage) => React.ReactNode; readonly projectionVersion?: string; readonly notice?: React.ReactNode; readonly introduction?: React.ReactNode; readonly emptyDescription?: React.ReactNode; readonly focusMessageId?: string }) {
-  useUiTranslation(); return <ChatMessageList session={session} bottomInset={bottomInset} feedbackEnabled renderMessage={renderMessage} projectionVersion={projectionVersion} notice={notice} introduction={introduction} emptyDescription={emptyDescription} focusMessageId={focusMessageId} />; }
+const WorkspaceProposals = lazy(() => import("./workspace-setup"));
 
-export function AssistantChatPage() {
-  useUiTranslation();
-  const navigate = useNavigate();
-  const user = useAuthStore((state) => state.user);
-  const selectedConversationId = useRouterState({
-    select: (state) =>
-      parseAssistantSearch(state.location.search as Record<string, unknown>).c,
-  });
-  const drafting = useRouterState({
-    select: (state) =>
-      parseAssistantSearch(state.location.search as Record<string, unknown>)
-        .draft === true,
-  });
-  const fixtureMode = Boolean(
-    import.meta.env.DEV &&
-      typeof window !== "undefined" &&
-      new URLSearchParams(window.location.search).get("mock") === "1",
-  );
-  const selectedId = drafting ? undefined : selectedConversationId;
-  const composerRef = useRef<HTMLDivElement>(null);
-  const [composerHeight, setComposerHeight] = useState(0);
-  const [composerFocusRequest, setComposerFocusRequest] = useState(0);
-
-  const adoptConversation = useCallback(
-    (conversationId: string) => {
-      void navigate({
-        to: "/assistant",
-        search: (previous) => ({ ...parseAccountPanelSearch(previous), c: conversationId, ...(fixtureMode ? { mock: 1 as const } : {}) }),
-        replace: true,
-      });
-    },
-    [fixtureMode, navigate],
-  );
-  const repairMissingConversation = useCallback(() => {
-    void navigate({
-      to: "/assistant",
-      search: (previous) => ({ ...parseAccountPanelSearch(previous), ...(fixtureMode ? { mock: 1 as const } : {}) }),
-      replace: true,
-    });
-  }, [fixtureMode, navigate]);
-  const chat = useAssistantChat({
-    selectedConversationId: selectedId,
-    onConversationAdopted: adoptConversation,
-    onConversationMissing: repairMissingConversation,
-  });
-
-  useLayoutEffect(() => {
-    const element = composerRef.current;
-    if (!element || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver((entries) => {
-      setComposerHeight(entries[0]?.contentRect.height ?? 0);
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-
-  const conversations = useMemo(
-    () => chat.visibleConversations.map(sidebarConversation),
-    [chat.visibleConversations],
-  );
-  const actorActive = Boolean(
-    chat.projection?.activeTurn?.status === "active" ||
-    chat.projection?.task?.status === "active",
-  );
-  const title = chat.session?.title ?? "New chat";
-  const readOnly = Boolean(
-    chat.session?.conversationId &&
-    isLegacyConversationId(chat.session.conversationId),
-  );
-  const draftKey = chat.session?.conversationId
-    ? `conv:${chat.session.conversationId}`
-    : null;
-
-  function selectConversation(conversationId: string) {
-    setComposerFocusRequest((value) => value + 1);
-    void navigateWithBuildUpdate(() => navigate({
-      to: "/assistant",
-      search: {
-        c: conversationId,
-        ...(fixtureMode ? { mock: 1 } : {}),
-      },
-    }));
-  }
-
-  function createNewChat() {
-    setComposerFocusRequest((value) => value + 1);
-    chat.newChat();
-    void navigateWithBuildUpdate(() => navigate({
-      to: "/assistant",
-      search: {
-        draft: true,
-        ...(fixtureMode ? { mock: 1 } : {}),
-      },
-    }));
-  }
-
-  async function deleteConversation(conversationId: string) {
-    if (chat.isConversationStreaming(conversationId)) return;
-    try {
-      await chat.deleteConversation(conversationId);
-      if (selectedId === conversationId) {
-        void navigate({
-          to: "/assistant",
-          search: (fixtureMode ? { mock: 1 } : {}),
-        });
-      }
-    } catch (error) {
-      toast.error(translateErrorMessage("Could not delete the chat"), {
-        description:
-          error instanceof Error
-            ? error.message
-            : "The assistant backend did not respond. Try again.",
-      });
-      throw error;
-    }
-  }
-
-  async function send(content: string) {
-    markChatActivity();
-    try {
-      if (actorActive) await chat.steer(content);
-      else await chat.send(content);
-    } catch (error) {
-      toast.error(translateErrorMessage("The message was not delivered"), {
-        description:
-          error instanceof Error
-            ? error.message
-            : "The assistant backend did not respond. Try again.",
-      });
-      throw error;
-    }
-  }
-
-  const actorControls = readOnly ? null : (
-    <ChatActorControls
-      projection={chat.projection}
-      disabled={chat.controlBusy || !chat.controlReady}
-      actionOverrides={chat.actionOverrides}
-      onResolveInput={chat.resolveInput}
-      onResolveApproval={chat.resolveApproval}
-      onResolvePlan={chat.resolvePlan}
-      onStop={chat.stop}
-      onControlStep={chat.controlStep}
-      onActionProgress={(requestId, active) =>
-        chat.setActionOverride(requestId, active ? "in_progress" : "pending")
-      }
-      onBlockAction={(requestId, note) =>
-        chat.setActionOverride(requestId, "blocked", note)
-      }
-      onResolveAction={chat.reportAction}
-    />
-  );
-  const sidebar = (
-    <AssistantEngineSidebar engine="actor"
-      conversations={conversations}
-      activeConversationId={chat.session?.conversationId}
-      onNewChat={createNewChat}
-      onSelect={selectConversation}
-      onDelete={deleteConversation}
-      notice={
-        chat.listError ? `Could not load chats. ${chat.listError}` : undefined
-      }
-    />
-  );
-  const threadNotice = readOnly
-    ? "This legacy conversation is read-only. You can view or delete it, but it cannot be continued."
-    : chat.detailState.status === "missing"
-      ? "This chat has no saved transcript yet. You can keep chatting."
-      : chat.detailState.status === "error"
-        ? translateUi("Could not load earlier messages. {{message}}", { message: chat.detailState.message })
-        : undefined;
-
-  return (
-    <AssistantShell
-      resizableContent
-      title={title}
-      sidebar={sidebar}
-      headerActions={
-        <>
-          {MockScenariosAction ? (
-            <Suspense fallback={null}>
-              <MockScenariosAction />
-            </Suspense>
-          ) : null}
-          <AssistantWireLogAction
-            activeConversationId={chat.session?.conversationId ?? null}
-          />
-        </>
-      }
-    >
-      <div className="relative flex h-full min-h-0 flex-col">
-        {chat.detailState.status === "loading" &&
-        !(chat.session?.messages.length ?? 0) ? (
-          <div className="flex flex-1 items-center justify-center text-14 text-text-tertiary">{translateUi("Loading conversation...")}</div>
-        ) : (
-          <AssistantLinkModalHost>
-            <ChatMessageList
-              session={chat.session}
-              bottomInset={composerHeight}
-              footer={actorControls}
-              notice={threadNotice}
-              projectionVersion={`${String(chat.projection?.stateVersion ?? 0)}:${String(chat.projection?.progressSequence ?? 0)}`}
-            />
-          </AssistantLinkModalHost>
-        )}
-        <div ref={composerRef} className="absolute inset-x-0 bottom-0 z-10">
-          <ChatComposer
-            active={chat.isStreaming || actorActive}
-            allowActiveInput={actorActive && chat.controlReady}
-            sending={chat.isStreaming || chat.controlBusy}
-            disabled={readOnly}
-            ownerUserId={user?.id ?? null}
-            draftKey={draftKey}
-            focusRequest={composerFocusRequest}
-            onSend={send}
-            onStop={chat.stop}
-          />
-        </div>
-      </div>
-    </AssistantShell>
-  );
-}
+export function NyxAgentThreadMessageList({ footer, session, bottomInset, renderMessage, projectionVersion, notice, introduction, emptyDescription, focusMessageId }: { readonly footer?: React.ReactNode; readonly session: ChatSessionState | null; readonly bottomInset: number; readonly renderMessage?: (message: import("@/lib/assistant/chat-types").ChatMessage) => React.ReactNode; readonly projectionVersion?: string; readonly notice?: React.ReactNode; readonly introduction?: React.ReactNode; readonly emptyDescription?: React.ReactNode; readonly focusMessageId?: string }) {
+  useUiTranslation(); return <ChatMessageList session={session} bottomInset={bottomInset} footer={footer} feedbackEnabled renderMessage={renderMessage} projectionVersion={projectionVersion} notice={notice} introduction={introduction} emptyDescription={emptyDescription} focusMessageId={focusMessageId} />; }
 
 export function DirectAssistantChatPage() {
   useUiTranslation();
@@ -565,7 +316,7 @@ export function DirectAssistantChatPage() {
     ? `conv:${chat.session.conversationId}`
     : "screen:direct:assistant";
   const sidebar = (
-    <AssistantEngineSidebar engine="direct"
+    <AssistantEngineSidebar
       conversations={chat.conversations}
       activeConversationId={chat.session.conversationId}
       onNewChat={createNewChat}
@@ -579,16 +330,11 @@ export function DirectAssistantChatPage() {
       resizableContent
       title={chat.session.title}
       sidebar={sidebar}
-      headerActions={
-        <AssistantWireLogAction
-          activeConversationId={chat.session.conversationId ?? null}
-        />
-      }
     >
       <div className="relative flex h-full min-h-0 flex-col">
         <DirectModeBanner />
         <AssistantLinkModalHost>
-        <AevatarAssistantMessageList
+        <DirectAssistantMessageList
           session={chat.session}
           bottomInset={composerHeight}
           emptyDescription={DIRECT_MODE_COPY}
@@ -807,7 +553,7 @@ function NyxAgentThreadPage() {
   const agents = useNyxBotAgents();
   const rosterActivityMood = useRosterActivity(agents.dataUpdatedAt);
   const groups = useNyxBotGroups();
-  // The agent whose details sheet is open (the thread's agent, or NyxBot from home).
+  // The agent whose details sheet was opened from the thread.
   const [detailsAgentId, setDetailsAgentId] = useState<string>();
   const [creating, setCreating] = useState<"agent" | "group">();
   // The open thread's agent, else the agent in the URL, else NyxBot.
@@ -934,7 +680,7 @@ function NyxAgentThreadPage() {
     search.proposal,
   ]);
 
-  const navigateTo = useCallback((next: { c?: string; draft?: true; agent?: string; g?: string }) => {
+  const navigateTo = useCallback((next: Pick<AssistantSearch, "c" | "draft" | "agent" | "g" | "details">) => {
     void navigateWithBuildUpdate(() => navigate({
       to: "/assistant",
       search: { ...next, ...(search.mock ? { mock: 1 } : {}) },
@@ -959,7 +705,6 @@ function NyxAgentThreadPage() {
   const { deleteConversation, renameConversation } = chat;
   const sidebar = useMemo(() => (
     <AssistantEngineSidebar
-      engine="nyxagent"
       conversations={[]}
       activeConversationId={restricted ? undefined : selectedId}
       onNewChat={restricted ? () => navigateTo({}) : () => go()}
@@ -1467,6 +1212,7 @@ function NyxAgentThreadPage() {
             suspended={Boolean(search.panel)}
             state={onboarding.data}
             onOpenChange={setIntroOpen}
+            onReturnHome={() => setFocusRequest((value) => value + 1)}
             onStart={startNextStep}
             onTour={() => setTouring(true)}
           />
@@ -1491,10 +1237,7 @@ function NyxAgentThreadPage() {
             onOpenGroup={(id) => navigateTo({ g: id })}
             onNewGroup={() => setCreating("group")}
             onNewAgent={() => setCreating("agent")}
-            onManageMemory={() => {
-              const nyxbot = nyxBotOf(agents.data?.agents);
-              if (nyxbot) setDetailsAgentId(nyxbot.id);
-            }}
+            onManageMemory={() => navigateTo({ details: "memory" })}
             nextSteps={onboarding.data?.recommendations}
             suggestionsHidden={onboarding.data?.suggestions_hidden}
             suggestionsPending={hideSuggestions.isPending || showSuggestions.isPending}
@@ -1525,6 +1268,14 @@ function NyxAgentThreadPage() {
             <ReplyAvatarContext value={headerAgent ? <AgentAvatar agent={headerAgent} size="md" /> : null}>
             <NyxAgentThreadMessageList
               session={voiceSession}
+              footer={user && selectedId && onChatRoute && !restricted && !destroyed &&
+                !selectedAgent?.share_role && conversation?.id === selectedId &&
+                workspaceSetupEnabled(user, conversation) ? (
+                  <Suspense fallback={null}>
+                    <WorkspaceProposals key={`${setupIdentityRevision}:${selectedId}`}
+                      owner={user.id} conversation={selectedId} revision={setupIdentityRevision} />
+                  </Suspense>
+                ) : undefined}
               introduction={template ? (
                 <div className="space-y-3">
                   {selectedId && <PinnedSkillsetOverview key={`${selectedId}:${template.slug}`} template={template} conversationId={selectedId} />}
@@ -1724,6 +1475,7 @@ function NyxAgentThreadPage() {
             }
             conversation={chat.conversation}
             agentModel={selectedAgent?.model}
+            agentReasoningEffort={selectedAgent?.reasoning_effort}
             voiceActive={voiceMounted && currentVoice?.active}
             voiceActivity={voiceMounted ? currentVoice?.activity : undefined}
             key={`${user?.id}:${selectedId ?? headerAgent?.id ?? "draft"}`}

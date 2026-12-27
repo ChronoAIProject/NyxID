@@ -48,6 +48,8 @@ pub struct ListTriggersQuery {
 
 #[derive(Serialize)]
 pub struct TriggerResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_setup: Option<crate::models::trigger_schedule::TransferSetup>,
     pub source: TriggerSource,
     pub last_run: Option<RunResponse>,
     pub schedule: Option<ScheduleDto>,
@@ -582,6 +584,7 @@ pub(crate) fn response(state: &AppState, trigger: Trigger, zone: &str) -> Trigge
         last_run: trigger.schedule_state.last_run.map(run_response),
         next_runs,
         next_run_at: trigger.schedule_state.next_due_at.map(|t| t.to_rfc3339()),
+        transfer_setup: trigger.schedule_state.transfer_setup,
         pause_reason: trigger.schedule_state.pause_reason,
         source: trigger.source,
         schedule: trigger.schedule.map(Into::into),
@@ -834,6 +837,17 @@ pub async fn runs(
         None
     };
     Ok(Json(RunsResponse { runs, next_cursor }))
+}
+
+pub async fn run_detail(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, run_id)): Path<(String, String)>,
+) -> AppResult<Json<RunResponse>> {
+    require_first_party_human(&auth)?;
+    let trigger = trigger_service::get_for_actor(&state.db, &auth.user_id.to_string(), &id).await?;
+    let run = schedules::get_run(&state.db, &trigger, &run_id).await?;
+    Ok(Json(run_response(run)))
 }
 
 pub async fn run_now(

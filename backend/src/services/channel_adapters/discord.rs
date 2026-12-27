@@ -457,6 +457,15 @@ impl PlatformAdapter for DiscordAdapter {
         }
     }
 
+    fn inbound_identity<'a>(
+        &self,
+        event: &'a str,
+        _activity: Option<&str>,
+    ) -> Option<(&'static str, &'a str)> {
+        crate::services::discord_gateway::valid_message_id(event)
+            .then_some(("discord-inbound", event))
+    }
+
     fn platform_id(&self) -> &str {
         "discord"
     }
@@ -527,7 +536,7 @@ impl PlatformAdapter for DiscordAdapter {
             .and_then(|value| value.get("type")?.as_u64())
             .is_some_and(|kind| kind == 2 || kind == 4);
         if is_interaction {
-            WebhookPolicy::Immediate(Some(serde_json::json!({"type": 5})))
+            WebhookPolicy::Deferred(serde_json::json!({"type": 5}))
         } else {
             WebhookPolicy::Inline
         }

@@ -428,6 +428,11 @@ pub(crate) async fn apply_prepared_update(
     owner: &str,
     prepared: PreparedScheduleUpdate,
 ) -> AppResult<Value> {
+    if prepared.current.schedule_state.transfer_setup.is_some() {
+        return Err(AppError::Forbidden(
+            "Review the transferred automation in Automations first.".into(),
+        ));
+    }
     let id = prepared.current.id.clone();
     let status = prepared.status;
     let updated = trigger_service::update(

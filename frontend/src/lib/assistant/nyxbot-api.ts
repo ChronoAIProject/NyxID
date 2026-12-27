@@ -123,11 +123,11 @@ export const nyxBotApi = {
     return publicModelListSchema.parse(await assistantJson(`${ROOT}/platform-models?${query}`));
   },
   /** Select the model for one thread; its context restarts on the new model. */
-  async changeModel(conversationId: string, model: string) {
+  async changeModel(conversationId: string, model: string, reasoningEffort?: string | null) {
     return nyxAgentConversationSchema.parse(
       await assistantJson(`${ROOT}/conversations/${encodeURIComponent(conversationId)}/model`, {
         method: "PATCH",
-        body: { model },
+        body: { model, reasoning_effort: reasoningEffort },
       }),
     );
   },

@@ -329,7 +329,12 @@ export function PoolEditor({
                       {values.failover ? (
                         <PolicyEditor
                           policy={values.failover as FailoverPolicy}
-                          onChange={(v) => form.setValue("failover", v)}
+                          onChange={(v) => {
+                            // The editor writes one object. Its nested fields are
+                            // unregistered, so validate the full schema for their errors.
+                            form.setValue("failover", v, { shouldValidate: false });
+                            void form.trigger();
+                          }}
                         />
                       ) : (
                         <p className="text-14 text-muted-foreground">{translateUi("Up to 3 attempts, 60 seconds per attempt, and 120 seconds overall. Failed connections rest for 5–300 seconds. Replaying a possibly accepted POST is off.")}</p>

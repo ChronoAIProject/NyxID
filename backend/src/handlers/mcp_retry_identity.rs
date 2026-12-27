@@ -40,6 +40,25 @@ fn business_call(params: &Value) -> Option<Value> {
     Some(call)
 }
 
+pub(crate) fn workspace_call(params: &Value) -> Option<(String, Option<String>, Value)> {
+    let mut call = business_call(params).unwrap_or_else(|| params.clone());
+    let card = call["arguments"]
+        .as_object_mut()
+        .and_then(|args| args.remove("acknowledgement_id"))
+        .and_then(|id| id.as_str().map(str::to_owned));
+    // A machine or service policy can require a card even on a read.
+    // Only discovery, which cannot open a card, skips the worker check.
+    if call["name"] == "nyx__search_tools" {
+        return None;
+    }
+    call.as_object_mut()?.remove("result_query");
+    Some((
+        crate::services::assistant_continuation::canonical_digest(&call),
+        card,
+        call,
+    ))
+}
+
 pub(super) fn digest(params: &Value) -> String {
     let mut call = business_call(params).unwrap_or_else(|| params.clone());
     let field = match call["name"].as_str() {
@@ -90,6 +109,32 @@ pub(super) fn legacy_writer_digest(params: &Value) -> String {
     super::legacy_chat_retry_digest(params)
 }
 
+/// Only a resolved native call has a known class before catalog lookup.
+/// Never use the wrapper's own class or the displayed activity label.
+pub(super) fn workspace_read(params: &Value) -> bool {
+    use crate::services::assistant_continuation;
+    let Some(name) = business_name(params) else {
+        return false;
+    };
+    if params["name"] == "nyx__call_tool"
+        && !assistant_continuation::wrapped_native_activity_names().contains(name)
+    {
+        return false;
+    }
+    native_read(name, params)
+}
+
+fn native_read(name: &str, params: &Value) -> bool {
+    use crate::services::assistant_acknowledgement_service as acks;
+    let read =
+        |args: &Value| acks::known_action_class(name, args) == Some(acks::OwnerActionClass::Read);
+    if params["name"] == "nyx__call_tool" {
+        decode_arguments(&params["arguments"]).is_ok_and(|args| read(&args))
+    } else {
+        read(&params["arguments"])
+    }
+}
+
 /// Historical generic labels cannot distinguish native writes either. Only
 /// established native reads avoid that ambiguity gate; provider calls retain
 /// their canonical name regardless of slug prefix or guessed HTTP semantics.
@@ -98,19 +143,7 @@ pub(super) fn review_tool(params: &Value) -> Option<&str> {
         return Some(name);
     }
     let name = business_name(params)?;
-    let decoded;
-    let args = if params["name"] == "nyx__call_tool" {
-        decoded = match decode_arguments(&params["arguments"]) {
-            Ok(args) => args,
-            Err(_) => return Some(name),
-        };
-        &decoded
-    } else {
-        &params["arguments"]
-    };
-    (crate::services::assistant_acknowledgement_service::known_action_class(name, args)
-        != Some(crate::services::assistant_acknowledgement_service::OwnerActionClass::Read))
-    .then_some(name)
+    (!native_read(name, params)).then_some(name)
 }
 
 /// Can the legacy hash prove the decoded business identity? Its parser replaces
@@ -290,6 +323,33 @@ mod tests {
     }
 
     #[test]
+    fn workspace_read_uses_the_actual_native_target_and_arguments() {
+        let wrap = |name: &str, args: &str| {
+            json!({"name":"nyx__call_tool", "arguments":{
+            "tool_name":name,"arguments_json":args}})
+        };
+        assert!(workspace_read(&json!({"name":"nyx__search_tools"})));
+        assert!(workspace_read(&wrap(
+            "nyxid__settings_link",
+            r#"{"area":"agent_details"}"#
+        )));
+        assert!(!workspace_read(&wrap(
+            "nyxid__settings_link",
+            r#"{"area":"triggers","instruction":"test"}"#
+        )));
+        assert!(!workspace_read(&wrap("nyxid__settings_link", "{")));
+        for target in [
+            "nyx__call_tool",
+            "nyx__search_tools",
+            "service__get",
+            "nyxid__unknown",
+        ] {
+            assert!(!workspace_read(&wrap(target, "{}")), "{target}");
+        }
+        assert!(!workspace_read(&json!({"name":"nyx__call_tool"})));
+    }
+
+    #[test]
     fn retry_historical_review_exceptions_require_closed_reads() {
         for name in [
             "nyxid__run_schedule_now",
@@ -345,6 +405,17 @@ mod tests {
             assert_ne!(digest(&direct), digest(&changed), "{field}");
         }
         // Old digest parsed this real provider field; v2 must preserve its type.
+        let mut approved = direct.clone();
+        approved["arguments"]["acknowledgement_id"] = json!("decision");
+        assert_eq!(
+            workspace_call(&approved).unwrap().0,
+            workspace_call(&encoded).unwrap().0
+        );
+        assert_eq!(
+            workspace_call(&approved).unwrap().1.as_deref(),
+            Some("decision")
+        );
+        assert!(workspace_call(&json!({"name":"nyx__search_tools"})).is_none());
         let mut typed = direct.clone();
         typed["arguments"]["arguments_json"] = json!({"provider":1});
         assert_eq!(

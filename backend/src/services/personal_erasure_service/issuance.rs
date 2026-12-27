@@ -1049,11 +1049,23 @@ mod lifecycle_tests {
 pub(super) async fn expose_uncertain(db: &Database) -> AppResult<()> {
     use futures::TryStreamExt;
     let db = super::super::transaction_service::durable_database(db);
-    let ids:Vec<Document>=db.collection::<Document>(EFFECTS).find(doc! {"kind":"oauth_issuance","status":{"$in":["in_flight","received"]},"$expr":uncertain_age_predicate()}).projection(doc! {"_id":1,"user_id":1,"status":1,"updated_at":1}).sort(doc! {"updated_at":1,"_id":1}).limit(32).await?.try_collect().await?;
+    let ids: Vec<Document> = db
+        .collection::<Document>(EFFECTS)
+        .find(uncertain_filter())
+        .projection(doc! {"_id":1,"user_id":1,"status":1,"updated_at":1})
+        .sort(doc! {"updated_at":1,"_id":1})
+        .limit(32)
+        .await?
+        .try_collect()
+        .await?;
     for row in ids {
         classify_uncertain_snapshot(&db, &row).await?;
     }
     Ok(())
+}
+
+pub(super) fn uncertain_filter() -> Document {
+    doc! {"kind":"oauth_issuance","status":{"$in":["in_flight","received"]},"$expr":uncertain_age_predicate()}
 }
 
 fn uncertain_age_predicate() -> Document {

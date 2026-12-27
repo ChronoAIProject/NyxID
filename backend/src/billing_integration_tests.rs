@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::extract::ws::WebSocketUpgrade;
@@ -213,6 +214,9 @@ const COVERAGE_CASES: &[CoverageCase] = &[
 
 #[derive(Default)]
 pub(crate) struct FakeLago {
+    offline_until: Option<std::time::Instant>,
+    entitlement_reads_left: Option<AtomicUsize>,
+    other_plan: bool,
     profile_safe: Option<bool>,
     pdf_test_url: Option<Option<String>>,
     pdf_test_detail_failure: bool,
@@ -240,6 +244,24 @@ pub(crate) struct FakeLago {
 }
 
 impl FakeLago {
+    pub(crate) fn other_plan() -> Self {
+        Self {
+            other_plan: true,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn silent_after_one_read() -> Self {
+        Self {
+            entitlement_reads_left: Some(AtomicUsize::new(1)),
+            ..Default::default()
+        }
+    }
+    pub(crate) fn offline_for(duration: std::time::Duration) -> Self {
+        Self {
+            offline_until: Some(std::time::Instant::now() + duration),
+            ..Default::default()
+        }
+    }
     pub(crate) fn with_wallet_balance(balance: crate::models::credits::Credits) -> Self {
         Self {
             wallet_balance: Some(balance),
@@ -488,8 +510,28 @@ impl LagoApi for FakeLago {
     }
 
     async fn entitlements(&self, _subscription_id: &str) -> AppResult<Vec<Entitlement>> {
+        if self
+            .entitlement_reads_left
+            .as_ref()
+            .is_some_and(|n| n.swap(0, std::sync::atomic::Ordering::SeqCst) == 0)
+        {
+            return std::future::pending().await;
+        }
+        if self
+            .offline_until
+            .is_some_and(|until| until > std::time::Instant::now())
+        {
+            return Err(crate::errors::AppError::BillingProviderUnavailable(
+                "offline".into(),
+            ));
+        }
         Ok(vec![Entitlement {
-            code: "*".to_string(),
+            code: if self.other_plan {
+                "different-service"
+            } else {
+                "*"
+            }
+            .to_string(),
             raw: serde_json::json!({}),
         }])
     }
@@ -2186,7 +2228,10 @@ async fn start_billing_downstream() -> (String, tokio::task::JoinHandle<()>) {
             let body: serde_json::Value =
                 serde_json::from_slice(&to_bytes(request.into_body(), 100_000).await.unwrap())
                     .unwrap();
-            assert_eq!(body["input"], "billing route boundary");
+            crate::services::assistant_everyday::assert_guided_input(
+                &body,
+                "billing route boundary",
+            );
             let event = serde_json::json!({"type":"response.completed","sequence_number":0,"response":{
                 "id":"resp_11111111111111111111111111111111_22222222222222222222222222222222",
                 "conversation":{"id":"conv_11111111111111111111111111111111"},"status":"completed",

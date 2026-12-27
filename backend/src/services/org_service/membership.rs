@@ -1,4 +1,5 @@
 use super::{ORG_MEMBERSHIPS, USERS, get_org_user_with_session, is_duplicate_key_error};
+use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use crate::{
     errors::{AppError, AppResult},
     models::{
@@ -122,6 +123,13 @@ pub(crate) async fn create_in_session(
                 "Membership changed; retry the invitation".into(),
             ));
         }
+        crate::services::ownership_transfer_service::takeover::rejoined(
+            db,
+            transaction,
+            org_user_id,
+            member_user_id,
+        )
+        .await?;
         execution_permission_enrollment::lifecycle::apply(
             db,
             member_user_id,
@@ -390,6 +398,17 @@ async fn update_membership_in_session(
         &mut *transaction,
     )
     .await?;
+    if updated.role != current.role {
+        identity::emit(
+            db,
+            transaction,
+            IdentityEvent::RoleChanged {
+                organization_id: &updated.org_user_id,
+                user_id: &updated.member_user_id,
+            },
+        )
+        .await?;
+    }
     super::audit::member(db, actor, "org_member_updated", &updated, transaction).await?;
     Ok(updated)
 }
@@ -495,6 +514,15 @@ async fn revoke_membership_in_session(
             role: None,
         },
         &mut *transaction,
+    )
+    .await?;
+    identity::emit(
+        db,
+        transaction,
+        IdentityEvent::MemberRemoved {
+            organization_id: org_user_id,
+            user_id: member_user_id,
+        },
     )
     .await?;
     super::audit::member(db, actor, "org_member_revoked", &current, transaction).await?;

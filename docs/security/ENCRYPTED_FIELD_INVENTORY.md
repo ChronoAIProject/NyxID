@@ -16,7 +16,7 @@ must retain their established dimensions during rewrap.
 
 ## Registered fields
 
-The registry has 52 entries for 50 collections, with 52 implemented adapters
+The registry has 57 entries for 55 collections, with 57 implemented adapters
 and 0 Pending entries. Each row lists the exact BSON paths for one adapter.
 A collection may use separate adapters for different fields.
 
@@ -54,7 +54,7 @@ A collection may use separate adapters for different fields.
 | `nyxbot_events` | `delivery.target_ciphertext`, `event_context_ciphertext`, `guest_setup_payload`, `response_reply.ciphertext`, `channel_guest_setup_payload` | [Event storage](../../backend/src/services/nyxbot_event_record.rs) | Implemented |
 | `mobile_social_deliveries` | `ciphertext` | [Mobile sign-in delivery](../../backend/src/services/mobile_social_service/record.rs) | Implemented |
 | `oauth_broker_bindings` | `refresh_token_encrypted` | [oauth_broker_record_service.rs](../../backend/src/services/oauth_broker_record_service.rs) | Implemented |
-| `oauth_clients` | `revocation_webhook_secret_encrypted`, `connection_webhook_secret_encrypted` | [OAuth client webhooks](../../backend/src/services/oauth_client_webhook_record.rs) | Implemented |
+| `oauth_clients` | `revocation_webhook_secret_encrypted`, `connection_webhook_secret_encrypted`, `identity_event_secret_encrypted` | [OAuth client webhooks](../../backend/src/services/oauth_client_webhook_record.rs) | Implemented |
 | `oracle_login_profiles` | `encrypted_envelope` | [oracle_login_record_service.rs](../../backend/src/services/oracle_login_record_service.rs) | Implemented |
 | `oracle_login_snapshots` | `encrypted_envelope` | [oracle_login_record_service.rs](../../backend/src/services/oracle_login_record_service.rs) | Implemented |
 | `platform_entry_gateway_transports` | `request_ciphertext` | [platform_entry_gateway_service.rs](../../backend/src/services/platform_entry_gateway_service.rs) | Implemented |
@@ -74,6 +74,40 @@ A collection may use separate adapters for different fields.
 | `channel_meta_oauth_sessions` | `assets_encrypted` | [Meta OAuth consent assets](../../backend/src/services/channel_meta_service/asset_record.rs) | Implemented |
 | `channel_messages` | `thread_id` | [Discord guest reply handle](../../backend/src/services/channel_guest_access/relay.rs) | Implemented |
 | `gemini_call_signatures` | `signature_encrypted` | [Gemini function-call storage](../../backend/src/services/platform_model_execution/signatures.rs) | Implemented |
+| `guild_runs` | `sealed`, `pending_arguments` | [Workspace assignments](../chat/14-guild.md#worker-leases-and-input) | Implemented |
+| `guild_links` | `sealed` | [Workspace requests](../chat/14-guild.md#work-and-return-routing) | Implemented |
+| `workspace_proposals` | `sealed` | [Workspace proposals](../chat/14-guild.md#workspace-setup-in-chat) | Implemented |
+| `guild_answers` | `sealed` | [Workspace answers](../chat/14-guild.md#answering-workspace-asks) | Implemented |
+| `guild_reviews` | `sealed` | [Organization workspace actions](../chat/14-guild.md#organization-ownership) | Implemented |
+
+The workspace worker binds each envelope to the row, owner (the organization ID for an organization agent), share generation and briefing, finish or answer purpose. The worker clears it on consumption or termination.
+
+The shared `guild_events` [receipts](../chat/14-guild.md#signed-event-receipts)
+have no encrypted fields. They retain no webhook bodies, signatures, signing
+keys, actor IDs, raw creator references or message content. Routing may
+include a bounded pass reason and digests of the opaque creator reference and recipient. Personal
+`guild_shares` stores identifiers, consent (including the public workspace description), sync state (including a disclosure
+digest) and timestamps only.
+It contains no encrypted fields or service account credentials.
+
+[Combined handovers](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers) stage
+the same credential, channel, specialist and automation writes within one
+transaction. Drafts, offers, slot maps and checklists contain no encrypted
+fields or credential copies.
+Reconnect snapshots hold policy metadata. The link binding contains only
+IDs including the reserved service, slot, consent digest and epoch. The local
+return invitation is an ID. The hosted token uses the existing
+hash field. Neither the receipt nor trigger setup stores credential material.
+An installed grant references the destination credential in its existing context.
+The [administrative handover](../ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+departure record and delivery queue contain no encrypted fields. Eligible
+app and bot moves reuse the same owner-bound credential writes as ordinary
+transfers. Personal OAuth user tokens stay in their original context,
+including X connection keys and embedded Instagram account grants.
+
+[Automation transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#automations) creates
+fresh verification material under the destination trigger context and
+copies no delivery secret.
 
 For `channel_messages.thread_id`, the walk selects sealed Discord guest reply
 handles with the `guest-interaction.v3:` prefix. The relay adapter authenticates
@@ -83,7 +117,7 @@ OAuth client webhook signing keys use the registration ID, the persisted creator
 and a separate field path for each webhook. System, dynamic and ownerless
 registrations have distinct scopes. Compatible writers preserve legacy binary
 storage. Contextual writers set the replaced field’s version atomically, and
-disabling the connection webhook clears its material and marker. The migration
+disabling a connection or identity webhook clears its material and marker. The migration
 compares the exact observed client document before replacing stored material.
 
 Channel bot writers bind each local credential to its bot ID, owner and field when
@@ -220,6 +254,10 @@ The dedicated connector store owns `oauth_states.pending_callback.encrypted_code
 - Fields bound to an owner must authenticate and re-encrypt for the new owner
   in the same fenced transfer transaction. Oracle pool transfer must preserve the
   established pool-bound outer envelope contract.
+- [Connection transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#connections) authenticates
+  the source `user_api_keys.credential_encrypted` and writes v3 under the fresh
+  key UUID, destination owner and same field. Other secret fields and custom
+  headers block transfer. No ciphertext enters a proposal, receipt or audit.
 - Oracle profile and snapshot adapters authenticate and rewrap only the outer
   server envelope, preserving their established pool/profile/generation/revision
   or pool/snapshot/version AAD. Inner browser payloads remain recipient-sealed.

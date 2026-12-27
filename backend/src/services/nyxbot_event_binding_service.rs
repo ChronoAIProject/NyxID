@@ -12,7 +12,7 @@ use mongodb::{
     bson::{self, doc},
     options::IndexOptions,
 };
-use rand::RngCore;
+use rand::Rng;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -210,7 +210,7 @@ pub(crate) async fn create(
     let provider_key = Zeroizing::new(provider.full_key);
     let producer_secret = Zeroizing::new({
         let mut bytes = Zeroizing::new([0u8; 32]);
-        let mut rng = rand::rngs::OsRng;
+        let mut rng = crate::crypto::os_rng();
         rng.fill_bytes(bytes.as_mut());
         STANDARD.encode(bytes.as_slice())
     });

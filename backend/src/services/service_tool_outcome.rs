@@ -46,6 +46,41 @@ impl ServiceToolStage {
     }
 }
 
+/// Complete service and proxy responses use the same refusal rule.
+pub(super) fn workspace_response_settled(ok: bool, status: u16) -> bool {
+    match status {
+        200..=299 => ok,
+        400..=407 | 409..=499 => true,
+        _ => false,
+    }
+}
+
+/// Only changes need a known outcome. A downstream refusal requires the
+/// complete response. A status received before a lost body is insufficient.
+pub(super) fn workspace_action_settled(ok: bool, outcome: Option<&ServiceToolOutcome>) -> bool {
+    use ServiceToolStage::*;
+    let Some(outcome) = outcome else {
+        // Native tools and completed proxy streams can have no service metadata.
+        return ok;
+    };
+    let stage = outcome.stage.as_str();
+    if stage == Downstream.as_str() {
+        return outcome
+            .downstream_status
+            .is_some_and(|status| workspace_response_settled(ok, status));
+    }
+    // ResponseBody, TransportUnknown, TurnStopped and unfamiliar stages
+    // cannot establish that the call was never sent.
+    [
+        PolicyRefusal,
+        InvalidRequest,
+        ConnectionUnavailable,
+        TransportUnreachable,
+    ]
+    .iter()
+    .any(|s| s.as_str() == stage)
+}
+
 /// Sanitize a published operation name (`endpoint.name` or `"request"`).
 /// Credential-shaped names and control characters are omitted; long names are
 /// capped to `MAX_ACTIVITY_LABEL_CHARS`.

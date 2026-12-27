@@ -6,6 +6,7 @@
 //! Every thread is an ordinary conversation, so a server-started turn is the
 //! same detached turn a browser starts, run with the owner's identity and
 //! billed to the owner.
+use crate::services::job_health::mongo::DbJob;
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -95,6 +96,10 @@ pub(crate) enum Pool<'a> {
         owner: &'a str,
         limit: u32,
     },
+    /// Finish an already admitted workspace run even with a full team pool.
+    WorkspaceSynthesis {
+        run: &'a str,
+    },
     /// Channel turns for one owner.
     Channel {
         owner: &'a str,
@@ -124,6 +129,12 @@ pub(crate) async fn acquire(
             state
                 .direct_chat_limiter
                 .try_acquire_pool("assistant_team", owner, limit)
+                .await
+        }
+        Pool::WorkspaceSynthesis { run } => {
+            state
+                .direct_chat_limiter
+                .try_acquire_pool("workspace_synthesis", run, 1)
                 .await
         }
         Pool::ChannelGuest { owner } => {
@@ -192,6 +203,7 @@ pub(crate) async fn team_pool_limit(state: &AppState, owner: &str) -> u32 {
 
 pub(crate) fn event_turn(conversation_id: &str) -> TurnStart {
     TurnStart {
+        guild: None,
         title_language: None,
         automation_work: None,
         automation_parent: None,
@@ -1243,6 +1255,7 @@ pub(crate) async fn assign(
         state,
         owner,
         TurnStart {
+            guild: None,
             title_language: None,
             automation_work: None,
             automation_parent: execution_parent
@@ -1415,11 +1428,14 @@ async fn channel_connect_preview(
     ))
 }
 
-/// The owner-facing description of a native team tool call for its action
-/// card: what it does and the identifiers it names, bounded and free of
-/// message text, instructions or other model-written prose.
-fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String {
-    let what = match name {
+/// Fixed titles are also safe for the Approvals list, which has no arguments.
+pub(super) fn action_title(name: &str, decision: Option<&str>) -> &'static str {
+    match name {
+        "guild_create_work" => "Start workspace work",
+        "guild_list_contacts" => "List workspace contacts",
+        "guild_send_message" => "Send a workspace message",
+        "guild_ask_agent" => "Ask a workspace agent",
+        "guild_ask_coordinator" => "Ask the workspace coordinator",
         "spawn_subagent" => "Create a specialist",
         "grant_subagent" => "Grant a specialist more access",
         "revoke_subagent" => "Remove access from a specialist",
@@ -1427,9 +1443,10 @@ fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String
         "update_subagent" => "Change an agent's profile",
         "message_subagent" => "Give a specialist work",
         "set_guest_access" => "Change what guests may do with a specialist's services",
-        "decide_permission" if text_arg(args, "decision") == "allow" => {
+        "decide_permission" if decision == Some("allow") => {
             "Approve a specialist's permission request"
         }
+        "decide_permission" if decision.is_none() => "Review a specialist's permission request",
         "decide_permission" => "Deny a specialist's permission request",
         "create_schedule" => "Create a scheduled automation",
         "update_schedule" => "Change a scheduled automation",
@@ -1462,7 +1479,14 @@ fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String
             "Create a NyxID settings link"
         }
         _ => "Run a NyxBot action",
-    };
+    }
+}
+
+/// The owner-facing description of a native team tool call for its action
+/// card: what it does and the identifiers it names, bounded and free of
+/// message text, instructions or other model-written prose.
+fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String {
+    let what = action_title(name, Some(text_arg(args, "decision")));
     let mut details = Vec::new();
     for field in [
         "subagent",
@@ -1680,7 +1704,7 @@ async fn execute_authorized_tool_impl(
         // Outline arguments are valid only where discovery advertised them:
         // owner chats with `assistant:skill-runs` on. Ordinary calls skip the
         // flag lookup, and a failed lookup validates as with the flag off.
-        if crate::services::skill_outline::uses_outline_arguments(name, args)
+        let validation = if crate::services::skill_outline::uses_outline_arguments(name, args)
             && !chat.guest
             && Box::pin(crate::services::skill_outline::enabled(
                 &state.db,
@@ -1691,9 +1715,17 @@ async fn execute_authorized_tool_impl(
         {
             let mut schema = assistant_team_tools::schema(name);
             crate::services::skill_outline::extend_schema(name, &mut schema);
-            assistant_team_tools::validate_against(name, args, &schema)?;
+            assistant_team_tools::validate_against(name, args, &schema)
         } else {
-            assistant_team_tools::validate(name, args)?;
+            assistant_team_tools::validate(name, args)
+        };
+        if let Err(error) = validation {
+            use crate::services::assistant_workspaces::setup;
+            let _ = engine::workspace_no_change(&state.db, chat).await;
+            if setup::TOOLS.contains(&name) {
+                return Ok((setup::invalid_shape(name, args), true));
+            }
+            return Err(error);
         }
         let recovery = if name == "remember" && args.get("recovery").is_some() {
             let Some(part) = memory_recovery::part(args) else {
@@ -1794,10 +1826,19 @@ async fn execute_authorized_tool_impl(
         } else {
             None
         };
-        let describe = || action_summary(name, args, model_label.as_deref());
+        use crate::services::guild::requester::goals;
+        let goal = if goals::TOOLS.contains(&name) {
+            Some(Box::pin(goals::prepare(state,chat,name,args)).await?)
+        } else { None };
+        let workspace_summary = goal.as_ref().and_then(|p|p.summary.clone());
+        let workspace_target = goal.as_ref().and_then(|g|g.label.clone());
+        let describe = || workspace_summary.clone().unwrap_or_else(||action_summary(name, args, model_label.as_deref()));
         let mut auto_allowed = None;
         let mut delegation_approved = false;
         let mut approved_memory = false;
+        let mut approved_message = false;
+        let held_message = name == goals::SEND
+            && matches!(&chat.guild, Some(crate::services::guild::Authority::Worker(_)));
         let sharing_preview = if name == "set_agent_sharing" {
             let target =
                 team::specialist(&state.db, &chat.user_id, text_arg(args, "agent")).await?;
@@ -1864,7 +1905,7 @@ async fn execute_authorized_tool_impl(
                 | "request_agent_skills"
                 | "record_group_task_receipt"
                 | "propose_group_task"
-        ) {
+        ) && !held_message && !crate::services::assistant_workspaces::setup::TOOLS.contains(&name) {
             let class = acks::classify_owner_action(tool_name, args);
             let facts = if group_delegation || sharing_preview
                 .as_ref()
@@ -1874,7 +1915,9 @@ async fn execute_authorized_tool_impl(
             } else {
                 acks::ActionFacts::of(class)
             };
-            let gate = acks::confirmation_needed(&state.db, chat, facts, false).await?;
+            let gate = if chat.workspace_report() && goal.is_some(){
+                acks::workspace_confirmation(&state.db,chat,facts,tool_name).await?
+            }else{acks::confirmation_needed(&state.db, chat, facts, false).await?};
             auto_allowed = gate.auto_allowed();
             let mut summary = sharing_preview
                 .as_ref()
@@ -1889,6 +1932,11 @@ async fn execute_authorized_tool_impl(
                 Some(facts)
             } else { None };
             if let Some(need) = gate.ask() {
+                let mut workspace_label = workspace_target.clone();
+                if name == goals::SEND && args.get("acknowledgement_id").is_none() {
+                    let prepared = goal.as_ref().ok_or(AppError::AssistantTurnRequired)?;
+                    (summary,workspace_label) = Box::pin(prepared.message_preview(&state.db,args)).await?;
+                }
                 if let Some(part) = &recovery
                     && args.get("acknowledgement_id").is_none()
                     && !Box::pin(memory_recovery::eligible(state, chat, args, part)).await
@@ -1921,6 +1969,8 @@ async fn execute_authorized_tool_impl(
                             prepared.review.clone(),
                         ))
                         .await?
+                    } else if let Some(label) = workspace_label {
+                        Box::pin(acks::confirm_workspace_action(&state.db, chat, tool_name, args, &need, &summary,label)).await?
                     } else {
                         acks::confirm_action(&state.db, chat, tool_name, args, &need, &summary)
                             .await?
@@ -1935,10 +1985,19 @@ async fn execute_authorized_tool_impl(
                         return Ok((refusal, true));
                     }
                 }
+                approved_message = name == goals::SEND && args["acknowledgement_id"].is_string();
                 if recovery.is_some() {
                     // Reaching here consumed the exact action confirmation.
                     approved_memory = args["acknowledgement_id"].is_string();
                 }
+            } else if goal.is_some() && goals::writes(name) && !matches!(&chat.guild, Some(crate::services::guild::Authority::Worker(_)))
+                && let Some(id) = args["acknowledgement_id"].as_str() {
+                // A more permissive mode cannot make an explicit changed or
+                // spent confirmation valid across the turn boundary.
+                if !Box::pin(acks::consume_action(&state.db, chat, id, tool_name, args)).await? {
+                    return Ok((json!({"error":"acknowledgement_invalid","message":"No usable confirmation exists for this exact workspace action."}), true));
+                }
+                approved_message = name == goals::SEND;
             } else if recovery.is_some()
                 && let Some(id) = args["acknowledgement_id"].as_str()
             {
@@ -1950,7 +2009,13 @@ async fn execute_authorized_tool_impl(
             }
         }
         let features = engine::require_enabled_features(&state.db, &chat.user_id).await?;
-        let mut outcome = if let Some(part) = recovery {
+        let mut outcome = if let Some(prepared)=goal {
+            let (mut data, error) = Box::pin(prepared.execute(state,chat,name,args,approved_message)).await?;
+            if name == "guild_list_workspaces" && !error && data["communication"].is_string() {
+                data["communication"] = json!("For messages about current work use nyxid__guild_list_contacts then nyxid__guild_send_message. Never share private chats, notes or credentials.");
+            }
+            (data, error)
+        } else if let Some(part) = recovery {
             Box::pin(memory_recovery::run(
                 state, chat, args, part, approved_memory,
                 || async {
@@ -1990,15 +2055,12 @@ async fn execute_authorized_tool_impl(
             && !settings_noop
             && let Some(auto) = auto_allowed
         {
-            acks::record_auto_allowed(
-                &state.db,
-                chat,
-                tool_name,
-                args,
-                &auto,
-                &channel_preview.as_ref().map(|p| format!("{}\n{}", describe(), p.summary())).unwrap_or_else(describe),
-            )
-            .await;
+            let summary=channel_preview.as_ref().map(|p| format!("{}\n{}", describe(), p.summary())).unwrap_or_else(describe);
+            if let Some(label)=workspace_target {
+                Box::pin(acks::record_workspace_action(&state.db,chat,tool_name,args,&auto,&summary,label)).await;
+            } else {
+                acks::record_auto_allowed(&state.db,chat,tool_name,args,&auto,&summary).await;
+            }
         }
         Ok(outcome)
     }
@@ -2011,7 +2073,12 @@ async fn execute_authorized_tool_impl(
             } else {
                 crate::services::assistant_account_tools::error_result_for
             };
-            let tool = project_error(error, Some(chat), &state.config.frontend_url);
+            let mut tool = project_error(error, Some(chat), &state.config.frontend_url);
+            if name == "list_notifications" && tool.value["error"] == "not_found" {
+                tool.value["message"] = json!(
+                    "Notifications are unavailable in this chat. Say so and stop. A settings link cannot retrieve them."
+                );
+            }
             (tool.value, true)
         }
     };
@@ -2069,6 +2136,9 @@ fn dispatch<'a>(
     delegation_approved: bool,
 ) -> futures::future::BoxFuture<'a, AppResult<(Value, bool)>> {
     match name {
+        name if crate::services::assistant_workspaces::setup::TOOLS.contains(&name) => Box::pin(
+            crate::services::assistant_workspaces::setup::tool(state, chat, name, args),
+        ),
         "propose_group_task" => Box::pin(async move {
             let input = serde_json::from_value(args.clone())
                 .map_err(|_| AppError::ValidationError("Invalid group task proposal".into()))?;
@@ -3021,6 +3091,13 @@ async fn dispatch_agent_settings(
                 &agent.id,
                 offering,
                 team::AgentPatch {
+                    reasoning: Box::pin(super::assistant_nyxagent::reasoning_patch(
+                        state,
+                        &owner_auth(&chat.user_id)?,
+                        args["model"].as_str(),
+                        None,
+                    ))
+                    .await,
                     name: args["name"].as_str(),
                     description: args["description"].as_str(),
                     style: team::AgentStyle {
@@ -3636,6 +3713,7 @@ async fn dispatch_settings(
             }
         }
         "settings_link" => {
+            const NOTE: &str = "This link makes no change. Use the relevant tool for supported requests. Share the link only if requested or for the exact step the person must finish, such as sign-in or secret entry. Never accept secrets in chat.";
             let area = text_arg(args, "area");
             if area == "agent_details" || args.get("section").is_some() {
                 let section = args.get("section").and_then(Value::as_str);
@@ -3659,10 +3737,7 @@ async fn dispatch_settings(
                             tab: section.unwrap_or("overview"),
                         }
                         .url(&state.config.frontend_url);
-                        return Ok((
-                            json!({"area": area, "url": path, "note": "Open this agent details page in NyxID; changes remain owner actions."}),
-                            false,
-                        ));
+                        return Ok((json!({"area": area, "url": path, "note": NOTE}), false));
                     }
                     "nyxbot_settings" => {
                         crate::services::assistant_links::AssistantPage::NyxBotSettings { section }
@@ -3678,11 +3753,11 @@ async fn dispatch_settings(
                     },
                 };
                 return Ok((
-                    json!({"area": area, "url": page.url(&state.config.frontend_url), "note": "Open this settings page in NyxID; sign-in-only changes happen on the page."}),
+                    json!({"area": area, "url": page.url(&state.config.frontend_url), "note": NOTE}),
                     false,
                 ));
             }
-            if matches!(area, "triggers" | "automations") && args.get("instruction").is_some() {
+            if assistant_team_tools::webhook_prefill(args) {
                 let agent = target_agent(state, owner, args["agent"].as_str()).await?;
                 return Ok((
                     super::nyxbot::trigger_setup_link(
@@ -3752,8 +3827,7 @@ async fn dispatch_settings(
                 json!({"url": format!("{}{path}",
                     state.config.frontend_url.trim_end_matches('/')),
                     "area": area,
-                    "note": "Give the user this link; secrets and sign-in-only changes happen \
-                        on that page, never in chat."}),
+                    "note": NOTE}),
                 false,
             )
         }
@@ -4742,6 +4816,8 @@ impl From<AvatarRequest> for crate::models::assistant_avatar::Avatar {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateAgentRequest {
+    #[serde(default, deserialize_with = "present")]
+    reasoning_effort: Option<Option<String>>,
     /// An object sets the avatar, `null` clears it, omitted leaves it.
     #[serde(default, deserialize_with = "present")]
     avatar: Option<Option<AvatarRequest>>,
@@ -4767,7 +4843,7 @@ pub struct UpdateAgentRequest {
 }
 
 /// Distinguish an absent field (`None`) from an explicit `null` (`Some(None)`).
-fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(super) fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -4786,6 +4862,7 @@ pub async fn update_agent(
     let features = engine::require_enabled_features(&state.db, &owner).await?;
     if body.name.is_some()
         || body.model.is_some()
+        || body.reasoning_effort.is_some()
         || body.access_mode_override.is_some()
         || body.channel_checking_notice.is_some()
     {
@@ -4797,11 +4874,19 @@ pub async fn update_agent(
     let avatar = body
         .avatar
         .map(|value| value.map(crate::models::assistant_avatar::Avatar::from));
+    let reasoning = super::assistant_nyxagent::reasoning_patch(
+        &state,
+        &auth,
+        body.model.as_deref(),
+        body.reasoning_effort,
+    )
+    .await;
     let agent = team::patch_agent(
         &state.db,
         &crate::services::audit_service::AuditActor::from_auth_user(&auth),
         &id,
         team::AgentPatch {
+            reasoning,
             name: body.name.as_deref(),
             description: body.description.as_deref(),
             style: team::AgentStyle {
@@ -4821,6 +4906,7 @@ pub async fn update_agent(
     Ok(Json(json!({"id": agent.id, "name": agent.name,
         "description": agent.description, "display_name": agent.display_name,
         "persona": agent.persona, "avatar": crate::services::assistant_avatar_service::view(agent.avatar.as_ref()), "voice_instructions": agent.voice_instructions, "model": crate::services::assistant_model_policy::preference(&agent.model, agent.model_choice.as_deref(), features.iter().any(|k| k == crate::services::assistant_model_policy::FLAG), false),
+        "reasoning_effort": agent.reasoning_effort,
         "access_mode_override": agent.access_mode_override,
         "channel_checking_notice": agent.channel_checking_notice})))
 }
@@ -5216,7 +5302,8 @@ const SWEEP_SECS: u64 = 15;
 // Orphan recovery has its own cadence so a slow channel delivery or guest
 // migration in the maintenance loop cannot starve it.
 fn spawn_orphan_turn_sweep(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::TurnSweep, async move {
         let job = &state.jobs.turn_sweep;
         let mut interval = tokio::time::interval(Duration::from_secs(SWEEP_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5284,7 +5371,8 @@ async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
 // Receipt recovery has its own worker so scan failures and slow retained hooks
 // cannot hold the ordinary orphan scheduler or its post-commit hooks.
 fn spawn_completion_handoff_sweep(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::TurnSweep, async move {
         let mut interval = tokio::time::interval(Duration::from_secs(SWEEP_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -5311,13 +5399,17 @@ pub fn spawn_sweeps(state: AppState) {
     super::assistant_nyxagent::survivor::spawn(state.clone());
     crate::services::assistant_cma_reservation_recovery::spawn_worker(state.clone());
     crate::services::assistant_notification_service::spawn_worker(state.clone());
-    crate::services::nyxbot_gateway_release_service::spawn_worker(state.clone());
+    crate::services::nyxbot_gateway_release_service::spawn_worker(
+        state.clone(),
+        &super::nyxbot::GatewayConnection,
+    );
     super::mcp_transport::async_operations::spawn_sweep(state.clone());
     super::nyxbot::late_delivery::spawn_sweep(state.clone());
     super::nyxbot::execution_delivery::spawn_sweep(state.clone());
     super::assistant_voice::spawn_dispatch(state.clone());
     crate::services::voice::runtime::spawn_recovery(state.clone());
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::AssistantMaintenance, async move {
         let mut guest_defaults = crate::services::org_channel_service::defaults::Sweep::default();
         let mut interval = tokio::time::interval(Duration::from_secs(SWEEP_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5428,21 +5520,30 @@ pub fn spawn_sweeps(state: AppState) {
             if state.shutdown.is_draining() {
                 break;
             }
-            if let Err(error) = super::nyxbot::process_watches(&state).await {
+            if let Err(error) = DbJob::Watches
+                .scope(super::nyxbot::process_watches(&state))
+                .await
+            {
                 tracing::debug!(%error, "NyxBot watch sweep deferred");
             }
             // Linked chat apps whose messages stopped reaching their agent.
             if state.shutdown.is_draining() {
                 break;
             }
-            if let Err(error) = super::nyxbot::check_deliveries(&state).await {
+            if let Err(error) = DbJob::ChannelDelivery
+                .scope(super::nyxbot::check_deliveries(&state))
+                .await
+            {
                 tracing::debug!(%error, "NyxBot delivery sweep deferred");
             }
             // Reconcile personal and org bot transports against their linking person's flags.
             if state.shutdown.is_draining() {
                 break;
             }
-            if let Err(error) = super::nyxbot::switch_to_gateway(&state).await {
+            if let Err(error) = DbJob::TransportSwitch
+                .scope(super::nyxbot::switch_to_gateway(&state))
+                .await
+            {
                 tracing::debug!(%error, "NyxBot gateway switch-over deferred");
             }
             if state.shutdown.is_draining() {
@@ -5462,19 +5563,29 @@ pub fn spawn_sweeps(state: AppState) {
                     wake(&state, &row.user_id, &row.id).await;
                 }
             }
-            super::collaboration_group::sweep(&state).await;
+            DbJob::Collaboration
+                .scope(super::collaboration_group::sweep(&state))
+                .await;
             // Group members addressed while busy (or while the pool was full).
             if state.shutdown.is_draining() {
                 break;
             }
-            if let Ok(rows) =
-                crate::services::assistant_group_service::with_pending(&state.db).await
+            if let Ok(rows) = DbJob::GroupRetry
+                .scope(crate::services::assistant_group_service::with_pending(
+                    &state.db,
+                ))
+                .await
             {
                 for group in rows {
                     let Some(_claim) = state.shutdown.background() else {
                         break;
                     };
-                    super::assistant_group::advance_background(&state, &group.user_id, &group.id)
+                    DbJob::GroupRetry
+                        .scope(super::assistant_group::advance_background(
+                            &state,
+                            &group.user_id,
+                            &group.id,
+                        ))
                         .await;
                 }
             }

@@ -7,6 +7,40 @@ use crate::{
     services::{audit_service::AuditActor, billing::sandbox_settings},
 };
 use futures::TryStreamExt;
+use tokio::sync::Notify;
+
+async fn validation_fixture(name: &str) -> (Fixture, Arc<Notify>) {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+
+    let aborted = Arc::new(Notify::new());
+    let signal = aborted.clone();
+    let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        name,
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Succeeded(command) = event
+                && command.command_name == "abortTransaction"
+            {
+                signal.notify_waiters();
+            }
+        }),
+    )
+    .await;
+    (fixture_with_database(db).await, aborted)
+}
+
+async fn assert_invalid_producer(f: &Fixture, revision: i64, aborted: &Notify) {
+    // Validation returns after writing the service fence. Dropping the session
+    // schedules rollback, so wait for it before the next case writes that row.
+    let rollback = aborted.notified();
+    let result = set_producer(f, Some(&f.producer.id), revision).await;
+    assert!(
+        matches!(result, Err(AppError::ValidationError(_))),
+        "{result:?}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), rollback)
+        .await
+        .expect("producer rejection must release the service fence");
+}
 
 async fn set_producer(
     f: &Fixture,
@@ -88,7 +122,7 @@ async fn producer_settings_are_audited_protected_and_revision_fenced() {
 async fn producer_settings_require_paid_window_scope_or_both_raw_scopes() {
     use crate::services::billing::sandbox_usage;
 
-    let f = fixture("sandbox_settings_scope_options").await;
+    let (f, aborted) = validation_fixture("sandbox_settings_scope_options").await;
     let accounts = f.db.collection::<Document>("service_accounts");
     let cleared = set_producer(&f, None, 1).await.unwrap();
     let raw_scopes = format!(
@@ -111,13 +145,7 @@ async fn producer_settings_require_paid_window_scope_or_both_raw_scopes() {
             )
             .await
             .unwrap();
-        assert!(
-            matches!(
-                set_producer(&f, Some(&f.producer.id), cleared.revision).await,
-                Err(AppError::ValidationError(_))
-            ),
-            "unexpected acceptance for {scopes:?}, {purpose}, active={active}"
-        );
+        assert_invalid_producer(&f, cleared.revision, &aborted).await;
     }
     let mut revision = cleared.revision;
     for scopes in [WRITE_SCOPE, raw_scopes.as_str()] {
@@ -187,7 +215,7 @@ async fn producer_changes_preserve_unreported_windows_and_existing_fences() {
 
 #[tokio::test]
 async fn producer_settings_fail_closed_and_audit_failure_rolls_back() {
-    let f = fixture("sandbox_settings_audit").await;
+    let (f, aborted) = validation_fixture("sandbox_settings_audit").await;
     f.db.collection::<Document>(SETTINGS)
         .delete_many(doc! {})
         .await
@@ -206,10 +234,7 @@ async fn producer_settings_fail_closed_and_audit_failure_rolls_back() {
             .update_one(doc! {"_id":&f.producer.id}, doc! {"$set":update})
             .await
             .unwrap();
-        assert!(matches!(
-            set_producer(&f, Some(&f.producer.id), 0).await,
-            Err(AppError::ValidationError(_))
-        ));
+        assert_invalid_producer(&f, 0, &aborted).await;
         f.db.collection::<Document>("service_accounts")
             .update_one(
                 doc! {"_id":&f.producer.id},

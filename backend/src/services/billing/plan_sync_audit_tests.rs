@@ -215,6 +215,15 @@ async fn amount_drift_is_repaired_once() {
 
 #[tokio::test]
 async fn persistent_mismatch_backs_off_and_has_one_diagnostic() {
+    async fn server_millis(db: &Database) -> i64 {
+        db.run_command(doc! {"hello": 1})
+            .await
+            .unwrap()
+            .get_datetime("localTime")
+            .unwrap()
+            .timestamp_millis()
+    }
+
     let f = Fixture::new("plan_repair_backoff").await;
     let a = published(&f, "a").await;
     audit(&f).await;
@@ -269,19 +278,21 @@ async fn persistent_mismatch_backs_off_and_has_one_diagnostic() {
             .await
             .unwrap();
         expire_plan_lease(&f.db, "standard").await;
-        let now = chrono::Utc::now().timestamp_millis();
+        // The repair write adds the delay to MongoDB's $$NOW. Bracket that
+        // timestamp on the same clock, independently of the audit's duration.
+        let before_write = server_millis(&f.db).await;
         audit(&f).await;
+        let after_write = server_millis(&f.db).await;
         let row = intent(&f, "platform_svc_a").await;
         assert_eq!(row.get_i64("repair_attempts"), Ok(attempt));
-        let delay = row
+        let next = row
             .get_datetime("repair_next_at")
             .unwrap()
-            .timestamp_millis()
-            - now;
+            .timestamp_millis();
         let expected = (300_000_i64 * 2_i64.pow((attempt - 1) as u32)).min(86_400_000);
         assert!(
-            (expected..expected + 5000).contains(&delay),
-            "{attempt}: {delay}"
+            (before_write..=after_write).contains(&(next - expected)),
+            "attempt {attempt}: {next} must be {expected} ms after a write in {before_write}..={after_write}"
         );
         assert_eq!(
             row.get_datetime("repair_failed_at"),

@@ -26,6 +26,7 @@ import { useAgentOwnerMutation } from "./use-agent-owner-mutation";
 
 export const nyxBotQueryKeys = {
   root: (userId: string | undefined) => ["assistant", "nyxagent", userId] as const,
+  actionCards: (userId: string | undefined) => ["assistant", "nyxagent", userId, "action-cards"] as const,
   activity: (userId: string | undefined) =>
     ["assistant", "nyxagent", userId, "agent-activity"] as const,
   /** Prefix of the agent list and every agent detail. */
@@ -52,6 +53,8 @@ export const nyxBotQueryKeys = {
     ["assistant", "nyxagent", userId, "channels"] as const,
   channelChats: (userId: string | undefined, channelAgentId: string) =>
     ["assistant", "nyxagent", userId, "channels", channelAgentId, "chats"] as const,
+  proposals: (userId: string, conversationId: string) =>
+    ["assistant", "nyxagent", userId, "workspace-proposals", conversationId] as const,
   histories: (userId: string | undefined) =>
     ["assistant", "nyxagent", userId, "history"] as const,
   history: (userId: string | undefined, conversationId: string | null | undefined) =>
@@ -84,11 +87,12 @@ export function useNyxBotAgents(enabled = true, options: { readonly refetchOnMou
 }
 
 /** One agent with its memory and threads. */
-export function useNyxBotAgent(agentId: string | undefined, enabled = true) {
+export function useNyxBotAgent(agentId: string | undefined, enabled = true, options: { readonly refetchOnMount?: "always" } = {}) {
   const userId = useAuthStore((state) => state.user?.id);
   return useQuery({
     queryKey: nyxBotQueryKeys.agent(userId, agentId),
     queryFn: () => nyxBotApi.agent(agentId!),
+    ...options,
     enabled: enabled && Boolean(userId && agentId),
     retry: false,
   });
@@ -472,6 +476,25 @@ export function useStopNyxBotChannelThread() {
     nyxBotApi.stopChannelThread(channelId, chatId, threadId), true);
 }
 
+/** Check the first page before creating a connection that needs a model declaration. */
+export function useCustomModelProvider() {
+  const userId = useAuthStore((state) => state.user?.id);
+  const ownEnabled = useFeature(FEATURE_FLAG.OWN_MODEL_KEYS);
+  const platformEnabled = useFeature(FEATURE_FLAG.INFERENCE_PLATFORM_MODELS);
+  const enabled = Boolean(userId) && ownEnabled && platformEnabled;
+  const query = useQuery({
+    queryKey: [...nyxBotQueryKeys.root(userId), "custom-model-provider"],
+    queryFn: async () => {
+      const page = await nyxBotApi.platformModels();
+      return page.own_key_providers?.find((provider) => provider.slug === null) ?? null;
+    },
+    enabled,
+    gcTime: 0,
+    retry: false,
+  });
+  return { ...query, data: enabled && !query.isError ? query.data : null };
+}
+
 /** The models NyxAgent offers this owner. */
 export function useNyxAgentModels(enabled = true, context?: { agentId?: string; conversationId?: string }) {
   useUiTranslation();
@@ -548,8 +571,9 @@ export function useChangeNyxAgentModel() {
   const userId = useAuthStore((state) => state.user?.id);
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ conversationId, model }: { conversationId: string; model: string }) =>
-      nyxBotApi.changeModel(conversationId, model),
+    mutationFn: ({ conversationId, model, reasoningEffort }: { conversationId: string; model: string; reasoningEffort?: string | null }) =>
+      reasoningEffort === undefined ? nyxBotApi.changeModel(conversationId, model)
+        : nyxBotApi.changeModel(conversationId, model, reasoningEffort),
     onSettled: async (_data, _error, { conversationId }) => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: nyxBotQueryKeys.history(userId, conversationId) }),

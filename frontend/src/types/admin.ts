@@ -266,6 +266,8 @@ export interface AdminAuditLogSearchState {
 // ── Admin OAuth clients / broker rollout settings ──
 
 export interface AdminOAuthClient {
+  readonly organization_directory_enabled?: boolean;
+  readonly identity_event_url?: string | null;
   readonly token_issuer?: string | null;
   readonly available_issuers?: readonly string[];
   readonly recommended_issuer?: string;
@@ -397,6 +399,8 @@ export interface AdminOAuthClientSearchState {
 }
 
 export interface UpdateAdminOAuthClientRequest {
+  readonly organization_directory_enabled?: boolean;
+  readonly identity_event_url?: string;
   readonly token_issuer?: string | null;
   readonly broker_capability_enabled?: boolean;
   readonly is_active?: boolean;

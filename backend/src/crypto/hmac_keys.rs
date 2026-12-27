@@ -1,8 +1,20 @@
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, Mac, digest::InvalidLength};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// HMAC and AES-GCM share RustCrypto's KeyInit. Keep its single HMAC
+/// receiver here so the raw AES inventory can still reject other callers.
+pub(crate) trait HmacKeyInit: Sized {
+    fn new_from_slice(key: &[u8]) -> Result<Self, InvalidLength>;
+}
+
+impl<D: hmac::EagerHash> HmacKeyInit for Hmac<D> {
+    fn new_from_slice(key: &[u8]) -> Result<Self, InvalidLength> {
+        <Self as hmac::KeyInit>::new_from_slice(key)
+    }
+}
 
 pub fn derive_hmac_key(
     label: &str,

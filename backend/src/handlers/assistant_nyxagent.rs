@@ -1,5 +1,6 @@
 //! Human-only HTTP adapter. Detached execution owns the upstream stream and permit;
 //! a browser is only a subscriber. Stop is a durable, owner-scoped request.
+use crate::services::job_health::assistant::LiveReply;
 use axum::{
     Json,
     body::Body,
@@ -15,7 +16,6 @@ use futures::StreamExt;
 use mongodb::bson::doc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[cfg(test)]
 use std::time::Instant;
 use std::{collections::HashMap, convert::Infallible, time::Duration};
 #[cfg(test)]
@@ -375,6 +375,7 @@ pub struct ConversationResponse {
     title: String,
     title_source: crate::models::assistant_conversation::TitleSource,
     model: String,
+    reasoning_effort: Option<String>,
     model_unavailable: bool,
     /// Always `full`: the Ask/Full choice was retired. Kept for older clients.
     access_mode: crate::models::assistant_conversation::AccessMode,
@@ -527,6 +528,7 @@ impl ConversationResponse {
             title: row.title,
             title_source: row.title_source,
             model,
+            reasoning_effort: row.reasoning_effort,
             model_unavailable: false,
             access_mode: crate::models::assistant_conversation::AccessMode::Full,
             created_at: row.created_at,
@@ -652,6 +654,8 @@ pub struct MachineHandoffResponse {
 
 #[derive(Serialize)]
 pub struct TurnMetadataResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    connect_links: Vec<HostedConnectResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     desktop_handoff_turn_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -666,6 +670,13 @@ pub struct TurnMetadataResponse {
     channel_delivery: Option<ChannelDeliveryResponse>,
     attempts: Option<u32>,
     capacity_wait_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct HostedConnectResponse {
+    id: String,
+    service_name: String,
+    service_slug: String,
 }
 
 #[derive(Serialize)]
@@ -898,6 +909,15 @@ impl From<AssistantMessage> for MessageResponse {
             upstream_error_code: row.upstream_error_code,
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
+                connect_links: data
+                    .connect_links
+                    .into_iter()
+                    .map(|link| HostedConnectResponse {
+                        id: link.id,
+                        service_name: link.service_name,
+                        service_slug: link.service_slug,
+                    })
+                    .collect(),
                 desktop_handoff_turn_id: data.desktop_handoff_turn_id,
                 machine_handoff: data.machine_handoff.map(|handoff| MachineHandoffResponse {
                     machine: handoff.machine,
@@ -1105,6 +1125,71 @@ pub(super) fn limit(value: Option<i64>) -> AppResult<i64> {
     }
     Ok(value)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionCardQuery {
+    status: crate::services::assistant_action_cards::Tab,
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ActionCardResponse {
+    id: String,
+    title: &'static str,
+    agent: String,
+    status: &'static str,
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    decided_at: Option<DateTime<Utc>>,
+    review_path: String,
+}
+
+#[derive(Serialize)]
+pub struct ActionCardPage {
+    cards: Vec<ActionCardResponse>,
+    next_cursor: Option<String>,
+}
+
+pub async fn action_cards(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ActionCardQuery>,
+) -> AppResult<Json<ActionCardPage>> {
+    super::login_client_context::require_first_party_human(&auth)?;
+    let user = auth.user_id.to_string();
+    engine::require_enabled(&state.db, &user).await?;
+    let (rows, next_cursor) = crate::services::assistant_action_cards::list(
+        &state.db,
+        &user,
+        query.status,
+        limit(query.limit)?,
+        query.cursor.as_deref(),
+    )
+    .await?;
+    let cards = rows
+        .into_iter()
+        .map(|row| {
+            let name = row
+                .tool_name
+                .as_deref()
+                .and_then(|tool| tool.strip_prefix("nyxid__"))
+                .unwrap_or_default();
+            ActionCardResponse {
+                id: row.id,
+                title: super::assistant_team::action_title(name, None),
+                agent: row.agent,
+                status: row.status,
+                created_at: row.created_at,
+                expires_at: row.expires_at,
+                decided_at: row.decided_at,
+                review_path: row.review_path,
+            }
+        })
+        .collect();
+    Ok(Json(ActionCardPage { cards, next_cursor }))
+}
+
 #[derive(Serialize)]
 pub struct IndexResponse {
     conversations: Vec<ConversationResponse>,
@@ -1278,11 +1363,38 @@ impl From<engine::ChatApproval> for ChatApprovalResponse {
         }
     }
 }
+pub async fn localized_history(
+    state: State<AppState>,
+    auth: AuthUser,
+    path: Path<String>,
+    query: Query<HistoryQuery>,
+    headers: axum::http::HeaderMap,
+) -> AppResult<Json<HistoryResponse>> {
+    let language = headers
+        .get("accept-language")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split([',', ';']).next())
+        .and_then(crate::services::assistant_title_service::language)
+        .unwrap_or_default();
+    Box::pin(history_page(state, auth, path, query, &language)).await
+}
+
+#[cfg(test)]
 pub async fn history(
+    state: State<AppState>,
+    auth: AuthUser,
+    path: Path<String>,
+    query: Query<HistoryQuery>,
+) -> AppResult<Json<HistoryResponse>> {
+    localized_history(state, auth, path, query, Default::default()).await
+}
+
+async fn history_page(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
     Query(query): Query<HistoryQuery>,
+    language: &str,
 ) -> AppResult<Json<HistoryResponse>> {
     let user_id = auth.user_id.to_string();
     let features = engine::require_enabled_features(&state.db, &user_id).await?;
@@ -1292,6 +1404,48 @@ pub async fn history(
     let limit = limit(query.limit)?;
     if query.before_seq.is_some_and(|seq| seq <= 0) {
         return Err(AppError::BadRequest("Invalid before_seq".into()));
+    }
+    if let Some(card) = query.card
+        && query.before_seq.is_none()
+        && let Some(mut thread) = state
+            .db
+            .collection::<crate::models::assistant_conversation::AssistantConversation>(
+                crate::models::assistant_conversation::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":&id,"user_id":&user_id,"guild_run_id":{"$type":"string"}})
+            .await?
+    {
+        super::login_client_context::require_first_party_human(&auth)?;
+        let mut card = Box::pin(crate::services::guild::worker::authorization::review(
+            &state.db,
+            &thread,
+            &card.to_string(),
+        ))
+        .await?
+        .ok_or_else(|| AppError::NotFound("Card not found".into()))?;
+        Box::pin(crate::services::guild::owners::present(
+            &state,
+            &user_id,
+            &mut [],
+            std::slice::from_mut(&mut card),
+            language,
+        ))
+        .await;
+        thread.active_turn = None;
+        let mut conversation = ConversationResponse::from_row(thread, false);
+        conversation.message_count = 0;
+        conversation.pending_acknowledgements = u32::from(card.status == "pending");
+        conversation.project_model(&state.db, &user_id).await?;
+        return Ok(Json(HistoryResponse {
+            conversation,
+            acknowledgements: vec![card.into()],
+            messages: vec![],
+            cma_operations: vec![],
+            approval_history: vec![],
+            approvals: vec![],
+            waiting: vec![],
+            before_seq: None,
+        }));
     }
     let (mut conversation, mut rows) =
         engine::history_page(&state.db, &user_id, &id, limit + 1, query.before_seq).await?;
@@ -1477,6 +1631,16 @@ pub async fn history(
             turn.attachments
                 .retain(|a| a.origin != "generated_artifact");
         }
+    }
+    if super::login_client_context::require_first_party_human(&auth).is_ok() {
+        Box::pin(crate::services::guild::owners::present(
+            &state,
+            &user_id,
+            &mut rows,
+            &mut acknowledgements,
+            language,
+        ))
+        .await;
     }
     // Platform names in an old notice follow the same live entitlement as the current selection.
     let mut public_labels = std::collections::HashMap::new();
@@ -1991,6 +2155,8 @@ pub struct MachineContextReviewResponse {
 
 #[derive(Serialize)]
 pub struct AcknowledgementResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preload_drops: Option<Value>,
     review_path: String,
     connect_own: Option<serde_json::Value>,
     creation_turn_id: Option<String>,
@@ -2039,9 +2205,11 @@ impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
         let mandatory = acknowledgements::mandatory_confirmation(&row);
         if let Some(confirmation) = &mut row.confirmation {
             confirmation.mandatory = mandatory;
+            confirmation.workspace_label = None;
         }
         let status = acknowledgements::presentation_status(&row).to_owned();
         Self {
+            preload_drops: None,
             review_path: crate::services::assistant_links::AssistantPage::ReviewCard { conversation: &row.conversation_id, card: &row.id }.path(),
             creation_turn_id: row.creation_turn_id,
             activity_id: row.activity_id,
@@ -2111,21 +2279,25 @@ pub async fn decide_acknowledgement(
         .await?
     {
         if card.authored_skill.is_some()
+            || card.continuation_receipt_id.is_some()
             || card.machine_context.is_some()
             || acknowledgements::mandatory_confirmation(&card).is_some()
         {
             super::login_client_context::require_first_party_human(&auth)?;
         }
         if card.authored_skill.is_some() {
-            let card = Box::pin(super::assistant_agent_learning::decide_authored_with_scope(
-                &state,
-                &auth,
-                card,
-                matches!(body.decision, Decision::Allow),
-                body.accept_reduced_scope,
-            ))
-            .await?;
-            return Ok(Json(card.into()));
+            let (card, drops) =
+                Box::pin(super::assistant_agent_learning::decide_authored_with_scope(
+                    &state,
+                    &auth,
+                    card,
+                    matches!(body.decision, Decision::Allow),
+                    body.accept_reduced_scope,
+                ))
+                .await?;
+            let mut response = AcknowledgementResponse::from(card);
+            response.preload_drops = drops;
+            return Ok(Json(response));
         }
         if card.machine_context.is_some() && matches!(body.decision, Decision::Allow) {
             let row = Box::pin(super::machine_access::decide_and_apply_human_context(
@@ -2190,6 +2362,26 @@ pub struct RenameRequest {
 #[serde(deny_unknown_fields)]
 pub struct ModelRequest {
     model: String,
+    #[serde(default, deserialize_with = "super::assistant_team::present")]
+    reasoning_effort: Option<Option<String>>,
+}
+
+pub(super) async fn reasoning_patch(
+    state: &AppState,
+    auth: &AuthUser,
+    model: Option<&str>,
+    effort: Option<Option<String>>,
+) -> crate::services::assistant_nyxagent_model_cache::ReasoningPatch {
+    let models = if model.is_some_and(engine::valid_legacy_model)
+        || (model.is_none() && matches!(effort, Some(Some(_))))
+    {
+        live_model_info(state, auth, Some(SERVER_TURN_POLICY), None)
+            .await
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
+    crate::services::assistant_nyxagent_model_cache::ReasoningPatch { models, effort }
 }
 
 pub async fn change_model(
@@ -2206,7 +2398,19 @@ pub async fn change_model(
     });
     engine::require_public_conversation(&id)?;
     require_available_model(&state, &auth, &body.model).await?;
-    let (before, row) = engine::change_model(&state.db, &owner, &id, &body.model).await?;
+    let reasoning = reasoning_patch(&state, &auth, Some(&body.model), body.reasoning_effort).await;
+    let (before, old_effort, row) =
+        engine::change_model_settings(&state.db, &owner, &id, &body.model, reasoning).await?;
+    if row.reasoning_effort != old_effort {
+        let _ = crate::services::audit_service::log_actor_event(
+            state.db.clone(),
+            &crate::services::audit_service::AuditActor::from_auth_user(&auth),
+            "assistant_reasoning_changed",
+            Some(json!({"scope":"conversation","conversation_id":row.id,
+            "agent_id":row.agent_id,"old":old_effort,"new":row.reasoning_effort})),
+        )
+        .await;
+    }
     engine::audit_model_change(
         &state.db,
         &crate::services::audit_service::AuditActor::from_auth_user(&auth),
@@ -2271,7 +2475,11 @@ pub async fn stop(
 ) -> AppResult<StatusCode> {
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
-    let target = engine::get_public(&state.db, &user_id, &id).await?;
+    engine::require_public_conversation(&id)?;
+    let target = engine::get(&state.db, &user_id, &id).await?;
+    if target.guild_run_id.is_some() {
+        super::login_client_context::require_first_party_human(&auth)?;
+    }
     use crate::models::assistant_conversation::GallerySkillState;
     let target = if crate::services::assistant_skill_templates::launch(&target)
         .is_some_and(|launch| launch.state() == GallerySkillState::Queued)
@@ -2464,6 +2672,8 @@ pub async fn delete(
 
 #[derive(Clone, Serialize)]
 pub struct ModelResponse {
+    #[serde(flatten)]
+    reasoning: Option<crate::services::assistant_nyxagent_model_cache::Reasoning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy_order: Option<usize>,
     id: String,
@@ -2489,6 +2699,7 @@ impl From<ModelInfo> for ModelResponse {
             inference_credential: row.inference_credential,
             description: row.description,
             input_modalities: row.input_modalities,
+            reasoning: row.reasoning,
         }
     }
 }
@@ -2501,6 +2712,7 @@ impl From<ModelResponse> for ModelInfo {
             inference_credential: row.inference_credential,
             description: row.description,
             input_modalities: row.input_modalities,
+            reasoning: row.reasoning,
         }
     }
 }
@@ -2703,6 +2915,7 @@ pub async fn models(
     };
     let mut models = live_models(&state, &auth, policy).await.unwrap_or_else(|| {
         vec![ModelResponse {
+            reasoning: None,
             policy_order: None,
             id: engine::DEFAULT_MODEL.into(),
             label: "Default model".into(),
@@ -2723,6 +2936,7 @@ pub async fn models(
         models.insert(
             0,
             ModelResponse {
+                reasoning: None,
                 policy_order: None,
                 id: policies::AUTO.into(),
                 label: "Auto".into(),
@@ -2759,6 +2973,7 @@ async fn proxy(
         turn_id,
         None,
         policy,
+        None,
         None,
         TurnOrigin::User,
     )
@@ -2801,6 +3016,7 @@ async fn proxy_raw(
     destination: Option<crate::services::platform_manager_contract::NyxAgentDestination>,
     policy: Option<BillingRoutePolicy>,
     turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
+    workspace: Option<super::proxy::WorkspaceEngine>,
     origin: TurnOrigin,
 ) -> AppResult<Response> {
     #[cfg(test)]
@@ -2873,6 +3089,9 @@ async fn proxy_raw(
     if let Some(policy) = policy {
         request.extensions_mut().insert(policy);
     }
+    if let Some(access) = workspace {
+        request.extensions_mut().insert(access);
+    }
     if let Some(identity) = turn_usage {
         request.extensions_mut().insert(identity.clone());
     }
@@ -2915,7 +3134,67 @@ async fn proxy_raw(
     .await
 }
 
+// The subscriber owns a particular engine window. Its cancellation is
+// metering-only and must outlive the grant that allowed the model to run.
+async fn workspace_cancel(
+    db: &mongodb::Database,
+    user: &str,
+    usage: &crate::models::usage_meter::TurnUsageIdentity,
+    key: &str,
+    request: &crate::services::platform_manager_contract::NyxAgentRequest,
+) -> AppResult<bool> {
+    let path = request.relative_path.as_str();
+    if !subscriber_control(request.method.as_str(), path)
+        || !(path.ends_with("/cancel") || path == "v1/responses/lookup")
+    {
+        return Ok(false);
+    }
+    let destination = &request
+        .destination
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?
+        .0;
+    if request.body.is_some() || destination.is_empty() || request.idempotency_key.is_empty() {
+        return Err(AppError::AssistantTurnRequired);
+    }
+    let mut active = doc! {"active_turn.turn_id":&usage.turn_id,
+    "active_turn.guild.owner_kind":"organization",
+    "active_turn.restart_admission.credential_id":key,
+    "active_turn.restart_admission.window.key":&request.idempotency_key,
+    "active_turn.restart_admission.reattach.destination_hash":destination};
+    let mut windows = vec![];
+    if matches!(path, "v1/responses/cancel" | "v1/responses/lookup") {
+        windows.push(
+            doc! {"active_turn":null,"stopped_window.turn_id":&usage.turn_id,
+            "stopped_window.window_key":&request.idempotency_key,"stopped_window.credential_id":key,
+            "stopped_window.destination_hash":destination},
+        );
+    } else {
+        let id = path
+            .strip_prefix("v1/responses/")
+            .and_then(|s| s.strip_suffix("/cancel"))
+            .ok_or(AppError::AssistantTurnRequired)?;
+        active.insert("active_turn.running_response.response_id", id);
+        active.insert("active_turn.running_response.credential_api_key_id", key);
+    }
+    windows.push(active);
+    if db
+        .collection::<bson::Document>("assistant_conversations")
+        .find_one(doc! {
+            "_id":&usage.conversation_id,"agent_id":&usage.agent_id,"user_id":user,
+            "guild_run_id":{"$type":"string"},"credential_api_key_id":key,"$or":windows
+        })
+        .projection(doc! {"_id":1})
+        .await?
+        .is_none()
+    {
+        return Err(AppError::AssistantTurnRequired);
+    }
+    Ok(true)
+}
+
 struct HttpNyxAgentEgress {
+    organization: bool,
     state: AppState,
     auth: AuthUser,
     origin: TurnOrigin,
@@ -2931,6 +3210,7 @@ pub(crate) fn http_egress(
         state,
         auth,
         turn_usage: None,
+        organization: false,
         origin: TurnOrigin::User,
     })
 }
@@ -2947,6 +3227,11 @@ pub(crate) fn turn_http_egress(
             .active_turn
             .as_ref()
             .map_or(TurnOrigin::User, |turn| turn.origin),
+        organization: row
+            .active_turn
+            .as_ref()
+            .and_then(|t| t.guild.as_ref())
+            .is_some_and(|m| !m.owner_kind.is_person()),
         turn_usage: crate::services::billing::turn_usage_identity(row),
     })
 }
@@ -3169,6 +3454,38 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                 if user_id != &self.auth.user_id.to_string() {
                     return Err(AppError::Forbidden("Owner execution required".into()));
                 }
+                let usage = self.turn_usage.as_deref().filter(|id| id.turn_id == *turn);
+                let cancel = self.organization
+                    && Box::pin(workspace_cancel(
+                        &self.state.db,
+                        user_id,
+                        usage.ok_or(AppError::AssistantTurnRequired)?,
+                        &credential.api_key_id,
+                        &request,
+                    ))
+                    .await?;
+                let workspace = if self.organization && !cancel {
+                    let usage = usage.ok_or(AppError::AssistantTurnRequired)?;
+                    let row = engine::get(&self.state.db, user_id, &usage.conversation_id).await?;
+                    let access = Box::pin(crate::services::guild::organization::conversation(
+                        &self.state.db,
+                        &row,
+                    ))
+                    .await?
+                    .ok_or(AppError::AssistantTurnRequired)?;
+                    if !access
+                        .workspace()
+                        .is_some_and(|w| w.payer.bound(&row.id, turn, &credential.api_key_id))
+                    {
+                        return Err(AppError::AssistantTurnRequired);
+                    }
+                    Some(super::proxy::WorkspaceEngine {
+                        access,
+                        key: credential.api_key_id.clone(),
+                    })
+                } else {
+                    None
+                };
                 box_nyxagent_future(|| {
                     proxy_raw(
                         &self.state,
@@ -3181,7 +3498,8 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                             .then_some(request.idempotency_key.as_str()),
                         request.destination,
                         request.billing_policy,
-                        self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
+                        usage,
+                        workspace,
                         self.origin,
                     )
                 })
@@ -3197,6 +3515,15 @@ pub async fn turns(
     auth: AuthUser,
     request: Request<Body>,
 ) -> AppResult<Response> {
+    crate::services::job_health::mongo::scope(turns_inner(state, auth, request)).await
+}
+
+async fn turns_inner(
+    state: AppState,
+    auth: AuthUser,
+    request: Request<Body>,
+) -> AppResult<Response> {
+    let started = Instant::now();
     let user_id = auth.user_id.to_string();
     use crate::services::assistant_model_policy as policies;
     let features = engine::require_enabled_features(&state.db, &user_id).await?;
@@ -3222,7 +3549,8 @@ pub async fn turns(
     let mut start = engine::TurnStart::from(&input);
     start.execution_enrollment = auth.execution_enrolled;
     start.org_access = org_access;
-    if super::login_client_context::require_first_party_human(&auth).is_ok() {
+    let first_party = super::login_client_context::require_first_party_human(&auth).is_ok();
+    if first_party {
         start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
         if parts
             .headers
@@ -3260,7 +3588,30 @@ pub async fn turns(
         start_turn(&state, auth, &start, policy, permit),
     )
     .await?;
-    let mut response = subscribe_events(receiver);
+    state
+        .jobs
+        .assistant
+        .turn_admission
+        .observe(started.elapsed());
+    state
+        .jobs
+        .mongodb
+        .phases
+        .turn_admission
+        .observe(crate::services::job_health::mongo::Usage::current());
+    let mut response = subscribe_events(
+        receiver,
+        LiveReply::new(state.jobs.assistant.clone()),
+        started,
+    );
+    if first_party
+        && let Some(id) = row
+            .active_turn
+            .as_ref()
+            .and_then(|turn| turn.turn_id.parse().ok())
+    {
+        response.headers_mut().insert("x-nyxid-turn-id", id);
+    }
     if let Ok(id) = row.id.parse() {
         response.headers_mut().insert("x-nyxid-conversation-id", id);
     }
@@ -3318,6 +3669,17 @@ pub(crate) async fn start_turn_with_voice(
     .await
 }
 
+fn can_track_reply(
+    auth: &AuthUser,
+    start: &engine::TurnStart,
+    voice_request_id: Option<&str>,
+) -> bool {
+    start.origin == TurnOrigin::User
+        && !start.guest
+        && voice_request_id.is_none()
+        && super::login_client_context::require_first_party_human(auth).is_ok()
+}
+
 pub(crate) async fn start_turn_with_handoff(
     state: &AppState,
     auth: AuthUser,
@@ -3347,7 +3709,8 @@ pub(crate) async fn start_turn_with_handoff(
     {
         let _ = crate::services::assistant_notification_service::enabled(&state.db, &user_id).await;
     }
-    let mut metadata = if engine::restart_enabled(&state.db, &user_id)
+    let mut metadata = if start.guild.is_none()
+        && engine::restart_enabled(&state.db, &user_id)
         && (!team_candidate || team_ready)
         && voice_request_id.is_none()
         && !start.guest
@@ -3396,6 +3759,17 @@ pub(crate) async fn start_turn_with_handoff(
     if let Some(watch) = crate::services::async_service_operation::bound(&state.db, &row).await? {
         crate::services::async_service_operation::apply_delivery(&mut row, &watch);
     }
+    if crate::services::guild::requester::report_only(&row) {
+        let saved = row
+            .active_turn
+            .as_ref()
+            .and_then(|t| t.events.first())
+            .and_then(|e| e.reply_to.first())
+            .cloned();
+        if row.channel.is_none() {
+            row.reply_channel = saved
+        }
+    }
     let mut text = engine::turn_input(&row, start);
     if start.origin == crate::models::assistant_conversation::TurnOrigin::Channel
         && let Some(prelude) = Box::pin(super::nyxbot::thread_follow::prelude(state, &row)).await
@@ -3403,6 +3777,18 @@ pub(crate) async fn start_turn_with_handoff(
         text.push_str(&prelude);
     }
     credentials::validate_claimed(&state.db, &row, &credential).await?;
+    if can_track_reply(&auth, start, voice_request_id)
+        && let Some(turn) = &row.active_turn
+    {
+        crate::services::assistant_stream_replay::REPLAY.retain_stream(
+            crate::services::assistant_stream_replay::Key {
+                owner: user_id,
+                conversation: row.id.clone(),
+                turn: turn.turn_id.clone(),
+            },
+            sender.subscribe(),
+        );
+    }
     let driver = box_turn_driver(
         state.clone(),
         auth,
@@ -3540,6 +3926,7 @@ pub(super) async fn restart_metadata(
                         Some(destination),
                         policy,
                         None,
+                        None,
                         TurnOrigin::User,
                     )
                 })
@@ -3573,10 +3960,66 @@ pub(super) async fn restart_metadata(
 
 #[cfg(test)]
 pub(crate) fn subscribe_events_for_test(receiver: broadcast::Receiver<Value>) -> Response {
-    subscribe_events(receiver)
+    subscribe_events(receiver, LiveReply::new(Default::default()), Instant::now())
 }
 
-fn subscribe_events(mut receiver: broadcast::Receiver<Value>) -> Response {
+#[derive(Deserialize)]
+pub struct ResumeQuery {
+    after_cursor: u64,
+}
+
+pub async fn resume_events(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((conversation, turn)): Path<(String, String)>,
+    Query(query): Query<ResumeQuery>,
+) -> AppResult<Response> {
+    use crate::services::{
+        assistant_engine_worker, assistant_stream_replay, assistant_turn_restart,
+    };
+    use axum::http::StatusCode;
+    use futures::StreamExt;
+
+    super::login_client_context::require_first_party_human(&auth)?;
+    let owner = auth.user_id.to_string();
+    engine::require_enabled_features(&state.db, &owner).await?;
+    let row = engine::get_public(&state.db, &owner, &conversation).await?;
+    if !row.active_turn.as_ref().is_some_and(|active| {
+        active.turn_id == turn && !active.stop_requested && active.origin == TurnOrigin::User
+    }) {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    if !assistant_turn_restart::owns_subscriber(&row, &assistant_engine_worker::instance().id) {
+        return Ok(StatusCode::CONFLICT.into_response());
+    }
+    let key = assistant_stream_replay::Key {
+        owner,
+        conversation,
+        turn,
+    };
+    let events = match assistant_stream_replay::REPLAY.subscribe(&key, query.after_cursor) {
+        Ok(events) => events,
+        Err(assistant_stream_replay::SubscribeError::Unavailable) => {
+            return Ok(StatusCode::CONFLICT.into_response());
+        }
+        Err(assistant_stream_replay::SubscribeError::OwnerLimit) => {
+            let mut response = StatusCode::TOO_MANY_REQUESTS.into_response();
+            response
+                .headers_mut()
+                .insert("retry-after", "5".parse().unwrap());
+            return Ok(response);
+        }
+    };
+    Ok(sse_response(events.map(|frame| {
+        Ok(Event::default().event(&frame.name).data(&frame.data))
+    })))
+}
+
+fn subscribe_events(
+    mut receiver: broadcast::Receiver<Value>,
+    mut timing: LiveReply,
+    started: Instant,
+) -> Response {
     let stream = async_stream::stream! {
         loop {
             let event = match receiver.recv().await {
@@ -3584,6 +4027,7 @@ fn subscribe_events(mut receiver: broadcast::Receiver<Value>) -> Response {
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
+            timing.event(&event, started.elapsed());
             let terminal = event["event"] == "turn.completed";
             yield Ok::<_, Infallible>(
                 Event::default()
@@ -3615,7 +4059,7 @@ fn sse_response(
 
 /// How long one live stream stays open before the browser reconnects (and
 /// is authenticated again).
-const LIVE_STREAM_SECS: u64 = 300;
+const LIVE_STREAM_SECS: u64 = 280;
 
 /// `GET /assistant/nyxagent/live`: the owner's assistant changes as they
 /// happen, so the browser refreshes a thread, the agents or a group the
@@ -3646,7 +4090,10 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
             .insert("retry-after", "30".parse().unwrap());
         return Ok(response);
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(LIVE_STREAM_SECS);
+    let lifetime = Duration::from_secs(LIVE_STREAM_SECS);
+    #[cfg(test)]
+    let lifetime = state.assistant_live.stream_lifetime.unwrap_or(lifetime);
+    let deadline = tokio::time::Instant::now() + lifetime;
     let stream = async_stream::stream! {
         yield Ok::<_, Infallible>(
             Event::default().event("ready").data(json!({"type": "ready"}).to_string()),
@@ -3654,7 +4101,6 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
         loop {
             let event = tokio::select! {
                 event = subscription.events.recv() => event,
-                _ = tokio::time::sleep_until(deadline) => break,
                 // The change stream dropped: end, so the browser polls again.
                 _ = open.wait_for(|open| !*open) => break,
             };
@@ -3701,7 +4147,8 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
             yield Ok(Event::default().event(name).data(data.to_string()));
         }
     };
-    let mut response = sse_response(stream);
+    // Expiry must also end the body while a group's access check is pending.
+    let mut response = sse_response(stream.take_until(tokio::time::sleep_until(deadline)));
     response
         .extensions_mut()
         .insert(crate::services::shutdown::RecoverableSubscription);

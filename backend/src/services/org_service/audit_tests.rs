@@ -378,8 +378,9 @@ async fn org_audit_request_command_counts() {
         // Demotion and removal each revoke linked funding in one bounded write.
         let expected = match action {
             Action::Add => 12,
-            Action::Update => 20,
-            Action::Revoke => 17,
+            // Both changes also probe the partial receiver index once.
+            Action::Update => 21,
+            Action::Revoke => 18,
             Action::Issue => 10,
             Action::Cancel => 6,
             Action::Join => 19,

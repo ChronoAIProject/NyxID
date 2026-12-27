@@ -24,6 +24,7 @@ use crate::models::usage_meter::{
 
 use super::reservation::LayerReservation;
 use super::route_context::BillingRouteContext;
+use crate::mw::request_trace::{Phase, PhaseTimer};
 
 // Older meter rows used the user connection ID as service_id when no catalog
 // identity was supplied. It is not a canonical catalog ID; retain slug matching
@@ -167,43 +168,55 @@ fn reserve_and_open_durable_once<'a>(
     Box::pin(async move {
         let service_id = ctx.catalog_service_id.as_deref().map(str::to_owned);
         let now = Utc::now();
-        let mut allowance_candidates = Vec::with_capacity(layers.len());
-        for layer in &layers {
-            let mut periods = Vec::new();
-            if layer.layer == BillingLayer::Platform
-                && !(ctx.model_tariff.is_some()
-                    && super::amounts::rate_pico(
-                        layer.credits_per_unit_pico,
-                        layer.credits_per_unit_micros,
-                    ) == 0)
-            {
-                for definition in super::allowances::applicable_allowances(
-                    db,
-                    &ctx.billing_owner_id,
-                    service_id.as_deref(),
-                    ctx.service_slug.as_deref(),
-                    layer.metric,
-                )
-                .await?
+        // Discover candidates before creating any periods or helping a settlement.
+        // Reservation still checks live availability in the transaction below.
+        let allowances = async {
+            let mut definitions = Vec::with_capacity(layers.len());
+            for layer in &layers {
+                if layer.layer != BillingLayer::Platform
+                    || (ctx.model_tariff.is_some()
+                        && super::amounts::rate_pico(
+                            layer.credits_per_unit_pico,
+                            layer.credits_per_unit_micros,
+                        ) == 0)
                 {
-                    // Period creation carries no reservation and can safely precede
-                    // the transaction. Read its live availability inside it.
-                    periods.push(
-                        super::allowances::ensure_current_period(
-                            db,
-                            &definition,
-                            &ctx.billing_owner_id,
-                            now,
-                        )
-                        .await?,
-                    );
+                    definitions.push(Vec::new());
+                    continue;
                 }
+                definitions.push(
+                    super::allowances::applicable_allowances(
+                        db,
+                        &ctx.billing_owner_id,
+                        service_id.as_deref(),
+                        ctx.service_slug.as_deref(),
+                        layer.metric,
+                    )
+                    .await?,
+                );
+            }
+            Ok::<_, AppError>(definitions)
+        };
+        let (definitions, mut grants) = tokio::try_join!(
+            allowances,
+            super::grants::list_active_for_user(db, &ctx.billing_owner_id, now),
+        )?;
+        let mut allowance_candidates = Vec::with_capacity(layers.len());
+        for layer in definitions {
+            let mut periods = Vec::with_capacity(layer.len());
+            for definition in layer {
+                periods.push(
+                    super::allowances::ensure_current_period(
+                        db,
+                        &definition,
+                        &ctx.billing_owner_id,
+                        now,
+                    )
+                    .await?,
+                );
             }
             periods.sort_by(|a, b| expiry_order(a.period_end, b.period_end));
             allowance_candidates.push(periods);
         }
-        let mut grants =
-            super::grants::list_active_for_user(db, &ctx.billing_owner_id, now).await?;
         grants.retain(|grant| {
             super::grants::service_scope_applies(
                 &grant.scope,
@@ -253,10 +266,15 @@ fn reserve_and_open_durable_once<'a>(
         let failure_db = db.clone();
         let owner_id = ctx.billing_owner_id.clone();
         let mut transaction_attempt = 0;
+        let transaction_timer = PhaseTimer::start(Phase::FundingTransaction);
         let result = session.start_transaction().and_run2(async move |session| {
         super::contention::transaction_retry(&mut transaction_attempt).await;
         let result: AppResult<super::reservation::BillingReservation> = async {
             let now = Utc::now();
+            if let Some(work)=&ctx.workspace {
+                if work.owner()!=ctx.billing_owner_id || work.owner()!=ctx.actor_user_id {return Err(AppError::AssistantTurnRequired)}
+                work.check_snapshot(&db,session).await?;
+            }
             if let Some(tariff)=&ctx.model_tariff {super::model_tariffs::fence_admission(&db,session,tariff).await?;}
             if let Some(admission) = &ctx.public_admission {
                 use crate::models::platform_public_budget::{CALLS,PublicCallReservation};
@@ -287,13 +305,21 @@ fn reserve_and_open_durable_once<'a>(
             } else if ctx.pool_attempt.as_ref().is_some_and(|attempt| attempt.lease_until <= now) {
                 return Err(AppError::BillingProviderUnavailable("Pool admission expired".into()));
             }
-            let wallets = db.collection::<crate::models::billing_wallet::BillingWallet>(
-                crate::models::billing_wallet::COLLECTION_NAME,
-            );
-            let wallet = wallets.find_one(doc! { "_id": &wallet_id, "owner_id": &ctx.billing_owner_id })
+            let wallets = db.collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME);
+            let row = wallets.find_one(doc! { "_id": &wallet_id, "owner_id": &ctx.billing_owner_id })
                 .session(&mut *session).await?
                 .ok_or_else(|| AppError::BillingNotConfigured("Wallet no longer exists".into()))?;
-            if wallet.is_suspended() { return Err(AppError::WalletSuspended); }
+            // The lock is outside the public wallet model. Check the same
+            // transaction snapshot, and only block positive wallet holds.
+            let settling = !matches!(row.get("active_settlement"), None | Some(Bson::Null));
+            let wallet: crate::models::billing_wallet::BillingWallet = bson::from_document(row)
+                .map_err(|_| AppError::Internal("Invalid billing wallet".into()))?;
+            if let Some(cleanup)=&ctx.cleanup {
+                cleanup.claim(&db,session,&ctx).await?;
+            } else if wallet.is_suspended() { return Err(AppError::WalletSuspended); }
+            if ctx.workspace.is_some() && wallet.lago_subscription_id.as_deref().is_none_or(str::is_empty) {
+                return Err(AppError::BillingNotConfigured("Organization subscription is missing".into()));
+            }
             if wallet.lago_subscription_id != expected_subscription { return Err(AppError::Conflict("Billing subscription changed; retry".into())); }
             let mut layers = layers.clone();
             for (layer, candidates) in layers.iter_mut().zip(&allowance_candidates) {
@@ -342,14 +368,17 @@ fn reserve_and_open_durable_once<'a>(
                     layer.grant_reservations.push(GrantReservationAllocation { grant_id: grant.id, amount: wanted, service_limit_key: key });
                     remaining_cost = remaining_cost.checked_sub(wanted)?;
                 }
-                layer.reserved_credits = super::taxes::reserve_gross_in_session(
-                    &db, session, &wallet, layer, remaining_cost,
+                // The submitted job already exists. Meter its bounded cleanup
+                // at the normal rate and settle the actual usage with no new hold.
+                let gross = super::taxes::reserve_gross_in_session(
+                    &db, session, &wallet, layer, remaining_cost,ctx.cleanup.is_some(),
                 ).await?;
+                layer.reserved_credits = if ctx.cleanup.is_some() { Credits::ZERO } else { gross };
             }
             let total = layers.iter().map(|layer| layer.reserved_credits)
                 .try_fold(Credits::ZERO, Credits::checked_add)?;
             if total > Credits::ZERO {
-                if db.collection::<Document>(crate::models::billing_wallet::COLLECTION_NAME).find_one(doc! { "_id": &wallet.id, "active_settlement": { "$ne": Bson::Null } }).session(&mut *session).await?.is_some() {
+                if settling {
                     return Err(AppError::Conflict(WALLET_ADMISSION_BUSY.into()));
                 }
                 let prepaid = wallet.plan_kind == crate::models::billing_wallet::PlanKind::Prepaid;
@@ -437,6 +466,7 @@ fn reserve_and_open_durable_once<'a>(
         }.await;
         crate::services::api_key_mutation_service::transaction_result(result)
     }).await.map_err(crate::services::api_key_mutation_service::map_transaction_error);
+        transaction_timer.finish();
         if result.is_err()
             && super::meter::has_complete_funded_meter(&failure_db, &winner_ctx).await?
         {
@@ -2002,6 +2032,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn benefit_read_errors_leave_no_period_hold_or_meter() {
+        for (collection, malformed) in [
+            (
+                USAGE_ALLOWANCES,
+                doc! {
+                    "is_active":true, "service_id":"catalog", "metric":"requests",
+                    "target_kind":"all_users"
+                },
+            ),
+            (
+                CREDIT_GRANTS,
+                doc! {
+                    "recipient_user_id":"owner", "status":"active",
+                    "issued_ledgered_at":bson::DateTime::now(), "remaining":1
+                },
+            ),
+        ] {
+            let db =
+                crate::test_utils::connect_transaction_test_database("benefit_read_error").await;
+            db.collection::<Document>(collection)
+                .insert_one(malformed)
+                .await
+                .unwrap();
+            let result = ordinary(
+                &db,
+                "owner",
+                Some("catalog"),
+                None,
+                BillingMetric::Requests,
+                1,
+                Credits::from_whole(1),
+            )
+            .await;
+            assert!(result.is_err(), "ignored malformed {collection} row");
+            for name in [USAGE_ALLOWANCE_PERIODS, USAGE_METER] {
+                assert_eq!(
+                    db.collection::<Document>(name)
+                        .count_documents(doc! {})
+                        .await
+                        .unwrap(),
+                    0
+                );
+            }
+            let wallet = super::super::provisioning::get_wallet(&db, "owner")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(wallet.reserved_credits, Credits::ZERO);
+            db.collection::<Document>(collection)
+                .delete_many(doc! {})
+                .await
+                .unwrap();
+            ordinary(
+                &db,
+                "owner",
+                Some("catalog"),
+                None,
+                BillingMetric::Requests,
+                1,
+                Credits::from_whole(1),
+            )
+            .await
+            .unwrap();
+            db.drop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn actual_usage_consumes_allowance_then_grant_then_wallet() {
         let Some(db) = connect_test_database("billing_funding_precedence").await else {
             return;
@@ -2112,6 +2210,7 @@ mod tests {
         let row = UsageMeterRow {
             model_tariff: None,
             org_channel_guest: None,
+            workspace_execution: None,
             stuck_request_exit: None,
             rollup_pending: true,
             id: row_id.to_string(),

@@ -22,7 +22,10 @@ impl Drop for Fixture {
 pub async fn fixture(response: &str) -> Fixture {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cert = rcgen::generate_simple_self_signed(vec!["maker.ifttt.com".into()]).unwrap();
-    let config = rustls::ServerConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.cert.der().clone()],
@@ -121,7 +124,10 @@ async fn scripted_fixture_inner(
 ) -> ScriptedFixture {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cert = rcgen::generate_simple_self_signed(vec![host.into()]).unwrap();
-    let config = rustls::ServerConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.cert.der().clone()],

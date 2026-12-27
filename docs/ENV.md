@@ -61,7 +61,7 @@ See [KMS_MIGRATION_GUIDE.md](KMS_MIGRATION_GUIDE.md) and [KMS_OPERATIONS_GUIDE.m
 | `CHRONO_PROBE_URL` | *(unset)* | Optional trusted internal chrono-probe HTTP(S) origin; connected-service monitoring also requires the default-off `services:monitoring` flag for the acting person. Unset or invalid configuration returns `monitoring_not_configured` (404). No path, credentials, query or fragment. See [Service monitoring](SERVICE_MONITORING.md). |
 | `INVOCATION_DIAGNOSTICS_ENABLED` | `false` | Startup-only opt-in for automatic failure diagnostic handles; requires `CHRONO_PROBE_URL`. Only ordinary unconstrained access-token callers and downstream 5xx/eligible transport failures qualify. Off performs no diagnostic database write or response decoration. Redemption still checks the live `services:monitoring` flag. |
 | `BASE_URL_ALIASES` | *(empty)* | Comma-separated HTTPS API origins accepted during migration; no paths, credentials, query or fragment. Adds JWT issuer/audience verification overlap and equivalent resource, DPoP, webhook and hosted-asset origins. Canonical URLs use `BASE_URL`. For discovery and registration see [Domain migration](DOMAIN_MIGRATION.md#4-verify-and-release-clients-gradually). |
-| `FRONTEND_URL` | `http://localhost:3000` | Frontend origin for CORS |
+| `FRONTEND_URL` | `http://localhost:3000` | Canonical frontend origin for CORS and consented web pageview URL construction. A non-origin value suppresses pageview export. |
 | `FRONTEND_URL_ALIASES` | *(empty)* | Comma-separated HTTPS frontend origins additionally trusted by CORS and non-isolated browser flows. Isolated browser sessions, CSRF, approvals and voice trust only `FRONTEND_URL`; isolated social `return_to` accepts that origin and accepted API origins. Does not add JWT issuers/audiences. |
 | `COOKIE_DOMAIN` | *(unset)* | Domain for first-party auth cookies; unset means host-only cookies. |
 | `COOKIE_DOMAIN_ALIASES` | *(empty)* | Comma-separated DNS cookie domains (optional leading dot). On first-party auth responses, the longest matching configured alias replaces `COOKIE_DOMAIN`. Uses Host, or a single `X-Forwarded-Host` only from a peer in `TRUSTED_PROXY_IPS`. Never derives a cookie domain from an arbitrary host. |
@@ -96,6 +96,7 @@ See [Browser SSO operations](BROWSER_SSO_OPERATIONS.md) for client setup, enroll
 | `BACKEND_URL` | `http://backend:3001` | Internal HTTP(S) upstream origin, without path/credentials/query/fragment. |
 | `NYXID_PUBLIC_ORIGIN` | `http://localhost:8080` | Trusted public frontend origin. HTTPS enables HSTS; production Compose passes `FRONTEND_URL`. |
 | `NYXID_BROWSER_CONNECT_ORIGINS` | *(empty)* | At most 16 space-separated HTTP(S) origins for custom runtime API destinations (analytics uses the authenticated same-origin relay); matching WS(S) origins are derived. Origin values are validated, never substituted as CSP/nginx fragments. |
+| `NYXID_PUBLIC_PAGE_HITS` | `false` | Set to exactly `true` on the frontend to use the [anonymous hit format](TELEMETRY.md#anonymous-public-page-hits) for qualifying published HTML requests in the existing access log. All values besides `true` retain ordinary access logging for every request. |
 
 See [Production browser policy](BROWSER_SECURITY_POLICY.md) for response-specific
 CSP, supported resources, split credential routing and the production harness.
@@ -146,7 +147,7 @@ existing liveness response, including 200 throughout the drain.
 | --- | --- | --- |
 | `METRICS_BIND_ADDR` | *(unset, disabled)* | Optional, independent Prometheus listener serving only `/metrics`; an unset value reserves no port. Numeric IP:port required (IPv6 in brackets); empty/malformed config and bind failures abort startup. Use `0.0.0.0:9091` in Kubernetes with monitoring-namespace-only NetworkPolicy. No HTTP authentication. Never publish this port through a public Service, ingress, HTTPRoute or NyxID proxy. Port 0 is supported for isolated tests; production discovery must use a fixed port matching Pod annotations. |
 
-Scrapes read process-local worker, NyxAgent capacity and HTTP request metrics.
+Scrapes read process-local worker, NyxAgent capacity, NyxAgent phase, MongoDB client and HTTP request metrics.
 The [listener and metric contract](SERVICE_MONITORING.md#listener-and-metric-contract)
 defines the families, labels, cardinality limits and restart behavior.
 
@@ -211,6 +212,50 @@ startup removes the old attachment TTL index. See [retention](chat/10-uploads.md
 for bounds and lifecycle details, and [Assistant uploads: ingress and operator limits](chat/10-uploads.md#ingress-and-operator-limits)
 for the complete limits, failure behavior and deployment contract.
 
+### Workspaces
+
+The [Workspaces page](chat/14-guild.md#assistant-workspaces) uses the HTTPS
+base URL in `GUILD_CONFIG_PATH`. Set `GUILD_WORKSPACES_CLIENT_ID` to a dedicated
+identifier in the reserved `nyxid-workspaces-` namespace (1–64 ASCII letters,
+digits, underscores or hyphens after the prefix). Add it to both the receiver's
+client and people lists. Set `GUILD_INTROSPECTION_CLIENT_ID` to the receiver's
+separate confidential OAuth registration. The reserved identifier has no OAuth
+registration. The receiver lists the configured service account subject for both
+service and directory access. Use the same settings across replicas.
+Point the runtime only at a receiver supporting the [pinned workspace
+contract](chat/14-guild.md#availability). Verify the deployed commit on
+each receiver before enabling publication. The draft number alone does
+not establish support for model labels or name-only skills.
+Missing or invalid settings hide the page. The worker uses `GUILD_CONFIG_PATH`
+independently.
+It points to a mounted JSON secret file read once at startup, at most 16 KiB.
+Use one object with unique field names and string values.
+
+| Field | Value |
+| --- | --- |
+| `url` | Absolute HTTPS base URL without credentials, query or fragment |
+| `runtime_id` | Workspace runtime identifier (`rtm_` and a lowercase ULID) |
+| `service_account_id` | NyxID service account OAuth client ID (`sa_` and 24 lowercase hex digits) |
+| `service_account_secret` | Corresponding client secret (`sas_` and 64 lowercase hex digits) |
+| `signing_secret` | Push signing secret (`whsec_` and standard base64 for 24–64 bytes) |
+| `previous_signing_secret` | Optional previous push signing secret in the same format during rotation |
+| `runner_client_id` | Optional public OAuth client ID for the computer runner (1–128 ASCII letters, digits, dots, underscores or hyphens). Use a separate registered public client, outside the reserved page namespace. |
+
+Add `runner_client_id` only after every serving replica runs a version that
+understands it. Older parsers reject unknown fields and disable the integration.
+Without it, computer setup is hidden on the page and in chat. The runner uses
+the same `url`, which must be reachable from users' computers, and the NyxID
+issuer named in that client's tokens. Neither address may require a secret.
+
+Unset leaves Workspaces unavailable without an error. An unreadable, missing,
+oversized, incomplete or malformed file disables Workspaces for this process.
+Startup and sign-in continue. The error identifies only the invalid field,
+or `GUILD_CONFIG_PATH` for file and structural errors. Never log paths,
+values or parser diagnostics. Configuration alone grants no access.
+[Withdraw shares](chat/14-guild.md#registration-and-withdrawal) and wait for
+archive before removing this setting. Outstanding shares produce one startup
+warning with a count and continue to block erasure.
+
 ### Engine and diagnostics
 
 The default NyxAgent assistant introduces **no environment variable**. Its catalog
@@ -219,12 +264,6 @@ configuration. The catalog row provides the upstream base URL. Readiness reports
 its required authentication settings; see [NyxAgent engine](chat/08-nyxagent-engine.md).
 Existing encryption-provider settings protect its per-conversation assistant credentials. Chat acknowledgements and access modes
 introduce no environment variables; permissions are stored per conversation.
-
-The Aevatar assistant chat wire-log diagnostic has no environment variable. It
-is gated by the `experimental:aevatar-chat-wire-log` runtime feature flag
-(default off), toggled platform-wide, per org cohort, or per user through the
-platform-admin feature-flag API with no redeploy. See
-`docs/assistant-wire-log.md`.
 
 The standalone remote credential accept routes are backend-served. In split
 frontend/backend deployments, reverse proxies must route
@@ -417,7 +456,7 @@ See [Token lifecycle security](SECURITY.md#credential-lifetime-configuration-and
 | `JWT_RELAY_REPLY_TTL_SECS` | `1800` (30 min) | Lifetime of the per-callback reply token issued with channel-relay inbound callbacks (see [CHANNEL_BOT_RELAY.md](CHANNEL_BOT_RELAY.md#reply-token)). Tokens authorize one send, scoped to one inbound message + conversation + agent. Repeated attachment downloads do not consume the send; edits require the consumed send token. |
 | `JWT_RELAY_CALLBACK_TTL_SECS` | `300` (5 min) | Lifetime of the signed channel-relay callback JWT sent in `X-NyxID-Callback-Token`. |
 | `JWT_RELAY_ACCESS_TTL_SECS` | `300` (5 min) | Lifetime of the `X-NyxID-User-Token` relay access token shipped to a bot callback URL. Kept short (vs. the 900s general access token) because it is a first-party bearer credential that leaves NyxID's trust boundary. It is usable only on proxy/LLM surfaces (rejected elsewhere), inherits the originating agent key's service/node allowlist, and is invalidated when that agent key is revoked. |
-| `JWT_ASSISTANT_FORWARD_TTL_SECS` | `300` (5 min) | **LEGACY / tombstone.** Was the TTL of the retired `assistant_forward` marker token. Live assistant capability uses a standard delegated access token whose 300-second lifetime is the compile-time constant `crypto::jwt::MCP_DELEGATION_TOKEN_TTL_SECS`; there is no environment variable for that lifetime, so setting this variable changes no live assistant token. See [Assistant Chat Architecture](chat/01-architecture.md#authorization-is-not-caller-passthrough). |
+| `JWT_ASSISTANT_FORWARD_TTL_SECS` | `300` (5 min) | Legacy configuration retained for compatibility. Only rejection tests construct this retired token. |
 | `SA_TOKEN_TTL_SECS` | `3600` (1 hour) | Service account token lifetime in seconds |
 
 First-party account sessions have a **fixed 30-day absolute lifetime** from login
@@ -460,7 +499,7 @@ CAE notification intents commit with revocation; receiver outages never block or
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MTLS_CLIENT_CERT_HEADER` | *(empty)* | HTTP header name carrying the URL-encoded client certificate PEM forwarded by an upstream mTLS-terminating reverse proxy. When set AND a broker token-exchange call (`POST /oauth/token` with `subject_token_type=urn:nyxid:params:oauth:token-type:binding-id`) carries that header, NyxID parses the cert, computes its SHA-256 thumbprint over the DER, and binds the issued access_token to it via the `cnf.x5t#S256` claim. The `mw/auth.rs` middleware then requires the same cert header on every API call using that token and rejects with 401 on mismatch. **OFF BY DEFAULT.** Operators MUST set this AND configure their proxy to strip the header from external requests before forwarding — otherwise an attacker can inject the header and forge a binding. Common values: `X-Client-Cert` (nginx with `proxy_set_header X-Client-Cert $ssl_client_escaped_cert;`), `x-amzn-mtls-clientcert` (AWS ALB), `x-forwarded-client-cert` (Envoy). DPoP (sent by the client itself, no proxy trust required) takes precedence when both headers are present. |
-| `BROKER_REQUIRE_SENDER_CONSTRAINT` | `false` | Startup default for sender-constraint enforcement. When the effective value is `false`, legacy unpinned broker bindings continue to exchange as bearer-compatible credentials, while new bindings are pinned if the client presents DPoP or trusted mTLS during authorization-code exchange. When the effective value is `true`, NyxID refuses to mint an unpinned broker binding and refuses to exchange any existing unpinned binding. Flip only after broker clients (for example aevatar) send DPoP or trusted mTLS on both authorization-code and broker token-exchange calls. Runtime DB override wins over this env value. |
+| `BROKER_REQUIRE_SENDER_CONSTRAINT` | `false` | Startup default for sender-constraint enforcement. When the effective value is `false`, legacy unpinned broker bindings continue to exchange as bearer-compatible credentials, while new bindings are pinned if the client presents DPoP or trusted mTLS during authorization-code exchange. When the effective value is `true`, NyxID refuses to mint an unpinned broker binding and refuses to exchange any existing unpinned binding. Flip only after broker clients send DPoP or trusted mTLS on both authorization-code and broker token-exchange calls. Runtime DB override wins over this env value. |
 | `BROKER_REQUIRE_ADMIN_CAPABILITY` | `false` | Startup default for admin-provisioned broker capability. When the effective value is `false`, the legacy `urn:nyxid:scope:broker_binding` scope trigger and authenticated developer-app self-service `broker_capability_enabled=true` remain accepted for compatibility. When the effective value is `true`, broker capability requires the admin-managed `OAuthClient.broker_capability_enabled` flag: anonymous DCR broker scope requests are rejected, developer-app create/update can set the flag only for platform admins, and broker detection ignores the scope trigger. Ops migration: have a platform admin set `broker_capability_enabled=true` for the broker client through Admin → OAuth Clients (or `PATCH /api/v1/admin/oauth-clients/{client_id}`), verify it no longer depends on the scope trigger, then flip the runtime broker setting. Runtime DB override wins over this env value. |
 
 ## Rate Limiting
@@ -468,7 +507,8 @@ CAE notification intents commit with revocation; receiver outages never block or
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RATE_LIMIT_PER_SECOND` | `10` | Cluster-wide sustained request rate |
-| `RATE_LIMIT_BURST` | `30` | Cluster-wide burst capacity and per-IP limit |
+| `RATE_LIMIT_BURST` | `30` | Cluster-wide burst capacity and default per-IP limit |
+| `RATE_LIMIT_PER_IP_PER_SECOND` | `RATE_LIMIT_BURST` | Maximum requests per client IP in each fixed one-second window. Accepts a positive `u32`. Unset, invalid or zero values use the configured burst capacity. |
 | `PLATFORM_SERVICE_RATE_LIMIT_PER_SECOND` | `0` | Sustained requests/second per user for each platform-credentialed service. Defaults to `0` (disabled): enabling a cap on a shared credential is a deliberate operator decision taken after observing real traffic, so it never arrives with a deploy. |
 | `PLATFORM_SERVICE_RATE_LIMIT_BURST` | `10` | Burst capacity per user for each platform-credentialed service. |
 | `PLATFORM_REQUIRE_OPERATION_POLICY` | `false` | Initially false. The first true process observation persists a sticky platform-policy cutover marker before serving. Actor-addressed master credentials then require durable activation and live observed support; roster/drain declarations are advisory, with this env true locally and on every live generation, plus explicit policies on the conservative inventory of active master-capable catalog rows. Missing policy blocks readiness; an explicit empty policy is distinct and denies all operations. Expired siblings or changing this env to false do not undo cutover. See [activation and maintenance recovery](SECURITY_ROLLOUT_READINESS.md). Server-chosen surfaces retain their separate policy contract. |
@@ -543,11 +583,22 @@ Legacy derivation couples pairing and other domains to encryption/JWT sources. A
 
 ## Product analytics and vendor erasure
 
+The [operational analytics counters](TELEMETRY.md#operational-analytics-monitoring)
+use the existing private `METRICS_BIND_ADDR` listener. No vendor key is needed
+for HTTP product metrics. The analytics-enabled gauge describes the optional
+relay separately. Keep the listener private and use a distinct Prometheus
+scrape job for each deployment.
+
+The production frontend's [anonymous public page-hit report](TELEMETRY.md#anonymous-public-page-hits)
+uses the frontend nginx log and generated label inventory. It requires
+`NYXID_PUBLIC_PAGE_HITS=true` on the frontend and is independent of the
+PostHog destination.
+
 | Variable | Default | Semantics |
 |---|---|---|
 | `NYXID_TELEMETRY_DSN` | unset | Backend PostHog ingestion key/project configuration. A configured destination never grants account/device permission; absent/false consent and pre-login events fail closed. |
 | `NYXID_TELEMETRY_HOST` | `https://us.i.posthog.com` | Backend ingestion base URL for an explicit `NYXID_TELEMETRY_DSN`; self-hosters can override it. The built-in share-back destination uses its compiled host. The default does not establish a hosted deployment's location or contracts. |
-| `NYXID_SHARE_ANALYTICS` | off | Enables the compiled analytics destination when no nonblank `NYXID_TELEMETRY_DSN` is supplied; an explicit DSN takes precedence. Still subject to the same account/device dispatch gate. |
+| `NYXID_SHARE_ANALYTICS` | off | Enables the compiled analytics destination when no nonblank `NYXID_TELEMETRY_DSN` is supplied. An explicit DSN takes precedence. Consented web pageviews sent to the shared project include the hostname from the deployment's configured `FRONTEND_URL`. All dispatch permission gates still apply. |
 | `NYXID_TELEMETRY_ERASURE_DESTINATIONS` | unset; empty inventory | JSON array of up to sixteen current/historical project APIs. Each object has only `id`, `api_host`, `project_id`, `personal_api_key`. `id` is 1–64 ASCII letters/digits/`-`/`_`, unique and not `unresolved`; `api_host` is an HTTPS origin without userinfo, path, query or fragment; `project_id` is 1–20 digits; the nonempty personal API key is at most 1024 bytes. Invalid configuration fails startup. Keys stay in runtime configuration; durable destination identities cannot be rebound to another project. Missing credentials leave erasure awaiting operator action; an empty list does not prove there is no historical vendor data. |
 
 The erasure credential is a project API credential, not the ingestion DSN. Preserve historical destination coverage and verify vendor processing; queue/HTTP acceptance is not deletion completion. See [TELEMETRY.md](TELEMETRY.md) for account/device controls, withdrawal, dispatch reconciliation and manual erasure evidence. `DO_NOT_TRACK` and `NYXID_TELEMETRY=off` further deny CLI events; `NYXID_TELEMETRY=on` does not grant consent.
@@ -763,7 +814,8 @@ AWS SigV4 response caching is process-local. `CLOUD_RESPONSE_CACHE_TTL_SECS` def
 | `PROXY_STREAM_IDLE_TIMEOUT_SECS` | `60` | Terminate a streamed proxy response if no chunk arrives within N seconds. For public HTTP proxy requests the same budget applies separately to forwarding through receipt of headers (504 on timeout) and to each pending upstream read. |
 | `WS_PASSTHROUGH_MAX_CONNECTIONS` | `200` | Maximum concurrent WebSocket passthrough connections across the cluster. MongoDB capacity slots enforce the global cap. |
 
-Direct HTTP requests reuse pooled connections. Each new HTTP or WebSocket connection resolves
+The ordinary direct HTTP proxy pool expires connections after 30 seconds of inactivity.
+This limit applies only to idle connections. Each new HTTP or WebSocket connection resolves
 and checks every downstream address before dialing. Literal IPs are checked at request selection.
 Ordinary buffered HTTP requests follow up to five redirects on the same scheme, host and port.
 A cross-origin redirect or a redirect for a one-shot upload comes back to the caller with its

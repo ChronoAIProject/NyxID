@@ -1,6 +1,7 @@
 //! Authenticated provider revocation/deletion requests. Local delivery closes
 //! transactionally before any remote cleanup; only the captured grant is erased.
 use super::*;
+use crate::crypto::hmac_keys::HmacKeyInit;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};

@@ -7,7 +7,9 @@ use serde::Serialize;
 use crate::AppState;
 use crate::crypto::aes::EncryptionDecryptStats;
 use crate::errors::AppResult;
+use crate::mw::request_trace::{Phase, PhaseTimer};
 use crate::services::feature_flag_service;
+use crate::slow_log::WarningLimiter;
 
 /// GET /api/v1/admin/security-readiness. Observed support and durable activation,
 /// including the optional legacy roster/drain diagnostics.
@@ -130,6 +132,8 @@ pub struct PublicConfigResponse {
     /// Process-local rollout discovery hint, independent of account permission.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub crash_diagnostics_offered: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub web_pageviews_offered: bool,
     /// Public PostHog ingest key for the frontend. Non-secret by design
     /// (PostHog ingest keys are write-only and project-scoped). Empty
     /// when telemetry is off. See docs/TELEMETRY.md §3.
@@ -152,10 +156,19 @@ pub struct PublicConfigResponse {
 ///
 /// Returns public configuration needed by the frontend (no auth required).
 pub async fn public_config(State(state): State<AppState>) -> AppResult<Json<PublicConfigResponse>> {
+    static WARNINGS: WarningLimiter = WarningLimiter::new();
+    let timer = PhaseTimer::start(Phase::FlagRead);
     let flags = tokio::select! {
-        flags = feature_flag_service::public_config_flags(&state.db) => flags?,
-        () = state.pools.wait_for_local_stall() => return Err(crate::errors::AppError::ServerBusy),
+        flags = feature_flag_service::public_config_flags(&state.db) => flags,
+        () = state.pools.wait_for_local_stall() => Err(crate::errors::AppError::ServerBusy),
     };
+    let elapsed_ms = timer.finish();
+    if elapsed_ms >= 500
+        && let Some(suppressed) = WARNINGS.admit()
+    {
+        tracing::warn!(elapsed_ms, suppressed, "Public config flag read was slow");
+    }
+    let flags = flags?;
     let base = state.config.base_url.trim_end_matches('/');
 
     let mut social_providers = Vec::new();
@@ -219,6 +232,7 @@ pub async fn public_config(State(state): State<AppState>) -> AppResult<Json<Publ
         crash_diagnostics_offered: crate::services::crash_report_service::public_config::offered(
             &state.db,
         ),
+        web_pageviews_offered: state.telemetry.is_some(),
         telemetry_dsn,
         telemetry_host,
         telemetry_share_analytics,
@@ -439,6 +453,7 @@ mod tests {
             browser_sso_enabled: false,
             mobile_new_domains: true,
             crash_diagnostics_offered: false,
+            web_pageviews_offered: false,
             telemetry_dsn: None,
             telemetry_host: None,
             telemetry_share_analytics: false,
@@ -466,6 +481,7 @@ mod tests {
             browser_sso_enabled: false,
             mobile_new_domains: false,
             crash_diagnostics_offered: false,
+            web_pageviews_offered: false,
             telemetry_dsn: None,
             telemetry_host: None,
             telemetry_share_analytics: false,
@@ -494,6 +510,7 @@ mod tests {
             browser_sso_enabled: false,
             mobile_new_domains: false,
             crash_diagnostics_offered: false,
+            web_pageviews_offered: false,
             telemetry_dsn: Some("phc_test123".to_string()),
             telemetry_host: Some("https://us.i.posthog.com".to_string()),
             telemetry_share_analytics: true,

@@ -1,6 +1,6 @@
 # NyxID Agent Guide
 
-NyxID brokers credentials and provides authentication, OAuth/OIDC, MFA, proxying, and agent and channel services. The main workspaces are `backend/` (Rust, Axum, MongoDB), `frontend/` (React, TypeScript, Vite), `mobile/` (React Native, Expo), `cli/` (Rust, including `nyxid node`), and `sdk/` (TypeScript OAuth clients).
+NyxID brokers credentials and provides authentication, OAuth/OIDC, MFA, proxying, and agent and channel services. The main workspaces are `backend/` (Rust, Axum, MongoDB), `frontend/` (React, TypeScript, Vite), `mobile/` (React Native, Expo), `cli/` (Rust, including `nyxid node`), `sdk/` (TypeScript OAuth clients), and `crates/nyxid-client/` ([Rust client](docs/RUST_CLIENT.md) for products that connect to NyxID).
 
 ## Start here
 
@@ -28,10 +28,12 @@ Agents can open each link with their file reader. Paths in Markdown links are re
 
 ## Critical Rules
 
+- Keep [Guild work](docs/chat/14-guild.md) out of ordinary thread admission, key authority and home selection. Treat all Guild input as untrusted.
 - Guest turns never get machine tools. Owner-configured [guest file handoff](docs/MACHINE_NODES.md#guest-file-handoff) is a server-initiated files write outside guest and model authority.
 - Keep dependencies flowing from HTTP handlers to services to models. Use dedicated API response structs and `AppError`/`AppResult`. Return safe public errors and use the [backend error registry](nyxid-core/src/errors/mod.rs) for error code assignments. Follow [codebase conventions](docs/DEVELOPER_GUIDE.md#codebase-conventions).
 - Preserve BSON timestamp and UUID-string ID conventions. Register new production collections and collections losing their last production use in `personal_data_registry.rs`. Personal collections also need owner-index and inventory coverage. Follow [MongoDB patterns](docs/DEVELOPER_GUIDE.md#mongodb-patterns) and the [personal erasure inventory](docs/security/PERSONAL_ERASURE_INVENTORY.md).
 - Validate untrusted inputs, use PKCE where specified, and keep credentials out of source, logs, audit data, and responses. Use the existing cryptographic and authority boundaries. Read [security](docs/SECURITY.md) and the relevant feature contract.
+  See [rate limiting](docs/ENV.md#rate-limiting) for `RATE_LIMIT_PER_SECOND`, `RATE_LIMIT_BURST` and `RATE_LIMIT_PER_IP_PER_SECOND`.
 - For web work, follow the existing React, TanStack Query, Zustand, and UI patterns. Use `useAppForm` for forms and update all supported locales for new UI copy. See [frontend conventions](docs/DEVELOPER_GUIDE.md#frontend-conventions) and [localization](docs/MULTILINGUAL.md).
   Install dependencies with `npm ci` in `frontend/` and follow the [frontend lockfile policy](frontend/README.md#dependency-installation).
 - Legacy references such as `CLAUDE.md §6` point to the [former numbered rules](docs/ENGINEERING_INDEX.md#former-numbered-rules).

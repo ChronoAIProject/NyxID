@@ -196,6 +196,70 @@ async fn steer_exact(
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
     let row = engine::get_public(&state.db, &owner, id).await?;
+    dispatch(state, auth, row, body, policy, desktop, None).await
+}
+
+pub(in crate::handlers) async fn guild_input(
+    state: &AppState,
+    run: &crate::models::guild_run::Run,
+    input: crate::models::guild_turn::Input,
+    text: String,
+) -> AppResult<bool> {
+    let id = run
+        .conversation_id
+        .as_deref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let row = engine::get(&state.db, &run.user_id, id).await?;
+    crate::services::guild::worker::check_turn(&state.db, &row).await?;
+    workspace_input(
+        state,
+        row,
+        run.turn_id
+            .as_deref()
+            .ok_or(AppError::AssistantTurnRequired)?,
+        steering::WorkspaceInput::Worker(input),
+        text,
+    )
+    .await
+}
+
+pub(in crate::handlers) async fn workspace_input(
+    state: &AppState,
+    row: AssistantConversation,
+    turn: &str,
+    source: steering::WorkspaceInput,
+    text: String,
+) -> AppResult<bool> {
+    let auth = super::super::assistant_team::owner_auth(&row.user_id)?;
+    let body = SteerRequest {
+        text,
+        turn_id: turn.into(),
+        client_request_id: format!("guild-{}", source.input().receipt_id),
+    };
+    let response = dispatch(
+        state,
+        &auth,
+        row,
+        body,
+        Some(super::SERVER_TURN_POLICY),
+        None,
+        Some(source),
+    )
+    .await?;
+    Ok(response.status() == StatusCode::OK)
+}
+
+async fn dispatch(
+    state: &AppState,
+    auth: &AuthUser,
+    row: AssistantConversation,
+    body: SteerRequest,
+    policy: Option<BillingRoutePolicy>,
+    desktop: Option<crate::services::machine_desktop_service::handoff::Continuation>,
+    guild: Option<steering::WorkspaceInput>,
+) -> AppResult<Response> {
+    let owner = auth.user_id.to_string();
+    let id = row.id.as_str();
     if body.text.trim().is_empty()
         || body.text.chars().count() > steering::MAX_CHARS
         || body.client_request_id.is_empty()
@@ -224,7 +288,10 @@ async fn steer_exact(
         return Ok(refusal("invalid_request"));
     }
     // Reserve rechecks Stop/liveness in the same transaction that appends the row.
-    let message = match Box::pin(steering::reserve_with_desktop(
+    let requester = guild
+        .as_ref()
+        .is_some_and(steering::WorkspaceInput::requester);
+    let message = match Box::pin(steering::reserve_input(
         &state.db,
         &owner,
         id,
@@ -232,6 +299,7 @@ async fn steer_exact(
         &body.client_request_id,
         &body.text,
         desktop,
+        guild.map(|source| (source, cap.max_per_turn)),
     ))
     .await?
     {
@@ -245,11 +313,12 @@ async fn steer_exact(
     };
     let receipt = message.steering.as_ref().unwrap();
     let current = engine::get(&state.db, &owner, id).await?;
-    let local_refusal = steering::unavailable(&current, &body.turn_id).or_else(|| {
-        (current.credential_api_key_id != credential.api_key_id
-            || row.credential_api_key_id != credential.api_key_id)
-            .then_some("no_active_turn")
-    });
+    let local_refusal =
+        steering::unavailable_for(&current, &body.turn_id, requester).or_else(|| {
+            (current.credential_api_key_id != credential.api_key_id
+                || row.credential_api_key_id != credential.api_key_id)
+                .then_some("no_active_turn")
+        });
     let outcome = if let Some(code) = local_refusal {
         ("refused", Some(code), refusal(code).status().as_u16())
     } else {

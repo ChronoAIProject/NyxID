@@ -373,6 +373,10 @@ async fn scripted_windows_with_limit(
         .await
         .unwrap();
     let mut row = claim.conversation;
+    if capacity.is_some() {
+        cache_reasoning_profile(&state, &row.model).await;
+        row.reasoning_effort = Some("high".into());
+    }
     let initiating = engine::messages(&state.db, OWNER, &row.id, 10, None)
         .await
         .unwrap()
@@ -473,6 +477,12 @@ async fn scripted_windows_with_limit(
     let calls = calls.lock().await;
     assert!(calls.iter().all(|call| call.body["background"] == true));
     if let Some(index) = capacity {
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.body["reasoning"] == json!({"effort":"high"}))
+        );
+        assert_eq!(calls[index].body, calls[index + 1].body);
         assert!(
             calls[index + 1]
                 .received_at

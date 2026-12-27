@@ -122,7 +122,7 @@ Which identity fields are included depends on the service configuration (`identi
 |--------|-------|-------------|
 | `X-NyxID-Identity-Token` | JWT string | Short-lived identity assertion (60 sec TTL) |
 
-Contains user claims (`sub`, `email`, `name`) signed by NyxID. Useful for downstream services that want to cryptographically verify user identity without calling NyxID.
+NyxID signs the subject and configured profile fields. The catalog-only `identity_include_principal` switch adds [principal claims](SECURITY.md#principal-claims). A call authenticated by a delegated token is an agent call without a verified parent key. Merely injecting a delegation token into an outbound request does not change the identity of its caller.
 
 #### Provider Credentials (if service has provider requirements)
 

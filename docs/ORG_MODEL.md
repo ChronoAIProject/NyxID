@@ -521,13 +521,27 @@ Every direct add, including one initiated by a platform administrator with organ
 | POST | `/orgs/{id}/leave` | Revoke the caller’s membership. A sole active administrator receives 409. |
 | GET | `/orgs/{id}/members/{member_id}/removal-impact` | Preview the effect of leaving or removing an active member. |
 
+The [administrative handover](ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+list uses revoked memberships only. The reactivation transaction cancels
+outstanding offers from that departure and records their cancellation.
+Reactivation leaves completed transfers intact.
+
 The first-party member or an active organization administrator can preview
 the warning before confirming. `bots` lists active organization bot labels for
 live links to the member's personal specialists. `connections` lists active
 organization connection slugs in scope referenced by live personal agent
 grants, model routes or enabled triggers. Each list counts organization
-resources once regardless of the number of references. No private names,
-identifiers or counts are returned. The preview is advisory and may change
+resources once regardless of the number of references. An administrator
+reviewing another member never receives private names, IDs or counts.
+With combined handovers enabled, only the member's own response can include
+`personal` choices for **Hand over first**. The member sees personal
+specialists on organization bots or groups and assistant automations
+delivering to organization channels. Each lookup reads at most 101 rows,
+using the extra row to detect truncation. The response includes at most 100
+items and sets `personal_truncated` if any lookup or the list is partial.
+The dialog preselects the item and leaves the recipient empty. Leaving
+remains optional at every step.
+The preview is advisory and may change
 before revocation. An unavailable preview is shown explicitly and does not
 prevent revocation.
 
@@ -864,7 +878,7 @@ These rows are dead state once the org is gone. Cleanup retains the rows needed 
 - **Service accounts:** discover up to 100 inactive, owned parents; remove their tokens, provider tokens and pending OAuth states, then delete only those selected parents with the original owner/inactive filters.
 - **Catalog services:** discover up to 100 inactive, owned parents; remove endpoints and provider requirements, then delete only those selected parents. Both explicit ownership and the legacy creator fallback are respected.
 - **OAuth clients:** the existing per-client transaction requires an inactive, org-owned client, advances its Machine security revision and retains the bounded Machine cancellation outbox protocol. It then removes refresh tokens, consents and **unused** authorization codes before deleting that exact client. A child-delete failure rolls back this client unit; a reactivation that won first retains its children and returns the existing conflict. Used authorization codes retain their existing lifetime. Client-child indexes keep these deletes scoped to that client's rows.
-- **Conversations:** legacy event logs are removed before their conversation parents. Hidden assistant conversations keep their existing settlement checks and per-conversation cleanup transactions; recovery receipts and financial evidence retain their own protocols.
+- **Conversations:** legacy event logs are removed before their conversation parents. Only an exact hidden workspace thread and credential binding excludes its internal key from the independent API key blockers. Withdraw workspace shares and retire their jobs with the deletion marker. Stop outstanding turns, delete the organization's workspace threads through normal thread deletion and check active keys again before completion. Hidden assistant conversations keep their existing settlement checks and per-conversation cleanup transactions; recovery receipts and financial evidence retain their own protocols.
 - **Memberships:** ordinary and revoked memberships leave in the existing 100-row transactions with enrollment repair receipts. All active admins remain until the final org-row/completion-audit transaction, so competing deleting admins cannot remove each other's retry authority. Their enrollment repair receipts commit in that final transaction too.
 
 The measured operating range for the blocking request is up to 20,000 refresh-token rows, 1,000 consents and 1,000 unused codes per client under approximately 25 rotating token updates per second, and 1,000 retained admins without membership churn in the final unit. These are operating guidelines, not new input limits. Above that population or write load, use a quiet maintenance window and the ordinary revocation/expiry paths before retrying; do not delete join parents manually. If an existing transaction exhausts its retry budget on a definite write failure, the caller gets the existing database error (500/1007), that unit rolls back, and earlier cleanup remains committed and retryable. An unconfirmed commit can already have committed the whole unit; retrying resolves that existing uncertainty against durable state.

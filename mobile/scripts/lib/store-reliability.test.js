@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { publishRows } = require("./store-reliability");
+const { spawnSync } = require("node:child_process");
+const { publishRows, storeImportReady } = require("./store-reliability");
 
 const ios = {
   platform: "ios",
@@ -17,6 +18,58 @@ const sample = {
   },
   now: new Date("2026-12-03T00:00:00Z"),
 };
+
+test("store imports only require their own credentials and a valid production destination", () => {
+  const env = { ...sample.env, GITHUB_ACTIONS: "true" };
+  const apple = {
+    ...env,
+    PROD_APPLE_ASC_APP_ID: "123",
+    ASC_API_KEY_ID: "test",
+    ASC_API_KEY_ISSUER_ID: "test",
+    ASC_API_KEY_P8: "test",
+  };
+  const play = { ...env, PLAY_SERVICE_ACCOUNT_JSON: "{}" };
+  assert.ok(storeImportReady("ios", apple));
+  assert.ok(storeImportReady("android", play));
+  assert.throws(
+    () => storeImportReady("android", apple),
+    /PLAY_SERVICE_ACCOUNT_JSON/,
+  );
+  assert.throws(() => storeImportReady("ios", play), /ASC_API_KEY_P8/);
+  assert.throws(
+    () =>
+      storeImportReady("ios", {
+        ...apple,
+        PROD_PERFORMANCE_POSTHOG_HOST: "http://unsafe",
+      }),
+    /Invalid production PostHog/,
+  );
+});
+
+test("the import commands only skip missing configuration for optional CI runs", () => {
+  for (const script of ["app-store-reliability", "play-vitals"]) {
+    const run = (optional) =>
+      spawnSync(process.execPath, [require.resolve("../" + script)], {
+        env: {
+          GITHUB_ACTIONS: "true",
+          STORE_IMPORT_OPTIONAL: optional,
+          PROD_PERFORMANCE_POSTHOG_TOKEN: "phc_never_log_this",
+        },
+        encoding: "utf8",
+      });
+    const skipped = run("true");
+    assert.equal(skipped.status, 0);
+    assert.match(
+      skipped.stderr,
+      /::warning::Skipped .*PROD_PERFORMANCE_POSTHOG_HOST/,
+    );
+    const required = run("false");
+    assert.equal(required.status, 1);
+    assert.match(required.stderr, /Missing store reporting settings/);
+    for (const result of [skipped, required])
+      assert.doesNotMatch(result.stdout + result.stderr, /never_log_this/);
+  }
+});
 
 test("only posts the bounded aggregate event to the configured performance project", async () => {
   let posted;

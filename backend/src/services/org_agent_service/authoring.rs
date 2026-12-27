@@ -221,6 +221,10 @@ pub(crate) async fn replace(
                     .session(&mut *tx)
                     .await?
                     .ok_or_else(stale)?;
+                if usage.narrowed() {
+                    crate::services::guild::registration::suspend_in_session(db, tx, org, id)
+                        .await?;
+                }
                 security_effect_service::enqueue_in_session(db, tx, std::slice::from_ref(intent))
                     .await?;
                 Ok(saved)

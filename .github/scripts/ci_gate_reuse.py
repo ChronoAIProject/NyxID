@@ -14,6 +14,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -178,10 +179,10 @@ def _parse_time(value: str | None) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def newest_completed_successful_run(
+def newest_run(
     runs: Iterable[Mapping[str, Any]], head_sha: str
 ) -> Mapping[str, Any] | None:
-    """Return the newest attempt only when that attempt completed successfully."""
+    """Select the newest attempt before considering its status."""
 
     matching = [run for run in runs if run.get("head_sha") == head_sha]
     if not matching:
@@ -194,8 +195,17 @@ def newest_completed_successful_run(
         ),
         reverse=True,
     )
-    newest = matching[0]
-    if newest.get("status") != "completed" or newest.get("conclusion") != "success":
+    if len(matching) > 1 and all(matching[0].get(key) == matching[1].get(key)
+                                 for key in ("run_number", "run_attempt")):
+        raise WorkflowIdentityError("ambiguous_run")
+    return matching[0]
+
+
+def newest_completed_successful_run(
+    runs: Iterable[Mapping[str, Any]], head_sha: str
+) -> Mapping[str, Any] | None:
+    newest = newest_run(runs, head_sha)
+    if not newest or newest.get("status") != "completed" or newest.get("conclusion") != "success":
         return None
     return newest
 
@@ -629,8 +639,9 @@ def assess_tree_and_jobs(
     )
 
 
-def _run_jobs(api: Callable[[str], Any], run_id: int) -> list[Mapping[str, Any]]:
-    pages = api(f"repos/{{repo}}/actions/runs/{run_id}/jobs?per_page=100")
+def _run_jobs(api: Callable[[str], Any], run_id: int, attempt: int | None = None) -> list[Mapping[str, Any]]:
+    suffix = f"/attempts/{attempt}" if attempt is not None else ""
+    pages = api(f"repos/{{repo}}/actions/runs/{run_id}{suffix}/jobs?per_page=100")
     if isinstance(pages, Mapping):
         return list(pages.get("jobs") or [])
     return [job for page in pages for job in (page.get("jobs") or [])]
@@ -665,10 +676,7 @@ def _validated_merged_main_pr(
     return number, full_name
 
 
-def _release_test_tree(
-    run: Mapping[str, Any], repository: str, number: int,
-    git_tree: Callable[[str], str], api: Callable[[str], Any],
-) -> str:
+def _release_test_commit(run: Mapping[str, Any], repository: str, number: int) -> str:
     # Local reusable workflows run from the caller's commit. Actions records
     # their resolved refs and SHAs even when the merged run has no PR array.
     ref = f"refs/pull/{number}/merge"
@@ -688,8 +696,16 @@ def _release_test_tree(
     commit = commit.lower()
     if re.fullmatch(r"[0-9a-fA-F]{40}", suffix) and suffix.lower() != commit:
         raise WorkflowIdentityError("release_test_commit_unavailable")
+    return commit
+
+
+def _release_test_tree(
+    run: Mapping[str, Any], repository: str, number: int,
+    git_tree: Callable[[str], str], api: Callable[[str], Any],
+) -> tuple[str, str]:
+    commit = _release_test_commit(run, repository, number)
     try:
-        return git_tree(commit)
+        return commit, git_tree(commit)
     except subprocess.CalledProcessError:
         # GitHub may stop advertising the synthetic merge after the PR closes.
         obj = api(f"repos/{repository}/git/commits/{commit}")
@@ -699,7 +715,19 @@ def _release_test_tree(
         tree_sha = tree.get("sha") if isinstance(tree, Mapping) else None
         if not isinstance(tree_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
             raise WorkflowIdentityError("release_test_tree_unavailable")
-        return tree_sha
+        return commit, tree_sha
+
+
+@dataclass(frozen=True)
+class PendingRun:
+    number: int
+    head_repository: str
+    head_branch: str
+    head_sha: str
+    tested_commit: str
+    tree: str
+    run_id: int
+    attempt: int
 
 
 def decide_from_api(
@@ -716,14 +744,15 @@ def decide_from_api(
     event: str,
     ref: str,
     reusable_workflows: Mapping[str, Mapping[str, Any]] | None = None,
+    wait_seconds: int = 150 * 60,
+    summary: str | None = None,
 ) -> Decision:
     """Resolve a publish event using injected API/git functions."""
 
     if event == "workflow_dispatch":
         return _fallback("workflow_dispatch", "none")
 
-    current_tree: str | None = None
-    try:
+    def lookup(expected: PendingRun | None) -> Decision | PendingRun:
         current_tree = git_tree(sha)
         if git_blob is None or workflow_blob is None:
             return _fallback("workflow_blob_unavailable", "none", current_tree=current_tree)
@@ -785,7 +814,7 @@ def decide_from_api(
         )
         runs = runs_response.get("workflow_runs", []) if isinstance(runs_response, Mapping) else runs_response
         runs = [run for run in (runs or []) if run.get("event") == "pull_request"]
-        run = newest_completed_successful_run(runs or [], head_sha)
+        run = newest_run(runs, head_sha)
         if run is None:
             return _fallback("successful_pr_run_missing", "main", current_tree=current_tree,
                              head_sha=head_sha)
@@ -820,7 +849,7 @@ def decide_from_api(
                                   f"/attempts/{int(run['run_attempt'])}")
             else:
                 run_details = run
-            tested_tree = _release_test_tree(run_details, repository, number_m, git_tree, api)
+            tested_commit, tested_tree = _release_test_tree(run_details, repository, number_m, git_tree, api)
         else:
             pr_h = _exactly_one_pr(
                 api(f"repos/{repository}/commits/{head_sha}/pulls"), "head_commit_pr_ambiguous"
@@ -836,17 +865,68 @@ def decide_from_api(
             if not git_is_ancestor(parent_sha, head_sha):
                 return _fallback("pr_behind_main", "main", current_tree=current_tree,
                                  head_sha=head_sha)
+            tested_commit = head_sha
             tested_tree = git_tree(head_sha)
-        jobs = _run_jobs(api, int(run["id"]))
+        completed = run.get("status") == "completed"
+        if expected or not completed:
+            if tested_tree != current_tree or not current_tree:
+                return _fallback("tree_mismatch", "pull_request", head_sha=head_sha,
+                                 current_tree=current_tree, tested_tree=tested_tree, run_id=run.get("id"))
+            run_id, attempt = run.get("id"), run.get("run_attempt")
+            if (type(run_id) is not int or run_id <= 0 or type(attempt) is not int or attempt <= 0
+                    or not isinstance(head_branch, str) or not head_branch or run.get("head_branch") != head_branch):
+                raise WorkflowIdentityError("pending_run_identity_missing")
+            candidate = PendingRun(number_m, head_repository, head_branch, head_sha,
+                                   tested_commit, current_tree, run_id, attempt)
+            if expected and candidate != expected:
+                raise WorkflowIdentityError("pending_run_identity_changed")
+            if not completed:
+                if (run.get("status") not in {"queued", "in_progress", "pending", "waiting", "requested"}
+                        or run.get("conclusion") is not None):
+                    raise WorkflowIdentityError("unexpected_run_status")
+                return candidate
+        if run.get("conclusion") != "success":
+            reason = "pr_run_cancelled" if run.get("conclusion") == "cancelled" else "pr_run_unsuccessful"
+            return _fallback(reason, "main", head_sha=head_sha, current_tree=current_tree)
+        jobs = _run_jobs(api, int(run["id"]), expected.attempt if expected else None)
         return assess_tree_and_jobs(
             workflow=workflow, reusable_workflows=reusable_workflows,
             current_tree=current_tree, tested_tree=tested_tree, jobs=jobs,
             source="pull_request", run=run, head_sha=head_sha,
         )
+
+    def log_wait(message: str) -> None:
+        line = f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {message}"
+        print(line, file=sys.stderr, flush=True)
+        if summary:
+            with open(summary, "a", encoding="utf-8") as out:
+                print(f"- {line}", file=out)
+
+    pending = None
+    deadline = time.monotonic() + wait_seconds
+    try:
+        result = lookup(None)
+        if isinstance(result, Decision):
+            return result
+        pending = result
+        log_wait(f"Started waiting for PR #{pending.number}, run {pending.run_id}, attempt {pending.attempt}")
+        decision = _fallback("pr_wait_timeout", "main")
+        while (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(60, remaining))
+            if time.monotonic() >= deadline:
+                break
+            result = lookup(pending)
+            if isinstance(result, Decision) and time.monotonic() < deadline:
+                decision = result
+                break
     except WorkflowIdentityError as exc:
-        return _fallback(exc.reason, "main", current_tree=current_tree)
+        decision = _fallback(exc.reason, "main")
     except Exception as exc:  # Any API/git ambiguity fails open to full CI.
-        return _fallback(f"lookup_error:{type(exc).__name__}", "error")
+        decision = _fallback(f"lookup_error:{type(exc).__name__}", "error")
+    if pending:
+        outcome = "reuse eligible jobs" if decision.reuse else "run full gate"
+        log_wait(f"Finished waiting for run {pending.run_id}, {outcome} ({decision.reason})")
+    return decision
 
 
 class GitHubApi:
@@ -856,7 +936,7 @@ class GitHubApi:
     def __call__(self, path: str) -> Any:
         path = path.replace("{repo}", self.repository)
         command = ["gh", "api", "--paginate", "--slurp", path]
-        result = subprocess.run(command, check=True, capture_output=True, text=True)
+        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
         pages = json.loads(result.stdout)
         if not isinstance(pages, list) or len(pages) == 1:
             return pages[0] if isinstance(pages, list) and pages else pages
@@ -894,7 +974,7 @@ class GitObjects:
         self._fetch(ancestor, descendant)
         result = subprocess.run(
             ["git", "merge-base", "--is-ancestor", ancestor, descendant],
-            capture_output=True, text=True,
+            capture_output=True, text=True, timeout=60,
         )
         if result.returncode == 0:
             return True
@@ -908,7 +988,7 @@ class GitObjects:
         for commit in commits:
             result = subprocess.run(
                 ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
-                capture_output=True, text=True,
+                capture_output=True, text=True, timeout=60,
             )
             if result.returncode != 0:
                 missing.append(commit)
@@ -917,7 +997,7 @@ class GitObjects:
 
     @staticmethod
     def _run(*args: str) -> str:
-        result = subprocess.run(["git", *args], check=True, capture_output=True, text=True)
+        result = subprocess.run(["git", *args], check=True, capture_output=True, text=True, timeout=60)
         return result.stdout.strip()
 
 
@@ -1009,6 +1089,7 @@ def main(argv: list[str] | None = None) -> int:
                 event=args.event,
                 ref=args.ref,
                 reusable_workflows=workflows,
+                summary=args.summary,
             )
     if args.summary:
         _write_summary(decision, args.summary)

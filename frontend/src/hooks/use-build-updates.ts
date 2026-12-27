@@ -1,3 +1,4 @@
+import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { useEffect, useRef, useState } from "react";
 import type { QueryClient } from "@tanstack/react-query";
 import { router } from "@/router";
@@ -24,8 +25,7 @@ export function useBuildUpdates(ready: boolean, queryClient: QueryClient) {
   const updatesRef = useRef<ReturnType<typeof startBuildUpdates> | null>(null);
   useEffect(() => {
     if (!pending) return;
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, pending.detectedAt + UPDATE_REMINDER_DELAY - Date.now()));
-    return () => clearTimeout(timer);
+    return scheduleDeadline(pending.detectedAt + UPDATE_REMINDER_DELAY, setNow);
   }, [pending]);
   useEffect(() => {
     if (!import.meta.env.PROD || !ready) return;

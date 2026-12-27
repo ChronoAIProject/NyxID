@@ -181,6 +181,7 @@ async fn restricted_agent_retries_and_polls_without_gaining_access() {
     );
     let Json(preview) = preview_connect_link(
         State(state.clone()),
+        Ok(crate::mw::auth::OptionalAuthUser(None)),
         ConnectInfo("127.0.0.1:4356".parse().unwrap()),
         HeaderMap::new(),
         Json(PreviewConnectLinkRequest { token: raw.into() }),

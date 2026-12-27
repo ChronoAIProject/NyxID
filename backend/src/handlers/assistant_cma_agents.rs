@@ -369,14 +369,14 @@ async fn relay_events(
     let mut upstream = gateway
         .open_event_stream(&owner, &row.cma_agent_id, response_id.as_deref(), cursor)
         .await?;
+    // Cover both upstream reads and authority checks, including buffered frames.
+    let deadline = Instant::now() + Duration::from_secs(MAX_STREAM_SECONDS);
     let stream = async_stream::stream! {
-        let started=Instant::now();let mut checked=checked;let mut buffer=Vec::new();let mut received=0usize;
+        let mut checked=checked;let mut buffer=Vec::new();let mut received=0usize;
         let mut interval=authority_interval(checked);
-        let lifetime=tokio::time::sleep(Duration::from_secs(MAX_STREAM_SECONDS));tokio::pin!(lifetime);
         'relay: loop {
             tokio::select! {
                 biased;
-                _=&mut lifetime=>break,
                 _=interval.tick()=>{
                     if stream_authority(&state,&gateway,&owner,auth.session_id,&row,response_id.as_deref(),false).await.is_err() {yield Ok::<Bytes,std::io::Error>(observation_error());break;}
                     authority_check_completed(&mut checked,&mut interval);
@@ -391,7 +391,7 @@ async fn relay_events(
                         if !matches!(validate_frame(&frame[..end],&row.cma_agent_id,response_id.as_deref()),Ok(true)) {yield Ok(observation_error());break 'relay;}
                         // Recheck after downstream backpressure, before releasing
                         // any buffered frame; no observation renews the lifetime.
-                        if started.elapsed()>=Duration::from_secs(MAX_STREAM_SECONDS) {break 'relay;}
+                        if Instant::now()>=deadline {break 'relay;}
                         if checked.elapsed()>=AUTHORITY_INTERVAL {
                             if stream_authority(&state,&gateway,&owner,auth.session_id,&row,response_id.as_deref(),false).await.is_err() {yield Ok(observation_error());break 'relay;}
                             authority_check_completed(&mut checked,&mut interval);
@@ -410,7 +410,7 @@ async fn relay_events(
             ("cache-control", "private, no-store"),
             ("x-accel-buffering", "no"),
         ],
-        Body::from_stream(stream),
+        Body::from_stream(stream.take_until(tokio::time::sleep_until(deadline))),
     )
         .into_response();
     // These GETs observe a remote task; cursors resume recorded events without

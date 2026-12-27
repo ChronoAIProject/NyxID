@@ -68,7 +68,7 @@ pub struct RuntimeLimits {
     pub max_output_tokens: u32,
 }
 
-#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SetupResources {
     #[serde(default)]
     pub observed_telegram_bot_id: Option<String>,

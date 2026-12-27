@@ -385,7 +385,10 @@ on matching stored SYSTEM catalog operations for `api-lark`, `api-lark-bot`,
 `api-feishu` and `api-feishu-bot`. Custom services, edited contracts and mounted
 specifications, including a mounted copy of the hosted overlay, cannot grant
 this capability. User uploads retain their live conversation/key/retention checks;
-tool images retain their producing-live-turn fence. Consent binds the exact
+tool images and [eligible tool PDFs](chat/10-uploads.md#binary-tool-files) require
+their producing live turn. For a tool PDF the caller must supply
+`parent_type: "bitable_file"`. NyxID refuses a mismatched parent type before
+approval. Consent binds the exact
 canonical multipart bytes and boundary content type. When admission to this live-chat
 operation requires a body limit, NyxID checks the caller's JSON arguments before
 attachment lookup. Uploads authorized without a body limit retain the original
@@ -417,13 +420,32 @@ and use the same unchanged validator. Endpoint contract digests bind this
 parameter metadata, so adding or removing the opt-in invalidates an old exact
 approval; argument and execution-authority digest formats are unchanged.
 
-The GitHub contents overlay opts in its repository path. Its current overlay has
-no create/update/delete-file or Git tree/blob operations to annotate; any such
-addition must declare file-path parameters explicitly (tree/blob SHA identifiers
-and JSON-body paths do not need this option). Drive and Lark/Feishu overlays use
-file/document IDs or tokens, not multi-segment path parameters.
+The [GitHub overlay](#hosted-catalog-overlay-specs) opts in the path for both
+contents operations and the ref for `get_ref`. For example, `heads/feature/x`
+retains its slashes and `src/a b/file.ts` becomes `src/a%20b/file.ts`. The
+fully qualified ref in the create request is a JSON string. Drive and Lark/Feishu
+overlays use file/document IDs or tokens.
 
 The spec is fetched through a hardened path with DNS pinning, 5MB response size limit, redirect policy, and 60-second caching. Specs may be JSON or YAML: JSON is parsed first and behaves as before; any other body is read as a single YAML 1.2 document (`yes`/`no` stay strings, integer response codes become string keys, anchors, aliases and `<<` merge keys expand) and must be a mapping with an `openapi`, `swagger`, or `asyncapi` field, so text or HTML pages are never taken for a spec. Expanded YAML is bounded separately from the response size (1,000,000 nodes, 10 MiB of text, 64 levels of nesting), which rejects alias bombs. At most four YAML documents are parsed at once per server; a request that waits more than 10 seconds for a slot is answered with 429, while JSON specs never wait. Failures report `Spec was not valid JSON or YAML: <reason>`. The manual `POST /services/{id}/discover-endpoints` route uses the same parser.
+
+For MCP, instance-mounted specs normally use a separate 60-second cache entry
+per owner. A URL under `/public/s/{slug}/` on the configured `BASE_URL`
+origin or a [configured API alias](DOMAIN_MIGRATION.md) serves anonymous content.
+Each server process shares up to 128 such entries across owners, keyed by the
+full fetch URL including its query. Concurrent loads of the same URL share a
+refresh. Each fetch uses the same hardened HTTP path and counts against the
+public proxy's per-IP and daily limits.
+
+MCP refreshes a public entry on the first request after ten minutes. On
+HTTP 429, a server error, a transport failure or an unusable response body,
+MCP logs a warning and serves the last usable copy for up to 24 hours from
+its successful load. It waits up to ten minutes before retrying, without
+extending that deadline. Other unsuccessful HTTP statuses invalidate the
+copy, including 404 when a public rule is disabled. Without a usable copy,
+MCP uses the [mounted-spec fallback](#hosted-catalog-overlay-specs). It waits
+60 seconds to retry an invalid or oversized document, a document with no
+operations, or an HTTP status that invalidates the copy. After HTTP 429,
+5xx, transport errors or local failures, the next request may retry immediately.
 
 ### Connector image publication
 
@@ -565,9 +587,67 @@ GET /api/v1/catalog-specs/{spec_key}/openapi.json
 
 A valid instance-mounted `openapi_spec_url` (set via `nyxid service update --openapi-spec-url`) **overrides** the catalog template's registered endpoint rows for that instance -- the per-instance spec is a deliberate user decision. A broken or empty instance spec falls back to the template rows when they exist (so a bad override never takes a working catalog service offline); with no rows either, it degrades to the generic proxy tool like a custom endpoint.
 
+MCP keeps parsed operations with the fetched document. Replacing or evicting
+the document also discards its parsed operations. Each request still applies
+live service grants, publication, operation scopes and catalog bindings.
+Outside the [shared public cache](#catalog-endpoint-discovery), concurrent
+MCP loads for the same owner and mounted URL share a fetch. A non-2xx
+response, oversized body or invalid JSON/YAML sets a 60-second retry
+deadline. An empty or invalid OpenAPI operation list also uses the 60-second
+deadline. MCP logs a cached failure once and uses the usual fallback until
+expiry. Timeouts, cancellation, transport errors,
+local parser resource limits and address refusals set no retry deadline.
+Each replica tracks up to 128 owner and URL pairs. Manual discovery and
+documentation reads can retry immediately.
+
 Admin-created catalog services get the same treatment: any active HTTP service with an `openapi_spec_url` and **zero** endpoint rows has discovery run automatically -- once at startup (background sweep) and whenever an admin creates or updates the service with a spec URL. The fetch uses the hardened SSRF-checked path, so spec URLs on private/internal hosts still require the manual `POST /services/{id}/discover-endpoints` route. Services with any existing endpoint rows are never touched automatically; re-run manual discovery to refresh them.
 
-A weekly `catalog-spec-drift` workflow (`scripts/check-catalog-spec-drift.py`) verifies every overlay operation still exists in the official upstream spec for providers that publish one (OpenAI, X, Discord, ElevenLabs, Telnyx, Twilio). A red run means a provider moved or removed an operation; update the overlay by hand -- overlays are never auto-updated.
+A weekly `catalog-spec-drift` workflow (`scripts/check-catalog-spec-drift.py`) verifies every overlay operation still exists in the official upstream spec for providers that publish one (including GitHub, OpenAI, X, Discord, ElevenLabs, Telnyx and Twilio). A red run means a provider moved or removed an operation. Update the overlay by hand.
+
+The GitHub OAuth and PAT catalogs share 28 operations. For a one-file change,
+use the owner's selected connection and repository throughout.
+
+1. Read the base with `get_ref` (for example, `heads/main`). Pass its
+   `object.sha` to `create_ref` with the new `refs/heads/feature/x`. This is a
+   Change, like `create_pull_request`. It cannot move an existing ref.
+2. Use `create_or_update_file` with a repository-relative path, commit message,
+   base64 content and explicit branch name such as `feature/x`. Replacing a file
+   also requires the current blob `sha` from `get_file_contents` on that branch.
+   GitHub enforces the blob precondition. The tool schema requires `branch`
+   and typed MCP dispatch rejects a missing, blank or non-string branch. Only
+   write to the default branch if the owner explicitly names it. This is
+   guidance because the tool does not look up the repository's default branch
+   or verify owner intent. Raw HTTP proxy requests keep GitHub's own contract.
+3. Stop after the commit unless the owner requests a PR. For a PR use
+   `create_pull_request` with the new branch as `head` and the requested
+   target as `base`. After an interruption or a duplicate-ref 422, check the
+   ref, file and existing PRs before resuming.
+
+The file operation can overwrite data, so it is Destructive even for a new
+file. Auto asks for the file write. Ask every time also asks for branch and
+PR creation. Full access skips ordinary confirmations. Independent service
+and organization rules still apply. Specialist guests need at least `read` for
+the ref, `use` for the creates and `all` for the file write. Saved operation
+selections remain in force and gain no new endpoint IDs.
+
+The seeded OAuth defaults are `read:user` and `user:email`. The optional
+[assistant readiness profile](ASSISTANT_READINESS.md) checks for `repo`.
+Repository writes need repository access and `public_repo` for public-only
+OAuth access or `repo` for private repositories. Fine-grained PATs need
+Contents write access and Pull requests write access to open a PR. GitHub
+403 and 404 responses can reflect restricted access or other causes, including
+a missing resource. Chat keeps the provider error and suggests checking the
+selected connection's permissions.
+
+Startup sync adds both ref operations immediately. Before adding the shared
+file-write row it waits for [fleet readiness](SECURITY_ROLLOUT_READINESS.md)
+for `catalog:github-file-write-v1`. Older readers classify stored rows from
+their own compiled overlay and lack the branch check. Every ten seconds the
+startup worker checks readiness and retries the deferred publication until it
+succeeds. Existing rows and admin deactivations are preserved. The hosted
+document itself is local to each binary. Avoid manual rediscovery during the
+upgrade. After publication, drain the new writers and deactivate the file
+operation on both catalogs before rolling back to an older binary.
 
 ElevenLabs and Twilio both publish JSON specifications that currently fit under the 5MB fetch limit (roughly 2.0MB and 1.9MB respectively), but NyxID deliberately uses hosted overlays for them. The upstream documents expose much broader, frequently changing surfaces than the default MCP catalog needs. The overlays keep discovery focused on ElevenLabs speech/voice/ConvAI operations and Twilio Calls/Messages/Recordings operations, while preserving Aevatar risk annotations. ElevenLabs realtime WebSocket paths are transport capabilities rather than OpenAPI operations; clients use the normal proxy WebSocket route with the vendor frame protocol.
 
@@ -795,6 +875,28 @@ requires checking for restored rows during the cutover. Reauthor the reader's
 operation selection only if its row was deleted and recreated with a new durable
 endpoint identity. This reader has no dedicated rollout flag.
 
+## Lark and Feishu bot approvals
+
+The SYSTEM bot catalogs publish `approval_definition_get`,
+`approval_instances_list` (millisecond bounds and page tokens),
+`approval_instance_get`, `contact_users_batch_get_id` (a read-only POST)
+and `contact_user_get`. Use `user_id_type=user_id` for contacts, creation
+and withdrawal. `approval_instance_create` takes a JSON string for `form`
+and requires a caller-supplied `uuid`. Reuse it on retries of the same
+confirmed submission. `approval_instance_cancel` changes an existing instance.
+The selected tenant app needs the corresponding approval and directory access.
+
+`approval_attachment_upload` follows the [live attachment eligibility
+rules](#attachment-eligibility-and-legacy-publication-2327). Supply an
+`attachment_id` and optional `file_name` after confirmation. The server
+sends the original bytes and MIME type as `content`, with `name` and fixed
+`type=attachment`, to `/open-apis/approval/v4/files/upload`. A successful
+upload returns the provider's `data.code` for the form. It creates no instance.
+The tool PDF allowance for [Base writes](#managed-lark-base-writes) does not
+apply to approval uploads.
+The skill handles duplicate checks, confirmation and retry identity. Incomplete
+pagination or failed reads cannot establish that a submission is unique.
+
 ## Managed Lark Base writes
 
 `bitable_fields_list` is an ordinary read-only GET with `page_size` and
@@ -841,10 +943,13 @@ checking both logical and wire destination policies. Instance/remote specs and
 the generic proxy cannot obtain it. Connection suffixes such as
 `api-lark-bot-3` do not select routing rules.
 Tenant token exchange uses the same connection credential and cached-token
-injection as an ordinary tool call. A PDF bound to an earlier owner message in
-the same conversation remains eligible during a later live turn and uploads as
-`bitable_file`; images upload as `bitable_image`. Original bytes, size and SHA
-are checked, and source-message completeness is still enforced.
+injection as an ordinary tool call. Both Base operations accept
+[tool images and PDFs](chat/10-uploads.md#binary-tool-files) during the
+producing live owner turn, under the same approval rules. A PDF uploaded by
+the owner in an earlier message remains eligible during a later live turn in
+that conversation. The composite sends PDFs as `bitable_file` and images as
+`bitable_image`. It checks original bytes, size, SHA and source-message
+completeness.
 
 Both attachment tools record one `mcp_tool_call` result for success or failure.
 Activity `failure.reason` and result audit `reason_code` use closed codes;
@@ -883,25 +988,27 @@ these metadata-only reasons. An HTTP 200 alone does not establish API success.
 Generic proxy response semantics remain unchanged.
 
 The attachment map and each array must be nonempty, with at most ten distinct
-attachment IDs and 50 MiB total (20 MiB per file). Every declared photo from a
+attachment IDs and 50 MiB total (20 MiB per file). Every declared attachment from a
 channel message must exist and be included. Repeated content is refused even
 when it has different upload IDs. A closed Receipt-Bot operation scope can
 require the four value fields and photo field; see
 [operation scopes](AGENT_OPERATION_SCOPES.md). Unscoped callers and external
 Base writers retain their own responsibility for complete receipt values.
 
-A stable content identity and transactional per-photo reservations protect the
+A stable content identity and transactional per-attachment reservations protect the
 same owner/Base/table for 400 days. An identical successful call returns
 `{record_id, already_created: true}`, even if the connection principal or
 published contracts have since changed; this replay reads the stored result
 without sending another provider request. Changed fields or attachment
 assignments require updating the existing record. Overlapping batches cannot
-create a second row containing a reserved photo.
+create a second row containing a reserved attachment.
 
-An active upload or dispatch reports “A Base write for this photo is in
-progress; try again shortly”. An expired dispatch becomes `uncertain` before
+For image-only sets an active upload or dispatch reports “A Base write for this
+photo is in progress; try again shortly”. Sets containing a PDF or another
+non-image use “attachment” in completeness, duplicate and reservation errors.
+An expired dispatch becomes `uncertain` before
 the refusal is returned. An unknown outcome reports “Base write outcome
-unknown; check the Base; NyxID will not create it again” and retains its photo
+unknown; check the Base; NyxID will not create it again” and retains its attachment
 reservations. Transport loss, timeouts and ambiguous provider responses do not
 permit an automatic record-create retry after the persisted dispatch barrier.
 
@@ -918,7 +1025,8 @@ connection principal and contract versions. The whole active operation has a
 Upgrade every replica and drain pre-release workers before enabling either
 `assistant:channel-media` or `assistant:attachment-writes`. Both flags default
 off. Media on/writes off enables inbound photos; media off/writes on permits
-browser attachments; both on enables the full flow. Upgrade all replicas before
+browser uploads and eligible tool attachments. Both flags together enable the
+full flow. Upgrade all replicas before
 saving scopes using `JsonShape::Number`; old readers fail closed on that shape.
 
 For rollback, disable both flags first. Keep the new binaries running: accepted

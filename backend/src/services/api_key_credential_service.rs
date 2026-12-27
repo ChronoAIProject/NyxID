@@ -5,7 +5,7 @@ use mongodb::{
     bson::{self, doc},
     options::ReturnDocument,
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::Rng;
 use zeroize::Zeroizing;
 
 use crate::crypto::token::{AGENT_KEY_PREFIX, agent_key_display_prefix, hash_token};
@@ -60,7 +60,7 @@ pub fn validate_stored_credential_expiry(
 
 pub fn generate_secret() -> Zeroizing<String> {
     let mut random = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(random.as_mut());
+    crate::crypto::os_rng().fill_bytes(random.as_mut());
     Zeroizing::new(format!(
         "{AGENT_KEY_PREFIX}{}",
         hex::encode(random.as_slice())
@@ -178,8 +178,27 @@ pub async fn revoke_in_session(
         return Ok(None);
     };
     let source_invalidation = machine_sources::child_revoked_in_session(db, &row, session).await?;
-    let credential = bson::from_document(row)
+    let credential: ApiKeyCredential = bson::from_document(row)
         .map_err(|_| AppError::Internal("Invalid Agent Key credential source".into()))?;
+    // Child tokens introspect under the parent's key ID. Parent cascades
+    // already invalidate that ID once, including on rotation.
+    if matches!(
+        reason,
+        CredentialRevokedReason::Logout
+            | CredentialRevokedReason::WebRevoke
+            | CredentialRevokedReason::UndeliveredExpired
+    ) {
+        use super::identity_event_service::{self, Event};
+        identity_event_service::emit(
+            db,
+            session,
+            Event::KeyRevoked {
+                user_id: &credential.user_id,
+                key_id: &credential.api_key_id,
+            },
+        )
+        .await?;
+    }
     Ok(Some(RevokedCredential {
         credential,
         _source_invalidation: source_invalidation,

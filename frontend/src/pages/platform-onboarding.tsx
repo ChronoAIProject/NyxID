@@ -636,7 +636,7 @@ export function PlatformSetupsPage() {
               <Link
                 to="/onboarding/setups/$setupId"
                 params={{ setupId: setup.id }}
-              >{translateUi("Resume setup")}</Link>
+              >{translateUi("Open setup")}</Link>
             </Button>
           </section>
         ))}

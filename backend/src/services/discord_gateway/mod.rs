@@ -260,6 +260,71 @@ async fn enabled(db: &mongodb::Database, bot: &ChannelBot) -> AppResult<bool> {
     transport::relay_allowed(db, &bot.id).await
 }
 
+async fn discovery_page(
+    db: &mongodb::Database,
+    after: &mut String,
+) -> mongodb::error::Result<Vec<ChannelBot>> {
+    let page = db.collection::<Document>(COLLECTION_NAME)
+        .find(doc! {"platform":"discord","is_active":true,"status":{"$in":["active","pending_webhook"]},"_id":{"$gt":after.as_str()}})
+        .sort(doc! {"_id":1}).limit(DISCOVERY_BATCH).await?.try_collect::<Vec<_>>().await?;
+    *after = page
+        .last()
+        .and_then(|row| row.get_str("_id").ok())
+        .unwrap_or_default()
+        .to_owned();
+    Ok(page
+        .into_iter()
+        .filter_map(|row| {
+            bson::from_document(row)
+                .map_err(|_| tracing::warn!("Skipping unreadable Discord bot"))
+                .ok()
+        })
+        .collect())
+}
+
+async fn relay_candidates(
+    db: &mongodb::Database,
+    bots: &[ChannelBot],
+) -> AppResult<std::collections::HashSet<String>> {
+    use super::feature_flag_service as flags;
+    let owners: Vec<_> = bots.iter().map(|bot| bot.user_id.as_str()).collect();
+    let flag = flags::DISCORD_GATEWAY_FLAG_KEY;
+    let enabled = flags::personal_batch(db, &owners, &[flag]).await?;
+    let Some(owner) = owners.into_iter().find(|owner| enabled.contains(*owner)) else {
+        return Ok(Default::default());
+    };
+    flags::warn_if_flag_in_effect_unready(db, owner, flag).await;
+    if !super::security_readiness_service::serving_report(db, flag)
+        .await?
+        .serving_ready
+    {
+        return Ok(Default::default());
+    }
+    let ids: Vec<_> = bots
+        .iter()
+        .filter(|b| enabled.contains(&b.user_id))
+        .map(|bot| bot.id.as_str())
+        .collect();
+    let blocked = transport::blocked_on_page(db, &ids).await?;
+    Ok(ids
+        .into_iter()
+        .filter(|id| !blocked.contains(*id))
+        .map(str::to_owned)
+        .collect())
+}
+
+async fn select_page(
+    db: &mongodb::Database,
+    bots: &mut Vec<ChannelBot>,
+    tasks: &HashMap<String, tokio::task::JoinHandle<()>>,
+) {
+    bots.retain(|bot| !tasks.contains_key(&bot.id));
+    match relay_candidates(db, bots).await {
+        Ok(selected) => bots.retain(|bot| selected.contains(&bot.id)),
+        Err(_) => tracing::warn!("Discord page selection failed, checking bots individually"),
+    }
+}
+
 /// Bounded, rotating scan avoids starvation when earlier bots are already
 /// leased on another replica. No new timer/env setting; reuse the poll cadence.
 pub async fn run(state: AppState, shutdown: CancellationToken) {
@@ -279,27 +344,24 @@ pub async fn run(state: AppState, shutdown: CancellationToken) {
             break;
         };
         tasks.retain(|_, task| !task.is_finished());
-        let scan = async {
-            state.db.collection::<ChannelBot>(COLLECTION_NAME)
-                .find(doc! {"platform":"discord","is_active":true,"status":{"$in":["active","pending_webhook"]},"_id":{"$gt":&after}})
-                .sort(doc! {"_id":1}).limit(DISCOVERY_BATCH).await?.try_collect::<Vec<_>>().await
-        };
-        let bots = tokio::select! {
+        let scan = discovery_page(&state.db, &mut after);
+        let mut bots = tokio::select! {
             _ = shutdown.cancelled() => break,
             result = tokio::time::timeout(HTTP_TIMEOUT, scan) => match result {
                 Ok(Ok(bots)) => bots,
                 _ => { tracing::warn!("Discord Gateway discovery unavailable"); continue; }
             }
         };
-        if bots.is_empty() {
-            after.clear();
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            () = state.shutdown.intake_stopped() => break,
+            () = select_page(&state.db, &mut bots, &tasks) => {}
         }
         for bot in bots {
-            after = bot.id.clone();
             if shutdown.is_cancelled() || state.shutdown.is_draining() {
                 break;
             }
-            if tasks.contains_key(&bot.id) || !enabled(&state.db, &bot).await.unwrap_or(false) {
+            if !enabled(&state.db, &bot).await.unwrap_or(false) {
                 continue;
             }
             let Ok(Some(lease)) = cluster_lease_runtime()

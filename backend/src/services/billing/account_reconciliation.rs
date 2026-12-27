@@ -1,4 +1,5 @@
 //! Snapshot-consistent rolling reconciliation of journaled asset balances.
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     errors::AppResult,
     models::{
@@ -28,7 +29,7 @@ pub fn spawn(db: mongodb::Database, billing_enabled: bool, cadence_secs: u64) {
     if !billing_enabled || cadence_secs == 0 {
         return;
     }
-    crate::services::shutdown::process().spawn_worker(async move {
+    crate::services::shutdown::process().spawn_recurring(DbJob::BillingAccounts, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

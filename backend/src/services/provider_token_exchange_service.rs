@@ -104,7 +104,7 @@ static PROCESS_CACHES: LazyLock<std::sync::Mutex<Vec<Weak<CacheEntries>>>> =
 /// This is memory cleanup, not the cross-replica authorization boundary: live
 /// credential/owner admission remains mandatory on every execution.
 pub(crate) async fn retire_credential(credential: &[u8]) {
-    let prefix = format!("{:x}:", Sha256::digest(credential));
+    let prefix = format!("{}:", hex::encode(Sha256::digest(credential)));
     let caches = {
         let mut registry = PROCESS_CACHES.lock().unwrap_or_else(|e| e.into_inner());
         registry.retain(|entry| entry.strong_count() > 0);
@@ -348,9 +348,9 @@ pub fn cache_key(base_url: &str, credential_json: &str, config: &TokenExchangeCo
     hasher.update(b"::");
     hasher.update(credential_json.as_bytes());
     format!(
-        "{:x}:{:x}",
-        Sha256::digest(credential_json.as_bytes()),
-        hasher.finalize()
+        "{}:{}",
+        hex::encode(Sha256::digest(credential_json.as_bytes())),
+        hex::encode(hasher.finalize())
     )
 }
 

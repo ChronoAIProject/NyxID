@@ -511,12 +511,12 @@ pub struct PreparedWebhook {
     pub activate_bot: bool,
 }
 
-/// Challenge-only responses perform no relay work. Immediate acknowledgments
-/// dispatch processing in the background; inline adapters can verify challenges.
+/// Ordinary and deferred responses wait for admission. Challenge-only
+/// responses perform no relay work. RetryAwareInline owns a separate protocol.
 pub enum WebhookPolicy {
     Inline,
     RetryAwareInline,
-    Immediate(Option<serde_json::Value>),
+    Deferred(serde_json::Value),
     Challenge(serde_json::Value),
 }
 
@@ -566,6 +566,16 @@ pub trait PlatformAdapter: Send + Sync {
         &self,
         _inbound: &InboundMessage,
     ) -> Option<crate::models::channel_activity::ActivityMetadata> {
+        None
+    }
+
+    /// Only called for admission paths that require a durable identity.
+    /// Invalid IDs must never fall back to an owner-only insert.
+    fn inbound_identity<'a>(
+        &self,
+        _event: &'a str,
+        _activity: Option<&str>,
+    ) -> Option<(&'static str, &'a str)> {
         None
     }
 
@@ -657,6 +667,24 @@ pub trait PlatformAdapter: Send + Sync {
 
     fn outbound_capabilities(&self) -> OutboundCapabilities;
     fn media_capabilities(&self) -> MediaCapabilities;
+
+    /// Whether a concrete address can be used without an inbound message.
+    fn is_addressable_target(&self, _target: &str) -> bool {
+        true
+    }
+
+    fn platform_capabilities(&self) -> ChannelCapabilities {
+        ChannelCapabilities {
+            outbound: self.outbound_capabilities(),
+            media: self.media_capabilities(),
+            threads: self.thread_capabilities(),
+        }
+    }
+
+    /// Pure projection of the resolved target. Overrides may narrow platform support.
+    fn conversation_capabilities(&self, _target: &str) -> ChannelCapabilities {
+        self.platform_capabilities()
+    }
 
     fn thread_follow_guidance(&self) -> &'static str {
         "Following needs access to ordinary messages and replies in this chat. Earlier message bodies may be unavailable; NyxID never requests extra permissions automatically."

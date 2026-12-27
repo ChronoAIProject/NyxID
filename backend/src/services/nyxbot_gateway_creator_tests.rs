@@ -87,7 +87,13 @@ async fn introspect(
         "token": token, "client_id": client.id, "client_secret": secret,
     }))
     .unwrap();
-    let response = oauth::introspect(State(state.clone()), None, Form(request)).await;
+    let response = oauth::introspect(
+        State(state.clone()),
+        None,
+        Default::default(),
+        Form(request),
+    )
+    .await;
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
@@ -234,16 +240,17 @@ async fn other_real_service_mints_and_ineligible_clients_do_not_read_catalog() {
     let state = crate::test_utils::test_app_state_no_db().await;
     let (_, creator) = mint(&state);
     let owner = Uuid::parse_str(OWNER).unwrap();
-    let mut aevatar = crate::models::downstream_service::test_helpers::dummy_service();
-    aevatar.slug = "aevatar".into();
-    aevatar.delegation_token_scope = "proxy".into();
-    let header = crate::handlers::assistant::build_forward_authorization(
-        &state,
-        &crate::test_utils::test_auth_user(OWNER),
-        &aevatar,
+    let auth = crate::test_utils::test_auth_user(OWNER);
+    let assistant = jwt::generate_delegated_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &owner,
+        "proxy",
+        "assistant-fixture",
+        jwt::MCP_DELEGATION_TOKEN_TTL_SECS,
+        Some(&jwt::TokenRestrictionClaims::from_auth_user(&auth)),
     )
     .unwrap();
-    let assistant = header.to_str().unwrap().strip_prefix("Bearer ").unwrap();
     let proxy = super::super::identity_service::generate_proxy_delegation_token(
         &state.jwt_keys,
         &state.config,
@@ -275,7 +282,7 @@ async fn other_real_service_mints_and_ineligible_clients_do_not_read_catalog() {
     )
     .unwrap();
     // This state has no reachable MongoDB. Any accidental catalog read fails.
-    for token in [assistant, proxy.as_str(), delegated.as_str()] {
+    for token in [assistant.as_str(), proxy.as_str(), delegated.as_str()] {
         let claims = jwt::verify_token(&state.jwt_keys, &state.config, token).unwrap();
         assert!(!is_creator_claims(&claims));
         assert!(
@@ -342,8 +349,9 @@ async fn reserved_creator_actor_requires_dedicated_mint_and_is_not_a_valid_slug(
 async fn creator_grant_requires_authenticated_active_associated_confidential_client() {
     let (state, mut caller, service) = fixture().await;
     let (token, claims) = mint(&state);
-    let (_, body) = introspect(&state, &caller, "wrong", &token).await;
-    assert_eq!(body, json!({"active":false}));
+    let (status, body) = introspect(&state, &caller, "wrong", &token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, json!({"error":"invalid_client"}));
     for (kind, active) in [
         ("public", true),
         ("confidential", false),
@@ -369,12 +377,13 @@ async fn creator_grant_requires_authenticated_active_associated_confidential_cli
                 .unwrap();
         }
         let (status, body) = introspect(&state, &caller, SECRET, &token).await;
-        assert_eq!(status, StatusCode::OK);
         if active {
+            assert_eq!(status, StatusCode::OK);
             assert_eq!(body["active"], true);
             assert_eq!(body["permissions"], json!(["nyxid:profile:read"]));
         } else {
-            assert_eq!(body, json!({"active":false}));
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(body, json!({"error":"invalid_client"}));
         }
         assert!(
             creator_gateway_permissions(&state.db, &claims, &caller)

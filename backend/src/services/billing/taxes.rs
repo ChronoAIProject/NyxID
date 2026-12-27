@@ -31,6 +31,9 @@ mod ordering;
 mod ordering_tests;
 
 const PROFILE_REQUIRED: &str = "Fresh Lago tax configuration is required for wallet funding";
+pub(super) fn needs_refresh(error: &AppError) -> bool {
+    matches!(error,AppError::BillingNotConfigured(reason) if reason==PROFILE_REQUIRED)
+}
 fn unavailable() -> AppError {
     AppError::BillingNotConfigured(PROFILE_REQUIRED.into())
 }
@@ -453,8 +456,10 @@ pub async fn reserve_gross_in_session(
     wallet: &BillingWallet,
     layer: &mut LayerReservation,
     base: Credits,
+    cleanup: bool,
 ) -> AppResult<Credits> {
-    if let Some(enrollment) = &wallet.stripe_enrollment
+    if !cleanup
+        && let Some(enrollment) = &wallet.stripe_enrollment
         && !enrollment.reversal_holds.is_empty()
     {
         return Err(AppError::WalletPaymentReview);

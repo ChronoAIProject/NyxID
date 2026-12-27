@@ -1,5 +1,6 @@
 use super::api_key_mutation_service::{map_transaction_error, transaction_result};
 use super::platform_inference_service::{GuideAuthority, PublicPurpose};
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -126,7 +127,7 @@ pub(crate) async fn begin_test(
             "Use an independent customer Telegram account for the delivery test".into(),
         ));
     }
-    let code = zeroize::Zeroizing::new(hex::encode(rand::random::<[u8; 8]>()));
+    let code = zeroize::Zeroizing::new(hex::encode(crate::crypto::random_bytes::<8>()));
     let id = uuid::Uuid::new_v4().to_string();
     let row = DeliveryTest {
         id: id.clone(),

@@ -55,10 +55,11 @@ async function expectPendingFocus(page: Page, control: Locator, writes: string[]
   await expect.poll(() => writes.length).toBe(count);
 }
 
-async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = false, holdWrite }: {
+async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = false, holdWrite, firstRun = false }: {
   initiallyHidden?: boolean;
   failShowOnce?: boolean;
   holdWrite?: Promise<void>;
+  firstRun?: boolean;
 } = {}) {
   // Test mode installs an in-memory assistant transport even without ?mock=1.
   // Keep these checks on the real HTTP client and page.route boundary instead.
@@ -70,12 +71,19 @@ async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = fa
   });
   const unexpected: string[] = [];
   const writes: string[] = [];
+  const recommendations = firstRun ? [{
+    id: "sample_meeting_notes", title: "Turn sample notes into a to-do list", icon: "file-text", connect: false,
+    description: "Try it with a sample meeting note. No apps to connect.",
+    prompt: "Turn this sample meeting note into a to-do list here in chat. Include who is responsible and when each task is due. Maya will send the draft by Thursday. Leo will review it by Friday. We still need someone to book a room.",
+  }] : [
+    { id: "research", title: "Research a topic", description: "Learn about something new", prompt: "Research a topic", icon: "search" },
+  ];
   let hidden = initiallyHidden;
   await page.route("**/api/**", route => {
     const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
     const fixtures: Record<string, unknown> = {
       "/users/me": {
-        id: "suggestions-owner", email: "reader@example.test", display_name: "Reader",
+        id: "suggestions-owner", email: "reader@example.test", display_name: "Reader Lee", social_provider: "google",
         email_verified: true, is_admin: false, is_active: true, onboarding_completed: true, created_at: at,
         capabilities: { billing_available: false, enabled_features: ["experimental:ai-assistant", "assistant:nyxagent-engine"] },
       },
@@ -90,6 +98,7 @@ async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = fa
       "/assistant/nyxagent/machines": [],
       "/assistant/nyxagent/cma-sessions": { sessions: [] },
       "/approvals/requests": { requests: [], total: 0 },
+      "/triggers": { triggers: [] },
       "/platform-personal-bindings": { bindings: [], next_before_id: null },
       "/onboarding/bindings": { bindings: [] },
       "/keys": { keys: [] }, "/catalog": { entries: [] },
@@ -102,7 +111,9 @@ async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = fa
   await page.route(`**${root}**`, async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
-    if (request.method() === "POST") {
+    if (request.method() === "PUT") {
+      firstRun = false;
+    } else if (request.method() === "POST") {
       expect([`${root}/suggestions/hide`, `${root}/suggestions/show`]).toContain(path);
       writes.push(path);
       await (holdWrite ?? new Promise(resolve => setTimeout(resolve, 600)));
@@ -113,15 +124,59 @@ async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = fa
       hidden = path.endsWith("/hide");
     } else expect(request.method()).toBe("GET");
     return route.fulfill({ json: {
-      show_intro: false, suggestions_hidden: hidden, intro_version: 1,
-      profile: { outcome: "completed", topics: ["research"], work_style: "solo", intro_version: 1, updated_at: at },
-      topics: [], work_styles: [], recommendations: [
-        { id: "research", title: "Research a topic", description: "Learn about something new", prompt: "Research a topic", icon: "search" },
-      ],
+      show_intro: firstRun, suggestions_hidden: hidden, intro_version: 1,
+      profile: firstRun ? null : { outcome: "completed", topics: ["research"], work_style: "solo", intro_version: 1, updated_at: at },
+      topics: [], work_styles: [], recommendations,
     } });
   });
   return { unexpected, writes };
 }
+
+test("welcome takes focus, keeps Tab and Shift+Tab inside and returns focus to Home", async ({ page }) => {
+  await stubHome(page, { firstRun: true });
+  await page.goto("/assistant");
+  const dialog = page.getByRole("dialog", { name: "Welcome, Reader" });
+  await expect(dialog).toBeVisible();
+  const focused = dialog.locator(":focus");
+  await expect(focused).toHaveJSProperty("tabIndex", 0);
+  const editor = page.locator("[data-composer-textbox]");
+  await editor.evaluate(element => (element as HTMLElement).focus());
+  await expect(focused).toHaveCount(1);
+  for (const key of ["Tab", "Shift+Tab"]) {
+    for (let i = 0; i < 6; i++) {
+      await page.keyboard.press(key);
+      await expect(focused).toHaveCount(1);
+    }
+  }
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(editor).toBeFocused();
+  await page.keyboard.type("Draft");
+  await expect(editor).toHaveText("Draft");
+});
+
+test("skipping the optional name greets the person exactly as previewed", async ({ page }) => {
+  await stubHome(page, { firstRun: true });
+  await page.goto("/register?confirm_name=empty");
+  await expect(page.getByLabel("Display name", { exact: true })).toHaveValue("");
+  await expect(page.getByText(/optional.*Reader Lee.*Welcome, Reader/)).toBeVisible();
+  await page.getByRole("button", { name: "Skip", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Welcome, Reader" })).toBeVisible();
+});
+
+test("the sample task stays available from First steps through Suggested for you", async ({ page }) => {
+  await stubHome(page, { firstRun: true });
+  await page.goto("/assistant");
+  const dialog = page.getByRole("dialog", { name: "Welcome, Reader" });
+  await dialog.getByRole("button", { name: "Let's get started" }).click();
+  await page.getByRole("button", { name: /First steps/ }).click();
+  const task = /Turn sample notes into a to-do list/;
+  await expect(page.getByRole("dialog").getByRole("button", { name: task })).toBeVisible();
+  await page.getByRole("button", { name: "Explore on my own" }).click();
+  const suggestions = page.getByRole("region", { name: "Suggested for you" });
+  await expect(suggestions.getByRole("button", { name: task })).toBeVisible();
+  await expect(page.locator("[data-composer-textbox]")).toBeFocused();
+});
 
 for (const width of [1440, 390])
   for (const theme of ["light", "dark"])

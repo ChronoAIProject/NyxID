@@ -68,7 +68,7 @@ async fn issue_inner(
         .filter(|next| revision > 0 && *next > 0)
         .ok_or_else(|| refusal("invalid_revision"))?;
     // Same 256-bit random hex token / SHA-256 storage contract as registration.
-    let verify_token = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+    let verify_token = Zeroizing::new(crate::crypto::token::generate_random_token());
     let hash = hex::encode(Sha256::digest(verify_token.as_bytes()));
     let mut session = db.client().start_session().await?;
     let db = db.clone();

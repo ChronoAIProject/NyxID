@@ -375,8 +375,9 @@ pub(crate) fn discovery_result<T>(result: AppResult<T>) -> AppResult<Option<T>> 
 /// Keyed, domain-separated fingerprint for change detection. Never a password
 /// hash: inputs may include credential ciphertext, so an unkeyed digest is not used.
 fn keyed_fingerprint(state: &AppState, domain: &[u8], material: &[u8]) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(state.audit_chain_hmac_key.as_slice())
+    let mut mac = Hmac::<Sha256>::new_from_slice(state.audit_chain_hmac_key.as_slice())
         .expect("HMAC accepts any key length");
     mac.update(b"nyxid-voice-");
     mac.update(domain);

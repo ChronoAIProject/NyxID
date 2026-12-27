@@ -471,25 +471,87 @@ pub(crate) fn stateless_model_request(
     headers: &reqwest::header::HeaderMap,
     body: &[u8],
 ) -> bool {
-    *method == reqwest::Method::POST
-        && query.is_none_or(str::is_empty)
-        && !crate::services::mcp_service::http_carries_method_override(
+    plain_model_request(method, path, query, headers, body).is_some_and(|body| {
+        // Provider-hosted tools do not pass through this bot's
+        // data policy, and may publish parts of a private prompt.
+        body.get("tools")
+            .and_then(Value::as_array)
+            .is_none_or(|tools| {
+                !tools
+                    .iter()
+                    .any(|tool| tool.get("type").and_then(Value::as_str) == Some("web_search"))
+            })
+            && model_content(&body, text_model_content)
+    })
+}
+
+/// A workspace report continues the owner's own chat. NyxAgent lists hosted
+/// search on every call and the chat may already hold inline pictures.
+/// `restrict_callback` removes hosted tools before egress; provider-side
+/// asset URLs stay refused.
+pub(crate) fn stateless_report_request(
+    method: &reqwest::Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> bool {
+    plain_model_request(method, path, query, headers, body)
+        .is_some_and(|body| model_content(&body, |value| inline_model_content(value, false)))
+}
+
+fn plain_model_request(
+    method: &reqwest::Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> Option<Value> {
+    if *method != reqwest::Method::POST
+        || !query.is_none_or(str::is_empty)
+        || crate::services::mcp_service::http_carries_method_override(
             method.as_str(),
             headers,
             query,
             body,
         )
-        && serde_json::from_slice(body).is_ok_and(|body| {
-            crate::services::assistant_service_execution::stateless_inference(path, &body)
-                // Provider-hosted tools do not pass through this bot's
-                // data policy, and may publish parts of a private prompt.
-                && body.get("tools").and_then(Value::as_array).is_none_or(|tools| {
-                    !tools.iter().any(|tool| tool.get("type").and_then(Value::as_str) == Some("web_search"))
-                })
-                && ["input", "messages", "system"].into_iter().all(|field| {
-                    body.get(field).is_none_or(text_model_content)
-                })
+    {
+        return None;
+    }
+    serde_json::from_slice(body).ok().filter(|body| {
+        crate::services::assistant_service_execution::stateless_inference(path, body)
+    })
+}
+
+fn model_content(body: &Value, allowed: impl Fn(&Value) -> bool) -> bool {
+    ["input", "messages", "system"]
+        .into_iter()
+        .all(|field| body.get(field).is_none_or(&allowed))
+}
+
+fn media_block(fields: &serde_json::Map<String, Value>) -> bool {
+    fields
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                "input_image"
+                    | "image"
+                    | "image_url"
+                    | "input_audio"
+                    | "audio"
+                    | "input_file"
+                    | "file"
+                    | "document"
+                    | "video"
+                    | "video_url"
+            )
         })
+}
+
+fn asset_url(name: &str) -> bool {
+    matches!(name, "file_url" | "image_url" | "audio_url" | "video_url")
 }
 
 // A guest may send text and local tool exchanges. Media blocks and
@@ -498,30 +560,27 @@ fn text_model_content(value: &Value) -> bool {
     match value {
         Value::Array(items) => items.iter().all(text_model_content),
         Value::Object(fields) => {
-            !fields
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| {
-                    matches!(
-                        kind,
-                        "input_image"
-                            | "image"
-                            | "image_url"
-                            | "input_audio"
-                            | "audio"
-                            | "input_file"
-                            | "file"
-                            | "document"
-                            | "video"
-                            | "video_url"
-                    )
-                })
-                && fields.iter().all(|(name, item)| {
-                    !matches!(
-                        name.as_str(),
-                        "file_url" | "image_url" | "audio_url" | "video_url"
-                    ) && text_model_content(item)
-                })
+            !media_block(fields)
+                && fields
+                    .iter()
+                    .all(|(name, item)| !asset_url(name) && text_model_content(item))
+        }
+        _ => true,
+    }
+}
+
+// Media is allowed only when its bytes are in the request itself.
+fn inline_model_content(value: &Value, media: bool) -> bool {
+    match value {
+        Value::Array(items) => items.iter().all(|item| inline_model_content(item, media)),
+        Value::Object(fields) => {
+            let media = media || media_block(fields);
+            fields.iter().all(|(name, item)| match item {
+                Value::String(url) if asset_url(name) || media && name == "url" => {
+                    url.starts_with("data:")
+                }
+                _ => inline_model_content(item, media || asset_url(name)),
+            })
         }
         _ => true,
     }
@@ -596,6 +655,99 @@ mod tests {
         assert!(!permits(
             br#"{"model":"model","store":false,"input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.test/private.png"}]}]}"#
         ));
+    }
+
+    #[test]
+    fn workspace_report_admits_the_owners_ordinary_model_call() {
+        let headers = reqwest::header::HeaderMap::new();
+        let permits = |path: &str, body: &Value| {
+            stateless_report_request(
+                &Method::POST,
+                path,
+                None,
+                &headers,
+                body.to_string().as_bytes(),
+            )
+        };
+        // The request NyxAgent sends for a chat whose profile enables search.
+        let mut call = serde_json::json!({
+            "model":"model", "stream":true, "store":false, "instructions":"reply",
+            "tool_choice":"auto", "parallel_tool_calls":true, "prompt_cache_key":"chat",
+            "include":["reasoning.encrypted_content"], "reasoning":{"effort":"high"},
+            "client_metadata":{"session_id":"session"},
+            "tools":[{"type":"function","name":"nyx__call_tool","parameters":{"type":"object"}},
+                {"type":"web_search","external_web_access":true}],
+            "input":[
+                {"type":"message","role":"user","content":[
+                    {"type":"input_text","text":"what is in this picture?"},
+                    {"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},
+                {"type":"web_search_call","id":"ws","status":"completed",
+                    "action":{"type":"open_page","url":"https://example.test/"}},
+                {"type":"message","role":"assistant","content":[{"type":"output_text",
+                    "text":"a cat","annotations":[{"type":"url_citation",
+                        "url":"https://example.test/"}]}]},
+                {"type":"message","role":"user","content":[
+                    {"type":"input_text","text":"a workspace result"}]}]});
+        assert!(permits("/v1/responses", &call));
+        assert!(!stateless_model_request(
+            &Method::POST,
+            "/v1/responses",
+            None,
+            &headers,
+            call.to_string().as_bytes()
+        ));
+        let sent = crate::services::assistant_guest_model_setup::restrict_generation(
+            true,
+            true,
+            "POST",
+            "/v1/responses",
+            call.to_string().into(),
+        )
+        .unwrap();
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(sent["tools"], serde_json::json!([]));
+        assert_eq!(sent["tool_choice"], "none");
+        assert_eq!(sent["input"], call["input"]);
+
+        for (path, content) in [
+            (
+                "/v1/responses",
+                serde_json::json!({"type":"input_image","image_url":"https://example.test/a.png"}),
+            ),
+            (
+                "/v1/responses",
+                serde_json::json!({"type":"input_file","file_url":"https://example.test/a.pdf"}),
+            ),
+            (
+                "/v1/responses",
+                serde_json::json!({"type":"input_image","file_id":"file"}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"type":"image_url","image_url":{"url":"https://example.test/a.png"}}),
+            ),
+            (
+                "/v1/messages",
+                serde_json::json!({"type":"image","source":{"type":"url","url":"https://example.test/a.png"}}),
+            ),
+        ] {
+            let field = if path == "/v1/responses" {
+                "input"
+            } else {
+                "messages"
+            };
+            let mut body = serde_json::json!({"model":"model","store":false});
+            body[field] = serde_json::json!([{"role":"user","content":[content]}]);
+            assert!(!permits(path, &body), "{path}: {body}");
+        }
+        assert!(permits(
+            "/v1/chat/completions",
+            &serde_json::json!({
+            "model":"model","store":false,"messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]})
+        ));
+        call["store"] = serde_json::json!(true);
+        assert!(!permits("/v1/responses", &call));
     }
 
     fn authorized(

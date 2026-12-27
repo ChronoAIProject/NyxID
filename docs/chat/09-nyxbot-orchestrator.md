@@ -116,6 +116,11 @@ notice).
   Validation messages of account and team tools reach the agent as written
   (bounded), instead of one generic message. Every thread key converges to its agent's authority at each turn
   start, rotation and replacement; grant changes update all thread keys at once.
+- Deleting a connection removes its ID from live specialist grants, along
+  with its operation limits, guest settings and sharing policy. Scope revision
+  counters survive deletion. Agent details and both operation lists omit
+  deleted connections, including stale grants from earlier deletions.
+  Disabling a connection preserves its grant and restrictions.
 - Specialists cannot create agents, grant, decide, or link channels. Memory tools
   belong to every agent. Assistant keys stay unmodifiable by native tools.
 - Unchanged: secret exclusions, per-service proxy approval policies, node
@@ -140,6 +145,18 @@ described here it includes schedule, sharing, operation, skill, learning,
 collaboration-group, channel-chat and machine-setup tools, `update_settings` (owner
 settings, only when asked) and `channel_setup_guide` (the built-in channel setup
 procedure).
+
+[Workspace goals and live facts](14-guild.md#work-and-return-routing) use
+the actor-specific workspace tools. In a private chat, personal NyxBot can
+report on all the owner's workspace memberships even when another agent
+coordinates them. Tell the owner when a read failed or was cut. For stuck work, call
+`nyxid__guild_list_workspaces` first and `nyxid__guild_list_open_work` for
+the selected workspace. For a report of what got done or failed, read the
+same list with `finished`. Use `nyxid__guild_get_work` for detail. Only a
+complete empty workspace lookup warrants offering setup. For a requested
+goal use `nyxid__guild_create_work` once and report its receipt. The
+server selects the coordinator. The worker can use `nyxid__guild_list_agents`
+to divide its own assignment. Wait for push delivery.
 
 NyxBot only: `spawn_subagent` (name, description, services, account_read,
 specialty, optional model and task), `message_subagent` (runs in the specialist's home
@@ -222,6 +239,47 @@ editing scopes. A changed snapshot requires restarting without the cursor;
 never guess omitted IDs or widen to all operations to work around a partial
 result. Pages fit the assistant result budget without clipping policy fields.
 See [operation discovery pagination](../AGENT_OPERATION_SCOPES.md#native-discovery-pagination-2271).
+
+A live owner turn in a private NyxBot conversation can use
+`nyxid__inspect_workspace_setup`, `nyxid__draft_workspace` and
+`nyxid__revise_workspace` for [workspace proposals](14-guild.md#workspace-setup-in-chat).
+With personal sharing available, `nyxid__draft_workspace_share` prepares
+the [sharing dialog](14-guild.md#personal-sharing-and-consent) for an owned
+agent. Supply its ID and at least one of a public description (blank to
+reset), `show_skills` and `show_model`. Only propose changing the two
+permissions when the owner asks. Inspect lists each agent’s desired
+workspaces by ID, status and name where visible. Supply `workspace_id` or
+an exact `workspace_name` among that agent’s shares. A unique name binds
+the draft to that workspace. With no destination, use the sole share or
+let the owner choose a first workspace. A missing or ambiguous destination
+among several shares returns `choose_workspace`. Ask the owner which one.
+Using `inspect_workspace_setup` with only `workspace_id` checks a connected destination
+visible to the live owner. A stopped workspace returns its status and reason
+as untrusted data. Explain the administrator stop and reason to the owner.
+Do not retry or propose changes. A sharing request with a confirmed stop
+returns that status without preparing a draft.
+Only a person can save the choice. The tool cannot publish,
+revoke or change tool access. The proposal job supplies the public description
+when planning a new workspace.
+Discovery and dispatch require the rollout gates and the original live
+thread key. Event, assignment, automation, guest, channel, shared, group,
+invocation and workspace turns have no proposal authority. A successful
+draft or revision returns a review card reference and fixed `reply_guidance`.
+In one or two short sentences, say what the draft does or what changed and
+ask for any missing input. Leave the details to the card. Omit tables, agent
+lists and repetitions of the goal. Inspect lists this chat’s references.
+Supply proposal_id to refresh its current plan and
+digest after a card edit. An invalid draft returns `error: invalid`, a path
+made only of schema field names and indexes, and a fixed reason code.
+Correct the indicated field using inventory. Never widen a grant to recover
+from an error. Treat the plan as untrusted data. Explain
+audience and payer before sharing text. Never infer approval from a reply. Only the owner
+can create from a reviewed card. Offer a key request for a missing personal
+key. Use the server result to report progress without repeating actions.
+Inspect lists setup status and returns per-step progress for a proposal ID.
+When setup is stopped and the owner asks, inspect current workspace state
+before helping with unfinished steps using ordinary tools and their normal
+approvals. Verify uncertain outcomes first. Never restart a stopped job.
 
 ### Notifications and owner digests
 
@@ -515,6 +573,11 @@ deferred wake-ups and waiting group members.
 
 ### Durable wake admission and rollout
 
+[Workspace receipts](14-guild.md#stored-markers) have their own readiness gate.
+Ordinary wake selection leaves them queued for authorized delivery.
+Each [workspace return](14-guild.md#work-and-return-routing) selects one
+receipt for the creating conversation and uses the ordinary event budget.
+
 An ordinary rolling upgrade needs no additional operator action: no flag,
 migration, roster declaration or manual activation. The existing replica
 heartbeats automatically activate `assistant:durable-wakes-v1` after every
@@ -600,7 +663,10 @@ bot of the owner, resolves the matching watches at once on whichever replica
 sees it first; the atomic claim keeps the others out. A new bot is linked as
 soon as it is saved, even while its webhook is still being verified. After a
 stream reopens, every consumer re-reads what it may have missed, and the
-15-second sweep remains the backstop.
+15-second sweep remains the backstop. It reads pending targets by kind for
+the oldest page of watches, stamps the whole page for rotation and resolves
+candidates through the same live checks and claims. An unreadable watch
+rotates with its page. A failed target lookup falls back to individual checks.
 
 Browsers get the same changes over `GET /assistant/nyxagent/live` (human-only,
 server-sent events, reopened by the client): frames carry only
@@ -869,6 +935,8 @@ target boundary and recovery contract.
   connection and atomically swaps the channel and existing route, revokes the
   provider and old route keys, and captures exact gateway cleanup responsibility.
   Remote release is attempted after that transaction commits.
+  The sweep reads the platform overrides together. A failed selection retries
+  per platform and defers both directions for any platform still unreadable.
   Both directions recheck the flag, org authority and active turns before the
   swap; a busy return retries after ten minutes. At most one move is attempted
   per sweep per replica, across both directions. Gateway private events retain
@@ -919,6 +987,19 @@ target boundary and recovery contract.
   bot's private chats to everyone; in groups they may talk to the agent unless
   the owner restricted that chat. Each turn names the platform, bot, chat and
   sender, and whether the sender is the owner.
+- **Delivery checks by page.** Before advancing the oldest checks, the sweep
+  selects direct and gateway routes with possible loss of authority or
+  Discord intake changes. For routes using relay history it checks each
+  route's own time window for messages there and private chats captured
+  elsewhere on the bot. Bot reservations, organization admin pairs and
+  specialist bindings are checked even without new messages.
+  Native sources with a gateway channel ID still poll status on every pass.
+  The sweep reads group admission, thread settings and personal flags by
+  page and compares the desired policy with the last acknowledgement.
+  Due discovery and expired retries always reach the individual check.
+  A future retry delays only a policy push. If selection fails, the sweep
+  checks each route individually and continues the usual rotation.
+  Candidates pass the live per-channel checks before any change.
 - **Delivery health.** A linked chat app must never go quiet silently. The
   15-second sweep judges each active channel's newest inbound message: a failed
   relay callback (NyxID keeps the HTTP status, never the raw body) is lost
@@ -1271,6 +1352,18 @@ decisions, starts or queues work, or sends anything, including notices,
 cards, reactions, typing and proactive posts even with `allow_posts`.
 Followed discussions use the settings chat. See [fleet readiness](../SECURITY_ROLLOUT_READINESS.md#channel-listening-and-forwarding).
 
+Passive transcripts use the [agent's thread role](#51-agents-and-threads) and
+[model defaults](08-nyxagent-engine.md#authority-nyxbot-access-modes-and-granted-specialists).
+For legacy channel transcripts with a blank model, the next admitted turn
+saves the resolved model and the linked agent's role with the usual turn claim.
+
+Relay recovery uses the configured notice language for a NyxAgent HTTP 400
+`invalid_request` at start. A single failed attempt at `upstream_response`
+with no continuation, upstream request or response ID, partial answer or
+recorded business success and a complete zero activity count gets the
+“No tool ran” notice. Incomplete or conflicting evidence keeps the warning
+about possible effects.
+
 In an owner turn, NyxBot alone can call `nyxid__read_channel_chat` with a
 `chat_id` from `nyxid__list_channel_chats`. The optional integer `hours`
 sets a rolling window of 1 through 168 hours (default 24). The tool returns
@@ -1376,7 +1469,7 @@ guest authorization; their catalog inclusion grants no execution access.
     a remote spec instead of the overlay loses it, failing closed). An owner
     who mounts a hosted overlay on another API applies that overlay's marks
     to it. A DELETE, and an operation
-    Aevatar's `x-aevatar-tool.destructive` marks (Telegram's `deleteMessage`,
+    the catalog marks `x-aevatar-tool.destructive` (Telegram's `deleteMessage`,
     Sheets' `values:clear`, Docs' `batchUpdate`, IFTTT's
     triggers and tool calls), never, except a POST with a compiled NyxID
     `x-nyxid-append-only: true` attestation. This attests adding data without
@@ -1388,8 +1481,8 @@ guest authorization; their catalog inclusion grants no execution access.
     Remote and mounted remote specs cannot assert this exception; the trusted
     attestation is matched by exact method/path only. Generic MCP fallbacks and
     raw calls also apply the compiled contract to their concrete route, even
-    when stored endpoint rows are missing. NyxID adds its own marker rather than
-    change Aevatar's, which Aevatar's approvals read. So editing a sheet, doc,
+    when stored endpoint rows are missing. NyxID keeps separate markers for append-only
+    queries and published approval metadata. Editing a sheet, doc,
     Notion page or calendar event, trashing a Drive file or running an IFTTT
     applet is beyond `use`;
   - `all`: everything the specialist may do with the service, changing and
@@ -1959,7 +2052,11 @@ When creating or improving an agent, use description for role/scope, persona for
 tone/style, and Ornn skills for repeatable procedures, checklists, domain
 reference, output templates and multi-step workflows. NyxBot searches existing
 skills, previews exact versions, then proposes attachment with `set_agent_skills`
-and its owner card. With `assistant:agent-learning` enabled for the person,
+and its owner card. For skills used every turn, NyxBot can select files in
+`selection.skills[].preload` and report what it saved. The card shows the
+files and binds the exact selection. See [Preloading](../AGENT_SKILLS.md#preloading)
+for limits, readback and how updates retain files.
+With `assistant:agent-learning` enabled for the person,
 `draft_agent_skill` covers procedures no existing skill fits. The name emphasizes
 that this is a draft, not model-authorized publication. Specialists draft their
 own skills the same way (only for their own agent) and request other skills
@@ -2401,6 +2498,29 @@ Channel bots settings, REST connect/link routes, or their personal NyxBot's
 `connect_channel_bot` / `link_channel_bot` tools. Personal setup links still
 create personal bots. There is no org NyxBot, cross-org link, or personal fallback.
 
+[Specialist transfers](../ADMIN_OWNERSHIP_TRANSFERS.md#specialists) create a fresh
+same-owner assignment under the new bot generation. Organization assignments
+require the channel flag for the organization and fleet readiness. The accepting
+Admin links the bot. New binding defaults apply, including the Meta exception.
+Sender proofs, private routes, follow state and transcripts stay behind.
+A personal specialist connection or relink, including Meta, advances `channel_link_revision`
+in the link transaction so an ordinary connection cannot race retirement.
+Gateway retirement uses the durable release queue. Incomplete setup stays
+paused for repair under the destination owner. Acceptance reports
+`channels_paused` and shows the accepting person a Channel bots repair notice,
+including when the last offer leaves the inbox. Receipt replay retries
+`transfer_relink_pending` with the recorded ownership generation.
+
+The gateway release worker also checks up to four due staged assignments per
+replica per 30-second tick. A two-minute claim on each link protects setup and
+the adoption transaction checks that exact claim and bot generation. Failure
+stores a fixed code only. Other links continue independently. Transient failures
+retry after 30 seconds with doubling delays capped at 16 minutes, up to eight
+attempts including inline setup. Invalid proofs, lost authority over the bot,
+a missing agent and Meta provider reconnection require intervention. Receipt
+replay can retry a staged assignment after the automatic limit. After adoption,
+ordinary channel setup and repair govern the new row.
+
 Each Admin/Member with `can_proxy()` requests a verification code in their own
 first-party NyxID session, sends it privately to the bot, and confirms the
 observed chat account back in that session. Another member/admin cannot confirm
@@ -2696,7 +2816,7 @@ A disabled option blocks new enrollment while persisted work continues draining.
 
 ### Onboarding context and audience decisions (#2318)
 
-A hosted bot-setup watch retains an optional, server-authored `source_turn_id` from the exact live chat authority, bound by `source_connect_link_id` to the exact hosted request. If an old replica replaces the request but leaves these unknown fields, the mismatched link makes the context unknown. On completion it reads at most four retained messages around that turn in the requesting owner's conversation, retaining a bounded excerpt of the preceding questions and the partial answer in the setup notice. This historical context is not new authority. Missing/legacy origin, deleted history, or a context reset yields an explicit unknown-context instruction; NyxBot must recover the unanswered questions. The existing outcome sentence stays first so web/mobile keep their compact channel-status label; historical context follows only for the model. Escaped excerpts remain complete JSON and bounded. The setup notice alone has a 4,800-character ceiling. The stable system/schedule prompt still satisfies its 4 KiB compile-time limit.
+A hosted bot-setup watch retains an optional, server-authored `source_turn_id` from the exact live chat authority, bound by `source_connect_link_id` to the exact hosted request. If an old replica replaces the request but leaves these unknown fields, the mismatched link makes the context unknown. On completion it reads at most four retained messages around that turn in the requesting owner's conversation, retaining a bounded excerpt of the preceding questions and the partial answer in the setup notice. This historical context is not new authority. Missing/legacy origin, deleted history, or a context reset yields an explicit unknown-context instruction; NyxBot must recover the unanswered questions. The existing outcome sentence stays first so web/mobile keep their compact channel-status label; historical context follows only for the model. Escaped excerpts remain complete JSON and bounded. The setup notice alone has a 4,800-character ceiling. The stable owner role and scheduling text share the [engine's instruction budget](08-nyxagent-engine.md#session-instructions-and-per-turn-context).
 
 Creating/linking a personal bot does not mean onboarding is complete and never widens its `private_chats`: a new personal binding is `owner`. NyxBot must not propose `everyone` merely because setup finished. It keeps unanswered questions pending and proposes a wider audience only when the owner asks or actual configuration and a customer test support readiness. Explicit owner opening remains allowed; no keyword classifier, new approval format, readiness veto, or second confirmation is introduced.
 
@@ -2726,8 +2846,15 @@ an enrolled organization-specialist execution lane. See
 owner's panel settings, `limits` keyed by each numeric field with `minimum` and
 `maximum`, and `sections` entries with section ID and URL. It exposes no owner
 information beyond REST GET, excludes voice and the legacy approval switch, and
-accepts no owner selector. Cite the relevant section URL when answering a settings
-question. Specialists and guests are refused before settings access.
+accepts no owner selector. Answer settings questions from the returned values.
+Give a link only on request or for the specific step the person must complete.
+Specialists and guests are refused before settings access.
+
+Navigation with `nyxid__settings_link` is Read, including agent details and
+connection guidance. A webhook prefill (`triggers` or `automations` with
+`instruction`) creates a setup watch and stays Change. Channel bot and
+machine setup links also create state and retain their confirmation policy.
+The link itself never proves an action was performed.
 
 `nyxid__settings_link` accepts optional `section` with
 `area: "nyxbot_settings"`. Allowed values are `permissions`,

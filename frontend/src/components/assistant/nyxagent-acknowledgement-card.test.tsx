@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, expect, it, vi } from "vitest";
 import { NyxAgentAcknowledgementCard } from "./nyxagent-acknowledgement-card";
 import { appI18n } from "@/i18n";
-import type { NyxAgentAcknowledgement } from "@/schemas/assistant-nyxagent";
+import { nyxAgentAcknowledgementSchema, type NyxAgentAcknowledgement } from "@/schemas/assistant-nyxagent";
 import * as assistantClient from "@/lib/assistant/assistant-http";
 import { DecisionStack } from "./decision-stack";
 
@@ -43,6 +43,50 @@ it("hides a stale owner ask in Full access while keeping specialist requests rou
   expect(decide).not.toHaveBeenCalled();
   view.rerender(<NyxAgentAcknowledgementCard acknowledgement={{ ...acknowledgement, decider: "orchestrator" }} accessMode="autopilot" deciding={false} onDecision={decide} />);
   expect(screen.getByText("Requested from NyxBot")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
+});
+
+it.each([
+  ["en", "Skills for Mira · Revision 2", "Preload", "Requested skill for Mira"],
+  ["zh-CN", "Mira 的技能 · 修订版 2", "预加载", "为 Mira 申请的技能"],
+  ["zh-TW", "Mira 的技能 · 修訂版 2", "預先載入", "為 Mira 申請的技能"],
+])("shows the registry name and pin above its ID on %s skill cards", async (language, heading, preload, proposal) => {
+  await act(async () => { await appI18n.changeLanguage(language); });
+  const id = "b25e589b-3fa1-4739-b7ff-af38cfce2a85";
+  const card = (kind: "skills" | "action", summary: string) =>
+    <NyxAgentAcknowledgementCard acknowledgement={{ ...acknowledgement, kind, summary,
+      tool_name: kind === "action" ? "nyxid__set_agent_skills" : null }}
+      deciding={false} onDecision={vi.fn()} />;
+  const view = render(card("action", 'Skills for Mira at revision 2:\nresearch @ 1.2\n  ' + id + '\n  Preload ["SKILL.md"]\nmissing-id @ 2.0'));
+  for (const text of [heading, "research @ 1.2", id, preload + ' ["SKILL.md"]', "missing-id @ 2.0"]) {
+    expect(screen.getByText(text)).toBeVisible();
+  }
+  view.rerender(card("skills", "Skill for Mira:\nresearch\n  " + id));
+  for (const text of [proposal, "research", id]) expect(screen.getByText(text)).toBeVisible();
+  view.rerender(card("skills", "Legacy summary"));
+  expect(screen.getByText(/Legacy summary/)).toBeVisible();
+});
+
+it.each([false, true])("shows the recipient, workspace and literal message before approval (long=%s)", (long) => {
+  const text = "Keep  both spaces.\n<em>Use plain text</em>" + (long ? "\nMore detail.".repeat(40) : "");
+  const card = nyxAgentAcknowledgementSchema.parse({
+    ...acknowledgement,
+    kind: "action",
+    tool_name: "nyxid__guild_send_message",
+    summary: "Send a message to Ada · T-1 in Research.",
+    confirmation: { risk: "change", reason: "access_mode", access_mode: "ask_every_time", workspace_message: { text } },
+  });
+  render(<DecisionStack items={[{ id: card.id, content:
+    <NyxAgentAcknowledgementCard acknowledgement={card} deciding={false} onDecision={vi.fn()} />,
+  }]} onEmptyFocus={vi.fn()} />);
+  if (long) {
+    expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Review full request" }));
+  }
+  expect(screen.getByRole("heading", { name: /Ada · T-1 in Research/ })).toBeVisible();
+  const preview = screen.getByRole("blockquote");
+  expect(preview.textContent).toBe(text);
+  expect(preview).toHaveClass("whitespace-pre-wrap");
   expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
 });
 
@@ -599,4 +643,45 @@ it("shows terminal states and live expiry for automation update cards", () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("shows each service and operation limit on the existing Auto card", async () => {
+  const decide = vi.fn().mockResolvedValue(undefined);
+  const service = { name: "Mail", slug: "mail", all_operations: false, read_only: true,
+    operations: ["List drafts"], has_known_operations: true };
+  const key = { name: "Reports", services: [
+    service,
+    { ...service, name: "Files", slug: "files", read_only: false, all_operations: true, operations: [] },
+    { ...service, name: "Posts", slug: "posts", read_only: false, operations: ["Publish post"] },
+    { ...service, name: "Archive", slug: "archive", has_known_operations: false, operations: [] },
+  ] };
+  render(<NyxAgentAcknowledgementCard acknowledgement={{
+    ...acknowledgement, kind: "action", tool_name: "nyxid__create_key_request",
+    confirmation: { risk: "sensitive", access_mode: "nyxmode", reason: "access_mode", key_request: key },
+  }} accessMode="nyxmode" deciding={false} onDecision={decide} />);
+  expect(screen.getByText("Prepare the Agent Key “Reports”?")).toBeVisible();
+  expect(screen.getByText("Mail")).toBeVisible();
+  expect(screen.getByText("Read only")).toBeVisible();
+  expect(screen.getByText("All operations")).toBeVisible();
+  expect(screen.getByText("Selected operations only")).toBeVisible();
+  expect(screen.getByText("Publish post")).toBeVisible();
+  expect(screen.getByText("No access")).toBeVisible();
+  expect(screen.getByText(/Read-only access is unavailable/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledExactlyOnceWith("allow"));
+});
+
+it("shows a rotation by key name in the decision and receipt", () => {
+  const row: NyxAgentAcknowledgement = {
+    ...acknowledgement, kind: "action", tool_name: "nyxid__request_key_rotation", summary: "old-key",
+    confirmation: { risk: "destructive", reason: "access_mode", key_request: { name: "Reports", services: [] } },
+  };
+  const decide = vi.fn();
+  const view = render(<NyxAgentAcknowledgementCard acknowledgement={row} deciding={false} onDecision={decide} />);
+  expect(screen.getByText("Prepare a replacement for “Reports”?")).toBeVisible();
+  expect(screen.getByText(/disables the old key/)).toBeVisible();
+  expect(screen.queryByText(/old-key/)).toBeNull();
+  view.rerender(<NyxAgentAcknowledgementCard acknowledgement={{ ...row, status: "used" }} deciding={false} onDecision={decide} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Reports");
+  expect(screen.queryByText(/old-key/)).toBeNull();
 });

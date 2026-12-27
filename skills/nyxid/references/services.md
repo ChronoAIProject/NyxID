@@ -80,7 +80,7 @@ Lark error `91403` means the Base document ACL denied the application; it is not
 API scope is missing. In the current Base UI, open the Base's `...`/More menu, choose **Add
 Applications**, select the exact Bot application used by the chosen NyxID UserService, and grant
 view access for a read-only probe. A Base is Lark's multi-dimensional table product, not a regular
-spreadsheet file. Rebinding an Aevatar workflow cannot grant this document access. Either add the
+spreadsheet file. Rebinding a workflow cannot grant this document access. Either add the
 exact Bot application to the original Base or deliberately remap the workflow to an accessible Base
 with the same schema. Re-list services after changing credentials or routes, and retry only a safe,
 idempotent read until access is proven.
@@ -266,9 +266,9 @@ Running `nyxid service add <slug>` with no scripted flags on an interactive TTY 
    ```
    ✓ Service 'OpenAI' created.
      Slug:      llm-openai
-     Proxy URL: https://nyx-api.chrono-ai.fun/api/v1/proxy/s/llm-openai/
+     Proxy URL: https://api.nyxid.ai/api/v1/proxy/s/llm-openai/
      Next:
-       curl https://nyx-api.chrono-ai.fun/api/v1/proxy/s/llm-openai/<api-path> -H "Authorization: Bearer $NYX_KEY"
+       curl https://api.nyxid.ai/api/v1/proxy/s/llm-openai/<api-path> -H "Authorization: Bearer $NYX_KEY"
    ```
 6. User closes the browser tab (or the tab says "You can close this tab and return to your terminal").
 

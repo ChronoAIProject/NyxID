@@ -94,7 +94,7 @@ function ConnectLinkModal({
           className="fixed top-1/2 left-1/2 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 outline-none"
         >
           <DialogTitle className="sr-only">{target.kind === "channel-connect" ? t("Set up your channel bot") : t("Connect a service")}</DialogTitle>
-          <DialogBody className="max-h-[calc(100dvh-2rem)] rounded-xl bg-card shadow-xl shadow-primary/5">
+          <DialogBody className="max-h-[calc(100dvh-2rem)] rounded-xl bg-panel shadow-xl shadow-primary/5">
             {target.kind === "channel-connect" ? <ChannelConnectLinkContent token={target.token} embedded onClose={onClose} /> : <ConnectLinkContent
               token={target.token}
               embedded

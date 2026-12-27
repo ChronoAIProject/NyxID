@@ -1,5 +1,6 @@
 //! Durable metadata-only effects committed by security mutations.
 
+use crate::services::job_health::mongo::DbJob;
 use std::{sync::Arc, time::Duration};
 
 use bson::{Document, doc};
@@ -356,7 +357,7 @@ async fn sweep_with_runtime(
 }
 
 pub fn start(db: Database, keys: Arc<EncryptionKeys>) {
-    super::shutdown::process().spawn_worker(async move {
+    super::shutdown::process().spawn_recurring(DbJob::SecurityMaintenance, async move {
         let mut interval = tokio::time::interval(POLL_INTERVAL);
         while let Some(_work) = super::shutdown::process().tick(&mut interval).await {
             if sweep(&db, &keys).await.is_err() {

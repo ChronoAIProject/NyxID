@@ -1,7 +1,7 @@
 import { assertPublicConfiguration } from "./configuration-boundary";
 import { createRoot, hydrateRoot } from "react-dom/client";
 import { RouterProvider } from "@tanstack/react-router";
-import { publicRouter } from "./router";
+import { loadPublicEntry, publicRouter } from "./router";
 import { crashRootOptions } from "@/lib/crash-reporting/install";
 import { reportCrash } from "@/lib/crash-reporting/reporter";
 import "../../app.css";
@@ -13,12 +13,12 @@ export async function bootPublicSite() {
   // TanStack's native SSR marker preserves its server boundary shape. Loaders
   // are resolved explicitly here, so no serialized private application state is needed.
   if (root.dataset.publicRender === "v1") router.ssr = { manifest: undefined };
-  await router.load();
+  await loadPublicEntry(router);
   if (root.dataset.publicRender === "v1") {
     // This public-only hydration resolves loaders itself. Seed the initial
     // location as TanStack's SSR hydrator does, so the first navigation can
     // save its scroll position and Back can restore that document correctly.
-    router.stores.resolvedLocation.setState(() => router.stores.location.state);
+    router.stores.resolvedLocation.set(router.stores.location.get());
   }
   const tree = <RouterProvider router={router} />;
   if (root.dataset.publicRender === "v1")

@@ -8,6 +8,8 @@ pub mod destination;
 pub mod encryption;
 pub mod error;
 pub mod keychain;
+#[cfg(test)]
+mod known_answers;
 pub mod machine;
 pub mod metrics;
 pub mod oauth;

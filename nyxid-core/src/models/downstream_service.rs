@@ -448,6 +448,10 @@ pub struct DownstreamService {
     pub identity_include_email: bool,
     #[serde(default)]
     pub identity_include_name: bool,
+    /// Catalog-only disclosure of verified caller identifiers in signed assertions
+    /// and ordinary key introspection. Never inherited as a connection setting.
+    #[serde(default)]
+    pub identity_include_principal: bool,
     /// Custom JWT audience for identity assertions (defaults to service base_url)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_jwt_audience: Option<String>,
@@ -701,6 +705,7 @@ pub mod test_helpers {
             identity_include_user_id: false,
             identity_include_email: false,
             identity_include_name: false,
+            identity_include_principal: false,
             identity_jwt_audience: None,
             identity_token_issuer: None,
             forward_access_token: false,
@@ -831,6 +836,7 @@ mod tests {
             identity_include_user_id: false,
             identity_include_email: false,
             identity_include_name: false,
+            identity_include_principal: false,
             identity_jwt_audience: None,
             identity_token_issuer: None,
             forward_access_token: false,
@@ -939,6 +945,7 @@ mod tests {
             identity_include_user_id: false,
             identity_include_email: false,
             identity_include_name: false,
+            identity_include_principal: false,
             identity_jwt_audience: None,
             identity_token_issuer: None,
             forward_access_token: false,
@@ -983,6 +990,7 @@ mod tests {
         doc.remove("service_category");
         doc.remove("requires_user_credential");
         doc.remove("identity_propagation_mode");
+        doc.remove("identity_include_principal");
         doc.remove("forward_access_token");
         doc.remove("inject_delegation_token");
         doc.remove("delegation_token_scope");
@@ -995,6 +1003,7 @@ mod tests {
         assert!(restored.import_source.is_none());
         assert_eq!(restored.service_category, "connection");
         assert_eq!(restored.identity_propagation_mode, "none");
+        assert!(!restored.identity_include_principal);
         assert!(restored.requires_user_credential);
         assert!(!restored.forward_access_token);
         assert!(!restored.inject_delegation_token);

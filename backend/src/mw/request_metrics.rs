@@ -3,6 +3,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Instant,
 };
 
 use axum::{
@@ -40,7 +41,8 @@ fn service(
         let path = route_label(request.extensions());
         let mut decoded = [0; MAX_SERVICE_BYTES];
         let service = service_label(&request, path, &mut decoded);
-        let guard = metrics.admit(path, service.unwrap_or_default());
+        let guard = metrics.admit(path, service.unwrap_or_default(), request.method());
+        let started = Instant::now();
         // Axum Route is always ready. Scope the same guard around the handler future,
         // then move it into the body without boxing a future or allocating a per-request slot.
         let response = CURRENT.scope(guard, route.call(request));
@@ -48,6 +50,10 @@ fn service(
             tokio::pin!(response);
             let result = response.as_mut().await?;
             let guard = response.as_mut().take_value();
+            // Record time to response headers once, even for an empty or streaming body.
+            if let Some(guard) = &guard {
+                guard.response(started.elapsed(), result.status());
+            }
             Ok(result.map(|body| MeasuredBody {
                 guard: guard.filter(|_| !body.is_end_stream()),
                 body,

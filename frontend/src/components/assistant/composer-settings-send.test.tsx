@@ -198,6 +198,22 @@ it("shows the inherited specialist model and sends an explicit change from it", 
   await waitFor(() => expect(onSend).toHaveBeenCalledWith("Answer quickly", undefined, "nyxagent/chat"));
 });
 
+it("applies reasoning before admitting the first text turn", async () => {
+  const user = userEvent.setup({ skipHover: true });
+  const change = vi.spyOn(nyxBotApi, "changeModel").mockResolvedValue({} as never);
+  client.setQueryData(nyxBotQueryKeys.models("owner"), [
+    { id: "nyxagent/chat", label: "Default model", available: true, default_reasoning_effort: "medium", supported_reasoning_efforts: ["medium", "low"] },
+  ]);
+  emptyChat("owner");
+  await user.click(await screen.findByRole("button", { name: /Model and permissions/ }));
+  await user.click(await screen.findByRole("menuitem", { name: /Reasoning Medium/ }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Low" }));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Hello" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onSend).toHaveBeenCalledWith("Hello", { conversationId: id, attachmentIds: [] }, undefined));
+  expect(change).toHaveBeenCalledWith(id, "nyxagent/chat", "low");
+});
+
 it("applies the selected model to an upload draft before sending and blocks duplicate submission", async () => {
   let complete!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -469,7 +485,10 @@ it.each(["unavailable", "available", "error", "closed"])("A1: held picker activa
     expect(screen.getAllByRole("group", { name: "Connection for this message" })).toHaveLength(1);
   } else {
     expect(screen.queryByRole("group", { name: "Connection for this message" })).not.toBeInTheDocument();
-    if (outcome === "unavailable") expect(option).toHaveAccessibleDescription("Credential missing");
+    if (outcome === "unavailable") {
+      await waitFor(() => expect(option).not.toHaveAttribute("aria-busy"));
+      expect(option).toHaveAccessibleDescription("Credential missing");
+    }
     if (outcome === "error") expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
     if (outcome === "closed") expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   }
@@ -548,6 +567,7 @@ it.each(["revoked", "usable"])("R1: holds offline activation through paused and 
   await waitFor(() => expect(client.getQueryState(liveList)?.fetchStatus).toBe("idle"));
   expect(transport.get.mock.calls.filter(([path]) => path === "/keys")).toHaveLength(gets + 1);
   if (outcome === "revoked") {
+    await waitFor(() => expect(option).not.toHaveAttribute("aria-busy"));
     expect(screen.getByRole("dialog")).toBeVisible();
     expect(option).toHaveAccessibleDescription("Credential missing");
     expect(screen.queryByRole("group", { name: "Connection for this message" })).not.toBeInTheDocument();

@@ -108,10 +108,10 @@ describe("Nyxbot error metadata", () => {
   it("redacts resource paths and rejects credentials, messages, and unbounded identifiers", () => {
     captureNyxbotError({
       code: "NYXBOT_HTTP_FORBIDDEN",
-      engine: "aevatar",
+      engine: "nyxagent",
       stage: "request",
       endpoint:
-        "/assistant/conversations/private-conversation/state?token=secret",
+        "/assistant/nyxagent/conversations/private-conversation?token=secret",
       status: 403,
       upstreamCode: "nyxid_ag_secret",
       requestId: "https://private.example.com?token=secret",
@@ -126,7 +126,7 @@ describe("Nyxbot error metadata", () => {
       name: "nyxbot.error",
       props: expect.objectContaining({
         error_code: "NYXBOT_HTTP_FORBIDDEN",
-        route: "/assistant/conversations/:id/state",
+        route: "/assistant/nyxagent/:resource",
         http_status: 403,
         upstream_error_code: undefined,
         request_id: undefined,

@@ -78,7 +78,10 @@ pub(crate) async fn callback(request: Request<Body>, next: axum::middleware::Nex
         .get::<RequestReceivedAt>()
         .map_or_else(chrono::Utc::now, |at| at.0);
     let mut response = crate::services::approval_service::CALLBACK_INGRESS
-        .scope(received, approval_wait_budget(request, next))
+        .scope(
+            received,
+            crate::mw::request_trace::proxy_phases(approval_wait_budget(request, next)),
+        )
         .await
         .into_response();
     // Apply the document sandbox regardless of the media type declared upstream.

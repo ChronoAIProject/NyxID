@@ -66,6 +66,7 @@ impl McpToolSource {
 }
 
 pub(crate) struct McpBillingRouteContextBuilder {
+    pub(crate) cleanup: Option<super::async_service_operation::WorkspaceCleanup>,
     effective_owner_id: String,
     user_service_id: Option<String>,
     is_user_service: bool,
@@ -80,6 +81,7 @@ impl McpBillingRouteContextBuilder {
         resolution: &proxy_service::UserServiceResolution,
     ) -> Self {
         Self {
+            cleanup: None,
             effective_owner_id: resolution
                 .org_routing
                 .as_ref()
@@ -98,6 +100,7 @@ impl McpBillingRouteContextBuilder {
 
     fn for_platform_service(billing_principal_user_id: &str) -> Self {
         Self {
+            cleanup: None,
             effective_owner_id: billing_principal_user_id.to_string(),
             user_service_id: None,
             is_user_service: false,
@@ -146,7 +149,7 @@ impl McpBillingRouteContextBuilder {
             None => crate::services::billing::NodeIntent::Direct,
         };
 
-        Ok(crate::services::billing::BillingRouteContext::new(
+        let mut ctx = crate::services::billing::BillingRouteContext::new(
             crate::services::billing::BillingIngress::Mcp,
             uuid::Uuid::new_v4().to_string(),
             billing_owner.owner_id,
@@ -162,7 +165,9 @@ impl McpBillingRouteContextBuilder {
             target.service.billing.as_ref(),
             billing.resale_enabled(),
         )
-        .with_operation(operation))
+        .with_operation(operation);
+        ctx.cleanup = self.cleanup;
+        Ok(ctx)
     }
 }
 
@@ -173,6 +178,8 @@ impl McpBillingRouteContextBuilder {
 /// node allow-list enforcement. OAuth and session callers pass `api_key_id:
 /// None` and `allow_all_nodes: true`, preserving their existing behavior.
 pub struct McpExecContext<'a> {
+    /// Caller evidence only. Exact approvals retain it without granting chat capabilities.
+    pub principal: Box<super::identity_service::PrincipalClaims>,
     pub(crate) execution_permission:
         Option<&'a std::sync::Arc<super::execution_permission_dispatch::RequestContext>>,
     /// Verified direct API-key authentication, required for generic chat file
@@ -579,12 +586,7 @@ pub fn exact_operation_view(services: &[McpToolService]) -> ExactOperationView {
             let mut operations = service
                 .endpoints
                 .iter()
-                .filter(|endpoint| {
-                    !super::lark_attachment_tool::is_attachment_operation(endpoint)
-                        && !super::lark_base_attachment_read::candidate(endpoint)
-                        && !super::image_publication::candidate(endpoint)
-                        && !super::lark_im_tool::image_candidate(endpoint)
-                })
+                .filter(|endpoint| available_without_chat(endpoint))
                 .filter_map(|endpoint| {
                     let metadata = service
                         .durable_endpoint_metadata
@@ -1831,11 +1833,6 @@ async fn load_user_tools_with_grants(
                     match try_user_spec_endpoints(spec_url, &r.effective_owner_id, &us.id).await {
                         Some(instance_endpoints) => (instance_endpoints, false, false),
                         None if !template_rows.endpoints.is_empty() => {
-                            tracing::warn!(
-                                user_service_id = %us.id,
-                                spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
-                                "User-mounted spec unusable; falling back to catalog template endpoints"
-                            );
                             (template_rows, false, false)
                         }
                         None => (generic_proxy_endpoints(endpoint_label), true, true),
@@ -1845,7 +1842,7 @@ async fn load_user_tools_with_grants(
             }
         } else if let Some(spec_url) = user_spec_url {
             // Custom endpoint with a user-supplied OpenAPI spec: fetch + parse
-            // through the hardened cache (scoped by owner) and surface each
+            // through the hardened cache and surface each
             // operation as a tool.
             user_spec_endpoints(spec_url, &r.effective_owner_id, &us.id, endpoint_label).await
         } else {
@@ -2081,6 +2078,30 @@ pub(crate) fn service_endpoint_durable_metadata(
         .collect()
 }
 
+/// A mounted operation has its own identity. Match a published route before
+/// considering names, and refuse an ambiguous match.
+pub(super) fn stored_operation_for_route<'a>(
+    endpoint: &McpToolEndpoint,
+    rows: impl IntoIterator<Item = &'a ServiceEndpoint>,
+) -> Option<&'a ServiceEndpoint> {
+    let mut matched = None;
+    let mut named = None;
+    let mut multiple = false;
+    for row in rows.into_iter().filter(|row| {
+        row.is_active
+            && row.publication == crate::models::service_endpoint::PublicationState::Published
+            && row.operation_generation > 0
+            && row.method.eq_ignore_ascii_case(&endpoint.method)
+            && row.path == endpoint.path
+    }) {
+        multiple |= matched.replace(row).is_some();
+        if row.name == endpoint.name && named.replace(row).is_some() {
+            return None;
+        }
+    }
+    if multiple { named } else { matched }
+}
+
 pub(super) fn stored_endpoint_metadata(
     endpoint: &ServiceEndpoint,
     catalog_slug: Option<&str>,
@@ -2137,6 +2158,7 @@ fn mark_catalog_operations(published: &mut ParsedMcpEndpoints, catalog_slug: &st
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ParsedMcpEndpoints {
     pub(crate) endpoints: Vec<McpToolEndpoint>,
     pub(crate) durable_metadata: HashMap<String, McpDurableEndpointMetadata>,
@@ -2167,18 +2189,17 @@ fn generic_proxy_endpoints(service_label: &str) -> ParsedMcpEndpoints {
     }
 }
 
-/// Fetch the user-supplied OpenAPI spec through the hardened cache (scoped
-/// by the owning user id), parse it, and convert to MCP tool endpoints.
-async fn fetch_and_parse_user_spec(
+/// Only document-derived data belongs here. The loader applies live template
+/// rows and service-specific bindings to a private copy.
+fn parse_user_spec(
+    fetched: &api_docs_service::FetchedSpec,
     spec_url: &str,
-    owner_id: &str,
     user_service_id: &str,
 ) -> AppResult<ParsedMcpEndpoints> {
-    let fetched = api_docs_service::fetch_spec_with_size_scoped(spec_url, owner_id).await?;
-    let spec = fetched.value;
+    let spec = &fetched.value;
     let started = std::time::Instant::now();
     let (mut parsed, budget_exhausted) =
-        openapi_parser::parse_openapi_spec_for_url_with_stats(&spec, spec_url)?;
+        openapi_parser::parse_openapi_spec_for_url_with_stats(spec, spec_url)?;
     let duration = started.elapsed();
     if budget_exhausted || duration >= std::time::Duration::from_millis(100) {
         tracing::info!(
@@ -2319,35 +2340,43 @@ async fn try_user_spec_endpoints(
     owner_id: &str,
     user_service_id: &str,
 ) -> Option<ParsedMcpEndpoints> {
-    match fetch_and_parse_user_spec(spec_url, owner_id, user_service_id).await {
-        Ok(mut parsed) if !parsed.endpoints.is_empty() => {
-            // A hosted catalog overlay is served from NyxID's own copy, never
-            // fetched: it is as much a catalog contract as a stored row.
-            if hosted_catalog_spec_url(spec_url) {
-                for metadata in parsed.durable_metadata.values_mut() {
-                    metadata.catalog_contract = true;
+    let fetched = api_docs_service::fetch_mcp_spec(spec_url, owner_id)
+        .await
+        .ok()?;
+    fetched
+        .mcp_endpoints
+        .get_or_init(
+            || match parse_user_spec(&fetched, spec_url, user_service_id) {
+                Ok(mut parsed) if !parsed.endpoints.is_empty() => {
+                    // A hosted catalog overlay is served from NyxID's own copy, never
+                    // fetched: it is as much a catalog contract as a stored row.
+                    if hosted_catalog_spec_url(spec_url) {
+                        for metadata in parsed.durable_metadata.values_mut() {
+                            metadata.catalog_contract = true;
+                        }
+                    }
+                    Some(parsed)
                 }
-            }
-            Some(parsed)
-        }
-        Ok(_) => {
-            tracing::debug!(
-                user_service_id = %user_service_id,
-                spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
-                "Parsed user OpenAPI spec contained no operations"
-            );
-            None
-        }
-        Err(error) => {
-            tracing::warn!(
-                user_service_id = %user_service_id,
-                spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
-                %error,
-                "Failed to parse user OpenAPI spec"
-            );
-            None
-        }
-    }
+                Ok(_) => {
+                    tracing::debug!(
+                        user_service_id = %user_service_id,
+                        spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
+                        "Parsed user OpenAPI spec contained no operations"
+                    );
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        user_service_id = %user_service_id,
+                        spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
+                        code = error.error_code(),
+                        "Failed to parse user OpenAPI spec"
+                    );
+                    None
+                }
+            },
+        )
+        .clone()
 }
 
 /// Whether a spec URL is one of NyxID's hosted catalog overlays, which the
@@ -2973,8 +3002,8 @@ pub fn generate_tool_definitions(
     // -- Meta-tools (always present) --
     tools.push(McpToolDefinition {
         name: "nyx__search_tools".to_string(),
-        description: "Search connected tools by keyword. Search for the requested action or output \
-            before telling the user a capability is unavailable. At equal relevance, saved connection order \
+        description: "Search by action or output when the tool or schema is unknown. Reuse known schemas. Check availability \
+            before declining a request. At equal relevance, saved connection order \
             refills only the existing slots of the same catalog service; unrelated services keep \
             their slots. This order is advisory: choose the appropriate tool for the task. For a Lark/Feishu /wiki/ document link, search wiki_get_node; resolve its node token, then read the supported object on the same connection. Never ask the owner to extract a hidden docx ID. If no connection exists, discover services and use nyx__connect_service for a hosted link; specialists require an explicit grant."
             .to_string(),
@@ -3100,9 +3129,8 @@ pub fn generate_tool_definitions(
 
     tools.push(McpToolDefinition {
         name: "nyx__call_tool".to_string(),
-        description: "Execute any connected tool by name. Use nyx__search_tools first to \
-            discover available tools and their inputSchema, then invoke them through this \
-            tool. Pass the tool_name and arguments_json (a JSON string containing all \
+        description: "Execute a known tool by name without a search. Use nyx__search_tools \
+            for a missing name or inputSchema. Pass the tool_name and arguments_json (a JSON string containing all \
             required parameters from the tool's inputSchema). For chat Notion block reads, \
             use result_query to retrieve relevant sections from the returned block page."
             .to_string(),
@@ -3111,7 +3139,7 @@ pub fn generate_tool_definitions(
             "properties": {
                 "tool_name": {
                     "type": "string",
-                    "description": "The full tool name from search results (e.g., 'chrono-graph-service__get_api_graphs_by_graphid_snapshot')"
+                    "description": "The exact tool name, including its service prefix"
                 },
                 "arguments_json": {
                     "type": "string",
@@ -3233,6 +3261,19 @@ pub fn generate_tool_definitions(
 /// as potentially destructive. Unknown names return `None`.
 pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde_json::Value> {
     let (read_only, destructive, open_world) = match name {
+        "nyxid__read_my_account" => (true, false, false),
+        "nyxid__check_my_services" => (true, false, true),
+        "nyxid__revoke_permission" | "nyxid__end_session" => (false, true, false),
+        "nyxid__change_display_name" | "nyxid__update_notifications" => (false, false, false),
+        "nyxid__guild_list_contacts"
+        | "nyxid__guild_list_workspaces"
+        | "nyxid__guild_list_agents"
+        | "nyxid__guild_get_work"
+        | "nyxid__guild_list_open_work" => (true, false, true),
+        "nyxid__guild_ask_agent"
+        | "nyxid__guild_ask_coordinator"
+        | "nyxid__guild_send_message"
+        | "nyxid__guild_create_work" => (false, false, true),
         "nyxid__skillset_read" => (true, false, true),
         "nyxid__set_agent_operations" => (false, false, false),
         "nyxid__get_settings"
@@ -3295,6 +3336,15 @@ pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
         "nyxid__skillset_read" => "Read an attached skillset",
         "nyxid__get_agent_operations" => "List specialist operations by effect",
         "nyxid__set_agent_operations" => "Set specialist operation scope",
+        "nyxid__guild_list_workspaces" => "List available workspaces",
+        "nyxid__guild_list_agents" => "List workspace agents",
+        "nyxid__guild_get_work" => "Read workspace work",
+        "nyxid__guild_list_open_work" => "Check workspace progress and blockers",
+        "nyxid__guild_create_work" => "Start workspace work",
+        "nyxid__guild_list_contacts" => "List workspace contacts",
+        "nyxid__guild_send_message" => "Send a workspace message",
+        "nyxid__guild_ask_agent" => "Ask a workspace agent",
+        "nyxid__guild_ask_coordinator" => "Ask the workspace coordinator",
         "nyxid__task_status" => "Read task execution status",
         "nyxid__list_notifications" => "Read NyxBot notifications",
         "nyxid__list_schedules" => "List NyxBot schedules and automations",
@@ -3395,12 +3445,7 @@ pub async fn load_public_tools(db: &mongodb::Database) -> AppResult<Vec<McpToolS
                 response_description: None,
                 response: OperationResponseContract::default(),
             })
-            .filter(|endpoint| {
-                !super::lark_attachment_tool::is_attachment_operation(endpoint)
-                    && !super::lark_base_attachment_read::candidate(endpoint)
-                    && !super::image_publication::candidate(endpoint)
-                    && !super::lark_im_tool::image_candidate(endpoint)
-            })
+            .filter(available_without_chat)
             .collect();
 
         if endpoints.is_empty() {
@@ -3513,12 +3558,10 @@ fn sanitize_tool_segment(value: &str) -> String {
 /// Build a JSON Schema `inputSchema` from endpoint parameters and body schema.
 /// Ported from the TypeScript `buildInputSchema()` in `mcp-proxy/src/tools.ts`.
 pub(crate) fn build_input_schema(endpoint: &McpToolEndpoint) -> serde_json::Value {
-    if matches!(
-        endpoint.attachment_input,
-        Some(super::lark_attachment_tool::Projection::Stored(_))
-    ) {
-        return super::lark_attachment_tool::input_schema(endpoint);
-    }
+    published::schema(endpoint, generic_input_schema)
+}
+
+fn generic_input_schema(endpoint: &McpToolEndpoint) -> serde_json::Value {
     let mut properties = serde_json::Map::new();
     let mut required: Vec<serde_json::Value> = Vec::new();
 
@@ -3626,17 +3669,6 @@ pub(crate) fn build_input_schema(endpoint: &McpToolEndpoint) -> serde_json::Valu
             .insert("required".into(), serde_json::Value::Array(required));
     }
 
-    if super::image_publication::candidate(endpoint) {
-        schema["properties"]["author"] = serde_json::json!({"type": "string", "description": "Personal profile or organization author identifier for this connection."});
-        schema["properties"]["company"]["description"] =
-            serde_json::json!("Legacy alias for author.");
-    }
-    if super::lark_im_tool::kind(endpoint).is_some()
-        && let Some(body) = &endpoint.request_body_schema
-    {
-        schema["oneOf"] = body["oneOf"].clone();
-        schema["additionalProperties"] = serde_json::json!(false);
-    }
     schema
 }
 
@@ -4249,16 +4281,16 @@ type ServiceApprovalWait = Box<
         + Sync,
 >;
 
+mod published;
+pub(crate) use published::available_without_chat;
+pub use published::prepare_chat_proxy_tool_call;
+
 pub struct PreparedProxyCall {
     /// Create the connected approval only after this exact action passes assistant admission.
     service_approval: Option<ServiceApprovalWait>,
     pub(crate) channel_guest_approval:
         Option<Box<super::channel_guest_access::guest_tools::SheetsApproval>>,
-    lark_message: Option<super::lark_im_tool::MessageMode>,
-    managed_base: Option<super::lark_base_writes::Prepared>,
-    base_attachment_read: Option<super::lark_base_attachment_read::Arguments>,
-    image_publication: Option<super::image_publication::Prepared>,
-    attachment_binding: Option<super::lark_attachment_tool::Binding>,
+    operation: published::Prepared,
     resource_source: Option<crate::models::assistant_resource::ResourceSource>,
     automatic_receipt: Option<AutomaticReceipt>,
     async_submission: Option<String>,
@@ -4304,8 +4336,8 @@ impl PreparedProxyCall {
         endpoint: &McpToolEndpoint,
     ) -> AppResult<()> {
         if auth.execution_permission.is_none()
-            || self.managed_base.is_some()
-            || self.image_publication.is_some()
+            || self.operation.managed_base.is_some()
+            || self.operation.image_publication.is_some()
         {
             return Ok(());
         }
@@ -4324,8 +4356,8 @@ impl PreparedProxyCall {
             && self.async_submission.is_none()
             && self.async_continuation.is_none()
             && self.acknowledgement_id.is_none()
-            && self.lark_message.is_none()
-            && self.attachment_binding.is_none()
+            && self.operation.lark_message.is_none()
+            && self.operation.attachment_binding.is_none()
             && self.resource_source.is_none()
             && self.server_owned_headers.is_empty()
             && proxy_service::collect_forward_headers_with_defaults(&retained_headers, &[])
@@ -4521,10 +4553,10 @@ impl PreparedProxyCall {
         endpoint: &McpToolEndpoint,
         args: &serde_json::Value,
     ) -> Option<serde_json::Value> {
-        if let Some(publication) = &self.image_publication {
+        if let Some(publication) = &self.operation.image_publication {
             return Some(publication.binding());
         }
-        let binding = self.attachment_binding.as_ref()?;
+        let binding = self.operation.attachment_binding.as_ref()?;
         use sha2::Digest;
         let body_sha256 = hex::encode(sha2::Sha256::digest(
             self.body.as_deref().unwrap_or_default(),
@@ -4549,8 +4581,12 @@ impl PreparedProxyCall {
     }
 
     pub(crate) fn attachment_policy_floor(&self) -> bool {
-        self.image_publication.as_ref().is_some_and(|p| p.upload())
+        self.operation
+            .image_publication
+            .as_ref()
+            .is_some_and(|p| p.upload())
             || self
+                .operation
                 .attachment_binding
                 .as_ref()
                 .is_some_and(super::lark_attachment_tool::Binding::is_raw)
@@ -4561,10 +4597,10 @@ impl PreparedProxyCall {
         endpoint: &McpToolEndpoint,
         args: &serde_json::Value,
     ) -> Option<String> {
-        if let Some(publication) = &self.image_publication {
+        if let Some(publication) = &self.operation.image_publication {
             return Some(publication.summary());
         }
-        let display = self.attachment_binding.as_ref()?.display()?;
+        let display = self.operation.attachment_binding.as_ref()?.display()?;
         let parameters = args
             .as_object()
             .filter(|args| !args.is_empty())
@@ -4624,6 +4660,7 @@ impl PreparedProxyCall {
 
     pub(crate) fn scope_input(&self) -> (&[u8], Option<&str>) {
         if let Some(json) = self
+            .operation
             .attachment_binding
             .as_ref()
             .and_then(|b| b.scope_json())
@@ -4681,8 +4718,19 @@ impl PreparedProxyCall {
         )
     }
 
+    pub(crate) fn action_facts(&self) -> super::assistant_acknowledgement_service::ActionFacts {
+        use super::assistant_acknowledgement_service as acks;
+        let effects = self.effects();
+        // A method override leaves the actual effect unknown.
+        let overridden = self.carries_method_override();
+        acks::ActionFacts::of(acks::service_action_class(
+            effects.reads && !overridden,
+            effects.destructive || overridden,
+        ))
+    }
+
     pub(crate) fn effects(&self) -> OperationEffects {
-        if let Some(publication) = &self.image_publication {
+        if let Some(publication) = &self.operation.image_publication {
             let reads = publication.read_only();
             return OperationEffects {
                 reads,
@@ -4937,26 +4985,7 @@ pub fn prepare_proxy_tool_call(
     endpoint: &McpToolEndpoint,
     args: &serde_json::Value,
 ) -> AppResult<PreparedProxyCall> {
-    if super::lark_base_attachment_read::candidate(endpoint) {
-        return Err(super::lark_base_attachment_read::forbidden());
-    }
-    if super::image_publication::candidate(endpoint) {
-        return Err(super::image_publication::refused("live_chat_required"));
-    }
-    if super::lark_attachment_tool::is_attachment_operation(endpoint)
-        || matches!(
-            endpoint.attachment_input,
-            Some(super::lark_attachment_tool::Projection::ImRefused)
-        )
-    {
-        return Err(
-            if super::lark_attachment_tool::is_attachment_operation(endpoint) {
-                super::lark_attachment_tool::eligibility::Reason::LiveExecutionRequired.error()
-            } else {
-                super::lark_attachment_tool::refused()
-            },
-        );
-    }
+    published::require_ordinary(endpoint)?;
     prepare_proxy_tool_call_inner(service, endpoint, args)
 }
 
@@ -5020,25 +5049,9 @@ fn prepare_proxy_tool_call_inner(
     };
 
     let mut body = body;
-    let mut lark_message = None;
-    if let Some(kind) = super::lark_im_tool::kind(endpoint) {
-        let mut value: serde_json::Value =
-            serde_json::from_slice(body.as_deref().unwrap_or_default())
-                .map_err(|_| super::lark_im_tool::invalid())?;
-        match kind {
-            super::lark_im_tool::Kind::Message => {
-                lark_message = Some(super::lark_im_tool::normalize_message(&mut value)?);
-                body = Some(value.to_string().into());
-            }
-            super::lark_im_tool::Kind::Image => super::lark_im_tool::image::validate(&value)?,
-        }
-    }
+    let operation = published::prepare(endpoint, &mut body)?;
     Ok(PreparedProxyCall {
-        lark_message,
-        managed_base: None,
-        base_attachment_read: None,
-        image_publication: None,
-        attachment_binding: None,
+        operation,
         resource_source: None,
         service_approval: None,
         channel_guest_approval: None,
@@ -5066,172 +5079,6 @@ fn prepare_proxy_tool_call_inner(
             .get(&endpoint.endpoint_id)
             .copied()
             .unwrap_or_default(),
-    })
-}
-
-/// Only live chat dispatch can materialize attachment references. Ordinary,
-/// exact, descriptor and background preparation continues to refuse candidates.
-pub fn prepare_chat_proxy_tool_call<'a>(
-    db: &'a mongodb::Database,
-    keys: &'a EncryptionKeys,
-    chat: Option<&'a super::assistant_acknowledgement_service::ChatAuthority>,
-    scopes: &'a crate::models::agent_operation_scope::OperationScopes,
-    service: &'a McpToolService,
-    endpoint: &'a McpToolEndpoint,
-    args: &'a serde_json::Value,
-) -> futures::future::BoxFuture<'a, AppResult<PreparedProxyCall>> {
-    Box::pin(async move {
-        if super::lark_base_attachment_read::candidate(endpoint) {
-            let read = super::lark_base_attachment_read::Arguments::parse(
-                args.clone(),
-                chat,
-                scopes,
-                service,
-                endpoint,
-            )?;
-            let mut prepared = prepare_proxy_tool_call_inner(service, endpoint, args)?;
-            prepared.authorize_agent_operations(scopes, service, endpoint)?;
-            prepared.base_attachment_read = Some(read);
-            return Ok(prepared);
-        }
-        if super::image_publication::candidate(endpoint) {
-            // Normalize the chat alias to the original published wire contract.
-            // Existing draft, approval, and operation-generation fences stay valid.
-            let mut args = args.clone();
-            if let Some(obj) = args.as_object_mut()
-                && let Some(author) = obj.remove("author")
-            {
-                if !author.is_string()
-                    || obj.get("company").is_some_and(|company| company != &author)
-                {
-                    return Err(super::image_publication::refused("author"));
-                }
-                obj.insert("company".into(), author);
-            }
-            let mut prepared = prepare_proxy_tool_call_inner(service, endpoint, &args)?;
-            prepared.authorize_agent_operations(scopes, service, endpoint)?;
-            let input = serde_json::from_slice(prepared.body.as_deref().unwrap_or_default())
-                .map_err(|_| super::image_publication::refused("arguments"))?;
-            prepared.image_publication = Some(
-                super::image_publication::prepare(db, keys, chat, service, endpoint, &input)
-                    .await?,
-            );
-            return Ok(prepared);
-        }
-        if let Some(validated) =
-            super::raw_attachment_tool::uses_handle(db, chat, service, endpoint, args).await?
-        {
-            let materialized = super::raw_attachment_tool::materialize(db, keys, validated).await?;
-            if materialized.body.is_empty() {
-                return Err(AppError::BadRequest(
-                    "Resolved attachment content is empty; no file was uploaded".into(),
-                ));
-            }
-            let mut route = endpoint.clone();
-            route.request_content_type = None;
-            route.request_body_schema = None;
-            route.request_body_required = false;
-            let mut route_args = args.clone();
-            route_args
-                .as_object_mut()
-                .ok_or_else(super::lark_attachment_tool::refused)?
-                .remove("attachment_id");
-            let mut prepared = prepare_proxy_tool_call_inner(service, &route, &route_args)?;
-            // The MIME bound on the card is the final outbound MIME, including
-            // when catalog or connection defaults declare another header.
-            prepared
-                .server_owned_headers
-                .push(("content-type".into(), materialized.content_type.clone()));
-            prepared.body = Some(materialized.body);
-            prepared.body_content_type = Some(materialized.content_type);
-            prepared.attachment_binding = Some(materialized.binding);
-            return Ok(prepared);
-        }
-        if !super::lark_attachment_tool::is_attachment_operation(endpoint) {
-            return prepare_proxy_tool_call(service, endpoint, args);
-        }
-        if endpoint.async_operation.is_some() {
-            return Err(super::lark_attachment_tool::eligibility::Reason::AsyncUnsupported.error());
-        }
-        if matches!(
-            endpoint.attachment_input,
-            Some(super::lark_attachment_tool::Projection::Managed(_))
-        ) {
-            let mut prepared = prepare_proxy_tool_call_inner(service, endpoint, args)?;
-            let chat = chat
-                .ok_or_else(|| super::lark_attachment_tool::eligibility::Reason::NotLive.error())?;
-            let key = db
-                .collection::<crate::models::api_key::ApiKey>("api_keys")
-                .find_one(doc! {"_id":&chat.api_key_id,"is_active":true})
-                .await?
-                .ok_or_else(|| {
-                    super::lark_attachment_tool::eligibility::Reason::KeyIneligible.error()
-                })?;
-            let body: serde_json::Value =
-                serde_json::from_slice(prepared.body.as_deref().unwrap_or_default())
-                    .map_err(|_| super::lark_attachment_tool::refused())?;
-            prepared.body = Some(
-                serde_json::to_vec(&canonical_json(body.clone()))
-                    .map_err(|_| super::lark_attachment_tool::refused())?
-                    .into(),
-            );
-            prepared.authorize_agent_operations(
-                &key.assistant_operation_scopes,
-                service,
-                endpoint,
-            )?;
-            prepared.managed_base = Some(
-                Box::pin(super::lark_base_writes::prepare(
-                    db,
-                    keys,
-                    Some(chat),
-                    service,
-                    endpoint,
-                    args,
-                    &body,
-                ))
-                .await?,
-            );
-            return Ok(prepared);
-        }
-        let chat =
-            super::lark_attachment_tool::require_upload_chat(db, chat, service, endpoint).await?;
-        // Reuse route/policy preparation with no caller body. This private copy
-        // changes only body construction; consent and identity keep the real endpoint.
-        let mut route = endpoint.clone();
-        route.request_content_type = None;
-        route.request_body_schema = None;
-        route.request_body_required = false;
-        let mut prepared = prepare_proxy_tool_call_inner(service, &route, &serde_json::json!({}))?;
-        use super::agent_operation_scope_service::InputBody;
-        let body_limited = prepared.authorize_operation_inputs(
-            scopes,
-            service,
-            endpoint,
-            InputBody::BeforeUpload,
-        )?;
-        let upload = super::lark_attachment_tool::UploadArguments::new(args, body_limited)?;
-        if let Some(body) = upload.scope_json() {
-            prepared.authorize_operation_inputs(
-                scopes,
-                service,
-                endpoint,
-                InputBody::Request(body, Some("application/json")),
-            )?;
-        }
-        let materialized = Box::pin(super::lark_attachment_tool::materialize(
-            db, keys, chat, upload,
-        ))
-        .await?;
-        if body_limited {
-            prepared
-                .server_owned_headers
-                .push(("content-type".into(), materialized.content_type.clone()));
-        }
-        prepared.body = Some(materialized.body);
-        prepared.body_content_type = Some(materialized.content_type);
-        prepared.attachment_binding = Some(materialized.binding);
-        Ok(prepared)
     })
 }
 
@@ -5345,6 +5192,23 @@ fn build_request_body(
             } else {
                 serde_json::Value::Object(body_fields)
             };
+            // A caller can skip inputSchema validation. GitHub would commit to
+            // the default branch if a partial body omitted this required field.
+            if endpoint.method == "PUT"
+                && endpoint.path == super::catalog_spec_registry::GITHUB_CONTENTS
+                && endpoint.request_body_schema.as_ref().is_some_and(|schema| {
+                    schema["required"]
+                        .as_array()
+                        .is_some_and(|fields| fields.iter().any(|f| f == "branch"))
+                })
+                && body_value["branch"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(AppError::BadRequest(
+                    "Specify a non-empty branch name for the GitHub file commit.".into(),
+                ));
+            }
             let bytes = serde_json::to_vec(&body_value).map_err(|e| {
                 AppError::BadRequest(format!("Failed to serialize request body as JSON: {e}"))
             })?;
@@ -5938,7 +5802,7 @@ fn resolve_tool_target(
                     billing_context_builder.credential_class_override =
                         Some(CredentialClass::AgentOverrideUserOwned);
                 }
-                let reader_principal = if prepared.base_attachment_read.is_some() {
+                let reader_principal = if prepared.operation.base_attachment_read.is_some() {
                     if resolution.master_credential || agent_override {
                         return Err(super::lark_base_attachment_read::forbidden());
                     }
@@ -6170,7 +6034,7 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
             exec_ctx,
         })
         .await?;
-        if let Some(reader) = prepared.base_attachment_read.as_mut() {
+        if let Some(reader) = prepared.operation.base_attachment_read.as_mut() {
             reader.principal = reader_principal;
         }
 
@@ -6202,11 +6066,10 @@ pub(crate) fn execute_tool_response_with_outcome<'a>(
         .await?
         {
             McpToolExecutionOutcome::Response(response) => {
-                if matches!(
-                    endpoint.attachment_input,
-                    Some(super::lark_attachment_tool::Projection::Stored(_))
-                ) && matches!(response.origin, ToolResponseOrigin::Downstream)
+                if super::lark_attachment_tool::is_upload(endpoint)
+                    && matches!(response.origin, ToolResponseOrigin::Downstream)
                     && let Err(error) = super::lark_attachment_tool::validate_response(
+                        endpoint,
                         response.status,
                         &response.text,
                     )
@@ -6809,7 +6672,8 @@ pub fn execute_tool_resolved<'a>(
         .flatten();
         let wiki_slug = catalog_service_slug
             .filter(|_| super::lark_wiki::matches(catalog_service_slug, service, endpoint));
-        let redirects = if resource_source.is_some()
+        let redirects = if super::assistant_everyday::checks::active()
+            || resource_source.is_some()
             || wiki_slug.is_some()
             || scoped_execution(exec_ctx, service)
         {
@@ -6822,7 +6686,7 @@ pub fn execute_tool_resolved<'a>(
                 catalog_service_slug,
                 Some("api-google-drive" | "api-google-workspace")
             ) && target.target_id.as_deref() == Some("sheets"));
-        let managed = super::telnyx_platform_service::contract(&target.service).is_some();
+        let managed = proxy_service::protocol::managed_executor(&target).is_some();
         // A connected human decision can outlive a service's capacity budget.
         // Acquire its slot only once the owner has decided.
         let lease = if prepared.service_approval.is_some() {
@@ -6835,8 +6699,7 @@ pub fn execute_tool_resolved<'a>(
             )
             .await?
         };
-        let im_kind = super::lark_im_tool::kind(endpoint);
-        let message_mode = prepared.lark_message.clone();
+        let projection = prepared.operation.response_projection(endpoint);
         let execution = execute_tool_resolved_boxed(
             redirects,
             db,
@@ -6869,6 +6732,18 @@ pub fn execute_tool_resolved<'a>(
             return execution.await;
         }
         let mut outcome = hold_tool_capacity(lease, execution).await?;
+        if super::assistant_everyday::checks::active() {
+            return Ok(outcome);
+        }
+        if exec_ctx.assistant_chat.is_some_and(|chat| !chat.guest)
+            && let McpToolExecutionOutcome::Response(response) = &mut outcome
+            && matches!(response.wire_downstream_status(), Some(403 | 404))
+            && response.body_error.is_none()
+            && !response.has_html_error_page()
+            && let Some(hint) = github_access_hint(catalog_service_slug, &endpoint.path)
+        {
+            response.text.insert_str(0, hint);
+        }
         if sheets
             && let McpToolExecutionOutcome::Response(response) = &mut outcome
             && response.status == 400
@@ -6882,16 +6757,7 @@ pub fn execute_tool_resolved<'a>(
                     super::google_workspace::sheets_bad_request(&response.text);
             }
         }
-        if let (Some(kind), McpToolExecutionOutcome::Response(response)) = (im_kind, &mut outcome)
-            && matches!(response.origin, ToolResponseOrigin::Downstream)
-        {
-            response.text = super::lark_im_tool::response(
-                kind,
-                message_mode.as_ref(),
-                response.status,
-                &response.text,
-            )?;
-        }
+        projection.apply(&mut outcome)?;
         if let (Some(slug), McpToolExecutionOutcome::Response(response)) =
             (&wiki_slug, &mut outcome)
             && matches!(response.origin, ToolResponseOrigin::Downstream)
@@ -6918,6 +6784,29 @@ pub fn execute_tool_resolved<'a>(
         }
         Ok(outcome)
     })
+}
+
+// A 404 can hide a private repository or simply mean the file or ref is absent.
+// Preserve the provider detail and never infer which permissions were granted.
+fn github_access_hint(slug: Option<&str>, path: &str) -> Option<&'static str> {
+    if !matches!(
+        path,
+        "/repos/{owner}/{repo}/git/ref/{ref}"
+            | "/repos/{owner}/{repo}/git/refs"
+            | super::catalog_spec_registry::GITHUB_CONTENTS
+            | "/repos/{owner}/{repo}/pulls"
+    ) {
+        return None;
+    }
+    match slug {
+        Some("api-github") => Some(
+            "Check the repository, resource and selected account. If access is missing, manage scopes on this GitHub connection. Public writes need public_repo and private repositories need repo.\n",
+        ),
+        Some("api-github-pat") => Some(
+            "Check the repository and resource. For a fine-grained PAT, check repository selection and Contents access (write for branches and commits) or Pull requests access (write to open a PR). For a classic PAT, check public_repo or repo.\n",
+        ),
+        _ => None,
+    }
 }
 
 async fn hold_tool_capacity(
@@ -6989,6 +6878,32 @@ fn execute_tool_resolved_boxed<'a>(
     ))
 }
 
+/// Keep the one-use decision available until this exact request is funded.
+pub(crate) async fn fund_action(
+    db: &mongodb::Database,
+    billing: &super::billing::BillingService,
+    billing_ctx: &super::billing::BillingRouteContext,
+    assistant_chat: Option<&super::assistant_acknowledgement_service::ChatAuthority>,
+    funded_action: Option<super::assistant_acknowledgement_service::FundedAction>,
+) -> AppResult<super::billing::MeteredProxyContext> {
+    let metered = box_mcp_forwarding(|| billing.open(billing_ctx))
+        .await?
+        .with_hold_lease(db);
+    if let Some(action) = funded_action {
+        let consumed = match (assistant_chat, billing_ctx.workspace.as_ref()) {
+            (Some(chat), Some(_)) => Box::pin(action.consume(db, chat)).await,
+            _ => Err(AppError::AssistantTurnRequired),
+        };
+        if let Err(error) = consumed {
+            billing
+                .reject_before_send(&metered, "assistant_authority_changed", false)
+                .await?;
+            return Err(error);
+        }
+    }
+    Ok(metered)
+}
+
 // Keep forwarding-only temporaries off the authorization/acknowledgement stack.
 // Invoke the constructor outside the caller's poll frame before boxing.
 fn box_mcp_forwarding<'a, F>(make: impl FnOnce() -> F) -> futures::future::BoxFuture<'a, F::Output>
@@ -7047,7 +6962,7 @@ async fn execute_tool_resolved_inner(
         exec_ctx.response_body_limit
     };
     if super::lark_base_attachment_read::candidate(endpoint)
-        && (prepared.base_attachment_read.is_none()
+        && (prepared.operation.base_attachment_read.is_none()
             || !exec_ctx.attachment_owner_key
             || exec_ctx.assistant_chat.is_none()
             || node_route.is_some()
@@ -7066,12 +6981,16 @@ async fn execute_tool_resolved_inner(
         ));
     }
     if (super::lark_attachment_tool::is_attachment_operation(endpoint)
-        || prepared.attachment_binding.is_some())
-        && prepared.managed_base.is_none()
+        || prepared.operation.attachment_binding.is_some())
+        && prepared.operation.managed_base.is_none()
     {
-        let binding = prepared.attachment_binding.as_ref().ok_or_else(|| {
-            super::lark_attachment_tool::eligibility::Reason::LiveExecutionRequired.error()
-        })?;
+        let binding = prepared
+            .operation
+            .attachment_binding
+            .as_ref()
+            .ok_or_else(|| {
+                super::lark_attachment_tool::eligibility::Reason::LiveExecutionRequired.error()
+            })?;
         if !super::lark_attachment_tool::binding_matches(binding, user_id, exec_ctx.api_key_id) {
             return Err(super::lark_attachment_tool::eligibility::Reason::BindingChanged.error());
         }
@@ -7095,7 +7014,7 @@ async fn execute_tool_resolved_inner(
         }
         super::lark_attachment_tool::validate_binding(db, service, endpoint, binding).await?;
     }
-    if let Some(publication) = &prepared.image_publication
+    if let Some(publication) = &prepared.operation.image_publication
         && (exec_ctx.api_key_id != Some(publication.chat.api_key_id.as_str())
             || publication.chat.user_id != user_id
             || node_route.is_some()
@@ -7106,7 +7025,7 @@ async fn execute_tool_resolved_inner(
             "live_hosted_chat_required",
         ));
     }
-    if let Some(base) = &prepared.managed_base {
+    if let Some(base) = &prepared.operation.managed_base {
         use super::lark_attachment_tool::eligibility::Reason;
         if base.chat.user_id != user_id
             || exec_ctx.api_key_id != Some(base.chat.api_key_id.as_str())
@@ -7231,7 +7150,9 @@ async fn execute_tool_resolved_inner(
         None
     };
     let mut assistant_admission = None;
+    let mut funded_action = None;
     let mut assistant_auto = None;
+    let facts = prepared.action_facts();
     let deferred = prepared.service_approval.take();
     let approval_deferred = deferred.is_some();
     if let Some(chat) = assistant_chat.as_ref()
@@ -7274,7 +7195,7 @@ async fn execute_tool_resolved_inner(
                 .remove("acknowledgement_id");
             operation["attachment_upload"] = attachment;
         }
-        if let Some(publication) = &prepared.image_publication {
+        if let Some(publication) = &prepared.operation.image_publication {
             operation["image_publication"] = publication.binding();
             if let Some(review) = publication.review() {
                 operation["image_publication_review"] = serde_json::to_value(review)
@@ -7286,9 +7207,6 @@ async fn execute_tool_resolved_inner(
                 super::assistant_service_execution::async_contract_binding(service, endpoint)?
             );
         }
-        let effects = prepared.effects();
-        let read = effects.reads && !prepared.carries_method_override();
-        let destructive = effects.destructive || prepared.carries_method_override();
         let summary = super::cma_operation::control_confirmation(
             catalog_service_slug,
             prepared.method.as_str(),
@@ -7309,7 +7227,7 @@ async fn execute_tool_resolved_inner(
                 service.service_slug
             )
         });
-        let semantic_input = if prepared.attachment_binding.is_some() {
+        let semantic_input = if prepared.operation.attachment_binding.is_some() {
             prepared.scope_input()
         } else {
             (
@@ -7317,53 +7235,51 @@ async fn execute_tool_resolved_inner(
                 Some("application/json"),
             )
         };
-        let decision = if let Some(authority) = prepared.async_continuation.as_ref() {
-            authority
-                .admit(db, chat, user_service_id, &target, &operation)
-                .await?
-        } else if prepared.resource_source.is_some() {
-            super::assistant_service_execution::check_source_resource(
-                db,
-                node_ws_manager,
-                chat,
-                user_service_id,
-                effective_owner_id,
-                &operation,
-                super::assistant_acknowledgement_service::ActionFacts::of(
-                    super::assistant_acknowledgement_service::service_action_class(
-                        read,
-                        destructive,
-                    ),
-                ),
-                prepared.acknowledgement_id.as_deref(),
-                &summary,
-                &target,
-                Some(semantic_input),
-            )
-            .await?
-        } else {
-            super::assistant_service_execution::check(
-                db,
-                node_ws_manager,
-                chat,
-                user_service_id,
-                effective_owner_id,
-                &operation,
-                super::assistant_acknowledgement_service::ActionFacts::of(
-                    super::assistant_acknowledgement_service::service_action_class(
-                        read,
-                        destructive,
-                    ),
-                ),
-                prepared.acknowledgement_id.as_deref(),
-                &summary,
-                false,
-                Some(&target),
-                false,
-                Some(semantic_input),
-            )
-            .await?
-        };
+        let (decision, action) = super::assistant_acknowledgement_service::FundedAction::prepare(
+            chat,
+            Box::pin(async {
+                let decision = if let Some(authority) = prepared.async_continuation.as_ref() {
+                    authority
+                        .admit(db, chat, user_service_id, &target, &operation)
+                        .await?
+                } else if prepared.resource_source.is_some() {
+                    super::assistant_service_execution::check_source_resource(
+                        db,
+                        node_ws_manager,
+                        chat,
+                        user_service_id,
+                        effective_owner_id,
+                        &operation,
+                        facts,
+                        prepared.acknowledgement_id.as_deref(),
+                        &summary,
+                        &target,
+                        Some(semantic_input),
+                    )
+                    .await?
+                } else {
+                    super::assistant_service_execution::check(
+                        db,
+                        node_ws_manager,
+                        chat,
+                        user_service_id,
+                        effective_owner_id,
+                        &operation,
+                        facts,
+                        prepared.acknowledgement_id.as_deref(),
+                        &summary,
+                        false,
+                        Some(&target),
+                        false,
+                        Some(semantic_input),
+                    )
+                    .await?
+                };
+                Ok(decision)
+            }),
+        )
+        .await?;
+        funded_action = action;
         assistant_auto = decision.automatic;
         if let Some(refusal) = decision.refusal {
             return Ok(McpToolExecutionOutcome::Response(
@@ -7372,8 +7288,8 @@ async fn execute_tool_resolved_inner(
         }
         let supervisor_permit = if let Some(wait) = deferred {
             let effect = if node_route.is_none()
-                && prepared.managed_base.is_none()
-                && prepared.attachment_binding.is_none()
+                && prepared.operation.managed_base.is_none()
+                && prepared.operation.attachment_binding.is_none()
                 && prepared.async_submission.is_none()
                 && prepared.async_continuation.is_none()
                 && prepared.server_owned_headers.is_empty()
@@ -7462,7 +7378,7 @@ async fn execute_tool_resolved_inner(
     } else {
         None
     };
-    let managed = super::telnyx_platform_service::contract(&target.service).is_some();
+    let managed = proxy_service::protocol::managed_executor(&target).is_some();
     let service_lease = service_lease.or_else(|| deferred_lease.clone());
     let capacity = deferred_lease.filter(|_| !managed);
     forward_with_capacity(capacity, move || async move {
@@ -7480,11 +7396,7 @@ async fn execute_tool_resolved_inner(
         let PreparedProxyCall {
             service_approval: _,
             channel_guest_approval: _,
-            lark_message: _,
-            managed_base,
-            base_attachment_read,
-            image_publication,
-            attachment_binding,
+            operation: published::Prepared { managed_base, base_attachment_read, image_publication, attachment_binding, .. },
             resource_source: _,
             automatic_receipt,
             async_submission,
@@ -7515,19 +7427,9 @@ async fn execute_tool_resolved_inner(
             .then(|| super::cma_operation::submission::agent_from_path(&path))
             .flatten();
 
-        if let Some(kind) = super::lark_im_tool::kind(endpoint) {
-            super::lark_attachment_tool::validate_contract(db, service, endpoint).await?;
-            if kind == super::lark_im_tool::Kind::Image {
-                let materialized = super::lark_im_tool::image::materialize(body.as_deref().unwrap_or_default()).await?;
-                body = Some(materialized.0);
-                body_content_type = Some(materialized.1);
-                // Fetch/decode may await: keep the stored contract live, then
-                // normal admission.http_egress rechecks authority at send time.
-                super::lark_attachment_tool::validate_contract(db, service, endpoint).await?;
-            }
-        }
+        published::prepare_send(db,service,endpoint,&mut body,&mut body_content_type).await?;
 
-        proxy_service::validate_ifttt_request(
+        proxy_service::validate_protocol_request(
             &target,
             &method,
             &path,
@@ -7543,15 +7445,24 @@ async fn execute_tool_resolved_inner(
             // MCP tool calls are reachable by SA tokens (authenticate_mcp accepts
             // `claims.sa` and uses the SA id), and an SA has no users doc; without this
             // fallback the identity token would never be emitted for an SA on this path.
+            // Some exact approvals resolve the owner's connection for an SA.
+            // Keep the assertion bound to its authenticated actor when opted in.
+            let subject = if target.service.identity_include_principal
+                && matches!(target.service.identity_propagation_mode.as_str(), "jwt" | "both")
+            {
+                exec_ctx.actor_user_id.unwrap_or(user_id)
+            } else {
+                user_id
+            };
             let principal: Option<identity_service::Principal> = match db
                 .collection::<User>(USERS)
-                .find_one(doc! { "_id": user_id })
+                .find_one(doc! { "_id": subject })
                 .await?
             {
                 Some(user) => Some(identity_service::Principal::from(&user)),
                 None => db
                     .collection::<ServiceAccount>(SERVICE_ACCOUNTS)
-                    .find_one(doc! { "_id": user_id })
+                    .find_one(doc! { "_id": subject })
                     .await?
                     .as_ref()
                     .map(identity_service::Principal::from),
@@ -7574,6 +7485,7 @@ async fn execute_tool_resolved_inner(
                         jwt_keys,
                         config,
                         principal,
+                        &exec_ctx.principal,
                         &target,
                         billing_context_builder.user_service_id.as_deref(),
                         node_route.as_ref(),
@@ -7711,7 +7623,7 @@ async fn execute_tool_resolved_inner(
             }
         }};
 
-        proxy_service::validate_ifttt_delegation(&target, &delegated)?;
+        proxy_service::validate_protocol_delegation(&target, &delegated)?;
 
         // Content-Type header
         let mut req_headers = if is_generic_proxy_endpoint {
@@ -7782,6 +7694,11 @@ async fn execute_tool_resolved_inner(
             super::llm_usage_service::model_execution(super::llm_usage_service::inference_service(&target.service), method.as_str(), &path, false),
         ).with_request_body(body.as_deref());
         if let Some(body) = body.as_deref() { billing_ctx.capture_requested_model(body); }
+        if super::assistant_everyday::checks::active() &&
+            (billing_ctx.service_platform_billable || billing_ctx.has_billable_layers()
+             || billing_ctx.model_tariff.is_some() || proxy_service::protocol::managed_executor(&target).is_some()) {
+            return Err(super::assistant_everyday::checks::billable());
+        }
         let attribution = exec_ctx.attribution.clone().unwrap_or_else(|| {
             super::service_insights_activity::RequestAttribution {
                 actor: super::audit_service::AuditActor {
@@ -7811,21 +7728,14 @@ async fn execute_tool_resolved_inner(
             &billing_ctx.billing_request_id,
             billing_ctx.credential_class,
         );
-        let lark_fields = endpoint.name == super::lark_attachment_tool::FIELDS_OPERATION
-            && matches!(catalog_service_slug, Some("api-lark" | "api-feishu" | "api-lark-bot" | "api-feishu-bot"))
-            && !is_generic_proxy_endpoint
-            && service.durable_endpoint_metadata.get(&endpoint.endpoint_id)
-                .is_some_and(|metadata| metadata.catalog_contract && metadata.operation_generation > 0);
-        if lark_fields {
-            super::lark_attachment_tool::diagnostics::bind(&service.service_id);
-            super::lark_attachment_tool::diagnostics::enable();
-        }
+        let lark_fields = published::bind_fields(service,endpoint,catalog_service_slug,is_generic_proxy_endpoint);
         if managed_base.is_some() || attachment_binding.is_some() || lark_fields {
             request_audit.attachment_write();
         }
         request_audit.assistant(assistant_chat.as_ref());
         request_audit.business_service(assistant_chat.as_ref(), &target.service, auto_connected);
-        if super::telnyx_platform_service::contract(&target.service).is_some() {
+        if let Some(execute_managed) = proxy_service::protocol::managed_executor(&target) {
+
             if node_route.is_some() || !delegated.is_empty() || has_server_owned_headers {
                 return Err(AppError::BadRequest(
                     "This Telnyx platform operation requires direct managed execution".into(),
@@ -7839,9 +7749,9 @@ async fn execute_tool_resolved_inner(
                 &target,
                 (method.as_str(), &path),
                 (&billing_ctx, &resource_owner_id, assistant_chat.as_ref()),
-            )?;
+            )?.after_funding(funded_action);
             destination_audit.dispatch();
-            let managed = match box_mcp_forwarding(|| super::telnyx_platform_service::execute(
+            let managed = match box_mcp_forwarding(|| execute_managed(
                 db,
                 billing.clone(),
                 billing_ctx,
@@ -7881,9 +7791,8 @@ async fn execute_tool_resolved_inner(
                     .map_err(|_| AppError::Internal("Invalid managed response encoding".into()))?,
             )));
         }
-        let metered = box_mcp_forwarding(|| billing.open(&billing_ctx))
-            .await
-            .inspect_err(|error| request_audit.admission_error(error))?.with_hold_lease(db);
+        let metered = box_mcp_forwarding(|| fund_action(db,billing,&billing_ctx,assistant_chat.as_ref(),funded_action))
+            .await.inspect_err(|error| request_audit.admission_error(error))?;
         let request_len = body.as_ref().map(|body| body.len() as i64).unwrap_or(0);
         let node_file_chat = super::assistant_tool_files::eligible(assistant_chat.as_ref())
             .filter(|_| exec_ctx.attachment_owner_key && node_route.is_some());
@@ -8156,7 +8065,8 @@ async fn execute_tool_resolved_inner(
                         return Err(error);
                     }
                 }
-                let node_result = node_ws_manager
+                super::assistant_everyday::checks::dispatching();
+        let node_result = node_ws_manager
                     .send_proxy_request_classified(
                         nid,
                         attempt,
@@ -8394,6 +8304,11 @@ async fn execute_tool_resolved_inner(
             super::lark_attachment_tool::diagnostics::outcome(super::lark_attachment_tool::diagnostics::Outcome::Uncertain);
         }
         let catalog_route = super::lark_attachment_tool::routing::for_call(db, &target, service, endpoint, &path).await?;
+        super::assistant_everyday::checks::dispatching();
+        let redirects = match redirects {
+            proxy_service::Redirects::SameOrigin if !facts.read_only => proxy_service::Redirects::SameOriginChange,
+            policy => policy,
+        };
         let response = match proxy_service::forward_request_with_resource_proof(
             redirects,
             &target,
@@ -8487,6 +8402,8 @@ async fn execute_tool_resolved_inner(
         };
 
         super::llm_usage_service::warn_http_usage_encoding(&target.service.id, &response);
+        let unconfirmed_change = redirects == proxy_service::Redirects::SameOriginChange
+            && proxy_service::RedirectedFailure::from_response(&response).is_some();
         let status = response.status().as_u16();
         if let (Some(chat), Some(admission)) = (assistant_chat.as_ref(), assistant_admission.as_ref()) {
             admission.response(db, chat, status).await?;
@@ -8695,6 +8612,10 @@ async fn execute_tool_resolved_inner(
                 });
             }
         };
+        // A later hop's refusal is not a receipt for the original change.
+        if unconfirmed_change && response.body_error.is_none() {
+            response.receipt_body_error_code.get_or_insert("response_validation_failed");
+        }
         response.html_error_page = html_error_page(status, Some(&response_mime));
         if response.product_error_code.is_none()
             && response.body_error.is_none()
@@ -8746,8 +8667,8 @@ async fn execute_tool_resolved_inner(
             });
         }
         if attachment_binding.is_some()
-            && matches!(endpoint.attachment_input, Some(super::lark_attachment_tool::Projection::Stored(_)))
-            && let Err(error) = super::lark_attachment_tool::validate_response(status, &response.text)
+            && super::lark_attachment_tool::is_upload(endpoint)
+            && let Err(error) = super::lark_attachment_tool::validate_response(endpoint,status, &response.text)
         {
             return Ok(McpToolExecutionOutcome::ProviderResponseBodyError {
                 status,
@@ -10156,6 +10077,9 @@ mod tests {
                     &state.token_exchange_cache,
                     &state.cloud_response_cache,
                     &McpExecContext {
+                        principal: Box::new(
+                            crate::services::identity_service::PrincipalClaims::Person,
+                        ),
                         strict_response_utf8: false,
                         execution_permission: None,
                         attachment_owner_key: false,
@@ -11198,6 +11122,36 @@ mod tests {
         assert_eq!(result.len(), MAX_SEARCH_RESULTS);
         assert_eq!(result[0].name, "nyx__native");
         assert_eq!(result[1].name, "a2__op");
+    }
+
+    #[test]
+    fn find_an_agent_skill_prefers_native_search_and_registry_search_stays_available() {
+        let services = [
+            make_service(
+                "registry",
+                "Ornn",
+                "ornn-api",
+                vec![make_endpoint(
+                    "searchskills",
+                    "Find published skills for agents in the Ornn registry",
+                )],
+            ),
+            make_service(
+                "account",
+                "NyxID",
+                "nyxid",
+                crate::services::assistant_team_tools::endpoints(),
+            ),
+        ];
+        for (query, first) in [
+            ("find a skill for this agent", "nyxid__search_agent_skills"),
+            ("search agent skills", "nyxid__search_agent_skills"),
+            ("search Ornn registry", "ornn-api__searchskills"),
+            ("ornn-api__searchskills", "ornn-api__searchskills"),
+        ] {
+            let ranked = rank_search_candidates(search_all_tools(&services, query).matches, query);
+            assert_eq!(ranked[0].name, first, "{query}");
+        }
     }
 
     fn make_endpoint(name: &str, description: &str) -> McpToolEndpoint {
@@ -12272,6 +12226,7 @@ mod tests {
         role: crate::models::assistant_conversation::AgentRole,
     ) -> crate::services::assistant_acknowledgement_service::ChatAuthority {
         crate::services::assistant_acknowledgement_service::ChatAuthority {
+            guild: None,
             key_version: 0,
             turn_usage: None,
             voice_parent_conversation_id: None,
@@ -12579,6 +12534,10 @@ mod tests {
         let endpoint = &parsed.endpoints[0];
         assert_eq!(endpoint.name, "save_entry");
         assert!(endpoint.request_body_schema.as_ref().unwrap()["$ref"].is_string());
+        let cached = api_docs_service::fetch_mcp_spec(url, "owner")
+            .await
+            .unwrap();
+        assert!(cached.mcp_endpoints.get().is_some());
     }
 
     /// A service that mounts NyxID's hosted overlay by URL gets it from the
@@ -12601,6 +12560,66 @@ mod tests {
         let metadata = parsed.durable_metadata[&search.endpoint_id];
         assert!(metadata.catalog_contract);
         assert_eq!(metadata.risk, Some(EndpointRisk::Read));
+    }
+
+    #[tokio::test]
+    async fn github_branch_and_file_operations_follow_owner_and_guest_modes() {
+        use crate::models::{
+            assistant_agent::GuestAccess::{All, Read, Use},
+            assistant_settings::AccessMode::{AskEveryTime, Autopilot, Nyxmode},
+        };
+        use crate::services::{
+            agent_operation_scope_service::guest_level_allows,
+            assistant_acknowledgement_service::{
+                owner_confirmation_required, service_action_class,
+            },
+            catalog_spec_registry,
+        };
+
+        for slug in ["api-github", "api-github-pat"] {
+            let spec = catalog_spec_registry::spec_for_slug(slug).unwrap();
+            let url = format!("https://nyx.example/api/v1/catalog-specs/{slug}/openapi.json");
+            let parsed = try_user_spec_endpoints(&url, "owner", "service")
+                .await
+                .unwrap();
+            for (name, read, destructive, changes_existing) in [
+                ("get_ref", true, false, None),
+                ("create_ref", false, false, Some(false)),
+                ("create_or_update_file", false, true, Some(true)),
+                ("create_pull_request", false, false, None),
+            ] {
+                let endpoint = parsed
+                    .endpoints
+                    .iter()
+                    .find(|e| e.name == name)
+                    .expect(name);
+                let operation = &spec["paths"][&endpoint.path][endpoint.method.to_lowercase()];
+                assert_eq!(operation["x-aevatar-tool"]["requiresApproval"], !read);
+                let metadata = parsed.durable_metadata[&endpoint.endpoint_id];
+                assert_eq!(metadata.changes_existing, changes_existing);
+                assert_eq!(
+                    metadata.risk,
+                    Some(if read {
+                        EndpointRisk::Read
+                    } else {
+                        EndpointRisk::Write
+                    })
+                );
+                let effects = operation_effects(&endpoint.method.parse().unwrap(), metadata);
+                let class = service_action_class(effects.reads, effects.destructive);
+                assert_eq!(
+                    [Nyxmode, AskEveryTime, Autopilot]
+                        .map(|mode| owner_confirmation_required(mode, class)),
+                    [destructive, !read, false],
+                    "{slug} {name}"
+                );
+                assert_eq!(
+                    [Read, Use, All].map(|level| guest_level_allows(level, effects)),
+                    [read, !destructive, true],
+                    "{slug} {name}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -14890,7 +14909,7 @@ mod tests {
             let endpoint = tools.iter().find(|tool| tool.name == name).unwrap();
             let (method, path, query, _, body) = build_proxy_args(endpoint, &args).unwrap();
             assert_eq!(path, expected_path.trim_start_matches('/'));
-            proxy_service::validate_ifttt_request(
+            proxy_service::validate_protocol_request(
                 &resolved.target,
                 &method,
                 &path,
@@ -14908,7 +14927,7 @@ mod tests {
             }
         }
         assert!(
-            proxy_service::validate_ifttt_request(
+            proxy_service::validate_protocol_request(
                 &resolved.target,
                 &reqwest::Method::GET,
                 "tools",
@@ -17919,6 +17938,7 @@ mod tests {
                 identity_include_user_id: false,
                 identity_include_email: false,
                 identity_include_name: false,
+                identity_include_principal: false,
                 identity_jwt_audience: None,
                 identity_token_issuer: None,
                 forward_access_token: false,

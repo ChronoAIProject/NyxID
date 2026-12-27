@@ -350,8 +350,13 @@ async fn cma_sync_database_error_does_not_abort_tax_refresh_or_usage_push() {
 
 #[tokio::test]
 async fn cma_sync_timeout_refreshes_taxes_pushes_usage_and_retains_retry_lease() {
-    // Exercise the real 60-second batch deadline, including MongoDB I/O.
-    assert_sync_pass(TIMEOUT, false).await;
+    // Only the pending provider batch times out. Lease renewal uses real time.
+    sandbox_rates::TEST_BATCH_TIMEOUT
+        .scope(
+            std::time::Duration::from_secs(2),
+            assert_sync_pass(TIMEOUT, false),
+        )
+        .await;
 }
 
 #[tokio::test]

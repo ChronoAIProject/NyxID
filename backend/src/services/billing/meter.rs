@@ -105,7 +105,8 @@ async fn complete_meter(
         return Ok(None);
     }
     if rows.iter().any(|row| {
-        row.org_channel_guest != ctx.org_channel_guest.as_ref().map(|g| g.usage())
+        row.workspace_execution != ctx.workspace.as_ref().map(|p| p.usage())
+            || row.org_channel_guest != ctx.org_channel_guest.as_ref().map(|g| g.usage())
             || row.billing_owner_id != ctx.billing_owner_id
             || row.actor_user_id != ctx.actor_user_id
             || row.api_key_id != ctx.api_key_id
@@ -1010,6 +1011,7 @@ pub(super) fn reserved_row(
                     })
                 })
         }),
+        workspace_execution: ctx.workspace.as_ref().map(|p| p.usage()),
         org_channel_guest: ctx.org_channel_guest.as_ref().map(|g| g.usage()),
         transaction_id,
         billing_request_id: ctx.billing_request_id.clone(),
@@ -1075,6 +1077,7 @@ pub(super) fn new_meter_row(now: chrono::DateTime<Utc>) -> UsageMeterRow {
         stuck_request_exit: None,
         model_tariff: None,
         org_channel_guest: None,
+        workspace_execution: None,
         flush_seq: None,
         api_key_id: None,
         turn_usage: None,

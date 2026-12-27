@@ -6,7 +6,6 @@ use futures::TryStreamExt;
 use mongodb::bson::{self, Binary, Bson, Document, doc, spec::BinarySubtype};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-#[cfg(test)]
 use uuid::Uuid;
 
 use crate::crypto::token::{generate_random_token, hash_token};
@@ -18,6 +17,7 @@ use crate::models::refresh_token::COLLECTION_NAME as REFRESH_TOKENS;
 
 /// Standard OIDC scope that requests refresh-token issuance.
 pub const OFFLINE_ACCESS_SCOPE: &str = "offline_access";
+pub const ORG_MEMBERSHIPS_SCOPE: &str = "org_memberships:read";
 
 /// Known scopes supported by NyxID. Used for validation of
 /// `allowed_scopes` on OAuth clients.
@@ -33,6 +33,7 @@ pub const KNOWN_OIDC_SCOPES: &[&str] = &[
     "email",
     "roles",
     "groups",
+    ORG_MEMBERSHIPS_SCOPE,
     OFFLINE_ACCESS_SCOPE,
     "proxy",
     "machine",
@@ -151,6 +152,7 @@ pub fn resolve_dcr_allowed_scopes(
 ) -> AppResult<(String, crate::models::oauth_client::ScopeProvenance)> {
     use crate::models::oauth_client::ScopeProvenance;
     let known = known_dcr_scopes(requested.unwrap_or_default())?;
+    reject_admin_only_scopes(&known)?;
     if known.is_empty() {
         Ok((
             DEFAULT_MCP_ALLOWED_SCOPES.to_string(),
@@ -198,6 +200,27 @@ pub fn validate_allowed_scopes(scopes: &str) -> AppResult<String> {
 /// [`DEFAULT_ALLOWED_SCOPES`].
 pub fn validate_allowed_scopes_list(scopes: &[String]) -> AppResult<String> {
     validate_allowed_scopes(&scopes.join(" "))
+}
+
+pub fn requests_org_memberships(scopes: &str) -> bool {
+    scopes
+        .split_whitespace()
+        .any(|s| s == ORG_MEMBERSHIPS_SCOPE)
+}
+
+fn reject_admin_only_scopes(scopes: &str) -> AppResult<()> {
+    if requests_org_memberships(scopes) {
+        return Err(AppError::Forbidden(format!(
+            "Only a platform administrator can enable {ORG_MEMBERSHIPS_SCOPE}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_developer_scopes(scopes: &[String]) -> AppResult<String> {
+    let scopes = validate_allowed_scopes_list(scopes)?;
+    reject_admin_only_scopes(&scopes)?;
+    Ok(scopes)
 }
 
 /// Trim, validate and deduplicate registered OAuth redirect URIs. Preserve the
@@ -270,6 +293,11 @@ pub async fn seed_default_clients(db: &mongodb::Database) -> AppResult<()> {
         default_service_catalog_slugs: Vec::new(),
         broker_capability_enabled: false,
         first_party_management: false,
+        organization_directory_enabled: false,
+        identity_event_url: None,
+        identity_event_secret_encrypted: None,
+        identity_event_generation: None,
+        org_ids: Vec::new(),
         revocation_webhook_url: None,
         revocation_webhook_secret_encrypted: None,
         connection_webhook_url: None,
@@ -474,6 +502,7 @@ pub async fn create_client_with_id(
     default_service_catalog_slugs: &[String],
     token_issuer: Option<String>,
 ) -> AppResult<(OauthClient, Option<String>)> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     let now = Utc::now();
 
     let (secret_hash, raw_secret) = if client_type == "confidential" {
@@ -521,6 +550,11 @@ pub async fn create_client_with_id(
         default_service_catalog_slugs: default_service_catalog_slugs.to_vec(),
         broker_capability_enabled,
         first_party_management: false,
+        organization_directory_enabled: false,
+        identity_event_url: None,
+        identity_event_secret_encrypted: None,
+        identity_event_generation: None,
+        org_ids: Vec::new(),
         revocation_webhook_url: revocation_webhook_url.map(str::to_string),
         revocation_webhook_secret_encrypted,
         connection_webhook_url: None,
@@ -1325,6 +1359,12 @@ async fn apply_client_update(
                         .and_then(|set| set.get_bool("is_active").ok())
                         == Some(false)
                     {
+                        super::identity_event_service::revoke_consents(
+                            db,
+                            session,
+                            doc! {"client_id":&client_id},
+                        )
+                        .await?;
                         for collection in [CONSENTS, REFRESH_TOKENS, AUTH_CODES] {
                             db.collection::<bson::Document>(collection)
                                 .delete_many(doc! {"client_id":&client_id})
@@ -1496,10 +1536,26 @@ pub async fn update_client_for_creator(
     get_client_for_creator(db, client_id, created_by).await
 }
 
+pub struct ReceiverUpdate<'a> {
+    pub url: &'a str,
+    pub secret: Option<&'a str>,
+    pub keys: &'a EncryptionKeys,
+    pub jwks: String,
+}
+
+/// Changes that require a first-party admin session and an atomic audit.
+pub struct AdminSettings<'a> {
+    pub first_party_management: Option<bool>,
+    pub organization_directory_enabled: Option<bool>,
+    pub receiver: Option<ReceiverUpdate<'a>>,
+    pub intent: SecurityEffectIntent,
+}
+
 #[derive(Default)]
 pub struct AdminUpdateClient<'a> {
+    pub org_ids: Option<&'a [String]>,
+    pub settings: Option<AdminSettings<'a>>,
     pub token_issuer: Option<Option<String>>,
-    pub management_designation: Option<(bool, SecurityEffectIntent)>,
     pub client_name: Option<&'a str>,
     pub redirect_uris: Option<&'a [String]>,
     pub allowed_scopes: Option<&'a str>,
@@ -1526,6 +1582,25 @@ pub async fn admin_update_client(
         set_doc.insert("client_name", name);
     }
 
+    if let Some(ids) = update.org_ids {
+        if ids.len() > 100 {
+            return Err(AppError::ValidationError(
+                "At most 100 org_ids are allowed".into(),
+            ));
+        }
+        let mut org_ids = ids
+            .iter()
+            .map(|id| {
+                Uuid::parse_str(id).map(|id| id.to_string()).map_err(|_| {
+                    AppError::ValidationError("org_ids must contain organization UUIDs".into())
+                })
+            })
+            .collect::<AppResult<Vec<_>>>()?;
+        org_ids.sort_unstable();
+        org_ids.dedup();
+        set_doc.insert("org_ids", org_ids);
+    }
+
     if let Some(uris) = update.redirect_uris {
         set_doc.insert(
             "redirect_uris",
@@ -1544,24 +1619,83 @@ pub async fn admin_update_client(
         set_doc.insert("broker_capability_enabled", enabled);
     }
 
-    if let Some((enabled, _)) = &update.management_designation {
-        set_doc.insert("first_party_management", *enabled);
+    let mut filter = doc! {"_id":client_id};
+    let mut unset = Document::new();
+    if let Some(settings) = &update.settings {
+        if let Some(enabled) = settings.first_party_management {
+            set_doc.insert("first_party_management", enabled);
+        }
+        if let Some(enabled) = settings.organization_directory_enabled {
+            set_doc.insert("organization_directory_enabled", enabled);
+        }
+        if let Some(receiver) = &settings.receiver {
+            if receiver.url.is_empty() {
+                unset.extend(doc! {
+                    "identity_event_url":"", "identity_event_generation":"", "identity_event_jwks":"",
+                    "identity_event_secret_encrypted":"", "secret_context_versions.identity_event_secret_encrypted":""
+                });
+            } else {
+                let client = get_client(db, client_id).await?;
+                filter.insert("created_by", client.created_by.clone());
+                let url = super::webhook_delivery_service::validate_webhook_url(
+                    receiver.url,
+                    "identity_event_url",
+                )
+                .await?;
+                if url.len() > 2048 || url.contains('?') {
+                    return Err(AppError::ValidationError(
+                        "Use a receiver URL without a query, up to 2048 bytes".into(),
+                    ));
+                }
+                let secret = receiver
+                    .secret
+                    .ok_or_else(|| AppError::Internal("Missing receiver credential".into()))?;
+                let bytes = crate::crypto::record_field::encrypt(
+                    receiver.keys,
+                    OAUTH_CLIENTS,
+                    client_id,
+                    &webhook_record::owner(client.created_by.as_deref()),
+                    webhook_record::IDENTITY,
+                    secret.as_bytes(),
+                )
+                .await?;
+                super::credential_record_service::mark_classic_update(
+                    &mut set_doc,
+                    &mut unset,
+                    receiver.keys,
+                    webhook_record::IDENTITY,
+                );
+                set_doc.insert(
+                    webhook_record::IDENTITY,
+                    Binary {
+                        subtype: BinarySubtype::Generic,
+                        bytes,
+                    },
+                );
+                set_doc.insert("identity_event_url", url);
+                set_doc.insert("identity_event_generation", Uuid::new_v4().to_string());
+                set_doc.insert("identity_event_jwks", &receiver.jwks);
+            }
+        }
     }
     if let Some(active) = update.is_active {
         set_doc.insert("is_active", active);
     }
 
-    let mut unset = Document::new();
     patch_token_issuer(&mut set_doc, &mut unset, update.token_issuer);
+    let mut mutation = doc! {"$set":set_doc};
+    if !unset.is_empty() {
+        mutation.insert("$unset", unset);
+    }
     let result = apply_client_update(
         db,
-        doc! { "_id": client_id },
-        doc! { "$set": set_doc, "$unset": unset },
+        filter,
+        mutation,
         update.redirect_uris.is_some()
             || update.allowed_scopes.is_some()
             || update.broker_capability_enabled.is_some()
             || update.is_active.is_some(),
-        update.management_designation.map(|(_, intent)| intent),
+        update.settings.map(|settings| settings.intent),
     )
     .await?;
 
@@ -2705,6 +2839,11 @@ mod tests {
                 default_service_catalog_slugs: Vec::new(),
                 broker_capability_enabled,
                 first_party_management: false,
+                organization_directory_enabled: false,
+                identity_event_url: None,
+                identity_event_secret_encrypted: None,
+                identity_event_generation: None,
+                org_ids: Vec::new(),
                 revocation_webhook_url: None,
                 revocation_webhook_secret_encrypted: None,
                 connection_webhook_url: None,
@@ -2779,6 +2918,11 @@ mod tests {
                 default_service_catalog_slugs: Vec::new(),
                 broker_capability_enabled: false,
                 first_party_management: false,
+                organization_directory_enabled: false,
+                identity_event_url: None,
+                identity_event_secret_encrypted: None,
+                identity_event_generation: None,
+                org_ids: Vec::new(),
                 revocation_webhook_url: None,
                 revocation_webhook_secret_encrypted: None,
                 connection_webhook_url: None,
@@ -3312,6 +3456,11 @@ mod tests {
                     default_service_catalog_slugs: Vec::new(),
                     broker_capability_enabled: false,
                     first_party_management: false,
+                    organization_directory_enabled: false,
+                    identity_event_url: None,
+                    identity_event_secret_encrypted: None,
+                    identity_event_generation: None,
+                    org_ids: Vec::new(),
                     revocation_webhook_url: None,
                     revocation_webhook_secret_encrypted: None,
                     connection_webhook_url: None,
@@ -3573,6 +3722,11 @@ mod tests {
                     default_service_catalog_slugs: Vec::new(),
                     broker_capability_enabled: false,
                     first_party_management: false,
+                    organization_directory_enabled: false,
+                    identity_event_url: None,
+                    identity_event_secret_encrypted: None,
+                    identity_event_generation: None,
+                    org_ids: Vec::new(),
                     revocation_webhook_url: None,
                     revocation_webhook_secret_encrypted: None,
                     connection_webhook_url: None,

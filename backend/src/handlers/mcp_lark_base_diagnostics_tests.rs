@@ -178,7 +178,7 @@ async fn lark_base_writes_field_failures_reach_activity_model_and_both_audits() 
         ("no_code", "field_read_invalid_response", "not_sent", ResponseTemplate::new(200).set_body_json(json!({"data":{"items":[]}}))),
         ("invalid", "field_read_invalid_response", "not_sent", ResponseTemplate::new(200).set_body_json(json!({"code":0,"data":{}}))),
     ] {
-        for meta in [false,true] {
+        let check = async |meta| {
             let u = setup_catalog("base_field_diagnostic", "api-lark-bot").await;
             Mock::given(path("/open-apis/bitable/v1/apps/base/tables/table/fields"))
                 .respond_with(response.clone()).with_priority(1).mount(&u.server).await;
@@ -191,7 +191,8 @@ async fn lark_base_writes_field_failures_reach_activity_model_and_both_audits() 
             if case == "provider" { assert_eq!(audits(&u,"mcp_tool_call",1).await[0]["provider_code"],1254302); }
             assert_no_create(&u).await;
             cleanup(u).await;
-        }
+        };
+        tokio::join!(Box::pin(check(false)), Box::pin(check(true)));
     }
 }
 
@@ -255,7 +256,7 @@ async fn lark_base_writes_eligibility_and_source_refusals_are_audited_before_exe
 async fn lark_attachment_standalone_bot_upload_success_and_refusal_have_result_diagnostics() {
     let _budget_guard = crate::services::assistant_upload_service::byte_budget::test_guard().await;
     for slug in ["api-lark", "api-feishu", "api-lark-bot", "api-feishu-bot"] {
-        for fail in [false, true] {
+        let check = async |fail| {
             let u = setup_catalog("base_media_diagnostic", slug).await;
             if fail {
                 Mock::given(path("/open-apis/drive/v1/medias/upload_all"))
@@ -286,7 +287,8 @@ async fn lark_attachment_standalone_bot_upload_success_and_refusal_have_result_d
                 );
             }
             cleanup(u).await;
-        }
+        };
+        tokio::join!(Box::pin(check(false)), Box::pin(check(true)));
     }
 }
 

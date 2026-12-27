@@ -79,6 +79,9 @@ export async function mockDashboard(
           ? { capabilities: { enabled_features: options.enabledFeatures } }
           : {}),
       };
+    else if (path === "/ownership/outgoing") body = { items: [], next_cursor: null };
+    else if (path.startsWith("/ownership/") && path.endsWith("/authorization"))
+      body = { can_transfer: false, resource: null };
     else if (path === "/channel-platforms") body = { platforms: channelPlatforms };
     else if (path === "/channel-bots") body = { bots: [], total: 0 };
     else if (path === "/channel-bots/managed-whatsapp") body = managedBot;

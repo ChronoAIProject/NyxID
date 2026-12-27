@@ -385,7 +385,9 @@ pub(crate) async fn configure_update(
             Some(key)
         }
     } else if updates.rotate_apex_signing_key == Some(true) {
-        Some(SecretKey::random(&mut rand::rngs::OsRng))
+        Some(SecretKey::random(
+            &mut p256::elliptic_curve::rand_core::OsRng,
+        ))
     } else {
         None
     };

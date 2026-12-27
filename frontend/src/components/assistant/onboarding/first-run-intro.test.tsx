@@ -1,4 +1,5 @@
 import { appI18n } from "@/i18n";
+import { LANGUAGE_STORAGE_KEY } from "@/i18n/language";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -111,6 +112,27 @@ it("a first-timer is greeted by name before the questions", async () => {
   expect(screen.getByRole("heading", { name: "Let's set NyxBot up for you" })).toBeTruthy();
   // The greeting is not a step to go back to.
   expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+});
+
+it("switches the welcome and subsequent intro steps in place", async () => {
+  const user = userEvent.setup();
+  renderIntro();
+  try {
+    const language = screen.getByRole("combobox", { name: "Language" });
+    await user.selectOptions(language, "zh-CN");
+    expect(await screen.findByRole("heading", { name: "欢迎，Owner" })).toBeVisible();
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByRole("heading", { name: "欢迎，Owner" })).toBeVisible();
+    await user.selectOptions(language, "zh-TW");
+    expect(await screen.findByRole("heading", { name: "歡迎，Owner" })).toBeVisible();
+    expect(localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe("zh-TW");
+    await user.click(screen.getByRole("button", { name: "開始吧" }));
+    expect(screen.getByRole("heading", { name: "讓我們為你設定 NyxBot" })).toBeVisible();
+    expect(writes).toEqual([]);
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
 });
 
 it("skipping from the greeting records a skipped intro", async () => {
@@ -242,6 +264,33 @@ it("next-step cards start their step and carry no per-card dismiss", async () =>
   expect(screen.queryByRole("button", { name: /Dismiss/ })).toBeNull();
   await user.click(screen.getByRole("button", { name: /Connect your inbox description/ }));
   expect(onStart).toHaveBeenCalledTimes(1);
+});
+
+it.each(["cards", "chips"] as const)("sends the localized sample directly from %s", async (variant) => {
+  const sample = {
+    id: "sample_meeting_notes",
+    title: "Turn sample notes into a to-do list",
+    description: "Try it with a sample meeting note. No apps to connect.",
+    prompt: "Turn this sample meeting note into a to-do list here in chat. Include who is responsible and when each task is due. Maya will send the draft by Thursday. Leo will review it by Friday. We still need someone to book a room.",
+    icon: "file-text",
+    connect: false,
+  };
+  const onStart = vi.fn();
+  try {
+    await appI18n.changeLanguage("zh-TW");
+    render(
+      <QueryClientProvider client={client}>
+        <NextStepCards steps={[sample]} onStart={onStart} variant={variant} />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(screen.getByRole("button", { name: /將範例筆記整理成待辦清單/ }));
+    expect(onStart).toHaveBeenCalledExactlyOnceWith({
+      ...sample, prompt: expect.stringMatching(/待辦清單.*Maya.*週四.*Leo.*週五/),
+    });
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
 });
 
 it("renders Chinese replay guidance, step tooltips and API recommendations including after returning Home", async () => {

@@ -123,7 +123,7 @@ Public `/health` remains process health, not a fleet-support signal.
 | `platform_policy_required`, `catalog_missing_policy`, `catalog_explicit_empty_policy` | Existing sticky policy state and catalog inventory diagnostics. |
 
 Use `serving_blockers` to diagnose the shared serving gate. For
-`billing:sandbox-raw-finance-v1`, inspect `ready`, `blockers` and `activated`.
+`billing:sandbox-raw-finance-v2`, inspect `ready`, `blockers` and `activated`.
 Raw financial work requires both strict readiness and activation. A duplicate
 replica name can stop raw finance while `serving_ready=true`. See
 [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
@@ -222,17 +222,36 @@ and missing declared names can converge after the settle period.
   prerequisites. It uses the same serving gate. Unknown ordinary flag keys remain
   ungated with zero readiness I/O; unknown execution capabilities fail closed.
 - `report`: diagnostics expose both states. The heartbeat alone writes evidence.
-- `billing:sandbox-raw-finance-v1` uses the strict report. Financial application,
-  delivery and marked-wallet balance publication require `ready=true` and
-  `activated=true`, including a clean declared roster. A duplicate replica name
-  stops those operations. See [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
+- `billing:sandbox-raw-finance-v2` uses the strict report. Cursor rotation,
+  shadow settlement, financial application, delivery and marked-wallet balance
+  publication require `ready=true` and `activated=true`, including a clean
+  declared roster. A cursor-only replica or a duplicate replica name blocks
+  v2 readiness. Keep raw debit disabled through the full v2 rollout. See
+  [CMA billing rollout](CMA_BILLING.md#rollout-and-remaining-launch-work).
 
 Soft gates retain legacy fallback on hard support loss. Existing authorization,
 revision, validation, funding, entitlement and protocol fences remain unchanged.
 
 ## Feature configuration and execution
 
+`ownership:offer-closure-v1` covers acceptance readers that honor closed
+invitations. Only the decline and withdrawal POSTs require serving readiness.
+Activation uses the shared automatic gate without a feature flag, roster or
+drain configuration. See [ownership rollback](ADMIN_OWNERSHIP_TRANSFERS.md#asset-api)
+before reintroducing older acceptance writers.
+
+`connections:ownership-transfer` is a default-off personal flag and a
+same-name capability. Flag enablement and [connection transfer](ADMIN_OWNERSHIP_TRANSFERS.md#connections)
+require serving readiness. Enable contextual record writes before use.
+Disable proposals and drain pending requests before rolling back to readers
+without the connection kind.
+
 `triggers:webhook-outbox-v1` automatically enables [interrupted webhook delivery recovery](API.md#public-ingress) when the fleet is serving-ready.
+
+`catalog:github-file-write-v1` gates the initial publication of the
+[GitHub file-write operation](API_DISCOVERY.md#hosted-catalog-overlay-specs)
+in shared endpoint rows. It activates automatically when every live reader
+understands the destructive action and the explicit branch requirement.
 
 ### Saved-login create receipts
 
@@ -262,6 +281,25 @@ feature flags requires deployment readiness:
 | `approval:org-service-named-approvers-v1` | Organization service approver authoring. Effective enables, clear-that-enables and every approver-list PUT require activation and support from every live generation. |
 | `assistant:skillset-templates-v1` | Native skillset template Start and attachment writes; read-only overviews remain available. |
 | `assistant:model-policy` | Scoped model-policy writes, cohort activation and admitted model choices. See [NyxBot model policy](chat/14-model-policy.md). |
+| `assistant:workspace-create-v1` | Require fleet readiness to prepare creation versions and start or resume workspace creation under the existing setup flag. Drain before rollback. |
+| `assistant:workspace-setup-v1` | [Workspace proposals](chat/14-guild.md#workspace-setup-in-chat). Advertise reader support on every replica. Require serving readiness for enabling `assistant:workspace-setup`, clearing a deny that restores it, and all writes. Drain before rollback. |
+| `assistant:workspace-multi-share-v1` | [Personal sharing](chat/14-guild.md#personal-sharing-and-consent). Startup adds a unique `(agent_id, workspace_id)` index. Keep the older unique `agent_id_1` while versions overlap. The first additional workspace requires live serving support and activation before removing that index and checks support again before writing. Earlier binaries require the single index on startup and cannot rebuild it over duplicate agent IDs. Before rollback drain writers, withdraw and finish archiving additional registrations, retire their local rows only after cleanup, verify at most one row per agent including archived records and restore the single unique index. |
+| `assistant:workspace-cma-setup-v1` | Require all replicas before deciding a new [workspace proposal with a CMA agent](chat/14-guild.md#personal-cma-agents). Complete or stop outstanding setups before rollback. The application worker can check registration but cannot give a grant. |
+| `assistant:workspace-cma-agents-v1` | Require all serving replicas before exposing [private CMA link tools and decisions](chat/14-guild.md#personal-cma-agents). Keep the separate switch off until the receiver accepts principal claims. Disable the switch and let ten-minute requests expire before rolling back. Owner stop and unlink remain available on the page. |
+| `assistant:workspace-agent-card-v1` | [Personal sharing](chat/14-guild.md#personal-sharing-and-consent). Require all serving replicas before editing disclosure, publishing name-only skills or sending model labels, including on retry. Upgrade the receiver and all readers first. Earlier writers can reset choices to private. |
+| `assistant:workspace-replay-v1` | [Workspace submissions](chat/14-guild.md#personal-sharing-and-consent) seal a label or its omission once all serving replicas support replay. Earlier seals keep their original disclosure checks. Drain fixed submissions before downgrading. |
+| `assistant:guild-v1` | [Workspace registration and assigned work](chat/14-guild.md#availability). All supporting replicas advertise protocol support, including those without local configuration. Enabling `assistant:guild` or clearing a deny that restores access requires serving readiness. Configuration, personal flags and owner consent remain separate gates. Requester delivery and sending require separate capabilities. |
+| `assistant:guild-requester-v1` | [Workspace creation and returns](chat/14-guild.md#work-and-return-routing). Require fleet support before reserving creation, delivering into the creating conversation or resuming a parent. This does not enable tools or sending. Drain pending creates, returns and held parents before downgrading. |
+| `assistant:workspace-live-v1` | Require fleet support for [messages, questions and follow-ups](chat/14-guild.md#work-and-return-routing). Require the service’s `may_start_for` query on individual agents and lists first. This capability also enables department sharing. Narrow those shares and drain outstanding sends, questions and continuations before reverting. |
+| `assistant:workspace-org-storage-v1` | [Organization ownership](chat/14-guild.md#organization-ownership). Readers distinguish organization shares and receipts. The `assistant:workspace-org-agents` flag follows `assistant:guild`. Inherited access still requires storage, execution and consent support at run time. |
+| `assistant:workspace-org-execution-v1` | [Organization execution](chat/14-guild.md#organization-execution). Required alongside storage support to enable the flag or remove a deny that restores it. All serving executors understand organization authority, funding waits and answer slots. Execution also checks storage and consent support at run time, including for inherited flags. |
+| `assistant:workspace-org-consent-v1` | [Organization ownership](chat/14-guild.md#organization-ownership). Require serving support for policy versions, reviewed public pins, administrator publication, exact action review and one-use continuation alongside storage and execution. Drain reviews and active work and withdraw organization publications before rollback. |
+| `assistant:workspace-assignment-v1` | [Assignment choices](chat/14-guild.md#personal-sharing-and-consent). Require fleet support for wider assignment access and cross-owner work. Narrow active shares before reverting to owner-only publishers. |
+| `assistant:guild-goals-v1` | Require serving support for [workspace goals and live facts](chat/14-guild.md#work-and-return-routing) before tool discovery and dispatch. Preserve the existing registration, requester and mode capabilities. Drain in-flight creates and child decisions before reverting. |
+| `assistant:guild-answers-v1` | [Workspace answers](chat/14-guild.md#answering-workspace-asks). Gate agent answers and shared start accounting on fleet support. Drain open answers before reverting to a worker that ignores them. |
+| `assistant:guild-action-arguments-v1` | [Workspace action arguments](chat/14-guild.md#permission-modes-and-waiting-for-a-person). Seal new paused calls only after all serving replicas can restore and clear them. Drain pending decisions before rollback. |
+| `assistant:guild-modes-v1` | [Workspace permission modes](chat/14-guild.md#permission-modes-and-waiting-for-a-person). Require serving readiness before writing authorization checkpoints and resuming work. Drain pending decisions and resumed turns before reverting to earlier workers. |
+| `assistant:guild-recovery-v1` | [Workspace interruption recovery](chat/14-guild.md#worker-leases-and-input). Require fleet support before admitting a repeat or writing a restart pause. Drain pending pauses and recovery work before reverting to workers without these readers. |
 | `assistant:org-agents` | Creation/configuration and use-oriented organization-agent discovery gate (`delegation_summaries`); direct use retains live membership/resource ACLs. |
 | `assistant:org-agent-access-lists-v1` | Organization specialist access-list authoring. Effective flag enables, clearing an override that enables authoring, and each policy PUT require durable activation and live fleet support. |
 | `assistant:operation-scopes` | Scope editing gate; stored scopes are enforced during authentication and execution with the flag off. |
@@ -587,6 +625,82 @@ look is not evidence of rollback. Initial heartbeat publication precedes workers
 and HTTP serving. The observation-floor limitations above still apply to invisible
 pre-protocol builds. No lease checkpoint, manual activation or provider total can
 certify missing history. Delivery, admission and money are unaffected.
+
+## Handovers
+
+[Administrative takeover](ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+uses the default-off `handovers:admin-takeover` flag for the initiating
+Admin with current membership overrides. Flag enablement and execution
+require serving support for `handovers:admin-takeover-v1`,
+`handovers:combined-offer` and `handovers:reconnect-v1`. Enable the combined
+flag and applicable kind flags for the Admin. Deploy authority checks,
+membership reactivation, notification delivery and receipt readers to every
+replica first. Disabling takeover hides initiation and stops new previews,
+offers, detail review and first acceptance. Shared decisions, source history,
+receipt reads and recipient reconnect retain their own gates.
+
+Pre-takeover combined readers ignore the additive departure fields. They
+can show an ordinary invitation without Admin attribution. They rebuild
+the graph using the actor as source, so the takeover version cannot match.
+They can still close offers without the required events or reactivate
+membership without cancellation. Before rollback disable the flag, drain
+in-flight requests and keep compatible decision, membership and notification
+writers until the last draft (30 minutes) and invitation (24 hours) have
+closed or expired. Verify delivery work and pending takeover rows have
+drained, including TTL lag, and let the security effect relay finish.
+Retain compatible history and checklist readers for completed transfers.
+Earlier readers lack administrative attribution and may misinterpret
+`connect_bot` checklist actions. Follow the bound-link
+drain below when rolling back reconnect support as well.
+
+`handovers:combined-offer` is a default-off personal flag with a same-name
+serving capability. Require all serving replicas to support hidden previews,
+whole-offer decisions and atomic publication before enabling. The sender's
+individual kind gates still apply. Disable the flag to stop new reviews,
+offers and first acceptances. Keep compatible readers and decision writers
+through the last draft and invitation deadlines, and retain channel recovery
+and receipt readers. [Decline and withdrawal](ADMIN_OWNERSHIP_TRANSFERS.md#asset-api)
+retain the closure readiness requirement independently.
+
+`handovers:reconnect-v1` requires compatible serving replicas before issuing
+or consuming reconnect consent. Deploy completion, callback, erasure and
+automation writers before enabling combined offers. Bound links use
+`handover_pending`, which legacy readers reject and legacy pending updates
+cannot claim. Loss of readiness blocks installs. Pinned authorization has
+the standard 30-minute finalization grace. The expiry sweep includes bound
+links. Before rollback disable combined offers, drain in-flight setup and
+stop link writers. Expiry by time alone leaves unreadable stored rows.
+Run this one-off update in the deployment database before starting any
+older binary, then verify that the count is zero.
+
+```javascript
+db.connect_links.updateMany(
+  { status: "handover_pending" },
+  { $set: { status: "cancelled" },
+    $unset: { handover: "", completion_claim_id: "", completion_claim_at: "" } }
+)
+db.connect_links.countDocuments({ status: "handover_pending" })
+```
+
+Keep enforcing automation writers until all transferred setup markers
+clear. Older activation code can select by slug alone.
+
+## Automation transfers
+
+`automations:ownership-transfer` defaults off. Deploy enforcing readers,
+writers and workers throughout the fleet. Check `serving_ready` for this
+capability before enabling the flag for senders. Lost readiness hides the
+action and blocks new moves. Disable the flag before rollback and retain
+readers that enforce [paused setup](NYXBOT_SCHEDULES.md#transferred-automations)
+while any transferred automation awaits review.
+
+## Specialist transfers
+
+`assistant:specialist-transfer` defaults off. Deploy readers and writers, verify
+`serving_ready` for that capability and enable the flag for the giving person.
+Authorization, preview, proposal and acceptance require support. Disable before
+rollback. Outstanding proposals expire normally. Keep enforcing readers for
+organization lists and bot generations and keep gateway cleanup running.
 
 ## Organization specialist access lists
 

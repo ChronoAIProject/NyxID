@@ -80,6 +80,10 @@ fn classify(method: &str, path: &str, body: &[u8]) -> AppResult<Operation> {
     if !path.starts_with('/') || path.starts_with("//") || path.contains(['?', '#', '%', '\\']) {
         return Err(invalid());
     }
+    // Even reads of shares require the owner's interactive Workspaces route.
+    if path == "/api/v1/guild-shares" || path.starts_with("/api/v1/guild-shares/") {
+        return Err(unsupported());
+    }
     if matches!(method, "GET" | "HEAD" | "OPTIONS") {
         return Ok(Operation::Read);
     }
@@ -1979,6 +1983,19 @@ pub async fn recover_owner(db: &Database, gateway: &dyn CmaGateway, owner: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_cma_proxy_never_forwards_workspace_management() {
+        for method in ["GET", "HEAD", "OPTIONS", "POST"] {
+            for path in [
+                "/api/v1/guild-shares",
+                "/api/v1/guild-shares/s/launch-grants",
+            ] {
+                assert!(classify(method, path, b"").is_err());
+            }
+        }
+        assert!(classify("GET", "/api/v1/agents", b"").is_ok());
+    }
 
     mod fingerprint_regressions {
         use super::*;

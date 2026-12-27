@@ -20,7 +20,8 @@ pub(crate) async fn require_wallet(db: &Database, org: &str) -> AppResult<()> {
         .await?
         .ok_or_else(|| {
             AppError::BillingNotConfigured(
-                "Provision the organization's billing wallet before enabling channel guests".into(),
+                "Provision the organization's billing wallet before using organization billing"
+                    .into(),
             )
         })?;
     if wallet

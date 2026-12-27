@@ -174,6 +174,7 @@ pub fn event(kind: &str, text: String, agent_id: Option<&str>) -> AgentEvent {
         channel_bot: None,
         channel_message: None,
         wake: None,
+        guild_input: None,
         automation_work: None,
         execution_task: None,
         channel_contexts: Vec::new(),
@@ -265,6 +266,7 @@ fn nyxbot_profile(owner: &str, model: String) -> AssistantAgent {
     let now = Utc::now();
     AssistantAgent {
         org_maintainer_user_ids: None,
+        channel_link_revision: 0,
         org_user_ids: None,
         org_access_revision: 0,
         org_use_revision: 0,
@@ -294,6 +296,7 @@ fn nyxbot_profile(owner: &str, model: String) -> AssistantAgent {
         created_by: "user".into(),
         model,
         model_choice: None,
+        reasoning_effort: None,
         owner_model_route: None,
         guest_model_notices: Default::default(),
         guest_approval_refusals: Default::default(),
@@ -703,6 +706,19 @@ pub async fn agent_for_conversation(
     db: &Database,
     row: &AssistantConversation,
 ) -> AppResult<AssistantAgent> {
+    if row.active_turn.is_some()
+        && let Some(access) = Box::pin(super::guild::organization::conversation(db, row)).await?
+    {
+        return access
+            .agent(
+                db,
+                &row.user_id,
+                row.agent_id
+                    .as_deref()
+                    .ok_or(AppError::AssistantTurnRequired)?,
+            )
+            .await;
+    }
     if let Some(access) = super::org_channel_service::conversation_access(db, row).await? {
         let mut agent = access
             .channel()
@@ -765,7 +781,7 @@ pub async fn agent_for_conversation(
 /// An agent's own threads. Hidden group member threads are the group's, not
 /// the agent's, and never listed as threads.
 pub fn thread_filter_for(actor: &str, agent: &AssistantAgent) -> bson::Document {
-    if agent.is_nyxbot() {
+    let mut filter = if agent.is_nyxbot() {
         doc! {"user_id": actor, "collaboration": bson::Bson::Null, "guest_model_setup":{"$ne":true}, "group_id": bson::Bson::Null,
             "channel.org_execution":{"$exists":false},"voice_parent_conversation_id": bson::Bson::Null, "$or": [
             {"agent_id": &agent.id}, {"agent_id": bson::Bson::Null},
@@ -773,7 +789,9 @@ pub fn thread_filter_for(actor: &str, agent: &AssistantAgent) -> bson::Document 
     } else {
         doc! {"user_id": actor, "agent_id": &agent.id, "collaboration": bson::Bson::Null, "guest_model_setup":{"$ne":true}, "group_id": bson::Bson::Null,
         "channel.org_execution":{"$exists":false},"voice_parent_conversation_id": bson::Bson::Null}
-    }
+    };
+    filter.extend(doc! {"guild_run_id":null, "active_turn.guild":null});
+    filter
 }
 
 /// Threads of an agent, newest first. Legacy rows count as NyxBot threads.
@@ -1027,6 +1045,7 @@ async fn create_thread_with_kind(
             )
             .to_owned()
         }),
+        reasoning_effort: agent.reasoning_effort.clone(),
         owner_model_route: None,
         invocation_controlled: false,
         credential_invocation_id: None,
@@ -1066,6 +1085,8 @@ async fn create_thread_with_kind(
         },
         agent_id: Some(agent.id.clone()),
         automation_thread,
+        guild_run_id: None,
+        guild_continuation: None,
         voice_parent_conversation_id: None,
         guest_model_setup: false,
         member_use: Default::default(),
@@ -1611,9 +1632,37 @@ pub(crate) async fn create_approved_specialist(
         &authority.owner_user_id,
         request,
         None,
-        Some(job),
+        Some(Setup::Installation(job)),
     )
     .await
+}
+
+use super::assistant_workspaces::setup::apply::Specialist as WorkspaceSpecialist;
+
+enum Setup<'a> {
+    Installation(&'a crate::models::platform_installation::SetupStepJob),
+    Workspace(&'a WorkspaceSpecialist),
+}
+
+pub(crate) async fn create_workspace_specialist(
+    state: &crate::AppState,
+    owner: &str,
+    request: CreateRequest,
+    model: &str,
+    approved: &WorkspaceSpecialist,
+) -> AppResult<()> {
+    Box::pin(create_specialist_inner(
+        &state.db,
+        &state.encryption_keys,
+        owner,
+        owner,
+        request,
+        Some(model),
+        Some(Setup::Workspace(approved)),
+    ))
+    .await?
+    .map_err(|_| AppError::Conflict("Specialist unavailable".into()))?;
+    Ok(())
 }
 
 async fn create_specialist_inner(
@@ -1623,8 +1672,13 @@ async fn create_specialist_inner(
     owner: &str,
     request: CreateRequest,
     selected_model: Option<&str>,
-    claimed_step: Option<&crate::models::platform_installation::SetupStepJob>,
+    setup: Option<Setup<'_>>,
 ) -> AppResult<Result<(AssistantAgent, AssistantConversation), TeamRefusal>> {
+    let (claimed_step, workspace) = match setup {
+        Some(Setup::Installation(step)) => (Some(step), None),
+        Some(Setup::Workspace(step)) => (None, Some(step.clone())),
+        None => (None, None),
+    };
     let authority = claimed_step.map(|job| &job.authority);
     if actor != owner {
         super::org_agent_service::require_creation_enabled(db, actor).await?;
@@ -1678,7 +1732,7 @@ async fn create_specialist_inner(
         } => (machines.unwrap_or_default(), logins.unwrap_or_default()),
         _ => (Vec::new(), Vec::new()),
     };
-    let nyxbot = if authority.is_some() {
+    let nyxbot = if authority.is_some() || workspace.is_some() {
         db.collection::<AssistantAgent>(AGENTS)
             .find_one(doc! {"user_id": actor, "kind": "nyxbot", "destroyed_at": bson::Bson::Null})
             .await?
@@ -1704,6 +1758,7 @@ async fn create_specialist_inner(
     let now = Utc::now();
     let mut agent = AssistantAgent {
         org_maintainer_user_ids: None,
+        channel_link_revision: 0,
         org_user_ids: None,
         org_access_revision: 0,
         org_use_revision: 0,
@@ -1730,6 +1785,7 @@ async fn create_specialist_inner(
         id: planned
             .as_ref()
             .and_then(|row| row.resources.agent_id.clone())
+            .or_else(|| workspace.as_ref().map(|s| s.id.clone()))
             .unwrap_or_else(|| Uuid::new_v4().to_string()),
         user_id: owner.into(),
         kind: AgentKind::Specialist,
@@ -1760,6 +1816,10 @@ async fn create_specialist_inner(
                 .to_owned()
             }
         }),
+        reasoning_effort: nyxbot
+            .as_ref()
+            .filter(|a| a.model == model)
+            .and_then(|a| a.reasoning_effort.clone()),
         model,
         owner_model_route: None,
         guest_model_notices: Default::default(),
@@ -1795,6 +1855,9 @@ async fn create_specialist_inner(
     // its first thread or a credential. The initial task uses that thread.
     if let Some(model) = selected_model {
         let policy = validate_agent_model(db, actor, &agent, model).await?;
+        if agent.model != model {
+            agent.reasoning_effort = None;
+        }
         agent.model = model_policy::legacy_default(model).to_owned();
         agent.model_choice = policy.then(|| model.to_owned());
     }
@@ -1850,6 +1913,10 @@ async fn create_specialist_inner(
                 {
                     return Ok(Err(TeamRefusal::NameTaken));
                 }
+                let mut agent=agent;
+                if let Some(step)=&workspace{
+                    Box::pin(step.configure(db,&mut agent,session)).await?;
+                }
                 collection.insert_one(&agent).session(&mut *session).await?;
                 if let Some(a) = &authority {
                     db.collection::<bson::Document>(AGENTS).update_one(doc! {"_id": &agent.id}, doc! {"$set": {"platform_setup_id": &a.setup_id}}).session(&mut *session).await?;
@@ -1872,6 +1939,7 @@ async fn create_specialist_inner(
                 if actor_owned == agent.user_id {
                     agent.home_conversation_id = Some(home.id.clone());
                 }
+                if let Some(step)=&workspace{step.commit(db,session).await?;}
                 if let Some(job) = &claimed_step {super::platform_provisioning_service::fence_step(db, job, session).await?;}
                 Ok(Ok((agent, home)))
             }
@@ -1954,6 +2022,7 @@ pub async fn update_agent(
         id,
         AgentPatch {
             name,
+            reasoning: Default::default(),
             description,
             style,
             policy: AgentPolicy::default(),
@@ -1964,6 +2033,7 @@ pub async fn update_agent(
 }
 
 pub struct AgentPatch<'a> {
+    pub(crate) reasoning: super::assistant_nyxagent_model_cache::ReasoningPatch,
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
     pub style: AgentStyle<'a>,
@@ -1989,13 +2059,15 @@ pub(crate) async fn patch_subagent(
 ) -> AppResult<AssistantAgent> {
     let owner = audit_actor.user_id.as_str();
     let AgentPatch {
+        reasoning,
         name,
         description,
         style,
         policy,
         checking_notice,
     } = patch;
-    let policy_change = policy.model.is_some() || policy.access_mode_override.is_some();
+    let model_edit = policy.model.is_some() || reasoning.effort.is_some();
+    let policy_change = model_edit || policy.access_mode_override.is_some();
     let current = agent(db, owner, id).await?;
     let manager = match super::org_agent_service::require_maintain(db, owner, &current).await {
         Ok(()) => None,
@@ -2123,6 +2195,32 @@ pub(crate) async fn patch_subagent(
             super::assistant_model_policy::legacy_default(model),
         );
     }
+    let mut filter = doc! {"_id":id,"user_id":owner,"destroyed_at":null};
+    if model_edit {
+        if policy.model.is_none() {
+            model_policy_enabled = model_policy::active(db, actor).await?;
+        }
+        let previous = model_policy::preference(
+            &current.model,
+            current.model_choice.as_deref(),
+            model_policy_enabled,
+            false,
+        );
+        let model = policy.model.unwrap_or(previous);
+        if policy.model.is_none() && matches!(reasoning.effort, Some(Some(_))) {
+            validate_agent_model(db, actor, &current, model).await?;
+        }
+        let effort = reasoning.selection(
+            model,
+            model != previous,
+            current.reasoning_effort.as_deref(),
+        )?;
+        set.insert("reasoning_effort", effort);
+        filter.extend(
+            doc! {"model":&current.model, "model_choice":current.model_choice.as_deref(),
+            "reasoning_effort":current.reasoning_effort.as_deref()},
+        );
+    }
     match policy.access_mode_override {
         Some(Some(mode)) => {
             set.insert(
@@ -2177,12 +2275,10 @@ pub(crate) async fn patch_subagent(
     }
     let shared_manager = manager.is_some();
     let updated = if let Some(mut session) = grant_session {
+        filter.insert("kind", "specialist");
         let updated = db
             .collection::<AssistantAgent>(AGENTS)
-            .find_one_and_update(
-                doc! {"_id": id, "user_id": owner, "kind": "specialist", "destroyed_at": null},
-                update,
-            )
+            .find_one_and_update(filter, update)
             .return_document(ReturnDocument::After)
             .session(&mut session)
             .await?
@@ -2216,15 +2312,9 @@ pub(crate) async fn patch_subagent(
         super::shared_agent_service::audit(db, actor, &updated, change_kind).await;
         updated
     } else {
-        super::org_agent_service::update_maintained(
-            db,
-            actor,
-            &current,
-            doc! {"_id":id,"user_id":owner,"destroyed_at":null},
-            update,
-        )
-        .await?
-        .ok_or_else(not_found)?
+        super::org_agent_service::update_maintained(db, actor, &current, filter, update)
+            .await?
+            .ok_or_else(not_found)?
     };
     if !shared_manager {
         // A cosmetic avatar change is not an owner setup action: it must not
@@ -2244,7 +2334,7 @@ pub(crate) async fn patch_subagent(
     Ok(updated)
 }
 
-async fn validate_agent_model(
+pub(crate) async fn validate_agent_model(
     db: &Database,
     actor: &str,
     agent: &AssistantAgent,
@@ -2279,6 +2369,7 @@ pub async fn set_agent_policy(
         id,
         AgentPatch {
             name: None,
+            reasoning: Default::default(),
             description: None,
             style: AgentStyle::default(),
             policy,
@@ -2307,6 +2398,18 @@ async fn audit_agent_policy(
         model_policy_enabled,
         false,
     );
+    if current.reasoning_effort != updated.reasoning_effort {
+        let _ = audit_service::log_actor_event(
+            db.clone(),
+            actor,
+            "assistant_reasoning_changed",
+            Some(
+                serde_json::json!({"scope":"agent","agent_id":updated.id,"owner_id":updated.user_id,
+                "old":current.reasoning_effort,"new":updated.reasoning_effort}),
+            ),
+        )
+        .await;
+    }
     if before != after {
         let _ = audit_service::log_actor_event(
             db.clone(),
@@ -2498,7 +2601,11 @@ pub(crate) async fn sync_thread_authority(
 ) -> AppResult<()> {
     let policy = super::shared_agent_service::policy(db, agent).await?;
     for row in rows {
-        let authority = if row.guest_model_setup {
+        let authority = if super::guild::execution_thread(row)
+            && super::guild::organization::owned_thread(db, row, session).await?
+        {
+            KeyAuthority::workspace(agent)
+        } else if row.guest_model_setup {
             KeyAuthority::ModelSetup(agent.user_id.clone())
         } else if let Some(origin) = super::org_channel_service::origin(row)
             && origin.org_execution.as_ref().is_some_and(|e| e.guest)
@@ -2578,17 +2685,62 @@ pub async fn apply_grants_in_session(
     change: &GrantChange,
     session: &mut ClientSession,
 ) -> AppResult<AssistantAgent> {
+    apply_grants(db, owner, agent_id, change, None, session).await
+}
+
+pub(crate) fn restore_changes_guest_policy(
+    grant: &crate::models::ownership_transfer::ReconnectGrant,
+) -> bool {
+    grant.guest_level != GuestAccess::default()
+        || grant
+            .guest_operations
+            .as_ref()
+            .is_some_and(|scope| !scope.operations.is_empty())
+}
+
+pub(crate) async fn restore_grant_in_session(
+    db: &Database,
+    actor: &str,
+    service: &str,
+    grant: &crate::models::ownership_transfer::ReconnectGrant,
+    session: &mut ClientSession,
+) -> AppResult<AssistantAgent> {
+    let change = GrantChange::Add(AgentGrants {
+        service_ids: vec![service.into()],
+        ..Default::default()
+    });
+    apply_grants(
+        db,
+        actor,
+        &grant.specialist,
+        &change,
+        Some((service, grant)),
+        session,
+    )
+    .await
+}
+
+async fn apply_grants(
+    db: &Database,
+    owner: &str,
+    agent_id: &str,
+    change: &GrantChange,
+    restore: Option<(&str, &crate::models::ownership_transfer::ReconnectGrant)>,
+    session: &mut ClientSession,
+) -> AppResult<AssistantAgent> {
     let current = maintained_agent(db, owner, agent_id).await?;
     let collection = db.collection::<AssistantAgent>(AGENTS);
     let filter = doc! {"_id": agent_id, "user_id": &current.user_id, "kind": "specialist",
     "destroyed_at": bson::Bson::Null};
     let mut agent = collection
-        .find_one(filter.clone())
+        .find_one(filter)
         .session(&mut *session)
         .await?
         .ok_or_else(not_found)?;
     super::org_agent_service::fence_maintenance(db, session, owner, &agent).await?;
-    if change.changes_guest_policy(&agent) {
+    if restore.is_some_and(|(_, grant)| restore_changes_guest_policy(grant))
+        || change.changes_guest_policy(&agent)
+    {
         super::org_agent_service::authorize_guest_change(db, owner, &agent, session).await?;
     }
     let previous_machines = agent.machine_node_ids.clone();
@@ -2646,9 +2798,38 @@ pub async fn apply_grants_in_session(
         .cloned()
         .collect();
     let lost_account = agent.grants.account_read && !grants.account_read;
-    super::shared_agent_service::remove_grants_in_session(db, &agent.id, &removed, session).await?;
     agent.grants = grants;
     agent.guest_access = guest_access;
+    if let Some((id, grant)) = restore {
+        agent.guest_access.insert(id.into(), grant.guest_level);
+        for (scopes, revisions, source) in [
+            (
+                &mut agent.operation_scopes,
+                &mut agent.operation_scope_revisions,
+                &grant.operations,
+            ),
+            (
+                &mut agent.guest_operation_scopes,
+                &mut agent.guest_operation_scope_revisions,
+                &grant.guest_operations,
+            ),
+        ] {
+            // Preserve revision tombstones even when a policy was removed manually.
+            let next = revisions
+                .get(id)
+                .copied()
+                .unwrap_or_default()
+                .checked_add(1)
+                .ok_or_else(|| AppError::Conflict("Scope revision exhausted".into()))?;
+            revisions.insert(id.into(), next);
+            scopes.remove(id);
+            if let Some(scope) = source {
+                let mut policy = scope.clone();
+                policy.revision = next;
+                scopes.insert(id.into(), policy);
+            }
+        }
+    }
     if let GrantChange::GuestOperations { selections, .. } = change {
         for (service, selection) in selections {
             Box::pin(super::agent_operation_scope_service::apply_guest_selection(
@@ -2657,9 +2838,103 @@ pub async fn apply_grants_in_session(
             .await?;
         }
     }
+    Box::pin(super::org_agent_service::validate_grants(db, owner, &agent)).await?;
+    let machines = matches!(change, GrantChange::Machine { .. })
+        .then_some((previous_machines.as_slice(), previous_logins.as_slice()));
+    save_grants(
+        db,
+        agent,
+        removed,
+        restore.is_some(),
+        machines,
+        lost_account,
+        session,
+    )
+    .await
+}
+
+/// Only permanent deletion retires ordinary scopes. A manual revoke keeps
+/// them for a possible regrant of the same connection.
+pub(super) async fn remove_deleted_connections(
+    db: &Database,
+    session: &mut ClientSession,
+    ids: &[String],
+    specialist: Option<&str>,
+) -> AppResult<()> {
+    // A disabled connection can be re-enabled. Only a missing row or a
+    // deletion marker permits discarding the restrictions on this UUID.
+    let mut retained = db
+        .collection::<bson::Document>(crate::models::user_service::COLLECTION_NAME)
+        .find(doc! {"_id":{"$in":ids},"deleted_at":null})
+        .projection(doc! {"_id":1})
+        .session(&mut *session)
+        .await?;
+    let mut deleted = ids.to_vec();
+    while let Some(row) = retained.next(&mut *session).await.transpose()? {
+        deleted.retain(|id| row.get_str("_id").ok() != Some(id.as_str()));
+    }
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    let mut filter =
+        doc! {"kind":"specialist","destroyed_at":null,"grants.service_ids":{"$in":&deleted}};
+    if let Some(id) = specialist {
+        filter.insert("_id", id);
+    }
+    let mut cursor = db
+        .collection::<AssistantAgent>(AGENTS)
+        .find(filter)
+        .session(&mut *session)
+        .await?;
+    while let Some(mut agent) = cursor.next(&mut *session).await.transpose()? {
+        let removed: Vec<_> = agent
+            .grants
+            .service_ids
+            .iter()
+            .filter(|id| deleted.contains(id))
+            .cloned()
+            .collect();
+        agent.grants.service_ids.retain(|id| !deleted.contains(id));
+        for id in &removed {
+            agent.guest_access.remove(id);
+            let scope = agent.operation_scopes.remove(id);
+            let revisions = &mut agent.operation_scope_revisions;
+            if let Some(previous) = revisions
+                .get(id)
+                .copied()
+                .or_else(|| scope.map(|s| s.revision))
+            {
+                revisions.insert(
+                    id.clone(),
+                    previous
+                        .checked_add(1)
+                        .ok_or_else(|| AppError::Conflict("Scope revision exhausted".into()))?,
+                );
+            }
+        }
+        Box::pin(save_grants(db, agent, removed, true, None, false, session)).await?;
+    }
+    Ok(())
+}
+
+async fn save_grants(
+    db: &Database,
+    mut agent: AssistantAgent,
+    removed: Vec<String>,
+    scopes_changed: bool,
+    machines: Option<(&[String], &[String])>,
+    lost_account: bool,
+    session: &mut ClientSession,
+) -> AppResult<AssistantAgent> {
+    super::shared_agent_service::remove_grants_in_session(db, &agent.id, &removed, session).await?;
     for id in &removed {
         agent.guest_approval_refusals.remove(id);
-        agent.guest_operation_scopes.remove(id);
+        if let Some(scope) = agent.guest_operation_scopes.remove(id) {
+            agent
+                .guest_operation_scope_revisions
+                .entry(id.clone())
+                .or_insert(scope.revision);
+        }
         // Retain the revision tombstone to reject stale requests after regrant.
         if let Some(revision) = agent.guest_operation_scope_revisions.get_mut(id) {
             *revision = revision
@@ -2667,12 +2942,21 @@ pub async fn apply_grants_in_session(
                 .ok_or_else(|| AppError::Conflict("Guest scope revision exhausted".into()))?;
         }
     }
-    Box::pin(super::org_agent_service::validate_grants(db, owner, &agent)).await?;
     let encode = |value: bson::ser::Result<bson::Bson>| {
         value.map_err(|_| AppError::Internal("Grant encoding failed".into()))
     };
     let mut set = doc! {"grants": encode(bson::to_bson(&agent.grants))?,
     "guest_access": encode(bson::to_bson(&agent.guest_access))?, "updated_at": bson::DateTime::now()};
+    if scopes_changed {
+        set.insert(
+            "operation_scopes",
+            encode(bson::to_bson(&agent.operation_scopes))?,
+        );
+        set.insert(
+            "operation_scope_revisions",
+            encode(bson::to_bson(&agent.operation_scope_revisions))?,
+        );
+    }
     if !removed.is_empty() {
         set.insert(
             "guest_approval_refusals",
@@ -2687,7 +2971,7 @@ pub async fn apply_grants_in_session(
         "guest_operation_scope_revisions",
         encode(bson::to_bson(&agent.guest_operation_scope_revisions))?,
     );
-    if matches!(change, GrantChange::Machine { .. }) {
+    if machines.is_some() {
         set.insert(
             "machine_access",
             encode(bson::to_bson(&agent.machine_access))?,
@@ -2703,7 +2987,9 @@ pub async fn apply_grants_in_session(
                 .map_err(|_| AppError::Internal("Login grant encoding failed".into()))?,
         );
     }
-    collection
+    let mut filter = live_specialists_filter(&agent.user_id);
+    filter.insert("_id", &agent.id);
+    db.collection::<AssistantAgent>(AGENTS)
         .update_one(filter, doc! {"$set": set})
         .session(&mut *session)
         .await?;
@@ -2714,6 +3000,8 @@ pub async fn apply_grants_in_session(
         .await?;
     let rows: Vec<AssistantConversation> = cursor.stream(&mut *session).try_collect().await?;
     sync_thread_authority(db, &agent, &rows, session).await?;
+    let (previous_machines, previous_logins) =
+        machines.unwrap_or((&agent.machine_node_ids, &agent.saved_login_ids));
     if previous_machines != agent.machine_node_ids || previous_logins != agent.saved_login_ids {
         let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
         db.collection::<bson::Document>(ACKS).update_many(doc! {"conversation_id":{"$in":ids},"status":{"$in":["pending","allowed"]},"tool_name":{"$regex":"^(nyx__machine_|nyxid__machine_)"}},doc! {"$set":{"status":"expired"}}).session(&mut *session).await?;
@@ -2723,8 +3011,8 @@ pub async fn apply_grants_in_session(
         expire.push(doc! {"kind": "service", "service_id": {"$in": &removed}});
     }
     for (kind, before, after) in [
-        ("machine", &previous_machines, &agent.machine_node_ids),
-        ("saved_login", &previous_logins, &agent.saved_login_ids),
+        ("machine", previous_machines, &agent.machine_node_ids),
+        ("saved_login", previous_logins, &agent.saved_login_ids),
     ] {
         let removed: Vec<_> = before.iter().filter(|id| !after.contains(id)).collect();
         if !removed.is_empty() {
@@ -2823,6 +3111,128 @@ async fn audit_grants(
 /// Destroy a specialist: request Stop on live turns, revoke every thread key
 /// and ciphertext, expire its cards and drop its queues. Its threads stay,
 /// read-only. The caller disconnects channels linked to it.
+pub(crate) async fn retire_specialist_in_session(
+    db: &Database,
+    session: &mut mongodb::ClientSession,
+    current: &AssistantAgent,
+) -> AppResult<(
+    AssistantAgent,
+    Vec<crate::models::api_key_credential::ApiKeyCredential>,
+)> {
+    let agent_id = &current.id;
+    let now = Utc::now();
+    let mut agent = db
+        .collection::<AssistantAgent>(AGENTS)
+        .find_one_and_update(
+            doc! {"_id": agent_id, "user_id": &current.user_id, "kind": "specialist",
+            "destroyed_at": bson::Bson::Null},
+            doc! {"$set": {"destroyed_at": bson::DateTime::from_chrono(now),
+            "updated_at": bson::DateTime::from_chrono(now)}},
+        )
+        .return_document(ReturnDocument::After)
+        .session(&mut *session)
+        .await?
+        .ok_or_else(not_found)?;
+    db.collection::<bson::Document>(crate::models::channel_adapter::BINDINGS)
+        .update_many(
+            doc! {"agent_id":&agent.id,"enabled":true},
+            doc! {"$set":{"enabled":false},"$inc":{"revision":1}},
+        )
+        .session(&mut *session)
+        .await?;
+    super::guild::registration::revoke_in_session(db, session, &agent.user_id, Some(&agent.id))
+        .await?;
+    super::assistant_agent_learning::destroyed_in_session(db, &agent.id, session).await?;
+    for collection in [
+        crate::models::assistant_notification::COLLECTION_NAME,
+        crate::models::guest_approval_refusal::COLLECTION_NAME,
+    ] {
+        db.collection::<bson::Document>(collection)
+            .delete_many(doc! {"source.agent_id": &agent.id})
+            .session(&mut *session)
+            .await?;
+    }
+    Box::pin(super::machine_access_service::destroyed_in_session(
+        db, &mut agent, session,
+    ))
+    .await?;
+    let conversations = db.collection::<AssistantConversation>(CONVERSATIONS);
+    let mut cursor = conversations
+        .find(doc! {"agent_id": &agent.id})
+        .session(&mut *session)
+        .await?;
+    let rows: Vec<AssistantConversation> = cursor.stream(&mut *session).try_collect().await?;
+    let mut children = Vec::new();
+    for row in &rows {
+        db.collection::<bson::Document>(crate::models::channel_adapter::SESSIONS)
+            .update_many(
+                doc! {"conversation_id":&row.id,"state":{"$ne":"closed"}},
+                doc! {"$inc":{"generation":1},"$set":{"lease_expires_at":bson::DateTime::now()}},
+            )
+            .session(&mut *session)
+            .await?;
+        for key in
+            thread_key_ids(db, &row.user_id, std::slice::from_ref(row), &mut *session).await?
+        {
+            match key_service::delete_api_key_in_session(
+                db,
+                &row.user_id,
+                &key,
+                None,
+                Some(&mut *session),
+            )
+            .await
+            {
+                Ok(revoked) => children.extend(revoked),
+                Err(AppError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    for row in rows {
+        let mut set = doc! {
+            "pending_events": [],
+            "nyxagent_session_id": bson::Bson::Null,
+            "nyxagent_instruction_binding": bson::Bson::Null,
+            "nyxagent_last_response_id": bson::Bson::Null,
+        };
+        if live_turn(&row, now).is_some() {
+            set.insert("active_turn.stop_requested", true);
+        }
+        conversations
+            .update_one(
+                doc! {"_id": &row.id, "user_id": &row.user_id},
+                doc! {"$set": set},
+            )
+            .session(&mut *session)
+            .await?;
+        db.collection::<bson::Document>(crate::models::assistant_agent_credential::COLLECTION_NAME)
+            .delete_many(doc! {"user_id": &row.user_id, "conversation_id": &row.id})
+            .session(&mut *session)
+            .await?;
+        db.collection::<bson::Document>(super::assistant_service_execution::COLLECTION)
+            .delete_many(doc! {"user_id":&row.user_id,"conversation_id":&row.id})
+            .session(&mut *session)
+            .await?;
+        db.collection::<bson::Document>(ACKS)
+            .update_many(
+                doc! {"user_id": &row.user_id, "conversation_id": &row.id,
+                "status": {"$in": ["pending", "allowed"]}},
+                doc! {"$set": {"status": "expired"}},
+            )
+            .session(&mut *session)
+            .await?;
+        super::assistant_notification_service::resolve_cards_in_session(
+            db,
+            session,
+            super::assistant_notification_service::CardScope::Conversation(&row.id),
+            "superseded",
+        )
+        .await?;
+    }
+    Ok((agent, children))
+}
+
 pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<AssistantAgent> {
     let mut session = db.client().start_session().await?;
     let db_owned = db.clone();
@@ -2835,106 +3245,8 @@ pub async fn destroy(db: &Database, owner: &str, agent_id: &str) -> AppResult<As
             let owner = owner_owned.as_str();
             let operation: AppResult<_> = async {
                 let current = maintained_agent(db, owner, &agent_id).await?;
-                super::org_agent_service::fence_maintenance(db,session,owner,&current).await?;
-                let now = Utc::now();
-                let mut agent = db
-                    .collection::<AssistantAgent>(AGENTS)
-                    .find_one_and_update(
-                        doc! {"_id": &agent_id, "user_id": &current.user_id, "kind": "specialist",
-                        "destroyed_at": bson::Bson::Null},
-                        doc! {"$set": {"destroyed_at": bson::DateTime::from_chrono(now),
-                        "updated_at": bson::DateTime::from_chrono(now)}},
-                    )
-                    .return_document(ReturnDocument::After)
-                    .session(&mut *session)
-                    .await?
-                    .ok_or_else(not_found)?;
-                db.collection::<bson::Document>(crate::models::channel_adapter::BINDINGS).update_many(doc!{"agent_id":&agent.id,"enabled":true},doc!{"$set":{"enabled":false},"$inc":{"revision":1}}).session(&mut *session).await?;
-                super::assistant_agent_learning::destroyed_in_session(db, &agent.id, session)
-                    .await?;
-                for collection in [crate::models::assistant_notification::COLLECTION_NAME, crate::models::guest_approval_refusal::COLLECTION_NAME] {
-                db.collection::<bson::Document>(collection)
-                    .delete_many(doc! {"source.agent_id": &agent.id})
-                    .session(&mut *session)
-                    .await?;
-                }
-                Box::pin(super::machine_access_service::destroyed_in_session(
-                    db, &mut agent, session,
-                ))
-                .await?;
-                let conversations = db.collection::<AssistantConversation>(CONVERSATIONS);
-                let mut cursor = conversations
-                    .find(doc! {"agent_id": &agent.id})
-                    .session(&mut *session)
-                    .await?;
-                let rows: Vec<AssistantConversation> =
-                    cursor.stream(&mut *session).try_collect().await?;
-                let mut children = Vec::new();
-                for row in &rows {
-                    db.collection::<bson::Document>(crate::models::channel_adapter::SESSIONS).update_many(doc!{"conversation_id":&row.id,"state":{"$ne":"closed"}},doc!{"$inc":{"generation":1},"$set":{"lease_expires_at":bson::DateTime::now()}}).session(&mut *session).await?;
-                    for key in
-                        thread_key_ids(db, &row.user_id, std::slice::from_ref(row), &mut *session)
-                            .await?
-                    {
-                        match key_service::delete_api_key_in_session(
-                            db,
-                            &row.user_id,
-                            &key,
-                            None,
-                            Some(&mut *session),
-                        )
-                        .await
-                        {
-                            Ok(revoked) => children.extend(revoked),
-                            Err(AppError::NotFound(_)) => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                }
-                for row in rows {
-                    let mut set = doc! {
-                        "pending_events": [],
-                        "nyxagent_session_id": bson::Bson::Null,
-                        "nyxagent_instruction_binding": bson::Bson::Null,
-                        "nyxagent_last_response_id": bson::Bson::Null,
-                    };
-                    if live_turn(&row, now).is_some() {
-                        set.insert("active_turn.stop_requested", true);
-                    }
-                    conversations
-                        .update_one(
-                            doc! {"_id": &row.id, "user_id": &row.user_id},
-                            doc! {"$set": set},
-                        )
-                        .session(&mut *session)
-                        .await?;
-                    db.collection::<bson::Document>(
-                        crate::models::assistant_agent_credential::COLLECTION_NAME,
-                    )
-                    .delete_many(doc! {"user_id": &row.user_id, "conversation_id": &row.id})
-                    .session(&mut *session)
-                    .await?;
-                    db.collection::<bson::Document>(super::assistant_service_execution::COLLECTION)
-                        .delete_many(doc! {"user_id":&row.user_id,"conversation_id":&row.id})
-                        .session(&mut *session)
-                        .await?;
-                    db.collection::<bson::Document>(ACKS)
-                        .update_many(
-                            doc! {"user_id": &row.user_id, "conversation_id": &row.id,
-                            "status": {"$in": ["pending", "allowed"]}},
-                            doc! {"$set": {"status": "expired"}},
-                        )
-                        .session(&mut *session)
-                        .await?;
-                    super::assistant_notification_service::resolve_cards_in_session(
-                        db,
-                        session,
-                        super::assistant_notification_service::CardScope::Conversation(&row.id),
-                        "superseded",
-                    )
-                    .await?;
-                }
-                Ok((agent, children))
+                super::org_agent_service::fence_maintenance(db, session, owner, &current).await?;
+                Box::pin(retire_specialist_in_session(db, session, &current)).await
             }
             .await;
             transactions::transaction_result(operation)
@@ -3293,6 +3605,7 @@ pub struct AgentSummary {
     pub created_by: String,
     /// NyxAgent model for new threads.
     pub model: String,
+    pub reasoning_effort: Option<String>,
     pub model_unavailable: bool,
     /// The agent's own access mode; absent follows the owner's workspace mode.
     pub access_mode_override: Option<crate::models::assistant_settings::AccessMode>,
@@ -3466,9 +3779,13 @@ async fn slug_names(
         if ids.is_empty() {
             continue;
         }
+        let mut filter = doc! {"_id": {"$in": &ids}};
+        if collection == crate::models::user_service::COLLECTION_NAME {
+            filter.insert("deleted_at", bson::Bson::Null);
+        }
         let mut cursor = db
             .collection::<bson::Document>(collection)
-            .find(doc! {"_id": {"$in": &ids}})
+            .find(filter)
             .projection(doc! {"slug": 1, "platform_key.purpose":1})
             .await?;
         while let Some(row) = cursor.try_next().await? {
@@ -3806,15 +4123,25 @@ pub async fn summaries_with_archive(
     reply_chars: usize,
     activity: Option<&AgentActivitySnapshot>,
 ) -> AppResult<(Vec<AgentSummary>, bool)> {
+    let (rows, truncated) = summary_roster(db, owner, include_nyxbot, include_destroyed).await?;
+    Ok((
+        summaries_for_agents(db, owner, rows, reply_chars, activity).await?,
+        truncated,
+    ))
+}
+
+async fn summary_roster(
+    db: &Database,
+    owner: &str,
+    include_nyxbot: bool,
+    include_destroyed: bool,
+) -> AppResult<(Vec<AssistantAgent>, bool)> {
     ensure_nyxbot(db, owner).await?;
     let (mut rows, truncated) = agent_roster(db, owner, include_destroyed).await?;
     if !include_nyxbot {
         rows.retain(|agent| !agent.is_nyxbot());
     }
-    Ok((
-        summaries_for_agents(db, owner, rows, reply_chars, activity).await?,
-        truncated,
-    ))
+    Ok((rows, truncated))
 }
 
 /// Summarize already resolved own/org agents, including an exact archived
@@ -3890,6 +4217,7 @@ pub(crate) async fn summaries_for_agents(
     }
     let mut out = Vec::with_capacity(rows.len());
     for mut agent in rows {
+        agent.grants.service_ids.retain(|id| names.contains_key(id));
         let org_owned = owner != agent.user_id;
         let (acl, owner_name, owner_slug) = if org_owned {
             let Some((acl, user)) = owners.get(&agent.user_id) else {
@@ -4007,6 +4335,7 @@ pub(crate) async fn summaries_for_agents(
             specialty: agent.specialty.clone(),
             created_by: agent.created_by.clone(),
             model: public_model.clone(),
+            reasoning_effort: agent.reasoning_effort.clone(),
             model_unavailable: agent.model.starts_with("nyxid/") && public_model.is_empty(),
             access_mode_override: agent.access_mode_override,
             channel_checking_notice: agent.channel_checking_notice,
@@ -4152,7 +4481,14 @@ pub async fn direct_chats_note(
 
 /// A compact roster of the owner's specialists for NyxBot's instructions.
 pub async fn roster_note(db: &Database, owner: &str) -> AppResult<String> {
-    let rows = delegation_summaries(db, owner, false, 0).await?;
+    let (agents, _) = summary_roster(db, owner, false, false).await?;
+    if agents.is_empty() {
+        // The prompt still needs a ready policy cohort, even with no activity to summarize.
+        model_policy::active(db, owner).await?;
+        return Ok(String::new());
+    }
+    let rows = summaries_for_agents(db, owner, agents, 0, None).await?;
+    let rows = visible_delegations(db, owner, rows).await?;
     if rows.is_empty() {
         return Ok(String::new());
     }
@@ -4207,6 +4543,14 @@ pub async fn delegation_summaries(
     reply_chars: usize,
 ) -> AppResult<Vec<AgentSummary>> {
     let rows = summaries(db, actor, false, include_destroyed, reply_chars).await?;
+    visible_delegations(db, actor, rows).await
+}
+
+async fn visible_delegations(
+    db: &Database,
+    actor: &str,
+    rows: Vec<AgentSummary>,
+) -> AppResult<Vec<AgentSummary>> {
     // Personal-only rosters keep the original summaries read budget. Resolve
     // the per-person rollout flag only when there is org data to filter.
     let org_enabled = rows.iter().any(|row| row.owner_kind == "org")
@@ -4247,10 +4591,14 @@ pub async fn queued(db: &Database, owner: Option<&str>) -> AppResult<Vec<Assista
     // Provider approvals obey the same autonomous loop guard as other events.
     let mut filter = doc! {
         "collaboration": null,
+        "guild_run_id": null, "active_turn.guild": null,
         "pending_events.created_at": {"$exists": true},
-        "$expr":{"$anyElementTrue":[{"$map":{"input":{"$ifNull":["$pending_events",[]]},"as":"event","in":{"$or":[
-            {"$ne":[{"$ifNull":["$$event.wake.kind",""]},"watch"]},
-            {"$lte":["$$event.wake.ready_at","$$NOW"]}
+        "$expr":{"$anyElementTrue":[{"$map":{"input":{"$ifNull":["$pending_events",[]]},"as":"event","in":{"$and":[
+            {"$eq":[{"$ifNull":["$$event.guild_input",null]},null]},
+            {"$or":[
+                {"$ne":[{"$ifNull":["$$event.wake.kind",""]},"watch"]},
+                {"$lte":["$$event.wake.ready_at","$$NOW"]}
+            ]}
         ]}}}]},
         "$or": [
             {"role": "subagent"},

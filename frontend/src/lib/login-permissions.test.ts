@@ -135,6 +135,28 @@ describe("device login permission comparisons", () => {
         .exact,
     ).toBe(true);
   });
+  it.each(["github::repo:read", "repo:read"])(
+    "includes read and legacy proxy for a provider-only filter %s",
+    (permission) => {
+      const inventory = loginInventory();
+      const key = { ...inventory.options.keys[0]!, scopes: "proxy:*" };
+      const comparison = compareKey(key, {
+        permissions: [], services: [], service_permissions: [permission],
+      }, inventory);
+      expect(comparison.exact).toBe(true);
+      expect(comparison.matched.filter((e) => e.group === "nyxid").map((e) => e.label))
+        .toEqual(["read", "proxy"]);
+    },
+  );
+  it("counts only access beyond the requested account permissions", () => {
+    const inventory = loginInventory();
+    const key = draftSummary({ name: "Draft", scopes: ["admin", "proxy"] }, inventory, "user");
+    const extras = (permissions: string[]) => compareKey(key, {
+      permissions, services: [], service_permissions: [],
+    }, inventory).extras.map((entry) => entry.label);
+    expect(extras(["admin"])).toEqual(["proxy"]);
+    expect(extras(["write"])).toEqual(["admin", "proxy"]);
+  });
   it("requires every requested scope and service and excludes disabled/missing/expired connections", () => {
     const inventory = loginInventory(),
       key = inventory.options.keys[0]!;
@@ -227,6 +249,18 @@ describe("device login permission comparisons", () => {
     expect(exactConnectionDefaults(requestedRead, inventory, "user")).toEqual(
       [],
     );
+  });
+  it("counts a canonical provider permission once per connection", () => {
+    const inventory = loginInventory();
+    const connection = inventory.connections[0]!;
+    connection.catalog_service_slug = "api-google-drive";
+    connection.granted_scopes = ["email", "https://www.googleapis.com/auth/userinfo.email"];
+    const comparison = compareKey(inventory.options.keys[0]!, {
+      permissions: ["proxy", "read"],
+      services: ["api-google-drive"],
+      service_permissions: [],
+    }, inventory);
+    expect(comparison.extras).toHaveLength(1);
   });
   it("uses catalog slug and canonicalizes Google identity aliases only for Google", () => {
     const inventory = loginInventory();

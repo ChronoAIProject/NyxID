@@ -288,3 +288,41 @@ async fn same_name_with_wrong_keys_or_constraints_is_replaced() {
     }
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn assistant_notice_due_order_uses_the_pending_index() {
+    use crate::{
+        handlers::nyxbot::guest_model_notices::{due_notices, notice_order},
+        services::{assistant_service_execution::COLLECTION, guild::capacity},
+    };
+    let db = crate::test_utils::connect_transaction_test_database("assistant_notice_order").await;
+    super::schema::ensure_assistant_execution_indexes(&db)
+        .await
+        .unwrap();
+    let now = bson::DateTime::now();
+    let expires = bson::DateTime::from_millis(now.timestamp_millis() + 3600000);
+    db.collection::<Document>(COLLECTION).insert_many((0..50).map(|i| {
+        let mut row = doc! {"kind":capacity::KIND, "pending":true, "created_at":now, "expires_at":expires};
+        if i > 0 {
+            row.insert("notice_due_at",now);
+        }
+        row
+    })).await.unwrap();
+    let result = db
+        .run_command(doc! {"explain":{"find":COLLECTION,"filter":due_notices(),
+        "sort":notice_order(),"limit":25},"verbosity":"executionStats"})
+        .await
+        .unwrap();
+    let plan = result
+        .get_document("queryPlanner")
+        .unwrap()
+        .get_document("winningPlan")
+        .unwrap();
+    let stages = serde_json::to_string(plan).unwrap();
+    assert!(
+        stages.contains("assistant_notice_due") && stages.contains("IXSCAN"),
+        "{stages}"
+    );
+    assert!(!stages.contains(r#""stage":"SORT""#), "{stages}");
+    db.drop().await.unwrap();
+}

@@ -28,10 +28,8 @@ describe("Studio breadcrumbs", () => {
       for (const crumb of crumbs) {
         expect(crumb.label).not.toContain("entity-1");
         if (crumb.to) {
-          expect(
-            router.getMatchedRoutes(crumb.to).foundRoute,
-            crumb.to,
-          ).toBeDefined();
+          const [, , foundRoute] = router.getMatchedRoutes(crumb.to);
+          expect(foundRoute, crumb.to).toBeDefined();
         }
       }
     },

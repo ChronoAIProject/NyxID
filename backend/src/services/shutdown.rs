@@ -514,6 +514,19 @@ impl Runtime {
         self.spawn_tracked(Kind::Infrastructure, future)
     }
 
+    /// Same lifecycle as spawn_worker, with a fixed MongoDB counter label.
+    pub(crate) fn spawn_recurring<F>(
+        &self,
+        worker: super::job_health::mongo::DbJob,
+        future: F,
+    ) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn_tracked(Kind::Infrastructure, worker.scope(future))
+    }
+
     /// A completion queue stays available to cancelled producers' cleanup.
     /// Each queued item must own a `completion_work` guard through persistence.
     pub fn spawn_completion_worker<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
@@ -552,7 +565,7 @@ impl Runtime {
                 }
             }
         };
-        let future = Box::pin(future);
+        let future = super::job_health::mongo::inherit(Box::pin(future));
         let task = tokio::spawn(async move {
             let _work = work;
             future.await
@@ -585,7 +598,7 @@ impl Runtime {
         F::Output: Send + 'static,
     {
         let (work, id) = self.insert(&mut self.state(), kind);
-        let future = Box::pin(future);
+        let future = super::job_health::mongo::inherit(Box::pin(future));
         let task = set.spawn(async move {
             let _work = work;
             future.await

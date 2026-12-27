@@ -960,7 +960,10 @@ async fn telegram_group_matched_storage_refusal_is_visible_without_a_message_row
     let bot = channel_bot_service::get_bot(db, &row.channel_bot_id)
         .await
         .unwrap();
-    telegram_webhook(&state, &bot, &update, &receiver).await;
+    assert_eq!(
+        telegram_webhook_status(&state, &bot, &update, &receiver).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert_eq!(
         db.collection::<bson::Document>(messages)
             .count_documents(doc! {})
@@ -998,24 +1001,46 @@ async fn telegram_webhook(
     update: &Value,
     receiver: &MockServer,
 ) {
+    assert_eq!(
+        telegram_webhook_status(state, bot, update, receiver).await,
+        StatusCode::OK
+    );
+}
+
+async fn telegram_webhook_status(
+    state: &AppState,
+    bot: &ChannelBot,
+    update: &Value,
+    receiver: &MockServer,
+) -> StatusCode {
+    use crate::services::channel_inbound_service::{WEBHOOK_TEST, WebhookTest};
+    // Keep mock origins registered through the callback and any notice.
+    let done = std::sync::Arc::new(tokio::sync::Notify::new());
     let _receiver_origin = crate::services::resource_adapter::register_test_origin(&receiver.uri());
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-telegram-bot-api-secret-token",
         "fixture".parse().unwrap(),
     );
-    let response = Box::pin(crate::handlers::channel_webhooks::channel_webhook_with_api(
-        State(state.clone()),
-        Path((bot.platform.clone(), bot.id.clone())),
-        format!("/api/v1/webhooks/channel/{}/{}", bot.platform, bot.id)
-            .parse()
-            .unwrap(),
-        headers,
-        Bytes::from(serde_json::to_vec(update).unwrap()),
-        &receiver.uri(),
-    ))
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = WEBHOOK_TEST
+        .scope(
+            WebhookTest::Drained(done.clone()),
+            Box::pin(crate::handlers::channel_webhooks::channel_webhook_with_api(
+                State(state.clone()),
+                Path((bot.platform.clone(), bot.id.clone())),
+                format!("/api/v1/webhooks/channel/{}/{}", bot.platform, bot.id)
+                    .parse()
+                    .unwrap(),
+                headers,
+                Bytes::from(serde_json::to_vec(update).unwrap()),
+                &receiver.uri(),
+            )),
+        )
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), done.notified())
+        .await
+        .unwrap();
+    response.status()
 }
 
 #[tokio::test]
@@ -1142,25 +1167,22 @@ async fn telegram_group_redelivery_preserves_native_event_and_bot_diagnostics() 
     let update = json!({"update_id":42,"message":{"message_id":9,"chat":{"id":-100200,"type":"supergroup"},
         "from":{"id":7,"is_bot":false},"text":"@helper_bot hello","entities":[{"type":"mention","offset":0,"length":11}]}});
     let messages = db.collection::<bson::Document>(crate::models::channel_message::COLLECTION_NAME);
-    for attempt in 0..2 {
-        telegram_webhook(&state, &bot, &update, &receiver).await;
-        let requests = receiver.received_requests().await.unwrap();
-        assert_eq!(requests.len(), attempt + 1);
-        let payload: Value = requests[attempt].body_json().unwrap();
-        let id = payload["message_id"].as_str().unwrap();
-        let mut body = group_event("@helper_bot hello", "7", "Owner", id, PARTITION, true);
-        body["event_context"]["activity"]["source"]["route_id"] = json!(row.route_id);
-        let response = Box::pin(respond(&state, &credential, &body, id)).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let text = body_text(response).await;
-        if attempt == 0 {
-            assert!(text.contains("Here is your answer"));
-        }
-        let msg = messages.find_one(doc! {"_id":id}).await.unwrap().unwrap();
-        assert_eq!(msg.get_str("platform_message_id").unwrap(), "9");
-        assert_eq!(msg.get_str("callback_status").unwrap(), "delivered");
-        assert_eq!(msg.get_document("nyxbot_admission").is_ok(), attempt == 0);
-    }
+    telegram_webhook(&state, &bot, &update, &receiver).await;
+    let requests = receiver.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let payload: Value = requests[0].body_json().unwrap();
+    let id = payload["message_id"].as_str().unwrap();
+    let mut body = group_event("@helper_bot hello", "7", "Owner", id, PARTITION, true);
+    body["event_context"]["activity"]["source"]["route_id"] = json!(row.route_id);
+    let response = Box::pin(respond(&state, &credential, &body, id)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_text(response).await.contains("Here is your answer"));
+    telegram_webhook(&state, &bot, &update, &receiver).await;
+    assert_eq!(receiver.received_requests().await.unwrap().len(), 1);
+    let msg = messages.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+    assert_eq!(msg.get_str("platform_message_id").unwrap(), "9");
+    assert_eq!(msg.get_str("callback_status").unwrap(), "delivered");
+    assert!(msg.get_document("nyxbot_admission").is_ok());
     assert_eq!(
         messages
             .count_documents(
@@ -1168,7 +1190,7 @@ async fn telegram_group_redelivery_preserves_native_event_and_bot_diagnostics() 
             )
             .await
             .unwrap(),
-        2
+        1
     );
     assert_eq!(
         db.collection::<NyxbotEvent>(EVENTS)
@@ -1182,7 +1204,18 @@ async fn telegram_group_redelivery_preserves_native_event_and_bot_diagnostics() 
     assert!(after.diagnostics.inbound_outcomes.is_empty());
     assert!(after.diagnostics.last_inbound_outcome.is_none());
 
-    // The non-deduplicating store refuses only when its live owner fence is lost.
+    crate::services::channel_bot_health::assert_healthy_handoff(
+        db,
+        &bot,
+        crate::models::channel_message::COLLECTION_NAME,
+    )
+    .await;
+
+    // A fresh update must still reach the live owner fence. A repeat of the
+    // committed update would be a duplicate and leave diagnostics alone.
+    let mut update = update;
+    update["update_id"] = json!(43);
+    update["message"]["message_id"] = json!(10);
     db.collection::<bson::Document>(crate::models::user::COLLECTION_NAME)
         .update_one(
             doc! {"_id":OWNER},
@@ -1210,7 +1243,7 @@ async fn telegram_group_redelivery_preserves_native_event_and_bot_diagnostics() 
             .recommended_action_text
             .contains("owner account")
     );
-    assert_eq!(receiver.received_requests().await.unwrap().len(), 2);
+    assert_eq!(receiver.received_requests().await.unwrap().len(), 1);
     model.abort();
     db.drop().await.unwrap();
 }

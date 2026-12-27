@@ -522,6 +522,58 @@ pub fn parse_selection_json(
     parse_selection_value(value)
 }
 
+/// Review a proposed first grant before a specialist or grant exists. The
+/// caller resolves the exact grant from the owner's authorization catalog.
+pub(crate) async fn preview_addition(
+    db: &Database,
+    service: &str,
+    platform: bool,
+    ids: &[String],
+) -> AppResult<String> {
+    let scope = compile_addition(db, service, platform, ids, vec![], false).await?;
+    Ok(contract_digest(Some(&scope)))
+}
+
+pub(super) async fn compile_addition(
+    db: &Database,
+    service: &str,
+    platform: bool,
+    ids: &[String],
+    rules: Vec<ProxyOperationRule>,
+    read_only: bool,
+) -> AppResult<AgentOperationScope> {
+    let granted = [service.to_owned()];
+    let holder = Holder {
+        service_ids: if platform { &[] } else { &granted },
+        platform_service_ids: if platform { &granted } else { &[] },
+        revision: 0,
+    };
+    let selection = OperationSelection {
+        expected_revision: 0,
+        all_operations: false,
+        endpoint_ids: ids.to_vec(),
+        rules,
+        contract_digest: None,
+        inputs: Default::default(),
+    };
+    let mut session = db.client().start_session().await?;
+    let choice = if read_only {
+        EndpointChoice::ReadOnly(None)
+    } else {
+        EndpointChoice::Explicit
+    };
+    Box::pin(compile_for(
+        db,
+        &holder,
+        service,
+        &selection,
+        choice,
+        &mut session,
+    ))
+    .await?
+    .ok_or_else(|| AppError::ValidationError("Choose specific operations".into()))
+}
+
 async fn compile_for(
     db: &Database,
     holder: &Holder<'_>,
@@ -616,17 +668,8 @@ async fn compile_for(
                 "selection.endpoint_ids[{index}] has an unsupported method or path contract."
             ))
         };
-        let rule = proxy_authorization::rule_from_endpoint(
-            &endpoint.method,
-            &endpoint.path,
-            endpoint.parameters.as_ref(),
-        )
-        .map_err(invalid_contract)?;
-        let policy =
-            proxy_authorization::normalize_policy(ProxyOperationPolicy { rules: vec![rule] })
-                .map_err(invalid_contract)?;
+        let rule = endpoint_rule(endpoint).map_err(invalid_contract)?;
         let metadata = mcp_service::stored_endpoint_metadata(endpoint, catalog_slug.as_deref());
-        let rule = policy.rules[0].clone();
         let inputs = match input.inputs.get(id) {
             Some(inputs) if !inputs.is_empty() => {
                 inputs
@@ -704,6 +747,19 @@ fn published_effect_class(
     Some(service_action_class(effects.reads, effects.destructive))
 }
 
+/// The rule that limits a key to one stored operation. Some published paths,
+/// such as `/{Sid}.json`, have no such rule.
+fn endpoint_rule(endpoint: &ServiceEndpoint) -> AppResult<ProxyOperationRule> {
+    let rule = proxy_authorization::rule_from_endpoint(
+        &endpoint.method,
+        &endpoint.path,
+        endpoint.parameters.as_ref(),
+    )?;
+    let mut policy =
+        proxy_authorization::normalize_policy(ProxyOperationPolicy { rules: vec![rule] })?;
+    Ok(policy.rules.remove(0))
+}
+
 fn read_only_selection(
     input: &OperationSelection,
     previous: Option<&AgentOperationScope>,
@@ -712,7 +768,9 @@ fn read_only_selection(
 ) -> AppResult<OperationSelection> {
     let mut selected = input.clone();
     for endpoint in endpoints {
-        if published_effect_class(endpoint, catalog_slug) != Some(OwnerActionClass::Read) {
+        if published_effect_class(endpoint, catalog_slug) != Some(OwnerActionClass::Read)
+            || endpoint_rule(endpoint).is_err()
+        {
             continue;
         }
         if let Some(scope) = previous {
@@ -939,7 +997,7 @@ async fn options_for(
     // execution catalog here would fetch remote specs and hide offline grants.
     let mut instances: Vec<UserService> = db
         .collection::<UserService>(SERVICES)
-        .find(doc! {"_id":{"$in":&agent.grants.service_ids}})
+        .find(doc! {"_id":{"$in":&agent.grants.service_ids},"deleted_at":null})
         .await?
         .try_collect()
         .await?;
@@ -947,11 +1005,11 @@ async fn options_for(
         let acl = super::org_agent_service::access(db, owner, &agent.user_id).await?;
         instances
             .retain(|row| row.user_id == agent.user_id && (!row.admin_only || acl.can_write()));
-        agent
-            .grants
-            .service_ids
-            .retain(|id| instances.iter().any(|row| &row.id == id));
     }
+    agent
+        .grants
+        .service_ids
+        .retain(|id| instances.iter().any(|row| &row.id == id));
     let service_ids = agent.grants.service_ids.clone();
     let platform_ids = agent.grants.platform_service_ids.clone();
     let mut options = Box::pin(build_options(
@@ -1506,6 +1564,25 @@ pub fn check_guest_approval(
             "Guest calls cannot request or use owner approvals".into(),
         ));
     }
+    Ok(())
+}
+
+/// Install a reviewed restriction before a specialist or any of its keys is visible.
+pub(crate) async fn initial_selection(
+    db: &Database,
+    agent: &mut AssistantAgent,
+    service: &str,
+    input: &OperationSelection,
+    session: &mut ClientSession,
+) -> AppResult<()> {
+    require_configuration_enabled(db, &agent.user_id).await?;
+    let scope = Box::pin(compile(db, agent, service, input.into(), session)).await?;
+    ensure_reviewed(input, scope.as_ref())?;
+    let scope = scope.ok_or_else(|| AppError::Conflict("Missing operation selection".into()))?;
+    agent
+        .operation_scope_revisions
+        .insert(service.into(), scope.revision);
+    agent.operation_scopes.insert(service.into(), scope);
     Ok(())
 }
 

@@ -1,9 +1,10 @@
-//! HTTP/native adapters for agent guidance. All Ornn egress uses the normal proxy.
+//! HTTP/native adapters for agent guidance. Person-bound Ornn egress uses the normal proxy.
 use crate::{
     AppState,
     errors::{AppError, AppResult, skill_read::SkillReadReason},
     mw::auth::AuthUser,
     services::{
+        agent_skill_preload as preload,
         agent_skill_service::{
             self as skills, OrnnCode, OrnnLocalRefusal, OrnnOutcome, OrnnReader,
         },
@@ -245,8 +246,7 @@ pub(crate) struct OrnnIdentityRead;
 pub(crate) struct OrnnOrgRead;
 #[derive(Clone, Copy)]
 pub(crate) struct OrnnSkillPublication;
-/// Drafting's pre-review format check. Never worth an owner approval prompt:
-/// where policy would ask, the check is skipped (publication validates later).
+/// Optional card metadata and format checks must not leave a service approval behind.
 #[derive(Clone, Copy)]
 pub(crate) struct OrnnSkillPreflight;
 #[derive(Clone)]
@@ -264,6 +264,24 @@ pub(crate) struct Reader<'a> {
 pub(crate) struct OwnerReader {
     state: AppState,
     person: String,
+}
+
+pub(crate) fn transfer_pins<'a>(
+    state: &'a AppState,
+    agent: &'a crate::models::assistant_agent::AssistantAgent,
+    person: &'a str,
+) -> futures::future::BoxFuture<'a, Vec<crate::services::ownership_transfer_service::specialist::Pin>>
+{
+    Box::pin(async move {
+        let owner = OwnerReader::new(state, person);
+        let reader = owner.reader();
+        let scoped = AgentOwnerReader {
+            bound_downloads: false,
+            reader: &reader,
+            agent,
+        };
+        crate::services::ownership_transfer_service::specialist::pins(agent, Some(&scoped)).await
+    })
 }
 
 impl OwnerReader {
@@ -301,6 +319,7 @@ impl OrnnReader for OwnerReader {
 
 #[derive(Clone)]
 enum PublicationRequest {
+    CardLabel,
     ReviewedVersion,
     Upload(skills::PublicationDispatch),
 }
@@ -321,6 +340,27 @@ struct OrnnFetch<'a> {
         crate::models::assistant_agent::AssistantAgent,
     )>,
 }
+
+/// Optional labels keep the calling thread's key, scopes and approval policy.
+struct CardReader<'a>(&'a Reader<'a>);
+
+#[async_trait::async_trait]
+impl skills::OrnnReader for CardReader<'_> {
+    async fn get(&self, path: &str) -> AppResult<Vec<u8>> {
+        self.0
+            .classified_request(
+                http::Method::GET,
+                path,
+                Vec::new(),
+                None,
+                None,
+                Some(PublicationRequest::CardLabel),
+            )
+            .await
+            .into_app_result()
+    }
+}
+
 #[async_trait::async_trait]
 impl skills::OrnnReader for Reader<'_> {
     async fn get(&self, path: &str) -> AppResult<Vec<u8>> {
@@ -806,6 +846,9 @@ async fn fetch_ornn_classified(request: OrnnFetch<'_>) -> OrnnOutcome {
                 .insert(crate::services::assistant_service_execution::ACK_HEADER, id);
         }
         request.extensions_mut().insert(download.binding);
+    }
+    if matches!(publication_request, Some(PublicationRequest::CardLabel)) {
+        request.extensions_mut().insert(OrnnSkillPreflight);
     }
     if publication {
         request.extensions_mut().insert(OrnnSkillPublication);
@@ -1739,6 +1782,8 @@ pub async fn instructions(
 
 #[derive(Debug, Serialize)]
 pub struct ImproveResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preload_drops: Option<Value>,
     pub proposal_id: String,
     pub acknowledgement_id: String,
 }
@@ -1779,6 +1824,7 @@ pub async fn improve(
     Ok((
         axum::http::StatusCode::CREATED,
         Json(ImproveResponse {
+            preload_drops: result.get("preload_drops").cloned(),
             proposal_id: text("proposal_id"),
             acknowledgement_id: text("acknowledgement_id"),
         }),
@@ -1831,6 +1877,43 @@ pub(crate) async fn dispatch(
         return Err(AppError::Forbidden(
             "Only owner turns may access attached skills".into(),
         ));
+    }
+    if let Some(work) = chat.org_agent_access.as_ref().and_then(|a| a.workspace()) {
+        let unavailable = || AppError::SkillRead(SkillReadReason::SkillNotBound);
+        if name != "skill_read"
+            || chat.agent_id != work.agent.id
+            || chat.user_id != work.agent.user_id
+            || !work.payer.bound(
+                &chat.conversation_id,
+                chat.turn_id.as_deref().ok_or_else(unavailable)?,
+                &chat.api_key_id,
+            )
+            || args.get("acknowledgement_id").is_some()
+        {
+            return Err(unavailable());
+        }
+        let outline = match args.get("section") {
+            None => false,
+            Some(section)
+                if section == "outline"
+                    && crate::services::skill_outline::enabled(&state.db, &chat.user_id)
+                        .await? =>
+            {
+                true
+            }
+            _ => return Err(unavailable()),
+        };
+        let reader = Box::pin(crate::services::guild::organization::skills::reader(
+            &state.db,
+            work,
+            arg(args, "skill"),
+        ))
+        .await?;
+        let value = Box::pin(read_attached(&reader, &work.agent, args, outline)).await?;
+        work.payer
+            .validate(&state.db, &chat.user_id, &chat.user_id)
+            .await?;
+        return Ok((value, false));
     }
     if matches!(
         name,
@@ -2126,21 +2209,21 @@ pub(crate) async fn dispatch(
                             Some(pin) => !pin.disabled,
                             None => status.as_ref().is_some_and(|status| status.effective),
                         };
-                    let value = json!({
+                    let mut value = json!({
                         "agent_id": agent.id, "revision": agent.skills_revision,
                         "skill_id": id, "complete": true, "pin": pin,
                         "provenance": provenance, "system_status": status,
                         "effective": effective,
                     });
+                    preload::add_readback(&mut value, &agent, Some(&id));
                     if skills::wire_len(&value) > skills::PAGE_BUDGET {
                         return Err(AppError::ValidationError("This pin cannot fit the targeted readback budget; saved-state verification is incomplete.".into()));
                     }
                     return Ok((value, false));
                 }
-                return Ok((
-                    json!(system::response(db, &chat.user_id, agent).await?),
-                    false,
-                ));
+                let mut value = json!(system::response(db, &chat.user_id, agent.clone()).await?);
+                preload::add_readback(&mut value, &agent, None);
+                return Ok((value, false));
             }
             if name == "set_agent_skills" && target != agent.id {
                 return Err(AppError::ValidationError(
@@ -2176,14 +2259,13 @@ pub(crate) async fn dispatch(
                 if let Some(result) = acks::allowed_skill_request(db, chat, args).await? {
                     return Ok((result, false));
                 }
-                let summary = format!(
-                    "Skill {} version {} for agent {}. Exact pins are resolved and previewed before attaching under the governing permission mode.",
+                let label = Box::pin(skills::review_label(
+                    &CardReader(&reader),
                     arg(args, "skill"),
-                    args["version"]
-                        .as_str()
-                        .unwrap_or("to be selected by the owner"),
-                    agent.id
-                );
+                    args["version"].as_str(),
+                ))
+                .await;
+                let summary = format!("Skill for {}:\n{label}", skills::line(&agent.name, 128));
                 let (card, created) = Box::pin(acks::request_tracked(
                     db,
                     chat,
@@ -2212,9 +2294,14 @@ pub(crate) async fn dispatch(
                 crate::services::org_agent_service::require_maintain(db, &chat.user_id, &agent)
                     .await?;
             }
-            let selection: skills::Selection = serde_json::from_value(args["selection"].clone())
-                .map_err(|_| AppError::ValidationError("Invalid skill selection".into()))?;
-            skills::validate(&selection)?;
+            let (selection, choices) = if name == "set_agent_skills" {
+                preload::Choices::parse(args["selection"].clone())?
+            } else {
+                let selection = serde_json::from_value(args["selection"].clone())
+                    .map_err(|_| AppError::ValidationError("Invalid skill selection".into()))?;
+                skills::validate(&selection)?;
+                (selection, preload::Choices::default())
+            };
             if name == "request_agent_skills"
                 && let Some(result) =
                     acks::allowed_skill_request(db, chat, &args["selection"]).await?
@@ -2226,22 +2313,13 @@ pub(crate) async fn dispatch(
                     "Skills changed; reload the current revision".into(),
                 ));
             }
-            let summary = format!(
-                "Skills for {} at revision {}: {}",
-                agent.name,
-                selection.expected_revision,
-                selection
-                    .skills
-                    .iter()
-                    .map(|s| format!(
-                        "{} @ {}{}",
-                        s.skill_id,
-                        s.version,
-                        if s.disabled { " (disabled)" } else { "" }
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+            let summary = if name == "set_agent_skills" && args["acknowledgement_id"].is_string() {
+                // The consumed card already has its review. Revalidate the
+                // actual pins at attachment as usual.
+                String::new()
+            } else {
+                Box::pin(choices.summary(&CardReader(&reader), &agent, &selection)).await
+            };
             if name == "request_agent_skills" {
                 let (card, created) = Box::pin(acks::request_tracked(
                     db,
@@ -2268,7 +2346,7 @@ pub(crate) async fn dispatch(
                 return Ok((acks::refusal(&card), true));
             }
             match Box::pin(skills::set_for_chat(
-                db, &reader, chat, &agent, &selection, args, &summary,
+                db, &reader, chat, &agent, &selection, &choices, args, &summary,
             ))
             .await?
             {
@@ -2425,6 +2503,7 @@ mod tests {
         guest: bool,
     ) -> ChatAuthority {
         ChatAuthority {
+            guild: None,
             key_version: 0,
             turn_usage: None,
             voice_parent_conversation_id: None,
@@ -2744,6 +2823,30 @@ mod tests {
             .unwrap();
         assert!(skills::search(&reader, "human", 1).await.is_ok());
         let before = upstream.received_requests().await.unwrap().len();
+        let id = "128393f3-d528-4ce2-b197-f1b13cb8fd5b";
+        let labels = Reader {
+            state: &f.state,
+            person: &f.owner,
+            thread_key: Some(&f.chat.api_key_id),
+            scopes: None,
+            chat: None,
+        };
+        assert_eq!(
+            skills::review_label(&CardReader(&labels), id, Some("1.0")).await,
+            format!("{id} @ 1.0")
+        );
+        assert_eq!(upstream.received_requests().await.unwrap().len(), before);
+        assert_eq!(
+            f.state
+                .db
+                .collection::<mongodb::bson::Document>(
+                    crate::models::approval_request::COLLECTION_NAME
+                )
+                .count_documents(mongodb::bson::doc! {"user_id":&f.owner,"status":"pending"})
+                .await
+                .unwrap(),
+            0
+        );
         let state = f.state.clone();
         let owner = f.owner.clone();
         let key = f.chat.api_key_id.clone();

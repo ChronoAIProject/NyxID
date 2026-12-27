@@ -1,7 +1,7 @@
 //! Recorded, paired fixed-load evidence. A new declaration or measurement
 //! supersedes the previous result in the same revision as its immutable entry.
 use super::*;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use serde::Deserialize;
 use std::sync::OnceLock;
 
@@ -92,9 +92,9 @@ pub(super) async fn executable() -> AppResult<&'static str> {
         let mut file = std::fs::File::open("/proc/self/exe")?;
         #[cfg(not(target_os = "linux"))]
         let mut file = std::fs::File::open(std::env::current_exe()?)?;
-        let mut hash = Sha256::new();
+        let mut hash = digest_io::IoWrapper(Sha256::new());
         std::io::copy(&mut file, &mut hash)?;
-        Ok(hex::encode(hash.finalize()))
+        Ok(hex::encode(hash.0.finalize()))
     })
     .await
     .map_err(|_| corrupt())?
@@ -223,7 +223,7 @@ fn paired_equivalence(sample: &[[f64; 3]]) -> bool {
     for _ in 0..10_000 {
         let mut sum = [0.; 3];
         for _ in sample {
-            let row = sample[rng.gen_range(0..sample.len())];
+            let row = sample[rng.random_range(0..sample.len())];
             for i in 0..3 {
                 sum[i] += row[i];
             }

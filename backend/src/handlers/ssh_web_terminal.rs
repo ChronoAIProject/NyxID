@@ -594,8 +594,8 @@ async fn handle_node_web_terminal(
 
     // Telemetry: ssh.tunnel_opened with mode="terminal" for the web
     // terminal path (`/ssh/{id}/terminal`).
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         &user_id,
         api_key_id.as_deref(),
         &tele,
@@ -767,7 +767,7 @@ pub(crate) async fn generate_ephemeral_credentials(
     principal: &str,
     permit_pty: bool,
 ) -> AppResult<EphemeralSshCredentials> {
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = ssh_key::rand_core::OsRng;
     let ephemeral_key = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519)
         .map_err(|e| AppError::Internal(format!("Failed to generate ephemeral key: {e}")))?;
 

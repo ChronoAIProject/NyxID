@@ -326,7 +326,7 @@ pub async fn redeem_onboard(
         return Err(error);
     }
 
-    let refresh_token = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+    let refresh_token = Zeroizing::new(crate::crypto::token::generate_random_token());
     let refresh_token_hash = hash_token(refresh_token.as_str());
     if let Err(error) = collection
         .update_one(
@@ -471,7 +471,7 @@ fn generate_bootstrap_token() -> String {
     format!(
         "{}{}",
         DEVICE_ONBOARD_TOKEN_PREFIX,
-        hex::encode(rand::random::<[u8; 32]>())
+        crate::crypto::token::generate_random_token()
     )
 }
 

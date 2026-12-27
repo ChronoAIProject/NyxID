@@ -36,6 +36,20 @@ const run = {
   thread_id: null,
   duration_ms: null,
 };
+test("run detail requests one exact record and rejects a different one", async () => {
+  const paths: string[] = [];
+  const api = createAutomationsApi(async (path, options) => {
+    paths.push(path);
+    assert.equal(options?.method, "GET");
+    return run;
+  });
+  assert.equal((await api.runDetail(otherId, id)).id, id);
+  assert.deepEqual(paths, [`/triggers/${otherId}/runs/${id}`]);
+  await assert.rejects(api.runDetail(otherId, otherId), /different run/);
+  await assert.rejects(api.runDetail(otherId, "../other"));
+  assert.equal(paths.length, 2);
+});
+
 test("parsers reject unknown status, deliveries, malformed timestamps and unbounded references", () => {
   assert.equal(automationSchema.safeParse(trigger).success, true);
   for (const change of [

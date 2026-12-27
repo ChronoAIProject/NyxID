@@ -639,6 +639,20 @@ impl LocalCommit {
         .await;
         super::super::api_key_mutation_service::transaction_result(admission)?;
         if self.name == "user_services" {
+            if matches!(self.mutation, Mutation::Delete { .. }) && !before.is_empty() {
+                let ids: Vec<_> = before
+                    .iter()
+                    .filter_map(|row| row.get_str("_id").ok().map(str::to_owned))
+                    .collect();
+                super::super::api_key_mutation_service::transaction_result(
+                    Box::pin(
+                        super::super::assistant_team_service::remove_deleted_connections(
+                            &self.db, session, &ids, None,
+                        ),
+                    )
+                    .await,
+                )?;
+            }
             // Snapshot isolation alone cannot see a reference inserted concurrently
             // with a backing-resource edit. Writing its fence makes those commits
             // conflict and retry with a snapshot that includes the new reference.

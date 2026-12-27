@@ -397,15 +397,15 @@ pub(crate) async fn prepare_guest_model(
     } else {
         None
     };
-    let profile = profile.unwrap_or_else(|| agent.model.clone());
+    let profile = engine::thread_model(profile.as_deref(), &agent.model);
     crate::services::assistant_guest_model_setup::backoff::reset(
         &state.db,
         owner,
         &agent.id,
-        Some(&profile),
+        Some(profile),
     )
     .await?;
-    crate::services::assistant_guest_model_setup::kick(state, owner, &agent.id, &profile, false)
+    crate::services::assistant_guest_model_setup::kick(state, owner, &agent.id, profile, false)
         .await?;
     Ok(())
 }

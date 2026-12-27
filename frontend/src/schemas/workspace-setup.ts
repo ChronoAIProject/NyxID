@@ -1,0 +1,106 @@
+import { z } from "zod";
+import { nyxAgentAccessModeSchema as mode } from "./assistant-nyxagent";
+
+export const assignment = z.enum(["owner", "department", "workspace"]);
+export type Assignment = z.infer<typeof assignment>;
+const id = z.string().min(1);
+const named = z.object({ id, name: z.string() });
+const kind = z.enum(["nyxbot", "specialist", "new_specialist", "connected", "cma"]);
+const ref = z.string().regex(/^[A-Za-z0-9_-]{1,40}$/);
+const version = z.number().int().positive();
+
+// Only the closed editable plan goes back to the server. Never round-trip
+// resolved names, permissions, readiness, or other authority snapshots.
+const agent = z.strictObject({
+  ref, kind, job: id, id: id.optional(), name: id.optional(),
+  mode: mode.optional(), model: id.optional(), access: assignment.optional(),
+  services: z.array(z.strictObject({ id, endpoint_ids: z.array(id).min(1).optional() })).default([]),
+  skill_ids: z.array(id).default([]), machine_ids: z.array(id).default([]),
+});
+const plan = z.strictObject({
+  name: id, key_prefix: id, organization_id: id.nullish(), goal: id, coordinator: ref,
+  agents: z.array(agent).min(1).max(32),
+  departments: z.array(z.strictObject({ name: id, lead: ref, agents: z.array(ref) })).max(12),
+});
+
+const resources = z.object({
+  services: z.array(named.extend({
+    operations: z.array(named.extend({ method: z.string(), path: z.string() })),
+    all_operations: z.boolean().optional(), model: id.optional(),
+  })),
+  skills: z.array(named.extend({ version: z.string(), disabled: z.boolean() })),
+  machines: z.array(named.extend({
+    online: z.boolean(), mode: id.optional(), capabilities: z.record(id, z.boolean()).optional(),
+  })),
+});
+const access = resources.extend({
+  account_read: z.boolean().optional(), all_services: z.boolean().optional(),
+  all_nodes: z.boolean().optional(), mode: mode.optional(), model: z.string().optional(),
+});
+const tools = z.enum(["off","read","read_and_create"]);
+const availability = z.object({
+  note: z.string().optional(), ready: z.boolean(), reason: z.string().nullish(), mode: mode.nullish(), model: z.string().nullish(),
+});
+const organization = z.object({ id, unavailable_skills: z.array(z.string()).optional(), can_publish: z.boolean(), version: id, restricted_chat: z.boolean() }).optional();
+export const inventory = resources.extend({
+  agents: z.array(named.extend({
+    ...availability.shape, organization, kind: z.enum(["nyxbot", "specialist", "connected", "cma"]), existing: access.optional(),
+  })),
+  cma_available: z.boolean().optional(), cma_incomplete: z.boolean().optional(),
+  organizations: z.array(named), models: z.array(named),
+});
+const resolved = availability.extend({
+  ref, kind, organization, name: id, job: id, id: id.nullable(), existing: access, added: access,
+  cma_preset: z.enum(["guarded","autonomous"]).nullable().optional(),
+  assigners: z.array(ref), payer: id, access: assignment.optional(),
+  sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean(), tools: tools.optional() }).optional(),
+});
+const progress = z.object({
+  suggested_prefix: z.string().regex(/^[A-Z][A-Z0-9]{1,9}$/).optional(),
+  status: z.enum(["running","paused","complete","stopped"]), start_goal: z.boolean(),
+  workspace_id: z.string().regex(/^wsp_[0-7][0-9a-hjkmnp-tv-z]{25}$/).nullable(),
+  steps: z.array(z.object({
+    computer_agent: z.string().regex(/^agt_[0-7][0-9a-hjkmnp-tv-z]{25}$/).optional(),
+    kind: z.enum(["workspace","connection","agent","consent","share","runtime","connect_runtime","register","bind","cma_permission","cma_registration","department","coordinator","limits","goal"]),
+    index: z.number().int().min(0).max(31).nullable(), status: z.enum(["done","running","pending","blocked"]),
+    reason: z.enum(["unknown","limit","changed","access","conflict","prefix_taken","publishing","unavailable","cma_waiting","cma_paused"]).or(z.templateLiteral(["limit_", z.string()])).nullish(),
+  })).max(128),
+});
+const reference = z.object({
+  creating: z.boolean().optional(), progress: progress.optional(),
+  proposal_id: z.uuid(), conversation_id: id, turn_id: id, version, digest: id,
+  status: z.enum(["draft", "approved"]), expires_at: z.iso.datetime({ offset: true }),
+});
+const sharing = z.object({
+  reconnect: z.boolean().optional(),
+  unavailable_skills: z.array(z.string()).optional(),
+  organization_id: id.optional(), policy_version: id.optional(), restricted_chat: z.boolean().optional(),
+  tools: tools.optional(), mode: mode.optional(),
+  id: z.uuid(), agent_id: z.uuid(), agent_name: id, workspace_id: id.nullable(), description: z.string().nullable(),
+  show_skills: z.boolean().optional(), show_model: z.boolean().optional(), access: assignment.optional(),
+  generation: z.number().int().nonnegative(), expires_at: z.iso.datetime({ offset: true }),
+});
+export type Sharing = z.infer<typeof sharing>;
+export const proposalList = z.object({ proposals: z.array(reference), sharing: sharing.optional(), cma_button: z.string().max(64).optional(), computer_button: z.string().max(64).optional(), leave_button: z.string().max(64).optional() });
+export const proposal = reference.extend({
+  can_choose_department: z.boolean().optional(), can_choose_access: z.boolean().optional(), needs_review: z.boolean().optional(), changed_agents: z.array(ref).optional(),
+  refresh_required: z.boolean().optional(), create_ready: z.boolean().optional(), daily_starts: z.number().int().positive().optional(),
+  current_version: version, plan, agents: z.array(resolved), changes: z.array(plan.keyof()),
+  audience: named, payer: id, confirmed_agents: z.array(ref), can_approve: z.boolean(),
+}).refine(card => {
+  const refs = new Set(card.agents.map(a => a.ref));
+  return card.version <= card.current_version && refs.size === card.agents.length &&
+    refs.size === card.plan.agents.length && refs.has(card.plan.coordinator) &&
+    card.plan.departments.every(d => refs.has(d.lead) && d.agents.every(r => refs.has(r))) &&
+    card.plan.agents.every(a => card.agents.some(row => row.ref === a.ref && row.kind === a.kind &&
+      row.id === (a.id ?? null) && row.job === a.job &&
+      (row.organization ? row.kind === "specialist" && row.payer === row.organization.id && row.payer === card.plan.organization_id &&
+        row.payer === card.audience.id && row.access === (a.access ?? "workspace") : row.access === a.access) && row.assigners.every(r => refs.has(r))));
+});
+
+export type Plan = z.infer<typeof plan>;
+export type PlanAgent = z.infer<typeof agent>;
+export type ResolvedAgent = z.infer<typeof resolved>;
+export type Inventory = z.infer<typeof inventory>;
+export type Proposal = z.infer<typeof proposal>;
+export type Reference = z.infer<typeof reference>;

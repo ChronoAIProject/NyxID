@@ -1,0 +1,1874 @@
+//! The pinned client's high-level methods collect the entire reply (including errors).
+//! Use its operation table, IDs, input types and pages with a streaming size limit.
+use std::time::Duration;
+
+use guild_client::contract::{
+    ask::{Answer, AnswerAsk, AskBody, AskState, Choice, Verdict},
+    common::{Actor, Assignee, Fence, Leader, Page, Party, Revision, Timestamp},
+    ids::{
+        AgentId, AskId, CommentId, DepartmentId, GuidanceId, MemberId, RunId, RuntimeId,
+        WorkItemId, WorkspaceId,
+    },
+    lifecycle::Status,
+    operation::{EventOrder, Method, OPERATIONS, Repeat},
+    org::{
+        CreateDepartment, CreateWorkspace, FindWorkspaces, Lifecycle, OrganizationAccess, Owner,
+        Role, Routing, UpdateDepartment, UpdateWorkspace,
+    },
+    runtime::{AgentAccess, AgentOwner, AgentState, DeliveryState, MayStart, Scope, StartFor},
+    work::{Assign, Close, CloseAs, CreateComment, CreateWorkItem, Hold, Resume, RunState},
+};
+use reqwest::{RequestBuilder, StatusCode, header};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use super::{AppState, Person, Uuid};
+use crate::errors::AppError;
+
+mod activity;
+pub(crate) mod cma;
+mod computer;
+mod connection;
+pub(crate) mod delegated;
+mod invitations;
+mod leadership;
+mod leave;
+mod map;
+pub(super) mod provision;
+pub(crate) mod recurring;
+mod switches;
+
+const PAGE_SIZE: usize = 30;
+const MAX_REPLY: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Error {
+    Reason(StatusCode, &'static str),
+    RetryAfter(StatusCode, &'static str, Duration),
+    Invalid,
+    Plan { path: String, reason: &'static str },
+    Refused,
+    Missing,
+    Conflict,
+    Changed,
+    Busy,
+    Unavailable,
+}
+
+impl From<AppError> for Error {
+    fn from(error: AppError) -> Self {
+        match error {
+            AppError::Forbidden(_) => Self::Refused,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl Error {
+    // The remote detail is developer text. Only public problem codes may reach the UI.
+    fn problem(status: StatusCode, bytes: &[u8]) -> Self {
+        #[derive(Deserialize)]
+        struct Problem {
+            code: String,
+            limit: Option<guild_client::contract::ask::StopReason>,
+            #[serde(default)]
+            current: Value,
+            #[serde(default)]
+            errors: Vec<guild_client::contract::error::FieldError>,
+            conflict: Option<guild_client::contract::error::Conflict>,
+        }
+        let fallback = Self::status(status);
+        let Ok(problem) = parse::<Problem>(bytes) else {
+            return fallback;
+        };
+        let reason = match (status.as_u16(), problem.code.as_str()) {
+            (400 | 422, _) if problem.errors.iter().any(|e| e.field == "/source/cron") => {
+                "schedule_cron"
+            }
+            (400 | 422, _)
+                if problem
+                    .errors
+                    .iter()
+                    .any(|e| e.field == "/source/time_zone") =>
+            {
+                "schedule_zone"
+            }
+            (409, "already_answered") => "already_answered",
+            (409, "open_children") => "open_children",
+            (409, "invalid_state")
+                if crate::services::guild::stopped(
+                    problem.conflict.as_ref(),
+                    Some(&problem.current),
+                ) =>
+            {
+                "workspace_stopped"
+            }
+            (409, "invalid_state") => "invalid_state",
+            (409, "idempotency_conflict") => "idempotency_conflict",
+            (409, "idempotency_in_flight") => "idempotency_in_flight",
+            (409, "already_exists") => "already_exists",
+            (403, "person_required") => "person_required",
+            (403 | 409, "not_independent") => "not_independent",
+            (429, "rate_limited") if problem.limit.is_some() => {
+                crate::services::guild::refusals::code(problem.limit)
+            }
+            (409 | 429, "limit_reached") => crate::services::guild::refusals::code(problem.limit),
+            _ => return fallback,
+        };
+        Self::Reason(status, reason)
+    }
+
+    pub(super) fn status(status: StatusCode) -> Self {
+        match status.as_u16() {
+            400 | 422 => Self::Invalid,
+            // A rejected downstream token is not a denial of the browser session.
+            401 => Self::Unavailable,
+            403 => Self::Refused,
+            404 => Self::Missing,
+            409 => Self::Conflict,
+            412 => Self::Changed,
+            429 => Self::Busy,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum View {
+    Computer,
+    Recurring,
+    Leave,
+    Activity,
+    Usage,
+    PeriodUse,
+    Mine,
+    Workspace,
+    Identity,
+    Agents,
+    Departments,
+    Connections,
+    Members,
+    Work,
+    Team,
+    WorkTree,
+    Waits,
+    Item,
+    Parts,
+    Runs,
+    Comments,
+    Messages,
+    Questions,
+    Invitations,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Read {
+    proposal: Option<String>,
+    view: View,
+    may_start_for: Option<StartFor>,
+    workspace: Option<WorkspaceId>,
+    item: Option<WorkItemId>,
+    cursor: Option<String>,
+    agent: Option<AgentId>,
+    root: Option<WorkItemId>,
+    kind: Option<activity::Kind>,
+    by: Option<guild_client::contract::usage::UsageBy>,
+    from: Option<guild_client::contract::usage::Date>,
+    to: Option<guild_client::contract::usage::Date>,
+    department: Option<DepartmentId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Change {
+    workspace: Option<WorkspaceId>,
+    key: Uuid,
+    action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    AddComputer {
+        name: Option<String>,
+        heca_key: Option<Uuid>,
+        proposal: Option<String>,
+    },
+    Recurring {
+        command: Option<Box<recurring::Command>>,
+        proposal: Option<String>,
+        review: Option<String>,
+    },
+    Leave {
+        proposal: Option<String>,
+        review: String,
+        new_owner: Option<MemberId>,
+    },
+    SwitchAgent {
+        agent: AgentId,
+        revision: Revision,
+        enabled: bool,
+    },
+    NewWorkspace {
+        name: String,
+        key_prefix: String,
+        organization: Option<Uuid>,
+        access: Option<Access>,
+    },
+    GrantCreation {
+        agent: AgentId,
+        department: Option<DepartmentId>,
+        grant: String,
+    },
+    Settings {
+        coordinator: Option<CoordinatorChange>,
+        name: String,
+        revision: Revision,
+        access: Option<Access>,
+    },
+    CreateDepartment {
+        grant: Option<String>,
+        fields: DepartmentFields,
+    },
+    EditDepartment {
+        grant: Option<String>,
+        department: DepartmentId,
+        revision: Revision,
+        fields: DepartmentFields,
+    },
+    ArchiveDepartment {
+        department: DepartmentId,
+        revision: Revision,
+    },
+    Create {
+        title: String,
+        goal: String,
+        assignee: Option<Assignment>,
+    },
+    Comment {
+        item: WorkItemId,
+        text: String,
+    },
+    Answer {
+        ask: AskId,
+        text: String,
+    },
+    Review {
+        ask: AskId,
+        approve: bool,
+        feedback: String,
+    },
+    Assign {
+        item: WorkItemId,
+        assignee: Assignment,
+    },
+    Start {
+        item: WorkItemId,
+    },
+    Route {
+        ask: AskId,
+        assignee: AgentId,
+    },
+    Decide {
+        ask: AskId,
+        choice: Choice,
+        assignee: Option<Assignment>,
+    },
+    ConnectNyxid {},
+    CreateInvitation {
+        role: Role,
+    },
+    RevokeInvitation {
+        invitation: invitations::Id,
+    },
+    PreviewInvitation {
+        invitation: invitations::Id,
+        token: zeroize::Zeroizing<String>,
+    },
+    AcceptInvitation {
+        invitation: invitations::Id,
+        token: zeroize::Zeroizing<String>,
+    },
+    Resume {
+        item: WorkItemId,
+        run: RunId,
+    },
+    Cancel {
+        item: WorkItemId,
+        reason: String,
+    },
+}
+
+// Keep the original string form. Contract IDs have disjoint, validated prefixes.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Assignment {
+    Agent(AgentId),
+    Department(DepartmentId),
+}
+
+impl From<Assignment> for Assignee {
+    fn from(value: Assignment) -> Self {
+        match value {
+            Assignment::Agent(id) => Self::Agent(id),
+            Assignment::Department(id) => Self::Department(id),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum CoordinatorChange {
+    Appoint {
+        agent: AgentId,
+        reads_all: bool,
+        grant: Option<String>,
+    },
+    Remove {},
+}
+
+// Only the fields this page can change. Omitted fields survive an edit.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepartmentFields {
+    name: Option<String>,
+    description: Option<String>,
+    leader: Option<AgentId>,
+    members: Option<Vec<AgentId>>,
+    routing: Option<Routing>,
+}
+
+impl DepartmentFields {
+    fn update(self) -> Result<UpdateDepartment> {
+        if self
+            .description
+            .as_ref()
+            .is_some_and(|s| s.chars().count() > 2000)
+            || self
+                .members
+                .as_ref()
+                .is_some_and(|members| members.len() > 200)
+            || self.routing == Some(Routing::Unknown)
+        {
+            return Err(Error::Invalid);
+        }
+        let update = UpdateDepartment {
+            name: self.name.map(|name| name_text(name, 100)).transpose()?,
+            description: self.description,
+            leader: self.leader.map(Leader::Agent),
+            members: self
+                .members
+                .map(|ids| ids.into_iter().map(Party::Agent).collect()),
+            routing: self.routing,
+            ..Default::default()
+        };
+        if update == UpdateDepartment::default() {
+            return Err(Error::Invalid);
+        }
+        Ok(update)
+    }
+
+    fn create(self) -> Result<CreateDepartment> {
+        let fields = self.update()?;
+        Ok(CreateDepartment {
+            name: fields.name.ok_or(Error::Invalid)?,
+            description: fields.description.unwrap_or_default(),
+            leader: fields.leader.ok_or(Error::Invalid)?,
+            members: fields.members.unwrap_or_default(),
+            routing: fields.routing.ok_or(Error::Invalid)?,
+            instructions: String::new(),
+            max_concurrent_runs: None,
+            limits: Default::default(),
+            extensions: Default::default(),
+        })
+    }
+}
+
+// Positive projections only. Do not serialize resources, runtime URLs, key IDs,
+// arbitrary output, input, extensions, or authorization links.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Access {
+    Members,
+    InviteOnly,
+}
+
+impl From<Access> for OrganizationAccess {
+    fn from(value: Access) -> Self {
+        match value {
+            Access::Members => Self::Members,
+            Access::InviteOnly => Self::InviteOnly,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Me {
+    #[serde(default)]
+    partial: bool,
+    subject: String,
+    #[serde(default)]
+    person_present: bool,
+    memberships: Vec<Membership>,
+}
+
+#[derive(Deserialize)]
+struct Membership {
+    workspace_id: WorkspaceId,
+    member_id: MemberId,
+    #[serde(default)]
+    role: Option<Role>,
+}
+
+#[derive(Deserialize)]
+struct Found {
+    #[serde(default)]
+    partial: bool,
+    workspaces: Vec<Place>,
+    can_create_for: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Place {
+    id: WorkspaceId,
+    name: String,
+    owner: Owner,
+    state: Lifecycle,
+    role: Role,
+    entered: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Workspace {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coordinator: Option<AgentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped: Option<guild_client::contract::org::Stopped>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<activity::Ceilings>,
+    id: WorkspaceId,
+    name: String,
+    owner: Owner,
+    state: Lifecycle,
+    revision: Revision,
+    organization_access: Option<OrganizationAccess>,
+    spend_unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<Timestamp>,
+    #[serde(skip_deserializing)]
+    nyxid_runtime: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SkillName {
+    name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Switch {
+    reason: guild_client::contract::common::OffReason,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Agent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<Revision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    switched_off: Option<Switch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    may_start: Option<MayStart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_seen_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skills: Vec<SkillName>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    description: String,
+    id: AgentId,
+    name: String,
+    runtime_id: RuntimeId,
+    owner: AgentOwner,
+    access: AgentAccess,
+    state: AgentState,
+    enabled: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Department {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<activity::Ceilings>,
+    id: DepartmentId,
+    revision: Revision,
+    name: String,
+    description: String,
+    leader: Option<Leader>,
+    members: Vec<Party>,
+    routing: Routing,
+    state: Lifecycle,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Member {
+    id: MemberId,
+    display_name: String,
+    active: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Connection {
+    runtime_id: RuntimeId,
+    delivery_state: DeliveryState,
+    scopes: Vec<Scope>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Item {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<activity::Ceilings>,
+    id: WorkItemId,
+    key: String,
+    title: String,
+    goal: String,
+    status: Status,
+    originator: MemberId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_id: Option<WorkItemId>,
+    parent_id: Option<WorkItemId>,
+    department_id: Option<DepartmentId>,
+    #[serde(skip_deserializing)]
+    leader: Option<Leader>,
+    #[serde(skip_deserializing)]
+    parent_open: Option<bool>,
+    assignee: Option<Assignee>,
+    waiting_for: Option<Waiting>,
+    #[serde(skip_serializing)]
+    fence: Option<Fence>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    resume_run: Option<RunId>,
+    holds: Vec<Hold>,
+    blocked_by: Vec<WorkItemId>,
+    #[serde(
+        default,
+        rename(deserialize = "review"),
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "unknown_review"
+    )]
+    unknown_review: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    expected_values: Vec<guild_client::contract::values::ExpectedValue>,
+    acceptance_criteria: Vec<String>,
+    result: Option<Submission>,
+    failure: Option<Failure>,
+}
+
+fn unknown_review<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    use guild_client::contract::work::ReviewPolicy;
+    Ok(matches!(
+        ReviewPolicy::deserialize(deserializer)?,
+        ReviewPolicy::Unknown
+    )
+    .then_some(true))
+}
+
+#[derive(Deserialize, Serialize)]
+struct Waiting {
+    #[serde(rename = "type")]
+    kind: String,
+    reason: Option<String>,
+    until: Option<Timestamp>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Submission {
+    summary: String,
+    #[serde(
+        default,
+        rename(deserialize = "output"),
+        deserialize_with = "result_values",
+        skip_serializing_if = "Option::is_none"
+    )]
+    values: Option<Value>,
+}
+
+// Only the named values belong on the page. Other output is opaque.
+fn result_values<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    let mut output = Value::deserialize(d)?;
+    Ok(output
+        .get_mut("values")
+        .filter(|v| v.is_object())
+        .map(Value::take))
+}
+
+fn public_failure_code<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| matches!(s.as_str(), "cannot_complete" | "delivery_timeout")))
+}
+
+#[derive(Deserialize, Serialize)]
+struct Failure {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "public_failure_code"
+    )]
+    code: Option<String>,
+    message: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Run {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    id: RunId,
+    state: RunState,
+    holder: Party,
+    started_at: Timestamp,
+    progress: Option<Progress>,
+    note: Option<String>,
+    result: Option<Submission>,
+    failure: Option<Failure>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Progress {
+    message: String,
+    percent: Option<u8>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Comment {
+    id: CommentId,
+    author: Actor,
+    text: String,
+    created_at: Timestamp,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Message {
+    id: GuidanceId,
+    from: Actor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient: Option<Party>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<AgentId>,
+    text: String,
+    created_at: Timestamp,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Question {
+    id: AskId,
+    from: Actor,
+    to: Party,
+    state: AskState,
+    body: AskBody,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pass_reason: Option<guild_client::contract::ask::PassReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    escalated_from: Option<Party>,
+    answer: Option<Answer>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Created<T> {
+    id: T,
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+fn value(body: impl Serialize) -> Result<Value> {
+    serde_json::to_value(body).map_err(|_| Error::Unavailable)
+}
+
+fn page<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<Value> {
+    value(checked_page::<T>(bytes)?)
+}
+
+fn checked_page<T: DeserializeOwned>(bytes: &[u8]) -> Result<Page<T>> {
+    let page: Page<T> = parse(bytes)?;
+    if page.items.len() > PAGE_SIZE || page.next_cursor.as_ref().is_some_and(|v| v.len() > 512) {
+        return Err(Error::Unavailable);
+    }
+    Ok(page)
+}
+
+fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|_| Error::Unavailable)
+}
+
+fn name_text(input: String, limit: usize) -> Result<String> {
+    if guild_client::contract::common::name_problem(&input).is_some() {
+        return Err(Error::Invalid);
+    }
+    text(input, limit)
+}
+
+fn text(input: String, limit: usize) -> Result<String> {
+    if input.trim().is_empty() || input.chars().count() > limit {
+        Err(Error::Invalid)
+    } else {
+        Ok(input)
+    }
+}
+
+pub(super) struct Call {
+    pub request: RequestBuilder,
+    pub success: u16,
+}
+
+pub(super) enum Resource<'a> {
+    Trigger(&'a guild_client::contract::ids::TriggerId),
+    Subject(Uuid),
+    Agent(&'a AgentId),
+    Item(&'a WorkItemId),
+    ItemKey(&'a str),
+    Ask(&'a AskId),
+    Department(&'a DepartmentId),
+    Runtime(&'a RuntimeId),
+    Registration(&'a RuntimeId, &'a Uuid),
+    Key(&'a AgentId, &'a Uuid),
+}
+
+// Only the configured base supplies the origin. The contract supplies the
+// path and each substituted segment is a validated ID of the required kind.
+pub(super) fn call(
+    state: &AppState,
+    name: &'static str,
+    ws: Option<&WorkspaceId>,
+    resource: Option<Resource<'_>>,
+) -> Result<Call> {
+    let config = state.workspaces.as_ref().ok_or(Error::Refused)?;
+    let op = OPERATIONS
+        .iter()
+        .find(|o| o.id == name)
+        .ok_or(Error::Unavailable)?;
+    let mut url = reqwest::Url::parse(&config.base).map_err(|_| Error::Unavailable)?;
+    {
+        let mut segments = url.path_segments_mut().map_err(|_| Error::Unavailable)?;
+        segments.pop_if_empty();
+        for part in op.path.trim_start_matches('/').split('/') {
+            let segment = match (part, &resource) {
+                ("{workspace_id}", _) => ws.ok_or(Error::Invalid)?.as_str(),
+                ("{work_item_id}", Some(Resource::Item(id))) => id.as_str(),
+                ("{work_item_id}", Some(Resource::ItemKey(key)))
+                    if (1..=100).contains(&key.len())
+                        && key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) =>
+                {
+                    key
+                }
+                ("{trigger_id}", Some(Resource::Trigger(id))) => id.as_str(),
+                ("{ask_id}", Some(Resource::Ask(id))) => id.as_str(),
+                ("{department_id}", Some(Resource::Department(id))) => id.as_str(),
+                ("{runtime_id}", Some(Resource::Runtime(id) | Resource::Registration(id, _))) => {
+                    id.as_str()
+                }
+                ("{agent_id}", Some(Resource::Agent(id) | Resource::Key(id, _))) => id.as_str(),
+                ("{subject}", Some(Resource::Subject(subject))) => {
+                    segments.push(&subject.to_string());
+                    continue;
+                }
+                ("{external_id}", Some(Resource::Registration(_, id)))
+                | ("{key_id}", Some(Resource::Key(_, id))) => {
+                    segments.push(&id.to_string());
+                    continue;
+                }
+                _ if part.contains('{') => return Err(Error::Invalid),
+                _ => part,
+            };
+            segments.push(segment);
+        }
+    }
+    // Fail closed on any change to the shared contract’s repeat requirements.
+    let request = match (op.method, op.repeat) {
+        (Method::Delete, Repeat::Natural) if matches!(name, "removeMember" | "deleteTrigger") => {
+            config.http.delete(url)
+        }
+        (Method::Get, Repeat::Safe) => config.http.get(url),
+        (Method::Post, Repeat::Key) => config.http.post(url),
+        (Method::Post, Repeat::Natural) if name == "findWorkspaces" => config.http.post(url),
+        (Method::Put, Repeat::Natural)
+            if matches!(name, "putConnection" | "putAgent" | "putAgentKey") =>
+        {
+            config.http.put(url)
+        }
+        (Method::Patch, Repeat::KeyAndRevision)
+            if matches!(
+                name,
+                "updateWorkspace" | "updateDepartment" | "updateAgent" | "updateTrigger"
+            ) =>
+        {
+            config.http.patch(url)
+        }
+        _ => return Err(Error::Unavailable),
+    };
+    Ok(Call {
+        request,
+        success: op.success(),
+    })
+}
+
+impl Call {
+    fn at_revision(mut self, revision: Revision) -> Result<Self> {
+        if !(1..=9_007_199_254_740_991).contains(&revision.0) {
+            return Err(Error::Invalid);
+        }
+        self.request = self
+            .request
+            .header(header::IF_MATCH, format!("\"{}\"", revision.0));
+        Ok(self)
+    }
+
+    async fn send(self, state: &AppState, person: Person) -> Result<Vec<u8>> {
+        self.send_with(person.bearer(state).await?).await
+    }
+
+    async fn send_for_setup(
+        self,
+        state: &AppState,
+        person: Person,
+        ticket: &super::setup::apply::Ticket,
+    ) -> Result<Vec<u8>> {
+        let bearer = person.bearer(state).await?;
+        ticket.check_dispatch(state).await?;
+        self.send_with(bearer).await
+    }
+
+    async fn send_with(self, bearer: header::HeaderValue) -> Result<Vec<u8>> {
+        let mut response = self
+            .request
+            .header(header::AUTHORIZATION, bearer.clone())
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let status = response.status();
+        let failure = status.as_u16() != self.success;
+        let limit = if failure { 64 * 1024 } else { MAX_REPLY };
+        if response.content_length().is_some_and(|n| n > limit as u64) {
+            return Err(Error::Unavailable);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unavailable)? {
+            if bytes.len() + chunk.len() > limit {
+                return Err(Error::Unavailable);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if failure {
+            let error = Error::problem(status, &bytes);
+            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                let delay = crate::services::pool_failover::parse_retry_after(
+                    response.headers(),
+                    chrono::Utc::now(),
+                )
+                .unwrap_or_default();
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    let reason = match error {
+                        Error::Reason(_, code) => code,
+                        _ => "busy",
+                    };
+                    return Err(Error::RetryAfter(status, reason, delay));
+                }
+                if !delay.is_zero() {
+                    return Err(Error::RetryAfter(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unavailable",
+                        delay,
+                    ));
+                }
+            }
+            return Err(error);
+        }
+        // Reject even a nominal success that echoes the request credential.
+        let token = &bearer.as_bytes()[7..];
+        if bytes.windows(token.len()).any(|part| part == token) {
+            return Err(Error::Unavailable);
+        }
+        Ok(bytes)
+    }
+}
+
+// The directory and self-removal use only the authenticated subject.
+async fn directory(state: &AppState, person: Person) -> Result<Value> {
+    directory_for(state, DirectoryCaller::Page(person), true, None).await
+}
+
+enum DirectoryCaller<'a> {
+    Page(Person),
+    Setup(super::setup::Actor<'a>),
+}
+impl DirectoryCaller<'_> {
+    async fn check(&self, state: &AppState) -> Result<()> {
+        match self {
+            Self::Page(person) => {
+                person.check(state).await?;
+            }
+            Self::Setup(actor) => actor.check(state, false).await?,
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn setup_directory(
+    state: &AppState,
+    actor: super::setup::Actor<'_>,
+    include_personal: bool,
+) -> Result<Value> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        directory_for(state, DirectoryCaller::Setup(actor), include_personal, None),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?
+}
+
+pub(super) async fn setup_status(
+    state: &AppState,
+    actor: super::setup::Actor<'_>,
+    workspace: WorkspaceId,
+) -> Result<Value> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        directory_for(state, DirectoryCaller::Setup(actor), true, Some(workspace)),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?
+}
+
+async fn directory_for(
+    state: &AppState,
+    person: DirectoryCaller<'_>,
+    include_personal: bool,
+    target: Option<WorkspaceId>,
+) -> Result<Value> {
+    use crate::services::{
+        organization_directory::{self, Audience},
+        service_account_service,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    person.check(state).await?;
+    let account = state.guild.as_ref().ok_or(Error::Refused)?;
+    let subject = match person {
+        DirectoryCaller::Page(p) => p.user.to_string(),
+        DirectoryCaller::Setup(actor) => actor.owner(),
+    };
+    let memberships = organization_directory::lookup(
+        &state.db,
+        bson::doc! {"member_user_id":&subject},
+        Audience::Userinfo { names: true },
+    )
+    .await?;
+    let ids: Vec<_> = memberships
+        .iter()
+        .map(|row| row.org_user_id.as_str())
+        .collect();
+    if ids.is_empty() && !include_personal {
+        return Ok(json!({"can_create_for":[]}));
+    }
+    let credential = service_account_service::authenticate_client_credentials(
+        &state.db,
+        &state.config,
+        &state.jwt_keys,
+        &account.service_account_id,
+        account.service_account_secret.expose(),
+        None,
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?;
+    let bearer = super::secret_header(zeroize::Zeroizing::new(credential.access_token))?;
+    let mut workspaces = vec![];
+    let mut seen = HashSet::new();
+    let mut allowed = HashSet::new();
+    let mut total = 0;
+    let mut partial = false;
+    // A subject with no organizations can still have personal memberships.
+    for start in (0..ids.len().max(1)).step_by(100) {
+        let organization_ids = &ids[start..ids.len().min(start + 100)];
+        person.check(state).await?;
+        let mut request = call(state, "findWorkspaces", None, None)?;
+        request.request = request.request.json(&FindWorkspaces {
+            subject: subject.clone(),
+            organization_ids: organization_ids.iter().map(|id| (*id).to_owned()).collect(),
+        });
+        let bytes = request.send_with(bearer.clone()).await?;
+        total += bytes.len();
+        if total > MAX_REPLY {
+            return Err(Error::Unavailable);
+        }
+        let found: Found = parse(&bytes)?;
+        partial |= found.partial;
+        for id in found.can_create_for {
+            if !organization_ids.contains(&id.as_str()) {
+                return Err(Error::Unavailable);
+            }
+            allowed.insert(id);
+        }
+        for place in found.workspaces {
+            if seen.insert(place.id.clone()) {
+                workspaces.push(place);
+            }
+        }
+    }
+    person.check(state).await?;
+    if let Some(ws) = target {
+        // Chat has no browser session. Only look up an explicit destination
+        // visible to this owner and readable by the connected runtime.
+        if !seen.contains(&ws) {
+            return Err(if partial {
+                Error::Unavailable
+            } else {
+                Error::Refused
+            });
+        }
+        let mut request = call(state, "getWorkspace", Some(&ws), None)?;
+        request.request = request.request.header("Acting-As", &account.runtime_id);
+        let place: Workspace = parse(&request.send_with(bearer).await?)?;
+        person.check(state).await?;
+        if place.id != ws {
+            return Err(Error::Unavailable);
+        }
+        return Ok(json!({"workspace_id":ws,"stopped":place.stopped.is_some(),
+            "reason":place.stopped.map(|s|s.reason)}));
+    }
+    let can_create_for: Vec<_> = memberships
+        .iter()
+        .filter(|row| allowed.contains(&row.org_user_id))
+        .map(|row| json!({"id":row.org_user_id,"name":row.name}))
+        .collect();
+    let organizations: HashMap<_, _> = memberships
+        .iter()
+        .filter(|row| {
+            workspaces
+                .iter()
+                .any(|w| matches!(&w.owner, Owner::Organization(id) if *id == row.org_user_id))
+        })
+        .map(|row| (&row.org_user_id, &row.name))
+        .collect();
+    let mut result = json!({"workspaces":workspaces,"can_create_for":can_create_for,"organizations":organizations});
+    if partial {
+        result["partial"] = json!(true);
+    }
+    if serde_json::to_vec(&result)
+        .map_err(|_| Error::Unavailable)?
+        .len()
+        > MAX_REPLY
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(result)
+}
+
+// Only a person viewing this exact item can learn the paused run. Never
+// accept an early resume against a running turn, or infer a pause from text.
+async fn detail(state: &AppState, ws: &WorkspaceId, id: &WorkItemId, bytes: &[u8]) -> Result<Item> {
+    let mut item = parse::<Item>(bytes)?;
+    if &item.id != id {
+        return Err(Error::Unavailable);
+    }
+    if item.status == Status::Waiting
+        && item
+            .waiting_for
+            .as_ref()
+            .is_some_and(|w| w.kind == "authorization")
+        && let Some(fence) = item.fence.and_then(|f| i64::try_from(f.0).ok())
+    {
+        let row = state
+            .db
+            .collection::<bson::Document>(crate::models::guild_run::COLLECTION_NAME)
+            .find_one(
+                bson::doc! {"workspace_id":ws.as_str(),"item":id.as_str(),"fence":fence,
+                "restart_pause":true},
+            )
+            .projection(bson::doc! {"run_id":1})
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        item.resume_run = row.and_then(|d| d.get_str("run_id").ok()?.to_owned().try_into().ok());
+    }
+    Ok(item)
+}
+
+pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Result<Value> {
+    person.admit(state).await?;
+    if query
+        .cursor
+        .as_ref()
+        .is_some_and(|c| c.is_empty() || c.len() > 512)
+    {
+        return Err(Error::Invalid);
+    }
+    if matches!(query.view, View::Computer) {
+        return Box::pin(computer::read(state, person, query)).await;
+    }
+    if query.proposal.is_some() && !matches!(query.view, View::Leave | View::Recurring) {
+        return Err(Error::Invalid);
+    }
+    if query.may_start_for.is_some() && !matches!(query.view, View::Agents) {
+        return Err(Error::Invalid);
+    }
+    if matches!(query.view, View::Activity | View::Usage | View::PeriodUse) {
+        return Box::pin(activity::read(state, person, query)).await;
+    }
+    let Read {
+        proposal,
+        view,
+        may_start_for,
+        workspace,
+        item,
+        cursor,
+        agent: None,
+        root: None,
+        department: None,
+        by: None,
+        from: None,
+        to: None,
+        kind: None,
+    } = query
+    else {
+        return Err(Error::Invalid);
+    };
+    let name = match view {
+        View::Recurring => {
+            if item.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(recurring::read(
+                state,
+                person,
+                workspace.ok_or(Error::Invalid)?,
+                cursor,
+                proposal,
+            ))
+            .await;
+        }
+        View::Leave => {
+            if item.is_some() || cursor.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(leave::review(state, person, workspace, proposal, None)).await;
+        }
+        View::Computer | View::Activity | View::Usage | View::PeriodUse => {
+            return Err(Error::Invalid);
+        }
+        View::Invitations => {
+            if item.is_some() {
+                return Err(Error::Invalid);
+            }
+            return invitations::list(state, person, workspace.ok_or(Error::Invalid)?, cursor)
+                .await;
+        }
+        View::Mine => {
+            if workspace.is_some() || item.is_some() || cursor.is_some() {
+                return Err(Error::Invalid);
+            }
+            return tokio::time::timeout(Duration::from_secs(15), directory(state, person))
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        }
+        View::Team if item.is_none() => "getTeam",
+        View::WorkTree if item.is_some() => "getWorkTree",
+        View::Waits if item.is_none() => "listAsks",
+        View::Team | View::WorkTree | View::Waits => return Err(Error::Invalid),
+        View::Identity => "getMe",
+        View::Workspace => "getWorkspace",
+        View::Agents => "listAgents",
+        View::Departments if item.is_none() => "listDepartments",
+        View::Departments => return Err(Error::Invalid),
+        View::Members => "listMembers",
+        View::Connections => "listConnections",
+        View::Work | View::Parts => "listWorkItems",
+        View::Item => "getWorkItem",
+        View::Runs => "listRuns",
+        View::Comments => "listComments",
+        View::Messages => "listGuidance",
+        View::Questions => "listAsks",
+    };
+    let mut request = call(
+        state,
+        name,
+        workspace.as_ref(),
+        item.as_ref().map(Resource::Item),
+    )?;
+    if !matches!(view, View::Identity | View::Workspace | View::Item) {
+        request.request = request.request.query(&[("limit", PAGE_SIZE)]);
+        // The team view needs the service's explicit offline obstacle.
+        // It has no specific assignment to make and needs no second read.
+        if matches!(view, View::Team) {
+            request.request = request.request.query(&[("may_start_for", StartFor::New)]);
+        } else if let Some(work) = may_start_for {
+            request.request = request.request.query(&[("may_start_for", work)]);
+        }
+        if matches!(view, View::Waits) {
+            request.request = request.request.query(&[("state", AskState::Open)]);
+        }
+        // The first page must have the new work, however much is finished.
+        if matches!(view, View::Work) {
+            request.request = request.request.query(&[("order", EventOrder::Newest)]);
+        }
+        if let Some(cursor) = cursor.as_ref() {
+            request.request = request.request.query(&[("cursor", cursor)]);
+        }
+        if matches!(view, View::Questions | View::Parts) {
+            let field = if matches!(view, View::Questions) {
+                "work_item_id"
+            } else {
+                "parent_id"
+            };
+            request.request = request
+                .request
+                .query(&[(field, item.as_ref().ok_or(Error::Invalid)?)]);
+        }
+    }
+    let bytes = request.send(state, person).await?;
+    use crate::services::guild::capacity::{Surface, annotate};
+    let surface = match view {
+        View::Work | View::Parts | View::WorkTree => Some(Surface::Items),
+        View::Agents => Some(Surface::Agents),
+        View::Team => Some(Surface::Team),
+        View::Item => Some(Surface::Item),
+        View::Questions => Some(Surface::Questions),
+        _ => None,
+    };
+    let mut page = match view {
+        View::Computer
+        | View::Activity
+        | View::Usage
+        | View::PeriodUse
+        | View::Mine
+        | View::Invitations
+        | View::Recurring
+        | View::Leave => Err(Error::Invalid),
+        View::Identity => {
+            let me: Me = parse(&bytes)?;
+            if me.subject != person.user.to_string() {
+                return Err(Error::Refused);
+            }
+            let id = workspace.as_ref().ok_or(Error::Invalid)?;
+            let member = me.memberships.into_iter().find(|m| &m.workspace_id == id);
+            if member.is_none() && me.partial {
+                return Err(Error::Reason(StatusCode::CONFLICT, "partial"));
+            }
+            value(member.map(|m| m.member_id))
+        }
+        View::Workspace => {
+            let mut place: Workspace = parse(&bytes)?;
+            place.nyxid_runtime = state.guild.as_ref().map(|config| config.runtime_id.clone());
+            if Some(&place.id) != workspace.as_ref() {
+                return Err(Error::Unavailable);
+            }
+            let mut result = value(&place)?;
+            if place.stopped.is_none()
+                && place.state == Lifecycle::Active
+                && place.spend_unit.as_deref() == Some("credit")
+                && let Ok(Ok(ids)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    Box::pin(computer::available(state, person)),
+                )
+                .await
+            {
+                result["computer_runtimes"] = json!(ids);
+            }
+            if place.stopped.is_none()
+                && place.state == Lifecycle::Active
+                && let Ok(issues) = Box::pin(crate::services::guild::sharing::board(
+                    state,
+                    &person.user.to_string(),
+                    place.id.as_str(),
+                ))
+                .await
+            {
+                let mut issues = issues;
+                if let Owner::Organization(org) = &place.owner
+                    && let Ok(Ok(extra)) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        Box::pin(crate::services::guild::sharing::organization_issues(
+                            state,
+                            &person.user.to_string(),
+                            place.id.as_str(),
+                            org,
+                        )),
+                    )
+                    .await
+                {
+                    issues.extend(extra);
+                }
+                if !issues.is_empty() {
+                    result["sharing_issues"] = json!(issues);
+                }
+            }
+            Ok(result)
+        }
+        View::Agents => {
+            Box::pin(leadership::agents(
+                state,
+                person,
+                workspace.as_ref().ok_or(Error::Invalid)?,
+                &bytes,
+            ))
+            .await
+        }
+        View::Departments => page::<Department>(&bytes),
+        View::Members => page::<Member>(&bytes),
+        View::Connections => Box::pin(computer::connections(state, person, &bytes)).await,
+        View::Work | View::Parts => page::<Item>(&bytes),
+        View::Item => {
+            let mut detail = detail(
+                state,
+                workspace.as_ref().ok_or(Error::Invalid)?,
+                item.as_ref().ok_or(Error::Invalid)?,
+                &bytes,
+            )
+            .await?;
+            if let Some(id) = &detail.department_id {
+                detail.leader =
+                    leader(state, person, workspace.as_ref().ok_or(Error::Invalid)?, id)
+                        .await
+                        .ok()
+                        .flatten();
+            }
+            if matches!(detail.status, Status::Failed)
+                && let Some(parent) = &detail.parent_id
+            {
+                detail.parent_open = parent_open(
+                    state,
+                    person,
+                    workspace.as_ref().ok_or(Error::Invalid)?,
+                    parent,
+                )
+                .await
+                .ok();
+            }
+            value(detail)
+        }
+        View::Runs => page::<Run>(&bytes),
+        View::Comments => page::<Comment>(&bytes),
+        View::Messages => {
+            let mut page = page::<Message>(&bytes)?;
+            for m in page["items"].as_array_mut().into_iter().flatten() {
+                if !m["recipient"].is_null() {
+                    m["to"] = if m["recipient"]["type"] == "agent" {
+                        m["recipient"]["id"].clone()
+                    } else {
+                        Value::Null
+                    };
+                }
+            }
+            Ok(page)
+        }
+        View::Questions => page::<Question>(&bytes),
+        View::Waits => map::waits(&bytes, cursor.as_deref()),
+        View::Team | View::WorkTree => {
+            let ws = workspace.as_ref().ok_or(Error::Invalid)?;
+            map::snapshot(state, person, ws, item.is_some(), cursor.as_deref(), &bytes).await
+        }
+    }?;
+    if let (Some(surface), Some(ws)) = (surface, workspace) {
+        Box::pin(annotate(
+            state,
+            ws.as_str(),
+            Some(&person.user.to_string()),
+            surface,
+            &mut page,
+        ))
+        .await?;
+    }
+    Ok(page)
+}
+
+// Optional planning facts. An unavailable lookup hides the corresponding
+// control without hiding the work item or guessing at a person's authority.
+async fn leader(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    id: &DepartmentId,
+) -> Result<Option<Leader>> {
+    #[derive(Deserialize)]
+    struct Department {
+        leader: Option<Leader>,
+        state: Lifecycle,
+    }
+    let bytes = call(
+        state,
+        "getDepartment",
+        Some(ws),
+        Some(Resource::Department(id)),
+    )?
+    .send(state, person)
+    .await?;
+    let department: Department = parse(&bytes)?;
+    Ok(matches!(department.state, Lifecycle::Active)
+        .then_some(department.leader)
+        .flatten())
+}
+
+async fn parent_open(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    id: &WorkItemId,
+) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Parent {
+        status: Status,
+    }
+    let bytes = call(state, "getWorkItem", Some(ws), Some(Resource::Item(id)))?
+        .send(state, person)
+        .await?;
+    Ok(!parse::<Parent>(&bytes)?.status.is_terminal())
+}
+
+pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> Result<Value> {
+    person.admit(state).await?;
+    let Change {
+        workspace,
+        key,
+        action,
+    } = change;
+    let ws = workspace.as_ref();
+    let new_workspace = matches!(action, Action::NewWorkspace { .. });
+    if !matches!(action, Action::Leave { .. } | Action::AddComputer { .. })
+        && new_workspace != ws.is_none()
+    {
+        return Err(Error::Invalid);
+    }
+    let creating = matches!(action, Action::Create { .. });
+    let (mut request, body) = match action {
+        Action::AddComputer {
+            name,
+            heca_key,
+            proposal,
+        } => {
+            return Box::pin(computer::add(
+                state, person, workspace, key, name, heca_key, proposal,
+            ))
+            .await;
+        }
+        Action::Recurring {
+            command,
+            proposal,
+            review,
+        } => {
+            return Box::pin(recurring::change(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                key,
+                command,
+                proposal,
+                review,
+            ))
+            .await;
+        }
+        Action::Leave {
+            proposal,
+            review,
+            new_owner,
+        } => {
+            return Box::pin(leave::review(
+                state,
+                person,
+                workspace,
+                proposal,
+                Some((review, new_owner)),
+            ))
+            .await;
+        }
+        Action::SwitchAgent {
+            agent,
+            revision,
+            enabled,
+        } => {
+            return Box::pin(switches::change(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                agent,
+                revision,
+                enabled,
+                key,
+            ))
+            .await;
+        }
+        Action::ConnectNyxid {} => {
+            return tokio::time::timeout(
+                Duration::from_secs(15),
+                connection::connect(state, person, ws.ok_or(Error::Invalid)?),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
+        Action::CreateInvitation { .. }
+        | Action::RevokeInvitation { .. }
+        | Action::PreviewInvitation { .. }
+        | Action::AcceptInvitation { .. } => {
+            return invitations::change(state, person, ws.ok_or(Error::Invalid)?, key, action)
+                .await;
+        }
+        Action::GrantCreation {
+            agent,
+            department,
+            grant,
+        } => {
+            Box::pin(leadership::ensure(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                &agent,
+                Some(&grant),
+                leadership::RoleChange::Repair(department.as_ref()),
+            ))
+            .await?;
+            return Ok(json!({"ok":true}));
+        }
+        Action::CreateDepartment { fields, grant } => {
+            let body = fields.create()?;
+            let leader = body.leader.agent().ok_or(Error::Invalid)?;
+            Box::pin(leadership::ensure(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                leader,
+                grant.as_deref(),
+                leadership::RoleChange::Create,
+            ))
+            .await?;
+            (call(state, "createDepartment", ws, None)?, value(body)?)
+        }
+        Action::EditDepartment {
+            department,
+            revision,
+            fields,
+            grant,
+        } => {
+            let body = fields.update()?;
+            if let Some(Leader::Agent(leader)) = &body.leader {
+                Box::pin(leadership::ensure(
+                    state,
+                    person,
+                    ws.ok_or(Error::Invalid)?,
+                    leader,
+                    grant.as_deref(),
+                    leadership::RoleChange::Edit(&department, revision),
+                ))
+                .await?;
+            } else if grant.is_some() {
+                return Err(Error::Invalid);
+            }
+            (
+                call(
+                    state,
+                    "updateDepartment",
+                    ws,
+                    Some(Resource::Department(&department)),
+                )?
+                .at_revision(revision)?,
+                value(body)?,
+            )
+        }
+        Action::ArchiveDepartment {
+            department,
+            revision,
+        } => (
+            call(
+                state,
+                "updateDepartment",
+                ws,
+                Some(Resource::Department(&department)),
+            )?
+            .at_revision(revision)?,
+            value(UpdateDepartment {
+                state: Some(Lifecycle::Archived),
+                ..Default::default()
+            })?,
+        ),
+        Action::Start { item } => {
+            let mut start = call(state, "startWorkItem", ws, Some(Resource::Item(&item)))?;
+            start.request = start.request.header("Idempotency-Key", key.to_string());
+            start.send(state, person).await?;
+            return Ok(json!({"ok":true}));
+        }
+        Action::Assign { item, assignee } => (
+            call(state, "assignWorkItem", ws, Some(Resource::Item(&item)))?,
+            value(Assign {
+                assignee: Some(assignee.into()),
+                note: String::new(),
+            })?,
+        ),
+        Action::Route { ask, assignee } => (
+            call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
+            value(AnswerAsk {
+                answer: Answer::Routing {
+                    assignee: Assignee::Agent(assignee),
+                    note: String::new(),
+                },
+                usage: None,
+            })?,
+        ),
+        Action::Decide {
+            ask,
+            choice,
+            assignee,
+        } => {
+            if matches!(choice, Choice::Unknown)
+                || matches!(choice, Choice::Reassign) != assignee.is_some()
+            {
+                return Err(Error::Invalid);
+            }
+            (
+                call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
+                value(AnswerAsk {
+                    answer: Answer::Decision {
+                        choice,
+                        assignee: assignee.map(Into::into),
+                        note: String::new(),
+                    },
+                    usage: None,
+                })?,
+            )
+        }
+        Action::NewWorkspace {
+            name,
+            key_prefix,
+            organization,
+            access,
+        } => {
+            if !(2..=10).contains(&key_prefix.len())
+                || !key_prefix.as_bytes()[0].is_ascii_uppercase()
+                || !key_prefix
+                    .bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                || (access.is_some() && organization.is_none())
+            {
+                return Err(Error::Invalid);
+            }
+            let owner = match organization {
+                Some(id) => Owner::Organization(id.to_string()),
+                None => Owner::Person(person.user.to_string()),
+            };
+            let body = value(CreateWorkspace {
+                organization_access: access.map(Into::into),
+                owner,
+                name: name_text(name, 100)?,
+                key_prefix,
+                spend_unit: Some("credit".into()),
+                limits: Default::default(),
+                extensions: Default::default(),
+            })?;
+            (call(state, "createWorkspace", None, None)?, body)
+        }
+        Action::Settings {
+            name,
+            revision,
+            access,
+            coordinator,
+        } => {
+            let request = call(state, "updateWorkspace", ws, None)?.at_revision(revision)?;
+            let name = name_text(name, 100)?;
+            let coordinator = match coordinator {
+                Some(CoordinatorChange::Appoint {
+                    agent,
+                    reads_all: true,
+                    grant,
+                }) => {
+                    Box::pin(leadership::ensure(
+                        state,
+                        person,
+                        ws.ok_or(Error::Invalid)?,
+                        &agent,
+                        grant.as_deref(),
+                        leadership::RoleChange::Coordinator(revision),
+                    ))
+                    .await?;
+                    Some(Some(agent))
+                }
+                Some(CoordinatorChange::Appoint { .. }) => return Err(Error::Invalid),
+                Some(CoordinatorChange::Remove {}) => Some(None),
+                None => None,
+            };
+            let body = value(UpdateWorkspace {
+                coordinator_reads_all: matches!(coordinator, Some(Some(_))),
+                coordinator,
+                organization_access: access.map(Into::into),
+                name: Some(name),
+                ..Default::default()
+            })?;
+            (request, body)
+        }
+        Action::Create {
+            title,
+            goal,
+            assignee,
+        } => {
+            let body: CreateWorkItem = serde_json::from_value(json!({
+                "title": name_text(crate::services::guild::one_line(&title), 200)?,
+                "goal": text(goal, 20000)?,
+                "assignee": assignee.map(Assignee::from),
+            }))
+            .map_err(|_| Error::Invalid)?;
+            (call(state, "createWorkItem", ws, None)?, value(body)?)
+        }
+        Action::Comment {
+            item,
+            text: message,
+        } => (
+            call(state, "createComment", ws, Some(Resource::Item(&item)))?,
+            value(CreateComment {
+                text: text(message, 20000)?,
+                reply_to: None,
+                mentions: vec![],
+            })?,
+        ),
+        Action::Resume { item, run } => {
+            let bytes = call(state, "getWorkItem", ws, Some(Resource::Item(&item)))?
+                .send(state, person)
+                .await?;
+            let current = detail(state, ws.ok_or(Error::Invalid)?, &item, &bytes).await?;
+            if current.resume_run.as_ref() != Some(&run) {
+                return Err(Error::Changed);
+            }
+            (
+                call(state, "resumeWorkItem", ws, Some(Resource::Item(&item)))?,
+                value(Resume {
+                    run_id: Some(run),
+                    note: String::new(),
+                })?,
+            )
+        }
+        Action::Cancel { item, reason } => (
+            call(state, "closeWorkItem", ws, Some(Resource::Item(&item)))?,
+            value(Close {
+                outcome: CloseAs::Canceled,
+                reason: text(reason, 2000)?,
+            })?,
+        ),
+        Action::Answer { ask, text: message } => (
+            call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
+            value(AnswerAsk {
+                answer: Answer::Question {
+                    text: text(message, 20000)?,
+                },
+                usage: None,
+            })?,
+        ),
+        Action::Review {
+            ask,
+            approve,
+            feedback,
+        } => {
+            let verdict = if approve {
+                Verdict::Approve
+            } else {
+                Verdict::RequestChanges
+            };
+            let feedback = if approve && feedback.is_empty() {
+                feedback
+            } else {
+                text(feedback, 20000)?
+            };
+            (
+                call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
+                value(AnswerAsk {
+                    answer: Answer::Review { verdict, feedback },
+                    usage: None,
+                })?,
+            )
+        }
+    };
+    request.request = request
+        .request
+        .header("Idempotency-Key", key.to_string())
+        .json(&body);
+    let bytes = request.send(state, person).await?;
+    if new_workspace {
+        value(parse::<Created<WorkspaceId>>(&bytes)?)
+    } else if creating {
+        value(parse::<Created<WorkItemId>>(&bytes)?)
+    } else {
+        Ok(json!({"ok": true}))
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_conflicts_and_named_limits_use_only_known_fields() {
+        let read =
+            |v: Value| Error::problem(StatusCode::CONFLICT, &serde_json::to_vec(&v).unwrap());
+        let reason = |key| Error::Reason(StatusCode::CONFLICT, key);
+        for body in [
+            json!({"code":"invalid_state","current":"stopped"}),
+            json!({"code":"invalid_state","conflict":{"stopped":true}}),
+        ] {
+            assert_eq!(read(body), reason("workspace_stopped"));
+        }
+        assert_eq!(
+            read(json!({"code":"invalid_state","conflict":{"stopped":false},"current":"stopped"})),
+            reason("invalid_state")
+        );
+        for (limit, code) in [
+            ("members_per_workspace", "limit_members_per_workspace"),
+            (
+                "invitations_per_workspace",
+                "limit_invitations_per_workspace",
+            ),
+            ("run_log", "limit_run_log"),
+            ("future", "limit_reached"),
+        ] {
+            assert_eq!(
+                read(json!({"code":"limit_reached","limit":limit,"detail":"do not show"})),
+                reason(code)
+            );
+        }
+        assert!(
+            crate::services::guild::refusals::message("limit_invitations_per_workspace")
+                .unwrap()
+                .contains("50")
+        );
+        assert!(name_text("A\u{2028}B".into(), 100).is_err());
+    }
+
+    #[test]
+    fn work_page_reads_only_named_result_values() {
+        let item: Item=serde_json::from_value(json!({"id":format!("wrk_{:026}",1),"key":"P-1","title":"Title","goal":"Goal","status":"completed",
+            "originator":format!("mem_{:026}",1),"holds":[],"blocked_by":[],"acceptance_criteria":[],
+            "expected_values":[{"name":"arrived","type":"future","description":"Arrival date"}],
+            "result":{"summary":"Done","output":{"other":"private","values":{"arrived":"Today","price":0,"late":false}}}})).unwrap();
+        let view = json!(item);
+        assert_eq!(view["expected_values"][0]["description"], "Arrival date");
+        assert_eq!(
+            view["result"]["values"],
+            json!({"arrived":"Today","price":0,"late":false})
+        );
+        assert!(!view.to_string().contains("private"));
+        for output in [json!(42), json!({"values":[1]}), Value::Null] {
+            let result: Submission =
+                serde_json::from_value(json!({"summary":"Done","output":output})).unwrap();
+            assert!(result.values.is_none());
+        }
+    }
+
+    #[test]
+    fn unknown_review_policy_is_visible_without_copying_the_reviewer() {
+        let mut w = json!({"id":format!("wrk_{:026}",1),"key":"P-1","title":"Title","goal":"Goal","status":"working",
+          "originator":format!("mem_{:026}",1),"holds":[],"blocked_by":[],"acceptance_criteria":[]});
+        w["review"] = json!({"type":"future","reviewer":"private"});
+        let item: Item = serde_json::from_value(w).unwrap();
+        let view = json!(item);
+        assert_eq!(view["unknown_review"], true);
+        assert!(!view.to_string().contains("private"));
+    }
+}

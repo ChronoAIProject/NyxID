@@ -1,5 +1,6 @@
 //! Durable, exact-identity gateway retirement. Never retries channel creation.
 use super::{api_key_mutation_service as transactions, nyxbot_gateway_service as gateway};
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -473,11 +474,35 @@ pub(crate) async fn adopt_in_session(
     Ok(())
 }
 
+async fn release_audit(
+    db: &Database,
+    session: &mut ClientSession,
+    owner: &str,
+    event: &str,
+    metadata: Value,
+    defer_audit: bool,
+) -> AppResult<()> {
+    if !defer_audit {
+        return audit(db, session, owner, event, metadata).await;
+    }
+    let actor = super::audit_service::AuditActor {
+        user_id: owner.into(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: None,
+        api_key_name: None,
+    };
+    let intent =
+        super::audit_service::required::intent_preserving_actor(&actor, event, Some(metadata))?;
+    super::security_effect_service::enqueue_in_session(db, session, &[intent]).await
+}
+
 async fn queue(
     db: &Database,
     release: &Release,
     reason: ReleaseReason,
     session: &mut ClientSession,
+    defer_audit: bool,
 ) -> AppResult<()> {
     if release.state != ReleaseState::Provisional {
         return Ok(());
@@ -506,7 +531,7 @@ async fn queue(
     {
         return Err(conflict());
     }
-    audit(
+    release_audit(
         db,
         session,
         &release.owner_user_id,
@@ -516,6 +541,7 @@ async fn queue(
             "nyxbot_gateway_release_queued"
         },
         json!({"obligation_id":release.id,"channel_id":release.channel_id,"reason":reason}),
+        defer_audit,
     )
     .await
 }
@@ -528,6 +554,24 @@ pub(crate) async fn retire_in_session(
     reason: ReleaseReason,
     session: &mut ClientSession,
 ) -> AppResult<Vec<String>> {
+    retire_with_audit(state, row, reason, session, false).await
+}
+
+pub(crate) async fn retire_for_transfer(
+    state: &AppState,
+    row: &NyxbotChannel,
+    session: &mut ClientSession,
+) -> AppResult<Vec<String>> {
+    retire_with_audit(state, row, ReleaseReason::Disconnect, session, true).await
+}
+
+async fn retire_with_audit(
+    state: &AppState,
+    row: &NyxbotChannel,
+    reason: ReleaseReason,
+    session: &mut ClientSession,
+    defer_audit: bool,
+) -> AppResult<Vec<String>> {
     let db = &state.db;
     let mut ids = Vec::new();
     if let Some(id) = row.gateway_setup_release_id.as_deref() {
@@ -537,7 +581,7 @@ pub(crate) async fn retire_in_session(
             .session(&mut *session)
             .await?
             .ok_or_else(conflict)?;
-        queue(db, &pending, reason, session).await?;
+        queue(db, &pending, reason, session, defer_audit).await?;
         ids.push(id.into());
     }
     if row.gateway_channel_id.is_none() && row.gateway_record_id.is_none() {
@@ -554,7 +598,7 @@ pub(crate) async fn retire_in_session(
         .session(&mut *session)
         .await?
     {
-        queue(db, &existing, reason, session).await?;
+        queue(db, &existing, reason, session, defer_audit).await?;
         if !ids.contains(&existing.id) {
             ids.push(existing.id);
         }
@@ -575,7 +619,7 @@ pub(crate) async fn retire_in_session(
         .session(&mut *session)
         .await?
     {
-        queue(db, &existing, reason, session).await?;
+        queue(db, &existing, reason, session, defer_audit).await?;
         ids.push(existing.id);
         return Ok(ids);
     }
@@ -586,7 +630,7 @@ pub(crate) async fn retire_in_session(
             .session(&mut *session)
             .await?
     {
-        queue(db, &existing, reason, session).await?;
+        queue(db, &existing, reason, session, defer_audit).await?;
         ids.push(existing.id);
         return Ok(ids);
     }
@@ -619,18 +663,13 @@ pub(crate) async fn retire_in_session(
         .insert_one(&release)
         .session(&mut *session)
         .await?;
-    audit(
-        db,
-        session,
-        &row.user_id,
-        if proof {
-            "nyxbot_gateway_release_queued"
-        } else {
-            "nyxbot_gateway_release_review_required"
-        },
-        json!({"obligation_id":release.id,"channel_id":row.id,"reason":reason}),
-    )
-    .await?;
+    let event = if proof {
+        "nyxbot_gateway_release_queued"
+    } else {
+        "nyxbot_gateway_release_review_required"
+    };
+    let metadata = json!({"obligation_id":release.id,"channel_id":row.id,"reason":reason});
+    release_audit(db, session, &row.user_id, event, metadata, defer_audit).await?;
     if !proof {
         tracing::error!(obligation_id=%release.id, channel_id=%release.channel_id,
             reason="retirement_proof_missing", "Gateway release requires review");
@@ -823,7 +862,7 @@ pub(crate) async fn retire_attempt(
             {
                 return Ok(());
             }
-            queue(&db,&release,reason,session).await?;
+            queue(&db,&release,reason,session,false).await?;
             // Fence a due worker's stale local-reference observation as we
             // detach. Only a local-reference review can resume automatically;
             // other uncertainty still requires its existing review process.
@@ -1019,9 +1058,32 @@ fn claim_fence(release: &Release) -> Document {
     doc! {"_id":&release.id,"claim_id":&release.claim_id,"revision":release.revision,"state":"due","$expr":{"$gt":["$lease_until","$$NOW"]}}
 }
 
+async fn release_attempts(db: &Database, remaining: usize) -> usize {
+    if remaining == 0 {
+        return 0;
+    }
+    match db
+        .collection::<Document>(RELEASES)
+        .find_one(due_release())
+        .projection(doc! {"_id":1})
+        .await
+    {
+        Ok(None) => 0,
+        Ok(Some(_)) => remaining,
+        Err(_) => {
+            tracing::warn!("Release selection failed, checking individual claims");
+            remaining
+        }
+    }
+}
+
+fn due_release() -> Document {
+    doc! {"state":"due","$expr":{"$and":[{"$lte":["$next_attempt_at","$$NOW"]},
+    {"$lte":[{"$ifNull":["$lease_until",bson::DateTime::from_millis(0)]},"$$NOW"]}]}}
+}
+
 pub(crate) async fn claim(db: &Database, id: Option<&str>) -> AppResult<Option<Release>> {
-    let mut filter = doc! {"state":"due","$expr":{"$and":[{"$lte":["$next_attempt_at","$$NOW"]},
-    {"$lte":[{"$ifNull":["$lease_until",bson::DateTime::from_millis(0)]},"$$NOW"]}]}};
+    let mut filter = due_release();
     if let Some(id) = id {
         filter.insert("_id", id);
     }
@@ -2509,7 +2571,9 @@ pub(crate) async fn sweep(state: &AppState) -> AppResult<()> {
     for row in stale {
         retire_attempt(state, &row.id, ReleaseReason::StaleSetup).await?;
     }
-    let results: Vec<_> = futures::stream::iter(0..remaining)
+    // Stale setup retirement can itself make a release due.
+    let attempts = release_attempts(&state.db, remaining).await;
+    let results: Vec<_> = futures::stream::iter(0..attempts)
         .map(|_| async {
             let Some(_work) = state.shutdown.background() else {
                 return Ok(());
@@ -2532,8 +2596,12 @@ pub(crate) async fn sweep(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
-pub(crate) fn spawn_worker(state: AppState) -> tokio::task::JoinHandle<()> {
-    state.shutdown.clone().spawn_worker(async move {
+pub(crate) fn spawn_worker(
+    state: AppState,
+    transport: &'static dyn super::nyxbot_channel_connection_service::ConnectionTransport,
+) -> tokio::task::JoinHandle<()> {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::GatewayRelease, async move {
         let mut host_move = super::nyxbot_gateway_host_move::Reconciler::default();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2548,6 +2616,14 @@ pub(crate) fn spawn_worker(state: AppState) -> tokio::task::JoinHandle<()> {
             }
             if sweep(&state).await.is_err() {
                 tracing::debug!("Gateway release maintenance deferred");
+            }
+            if Box::pin(super::nyxbot_channel_connection_service::retry_transfers(
+                &state, transport,
+            ))
+            .await
+            .is_err()
+            {
+                tracing::warn!("Specialist channel maintenance deferred");
             }
         }
     })
@@ -3388,4 +3464,36 @@ mod org_restore_tests {
         assert_eq!(org_restore_retry_delay(5), Duration::hours(6));
         assert_eq!(org_restore_retry_delay(99), Duration::hours(6));
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn release_sweep_checks_for_due_work_before_claiming() {
+    use crate::services::job_health::mongo::page_tests::{add, budget, database, id};
+    let db = database("release_pages").await;
+    let state = crate::test_utils::test_app_state(db.clone());
+    let now = bson::DateTime::now();
+    let later = bson::DateTime::from_millis(now.timestamp_millis() + 3_600_000);
+    budget(DbJob::GatewayRelease, Box::pin(sweep(&state)), 14)
+        .await
+        .unwrap();
+    for (from, to) in [(0, 0), (0, 1), (1, 10), (10, 100), (100, 300)] {
+        add(&db,RELEASES,(from..to).map(|i|doc!{
+            "_id":id(i),"schema_version":1,"owner_user_id":id(i),"channel_id":id(i),"channel_bot_id":id(i),"bot_owner_id":id(i),
+            "platform":"slack","gateway_service_id":id(i),"gateway_base_url":"https://example.invalid","creator_issuer":"test",
+            "binding_id":id(i),"agent_api_key_id":id(i),"route_api_key_id":id(i),"state":"due","reason":"disconnect",
+            "next_attempt_at":later,"attempt_count":0_i64,"revision":1_i64,"created_at":now,"updated_at":now
+        })).await;
+        budget(DbJob::GatewayRelease, Box::pin(sweep(&state)), 9)
+            .await
+            .unwrap();
+    }
+    db.collection::<Document>(RELEASES)
+        .update_one(doc! {"_id":id(299)}, doc! {"$set":{"next_attempt_at":now}})
+        .await
+        .unwrap();
+    assert_eq!(release_attempts(&db, 7).await, 7);
+    assert_eq!(claim(&db, None).await.unwrap().unwrap().id, id(299));
+    assert_eq!(release_attempts(&db, 7).await, 0);
+    db.drop().await.unwrap();
 }

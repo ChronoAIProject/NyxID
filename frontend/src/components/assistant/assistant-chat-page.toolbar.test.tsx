@@ -12,7 +12,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { AssistantChatPage, NyxAgentAssistantChatPage } from "./assistant-chat-page";
+import { NyxAgentAssistantChatPage } from "./assistant-chat-page";
 import { useAuthStore } from "@/stores/auth-store";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import type { NyxAgentAccessMode, NyxAgentAcknowledgement } from "@/schemas/assistant-nyxagent";
@@ -350,18 +350,6 @@ it.each([
     expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
     expect(screen.getByText("No longer needed · Full access · Publish legacy draft")).toBeVisible();
   }
-});
-
-vi.mock("./chat-actor-controls", () => ({ ChatActorControls: () => null }));
-vi.mock("@/hooks/use-assistant-chat", () => ({ useAssistantChat: () => ({
-  visibleConversations: [], session: { title: "New chat", messages: [] }, detailState: { status: "ready" },
-  isStreaming: false, stop: vi.fn(),
-}) }));
-it("keeps the Aevatar composer without permission or model toolbar", () => {
-  const view = render(<QueryClientProvider client={new QueryClient()}><AssistantChatPage /></QueryClientProvider>);
-  expect(screen.getByRole("textbox")).toBeInTheDocument();
-  expect(view.container.querySelector("[data-composer-toolbar]")).toBeNull();
-  expect(screen.queryByRole("button", { name: /Thinking and permissions/ })).not.toBeInTheDocument();
 });
 
 vi.mock("./lazy-voice-panel", async () => {

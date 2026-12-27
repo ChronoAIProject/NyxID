@@ -254,6 +254,7 @@ async fn raw_correction_with_omitted_source_revisions_holds_without_debit() {
     assert!(matches!(error, Error::PayloadConflict), "{error:?}");
     let after = event_status(&f, &correction).await;
     SettlementState::assert_receipt_held(&before, &after);
+    assert_eq!(after.hold_reason.as_deref(), Some("lineage_invalid"));
     assert_eq!(after.validation_status, ValidationStatus::Validated);
     assert_eq!(stream_positions(&f, &correction).await, (4, 4, 4));
     original.state.assert_unchanged(&f).await;

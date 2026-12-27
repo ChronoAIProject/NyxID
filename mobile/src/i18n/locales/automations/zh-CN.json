@@ -189,7 +189,7 @@
   "This automation setup link is invalid. Ask NyxBot for a new link.": "此自动化设置链接无效。请向 NyxBot 获取新链接。",
   "This delivery cannot be replayed.": "无法重放此投递。",
   "This delivery is no longer available for replay. Review the refreshed history.": "此投递已无法重放。请查看刷新的历史记录。",
-  "This run is no longer in the recent run history.": "此次运行已不在最近的运行记录中。",
+  "This run is unavailable.": "此次运行不可用。",
   "Thread": "对话",
   "Thu": "周四",
   "Thursdays": "每周四",

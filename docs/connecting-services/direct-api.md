@@ -14,7 +14,7 @@ The recommended auth method for unattended automation is `X-API-Key`. Generate o
 4. Under `Scopes`, select `proxy` (required for `/api/v1/proxy/...` — without it the proxy returns 403). If your script will also create / update / delete services via `POST /api/v1/keys`, add `write` as well — the management routes gate on `write` or `admin` only (the `services:write` badge is valid as a scope but is **not** honored by the management write check, so don't use it on its own).
 5. Click `Create` and copy the raw key (starts with `nyx_...`). It's shown once.
 
-`<BASE_URL>` in the steps below is `https://nyx-api.chrono-ai.fun` for hosted, `http://localhost:3001` for self-host.
+`<BASE_URL>` in the steps below is `https://api.nyxid.ai` for hosted, `http://localhost:3001` for self-host.
 
 > **Windows users:** Run every command on this page from a Unix-compatible shell — WSL Ubuntu (recommended) or Git Bash both work. See [docs/WINDOWS_SETUP.md](../WINDOWS_SETUP.md) for the one-time setup.
 

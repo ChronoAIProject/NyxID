@@ -143,7 +143,7 @@ impl<'a> TelegramNewService<'a> {
             .secrets
             .contains_key(super::platform_credential_service::VERIFY_TOKEN_FIELD)
         {
-            let secret = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+            let secret = Zeroizing::new(crate::crypto::token::generate_random_token());
             row.secrets.insert(
                 super::platform_credential_service::VERIFY_TOKEN_FIELD.into(),
                 bson::Binary {

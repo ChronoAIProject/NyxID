@@ -1,3 +1,4 @@
+import { showPreloadDrops } from "@/lib/assistant/skill-preload";
 import { ApiError } from "@/lib/api-client";
 import { historyErrorMessage, HISTORY_UNSUPPORTED } from "@/schemas/assistant-history-compat";
 import type { UploadedMessage } from "@/lib/assistant/uploads";
@@ -246,6 +247,13 @@ export function useNyxAgentAssistantChat({
     if (selectedConversationId) await nyxAgentTransport.stop(selectedConversationId);
   }, [selectedConversationId]);
 
+  useEffect(() => {
+    if (enabled && selectedConversationId) {
+      nyxAgentTransport.allowResume(selectedConversationId);
+      return () => nyxAgentTransport.cancelResume(selectedConversationId);
+    }
+  }, [enabled, selectedConversationId]);
+
   // When any agent starts, settles or raises a request, NyxID may have woken
   // the open thread (NyxBot hears back from its specialists), so re-read it.
   // `useNyxAgentThreads` refreshes the thread lists.
@@ -284,6 +292,7 @@ export function useNyxAgentAssistantChat({
       lastDecision.current = now;
       const acknowledgement = await nyxAgentTransport.decide(source.conversationId, id, choice, acceptReducedScope);
       nyxAgentDecisions.complete(source, choice, acknowledgement);
+      if (acknowledgement.preload_drops && isCurrentDecisionActor(source)) showPreloadDrops(acknowledgement);
       return acknowledgement;
     },
     onSettled: async (_acknowledgement, _error, { source }) => {

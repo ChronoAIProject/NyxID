@@ -18,13 +18,17 @@ async fn scrape(jobs: &Arc<Jobs>, runtime: &Runtime) -> String {
         response.headers()["content-type"],
         "text/plain; version=0.0.4; charset=utf-8"
     );
-    String::from_utf8(
-        to_bytes(response.into_body(), 16384)
+    let text = String::from_utf8(
+        to_bytes(response.into_body(), 128 * 1024)
             .await
             .unwrap()
             .to_vec(),
     )
-    .unwrap()
+    .unwrap();
+    // Only some platforms report the allocator, and its values never repeat.
+    text.split_inclusive('\n')
+        .filter(|line| !line.contains("nyxid_allocator_"))
+        .collect()
 }
 
 fn sample(text: &str, name: &str) -> f64 {
@@ -50,13 +54,119 @@ async fn scrape_samples(
         .collect()
 }
 
+#[test]
+fn assistant_histogram_tracks_inclusive_target_and_overflow() {
+    let metrics = assistant::Assistant::default();
+    for micros in [3_000_000, 3_000_001, 60_000_001] {
+        metrics.first_text.observe(Duration::from_micros(micros));
+    }
+    let mut text = String::new();
+    metrics.render(&mut text);
+    for (bound, count) in [
+        ("2", 0.0),
+        ("3", 1.0),
+        ("4", 2.0),
+        ("60", 2.0),
+        ("+Inf", 3.0),
+    ] {
+        let name =
+            format!(r#"nyxid_assistant_phase_seconds_bucket{{phase="first_text",le="{bound}"}}"#);
+        assert_eq!(sample(&text, &name), count);
+    }
+    assert_eq!(
+        sample(
+            &text,
+            r#"nyxid_assistant_phase_seconds_count{phase="first_text"}"#
+        ),
+        3.0
+    );
+    assert_eq!(
+        sample(
+            &text,
+            r#"nyxid_assistant_phase_seconds_sum{phase="first_text"}"#
+        ),
+        66.000002
+    );
+}
+
+#[test]
+fn live_reply_times_each_observed_milestone_once() {
+    let metrics = Arc::new(assistant::Assistant::default());
+    let mut reply = assistant::LiveReply::new(metrics.clone());
+    for (ms, event) in [
+        (10, json!({"event":"turn.notice"})),
+        (20, json!({"event":"turn.status","engine_accepted":false})),
+        (30, json!({"event":"turn.status","engine_accepted":true})),
+        (40, json!({"event":"turn.status","engine_accepted":true})),
+        (50, json!({"event":"block.delta","text":" \n"})),
+        (80, json!({"event":"block.delta","text":"private answer"})),
+        (90, json!({"event":"block.delta","text":"more"})),
+        (100, json!({"event":"turn.completed","status":"completed"})),
+    ] {
+        reply.event(&event, Duration::from_millis(ms));
+    }
+    let mut text = String::new();
+    metrics.render(&mut text);
+    assert!(!text.contains("private answer"));
+    for (phase, seconds) in [
+        ("first_event", 0.01),
+        ("engine_accepted", 0.03),
+        ("first_text", 0.08),
+        ("accepted_to_text", 0.05),
+        ("text_to_terminal", 0.02),
+    ] {
+        let metric = |suffix| {
+            sample(
+                &text,
+                &format!(r#"nyxid_assistant_phase_seconds_{suffix}{{phase="{phase}"}}"#),
+            )
+        };
+        assert_eq!(metric("count"), 1.0);
+        assert_eq!(metric("sum"), seconds);
+    }
+}
+
+#[test]
+fn missing_acceptance_disconnect_and_failed_terminal_leave_gaps() {
+    let metrics = Arc::new(assistant::Assistant::default());
+    assistant::LiveReply::new(metrics.clone())
+        .event(&json!({"event":"turn.notice"}), Duration::from_millis(1));
+    let mut reply = assistant::LiveReply::new(metrics.clone());
+    reply.event(
+        &json!({"event":"block.delta","text":"partial"}),
+        Duration::from_secs(1),
+    );
+    reply.event(
+        &json!({"event":"turn.completed","status":"failed"}),
+        Duration::from_secs(2),
+    );
+    let mut text = String::new();
+    metrics.render(&mut text);
+    let count = |phase| {
+        sample(
+            &text,
+            &format!(r#"nyxid_assistant_phase_seconds_count{{phase="{phase}"}}"#),
+        )
+    };
+    assert_eq!(count("first_event"), 2.0);
+    assert_eq!(count("first_text"), 1.0);
+    assert_eq!(count("engine_accepted"), 0.0);
+    assert_eq!(count("accepted_to_text"), 0.0);
+    assert_eq!(count("text_to_terminal"), 0.0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
     let config = test_app_config();
     let jobs = Arc::new(Jobs::new(&config));
     let runtime = Runtime::default();
     let initial = scrape_samples(&jobs, &runtime).await;
-    assert_eq!(initial.len(), 58);
+    // Job/drain series, assistant histograms, analytics gauge and stages,
+    // product HTTP outcomes, and server milestones.
+    assert_eq!(
+        initial.len(),
+        58 + 20 * 20 + 1 + 24 + 17 * 7 + 17 + 2 * 16 + 2 + 8 * (14 + 16)
+    );
     assert_eq!(initial["nyxid_draining"], 0.0);
     for job in [
         "turn_sweep",
@@ -203,17 +313,17 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| line.starts_with("# HELP "))
             .count(),
-        15
+        33
     );
     let types: Vec<_> = initial
         .lines()
         .filter(|line| line.starts_with("# TYPE "))
         .collect();
-    assert_eq!(types.len(), 15);
+    assert_eq!(types.len(), 33);
     assert!(types.contains(&"# TYPE nyxid_oidc_discovery_requests_total counter"));
     assert_eq!(
         types.iter().filter(|line| line.ends_with(" gauge")).count(),
-        8
+        10
     );
     for family in ["refusals_total", "exhausted_total", "wait_seconds_total"] {
         let name = format!("nyxid_assistant_capacity_{family}");
@@ -234,12 +344,32 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             for label in labels.strip_suffix('}').unwrap().split(',') {
                 let (name, _) = label.split_once('=').unwrap();
                 assert!(
-                    matches!(name, "worker" | "state" | "origin"),
+                    if identity.starts_with("nyxid_assistant_phase_") {
+                        matches!(name, "phase" | "le")
+                    } else if identity.starts_with("nyxid_analytics_pipeline_total") {
+                        matches!(name, "stream" | "stage")
+                    } else if identity.starts_with("nyxid_product_http_operations_total") {
+                        matches!(name, "operation" | "outcome")
+                    } else if identity.starts_with("nyxid_product_milestones_total") {
+                        name == "milestone"
+                    } else if identity
+                        .starts_with("nyxid_mongodb_connection_checkout_duration_seconds_")
+                    {
+                        matches!(name, "outcome" | "le")
+                    } else {
+                        matches!(name, "worker" | "state" | "origin")
+                    },
                     "unexpected label {name}"
                 );
             }
         } else {
-            assert_eq!(identity, "nyxid_draining");
+            assert!(matches!(
+                identity,
+                "nyxid_draining"
+                    | "nyxid_analytics_enabled"
+                    | "nyxid_mongodb_connections_in_use"
+                    | "nyxid_mongodb_connection_checkout_failures_total"
+            ));
         }
     }
     assert_eq!(
@@ -247,7 +377,7 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| !line.starts_with('#'))
             .count(),
-        58
+        58 + 20 * 20 + 1 + 24 + 17 * 7 + 17 + 2 * 16 + 2 + 8 * (14 + 16)
     );
     assert_eq!(sample(&initial, "nyxid_draining"), 0.0);
     for (job, status) in jobs.snapshot() {
@@ -823,5 +953,85 @@ async fn capacity_backoff_only_accumulates_elapsed_refusal_sleep() {
             r#"nyxid_assistant_capacity_wait_seconds_total{origin="trigger"}"#
         ),
         2.25
+    );
+}
+
+#[tokio::test]
+async fn private_scrapes_reuse_background_counts_without_database_commands() {
+    let jobs = Arc::new(Jobs::new(&test_app_config()));
+    let runtime = Runtime::default();
+    mongo::DbJob::Schedules.scope(async {
+        jobs.mongodb.command(Some("users"), "find", false, Duration::ZERO);
+        let before = mongo::Usage::current();
+        for _ in 0..2 {
+            let text = scrape(&jobs, &runtime).await;
+            assert_eq!(sample(&text, r#"nyxid_background_mongodb_commands_total{worker="schedules",command="find"}"#), 1.0);
+        }
+        assert_eq!(mongo::Usage::current(), before);
+    }).await;
+}
+
+#[tokio::test]
+async fn mongo_admission_excludes_auth_and_forwarding_and_includes_nested_phases() {
+    use crate::mw::request_trace::{self, Phase, PhaseTimer};
+    let jobs = Jobs::new(&test_app_config());
+    let command = || {
+        jobs.mongodb
+            .command(Some("usage_meter"), "find", false, Duration::from_millis(7))
+    };
+    request_trace::proxy_phases(async {
+        command();
+        request_trace::start_exchange();
+        PhaseTimer::start(Phase::ConnectionResolution).finish();
+        for _ in 0..2 {
+            let _timer = PhaseTimer::start(Phase::AssistantAdmission);
+            command();
+        }
+        {
+            let _billing = PhaseTimer::start(Phase::BillingAdmission);
+            command();
+            let _funding = PhaseTimer::start(Phase::FundingTransaction);
+            command();
+        }
+        let at_forwarding = request_trace::admission_usage();
+        command();
+        request_trace::observe_model_admission(&jobs, at_forwarding);
+    })
+    .await;
+    let mut text = String::new();
+    jobs.mongodb.render(&mut text);
+    for (phase, commands) in [
+        ("model_admission", 4),
+        ("assistant_check", 2),
+        ("billing_admission", 2),
+        ("funding_transaction", 1),
+        ("connection_resolution", 0),
+    ] {
+        let value = |suffix: &str| {
+            sample(
+                &text,
+                &format!(r#"nyxid_assistant_phase_mongodb_{suffix}{{phase="{phase}"}}"#),
+            )
+        };
+        assert_eq!(value("commands_count"), 1.);
+        assert_eq!(value("commands_sum"), f64::from(commands));
+        assert_eq!(
+            value("duration_seconds_sum"),
+            f64::from(commands * 7) / 1000.
+        );
+    }
+    assert_eq!(
+        sample(
+            &text,
+            r#"nyxid_assistant_phase_mongodb_commands_count{phase="assistant_revalidation"}"#
+        ),
+        0.
+    );
+    assert_eq!(
+        sample(
+            &text,
+            r#"nyxid_assistant_phase_mongodb_commands_bucket{phase="connection_resolution",le="0"}"#
+        ),
+        1.
     );
 }

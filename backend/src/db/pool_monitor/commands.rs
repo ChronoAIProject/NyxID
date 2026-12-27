@@ -1,9 +1,10 @@
-use super::{ClientOptions, EventHandler, HashMap, Instant, Monitor};
+use super::{ClientOptions, Duration, EventHandler, HashMap, Instant, Monitor, ServerAddress};
+use crate::slow_log::WarningLimiter;
 use mongodb::event::command::{CommandEvent, CommandStartedEvent};
 use std::collections::BTreeMap;
 
 // One outstanding wire request per socket. The request id protects a newer
-// command on the same socket from a late completion. Never log the request id.
+// command on the same socket from a late completion.
 #[derive(Default)]
 pub(super) struct Active(HashMap<u32, Command>);
 
@@ -47,9 +48,11 @@ impl Active {
         self.0.remove(&socket);
     }
 
-    fn finish(&mut self, socket: u32, request: i32) {
-        if self.0.get(&socket).is_some_and(|c| c.request == request) {
-            self.release(socket);
+    fn finish(&mut self, socket: u32, request: i32) -> Option<Command> {
+        if self.0.get(&socket)?.request == request {
+            self.0.remove(&socket)
+        } else {
+            None
         }
     }
 
@@ -76,42 +79,103 @@ impl Active {
     }
 }
 
+// Driver duration covers send to reply, excluding the wait reported by CMAP
+// checkout warnings. Keep replies, command documents and errors out of scope.
+// `getMore` is skipped: change streams and tailable cursors use it to wait for
+// new data up to their await time, so its duration is not a slow-query signal.
+fn warn_slow_command(
+    limiter: &WarningLimiter,
+    duration: Duration,
+    command_name: &str,
+    outcome: &str,
+    server: &ServerAddress,
+    request_id: i32,
+) {
+    if command_name != "getMore"
+        && duration >= Duration::from_millis(500)
+        && let Some(suppressed) = limiter.admit()
+    {
+        tracing::warn!(
+            command_name,
+            duration_ms = duration.as_millis(),
+            outcome,
+            %server,
+            request_id,
+            suppressed,
+            "MongoDB command was slow"
+        );
+    }
+}
+
 pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
+    static WARNINGS: WarningLimiter = WarningLimiter::new();
     // MongoDB treats zero as unlimited. Still bound diagnostic storage.
     let max = if max == 0 { 1024 } else { max as usize };
     options.command_event_handler = Some(EventHandler::callback(move |event| {
-        let (connection, request, command) = match event {
+        let (connection, request, name, duration, failed) = match event {
             CommandEvent::Started(e) => {
                 let collection = collection(&e);
-                (
-                    e.connection,
-                    e.request_id,
-                    Some(Command {
-                        request: e.request_id,
-                        start: Instant::now(),
-                        name: e.command_name,
-                        db: e.db,
-                        collection,
-                    }),
-                )
+                let mut pools = monitor.pools.lock().unwrap_or_else(|e| e.into_inner());
+                pools
+                    .entry(e.connection.address)
+                    .or_default()
+                    .commands
+                    .start(
+                        e.connection.id,
+                        Command {
+                            request: e.request_id,
+                            start: Instant::now(),
+                            name: e.command_name,
+                            db: e.db,
+                            collection,
+                        },
+                        max,
+                    );
+                return;
             }
             CommandEvent::Succeeded(e) => {
                 monitor.completed();
-                (e.connection, e.request_id, None)
+                warn_slow_command(
+                    &WARNINGS,
+                    e.duration,
+                    &e.command_name,
+                    "succeeded",
+                    &e.connection.address,
+                    e.request_id,
+                );
+                (
+                    e.connection,
+                    e.request_id,
+                    e.command_name,
+                    e.duration,
+                    false,
+                )
             }
-            CommandEvent::Failed(e) => (e.connection, e.request_id, None),
+            CommandEvent::Failed(e) => {
+                warn_slow_command(
+                    &WARNINGS,
+                    e.duration,
+                    &e.command_name,
+                    "failed",
+                    &e.connection.address,
+                    e.request_id,
+                );
+                (e.connection, e.request_id, e.command_name, e.duration, true)
+            }
             _ => return,
         };
-        let mut pools = monitor.pools.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(command) = command {
-            pools.entry(connection.address).or_default().commands.start(
-                connection.id,
-                command,
-                max,
-            );
-        } else if let Some(pool) = pools.get_mut(&connection.address) {
-            pool.commands.finish(connection.id, request);
-        }
+        let command = monitor
+            .pools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&connection.address)
+            .and_then(|pool| pool.commands.finish(connection.id, request));
+        monitor.metrics.command(
+            command.as_ref().and_then(|c| c.collection.as_deref()),
+            &name,
+            failed,
+            duration,
+        );
     }));
 }
 
@@ -120,7 +184,49 @@ mod tests {
     use super::super::Pool;
     use super::*;
     use futures::StreamExt;
-    use std::time::Duration;
+
+    // The driver's success and failure events are non-exhaustive.
+    #[tokio::test(start_paused = true)]
+    async fn slow_command_logs_only_completion_metadata() {
+        let limiter = WarningLimiter::new();
+        let server = ServerAddress::parse("mongo.internal:27018").unwrap();
+        let logs = crate::slow_log::capture_warnings(async {
+            let log = |ms, outcome, id| {
+                warn_slow_command(
+                    &limiter,
+                    Duration::from_millis(ms),
+                    "find",
+                    outcome,
+                    &server,
+                    id,
+                );
+            };
+            log(499, "failed", 1);
+            log(499, "succeeded", 2);
+            // A change-stream wait neither logs nor takes the once-per-second
+            // slot, and it is not counted as suppressed.
+            warn_slow_command(
+                &limiter,
+                Duration::from_millis(1000),
+                "getMore",
+                "succeeded",
+                &server,
+                9,
+            );
+            log(500, "succeeded", 3);
+            log(700, "failed", 4);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            log(501, "failed", 5);
+        })
+        .await;
+        assert_eq!(
+            logs,
+            concat!(
+                " WARN MongoDB command was slow command_name=\"find\" duration_ms=500 outcome=\"succeeded\" server=mongo.internal:27018 request_id=3 suppressed=0\n",
+                " WARN MongoDB command was slow command_name=\"find\" duration_ms=501 outcome=\"failed\" server=mongo.internal:27018 request_id=5 suppressed=1\n",
+            )
+        );
+    }
 
     #[tokio::test]
     async fn two_get_more_commands_are_visible_until_completion() {

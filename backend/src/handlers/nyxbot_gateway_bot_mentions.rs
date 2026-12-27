@@ -3,20 +3,21 @@
 use super::*;
 
 pub(super) fn desired(row: &NyxbotChannel, bot: &ChannelBot) -> bool {
+    desired_for_identity(row, &bot.platform_bot_id, &bot.platform_bot_username)
+}
+
+pub(super) fn desired_for_identity(row: &NyxbotChannel, bot_id: &str, username: &str) -> bool {
     if !row.gateway_bot_mentions.supported {
         return false;
     }
     match canonical_platform(&row.platform) {
         "telegram" => {
-            bot.platform_bot_id
+            let name = username.trim_start_matches('@');
+            bot_id
                 .parse::<i64>()
-                .is_ok_and(|id| id > 0 && id.to_string() == bot.platform_bot_id)
-                && (5..=32).contains(&bot.platform_bot_username.trim_start_matches('@').len())
-                && bot
-                    .platform_bot_username
-                    .trim_start_matches('@')
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                .is_ok_and(|id| id > 0 && id.to_string() == bot_id)
+                && (5..=32).contains(&name.len())
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         }
         "lark" | "feishu" => row
             .gateway_bot_id
@@ -26,15 +27,18 @@ pub(super) fn desired(row: &NyxbotChannel, bot: &ChannelBot) -> bool {
     }
 }
 
-pub(super) async fn discover(state: &AppState, row: &mut NyxbotChannel) -> AppResult<()> {
-    if !matches!(
+pub(super) fn discovery_due(row: &NyxbotChannel, now: chrono::DateTime<Utc>) -> bool {
+    matches!(
         canonical_platform(&row.platform),
         "telegram" | "lark" | "feishu"
-    ) || row
+    ) && row
         .gateway_bot_mentions
         .checked_at
-        .is_some_and(|at| at + ChronoDuration::minutes(10) > Utc::now())
-    {
+        .is_none_or(|at| at <= now - ChronoDuration::minutes(10))
+}
+
+pub(super) async fn discover(state: &AppState, row: &mut NyxbotChannel) -> AppResult<()> {
+    if !discovery_due(row, Utc::now()) {
         return Ok(());
     }
     let creator = creator_bearer(state, &row.user_id)?;

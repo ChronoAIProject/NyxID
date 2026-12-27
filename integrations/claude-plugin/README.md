@@ -6,14 +6,14 @@ NyxID is a credential broker. This plugin connects Claude to NyxID's hosted MCP 
 
 | Component | Purpose |
 | --- | --- |
-| `.mcp.json` | Registers NyxID's remote MCP server, `https://nyx-api.chrono-ai.fun/mcp` (streamable HTTP). |
+| `.mcp.json` | Registers NyxID's remote MCP server, `https://api.nyxid.ai/mcp` (streamable HTTP). |
 | `skills/nyxid` | Teaches Claude the connect-then-call workflow and to never request secrets in chat. |
 
 The plugin runs no local code, scripts, or hooks.
 
 ## Data and network disclosure
 
-- Claude talks only to `https://nyx-api.chrono-ai.fun`, NyxID's API, over HTTPS.
+- Claude talks only to `https://api.nyxid.ai`, NyxID's API, over HTTPS.
 - Signing in uses OAuth 2.1 with PKCE in your browser at `https://nyxid.ai`. NyxID supports Google, GitHub, and Apple sign-in.
 - When you connect a service, you enter that service's credentials on NyxID's or the provider's own website, never in Claude. NyxID stores them encrypted.
 - When Claude calls a service tool, NyxID forwards the request to that third-party service with the stored credential and returns the response to Claude. Only services available to your account are reachable: the ones you connected, services that need no credential, and services shared with you through an organization you belong to, subject to your grants and organization permissions.

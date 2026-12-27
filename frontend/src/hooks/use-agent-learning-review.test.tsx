@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
@@ -81,4 +82,20 @@ it("returns authoritative readback when learning configuration changes concurren
   assistantJson.mockImplementation(async (_path, init) => init?.method === "PUT" ? { enabled: true, threshold: 20 } : { enabled: true, threshold: 30 });
   const { result } = renderHook(() => useAgentLearningReview("agent", false), { wrapper });
   await expect(result.current.configure.mutateAsync({ enabled: true, threshold: 20 })).resolves.toEqual({ enabled: true, threshold: 30 });
+});
+
+it("reports the files that no longer fit when a proposal is published", async () => {
+  const notify = vi.spyOn(toast, "info").mockReturnValue("notice");
+  const { result } = renderHook(() => useAgentLearningReview("agent", false), { wrapper });
+  assistantJson.mockResolvedValueOnce({
+    status: "pinned", preload_drops: [{ skill_id: "skill", paths: ["SKILL.md", "details.txt"], reason: "byte_limit" }],
+  });
+  try {
+    await result.current.approve.mutateAsync({ proposalId: "proposal" });
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("64 KiB"), expect.objectContaining({
+      description: "SKILL.md, details.txt",
+    }));
+  } finally {
+    notify.mockRestore();
+  }
 });

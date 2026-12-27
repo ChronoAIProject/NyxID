@@ -26,7 +26,6 @@ pub mod agent_bindings;
 pub mod agent_skill_drafts;
 pub mod api_keys;
 pub mod approvals;
-pub mod assistant;
 pub mod assistant_action_effects;
 pub mod assistant_action_effects_endpoints;
 pub mod assistant_action_effects_keys;
@@ -39,6 +38,7 @@ pub mod assistant_agent_learning;
 pub mod assistant_direct;
 #[cfg(test)]
 mod assistant_handoff_test_upstream;
+pub mod assistant_key_request;
 pub mod assistant_readiness;
 pub mod assistant_sharing;
 pub mod auth;
@@ -87,6 +87,7 @@ pub(crate) mod email_verification;
 pub mod endpoints;
 pub mod exact_service_approvals;
 pub mod guest_handoff;
+pub mod guild;
 pub mod health;
 pub mod invite_codes;
 #[cfg(test)]
@@ -191,6 +192,7 @@ pub mod assistant_nyxagent;
 pub mod assistant_onboarding;
 pub mod assistant_platform_models;
 pub mod assistant_team;
+pub mod assistant_workspaces;
 pub mod channel_platforms;
 #[cfg(test)]
 mod curation_tests;

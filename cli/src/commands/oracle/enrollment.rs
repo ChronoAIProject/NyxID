@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use rand::RngCore;
+use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -53,7 +53,7 @@ pub(super) fn valid_credential(value: &str) -> bool {
 
 fn new_credential() -> Zeroizing<String> {
     let mut bytes = Zeroizing::new([0_u8; 32]);
-    rand::thread_rng().fill_bytes(bytes.as_mut());
+    rand_core::OsRng.fill_bytes(bytes.as_mut());
     let encoded = Zeroizing::new(hex::encode(bytes.as_slice()));
     Zeroizing::new(format!("{CREDENTIAL_PREFIX}{}", encoded.as_str()))
 }

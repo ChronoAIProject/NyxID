@@ -1649,6 +1649,7 @@ pub struct ChainVerificationResponse {
     pub chains: Vec<ChainVerifyStatusItem>,
     pub accounts: Option<ChainVerifyStatusItem>,
     pub startup_diagnostics: Vec<StartupDiagnosticItem>,
+    pub identity_events: crate::services::identity_event_service::Diagnostics,
     pub security_effects: crate::services::security_effect_service::SecurityEffectDiagnostics,
 }
 
@@ -1769,6 +1770,7 @@ pub async fn get_chain_verification(
         chains: items,
         accounts: account_status(&state.db).await?,
         startup_diagnostics: active_startup_diagnostics(&state.db).await?,
+        identity_events: crate::services::identity_event_service::diagnostics(&state.db).await?,
         security_effects: crate::services::security_effect_service::diagnostics(&state.db).await?,
     }))
 }
@@ -1800,6 +1802,7 @@ pub async fn run_chain_verification(
         chains,
         accounts: account_status(&state.db).await?,
         startup_diagnostics: active_startup_diagnostics(&state.db).await?,
+        identity_events: crate::services::identity_event_service::diagnostics(&state.db).await?,
         security_effects: crate::services::security_effect_service::diagnostics(&state.db).await?,
     }))
 }
@@ -1886,14 +1889,17 @@ pub struct CreateOAuthClientRequest {
     pub allowed_scopes: Option<Vec<String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct UpdateOAuthClientRequest {
+    pub organization_directory_enabled: Option<bool>,
+    pub identity_event_url: Option<String>,
     #[serde(
         default,
         deserialize_with = "crate::models::nullable_field::deserialize"
     )]
     pub token_issuer: Option<Option<String>>,
     pub first_party_management: Option<bool>,
+    pub org_ids: Option<Vec<String>>,
     pub broker_capability_enabled: Option<bool>,
     pub is_active: Option<bool>,
     pub redirect_uris: Option<Vec<String>>,
@@ -1940,10 +1946,16 @@ impl OAuthClientListQuery {
 
 #[derive(Serialize)]
 pub struct OAuthClientResponse {
+    pub organization_directory_enabled: bool,
+    pub identity_event_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_event_secret: Option<zeroize::Zeroizing<String>>,
     pub token_issuer: Option<String>,
     pub available_issuers: Vec<String>,
     pub recommended_issuer: String,
     pub first_party_management: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub org_ids: Vec<String>,
     pub id: String,
     pub client_name: String,
     pub client_type: String,
@@ -2105,7 +2117,11 @@ fn oauth_client_response(
         redirect_uris: client.redirect_uris,
         allowed_scopes: client.allowed_scopes,
         delegation_scopes: client.delegation_scopes,
+        organization_directory_enabled: client.organization_directory_enabled,
+        identity_event_url: client.identity_event_url,
+        identity_event_secret: None,
         first_party_management: client.first_party_management,
+        org_ids: client.org_ids,
         broker_capability_enabled: client.broker_capability_enabled,
         broker_capability_effective,
         broker_capability_source,
@@ -2168,6 +2184,7 @@ fn oauth_scope_label(scope: &'static str) -> &'static str {
         "email" => "Email",
         "roles" => "Roles",
         "groups" => "Groups",
+        oauth_client_service::ORG_MEMBERSHIPS_SCOPE => "Organization membership roles",
         "offline_access" => "Offline access",
         "proxy" => "Proxy",
         "urn:nyxid:scope:broker_binding" => "Broker binding",
@@ -2488,7 +2505,15 @@ pub async fn update_oauth_client(
         .config
         .validate_token_issuer(body.token_issuer.as_ref().and_then(Option::as_deref))?;
     let changed_fields = oauth_client_update_changed_fields(&body);
-    let management_designation = if let Some(enabled) = body.first_party_management {
+    let privileged = body.first_party_management.is_some()
+        || body.organization_directory_enabled.is_some()
+        || body.identity_event_url.is_some();
+    let identity_event_secret = body
+        .identity_event_url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .map(|_| zeroize::Zeroizing::new(crate::crypto::token::generate_random_token()));
+    let settings = if privileged {
         super::login_client_context::require_first_party_human(&auth_user)?;
         let actor = audit_service::AuditActor::from_auth_user(&auth_user);
         let intent = audit_service::required::intent(
@@ -2497,11 +2522,27 @@ pub async fn update_oauth_client(
             Some(serde_json::json!({
                 "actor_user_id": actor.user_id,
                 "client_id": client_id,
-                "first_party_management": enabled,
+                "first_party_management": body.first_party_management,
+                "organization_directory_enabled": body.organization_directory_enabled,
+                "identity_events_enabled": body.identity_event_url.as_ref().map(|url|!url.is_empty()),
                 "changed_fields": changed_fields,
             })),
         )?;
-        Some((enabled, intent))
+        Some(oauth_client_service::AdminSettings {
+            first_party_management: body.first_party_management,
+            organization_directory_enabled: body.organization_directory_enabled,
+            receiver: body.identity_event_url.as_deref().map(|url| {
+                oauth_client_service::ReceiverUpdate {
+                    url,
+                    secret: identity_event_secret.as_deref().map(String::as_str),
+                    keys: &state.encryption_keys,
+                    jwks: crate::services::identity_event_service::fingerprint(
+                        state.jwt_keys.public_keys(&state.jwk_json),
+                    ),
+                }
+            }),
+            intent,
+        })
     } else {
         None
     };
@@ -2509,7 +2550,8 @@ pub async fn update_oauth_client(
         &state.db,
         &client_id,
         oauth_client_service::AdminUpdateClient {
-            management_designation,
+            settings,
+            org_ids: body.org_ids.as_deref(),
             token_issuer: body.token_issuer,
             client_name,
             redirect_uris: redirect_uris.as_deref(),
@@ -2520,7 +2562,7 @@ pub async fn update_oauth_client(
     )
     .await?;
 
-    if body.first_party_management.is_none() && !changed_fields.is_empty() {
+    if !privileged && !changed_fields.is_empty() {
         audit_service::log_for_user(
             state.db.clone(),
             &auth_user,
@@ -2533,16 +2575,27 @@ pub async fn update_oauth_client(
         );
     }
 
-    Ok(Json(oauth_client_response(
+    let mut response = oauth_client_response(
         &state.config,
         updated,
         None,
         state.broker_policy().broker_require_admin_capability,
-    )))
+    );
+    response.identity_event_secret = identity_event_secret;
+    Ok(Json(response))
 }
 
 fn oauth_client_update_changed_fields(body: &UpdateOAuthClientRequest) -> Vec<&'static str> {
     let mut changed = Vec::new();
+    if body.organization_directory_enabled.is_some() {
+        changed.push("organization_directory_enabled");
+    }
+    if body.identity_event_url.is_some() {
+        changed.push("identity_event_url");
+    }
+    if body.org_ids.is_some() {
+        changed.push("org_ids");
+    }
     if body.token_issuer.is_some() {
         changed.push("token_issuer");
     }
@@ -4005,6 +4058,11 @@ mod operator_route_tests {
             default_service_catalog_slugs: Vec::new(),
             broker_capability_enabled: false,
             first_party_management: false,
+            organization_directory_enabled: false,
+            identity_event_url: None,
+            identity_event_secret_encrypted: None,
+            identity_event_generation: None,
+            org_ids: Vec::new(),
             revocation_webhook_url: None,
             revocation_webhook_secret_encrypted: None,
             connection_webhook_url: None,
@@ -4206,6 +4264,9 @@ mod operator_route_tests {
             Json(UpdateOAuthClientRequest {
                 token_issuer: Some(Some(state.config.jwt_issuer.clone())),
                 first_party_management: None,
+                organization_directory_enabled: None,
+                identity_event_url: None,
+                org_ids: None,
                 broker_capability_enabled: Some(true),
                 is_active: Some(false),
                 redirect_uris: Some(vec![
@@ -4282,6 +4343,9 @@ mod operator_route_tests {
                 Json(UpdateOAuthClientRequest {
                     token_issuer: Some(Some(state.config.jwt_issuer.clone())),
                     first_party_management: None,
+                    organization_directory_enabled: None,
+                    identity_event_url: None,
+                    org_ids: None,
                     broker_capability_enabled: Some(true),
                     is_active: None,
                     redirect_uris: None,
@@ -4319,6 +4383,9 @@ mod operator_route_tests {
             Json(UpdateOAuthClientRequest {
                 token_issuer: None,
                 first_party_management: None,
+                organization_directory_enabled: None,
+                identity_event_url: None,
+                org_ids: None,
                 broker_capability_enabled: None,
                 is_active: None,
                 redirect_uris: None,
@@ -4337,6 +4404,9 @@ mod operator_route_tests {
             Json(UpdateOAuthClientRequest {
                 token_issuer: None,
                 first_party_management: None,
+                organization_directory_enabled: None,
+                identity_event_url: None,
+                org_ids: None,
                 broker_capability_enabled: None,
                 is_active: None,
                 redirect_uris: Some(vec!["javascript:alert(1)".to_string()]),
@@ -4519,6 +4589,7 @@ mod operator_route_tests {
         let response = crate::handlers::oauth::register_client(
             State(state.clone()),
             Ok(Json(crate::handlers::oauth::RegisterClientRequest {
+                client_id: None,
                 client_name: Some("Allowed Before Override".to_string()),
                 redirect_uris: Some(vec!["http://localhost:8080/callback".to_string()]),
                 grant_types: None,
@@ -4545,6 +4616,7 @@ mod operator_route_tests {
         let response = crate::handlers::oauth::register_client(
             State(state),
             Ok(Json(crate::handlers::oauth::RegisterClientRequest {
+                client_id: None,
                 client_name: Some("Rejected After Override".to_string()),
                 redirect_uris: Some(vec!["http://localhost:8081/callback".to_string()]),
                 grant_types: None,

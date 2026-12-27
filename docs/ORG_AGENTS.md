@@ -10,6 +10,11 @@ and membership state. An active Admin or Member with proxy rights is eligible
 for a specialist’s maintainer list, user list or both. A Viewer can inspect
 profile metadata. Service scopes still constrain resource grants and execution.
 
+An active member can [transfer a personal specialist](ADMIN_OWNERSHIP_TRANSFERS.md#specialists)
+to the organization. The accepting Admin initially holds the explicit user and
+maintainer seats. No additional seat goes to the giver. Organization billing,
+member enforcement, limits and memory visibility apply.
+
 ### Specialist limits
 
 Organization-owned specialists use `max_live_subagents` on the organization's
@@ -103,7 +108,15 @@ lane. Guest exposure cannot turn that member’s request into an org-paid guest 
 
 ## Actor, threads and execution
 
-The organization owns the specialist; the acting person owns each conversation,
+[Workspaces](chat/14-guild.md#organization-execution) uses a separate
+organization execution path. Only an admitted job on an active share can
+authorize a hidden thread or tool-free answer. The specialist’s organization
+owns the session, key and charges. Member access, personal history and
+ordinary organization chat keep their existing actor and payer rules.
+The organization’s `max_concurrent_subagent_turns` sets work concurrency.
+The specialist headcount setting `max_live_subagents` remains independent.
+
+In direct chat the organization owns the specialist. The acting person owns each conversation,
 credential, approval and action card. There is no shared organization home thread.
 Home-thread lookup and every history query MUST include the acting person.
 Organization membership MUST NOT confer access to another person's transcript,
@@ -152,8 +165,10 @@ name). They resolve ownership and recheck the maintaining person's authority;
 specialists cannot maintain other agents or self-escalate. Widening operation
 scopes and adding/re-pinning skills retain one-use cards decided by the requesting
 maintainer, bound to the exact agent and change. Destruction retains confirmation.
-Ornn search and pinning use the managing person's own visibility. Attached
-previews and runtime reads keep the acting person as Ornn's signed principal,
+Ornn search and pinning use the managing person's own visibility.
+[Organization work in Workspaces](AGENT_SKILLS.md#organization-specialists-in-workspaces)
+can use reviewed public pins without a member identity. In direct chat,
+attached previews and runtime reads keep the acting person as Ornn's signed principal,
 but use only the owning organization's accessible Ornn connection. Ornn decides
 content visibility for that person, including creator and direct-user access;
 NyxID does not require an additional org grant. Ornn's private org grants receive

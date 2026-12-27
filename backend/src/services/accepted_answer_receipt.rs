@@ -1,4 +1,5 @@
 //! Observational reconciliation of CMA's terminal primary-answer receipt.
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -260,7 +261,8 @@ pub(crate) async fn reconcile(state: &AppState, event: &str) -> AppResult<()> {
 }
 
 pub(crate) fn spawn_sweep(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::LateDelivery, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while let Some(_work) = state.shutdown.tick(&mut interval).await {

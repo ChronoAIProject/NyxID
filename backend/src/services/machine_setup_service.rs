@@ -1,4 +1,5 @@
 //! Owner-reviewed setup intents and device-style machine pairing.
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::{
     errors::{AppError, AppResult},
     models::machine_setup::{COLLECTION_NAME, Choices, MachineSetup},
@@ -10,7 +11,7 @@ use mongodb::{
     bson::{self, doc},
     options::ReturnDocument,
 };
-use rand::Rng;
+use rand::RngExt;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -200,10 +201,10 @@ pub async fn initiate(
         let code: String = (0..8)
             .map(|_| {
                 let alphabet = b"23456789ABCDEFGHJKMNPQRSTVWXYZ";
-                alphabet[rand::thread_rng().gen_range(0..alphabet.len())] as char
+                alphabet[crate::crypto::os_rng().random_range(0..alphabet.len())] as char
             })
             .collect();
-        let device = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+        let device = Zeroizing::new(crate::crypto::token::generate_random_token());
         let now = Utc::now();
         let row = MachineSetup {
             id: uuid::Uuid::new_v4().to_string(),

@@ -888,6 +888,48 @@ const assistantAutomationsRoute = createRoute({
   component: () => <AssistantPage view="automations" />,
 });
 
+const assistantWorkspacesRoute = createRoute({
+  path: "/assistant/workspaces",
+  getParentRoute: () => assistantLayout,
+  beforeLoad: standaloneAuthBeforeLoad,
+  validateSearch: withAccountPanelSearch((search: Record<string, unknown>): {
+    workspace?: string; recurring?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1;
+  } => ({
+    ...(typeof search.recurring === "string" ? { recurring: search.recurring } : {}),
+    ...(search.activity === 1 ? { activity: 1 as const } : {}),
+    ...(search.map === "team" || search.map === "work" ? { map: search.map } : {}),
+    ...(search.tree === true ? { tree: true } : {}),
+    ...(typeof search.workspace === "string" ? { workspace: search.workspace } : {}),
+    ...(typeof search.item === "string" ? { item: search.item } : {}),
+  })),
+  component: () => <AssistantPage view="workspaces" />,
+});
+
+const assistantWorkspaceShareRoute = createRoute({
+  path: "/assistant/workspaces/share",
+  getParentRoute: () => assistantLayout,
+  beforeLoad: standaloneAuthBeforeLoad,
+  validateSearch: withAccountPanelSearch((search) => ({
+    ...(typeof search.workspace === "string" ? { workspace: search.workspace } : {}),
+    ...(typeof search.client_id === "string" ? { client_id: search.client_id } : {}),
+    ...(typeof search.return_to === "string" ? { return_to: search.return_to } : {}),
+  })),
+  component: () => <AssistantPage view="workspace-share" />,
+});
+
+const assistantWorkspaceAgentRoute = createRoute({
+  path: "/assistant/workspaces/agent",
+  getParentRoute: () => assistantLayout,
+  beforeLoad: standaloneAuthBeforeLoad,
+  validateSearch: (search: Record<string, unknown>) => ({
+    ...(typeof search.agent === "string" ? { agent: search.agent } : {}),
+    ...(search.tab !== undefined ? { tab: typeof search.tab === "string" ? search.tab : "" } : {}),
+    ...(typeof search.client_id === "string" ? { client_id: search.client_id } : {}),
+    ...(typeof search.return_to === "string" ? { return_to: search.return_to } : {}),
+  }),
+  component: () => <AssistantPage view="workspace-agent" />,
+});
+
 const assistantMachinesRoute = createRoute({
   path: "/assistant/machines",
   onError: (error) => captureUnexpectedNyxbotError(error, "/assistant/machines"),
@@ -1032,7 +1074,9 @@ const keysRoute = createRoute({
   // service scope in the Agent Key create dialog.
   validateSearch: (
     search: Record<string, unknown>,
-  ): { tab?: string; slug?: string; action?: string; service?: string; view?: string; pool?: string; org?: string } => ({
+  ): { tab?: string; slug?: string; action?: string; service?: string; view?: string; pool?: string; org?: string; keyRequest?: string } => ({
+    ...(typeof search.keyRequest === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(search.keyRequest)
+      ? { keyRequest: search.keyRequest } : {}),
     ...(import.meta.env.DEV && search.view === "routing" ? { view: "routing" } : {}),
     ...(typeof search.tab === "string" ? { tab: search.tab } : {}),
     ...(typeof search.slug === "string" && search.slug.length > 0
@@ -1523,6 +1567,9 @@ const routeTree = rootRoute.addChildren([
     assistantApprovalsRoute,
     assistantAutomationsRoute,
     assistantMachinesRoute,
+    assistantWorkspacesRoute,
+    assistantWorkspaceShareRoute,
+    assistantWorkspaceAgentRoute,
     assistantSandboxesRoute,
     assistantSandboxDetailRoute,
     assistantCmaAgentRoute,

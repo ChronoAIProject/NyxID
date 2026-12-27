@@ -12,7 +12,7 @@ interface GlyphProps {
   readonly className?: string;
 }
 
-type GlyphName = "home" | "automations" | "machines" | "plugins" | "approvals" | "search" | "panel";
+type GlyphName = "home" | "automations" | "machines" | "workspaces" | "plugins" | "approvals" | "search" | "panel";
 
 const FILL = { fill: "var(--nav-glyph-fill, none)" } as const;
 
@@ -62,6 +62,15 @@ export function AutomationsGlyph({ className }: GlyphProps) {
       <path d="M19.8 12.3a7.8 7.8 0 1 1-2.3-5.5" />
       <path d="M19.9 3.9v3.6h-3.6" />
       <path d="M12 8.3v4.2l2.7 1.7" />
+    </Glyph>
+  );
+}
+
+export function WorkspacesGlyph({ className }: GlyphProps) {
+  return (
+    <Glyph name="workspaces" className={className} strokeWidth={NAV_STROKE}>
+      <rect x="3" y="4" width="18" height="16" rx="3" style={FILL} />
+      <path d="M8 9v6m4-6v3m4-3v5" />
     </Glyph>
   );
 }

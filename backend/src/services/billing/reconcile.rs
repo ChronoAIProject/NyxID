@@ -1,5 +1,6 @@
 #[cfg(test)]
 use crate::models::credits::Credits;
+use crate::services::job_health::mongo::DbJob;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -248,7 +249,9 @@ impl BillingReconciler {
             .scope(Cell::new(true), async {
                 let pass = async {
                     if application_due {
-                        self.run_sandbox_application(&mut report).await
+                        DbJob::SandboxDebit
+                            .scope(self.run_sandbox_application(&mut report))
+                            .await
                     } else {
                         self.run_steps(&mut report, &token).await
                     }
@@ -1075,12 +1078,10 @@ pub(crate) fn spawn_reconcile_worker(
 ) -> Option<tokio::task::JoinHandle<()>> {
     let shutdown = crate::services::shutdown::process();
     (interval_secs > 0).then(|| {
-        shutdown.spawn_worker(run_reconcile_worker(
-            reconciler,
-            interval_secs,
-            job,
-            shutdown.clone(),
-        ))
+        shutdown.spawn_recurring(
+            DbJob::BillingReconcile,
+            run_reconcile_worker(reconciler, interval_secs, job, shutdown.clone()),
+        )
     })
 }
 
@@ -1338,6 +1339,7 @@ mod tests {
         UsageMeterRow {
             model_tariff: None,
             org_channel_guest: None,
+            workspace_execution: None,
             stuck_request_exit: None,
             rollup_pending: true,
             id: Uuid::new_v4().to_string(),

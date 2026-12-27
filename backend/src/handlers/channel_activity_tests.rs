@@ -1,4 +1,5 @@
 use super::*;
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::models::channel_activity::NOTIFICATIONS_COLLECTION;
 use crate::services::{
     channel_activity_callback_service as callbacks, channel_activity_service as activities,

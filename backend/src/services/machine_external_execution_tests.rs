@@ -34,7 +34,9 @@ struct Fixture {
     grant_id: String,
 }
 async fn fixture(name: &str) -> Fixture {
-    let db = connect_transaction_test_database(name).await;
+    fixture_on(connect_transaction_test_database(name).await).await
+}
+async fn fixture_on(db: Database) -> Fixture {
     super::super::machine_access_service::ensure_indexes(&db)
         .await
         .unwrap();
@@ -1959,6 +1961,82 @@ async fn external_gateway_retry_reloads_current_node_runtime() {
 // These races pause the actual mounted service consumer at its first source
 // snapshot; competing production calls commit, rather than injecting errors or
 // relying on sleeps. Only the tested future inherits the task-local barrier.
+#[tokio::test]
+async fn external_poll_retries_gateway_conflict_when_job_finishes() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    let conflicts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = conflicts.clone();
+    let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        "poll_gateway_finish",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Failed(event) = event
+                && event.command_name == "update"
+                && matches!(event.failure.kind.as_ref(), mongodb::error::ErrorKind::Command(e) if e.code == 112)
+                && event.failure.contains_label("TransientTransactionError")
+            {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }),
+    )
+    .await;
+    let f = fixture_on(db).await;
+    let source = gateway_oauth_source(&f).await;
+    let (peer, mut requests) = peer(&f).await;
+    let id = execute(&f, &source).await;
+    assert_eq!(requests.recv().await.unwrap().operation, Operation::Exec);
+    let persisted = job(&f, &id).await;
+    let hook = grants::SourceSnapshotHook::new(&f.state.db, &f.owner);
+    let poll = grants::SOURCE_SNAPSHOT_HOOK.scope(hook.clone(), async {
+        dispatch_authorized(
+            &f.state,
+            &source,
+            "nyx__machine_job",
+            &mut json!({"machine":f.node.id,"job_id":id,"wait_secs":5}),
+        )
+        .await
+    });
+    let complete = async {
+        hook.wait().await;
+        // The job's own gateway request fences the owner row after the poll
+        // read it, then the Node reports completion before the poll retries.
+        gateway_auth(&f.state.db, &persisted).await.unwrap();
+        finish_observed(
+            &f.state.db,
+            &id,
+            &f.node.id,
+            &persisted.runtime_id,
+            &json!({"status":"finished","exit_code":0}),
+        )
+        .await
+        .unwrap();
+        conflicts.store(0, std::sync::atomic::Ordering::SeqCst);
+        hook.release();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(poll, complete)
+    })
+    .await
+    .expect("poll and gateway completion");
+    assert!(
+        conflicts.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the paused poll must retry a real write conflict"
+    );
+    let result = result.expect("a job that finished during the retry still returns output");
+    assert_eq!(result["job_id"], id);
+    assert_eq!(result["stdout"], "bounded test output");
+    assert_eq!(
+        requests.recv().await.unwrap().operation,
+        Operation::Job,
+        "a finished job is read without renewal"
+    );
+    assert!(requests.try_recv().is_err());
+    let finished = job(&f, &id).await;
+    assert_eq!(finished.state, "finished");
+    assert_eq!(finished.binding, persisted.binding);
+    peer.abort();
+    f.state.db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn external_poll_retry_preserves_original_oauth_source_during_renewal() {
     let f = fixture("poll_retry_oauth_renewal").await;

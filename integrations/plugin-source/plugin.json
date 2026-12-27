@@ -1,7 +1,7 @@
 {
   "name": "nyxid",
-  "version": "0.9.0",
-  "mcp_url": "https://nyx-api.chrono-ai.fun/mcp",
+  "version": "0.10.0",
+  "mcp_url": "https://api.nyxid.ai/mcp",
   "homepage": "https://nyxid.ai",
   "repository": "https://github.com/ChronoAIProject/NyxID",
   "license": "Apache-2.0",
@@ -44,7 +44,7 @@
         "composerIcon": "./assets/composer-icon.svg",
         "logo": "./assets/logo.svg"
       },
-      "release_notes": "Ships a single MCP-first NyxID skill instead of the CLI skill family, declares behavior hints on every tool, and explains how to share more services with the app."
+      "release_notes": "Connects to NyxID at its new address, https://api.nyxid.ai. Sign in once more after the update; connected services and settings stay as they are."
     }
   }
 }

@@ -426,7 +426,10 @@ pub(crate) async fn decide_authored_with_scope(
     mut card: crate::models::assistant_acknowledgement::AssistantAcknowledgement,
     allow: bool,
     accept_reduced_scope: bool,
-) -> AppResult<crate::models::assistant_acknowledgement::AssistantAcknowledgement> {
+) -> AppResult<(
+    crate::models::assistant_acknowledgement::AssistantAcknowledgement,
+    Option<Value>,
+)> {
     super::login_client_context::require_first_party_human(auth)?;
     let actor = auth.user_id.to_string();
     let reference = card
@@ -437,7 +440,7 @@ pub(crate) async fn decide_authored_with_scope(
         .await?;
     let actions = review::authored_actions(state, &actor, &card).await?;
     if card.status == "denied" || (allow && actions.state == "pinned" && card.status == "used") {
-        return Ok(card);
+        return Ok((card, None));
     }
     let deny_proposal = actions.contains(review::AuthoredAction::Deny);
     let permitted = if allow {
@@ -484,7 +487,7 @@ pub(crate) async fn decide_authored_with_scope(
             state, &actor, &card,
         ))
         .await;
-        return Ok(card);
+        return Ok((card, None));
     }
     if !matches!(card.status.as_str(), "allowed" | "used") {
         review::audit_withheld_decision(&state.db, &actor, &card, &actions, allow).await;
@@ -503,6 +506,7 @@ pub(crate) async fn decide_authored_with_scope(
     let attempt = review::publication_attempt(state, &actor, &reference).await?;
     let mut binding_failure_code = None;
     let mut binding_failure_rules = Vec::new();
+    let mut drops = None;
     let decision: AppResult<()> = async {
         let binding = review::approval_binding_typed(
             state,
@@ -528,7 +532,7 @@ pub(crate) async fn decide_authored_with_scope(
             accept_reduced_scope,
         ))
         .await?;
-        Box::pin(review::approve(
+        let result = Box::pin(review::approve(
             state,
             &chat,
             &reference.agent_id,
@@ -538,6 +542,7 @@ pub(crate) async fn decide_authored_with_scope(
             &reader,
         ))
         .await?;
+        drops = result.get("preload_drops").cloned();
         Ok(())
     }
     .await;
@@ -583,7 +588,7 @@ pub(crate) async fn decide_authored_with_scope(
     ))
     .await;
     card.status = "used".into();
-    Ok(card)
+    Ok((card, drops))
 }
 
 #[derive(Deserialize)]

@@ -234,7 +234,12 @@ export function AuthFlow({
       setPanel(target);
     }
 
+    const focusedBefore = document.activeElement;
     setTimeout(() => {
+      // Someone who already moved to another field keeps the focus there.
+      // Otherwise the rest of a password lands in the readable email field.
+      const focused = document.activeElement;
+      if (focused !== focusedBefore && focused !== document.body) return;
       if (target === 0) loginEmailRef.current?.focus();
       else if (target === 1) inviteInputRef.current?.focus();
       else nameInputRef.current?.focus();

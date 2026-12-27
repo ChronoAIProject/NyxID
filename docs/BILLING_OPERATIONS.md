@@ -740,9 +740,17 @@ debug logging for `nyxid` (`RUST_LOG=nyxid=debug,tower_http=info`) to see
 For failures, check `wallet_balances` in Integrity's `billing_reconcile_steps`
 diagnostic and the provider error logs. Check active
 settlement, transfer or expiry operations and outstanding deliveries. For raw
-Sandbox wallets, also check `billing:sandbox-raw-finance-v1` in
+Sandbox wallets, also check `billing:sandbox-raw-finance-v2` in
 `GET /api/v1/admin/security-readiness`. Webhooks can refresh eligible wallets
 independently of the scan. [Sandbox delivery and wallet publication](CMA_BILLING.md#ledger-and-provider-recovery)
+
+Raw Sandbox settlement attempts one unfinished fact per call, with up to 32
+calls per application pass. A large event or many persistent holds can consume
+this budget. Failed attempts still count and a partial event keeps its rotation
+hint across passes. A failure at the highest unfinished index backs off for
+five seconds. Requeued events yield to older due events as time advances.
+Each attempt rereads the event's application summaries, so larger events
+increase database reads. [Investigating held settlement](CMA_BILLING.md#investigating-held-settlement)
 
 Automatic and manual chain verification discard losing `Ok` scans, always log a local
 `Broken` at error level and retry its publication up to three times (on conflict,

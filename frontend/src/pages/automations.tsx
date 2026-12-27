@@ -1,3 +1,4 @@
+import { AutomationTransferAction, AutomationTransferNote, AutomationWebhookSetup } from "@/components/shared/automation-transfer";
 import { ACCOUNT_PANEL_KEYS } from "@/lib/assistant/account-panel-search";
 import { useAccountPanel } from "@/hooks/use-account-panel";
 import { useNotificationSettings, usePushDevices } from "@/hooks/use-approvals";
@@ -264,7 +265,7 @@ function Warnings({ row }: { readonly row: TriggerResponse }) {
           {automationPushMessage(row.last_run.notification_delivery)}
         </span>
       )}
-      {row.pause_reason && (
+      {row.transfer_setup ? <AutomationTransferNote row={row} /> : row.pause_reason && (
         <span className="block type-body text-ask">
           {automationPauseReason(row.pause_reason)}
         </span>
@@ -707,6 +708,8 @@ function AutomationPanel({
               <AssistantButton variant="quiet" onClick={() => setEditing(true)}>
                 {translateUi("Change")}
               </AssistantButton>
+              {row.delivery.type === "assistant" && !row.transfer_setup && <AutomationTransferAction row={row} />}
+              {row.transfer_setup && row.source === "webhook" && <AutomationWebhookSetup row={row} onSecrets={onSecrets} />}
               <AssistantButton variant="deny" className="ml-auto" onClick={() => setDeleting(true)}>
                 {translateUi("Delete")}
               </AssistantButton>

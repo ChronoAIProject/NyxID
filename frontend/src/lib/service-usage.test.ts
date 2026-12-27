@@ -22,6 +22,16 @@ const row = (overrides: Partial<BillingUsageRow>): BillingUsageRow => ({
 });
 
 describe("serviceUsageSummary", () => {
+  it("marks provisional funding in the period and the affected day", () => {
+    const day = "2026-01-03T00:00:00Z";
+    const rows = [row({ day, funding_pending: true, estimated_credits: "1", wallet_credits: "1" })];
+    const pending = { charged: null, fundingPending: true };
+    expect(serviceUsageSummary(rows, "llm-deepseek")).toMatchObject(pending);
+    const days = serviceUsageDaily(rows, "llm-deepseek", "7d", new Date(day));
+    expect(days?.at(-1)).toMatchObject(pending);
+    expect(days?.at(-2)?.fundingPending).toBe(false);
+  });
+
   it("counts token-metered calls from events and splits funding", () => {
     const summary = serviceUsageSummary(
       [

@@ -54,7 +54,7 @@ export function WebDeviceLogin({
   returnTo,
   isOpen: controlledOpen,
   onOpenChange,
-  triggerLabel = "Continue with the NyxID app",
+  triggerLabel = translateUi("Continue with the NyxID app"),
   triggerIcon,
   disabled = false,
   transport,

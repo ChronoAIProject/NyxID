@@ -1,0 +1,361 @@
+//! Enrich only visible, already projected rows. No counters, identities or
+//! restart estimates from another person's queue cross the response boundary.
+use super::*;
+use crate::AppState;
+use futures::TryStreamExt;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Surface {
+    Item,
+    Items,
+    Agents,
+    Team,
+    Activity,
+    Questions,
+}
+
+impl Surface {
+    pub(super) fn rows(self, page: &mut Value) -> &mut [Value] {
+        if matches!(self, Self::Item) {
+            return std::slice::from_mut(page);
+        }
+        let key = if matches!(self, Self::Team) {
+            "agents"
+        } else {
+            "items"
+        };
+        page.get_mut(key)
+            .and_then(Value::as_array_mut)
+            .map_or(&mut [], Vec::as_mut_slice)
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Self::Agents | Self::Team => "remote_id",
+            Self::Questions => "ask",
+            _ => "item",
+        }
+    }
+    fn id(self, row: &Value) -> Option<&str> {
+        match self {
+            Self::Activity => row["item"]["id"].as_str(),
+            Self::Item | Self::Items
+                if !matches!(
+                    row["status"].as_str(),
+                    Some("queued" | "waiting" | "in_review" | "working")
+                ) =>
+            {
+                None
+            }
+            Self::Questions if row["state"] != "open" => None,
+            _ => row["id"].as_str(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Stored {
+    reason: Reason,
+    until: Option<DateTime>,
+}
+
+fn project(wait: Stored, budget: Budget, kind: OwnerKind, own: bool) -> Value {
+    let mut result = json!({"work":match budget {Budget::Work=>"start",Budget::Questions=>"question"},
+        "reason":match wait.reason {
+            Reason::Busy=>"busy",
+            _ if !own=>"owner_limit",
+            other=>other.code(),
+        }
+    });
+    if own && wait.reason != Reason::Busy {
+        result["limit"] = json!(budget.limit(kind, wait.reason));
+        if let Some(t) = wait.until {
+            result["resumes_at"] = json!(t.to_chrono());
+        }
+    }
+    result
+}
+
+pub(crate) async fn annotate(
+    state: &AppState,
+    workspace: &str,
+    viewer: Option<&str>,
+    surface: Surface,
+    page: &mut Value,
+) -> AppResult<()> {
+    let Some(config) = &state.guild else {
+        return Ok(());
+    };
+    let rows = surface.rows(page);
+    let ids: Vec<_> = rows.iter().filter_map(|r| surface.id(r)).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let key = surface.key();
+    let mut waits = HashMap::new();
+    let mut administration = HashMap::new();
+    for (budget, collection, phase) in [
+        (Budget::Work, guild_run::COLLECTION_NAME, "offered"),
+        (Budget::Questions, guild_answer::COLLECTION_NAME, "pending"),
+    ] {
+        if matches!((surface, budget), (Surface::Questions, Budget::Work)) {
+            continue;
+        }
+        let filter = doc! {"runtime_id":&config.runtime_id,"workspace_id":workspace,"phase":phase,
+        "revoked":{"$ne":true},"local_wait.reason":{"$type":"string"},key:{"$in":ids.clone()}};
+        let mut cursor=state.db.collection::<Document>(collection).aggregate([
+            doc!{"$match":filter},
+            doc!{"$sort":{"sequence":-1}},
+            doc!{"$group":{"_id":format!("${key}"),"agent":{"$first":"$remote_id"},"owner":{"$first":"$user_id"},"owner_kind":{"$first":"$owner_kind"},"wait":{"$first":"$local_wait"}}},
+        ]).await?;
+        while let Some(row) = cursor.try_next().await? {
+            let (Ok(id), Ok(owner), Ok(wait)) = (
+                row.get_str("_id"),
+                row.get_str("owner"),
+                row.get_document("wait"),
+            ) else {
+                continue;
+            };
+            let Ok(wait) = bson::from_document::<Stored>(wait.clone()) else {
+                continue;
+            };
+            if wait.until.is_some_and(|until| until <= DateTime::now()) {
+                continue;
+            }
+            let agent = row.get_str("agent").ok();
+            let Some(visible) = rows.iter().find(|r| surface.id(r) == Some(id)) else {
+                continue;
+            };
+            let assigned = match (surface, budget) {
+                (Surface::Item | Surface::Items, Budget::Work) => {
+                    if visible["status"] != "queued" || visible["assignee"]["type"] == "member" {
+                        continue;
+                    }
+                    visible["assignee"]["id"]
+                        .as_str()
+                        .filter(|_| visible["assignee"]["type"] == "agent")
+                        .or_else(|| visible["assigned_to"]["agent"].as_str())
+                }
+                (Surface::Questions, _) => visible["to"]["id"].as_str(),
+                (Surface::Agents | Surface::Team, _) => {
+                    if visible["runtime_id"]
+                        .as_str()
+                        .is_some_and(|id| id != config.runtime_id)
+                    {
+                        continue;
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if assigned.is_some() && assigned != agent {
+                continue;
+            }
+            let (kind, own) = if row.get_str("owner_kind").ok() == Some("organization") {
+                let admin = match viewer {
+                    Some(viewer) => match administration.entry(owner.to_owned()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+                            crate::services::org_service::is_admin(&state.db, viewer, owner)
+                                .await?,
+                        ),
+                    },
+                    None => false,
+                };
+                (OwnerKind::Organization, admin)
+            } else {
+                (OwnerKind::Person, viewer == Some(owner))
+            };
+            let detail = project(wait, budget, kind, own);
+            let entry = waits.entry(id.to_owned()).or_insert_with(|| detail.clone());
+            if entry["reason"] == "busy" {
+                *entry = detail;
+            }
+        }
+    }
+    let mut pending = Vec::new();
+    for (collection, work) in [
+        (guild_run::COLLECTION_NAME, "start"),
+        (guild_answer::COLLECTION_NAME, "question"),
+    ] {
+        if work == "start" && matches!(surface, Surface::Questions) {
+            continue;
+        }
+        let mut filter = doc! {"workspace_id":workspace,"runtime_id":&config.runtime_id,"owner_kind":"organization",
+        "revoked":{"$ne":true},key:{"$in":&ids}};
+        if work == "start" {
+            filter.extend(doc! {"$or":[
+                {"phase":{"$in":["waiting","offered"]}},
+                {"phase":{"$in":["settled","finishing"]},"delivery_wait_at":{"$type":"date"}}
+            ]});
+        } else {
+            filter.extend(doc! {"phase":"pending"});
+        }
+        let mut cursor = state
+            .db
+            .collection::<Document>(collection)
+            .find(filter)
+            .projection(
+                doc! {key:1,"answered":1,"delivery_wait_at":1,"card":1,"credit_wait":1,
+                "credit_reason":1,"user_id":1,"remote_id":1,"agent_id":1,"generation":1},
+            )
+            .await?;
+        while let Some(row) = cursor.try_next().await? {
+            let Ok(id) = row.get_str(key) else { continue };
+            let Some(visible) = rows.iter().find(|r| surface.id(r) == Some(id)) else {
+                continue;
+            };
+            if (matches!(surface, Surface::Agents | Surface::Team)
+                && visible["runtime_id"]
+                    .as_str()
+                    .is_some_and(|id| id != config.runtime_id))
+                || visible["assignee"]["type"] == "member"
+                || (visible["assignee"]["type"] == "agent"
+                    && visible["assignee"]["id"].as_str() != row.get_str("remote_id").ok())
+                || (visible["to"]["type"] == "agent"
+                    && visible["to"]["id"].as_str() != row.get_str("remote_id").ok())
+            {
+                continue;
+            }
+            pending.push((row, work));
+        }
+    }
+    // Offers and questions may arrive after a publication was suspended.
+    // Read the decision for their exact share and generation on this page.
+    let mut suspended = std::collections::HashSet::new();
+    if !pending.is_empty() {
+        let agents = pending
+            .iter()
+            .filter_map(|(row, _)| row.get_str("agent_id").ok())
+            .collect::<Vec<_>>();
+        let mut shares = state
+            .db
+            .collection::<Document>(crate::models::guild_share::COLLECTION_NAME)
+            .find(
+                doc! {"workspace_id":workspace,"runtime_id":&config.runtime_id,"desired":true,
+                "agent_id":{"$in":agents},"organization.requires_confirmation":true},
+            )
+            .projection(doc! {"agent_id":1,"user_id":1,"remote_id":1,"generation":1})
+            .await?;
+        while let Some(s) = shares.try_next().await? {
+            if let (Ok(agent), Ok(owner), Ok(remote), Ok(generation)) = (
+                s.get_str("agent_id"),
+                s.get_str("user_id"),
+                s.get_str("remote_id"),
+                s.get_i64("generation"),
+            ) {
+                suspended.insert((
+                    agent.to_owned(),
+                    owner.to_owned(),
+                    remote.to_owned(),
+                    generation,
+                ));
+            }
+        }
+    }
+    let mut names = HashMap::new();
+    let owners: Vec<_> = pending
+        .iter()
+        .filter_map(|(r, _)| r.get_str("user_id").ok())
+        .collect();
+    if !owners.is_empty() {
+        let mut orgs = state
+            .db
+            .collection::<Document>(crate::models::user::COLLECTION_NAME)
+            .find(doc! {"_id":{"$in":owners},"user_type":"org","is_active":true})
+            .projection(doc! {"display_name":1})
+            .await?;
+        while let Some(row) = orgs.try_next().await? {
+            if let (Ok(id), Ok(name)) = (row.get_str("_id"), row.get_str("display_name")) {
+                names.insert(id.to_owned(), name.to_owned());
+            }
+        }
+    }
+    let deadline = tokio::time::Instant::now() + limits::DIRECTORY_TIMEOUT;
+    let mut reviewers = HashMap::new();
+    for (row, work) in &pending {
+        let (Ok(id), Ok(owner)) = (row.get_str(key), row.get_str("user_id")) else {
+            continue;
+        };
+        let confirmation = match (
+            row.get_str("agent_id"),
+            row.get_str("remote_id"),
+            row.get_i64("generation"),
+        ) {
+            (Ok(agent), Ok(remote), Ok(generation)) => suspended.contains(&(
+                agent.to_owned(),
+                owner.to_owned(),
+                remote.to_owned(),
+                generation,
+            )),
+            _ => false,
+        };
+        if *work == "question"
+            && waits
+                .get(id)
+                .is_some_and(|wait| !confirmation || wait["work"] == "start")
+        {
+            continue;
+        }
+        let wait = if confirmation {
+            json!({"work":work,"reason":"needs_confirmation"})
+        } else if row.get_datetime("delivery_wait_at").is_ok()
+            || row.get_str("credit_reason") == Ok("publication")
+        {
+            json!({"work":work,"reason":"organization_wait"})
+        } else if row.get_bool("credit_wait") == Ok(true) {
+            let mut wait =
+                json!({"reason":"organization_credit","work":work,"organization":names.get(owner)});
+            let code = row
+                .get_str("credit_reason")
+                .ok()
+                .and_then(super::super::credit::Reason::parse);
+            if code == Some(super::super::credit::Reason::Retry) {
+                wait["reason"] = json!("provider_retry");
+            } else if let (Some(viewer), Ok(agent), Some(code)) =
+                (viewer, row.get_str("agent_id"), code)
+            {
+                let allowed = match reviewers.entry((owner, agent)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+                        super::super::registration::manager(&state.db, viewer, agent)
+                            .await
+                            .is_ok_and(|(a, _)| a.user_id == owner),
+                    ),
+                };
+                if allowed {
+                    wait["funding"] = json!(code.code())
+                }
+            }
+            wait
+        } else if row.get_bool("answered") == Ok(true) {
+            continue;
+        } else if let Ok(card) = row.get_str("card") {
+            let mine = if let Some(viewer) = viewer {
+                tokio::time::timeout_at(
+                    deadline,
+                    Box::pin(super::super::worker::authorization::reviews::can_review(
+                        state, viewer, card,
+                    )),
+                )
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            json!({"work":work,"reason":if mine{"review"}else{"approval"}})
+        } else {
+            continue;
+        };
+        waits.insert(id.to_owned(), wait);
+    }
+    for row in rows {
+        if let Some(id) = surface.id(row)
+            && let Some(wait) = waits.get(id)
+        {
+            row["local_wait"] = wait.clone();
+        }
+    }
+    Ok(())
+}

@@ -179,6 +179,7 @@ export function useBillingUsage(period?: BillingUsagePeriod, bucket?: "day", own
       const response = await api.get<unknown>(billingUsagePath(period, bucket, ownerId), { authorityGuard: billingActorGuard(userId) });
       return checkedOwner(billingUsageResponseSchema.parse(response), ownerId);
     },
+    refetchInterval: (query) => query.state.data?.totals.funding_pending ? 10_000 : false,
     enabled: Boolean(userId),
   });
 }

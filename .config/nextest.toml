@@ -143,6 +143,7 @@ test(db::index_tests::races::) |
 test(=services::admin_audit_service::tests::audit_read_time_limits_are_retryable) |
 test(::causal::decisions_see_the_pending_approval_during_a_concurrent_insert) |
 test(handlers::oauth::tests::round3_) |
+test(=handlers::guild::tests::failed_commit_is_unavailable_and_retry_stores_the_whole_batch) |
 test(=tests::round2_stale_permissive_broker_read_failure_is_retryable) |
 test(=tests::broker_policy_reload_failure_expires_only_the_unhealthy_replica) |
 test(=services::channel_image_delivery::tests::channel_image_claims_fail_closed_on_uncommitted_and_committed_uncertain_writes) |

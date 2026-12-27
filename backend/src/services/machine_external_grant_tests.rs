@@ -2892,8 +2892,9 @@ async fn source_outbox_actual_client_security_update_preserves_unrelated_client_
         &f.db,
         &client,
         AdminUpdateClient {
+            org_ids: None,
+            settings: None,
             token_issuer: None,
-            management_designation: None,
             client_name: Some("Display only"),
             redirect_uris: None,
             allowed_scopes: None,
@@ -2910,8 +2911,9 @@ async fn source_outbox_actual_client_security_update_preserves_unrelated_client_
         &f.db,
         &client,
         AdminUpdateClient {
+            org_ids: None,
+            settings: None,
             token_issuer: None,
-            management_designation: None,
             client_name: None,
             redirect_uris: None,
             allowed_scopes: None,

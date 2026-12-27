@@ -105,7 +105,7 @@ server-side.
 **Example -- send a Lark message as a bot (no Lark token management):**
 
 ```bash
-curl -X POST "https://nyx-api.chrono-ai.fun/api/v1/proxy/s/api-lark-bot/open-apis/im/v1/messages?receive_id_type=chat_id" \
+curl -X POST "https://api.nyxid.ai/api/v1/proxy/s/api-lark-bot/open-apis/im/v1/messages?receive_id_type=chat_id" \
   -H "Authorization: Bearer <nyxid_access_token>" \
   -H "Content-Type: application/json; charset=utf-8" \
   -d '{"receive_id":"oc_xxx","msg_type":"text","content":"{\"text\":\"hello\"}"}'
@@ -146,9 +146,9 @@ Enabled anonymous rules are valid only when the catalog service has `identity_pr
 ```bash
 nyxid public request <slug> /public/a -X GET
 
-curl "https://nyx-api.chrono-ai.fun/public/s/<slug>/public/a"
+curl "https://api.nyxid.ai/public/s/<slug>/public/a"
 
-curl -X POST "https://nyx-api.chrono-ai.fun/public/mcp" \
+curl -X POST "https://api.nyxid.ai/public/mcp" \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
@@ -238,7 +238,7 @@ import asyncio, json, os, websockets
 
 async def main():
     async with websockets.connect(
-        "wss://nyx-api.chrono-ai.fun/api/v1/proxy/s/home-assistant/websocket",
+        "wss://api.nyxid.ai/api/v1/proxy/s/home-assistant/websocket",
         additional_headers={"Authorization": f"Bearer {os.environ['NYXID_ACCESS_TOKEN']}"},
     ) as ws:
         # First visible frame is auth_ok -- the auth_required challenge was
@@ -254,7 +254,7 @@ Or with `websocat`:
 
 ```bash
 websocat -H="Authorization: Bearer $NYXID_ACCESS_TOKEN" \
-  "wss://nyx-api.chrono-ai.fun/api/v1/proxy/s/home-assistant/websocket"
+  "wss://api.nyxid.ai/api/v1/proxy/s/home-assistant/websocket"
 ```
 
 **Home Assistant preset.** The admin service-edit dashboard has a one-click Home Assistant preset in the "WebSocket auth frames" section. It installs this rule on the catalog entry so every user whose `UserService` is catalog-backed inherits it automatically:
@@ -305,7 +305,7 @@ Raw REST uses the user-service update endpoint (the route is `PUT`, not
 `PATCH`):
 
 ```bash
-curl -X PUT "https://nyx-api.chrono-ai.fun/api/v1/user-services/$USER_SERVICE_ID" \
+curl -X PUT "https://api.nyxid.ai/api/v1/user-services/$USER_SERVICE_ID" \
   -H "Authorization: Bearer $ACCESS_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"ws_frame_injections":[{

@@ -198,6 +198,19 @@ with its committed Lago quantity, never its stale computed share.
 
 ### Owner usage windows and exact group totals
 
+At `GET /api/v1/billing/usage` and its `/turns` view, a finalized quantity
+can appear before funding settles. Each row, group and the response totals
+set `funding_pending` to true if any included wallet-backed meter still awaits
+`funding.settled=true`. Released legacy meters without a funding object,
+metering-only rows and permanent rollups have no pending funding.
+While pending, the split is provisional. Pricing the quantity and subtracting
+consumption recorded so far can show a wallet remainder even when allowance
+ultimately covers the full amount. This remainder is not evidence of a debit.
+For a completed turn, request `group_by=turn` and re-read pending groups.
+False means the included meters have finished funding, independent of Lago
+acknowledgement. It does not guarantee all turn activity has arrived or
+make historical rate estimates exact. An absent flag gives no settlement signal.
+
 Owner usage groups sum the same exact credit values as the billing rows.
 `credits` is the known subtotal and `unpriced_rows` counts detail rows with an
 unknown price. Model requests, input, cached input, output and tool calls use
@@ -671,7 +684,10 @@ and overdraft cap. Usage exposes estimated, wallet, grant and allowance credits.
 Grants/schedules expose exact amounts; expiry exposes exact expired credits.
 Admin usage exposes exact costs, and analytics exposes `exact_value`/`exact_total`.
 Legacy integer response fields truncate once after aggregation and clamp only for
-display range. Whole-credit authoring inputs remain compatible.
+display range. Each usage share and the total truncate independently, so the
+sum of displayed microcredits can fall short when fractional parts combine.
+Use the exact credit strings for reconciliation. Whole-credit authoring inputs
+remain compatible.
 
 Frontend calculation/sorting uses BigInt picocredits. Missing exact fields fall
 back to safe legacy integers; null stays unknown. Normal display rounds half away
@@ -1084,6 +1100,69 @@ readiness converges automatically without roster/drain declarations. Independent
 billing migration and rollback requirements above remain unchanged.
 support the typed lane before exposure is enabled; use the existing security
 readiness roster and drain controls, not a new environment variable.
+
+## Organization execution in Workspaces
+
+The verified worker or answer receipt selects the organization as actor
+and payer. No member wallet or guest budget participates. Require active
+billing, the organization rollout and a live subscription. An organization
+connection uses its own account. Resolve every metered model, proxy, pool
+attempt, tool and async call under the executing organization. Utility
+discovery, retry and generation use the same answer receipt. The utility
+route accepts only the platform credential. A child follows its own
+executing agent. A repeated paid request has its own reservation.
+
+Recheck the execution before admission and in the reservation snapshot.
+Retain workspace, agent, generation, receipt, turn, work or question and
+thread identity with the usage row. A requester reference, when present,
+is hashed. Reject a replay that changes this binding. Ordinary settlement,
+release, reconciliation and external spend reporting use existing evidence,
+including when the execution has ended.
+
+An already submitted remote job can still be stopped during suspension,
+payment review or a credit shortfall. A leased cancellation and one status
+verification use the original organization and connection. Claim each meter
+once on that exact operation in the funding transaction. Apply the usual
+prices and taxes and settle actual usage without a new wallet hold. This
+exception grants no submission, result retrieval or general polling.
+A billing outage before a meter commits leaves that step due with
+increasing delays up to the remote job deadline. Give funding a shorter
+timeout than cancellation so the worker can retry a stalled billing check
+before dispatch. After a successful cancel request, retry verification
+alone. A committed meter prevents another attempt even after an
+ambiguous outcome.
+
+Insufficient credit, suspension, payment review, missing billing country,
+wallet or subscription and unavailable billing configuration cause a funding
+wait. An unavailable tool price or missing tool entitlement lets the
+agent continue without that tool. A failed entitlement lookup, a stale
+price or a stale tax profile defers admission as a temporary provider
+interruption. Release the slot and retry with the
+[workspace backoff](chat/14-guild.md#organization-execution). This delay
+preserves the answer attempt. A fresh admission after a funding wait
+counts as a start. The read-only recheck validates the original connection,
+plan entitlement and price components. Transient failures send no funding
+notice. Managed actions preserve the workspace proof when pricing the request.
+A reviewed action is consumed only after successful reservation and final
+authority checks. A pre-dispatch funding refusal preserves its original expiry.
+After a funding refusal, outside any aborted transaction, record the reason
+and any priced components and quantities on the
+leased job and immediately check benefits, holds, pending debits, tax and
+available funds again. This read cannot reserve or dispatch. The job’s
+partial index begins with `credit_wait` and organization ID. Committed
+top-ups, transfers, grants, allowances, provisioning, the end of a payment
+review and reactivation reach waiters via a change stream. A waiter signals
+the local listener. It checks readiness and enabled organizations with
+waiters before opening the stream and about once a minute while open.
+A new stream signals existing waiters to cover a deposit during startup. A signal during parking survives the transition. Recheck
+the exact requirement before resuming and reserve normally before dispatch.
+An existing due date gives each waiter a five-minute backstop for missed
+events, released holds and future entitlements. There is no periodic scan
+of wallets. Funding transactions, settlements and releases write no wake
+or revision for Workspaces.
+
+See [organization execution](chat/14-guild.md#organization-execution) for
+the claim, authority and deadline rules.
 
 ## Organization credit funding
 

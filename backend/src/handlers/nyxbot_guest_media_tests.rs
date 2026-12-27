@@ -919,6 +919,7 @@ async fn channel_guest_media_text_only_model_omits_urls_and_retains_owner_image(
                         id: row.model.clone(),
                         label: "Text only".into(),
                         inference_credential: None,
+                        reasoning: None,
                         available: true,
                         description: None,
                         input_modalities: Some(vec!["text".into()]),

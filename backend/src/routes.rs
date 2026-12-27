@@ -728,6 +728,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/me/preferences/analytics",
             get(handlers::users::get_analytics_consent).put(handlers::users::set_analytics_consent),
         )
+        .route(
+            "/me/preferences/analytics/web-pageviews",
+            put(handlers::users::set_web_pageview_consent),
+        )
         .route("/me/export", post(handlers::users::export_me))
         .route(
             "/me/security",
@@ -1269,6 +1273,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::health::automation_continuations),
         )
         .route(
+            "/feature-flag-access",
+            get(handlers::admin_feature_flags::list_feature_flag_access),
+        )
+        .route(
             "/feature-flag-targets",
             get(handlers::admin_feature_flags::list_feature_flag_targets),
         )
@@ -1571,6 +1579,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/assistant/learning/publications/release-stale",
             post(handlers::assistant_agent_learning::admin_release_stale),
         )
+        .route("/usage/cohorts", get(handlers::admin_usage::get_cohorts))
         .route(
             "/usage/free-grants",
             get(handlers::admin_usage::get_free_grants),
@@ -1903,6 +1912,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::oauth::userinfo).post(handlers::oauth::userinfo),
         )
         .route("/register", post(handlers::oauth::register_client))
+        .route(
+            "/organization-memberships",
+            post(handlers::oauth::organization_memberships)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
         .route("/introspect", post(handlers::oauth::introspect))
         .route("/revoke", post(handlers::oauth::revoke));
 
@@ -2224,6 +2238,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/setup/{id}", get(handlers::triggers::setup))
         .route("/preview", post(handlers::triggers::preview))
         .route("/{id}/runs", get(handlers::triggers::runs))
+        .route("/{id}/runs/{run_id}", get(handlers::triggers::run_detail))
         .route("/{id}/run", post(handlers::triggers::run_now))
         .route(
             "/",
@@ -2451,6 +2466,26 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::orgs::decline_invitation),
         )
         .route("/{org_id}/leave", post(handlers::orgs::leave_org))
+        .route(
+            "/{org_id}/departed-members",
+            get(handlers::admin_ownership::departed_members),
+        )
+        .route(
+            "/{org_id}/departed-members/{member_id}/handovers/recipients",
+            get(handlers::admin_ownership::takeover_recipients),
+        )
+        .route(
+            "/{org_id}/departed-members/{member_id}/handovers/inventory",
+            get(handlers::admin_ownership::takeover_inventory),
+        )
+        .route(
+            "/{org_id}/departed-members/{member_id}/handovers/preview",
+            post(handlers::admin_ownership::takeover_preview),
+        )
+        .route(
+            "/{org_id}/departed-members/{member_id}/handovers",
+            post(handlers::admin_ownership::takeover_offer),
+        )
         .route(
             "/{org_id}/members/{member_id}/removal-impact",
             get(handlers::orgs::removal_impact),
@@ -3025,36 +3060,15 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_delegated_tokens))
         .layer(middleware::from_fn(reject_relay_tokens));
 
-    // Assistant chat pass-through (PRD decision 4): the browser calls these
-    // NyxID routes with its session cookie and NyxID forwards to the
-    // admin-managed Aevatar service with a server-derived scope. Mounted in
-    // the human-only router below: the chat surface -- approvals above all --
-    // is a human session surface, so API-key, service-account, delegated, and
-    // relay callers are rejected by that router's layers.
-    let assistant_proxy_routes = assistant_direct_billing_routes!(
-        register_billing_routes,
-        Router::new()
-            .route(
-                "/conversations",
-                get(handlers::assistant::list_conversations),
-            )
-            .route(
-                "/conversations/{conversation_id}",
-                get(handlers::assistant::get_history)
-                    .delete(handlers::assistant::delete_conversation),
-            )
-            .route(
-                "/conversations/{conversation_id}/state",
-                get(handlers::assistant::get_state),
-            )
-            .route("/completions", post(handlers::assistant::completions))
-            .route("/chat", post(handlers::assistant::typed_chat))
-    )
-    .route_layer(axum::Extension(
-        crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
-            crate::services::billing::BillingIngress::Proxy,
-        ),
-    ));
+    // Keep the metered NyxAgent and Direct routes under the human session boundary.
+    let assistant_proxy_routes =
+        assistant_direct_billing_routes!(register_billing_routes, Router::new()).route_layer(
+            axum::Extension(
+                crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
+                    crate::services::billing::BillingIngress::Proxy,
+                ),
+            ),
+        );
     let assistant_routes = Router::new()
         .route(
             "/nyxagent/sandboxes",
@@ -3156,6 +3170,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::machine_desktop::contexts),
         )
         .route("/nyxagent/live", get(handlers::assistant_nyxagent::live))
+        .route(
+            "/nyxagent/action-cards",
+            get(handlers::assistant_nyxagent::action_cards),
+        )
         .route("/nyxagent/cma-sessions", get(handlers::cma_sessions::list))
         .route(
             "/nyxagent/conversations",
@@ -3171,7 +3189,12 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/nyxagent/conversations/{id}",
-            get(handlers::assistant_nyxagent::history).patch(handlers::assistant_nyxagent::rename),
+            get(handlers::assistant_nyxagent::localized_history)
+                .patch(handlers::assistant_nyxagent::rename),
+        )
+        .route(
+            "/nyxagent/conversations/{id}/turns/{turn_id}/events",
+            get(handlers::assistant_nyxagent::resume_events),
         )
         .route(
             "/nyxagent/conversations/{id}/messages/{message_id}/recovery",
@@ -3250,6 +3273,16 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/nyxagent/shared-consents/{id}",
             axum::routing::post(handlers::assistant_sharing::decide_consent),
+        )
+        .route(
+            "/nyxagent/agents/{id}/guild/{workspace}",
+            axum::routing::delete(handlers::guild::withdraw_workspace),
+        )
+        .route(
+            "/nyxagent/agents/{id}/guild",
+            get(handlers::guild::selection)
+                .put(handlers::guild::share)
+                .delete(handlers::guild::withdraw),
         )
         .route(
             "/nyxagent/agents/{id}/sharing",
@@ -3406,6 +3439,101 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/nyxagent/settings",
             get(handlers::assistant_team::get_settings)
                 .put(handlers::assistant_team::update_settings),
+        )
+        .route(
+            "/nyxagent/key-requests/{id}",
+            get(handlers::assistant_key_request::review)
+                .post(handlers::assistant_key_request::issue)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/nyxagent/workspaces",
+            get(handlers::assistant_workspaces::read)
+                .post(handlers::assistant_workspaces::change)
+                .layer(axum::extract::DefaultBodyLimit::max(96 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-agents",
+            get(handlers::assistant_workspaces::cma_agents)
+                .post(handlers::assistant_workspaces::cma_change)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-agents/{id}",
+            get(handlers::assistant_workspaces::cma_review)
+                .post(handlers::assistant_workspaces::cma_decide)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/reviews",
+            get(handlers::guild::pending_reviews),
+        )
+        .route(
+            "/nyxagent/workspaces/reviews/{id}",
+            get(handlers::guild::review)
+                .post(handlers::guild::decide)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/share-return",
+            post(handlers::assistant_workspaces::share_return)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals",
+            get(handlers::assistant_workspaces::proposals),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/inventory",
+            get(handlers::assistant_workspaces::inventory),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}",
+            get(handlers::assistant_workspaces::read_proposal),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/cma/{index}",
+            get(handlers::assistant_workspaces::proposal_cma_review)
+                .post(handlers::assistant_workspaces::proposal_cma_decide)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/edit",
+            post(handlers::assistant_workspaces::edit_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(68 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/confirm",
+            post(handlers::assistant_workspaces::confirm_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(68 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/approve",
+            post(handlers::assistant_workspaces::approve_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(68 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/pending",
+            get(handlers::assistant_workspaces::pending),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/create",
+            post(handlers::assistant_workspaces::create_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/resume",
+            post(handlers::assistant_workspaces::resume_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/stop",
+            post(handlers::assistant_workspaces::stop_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/events",
+            get(handlers::assistant_workspaces::events),
         )
         .route(
             "/nyxagent/notifications",
@@ -3604,7 +3732,6 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_nyxagent::attachment)
                 .delete(handlers::assistant_uploads::remove),
         )
-        .route("/wire-logs/{id}", get(handlers::assistant::get_wire_log))
         .route(
             "/readiness",
             get(handlers::assistant_readiness::get_readiness),
@@ -3812,6 +3939,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/onboarding/setups/{id}/pause",
             post(handlers::platform_setups::pause),
+        )
+        .route(
+            "/onboarding/setups/{id}/resume",
+            post(handlers::platform_setups::resume),
         )
         .route(
             "/machines/{node_id}/activity",
@@ -4170,12 +4301,57 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
 
     let ownership_routes = Router::new()
         .route(
+            "/handovers/history",
+            get(handlers::admin_ownership::takeover_history),
+        )
+        .route(
+            "/handovers/{direction}/{invitation_id}",
+            get(handlers::admin_ownership::handover_detail),
+        )
+        .route(
+            "/handovers",
+            post(handlers::admin_ownership::offer_handover),
+        )
+        .route(
+            "/handovers/authorization",
+            get(handlers::admin_ownership::handover_authorization),
+        )
+        .route(
+            "/handovers/inventory",
+            get(handlers::admin_ownership::handover_inventory),
+        )
+        .route(
+            "/handovers/receipts",
+            get(handlers::admin_ownership::handover_receipts),
+        )
+        .route(
+            "/handovers/receipts/{invitation_id}/{slot}",
+            get(handlers::admin_ownership::reconnect_review)
+                .post(handlers::admin_ownership::reconnect_confirm),
+        )
+        .route(
+            "/handovers/preview",
+            post(handlers::admin_ownership::preview_handover),
+        )
+        .route(
             "/ownership/incoming",
             get(handlers::admin_ownership::incoming),
         )
         .route(
             "/ownership/incoming/{invitation_id}/accept",
             post(handlers::admin_ownership::accept),
+        )
+        .route(
+            "/ownership/incoming/{invitation_id}/decline",
+            post(handlers::admin_ownership::decline),
+        )
+        .route(
+            "/ownership/outgoing",
+            get(handlers::admin_ownership::outgoing),
+        )
+        .route(
+            "/ownership/outgoing/{invitation_id}/withdraw",
+            post(handlers::admin_ownership::withdraw),
         )
         .route(
             "/ownership/{kind}/{id}/authorization",
@@ -4419,6 +4595,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     let public_mcp_routes = public_mcp_billing_routes!(register_billing_routes, Router::new())
         .layer(DefaultBodyLimit::disable());
     let private = private.merge(mcp_transport_routes).merge(public_mcp_routes);
+    let private = if let Some(state) = router_state.as_ref().filter(|s| s.guild.is_some()) {
+        private.route("/guild/events", handlers::guild::events(state))
+    } else {
+        private
+    };
     let private = if let Some(state) = router_state.as_ref() {
         private.layer(axum::Extension(
             crate::services::platform_manager_transport::compose(

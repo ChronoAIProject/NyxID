@@ -1,4 +1,5 @@
 //! Account disable/delete keeps old Telegram consent retired before reactivation.
+use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use mongodb::{
@@ -133,20 +134,25 @@ async fn disable_credentials_in_session(
     session: &mut ClientSession,
     owner: &str,
 ) -> AppResult<usize> {
-    db.collection::<Document>(crate::models::session::COLLECTION_NAME)
+    let sessions = db
+        .collection::<Document>(crate::models::session::COLLECTION_NAME)
         .update_many(
             doc! {"user_id": owner, "revoked": false},
             doc! {"$set": {"revoked": true, "last_active_at": bson::DateTime::now()}},
         )
         .session(&mut *session)
         .await?;
-    db.collection::<Document>(crate::models::refresh_token::COLLECTION_NAME)
+    let tokens = db
+        .collection::<Document>(crate::models::refresh_token::COLLECTION_NAME)
         .update_many(
             doc! {"user_id": owner, "revoked": false},
             doc! {"$set": {"revoked": true}},
         )
         .session(&mut *session)
         .await?;
+    if sessions.modified_count + tokens.modified_count > 0 {
+        identity::emit(db, session, IdentityEvent::TokensRevoked { user_id: owner }).await?;
+    }
     super::api_key_mutation_service::update_many(
         db,
         doc! {"user_id": owner, "is_active": true},

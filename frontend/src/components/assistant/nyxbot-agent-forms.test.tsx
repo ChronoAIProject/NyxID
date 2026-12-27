@@ -122,7 +122,7 @@ function offerModels(model: string) {
   listedAgents = [{ id: "parent", kind: "nyxbot", name: "NyxBot", status: "idle",
     created_at: "2026-09-28T00:00:00Z", last_active_at: "2026-09-28T00:00:00Z", model }];
   vi.spyOn(nyxBotApi, "models").mockResolvedValue([
-    { id: "nyxagent/chat", label: "Default model", available: true },
+    { id: "nyxagent/chat", label: "Default model", available: true, default_reasoning_effort: "medium", supported_reasoning_efforts: ["medium", "none"] },
     { id: "nyxid/example", label: "Platform example", available: true },
   ]);
   vi.spyOn(nyxBotApi, "platformModels").mockResolvedValue({
@@ -136,6 +136,19 @@ function offerModels(model: string) {
   vi.spyOn(nyxBotApi, "updateAgent").mockResolvedValue(undefined);
   vi.spyOn(nyxBotApi, "changeModel").mockResolvedValue({} as Awaited<ReturnType<typeof nyxBotApi.changeModel>>);
 }
+
+it("saves the selected effort for both the specialist and its first thread", async () => {
+  offerModels("nyxagent/chat");
+  const { user, onCreated } = renderDialog();
+  await user.click(await screen.findByRole("combobox", { name: "Reasoning" }));
+  await user.click(await screen.findByRole("option", { name: "None" }));
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Scout");
+  await user.type(screen.getByRole("textbox", { name: "What should it do?" }), "Find news");
+  await user.click(screen.getByRole("button", { name: "Create Scout" }));
+  await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+  expect(nyxBotApi.updateAgent).toHaveBeenCalledWith("agent-new", { model: "nyxagent/chat", reasoning_effort: "none" }, expect.any(Function));
+  expect(nyxBotApi.changeModel).toHaveBeenCalledWith(home, "nyxagent/chat", "none");
+});
 
 it("preselects NyxBot's personal model and grants exactly its connection", async () => {
   offerModels(personalModel);

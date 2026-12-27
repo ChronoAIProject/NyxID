@@ -32,6 +32,9 @@ use uuid::Uuid;
 
 const CONFIG: &str = "/api/v1/mcp/config";
 
+#[path = "mcp_tool_load_tests.rs"]
+mod tool_load;
+
 struct Fixture {
     state: AppState,
     owner: String,

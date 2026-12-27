@@ -35,6 +35,7 @@ use crate::models::service_billing::{BillingMetric, PlatformUsage, ResaleUsage};
 use crate::models::usage_meter::CredentialClass;
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::mw::auth::{AuthMethod, AuthUser};
+use crate::mw::request_trace::{Phase, PhaseTimer, ProxyTimings};
 use crate::services::assistant_service_execution::HttpEgressGuard;
 use crate::services::node_ws_manager::{
     NodeProxyFailure, NodeProxyRequest, ProxyResponseType, StreamChunk,
@@ -46,7 +47,7 @@ use crate::services::{
     proxy_discovery_service, proxy_service, service_pool_health_service, service_pool_service,
     ws_frame_injector,
 };
-use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
+use crate::telemetry::{TelemetryContext, TelemetryEvent};
 use crate::turn_trace::{GuestServiceFailure, Stage};
 
 #[path = "proxy_ingress.rs"]
@@ -475,6 +476,14 @@ const ALLOWED_WS_FORWARD_HEADERS: &[&str] = &[
 /// Constructed only by the NyxAgent turn handler, never from client headers.
 #[derive(Clone)]
 pub(super) struct NyxAgentAdmission(pub(super) crate::models::assistant_conversation::TurnOrigin);
+
+/// The owner HTTP adapter supplies this proof only for a workspace turn.
+/// It is a request extension and never changes client authority.
+#[derive(Clone)]
+pub(super) struct WorkspaceEngine {
+    pub access: std::sync::Arc<crate::services::org_agent_service::RequestAccess>,
+    pub key: String,
+}
 
 #[derive(Clone)]
 pub(super) struct NyxAgentSubscriberControl;
@@ -1060,7 +1069,7 @@ async fn proxy_request_unthrottled(
             // happens after service resolution. See docs/TELEMETRY.md §5.1.
             let diagnostic =
                 super::invocation_diagnostics::HttpInvocation::start(state, &mut request);
-            let started_at = std::time::Instant::now();
+            let started_at = crate::mw::request_trace::start_exchange();
             let method = request.method().clone();
             request
                 .extensions_mut()
@@ -1106,8 +1115,8 @@ async fn proxy_request_unthrottled(
                 Err(err) => proxy_error_event(&resolved_slug, err),
             };
             if let Some(event) = event {
-                emit_event(
-                    state.telemetry.as_deref(),
+                crate::telemetry::observe_and_emit(
+                    state,
                     &auth_user.user_id.to_string(),
                     auth_user.api_key_id.as_deref(),
                     &tele,
@@ -1128,7 +1137,7 @@ pub(crate) async fn proxy_request_inner(
     auth_user: &AuthUser,
     service_id: &str,
     path: &str,
-    request: Request<Body>,
+    mut request: Request<Body>,
     resolved_slug: &mut String,
 ) -> AppResult<Response> {
     shared_stream_preflight(
@@ -1139,6 +1148,7 @@ pub(crate) async fn proxy_request_inner(
     .await?;
     validate_original_proxy_request_path(&request)?;
     auth_user.ensure_rest_proxy_access()?;
+    normalize_proxy_idempotency(auth_user, &mut request)?;
     auth_user
         .ensure_live_assistant_turn(&state.db, "proxy.uuid")
         .await?;
@@ -1462,7 +1472,9 @@ async fn proxy_request_by_slug_unthrottled(
             let started_at = request
                 .extensions()
                 .get::<ProxyExchangeStartedAt>()
-                .map_or_else(std::time::Instant::now, |started| started.0);
+                .map_or_else(crate::mw::request_trace::start_exchange, |started| {
+                    started.0
+                });
             let method = request.method().clone();
             request
                 .extensions_mut()
@@ -1506,8 +1518,8 @@ async fn proxy_request_by_slug_unthrottled(
                 Err(err) => proxy_error_event(&resolved_slug, err),
             };
             if let Some(event) = event {
-                emit_event(
-                    state.telemetry.as_deref(),
+                crate::telemetry::observe_and_emit(
+                    state,
                     &auth_user.user_id.to_string(),
                     auth_user.api_key_id.as_deref(),
                     &tele,
@@ -2594,6 +2606,7 @@ async fn proxy_request_by_selected_member(
     resolved_slug: &mut String,
     us_id: &str,
 ) -> AppResult<Response> {
+    let resolution = PhaseTimer::start(Phase::ConnectionResolution);
     let user_id_str = auth_user.proxy_resolution_user_id();
     box_proxy_future(|| {
         preflight_proxy_deny_before_resolution(
@@ -2639,6 +2652,7 @@ async fn proxy_request_by_selected_member(
         })
         .await?
     };
+    resolution.finish();
     if let Some(mut resolved) = resolved {
         let mut request = request;
         if let Some(transfer) = request
@@ -2769,7 +2783,7 @@ pub(crate) async fn proxy_request_by_slug_inner(
     auth_user: &AuthUser,
     slug: &str,
     path: &str,
-    request: Request<Body>,
+    mut request: Request<Body>,
     resolved_slug: &mut String,
 ) -> AppResult<Response> {
     shared_stream_preflight(
@@ -2784,6 +2798,7 @@ pub(crate) async fn proxy_request_by_slug_inner(
     } else {
         auth_user.ensure_rest_proxy_access()?;
     }
+    normalize_proxy_idempotency(auth_user, &mut request)?;
     if request
         .extensions()
         .get::<crate::services::machine_gateway_service::Ingress>()
@@ -2827,6 +2842,7 @@ pub(crate) async fn proxy_request_by_slug_inner(
     let user_id_str = auth_user.proxy_resolution_user_id();
     let via_service = extract_via_service(&request);
     let route = if via_service.is_none() {
+        let _timer = PhaseTimer::start(Phase::ConnectionResolution);
         box_proxy_future(|| select_slug_metadata(state, auth_user, &user_id_str, slug)).await?
     } else {
         SlugMetadataRoute::Legacy
@@ -3089,6 +3105,18 @@ pub(crate) async fn proxy_request_by_slug_inner(
         .await?;
     let service = proxy_service::resolve_service_by_slug(&state.db, slug).await?;
     execute_proxy(state, auth_user, &service.id, path, request, resolved_slug).await
+}
+
+/// Pool pinning and exact approval both inspect headers before dispatch. Give
+/// them the same single value that every attempt will send to the provider.
+fn normalize_proxy_idempotency(auth: &AuthUser, request: &mut Request<Body>) -> AppResult<()> {
+    if auth.api_key_purpose == ApiKeyPurpose::ScheduledInvocation
+        || is_ws_upgrade_request(request)
+        || request.method() == Method::CONNECT
+    {
+        return Ok(());
+    }
+    proxy_service::normalize_idempotency_key(request.headers_mut())
 }
 
 /// Axum decodes wildcard captures before handlers receive them. Validate the
@@ -3632,6 +3660,7 @@ async fn execute_proxy_inner(
         }
         // Poll resolution and forwarding sequentially so their debug frames never
         // stack, including when a machine request is nested in pool dispatch.
+        let resolution = PhaseTimer::start(Phase::ConnectionResolution);
         let (resolved, extra_outbound_headers) = resolve_proxy_execution(
             state,
             auth_user,
@@ -3643,6 +3672,7 @@ async fn execute_proxy_inner(
             extra_outbound_headers,
         )
         .await?;
+        resolution.finish();
         crate::services::shutdown::diagnostics::resolved_proxy(&resolved.target);
         if let Some(destination) = request
             .extensions()
@@ -3776,7 +3806,7 @@ async fn resolve_proxy_execution_inner(
         .extensions()
         .get::<ProxyExchangeStartedAt>()
         .map(|started| started.0)
-        .unwrap_or_else(std::time::Instant::now);
+        .unwrap_or_else(crate::mw::request_trace::start_exchange);
     let downstream_cancellation = request_cancellation(request);
     let billing_egress_permit = enforce_proxy_billing_classification(request)?;
     let require_identity_assertion = request
@@ -4278,9 +4308,7 @@ fn execute_resolved_proxy<'a>(
         let result = crate::services::assistant_model_observer::CURRENT_MODEL
             .scope(model_request.clone(), async {
                 *resolved_slug = resolved.target.service.slug.clone();
-                let managed =
-                    crate::services::telnyx_platform_service::contract(&resolved.target.service)
-                        .is_some();
+                let managed = proxy_service::protocol::managed_executor(&resolved.target).is_some();
                 let lease = crate::services::service_concurrency_service::acquire(
                     &state.db,
                     &resolved.target.service,
@@ -4425,6 +4453,9 @@ async fn execute_resolved_proxy_inner<'a>(
         .extensions()
         .get::<crate::services::assistant_platform_model::own::Dispatch>()
         .cloned();
+    let personal_chatgpt = personal_model
+        .as_ref()
+        .is_some_and(|p| p.bound.is_chatgpt());
     let exact_transfer = request
         .extensions()
         .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>()
@@ -4817,6 +4848,10 @@ async fn execute_resolved_proxy_inner<'a>(
         &target.service,
         is_auto_connected_for_approval,
     );
+    let workspace_engine = request
+        .extensions()
+        .get::<WorkspaceEngine>()
+        .filter(|_| target.service.slug == crate::services::assistant_nyxagent::SERVICE_SLUG);
     let billing_owner = state
         .billing
         .owner_resolver()
@@ -4827,7 +4862,8 @@ async fn execute_resolved_proxy_inner<'a>(
             channel_guest_skill
                 .as_ref()
                 .and_then(|permit| permit.chat.org_agent_access.as_deref())
-                .or(auth_user.org_agent_access.as_deref()),
+                .or(auth_user.org_agent_access.as_deref())
+                .or_else(|| workspace_engine.map(|w| w.access.as_ref())),
         )
         .await
         .inspect_err(|error| request_audit.admission_error(error))?;
@@ -4930,6 +4966,14 @@ async fn execute_resolved_proxy_inner<'a>(
         billing_ctx.turn_usage = Some(Box::new(identity.clone()));
         billing_ctx = billing_ctx.with_assistant_provenance(false, true, false);
     }
+    if let Some(engine) = workspace_engine {
+        let work = engine
+            .access
+            .workspace()
+            .ok_or(AppError::AssistantTurnRequired)?;
+        billing_ctx.api_key_id = Some(engine.key.clone());
+        billing_ctx.workspace = Some(work.payer.clone());
+    }
     // Only the signed gateway handler can install this extension. Ordinary
     // request headers/body cannot author Machine billing identity.
     billing_ctx.machine_usage = request
@@ -5014,6 +5058,8 @@ async fn execute_resolved_proxy_inner<'a>(
         target
             .user_service_default_headers
             .retain(retain_durable_default);
+    } else if !is_ws_candidate && !shared_connect {
+        proxy_service::prepare_idempotency_defaults(&mut target, &all_headers)?;
     }
     if scheduled_api_key_id.is_none()
         && (durable_grant_id.is_some() || durable_operation_id.is_some())
@@ -5082,7 +5128,29 @@ async fn execute_resolved_proxy_inner<'a>(
         (bytes, None, None, None)
     };
 
-    // Only an authenticated, server-created setup thread gets this projection.
+    if auth_user
+        .assistant_chat
+        .as_ref()
+        .is_some_and(|chat| chat.workspace_report())
+        && (is_ws_candidate
+            || shared_connect
+            || is_pool_attempt
+            // Only the server-built model bridge proof can authorize a
+            // personal connection on its exact, rechecked node.
+            || (node_route.is_some() && personal_model.is_none())
+            || streaming_body.is_some()
+            || target.service.inference.is_none()
+            || !crate::services::channel_guest_access::guest_tools::stateless_report_request(
+                &method,
+                path,
+                query.as_deref(),
+                &all_headers,
+                &body_bytes,
+            ))
+    {
+        return Err(AppError::AssistantTurnRequired);
+    }
+    // Only an authenticated setup or workspace reporting turn gets this projection.
     // The exact same bounded body reaches admission, billing and provider egress.
     let body_bytes = crate::services::assistant_guest_model_setup::restrict_callback(
         &state.db,
@@ -5258,7 +5326,7 @@ async fn execute_resolved_proxy_inner<'a>(
     if operation_guest {
         crate::services::agent_operation_scope_service::validate_target(&target, method.as_str())?;
     }
-    proxy_service::validate_ifttt_request(
+    proxy_service::validate_protocol_request(
         &target,
         &method,
         path,
@@ -5404,6 +5472,7 @@ async fn execute_resolved_proxy_inner<'a>(
         {
             execution_permission.enable_authoring();
         }
+        let _timer = PhaseTimer::start(Phase::ExecutionPermission);
         let mut permission_body = force_stream_usage_for_service(
             &target.service.slug,
             path,
@@ -5415,6 +5484,7 @@ async fn execute_resolved_proxy_inner<'a>(
         let mut permission_method = method_str.as_str();
         let mut permission_headers = all_headers.clone();
         if target.service.slug == "llm-openai-codex"
+            && !personal_chatgpt
             && !is_pool_attempt
             && target.target_id.is_none()
             && is_codex_transport_path(path)
@@ -5459,6 +5529,7 @@ async fn execute_resolved_proxy_inner<'a>(
     let assistant_ack = all_headers
         .remove(crate::services::assistant_service_execution::ACK_HEADER)
         .and_then(|value| value.to_str().ok().map(str::to_owned));
+    let assistant_timer = PhaseTimer::start(Phase::AssistantAdmission);
     *assistant_decision_slot = Some(
         if let Some(job) = machine_ingress
             .as_ref()
@@ -5503,6 +5574,7 @@ async fn execute_resolved_proxy_inner<'a>(
             })?
         },
     );
+    assistant_timer.finish();
     let assistant_decision = assistant_decision_slot
         .as_mut()
         .expect("service decision was just installed");
@@ -5716,11 +5788,11 @@ async fn execute_resolved_proxy_inner<'a>(
                 "Credential check skipped: approval required".to_string(),
             ));
         }
-        // A draft's pre-review format check never raises an approval prompt.
+        // Optional skill metadata and draft checks never raise a service prompt.
         approval_service::ApprovalOutcome::NeedsApproval(_) if ornn_preflight => {
             request_audit.denied(403);
             return Err(AppError::Forbidden(
-                "Ornn format check skipped: approval required".to_string(),
+                "Ornn preflight skipped: approval required".to_string(),
             ));
         }
         // A caller-scoped diagnostic is secondary evidence, not a business
@@ -6097,6 +6169,22 @@ async fn execute_resolved_proxy_inner<'a>(
     }
     target.require_credential_materialized()?;
 
+    if personal_chatgpt {
+        // Use the exact connection and its refreshed bearer. The legacy
+        // gateway transport uses delegated provider credentials instead.
+        if target.auth_method != "bearer"
+            || target.credential.is_empty()
+            || !chatgpt_translator::subscription_endpoint(&target.base_url)
+        {
+            return Err(AppError::AssistantModelUnavailable);
+        }
+        extra_outbound_headers.push(("originator".into(), "codex_cli_rs".into()));
+        extra_outbound_headers.push(("user-agent".into(), chatgpt_translator::codex_user_agent()));
+        if let Some(account) = chatgpt_translator::account_id(&target.credential) {
+            extra_outbound_headers.push(("chatgpt-account-id".into(), account));
+        }
+    }
+
     // Ornn's server-marked lookup supplies a membership capability. Node
     // WebSocket handshakes do not take a caller credential.
     let forward_bearer = if is_ws && node_route.is_some() {
@@ -6207,7 +6295,21 @@ async fn execute_resolved_proxy_inner<'a>(
             "Attachment transfers require the exact selected connection credentials".into(),
         ));
     }
-    proxy_service::validate_ifttt_delegation(&target, &delegated)?;
+    proxy_service::validate_protocol_delegation(&target, &delegated)?;
+    if scheduled_api_key_id.is_none()
+        && !is_ws
+        && !shared_connect
+        && delegated.iter().any(|credential| {
+            matches!(credential.injection_method.as_str(), "header" | "bearer")
+                && credential
+                    .injection_key
+                    .eq_ignore_ascii_case("idempotency-key")
+        })
+    {
+        return Err(AppError::ValidationError(
+            "Idempotency-Key cannot be used for credential injection".into(),
+        ));
+    }
 
     // Build identity headers before the node/direct split so both proxy paths
     // preserve the same downstream identity and delegation context.
@@ -6253,6 +6355,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     &state.jwt_keys,
                     &state.config,
                     principal,
+                    &identity_service::PrincipalClaims::from_auth(auth_user),
                     &target,
                     resolved_user_service_id.as_deref(),
                     node_route.as_ref(),
@@ -6440,7 +6543,7 @@ async fn execute_resolved_proxy_inner<'a>(
         // exact lease before reserving funds or handing the ZIP to a transport.
         dispatch.begin().await?;
     }
-    if crate::services::telnyx_platform_service::contract(&target.service).is_some() {
+    if let Some(execute_managed) = proxy_service::protocol::managed_executor(&target) {
         // Scheduled writes require a separate durable-grant lifecycle. Reject
         // unsupported execution surfaces before either billing or dispatch.
         if scheduled_api_key_id.is_some()
@@ -6473,7 +6576,7 @@ async fn execute_resolved_proxy_inner<'a>(
         if let Some(dispatch) = &publication_dispatch {
             dispatch.transport_attempt(true);
         }
-        let managed = crate::services::telnyx_platform_service::execute(
+        let managed = execute_managed(
             &state.db,
             state.billing.clone(),
             billing_ctx,
@@ -6501,6 +6604,7 @@ async fn execute_resolved_proxy_inner<'a>(
     }
     // Billing and durable-grant admission carry their own database state.
     // Do not reserve it in every proxy poll, including early scope refusals.
+    let billing_timer = PhaseTimer::start(Phase::BillingAdmission);
     let metered = match box_proxy_future(|| state.billing.open(&billing_ctx)).await {
         Ok(metered) => metered,
         Err(error) => {
@@ -6514,6 +6618,7 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     };
 
+    billing_timer.finish();
     let metered = if !is_ws {
         metered.with_hold_lease(&state.db)
     } else {
@@ -6683,16 +6788,7 @@ async fn execute_resolved_proxy_inner<'a>(
                         "APEX does not support WebSocket transport".into(),
                     ));
                 }
-                if target.auth_method == nyxid_service_adapters::ifttt_mcp::AUTH_METHOD {
-                    return Err(AppError::BadRequest(
-                        "IFTTT OAuth does not support WebSocket upgrades".into(),
-                    ));
-                }
-                if target.auth_method == nyxid_service_adapters::ifttt::AUTH_METHOD {
-                    return Err(AppError::BadRequest(
-                        nyxid_service_adapters::ifttt::Error::Method.to_string(),
-                    ));
-                }
+                proxy_service::protocol::validate_upgrade(&target)?;
                 // WS connections are not compatible with per-request approval.
                 if enforce_approval {
                     return Err(AppError::BadRequest(
@@ -6873,7 +6969,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     .collect();
 
                 let mut last_error: Option<AppError> = None;
-                let mut first_dispatch_admission_ms = None;
+                let mut first_dispatch_admission = None;
                 let mut node_failure_evidence =
                     crate::services::assistant_service_execution::NodeFailureEvidence::default();
                 let mut nodes = all_node_ids.iter().peekable();
@@ -7101,8 +7197,9 @@ async fn execute_resolved_proxy_inner<'a>(
                     }
                     mark_pool_attempt_dispatched(pool_dispatch_state.as_ref());
                     destination_audit.dispatch();
-                    let target_admission_ms = *first_dispatch_admission_ms
-                        .get_or_insert_with(|| elapsed_ms(exchange_started_at));
+                    let target_admission = *first_dispatch_admission.get_or_insert_with(|| {
+                        ProxyTimings::snapshot(elapsed_ms(exchange_started_at))
+                    });
                     let downstream_started_at = std::time::Instant::now();
                     if let Some(context) = &target.execution_request
                         && let Err(error) = context.check_drain().await
@@ -7390,7 +7487,7 @@ async fn execute_resolved_proxy_inner<'a>(
                                     .unwrap_or(StatusCode::BAD_GATEWAY);
                                 ProxyExchangeDiagnostics::new(
                                     exchange_started_at,
-                                    target_admission_ms,
+                                    target_admission,
                                     None,
                                     &method,
                                     status,
@@ -7451,7 +7548,7 @@ async fn execute_resolved_proxy_inner<'a>(
                                     StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
                                 let stream_diagnostics = ProxyExchangeDiagnostics::new(
                                     exchange_started_at,
-                                    target_admission_ms,
+                                    target_admission,
                                     Some(elapsed_ms(downstream_started_at)),
                                     &method,
                                     http_status,
@@ -7591,7 +7688,7 @@ async fn execute_resolved_proxy_inner<'a>(
                                 Err(error) => {
                                     emit_preheader_diagnostics(
                                         exchange_started_at,
-                                        target_admission_ms,
+                                        target_admission,
                                         &method,
                                         &all_headers,
                                         "upstream_error",
@@ -7716,7 +7813,7 @@ async fn execute_resolved_proxy_inner<'a>(
                             {
                                 emit_preheader_diagnostics(
                                     exchange_started_at,
-                                    target_admission_ms,
+                                    target_admission,
                                     &method,
                                     &all_headers,
                                     "upstream_error",
@@ -7781,7 +7878,7 @@ async fn execute_resolved_proxy_inner<'a>(
                             {
                                 emit_preheader_diagnostics(
                                     exchange_started_at,
-                                    target_admission_ms,
+                                    target_admission,
                                     &method,
                                     &all_headers,
                                     "upstream_error",
@@ -7849,7 +7946,7 @@ async fn execute_resolved_proxy_inner<'a>(
                             }
                             emit_preheader_diagnostics(
                                 exchange_started_at,
-                                target_admission_ms,
+                                target_admission,
                                 &method,
                                 &all_headers,
                                 if dispatched {
@@ -7887,8 +7984,9 @@ async fn execute_resolved_proxy_inner<'a>(
                     }
                     emit_preheader_diagnostics(
                         exchange_started_at,
-                        first_dispatch_admission_ms
-                            .unwrap_or_else(|| elapsed_ms(exchange_started_at)),
+                        first_dispatch_admission.unwrap_or_else(|| {
+                            ProxyTimings::snapshot(elapsed_ms(exchange_started_at))
+                        }),
                         &method,
                         &all_headers,
                         if had_dispatched_failure {
@@ -7979,6 +8077,7 @@ async fn execute_resolved_proxy_inner<'a>(
             let is_codex = target.service.slug == "llm-openai-codex";
 
             if is_codex
+                && !personal_chatgpt
                 && !is_pool_attempt
                 && target.target_id.is_none()
                 && is_codex_transport_path(path)
@@ -8307,6 +8406,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 return Err(error);
             }
             if let Some(admission) = assistant_decision.admission.as_ref() {
+                let _timer = PhaseTimer::start(Phase::AssistantRevalidation);
                 let revalidation = admission
                     .http_egress(
                         &state.db,
@@ -8396,7 +8496,8 @@ async fn execute_resolved_proxy_inner<'a>(
             }
             mark_pool_attempt_dispatched(pool_dispatch_state.as_ref());
             destination_audit.dispatch();
-            let target_admission_ms = elapsed_ms(exchange_started_at);
+            let admission_usage = crate::mw::request_trace::admission_usage();
+            let target_admission = ProxyTimings::snapshot(elapsed_ms(exchange_started_at));
             let downstream_started_at = std::time::Instant::now();
             let egress_guard = HttpEgressGuard::with_skill_read(
                 HttpEgressGuard::for_proxy(
@@ -8594,7 +8695,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     request_audit.model_send_failed("model_transport_error");
                     emit_preheader_diagnostics(
                         exchange_started_at,
-                        target_admission_ms,
+                        target_admission,
                         &method,
                         &all_headers,
                         "upstream_error",
@@ -8631,7 +8732,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     request_audit.model_send_failed("model_transport_aborted");
                     emit_preheader_diagnostics(
                         exchange_started_at,
-                        target_admission_ms,
+                        target_admission,
                         &method,
                         &all_headers,
                         "client_disconnect",
@@ -8718,7 +8819,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     || should_stream_response(&downstream_response, status, is_sse));
             let exchange_diagnostics = ProxyExchangeDiagnostics::new(
                 exchange_started_at,
-                target_admission_ms,
+                target_admission,
                 Some(elapsed_ms(downstream_started_at)),
                 &method,
                 status,
@@ -8780,7 +8881,28 @@ async fn execute_resolved_proxy_inner<'a>(
                 return observe_model_response(model_request, path, response).await;
             }
 
+            if is_sse
+                && status.is_success()
+                && model_request
+                    .as_ref()
+                    .is_some_and(|request| !request.is_setup())
+            {
+                let metrics = &state.jobs.assistant;
+                metrics
+                    .model_headers
+                    .observe(downstream_started_at.elapsed());
+                metrics
+                    .model_admission
+                    .observe(downstream_started_at.duration_since(exchange_started_at));
+                crate::mw::request_trace::observe_model_admission(&state.jobs, admission_usage);
+            }
+
             let mut response_builder = Response::builder().status(status);
+            if let Some(failure) =
+                proxy_service::RedirectedFailure::from_response(&downstream_response)
+            {
+                response_builder = response_builder.extension(failure);
+            }
 
             // Forward only allowlisted response headers.
             // Skip content-length for SSE (length unknown). Keep it for other
@@ -13786,6 +13908,7 @@ pub(crate) mod proxy_resolution_integration_tests {
     }
     include!("proxy_shutdown_tests.rs");
     include!("proxy_concurrency_tests.rs");
+    include!("proxy_idempotency_tests.rs");
     include!("proxy_precondition_tests.rs");
     mod cache_tests {
         include!("proxy_cache_tests.rs");
@@ -13828,7 +13951,6 @@ pub(crate) mod proxy_resolution_integration_tests {
         response::{IntoResponse, Response},
         routing::{any, get, post},
     };
-    use base64::Engine as _;
     use chrono::Utc;
     use futures::{SinkExt, StreamExt};
     use mongodb::bson::doc;
@@ -13841,66 +13963,6 @@ pub(crate) mod proxy_resolution_integration_tests {
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
 
-    /// Turn the wire-log diagnostic on platform-wide, the way an operator does
-    /// it at runtime through the admin feature-flag API.
-    async fn enable_wire_log_flag(db: &mongodb::Database) {
-        crate::services::feature_flag_service::set_platform_override(
-            db,
-            crate::services::feature_flag_service::AEVATAR_CHAT_WIRE_LOG_FLAG_KEY,
-            &crate::services::feature_flag_service::FlagTarget::Global,
-            true,
-            "test-admin",
-        )
-        .await
-        .expect("enable the wire-log flag globally");
-    }
-
-    async fn disable_wire_log_flag(db: &mongodb::Database) {
-        crate::services::feature_flag_service::clear_platform_override(
-            db,
-            crate::services::feature_flag_service::AEVATAR_CHAT_WIRE_LOG_FLAG_KEY,
-            &crate::services::feature_flag_service::FlagTarget::Global,
-        )
-        .await
-        .expect("clear the wire-log flag override");
-    }
-
-    async fn assistant_echoes(
-        db: &mongodb::Database,
-        user_id: &str,
-        response: &Response,
-    ) -> Vec<serde_json::Value> {
-        let wrapper: serde_json::Value = if let Some(id) = response
-            .headers()
-            .get("x-nyxid-debug-upstream-id")
-            .and_then(|value| value.to_str().ok())
-        {
-            assert!(
-                response
-                    .headers()
-                    .get("x-nyxid-debug-upstream-log")
-                    .is_none()
-            );
-            let row = crate::services::assistant_wire_log_service::fetch_for_user(db, user_id, id)
-                .await
-                .expect("fetch assistant wire log")
-                .expect("assistant wire log exists");
-            serde_json::from_str(&row.payload).expect("stored assistant echo is JSON")
-        } else if let Some(value) = response.headers().get("x-nyxid-debug-upstream-log") {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(value.as_bytes())
-                .expect("assistant echo header is base64");
-            serde_json::from_slice(&decoded).expect("assistant echo header is JSON")
-        } else {
-            return Vec::new();
-        };
-        assert_eq!(wrapper["version"], 2);
-        assert_eq!(wrapper["droppedEchoCount"], 0);
-        wrapper["echoes"]
-            .as_array()
-            .expect("assistant echo wrapper has an echoes array")
-            .clone()
-    }
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -14373,7 +14435,15 @@ pub(crate) mod proxy_resolution_integration_tests {
         });
 
         let url = format!("ws://{addr}{path}");
-        let (_socket, response) = tokio_tungstenite::connect_async(&url)
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("x-nyxid-identity-token", "spoof".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-nyxid-agent-id", "spoof".parse().unwrap());
+        let (_socket, response) = tokio_tungstenite::connect_async(request)
             .await
             .expect("websocket proxy should upgrade");
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
@@ -16534,12 +16604,13 @@ pub(crate) mod proxy_resolution_integration_tests {
         db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
             .update_one(
                 doc! {"_id": &catalog.id},
-                doc! {"$set": {"identity_jwt_audience": "urn:example:service"}},
+                doc! {"$set": {"identity_jwt_audience": "urn:example:service", "identity_include_principal":true}},
             )
             .await
             .unwrap();
         let issuer_address = "https://auth.example".to_owned();
         let mut state = test_app_state(db.clone());
+        state.config.domain_aliases.base_urls = vec![issuer_address.clone()];
         state.config.domain_aliases.issuer_url = Some(issuer_address.clone());
         for (slug, server, at_catalog, selected) in [
             ("own", &own, true, false),
@@ -16564,6 +16635,8 @@ pub(crate) mod proxy_resolution_integration_tests {
                     doc! {"$set": {
                         "identity_propagation_mode": "jwt",
                         "identity_jwt_audience": "urn:example:service",
+                        "identity_include_email": true,
+                        "identity_include_name": true,
                     }},
                 )
                 .await
@@ -16600,20 +16673,111 @@ pub(crate) mod proxy_resolution_integration_tests {
                     &state.config.jwt_issuer
                 },
             );
-            let claims = jsonwebtoken::dangerous::insecure_decode::<
-                crate::services::identity_service::IdentityAssertionClaims,
-            >(tokens[0].as_bytes())
-            .unwrap()
-            .claims;
-            assert_eq!(claims.sub, member_id);
+            let claims = crate::services::identity_service::verified_assertion(
+                &state,
+                &received.last().unwrap().headers,
+                if at_catalog {
+                    "urn:example:service"
+                } else {
+                    &service.id
+                },
+            );
+            assert_eq!(claims["sub"], member_id);
             if at_catalog {
-                assert_eq!(claims.nyx_service_id, catalog.id);
-                assert_eq!(claims.aud, "urn:example:service");
+                assert_eq!(claims["nyx_service_id"], catalog.id);
+                assert_eq!(claims["principal_kind"], "person");
+                crate::client_contract::assert_matches("/identity/person", &claims);
             } else {
-                assert_eq!(claims.nyx_service_id, service.id);
-                assert_eq!(claims.aud, service.id);
+                assert_eq!(claims["nyx_service_id"], service.id);
+                assert!(claims.get("principal_kind").is_none());
+                crate::client_contract::assert_matches("/identity/unstated", &claims);
             }
         }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_assertion_survives_direct_and_node_websocket_upgrade() {
+        use crate::services::identity_service::verified_assertion;
+        use axum::http::HeaderMap;
+        let db = crate::test_utils::connect_transaction_test_database("agent_assertion_ws").await;
+        let owner = Uuid::new_v4().to_string();
+        db.collection(USERS)
+            .insert_one(test_user(&owner, UserType::Person))
+            .await
+            .unwrap();
+        crate::test_utils::set_test_approval_preference(&db, &owner, false).await;
+        let state = test_app_state(db.clone());
+        let (tx, mut direct) = mpsc::channel(1);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/socket",
+            get(
+                move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| async move {
+                    tx.send(headers).await.unwrap();
+                    ws.on_upgrade(|_| async {})
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
+        catalog.id = Uuid::new_v4().to_string();
+        catalog.base_url = base.clone();
+        catalog.auth_method = "none".into();
+        catalog.requires_user_credential = false;
+        catalog.identity_include_principal = true;
+        db.collection("downstream_services")
+            .insert_one(catalog.clone())
+            .await
+            .unwrap();
+        let row = insert_user_service(&db, &owner, "ws-agent", &base, Some(&catalog.id)).await;
+        db.collection::<UserService>(USER_SERVICES)
+            .update_one(
+                doc! {"_id":&row.id},
+                doc! {"$set":{"identity_propagation_mode":"both"}},
+            )
+            .await
+            .unwrap();
+        let mut auth = access_token_auth(&owner);
+        auth.auth_method = AuthMethod::ApiKey;
+        let key = Uuid::new_v4().to_string();
+        auth.api_key_id = Some(key.clone());
+        auth.api_key_credential_id = Some(Uuid::new_v4().to_string());
+        let route = "/proxy/s/ws-agent/socket";
+        let check = |headers: HeaderMap| {
+            assert!(!headers.contains_key("x-nyxid-agent-id"));
+            let claims = verified_assertion(&state, &headers, &base);
+            assert_eq!(claims["principal_kind"], "agent");
+            assert_eq!(claims["api_key_id"], key);
+            assert_eq!(claims["owner_sub"], owner);
+            assert_eq!(claims["nyx_service_id"], catalog.id);
+        };
+        assert_ws_proxy_upgrade(state.clone(), auth.clone(), route).await;
+        check(direct.recv().await.unwrap());
+        server.abort();
+
+        let node = insert_online_node(&state, &owner, "agent-ws-node").await;
+        db.collection::<UserService>(USER_SERVICES)
+            .update_one(doc! {"_id":&row.id}, doc! {"$set":{"node_id":&node.id}})
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        crate::test_utils::register_test_node_connection(&state, &node.id, tx).await;
+        let receive = async {
+            let Some(NodeOutboundMessage::Text(msg)) = rx.recv().await else {
+                panic!("expected WS open");
+            };
+            let frame: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            assert_eq!(frame["type"], "ws_proxy_open");
+            check(crate::services::identity_service::node_headers(&frame));
+            assert!(state.node_ws_manager.deliver_ws_proxy_opened(
+                &node.id,
+                frame["session_id"].as_str().unwrap(),
+                None
+            ));
+        };
+        tokio::join!(assert_ws_proxy_upgrade(state.clone(), auth, route), receive);
         db.drop().await.unwrap();
     }
 
@@ -17629,1141 +17793,61 @@ pub(crate) mod proxy_resolution_integration_tests {
         server.abort();
     }
 
-    /// End-to-end through the real assistant handlers: typed commands land on
-    /// `/api/chat`, resources map by conversation family, and each upstream
-    /// request carries injected identity material with NO caller
-    /// `Authorization`.
     #[tokio::test]
-    async fn assistant_chat_handlers_rebuild_bodies_for_the_admin_service() {
-        use std::sync::Mutex as StdMutex;
-
-        let Some(db) = connect_test_database("assistant_typed_chat").await else {
+    async fn admin_proxy_injects_identity_and_delegation_without_forwarding_authorization() {
+        let Some(db) = connect_test_database("proxy_admin_identity").await else {
             eprintln!("skipping proxy integration test: no local MongoDB available");
             return;
         };
-
-        type Captured = (Method, String, Vec<u8>, axum::http::HeaderMap);
-        let captured: std::sync::Arc<StdMutex<Vec<Captured>>> =
-            std::sync::Arc::new(StdMutex::new(Vec::new()));
-        let sink = captured.clone();
         let app = Router::new().route(
-            "/{*path}",
-            any(move |request: Request<Body>| {
-                let sink = sink.clone();
-                async move {
-                    let (parts, body) = request.into_parts();
-                    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
-                    let wants_json = parts
-                        .headers
-                        .get(axum::http::header::ACCEPT)
-                        .and_then(|value| value.to_str().ok())
-                        == Some("application/json");
-                    sink.lock().unwrap().push((
-                        parts.method.clone(),
-                        parts.uri.path().to_string(),
-                        bytes.to_vec(),
-                        parts.headers.clone(),
-                    ));
-                    match (parts.method, parts.uri.path()) {
-                        (Method::GET, "/api/chat/conversations") => axum::Json(serde_json::json!({
-                            "conversations": [{
-                                "id": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                                "updatedAt": "2026-07-29T13:00:00.000Z"
-                            }]
-                        }))
-                        .into_response(),
-                        (Method::GET, path) if path.ends_with("/chat-history") => {
-                            axum::Json(serde_json::json!({
-                                "conversations": [
-                                    {
-                                        "id": "chatc-8bd999c402fb37d60cdcd81e3b78cfd",
-                                        "updatedAt": "2026-07-29T12:00:00.000Z"
-                                    }
-                                ]
-                            }))
-                            .into_response()
-                        }
-                        (Method::GET, path) if path.starts_with("/api/chat/conversations/") => {
-                            axum::Json(serde_json::json!({
-                                "messages": [],
-                                "stateVersion": 3
-                            }))
-                            .into_response()
-                        }
-                        (Method::GET, path) if path.contains("/chat-history/conversations/") => {
-                            axum::Json(serde_json::json!({
-                                "messages": [],
-                                "stateVersion": 4
-                            }))
-                            .into_response()
-                        }
-                        (Method::DELETE, path) if path.starts_with("/api/chat/conversations/") => (
-                            StatusCode::ACCEPTED,
-                            axum::Json(serde_json::json!({ "status": "accepted" })),
-                        )
-                            .into_response(),
-                        (Method::DELETE, path) if path.contains("/chat-history/conversations/") => {
-                            StatusCode::OK.into_response()
-                        }
-                        (_, "/api/chat") if wants_json => {
-                            axum::Json(serde_json::json!({ "ok": true })).into_response()
-                        }
-                        (_, "/api/chat") => Response::builder()
-                            .status(StatusCode::OK)
-                            .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
-                            .header("x-request-id", "aevatar-request-1")
-                            .header(axum::http::header::SET_COOKIE, "upstream=secret")
-                            .body(Body::from("data: {\"type\":\"RUN_FINISHED\"}\n\n"))
-                            .unwrap(),
-                        _ => axum::Json(serde_json::json!({ "ok": true })).into_response(),
-                    }
+            "/status",
+            get(|headers: axum::http::HeaderMap| async move {
+                assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
+                for name in ["x-nyxid-identity-token", "x-nyxid-delegation-token"] {
+                    assert!(!headers[name].is_empty());
                 }
+                StatusCode::OK
             }),
         );
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind assistant downstream listener");
-        let addr = listener.local_addr().expect("downstream listener addr");
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("serve assistant downstream");
-        });
-
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let user_id = Uuid::new_v4().to_string();
-        crate::test_utils::set_test_approval_preference(&db, &user_id, false).await;
-
-        crate::services::role_service::seed_system_roles(&db)
-            .await
-            .expect("seed platform roles");
-        let role_ids = crate::services::role_service::get_platform_role_ids(&db)
-            .await
-            .expect("resolve platform roles");
-        let mut admin_user = test_user(&user_id, UserType::Person);
-        admin_user.role_ids.push(role_ids.admin);
-        admin_user.is_admin = true;
         db.collection::<crate::models::user::User>(USERS)
-            .insert_one(admin_user)
+            .insert_one(test_user(&user_id, UserType::Person))
             .await
             .unwrap();
-        // The assistant resolves by slug: this must be the `aevatar` row,
-        // configured like the deployed contract (identity JWT + injected
-        // delegation token, no Bearer forwarding).
-        let mut service = crate::models::downstream_service::test_helpers::dummy_service();
-        service.id = Uuid::new_v4().to_string();
-        service.slug = crate::services::assistant_service::AEVATAR_SLUG.to_string();
-        service.name = "Aevatar".to_string();
-        service.base_url = format!("http://{addr}");
-        service.service_category = "internal".to_string();
-        service.requires_user_credential = false;
+        crate::test_utils::set_test_approval_preference(&db, &user_id, false).await;
+        let mut service = insert_platform_service(&db, "shared-identity", &base_url).await;
         service.identity_propagation_mode = "jwt".to_string();
-        service.identity_jwt_audience = Some("urn:aevatar:api".to_string());
+        service.identity_jwt_audience = Some("urn:shared:api".to_string());
         service.inject_delegation_token = true;
         service.delegation_token_scope = "proxy:*".to_string();
         db.collection::<crate::models::downstream_service::DownstreamService>(
             crate::models::downstream_service::COLLECTION_NAME,
         )
-        .insert_one(service.clone())
+        .replace_one(doc! { "_id": &service.id }, &service)
         .await
         .unwrap();
 
-        let state = test_app_state(db.clone());
-        // The wire log is gated by a runtime feature flag, not process config:
-        // a platform-global override turns it on for every caller.
-        enable_wire_log_flag(&db).await;
-        let auth = access_token_auth(&user_id);
-        let billing_policy = crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
-            crate::services::billing::BillingIngress::Proxy,
+        let mut request = proxy_request("/status");
+        request.headers_mut().insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer caller"),
         );
-        let request = |method: Method, uri: &str, body: Option<&str>| {
-            let mut request = Request::builder()
-                .method(method)
-                .uri(uri)
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body.unwrap_or_default().to_string()))
-                .expect("build assistant request");
-            request.extensions_mut().insert(billing_policy);
-            request
-        };
-
-        let mut debug_echoes = Vec::new();
-        let calls_before_unknown_type = captured.lock().unwrap().len();
-        let unknown_type_error = crate::handlers::assistant::typed_chat(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            request(
-                Method::POST,
-                "/api/v1/assistant/chat",
-                Some(r#"{"type":"workflow.studio","prompt":"do not fall through"}"#),
-            ),
+        let response = super::execute_admin_proxy(
+            &test_app_state(db),
+            &access_token_auth(&user_id),
+            &service.id,
+            "status",
+            request,
+            Vec::new().into(),
+            &mut String::new(),
         )
         .await
-        .expect_err("an unknown typed command must fail locally");
-        assert_eq!(
-            unknown_type_error.into_response().status(),
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            captured.lock().unwrap().len(),
-            calls_before_unknown_type,
-            "an unknown typed command must not reach either upstream chat path"
-        );
-
-        for body in [
-            r#"{"type":"text","prompt":"connect api-github","clientRequestId":"00000000-0000-4000-8000-000000000001"}"#,
-            r#"{"type":"text","prompt":"continue","clientRequestId":"00000000-0000-4000-8000-000000000002","conversationId":"nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae"}"#,
-            r#"{"type":"plan.resolve","conversationId":"nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae","taskId":"task-1","planId":"plan-1","requestId":"plan-gate-1","clientRequestId":"00000000-0000-4000-8000-000000000011","planRevision":3,"confirmed":true,"expectedStateVersion":23}"#,
-            r#"{"type":"input.resolve","conversationId":"nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae","clientRequestId":"00000000-0000-4000-8000-000000000010","requestId":"input-1","answer":{"selectedOptionIds":["option-a","option-b"]},"expectedStateVersion":19}"#,
-            r#"{"type":"action.continue","conversationId":"nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae","clientRequestId":"00000000-0000-4000-8000-000000000003","originTurnId":"turn-action-1","actions":[{"actionRequestId":"act-1","originTurnId":"turn-action-1","disposition":"completed","resource":{"userService":{"userServiceId":"00000000-0000-4000-8000-000000000123"}}}]}"#,
-            r#"{"type":"action.continue","conversationId":"nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae","clientRequestId":"00000000-0000-4000-8000-000000000009","originTurnId":"turn-action-2","actions":[{"actionRequestId":"act-2","originTurnId":"turn-action-2","disposition":"failed"}]}"#,
-            r#"{"type":"approval.resolve","conversationId":"nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae","clientRequestId":"00000000-0000-4000-8000-000000000004","requestId":"approval-1","approved":true,"reason":"Approved by user","expectedStateVersion":21}"#,
-            r#"{"type":"task.stop","conversationId":"nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae","turnId":"turn-1","stopRequestId":"stop-1","clientRequestId":"00000000-0000-4000-8000-000000000005","expectedStateVersion":0}"#,
-            r#"{"type":"task.steer","conversationId":"nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae","turnId":"turn-1","steeringId":"steer-1","clientRequestId":"00000000-0000-4000-8000-000000000006","instruction":"Try again","expectedStateVersion":2}"#,
-            r#"{"type":"step.retry","conversationId":"nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae","turnId":"turn-1","taskId":"task-1","stepId":"step-1","retryRequestId":"retry-1","clientRequestId":"00000000-0000-4000-8000-000000000007","expectedOperationGeneration":2,"expectedStateVersion":3}"#,
-            r#"{"type":"step.skip","conversationId":"nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae","turnId":"turn-1","taskId":"task-1","stepId":"step-2","skipRequestId":"skip-1","clientRequestId":"00000000-0000-4000-8000-000000000008","expectedOperationGeneration":4,"expectedStateVersion":5}"#,
-        ] {
-            let mut typed_request = request(Method::POST, "/api/v1/assistant/chat", Some(body));
-            typed_request.headers_mut().insert(
-                axum::http::header::ACCEPT,
-                HeaderValue::from_static("text/plain"),
-            );
-            typed_request.headers_mut().insert(
-                HeaderName::from_static("idempotency-key"),
-                HeaderValue::from_static("caller-supplied-key"),
-            );
-            typed_request.headers_mut().insert(
-                HeaderName::from_static("x-nyxid-debug-upstream"),
-                HeaderValue::from_static("1"),
-            );
-            let response = crate::handlers::assistant::typed_chat(
-                axum::extract::State(state.clone()),
-                auth.clone(),
-                typed_request,
-            )
-            .await
-            .expect("typed chat handler must forward");
-            assert_eq!(response.status(), StatusCode::OK);
-            debug_echoes.push(assistant_echoes(&db, &user_id, &response).await);
-        }
-
-        let mut list_request = request(Method::GET, "/api/v1/assistant/conversations", None);
-        list_request.headers_mut().insert(
-            HeaderName::from_static("x-nyxid-debug-upstream"),
-            HeaderValue::from_static("1"),
-        );
-        let list_response = crate::handlers::assistant::list_conversations(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            list_request,
-        )
-        .await
-        .expect("list conversations handler must forward");
-        assert_eq!(list_response.status(), StatusCode::OK);
-        assert!(
-            list_response
-                .headers()
-                .get("x-nyxid-debug-upstream-id")
-                .is_none()
-        );
-        assert!(
-            list_response
-                .headers()
-                .get("x-nyxid-debug-upstream-log")
-                .is_none()
-        );
-        let wire_logs = db.collection::<crate::models::assistant_wire_log::AssistantWireLog>(
-            crate::models::assistant_wire_log::AssistantWireLog::COLLECTION_NAME,
-        );
-        assert_eq!(
-            wire_logs
-                .count_documents(doc! { "user_id": &user_id })
-                .await
-                .expect("count stored assistant wire logs"),
-            11
-        );
-        assert_eq!(
-            wire_logs
-                .count_documents(doc! {
-                    "user_id": &user_id,
-                    "conversation_id": mongodb::bson::Bson::Null,
-                })
-                .await
-                .expect("count unattributed assistant wire logs"),
-            1
-        );
-        assert_eq!(
-            wire_logs
-                .count_documents(doc! {
-                    "user_id": &user_id,
-                    "conversation_id": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                })
-                .await
-                .expect("count conversation-scoped assistant wire logs"),
-            10
-        );
-
-        let malformed_typed_id = "nyxid-chat-not-a-guid";
-        let calls_before_malformed_resources = captured.lock().unwrap().len();
-        let malformed_history_error = crate::handlers::assistant::get_history(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            Path(malformed_typed_id.to_string()),
-            request(
-                Method::GET,
-                &format!("/api/v1/assistant/conversations/{malformed_typed_id}"),
-                None,
-            ),
-        )
-        .await
-        .expect_err("malformed typed history id must fail locally");
-        assert_eq!(
-            malformed_history_error.into_response().status(),
-            StatusCode::BAD_REQUEST
-        );
-        let malformed_delete_error = crate::handlers::assistant::delete_conversation(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            Path(malformed_typed_id.to_string()),
-            request(
-                Method::DELETE,
-                &format!("/api/v1/assistant/conversations/{malformed_typed_id}"),
-                None,
-            ),
-        )
-        .await
-        .expect_err("malformed typed delete id must fail locally");
-        assert_eq!(
-            malformed_delete_error.into_response().status(),
-            StatusCode::BAD_REQUEST
-        );
-        let malformed_state_error = crate::handlers::assistant::get_state(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            Path(malformed_typed_id.to_string()),
-            request(
-                Method::GET,
-                &format!("/api/v1/assistant/conversations/{malformed_typed_id}/state"),
-                None,
-            ),
-        )
-        .await
-        .expect_err("malformed typed state id must fail locally");
-        assert_eq!(
-            malformed_state_error.into_response().status(),
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            captured.lock().unwrap().len(),
-            calls_before_malformed_resources,
-            "malformed typed resource ids must not reach upstream"
-        );
-
-        let typed_history_response = crate::handlers::assistant::get_history(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            Path("nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae".to_string()),
-            request(
-                Method::GET,
-                "/api/v1/assistant/conversations/nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                None,
-            ),
-        )
-        .await
-        .expect("history handler must forward");
-        assert_eq!(typed_history_response.status(), StatusCode::OK);
-        let typed_state_response = crate::handlers::assistant::get_state(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            Path("nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae".to_string()),
-            request(
-                Method::GET,
-                "/api/v1/assistant/conversations/nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae/state",
-                None,
-            ),
-        )
-        .await
-        .expect("state handler must forward");
-        assert_eq!(typed_state_response.status(), StatusCode::OK);
-        let typed_delete_response = crate::handlers::assistant::delete_conversation(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            Path("nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae".to_string()),
-            request(
-                Method::DELETE,
-                "/api/v1/assistant/conversations/nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                None,
-            ),
-        )
-        .await
-        .expect("delete handler must forward");
-        assert_eq!(typed_delete_response.status(), StatusCode::ACCEPTED);
-        let typed_delete_body = to_bytes(typed_delete_response.into_body(), 1024)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&typed_delete_body).unwrap(),
-            serde_json::json!({ "status": "accepted" })
-        );
-
-        let workflow_id = "chatc-8bd999c402fb37d60cdcd81e3b78cfd";
-        let workflow_history_response = crate::handlers::assistant::get_history(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            Path(workflow_id.to_string()),
-            request(
-                Method::GET,
-                &format!("/api/v1/assistant/conversations/{workflow_id}"),
-                None,
-            ),
-        )
-        .await
-        .expect("workflow history handler must forward");
-        assert_eq!(workflow_history_response.status(), StatusCode::OK);
-
-        let calls_before_workflow_state = captured.lock().unwrap().len();
-        let workflow_state_error = crate::handlers::assistant::get_state(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            Path(workflow_id.to_string()),
-            request(
-                Method::GET,
-                &format!("/api/v1/assistant/conversations/{workflow_id}/state"),
-                None,
-            ),
-        )
-        .await
-        .expect_err("workflow state must be not-found locally");
-        assert!(matches!(workflow_state_error, AppError::NotFound(_)));
-        assert_eq!(captured.lock().unwrap().len(), calls_before_workflow_state);
-
-        let workflow_delete_response = crate::handlers::assistant::delete_conversation(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            Path(workflow_id.to_string()),
-            request(
-                Method::DELETE,
-                &format!("/api/v1/assistant/conversations/{workflow_id}"),
-                None,
-            ),
-        )
-        .await
-        .expect("workflow delete handler must forward");
-        assert_eq!(workflow_delete_response.status(), StatusCode::NO_CONTENT);
-        assert!(
-            to_bytes(workflow_delete_response.into_body(), 1024)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        let token = crate::crypto::jwt::generate_access_token(
-            &state.jwt_keys,
-            &state.config,
-            &Uuid::parse_str(&user_id).unwrap(),
-            "openid profile email",
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let (_, private) = crate::routes::build_router();
-        let private = private.with_state(state.clone());
-        for (method, uri) in [
-            (Method::POST, "/api/v1/assistant/workflow-chat"),
-            (Method::GET, "/api/v1/assistant/workflow-chat/ws"),
-            (
-                Method::GET,
-                "/api/v1/assistant/conversations/create-recovery/4380055d-e9c3-468e-bc93-64719a9f4658",
-            ),
-        ] {
-            let response = private
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(uri)
-                        .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::NOT_FOUND,
-                "{uri} must be absent"
-            );
-        }
-
-        let calls = std::mem::take(&mut *captured.lock().unwrap());
-        let paths: Vec<String> = calls.iter().map(|(_, path, _, _)| path.clone()).collect();
-        assert_eq!(
-            paths,
-            vec![
-                "/api/chat".to_string(),
-                "/api/chat".to_string(),
-                "/api/chat".to_string(),
-                "/api/chat".to_string(),
-                "/api/chat".to_string(),
-                "/api/chat".to_string(),
-                "/api/chat".to_string(),
-                "/api/chat".to_string(),
-                "/api/chat".to_string(),
-                "/api/chat".to_string(),
-                "/api/chat".to_string(),
-                "/api/chat/conversations".to_string(),
-                format!("/api/scopes/{user_id}/chat-history"),
-                "/api/chat/conversations/nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae".to_string(),
-                "/api/chat/conversations/nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae/state"
-                    .to_string(),
-                "/api/chat/conversations/nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae".to_string(),
-                format!("/api/scopes/{user_id}/chat-history/conversations/{workflow_id}"),
-                format!("/api/scopes/{user_id}/chat-history/conversations/{workflow_id}"),
-            ]
-        );
-        assert!(paths.iter().any(|path| path.contains("chat-history")));
-        assert!(debug_echoes.iter().all(|echoes| echoes.len() == 1));
-
-        let expected_chat_bodies = [
-            serde_json::json!({
-                "type": "text",
-                "prompt": "connect api-github",
-                "clientRequestId": "00000000-0000-4000-8000-000000000001",
-            }),
-            serde_json::json!({
-                "type": "text",
-                "prompt": "continue",
-                "clientRequestId": "00000000-0000-4000-8000-000000000002",
-                "conversationId": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-            }),
-            serde_json::json!({
-                "type": "plan.resolve",
-                "conversationId": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                "taskId": "task-1",
-                "planId": "plan-1",
-                "requestId": "plan-gate-1",
-                "clientRequestId": "00000000-0000-4000-8000-000000000011",
-                "planRevision": 3,
-                "confirmed": true,
-                "expectedStateVersion": 23,
-            }),
-            serde_json::json!({
-                "type": "input.resolve",
-                "conversationId": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                "clientRequestId": "00000000-0000-4000-8000-000000000010",
-                "requestId": "input-1",
-                "answer": {
-                    "selectedOptionIds": ["option-a", "option-b"]
-                },
-                "expectedStateVersion": 19,
-            }),
-            serde_json::json!({
-                "type": "action.continue",
-                "conversationId": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                "clientRequestId": "00000000-0000-4000-8000-000000000003",
-                "originTurnId": "turn-action-1",
-                "actions": [{
-                    "actionRequestId": "act-1",
-                    "originTurnId": "turn-action-1",
-                    "disposition": "completed",
-                    "resource": {
-                        "userService": {
-                            "userServiceId": "00000000-0000-4000-8000-000000000123"
-                        }
-                    }
-                }]
-            }),
-            serde_json::json!({
-                "type": "action.continue",
-                "conversationId": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                "clientRequestId": "00000000-0000-4000-8000-000000000009",
-                "originTurnId": "turn-action-2",
-                "actions": [{
-                    "actionRequestId": "act-2",
-                    "originTurnId": "turn-action-2",
-                    "disposition": "failed",
-                }]
-            }),
-            serde_json::json!({
-                "type": "approval.resolve",
-                "conversationId": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                "clientRequestId": "00000000-0000-4000-8000-000000000004",
-                "requestId": "approval-1",
-                "approved": true,
-                "reason": "Approved by user",
-                "expectedStateVersion": 21,
-            }),
-            serde_json::json!({
-                "type": "task.stop",
-                "conversationId": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                "turnId": "turn-1",
-                "stopRequestId": "stop-1",
-                "clientRequestId": "00000000-0000-4000-8000-000000000005",
-                "expectedStateVersion": 0,
-            }),
-            serde_json::json!({
-                "type": "task.steer",
-                "conversationId": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                "turnId": "turn-1",
-                "steeringId": "steer-1",
-                "clientRequestId": "00000000-0000-4000-8000-000000000006",
-                "instruction": "Try again",
-                "expectedStateVersion": 2,
-            }),
-            serde_json::json!({
-                "type": "step.retry",
-                "conversationId": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                "turnId": "turn-1",
-                "taskId": "task-1",
-                "stepId": "step-1",
-                "retryRequestId": "retry-1",
-                "clientRequestId": "00000000-0000-4000-8000-000000000007",
-                "expectedOperationGeneration": 2,
-                "expectedStateVersion": 3,
-            }),
-            serde_json::json!({
-                "type": "step.skip",
-                "conversationId": "nyxid-chat-4a1e60ebd1fd44f192bf4bb90e1812ae",
-                "turnId": "turn-1",
-                "taskId": "task-1",
-                "stepId": "step-2",
-                "skipRequestId": "skip-1",
-                "clientRequestId": "00000000-0000-4000-8000-000000000008",
-                "expectedOperationGeneration": 4,
-                "expectedStateVersion": 5,
-            }),
-        ];
-        let expected_accepts = [
-            "text/event-stream",
-            "text/event-stream",
-            "application/json",
-            "application/json",
-            "text/event-stream",
-            "text/event-stream",
-            "application/json",
-            "application/json",
-            "application/json",
-            "application/json",
-            "application/json",
-        ];
-        for (offset, expected) in expected_chat_bodies.into_iter().enumerate() {
-            let (_, _, body, headers) = &calls[offset];
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(body).unwrap(),
-                expected
-            );
-            assert!(headers.get(axum::http::header::AUTHORIZATION).is_none());
-            assert!(headers.get("x-nyxid-debug-upstream").is_none());
-            assert!(headers.get("x-nyxid-identity-token").is_some());
-            assert!(headers.get("x-nyxid-delegation-token").is_some());
-            assert_eq!(
-                headers
-                    .get("idempotency-key")
-                    .and_then(|value| value.to_str().ok()),
-                expected
-                    .get("clientRequestId")
-                    .and_then(serde_json::Value::as_str),
-            );
-            assert_eq!(
-                headers
-                    .get(axum::http::header::ACCEPT)
-                    .and_then(|value| value.to_str().ok()),
-                Some(expected_accepts[offset]),
-            );
-        }
-
-        assert_eq!(debug_echoes.len(), 11);
-        for (call_index, envelope_array) in debug_echoes.iter().enumerate() {
-            assert_eq!(envelope_array.len(), 1);
-            let envelope = &envelope_array[0];
-            let (method, path, body, _) = &calls[call_index];
-            assert_eq!(envelope["method"], method.as_str());
-            assert_eq!(envelope["path"], path.trim_start_matches('/'));
-            assert_eq!(
-                envelope["body"],
-                serde_json::from_slice::<serde_json::Value>(body).unwrap()
-            );
-            let expected_command_type = envelope["body"]["type"].as_str().unwrap();
-            assert_eq!(envelope["commandType"], expected_command_type);
-            assert_eq!(envelope["truncated"], false);
-            assert_eq!(envelope["headers"]["content-type"], "application/json");
-            assert_eq!(
-                envelope["headers"]["idempotency-key"],
-                envelope["body"]["clientRequestId"]
-            );
-            assert_eq!(envelope["headers"]["accept"], expected_accepts[call_index]);
-            assert_eq!(envelope["identity"]["mode"], "jwt");
-            assert_eq!(envelope["identity"]["forward_access_token"], false);
-            assert_eq!(envelope["identity"]["inject_delegation_token"], true);
-            assert_eq!(envelope["identity"]["bridge_minted"], false);
-            assert_eq!(envelope["upstreamOutcome"], "response");
-            assert_eq!(envelope["response"]["status"], 200);
-            let expected_sse = expected_accepts[call_index] == "text/event-stream";
-            assert_eq!(envelope["response"]["sse"], expected_sse);
-            if expected_sse {
-                assert_eq!(
-                    envelope["response"]["headers"]["content-type"]["value"],
-                    "text/event-stream"
-                );
-                assert_eq!(
-                    envelope["response"]["headers"]["x-request-id"]["value"],
-                    "aevatar-request-1"
-                );
-            }
-        }
-
-        let serialized_echoes = serde_json::to_string(&debug_echoes).unwrap();
-        for forbidden in [
-            "caller-secret",
-            "authorization",
-            "x-nyxid-user-token",
-            "x-nyxid-identity-token",
-            "x-nyxid-delegation-token",
-            "cookie",
-            "set-cookie",
-            "upstream=secret",
-        ] {
-            assert!(
-                !serialized_echoes.to_ascii_lowercase().contains(forbidden),
-                "assistant echo leaked {forbidden}"
-            );
-        }
-
-        for (_, _, _, headers) in [
-            &calls[0], &calls[10], &calls[11], &calls[12], &calls[13], &calls[14],
-        ] {
-            assert!(headers.get(axum::http::header::AUTHORIZATION).is_none());
-            assert!(headers.get("x-nyxid-identity-token").is_some());
-            assert!(headers.get("x-nyxid-delegation-token").is_some());
-        }
-
-        let no_opt_in = crate::handlers::assistant::typed_chat(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            request(
-                Method::POST,
-                "/api/v1/assistant/chat",
-                Some(r#"{"type":"text","prompt":"no capture","clientRequestId":"wire-no-opt-in"}"#),
-            ),
-        )
-        .await
-        .expect("typed chat without debug opt-in must forward");
-        assert!(assistant_echoes(&db, &user_id, &no_opt_in).await.is_empty());
-        let no_opt_in_calls = std::mem::take(&mut *captured.lock().unwrap());
-        assert_eq!(no_opt_in_calls.len(), 1);
-        assert!(no_opt_in_calls[0].3.get("x-nyxid-debug-upstream").is_none());
-
-        disable_wire_log_flag(&db).await;
-        let mut flag_off_request = request(
-            Method::POST,
-            "/api/v1/assistant/chat",
-            Some(r#"{"type":"text","prompt":"flag off","clientRequestId":"wire-flag-off"}"#),
-        );
-        flag_off_request.headers_mut().insert(
-            HeaderName::from_static("x-nyxid-debug-upstream"),
-            HeaderValue::from_static("1"),
-        );
-        let flag_off = crate::handlers::assistant::typed_chat(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            flag_off_request,
-        )
-        .await
-        .expect("feature-disabled typed chat must forward");
-        assert!(assistant_echoes(&db, &user_id, &flag_off).await.is_empty());
-        let flag_off_calls = std::mem::take(&mut *captured.lock().unwrap());
-        assert_eq!(flag_off_calls.len(), 1);
-        assert!(flag_off_calls[0].3.get("x-nyxid-debug-upstream").is_none());
-
-        enable_wire_log_flag(&db).await;
-        let non_admin_id = Uuid::new_v4().to_string();
-        crate::test_utils::set_test_approval_preference(&db, &non_admin_id, false).await;
-        db.collection::<crate::models::user::User>(USERS)
-            .insert_one(test_user(&non_admin_id, UserType::Person))
-            .await
-            .unwrap();
-        let mut non_admin_request = request(
-            Method::POST,
-            "/api/v1/assistant/chat",
-            Some(r#"{"type":"text","prompt":"non admin","clientRequestId":"wire-non-admin"}"#),
-        );
-        non_admin_request.headers_mut().insert(
-            HeaderName::from_static("x-nyxid-debug-upstream"),
-            HeaderValue::from_static("1"),
-        );
-        let non_admin = crate::handlers::assistant::typed_chat(
-            axum::extract::State(state),
-            access_token_auth(&non_admin_id),
-            non_admin_request,
-        )
-        .await
-        .expect("authenticated non-admin must capture their own exchange");
-        assert_eq!(
-            assistant_echoes(&db, &non_admin_id, &non_admin).await.len(),
-            1
-        );
-
+        .expect("forward to the configured service");
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn assistant_list_drains_mixed_history_pages_without_wire_log_headers() {
-        use std::sync::Mutex as StdMutex;
-        use std::sync::atomic::{AtomicU8, Ordering};
-
-        let Some(db) = connect_test_database("assistant_list_history_pagination").await else {
-            eprintln!("skipping proxy integration test: no local MongoDB available");
-            return;
-        };
-
-        type Captured = (Method, String, bool);
-        let captured: std::sync::Arc<StdMutex<Vec<Captured>>> =
-            std::sync::Arc::new(StdMutex::new(Vec::new()));
-        let sink = captured.clone();
-        let response_mode = std::sync::Arc::new(AtomicU8::new(0));
-        let downstream_mode = response_mode.clone();
-        let app = Router::new().route(
-            "/{*path}",
-            any(move |request: Request<Body>| {
-                let sink = sink.clone();
-                async move {
-                    let method = request.method().clone();
-                    let path_and_query = request
-                        .uri()
-                        .path_and_query()
-                        .map(ToString::to_string)
-                        .unwrap_or_default();
-                    let cursor = request.uri().query().and_then(|query| {
-                        query
-                            .split('&')
-                            .find_map(|part| part.strip_prefix("cursor="))
-                    });
-                    let accepts_json = request.headers().get(axum::http::header::ACCEPT)
-                        == Some(&HeaderValue::from_static("application/json"));
-                    sink.lock()
-                        .unwrap()
-                        .push((method.clone(), path_and_query, accepts_json));
-                    let is_typed_index = request.uri().path() == "/api/chat/conversations";
-                    let is_legacy_index = request.uri().path().ends_with("/chat-history");
-                    if method != Method::GET || (!is_typed_index && !is_legacy_index) {
-                        return StatusCode::NOT_FOUND.into_response();
-                    }
-
-                    let mode = downstream_mode.load(Ordering::Relaxed);
-                    if mode == 6 && cursor.is_none() {
-                        return Body::from("not-json").into_response();
-                    }
-                    if mode == 3 && cursor.is_some() {
-                        return Body::from("not-json").into_response();
-                    }
-                    if mode == 4 && cursor.is_some() {
-                        return axum::Json(serde_json::json!({ "items": [] })).into_response();
-                    }
-
-                    let page = if mode == 1 {
-                        serde_json::json!({
-                            "conversations": [{
-                                "id": "nyxid-chat-00000000000000000000000000000000",
-                                "updatedAt": "2026-07-29T12:00:00.000Z"
-                            }],
-                            "nextCursor": "repeated"
-                        })
-                    } else if mode == 2 {
-                        let page_number = cursor
-                            .and_then(|value| value.strip_prefix("page-"))
-                            .and_then(|value| value.parse::<usize>().ok())
-                            .unwrap_or(0);
-                        serde_json::json!({
-                            "conversations": [{
-                                "id": format!("nyxid-chat-{page_number:032x}"),
-                                "updatedAt": "2026-07-29T12:00:00.000Z"
-                            }],
-                            "nextCursor": format!("page-{}", page_number + 1)
-                        })
-                    } else if mode == 5 {
-                        let page_number = cursor
-                            .and_then(|value| value.strip_prefix("page-"))
-                            .and_then(|value| value.parse::<usize>().ok())
-                            .unwrap_or(0);
-                        serde_json::json!({
-                            "conversations": [{
-                                "id": format!("nyxid-chat-{page_number:032x}"),
-                                "updatedAt": "2026-07-29T12:00:00.000Z",
-                                "padding": "x".repeat(3 * 1024 * 1024),
-                            }],
-                            "nextCursor": format!("page-{}", page_number + 1)
-                        })
-                    } else if mode == 3 || mode == 4 {
-                        serde_json::json!({
-                            "conversations": [{
-                                "id": "nyxid-chat-00000000000000000000000000000000",
-                                "updatedAt": "2026-07-29T12:00:00.000Z"
-                            }],
-                            "nextCursor": "shape-page-2"
-                        })
-                    } else if cursor.is_none() {
-                        let mut rows = (0..30)
-                            .map(|i| {
-                                serde_json::json!({
-                                    "id": format!("nyxid-chat-{i:032x}"),
-                                    "updatedAt": format!("2026-07-29T12:{i:02}:00.000Z")
-                                })
-                            })
-                            .collect::<Vec<_>>();
-                        rows.push(serde_json::json!({
-                            "id": "voicec-unsupported",
-                            "updatedAt": "2026-07-30T00:00:00.000Z"
-                        }));
-                        serde_json::json!({
-                            "conversations": rows,
-                            "nextCursor": "page-2"
-                        })
-                    } else {
-                        assert_eq!(cursor, Some("page-2"));
-                        let mut rows = (30..52)
-                            .map(|i| {
-                                serde_json::json!({
-                                    "id": format!("chatc-{i:032x}"),
-                                    "updatedAt": format!("2026-07-29T12:{i:02}:00.000Z")
-                                })
-                            })
-                            .collect::<Vec<_>>();
-                        rows.push(serde_json::json!({
-                            "id": "nyxid-chat-00000000000000000000000000000000",
-                            "updatedAt": "2026-07-31T00:00:00.000Z",
-                            "title": "duplicate must not replace the first row"
-                        }));
-                        serde_json::json!({ "conversations": rows })
-                    };
-                    axum::Json(page).into_response()
-                }
-            }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind assistant list downstream listener");
-        let addr = listener.local_addr().expect("downstream listener addr");
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("serve assistant list downstream");
-        });
-
-        let user_id = Uuid::new_v4().to_string();
-        crate::test_utils::set_test_approval_preference(&db, &user_id, false).await;
-
-        crate::services::role_service::seed_system_roles(&db)
-            .await
-            .expect("seed platform roles");
-        let role_ids = crate::services::role_service::get_platform_role_ids(&db)
-            .await
-            .expect("resolve platform roles");
-        let mut admin_user = test_user(&user_id, UserType::Person);
-        admin_user.role_ids.push(role_ids.admin);
-        admin_user.is_admin = true;
-        db.collection::<crate::models::user::User>(USERS)
-            .insert_one(admin_user)
-            .await
-            .unwrap();
-
-        let mut service = crate::models::downstream_service::test_helpers::dummy_service();
-        service.id = Uuid::new_v4().to_string();
-        service.slug = crate::services::assistant_service::AEVATAR_SLUG.to_string();
-        service.name = "Aevatar".to_string();
-        service.base_url = format!("http://{addr}");
-        service.service_category = "internal".to_string();
-        service.requires_user_credential = false;
-        service.identity_propagation_mode = "jwt".to_string();
-        service.identity_jwt_audience = Some("urn:aevatar:api".to_string());
-        service.inject_delegation_token = true;
-        service.delegation_token_scope = "proxy:*".to_string();
-        db.collection::<crate::models::downstream_service::DownstreamService>(
-            crate::models::downstream_service::COLLECTION_NAME,
-        )
-        .insert_one(service)
-        .await
-        .unwrap();
-
-        let state = test_app_state(db.clone());
-        enable_wire_log_flag(&db).await;
-        let auth = access_token_auth(&user_id);
-        let list_request = || {
-            let mut request = Request::builder()
-                .method(Method::GET)
-                .uri("/api/v1/assistant/conversations")
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .header("x-nyxid-debug-upstream", "1")
-                .body(Body::empty())
-                .expect("build assistant list request");
-            request.extensions_mut().insert(
-                crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
-                    crate::services::billing::BillingIngress::Proxy,
-                ),
-            );
-            request
-        };
-
-        let response = crate::handlers::assistant::list_conversations(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            list_request(),
-        )
-        .await
-        .expect("list conversations handler must drain both pages");
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            response
-                .headers()
-                .get("x-nyxid-debug-upstream-id")
-                .is_none()
-        );
-        assert!(
-            response
-                .headers()
-                .get("x-nyxid-debug-upstream-log")
-                .is_none()
-        );
-        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let rows = body["conversations"].as_array().unwrap();
-        assert_eq!(rows.len(), 52);
-        assert_eq!(rows[0]["id"], "chatc-00000000000000000000000000000033");
-        assert_eq!(
-            rows[51]["id"],
-            "nyxid-chat-00000000000000000000000000000000"
-        );
-        assert!(rows.iter().any(|row| {
-            row["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("chatc-"))
-        }));
-        assert!(rows.iter().any(|row| {
-            row["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("nyxid-chat-"))
-        }));
-        assert!(!rows.iter().any(|row| row["id"] == "voicec-unsupported"));
-        assert!(rows[51].get("title").is_none(), "first duplicate must win");
-
-        let calls = std::mem::take(&mut *captured.lock().unwrap());
-        let history_path = format!("/api/scopes/{user_id}/chat-history");
-        assert_eq!(
-            calls,
-            vec![
-                (
-                    Method::GET,
-                    "/api/chat/conversations?pageSize=50".to_string(),
-                    true,
-                ),
-                (
-                    Method::GET,
-                    "/api/chat/conversations?pageSize=50&cursor=page-2".to_string(),
-                    true,
-                ),
-                (Method::GET, history_path.clone(), true),
-                (Method::GET, format!("{history_path}?cursor=page-2"), true,),
-            ]
-        );
-        for (_, _, accepts_json) in &calls {
-            assert!(*accepts_json, "every drained page must request JSON");
-        }
-
-        response_mode.store(1, Ordering::Relaxed);
-        let repeated_cursor_error = crate::handlers::assistant::list_conversations(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            list_request(),
-        )
-        .await
-        .expect_err("a repeated history cursor must fail closed");
-        assert!(matches!(repeated_cursor_error, AppError::Internal(_)));
-        let repeated_calls = std::mem::take(&mut *captured.lock().unwrap());
-        assert_eq!(repeated_calls.len(), 2);
-        assert!(repeated_calls[1].1.ends_with("cursor=repeated"));
-        assert!(repeated_calls.iter().all(|call| call.2));
-
-        response_mode.store(2, Ordering::Relaxed);
-        let capped_response = crate::handlers::assistant::list_conversations(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            list_request(),
-        )
-        .await
-        .expect("the bounded history drain must return collected rows");
-        assert_eq!(capped_response.status(), StatusCode::OK);
-        let capped_body = to_bytes(capped_response.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let capped_body: serde_json::Value = serde_json::from_slice(&capped_body).unwrap();
-        assert_eq!(capped_body["conversations"].as_array().unwrap().len(), 40);
-        assert!(capped_body.get("nextCursor").is_none());
-        let capped_calls = std::mem::take(&mut *captured.lock().unwrap());
-        assert_eq!(capped_calls.len(), 80);
-        assert!(capped_calls.iter().all(|call| call.2));
-
-        for mode in [3, 4] {
-            response_mode.store(mode, Ordering::Relaxed);
-            let degraded_response = crate::handlers::assistant::list_conversations(
-                axum::extract::State(state.clone()),
-                auth.clone(),
-                list_request(),
-            )
-            .await
-            .expect("an invalid later page must preserve rows already collected");
-            assert_eq!(degraded_response.status(), StatusCode::OK);
-            let degraded_body = to_bytes(degraded_response.into_body(), 1024 * 1024)
-                .await
-                .unwrap();
-            let degraded_body: serde_json::Value = serde_json::from_slice(&degraded_body).unwrap();
-            assert_eq!(degraded_body["conversations"].as_array().unwrap().len(), 1);
-            let degraded_calls = std::mem::take(&mut *captured.lock().unwrap());
-            assert_eq!(degraded_calls.len(), 4);
-            assert!(degraded_calls.iter().all(|call| call.2));
-        }
-
-        response_mode.store(5, Ordering::Relaxed);
-        let budgeted_response = crate::handlers::assistant::list_conversations(
-            axum::extract::State(state.clone()),
-            auth.clone(),
-            list_request(),
-        )
-        .await
-        .expect("the aggregate byte budget must return collected rows");
-        assert_eq!(budgeted_response.status(), StatusCode::OK);
-        let budgeted_body = to_bytes(budgeted_response.into_body(), 8 * 1024 * 1024)
-            .await
-            .unwrap();
-        let budgeted_body: serde_json::Value = serde_json::from_slice(&budgeted_body).unwrap();
-        assert_eq!(budgeted_body["conversations"].as_array().unwrap().len(), 2);
-        let budgeted_calls = std::mem::take(&mut *captured.lock().unwrap());
-        assert_eq!(budgeted_calls.len(), 3);
-        assert!(budgeted_calls.iter().all(|call| call.2));
-
-        response_mode.store(6, Ordering::Relaxed);
-        let malformed_first_response = crate::handlers::assistant::list_conversations(
-            axum::extract::State(state),
-            auth,
-            list_request(),
-        )
-        .await
-        .expect("a malformed first page intentionally degrades to an empty index");
-        assert_eq!(malformed_first_response.status(), StatusCode::OK);
-        let malformed_first_body = to_bytes(malformed_first_response.into_body(), 1024)
-            .await
-            .unwrap();
-        let malformed_first_body: serde_json::Value =
-            serde_json::from_slice(&malformed_first_body).unwrap();
-        assert_eq!(
-            malformed_first_body,
-            serde_json::json!({ "conversations": [] })
-        );
-        assert!(malformed_first_body.get("nextCursor").is_none());
-        let malformed_first_calls = std::mem::take(&mut *captured.lock().unwrap());
-        assert_eq!(malformed_first_calls.len(), 2);
-        assert!(malformed_first_calls.iter().all(|call| call.2));
-        server.abort();
     }
 
     #[tokio::test]
@@ -18788,6 +17872,19 @@ pub(crate) mod proxy_resolution_integration_tests {
         let app = private.with_state(state);
 
         for (method, path) in [
+            (Method::GET, "/api/v1/assistant/conversations"),
+            (Method::GET, "/api/v1/assistant/conversations/nyxid-chat-1"),
+            (
+                Method::DELETE,
+                "/api/v1/assistant/conversations/nyxid-chat-1",
+            ),
+            (
+                Method::GET,
+                "/api/v1/assistant/conversations/nyxid-chat-1/state",
+            ),
+            (Method::POST, "/api/v1/assistant/chat"),
+            (Method::POST, "/api/v1/assistant/completions"),
+            (Method::GET, "/api/v1/assistant/wire-logs/1"),
             (
                 Method::POST,
                 "/api/v1/assistant/conversations/nyxid-chat-1/stream",
@@ -19544,6 +18641,7 @@ mod nyxagent_admission_tests {
                     let mut auth = test_auth_user(&owner);
                     auth.api_key_id = Some(row.credential_api_key_id.clone());
                     auth.assistant_turn_fence = Some(Box::new(AssistantTurnFence {
+                        guild: None,
                         channel_adapter_origin: None,
                         invocation_id: None,
                         invocation_controlled: false,
@@ -19650,7 +18748,7 @@ mod nyxagent_admission_tests {
 }
 
 #[cfg(test)]
-mod nyxbot_readiness_tests {
+pub(crate) mod nyxbot_readiness_tests {
     use super::*;
     use crate::handlers::credential_record_fixtures::set_catalog_credential;
     use crate::models::downstream_service::{COLLECTION_NAME as SERVICES, DownstreamService};
@@ -19659,6 +18757,126 @@ mod nyxbot_readiness_tests {
     use axum::response::IntoResponse;
     use axum::{Router, body::Body, http::Request, routing::post};
     use uuid::Uuid;
+
+    /// The platform's own model service, connected for `owner`. Returns the
+    /// bodies it received.
+    pub(crate) async fn model_service(
+        state: &AppState,
+        owner: &str,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let db = &state.db;
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = sent.clone();
+        let upstream = Router::new().route(
+            "/{*path}",
+            post(move |body: axum::Json<serde_json::Value>| async move {
+                calls.lock().unwrap().push(body.0);
+                (
+                    [("content-type", "application/json")],
+                    r#"{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}"#,
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        let mut model = crate::models::downstream_service::test_helpers::dummy_service();
+        model.id = Uuid::new_v4().to_string();
+        model.slug = "chrono-llm-public".into();
+        model.name = "Chrono LLM (public)".into();
+        model.base_url = format!("http://{address}");
+        // Mirror prod: legacy public master-credential service (bearer master key).
+        model.auth_method = "bearer".into();
+        model.requires_user_credential = false;
+        model.service_category = "internal".into();
+        model.visibility = "public".into();
+        model.platform_key = None;
+        set_catalog_credential(&state.encryption_keys, &mut model, b"operator-secret").await;
+        model.inference = Some(
+            serde_json::from_value(
+                serde_json::json!({"wire_protocol":"openai_responses","model_list":true}),
+            )
+            .unwrap(),
+        );
+        db.collection::<DownstreamService>(SERVICES)
+            .insert_one(&model)
+            .await
+            .unwrap();
+        // Mirror prod: the owner has an auto-connected catalog UserService for it.
+        let endpoint_id = Uuid::new_v4().to_string();
+        let user_service_id = Uuid::new_v4().to_string();
+        db.collection(crate::models::user_endpoint::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user_endpoint(
+                &endpoint_id,
+                owner,
+                "chrono-llm-public",
+                &format!("http://{address}"),
+                None,
+                Some(&model.id),
+            ))
+            .await
+            .unwrap();
+        db.collection(crate::models::user_service::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user_service(
+                &user_service_id,
+                owner,
+                "chrono-llm-public",
+                &endpoint_id,
+                Some(&model.id),
+                None,
+            ))
+            .await
+            .unwrap();
+        (sent, server)
+    }
+
+    pub(crate) async fn model_call(
+        state: &AppState,
+        auth: &AuthUser,
+        body: String,
+    ) -> AppResult<Response> {
+        model_post(state, auth, body, "responses").await
+    }
+
+    pub(crate) async fn model_post(
+        state: &AppState,
+        auth: &AuthUser,
+        body: String,
+        path: &str,
+    ) -> AppResult<Response> {
+        let uri = format!("/api/v1/proxy/s/chrono-llm-public/{path}");
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(uri.as_str())
+            .header("content-type", "application/json")
+            .header("user-agent", "codex_cli_rs/0.1")
+            .body(Body::from(body))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::OriginalUri(uri.as_str().parse().unwrap()));
+        request.extensions_mut().insert(
+            crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
+                crate::services::billing::BillingIngress::Proxy,
+            ),
+        );
+        let mut resolved_slug = String::new();
+        Box::pin(proxy_request_by_slug_inner(
+            state,
+            auth,
+            "chrono-llm-public",
+            path,
+            request,
+            &mut resolved_slug,
+        ))
+        .await
+    }
 
     #[tokio::test]
     async fn conversation_key_model_call_succeeds_with_gated_flags_on_and_readiness_unready() {
@@ -19685,68 +18903,7 @@ mod nyxbot_readiness_tests {
             .unwrap();
         }
 
-        let upstream = Router::new().route(
-            "/{*path}",
-            post(|| async {
-                (
-                    [("content-type", "application/json")],
-                    r#"{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}"#,
-                )
-                    .into_response()
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let _server = tokio::spawn(async move {
-            axum::serve(listener, upstream).await.unwrap();
-        });
-        let mut model = crate::models::downstream_service::test_helpers::dummy_service();
-        model.id = Uuid::new_v4().to_string();
-        model.slug = "chrono-llm-public".into();
-        model.name = "Chrono LLM (public)".into();
-        model.base_url = format!("http://{address}");
-        // Mirror prod: legacy public master-credential service (bearer master key).
-        model.auth_method = "bearer".into();
-        model.requires_user_credential = false;
-        model.service_category = "internal".into();
-        model.visibility = "public".into();
-        model.platform_key = None;
-        set_catalog_credential(&f.state.encryption_keys, &mut model, b"operator-secret").await;
-        model.inference = Some(
-            serde_json::from_value(
-                serde_json::json!({"wire_protocol":"openai_responses","model_list":true}),
-            )
-            .unwrap(),
-        );
-        db.collection::<DownstreamService>(SERVICES)
-            .insert_one(&model)
-            .await
-            .unwrap();
-        // Mirror prod: the owner has an auto-connected catalog UserService for it.
-        let endpoint_id = Uuid::new_v4().to_string();
-        let user_service_id = Uuid::new_v4().to_string();
-        db.collection(crate::models::user_endpoint::COLLECTION_NAME)
-            .insert_one(crate::test_utils::test_user_endpoint(
-                &endpoint_id,
-                &owner,
-                "chrono-llm-public",
-                &format!("http://{address}"),
-                None,
-                Some(&model.id),
-            ))
-            .await
-            .unwrap();
-        db.collection(crate::models::user_service::COLLECTION_NAME)
-            .insert_one(crate::test_utils::test_user_service(
-                &user_service_id,
-                &owner,
-                "chrono-llm-public",
-                &endpoint_id,
-                Some(&model.id),
-                None,
-            ))
-            .await
-            .unwrap();
+        let (_, server) = model_service(&f.state, &owner).await;
         // Mirror prod: ordinary (non-autopilot) assistant settings.
         db.collection::<mongodb::bson::Document>(
             crate::models::assistant_settings::COLLECTION_NAME,
@@ -19812,34 +18969,9 @@ mod nyxbot_readiness_tests {
             "prompt_cache_key":"thread-1","text":{"verbosity":"medium"}
         })
         .to_string();
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/proxy/s/chrono-llm-public/responses")
-            .header("content-type", "application/json")
-            .header("user-agent", "codex_cli_rs/0.1")
-            .body(Body::from(body))
-            .unwrap();
-        request.extensions_mut().insert(axum::extract::OriginalUri(
-            "/api/v1/proxy/s/chrono-llm-public/responses"
-                .parse()
-                .unwrap(),
-        ));
-        request.extensions_mut().insert(
-            crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
-                crate::services::billing::BillingIngress::Proxy,
-            ),
-        );
-        let mut resolved_slug = String::new();
-        let result = Box::pin(proxy_request_by_slug_inner(
-            &f.state,
-            &auth,
-            "chrono-llm-public",
-            "responses",
-            request,
-            &mut resolved_slug,
-        ))
-        .await;
-        let response = result.expect("conversation-key model call must reach the upstream");
+        let response = model_call(&f.state, &auth, body)
+            .await
+            .expect("conversation-key model call must reach the upstream");
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -19856,7 +18988,7 @@ mod nyxbot_readiness_tests {
             0,
             "the successful request must not depend on a readiness heartbeat"
         );
-        _server.abort();
+        server.abort();
         db.drop().await.unwrap();
     }
 }
