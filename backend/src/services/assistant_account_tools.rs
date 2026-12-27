@@ -410,7 +410,7 @@ pub async fn virtual_service_with_computer(
             .endpoints
             .extend(super::assistant_team_tools::endpoints_for(&names));
     }
-    if Box::pin(super::assistant_workspaces::operations::recurring::visible(
+    if Box::pin(super::assistant_workspaces::operations::delegated::visible(
         db, chat,
     ))
     .await

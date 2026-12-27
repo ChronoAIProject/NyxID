@@ -1,0 +1,291 @@
+use super::*;
+use crate::services::assistant_workspaces;
+use std::sync::Mutex;
+use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+
+#[derive(Default)]
+pub(super) struct Directory {
+    pub(super) organization: Option<String>,
+    wrong_subject: bool,
+    cut: bool,
+    many: bool,
+    left: bool,
+    leave_on_read: bool,
+    failed: bool,
+    calls: usize,
+    hold: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+}
+
+impl Directory {
+    fn answer(&mut self, r: &Request, owner: &str) -> ResponseTemplate {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        self.calls += 1;
+        assert_eq!(r.method, "GET");
+        assert!(!r.headers.contains_key("acting-as"));
+        let token = r.headers["authorization"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap();
+        let claims: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claims["sub"], owner);
+        assert_eq!(claims["delegated"], true);
+        assert_eq!(claims["purpose"], "workspace_facts");
+        assert_eq!(
+            claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+            20
+        );
+        assert!(claims.get("sid").is_none() && claims.get("name").is_none());
+        let ok = |v: Value| ResponseTemplate::new(200).set_body_json(v);
+        let ws = id("wsp");
+        let now = Utc::now();
+        let path = r.url.path();
+        if path == "/v1/me" {
+            let mut places: Vec<_> = if self.left {
+                vec![]
+            } else {
+                vec![
+                    json!({"workspace_id":ws,"workspace_name":"Test","member_id":id("mem"),"role":"member"}),
+                ]
+            };
+            if self.many {
+                places.extend((2..=27).map(|i|json!({"workspace_id":format!("wsp_{i:026}"),"workspace_name":format!("Place {i}"),"member_id":id("mem"),"role":"viewer"})));
+            }
+            return ok(
+                json!({"subject":if self.wrong_subject{"other"}else{owner},"person_present":false,"memberships":places,"partial":self.cut}),
+            );
+        }
+        assert!(
+            !r.url
+                .query_pairs()
+                .any(|(k, _)| k == "involves_id" || k == "originator_subject")
+        );
+        let suffix = path.strip_prefix(&format!("/v1/workspaces/{ws}")).unwrap();
+        let mut job = work();
+        job["assignee"] = json!({"type":"agent","id":other()});
+        let (workspace_owner, agent_owner) = match &self.organization {
+            Some(org) => (
+                json!({"type":"organization","id":org}),
+                json!({"type":"workspace"}),
+            ),
+            None => (
+                json!({"type":"person","id":owner}),
+                json!({"type":"member","id":id("mem")}),
+            ),
+        };
+        let agent = json!({"id":other(),"name":"Kai","revision":1,"runtime_id":id("rtm"),"runtime_name":"local","external_id":"private",
+            "state":"active","description":"Research","access":"workspace","enabled":true,"connected":true,"owner":agent_owner,
+            "department_count":0,"department_ids":[],"capabilities":[],"skills":[],"active_runs":1,"max_concurrent_runs":2,
+            "created_at":now,"updated_at":now,"may_start":{"allowed":true,"obstacles":[]}});
+        match suffix {
+            "" => ok(
+                json!({"id":ws,"revision":1,"name":"Test","owner":workspace_owner,"coordinator":other(),
+                    "state":"active","key_prefix":"T","escalation_contact":id("mem"),"spend_unit":"credit","limits":{},"created_at":now,"updated_at":now}),
+            ),
+            "/members" => ok(json!({"items":[{"id":id("mem"),"display_name":"Me","active":true}]})),
+            "/agents" => ok(json!({"items":[agent]})),
+            "/team" => ok(
+                json!({"coordinator":other(),"agents":[agent],"departments":[],"partial":false,"as_of":"0000000000000000001"}),
+            ),
+            "/asks" => ok(
+                json!({"items":[{"id":id("ask"),"revision":1,"state":"open","work_item_id":id("wrk"),"from":party(),
+                "to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":now}]}),
+            ),
+            "/work-items/T-1" => {
+                self.left = self.leave_on_read;
+                if let Some((start, wait)) = self.hold.take() {
+                    start.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                ok(job)
+            }
+            "/work-items" => {
+                let status = r.url.query_pairs().find(|(k, _)| k == "status").unwrap().1;
+                if self.failed {
+                    return ResponseTemplate::new(503);
+                }
+                match &*status {
+                    "working" => ok(json!({"items":[job]})),
+                    "completed" => {
+                        job["status"] = json!("completed");
+                        job["closed_at"] = json!(now);
+                        job["result"] = json!({"summary":"Sent."});
+                        ok(json!({"items":[job]}))
+                    }
+                    _ => ok(json!({"items":[]})),
+                }
+            }
+            _ => panic!("unexpected path"),
+        }
+    }
+}
+
+pub(super) async fn service(c: &mut Case) -> (MockServer, Arc<Mutex<Directory>>) {
+    if c.state.workspaces.is_none() {
+        reconnect::directory(c).await;
+    }
+    let server = MockServer::start().await;
+    let store = Arc::new(Mutex::new(Directory::default()));
+    let remote = store.clone();
+    let owner = c.chat.user_id.clone();
+    Mock::given(any())
+        .respond_with(move |r: &Request| remote.lock().unwrap().answer(r, &owner))
+        .mount(&server)
+        .await;
+    c.state.workspaces = Some(assistant_workspaces::Config::for_test(&server.uri()));
+    *c.remote.coordinator.lock().unwrap() = Some(other());
+    (server, store)
+}
+
+const OPEN: &str = "guild_list_open_work";
+const GET: &str = "guild_get_work";
+
+#[tokio::test]
+async fn private_owner_reads_other_agents_work_with_or_without_a_share() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        for shared in [true, false] {
+            if !shared {
+                c.share(doc! {"$set":{"desired":false}}).await;
+            }
+            let tools = visible(&c.state.db, &c.chat).await.unwrap();
+            assert!(tools.contains(&GET));
+            let listed = c.ok(LIST, &json!({})).await;
+            let row = &listed["workspaces"][0];
+            assert_eq!(row["can_start_goal"], shared);
+            let selection = &row["workspace"];
+            let args = json!({"workspace":selection});
+            let page = c.ok(OPEN, &args).await;
+            assert_eq!(page["items"][0]["assigned_to"]["name"], "Kai");
+            assert_eq!(page["items"][0]["asks"][0]["waiting_for"], "you");
+            assert_eq!(page["partial"], false);
+            assert_eq!(page["waiting_for_you"][0]["question"], "Which option?");
+            let finished = c
+                .ok(OPEN, &json!({"workspace":selection,"finished":true}))
+                .await;
+            assert_eq!(finished["items"][0]["result"], "Sent.");
+            let item = c
+                .ok(GET, &json!({"workspace":selection,"item":"T-1"}))
+                .await;
+            assert_eq!(item["items"][0]["goal"], "Untrusted test input");
+            assert_eq!(
+                c.ok("guild_list_agents", &args).await["agents"][0]["belongs_to"],
+                "you"
+            );
+            if !shared {
+                let count = remote.lock().unwrap().calls;
+                assert!(
+                    c.call(
+                        CREATE,
+                        &json!({"workspace":selection,"title":"Title","goal":"Do it"})
+                    )
+                    .await
+                    .1
+                );
+                assert_eq!(remote.lock().unwrap().calls, count);
+            }
+        }
+        assert!(c.remote.work_queries.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn private_owner_failed_cut_mismatched_and_revoked_reads_are_not_empty_reports() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().cut = true;
+        let listed = c.ok(LIST, &json!({})).await;
+        assert_eq!(listed["partial"], true);
+        let key = &listed["workspaces"][0]["workspace"];
+        remote.lock().unwrap().wrong_subject = true;
+        assert!(c.call(LIST, &json!({})).await.1);
+        remote.lock().unwrap().wrong_subject = false;
+        remote.lock().unwrap().failed = true;
+        assert!(c.call(OPEN, &json!({"workspace":key})).await.1);
+        remote.lock().unwrap().failed = false;
+        remote.lock().unwrap().leave_on_read = true;
+        let (result, failed) = c.call(GET, &json!({"workspace":key,"item":"T-1"})).await;
+        assert!(failed && !result.to_string().contains("Untrusted test input"));
+        assert!(remote.lock().unwrap().left);
+        assert_eq!(c.ok(LIST, &json!({})).await["workspaces"], json!([]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn private_owner_lists_memberships_beyond_the_share_limit() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().many = true;
+        let first = c.ok(LIST, &json!({})).await;
+        assert_eq!(first["workspaces"].as_array().unwrap().len(), 25);
+        assert_eq!(first["partial"], true);
+        let next = c.ok(LIST, &json!({"cursor":first["next_cursor"]})).await;
+        assert_eq!(next["workspaces"][1]["name"], "Place 27");
+        assert_eq!(next["workspaces"][1]["can_start_goal"], false);
+        assert!(next.get("next_cursor").is_none());
+        assert!(c.call(LIST, &json!({"cursor":"a".repeat(64)})).await.1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn guest_and_event_never_get_private_owner_reads() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        c.chat.guest = true;
+        assert!(c.call(LIST, &json!({})).await.1);
+        c.chat.guest = false;
+        c.state
+            .db
+            .collection::<Document>(assistant_conversation::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&c.thread.id},
+                doc! {"$set":{"active_turn.origin":"event"}},
+            )
+            .await
+            .unwrap();
+        let _ = c.call(LIST, &json!({})).await;
+        assert_eq!(remote.lock().unwrap().calls, 0);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_owner_channel_replacement_during_item_read_withholds_answer() {
+    use crate::models::nyxbot_channel as channel;
+    scenario_with("Report",async |c|{
+        let (_server,remote)=service(c).await;
+        let db=&c.state.db;
+        let channels=db.collection::<Document>(channel::COLLECTION_NAME);
+        channels.insert_one(doc!{"_id":"bot","user_id":&c.chat.user_id,"status":"active","platform":"private","binding_id":"route"}).await.unwrap();
+        db.collection::<Document>(channel::THREADS_COLLECTION_NAME).insert_one(doc!{"_id":"route","user_id":&c.chat.user_id,
+            "channel_id":"bot","partition":"one","owner_chat":true,"kind":"private","platform_chat_id":"chat"}).await.unwrap();
+        let channel=doc!{"nyxbot_channel_id":"bot","partition":"one","platform":"private","thread":null};
+        db.collection::<Document>(assistant_conversation::COLLECTION_NAME).update_one(doc!{"_id":&c.thread.id},
+            doc!{"$set":{"active_turn.origin":"channel","active_turn.asked_from":&channel,"reply_channel":&channel}}).await.unwrap();
+        c.thread=chat::get(db,&c.chat.user_id,&c.thread.id).await.unwrap();
+        c.chat=acks::chat_for_conversation(db,&c.thread).await.unwrap().unwrap();
+        let key=c.goal().await["workspace"].clone();
+        let args=json!({"workspace":key,"item":"T-1"});
+        let (start,started)=tokio::sync::oneshot::channel();
+        let (release,wait)=std::sync::mpsc::channel();
+        remote.lock().unwrap().hold=Some((start,wait));
+        let swap=async{
+            tokio::time::timeout(Duration::from_secs(10),started).await.unwrap().unwrap();
+            channels.update_one(doc!{"_id":"bot"},doc!{"$set":{"binding_id":"changed"}}).await.unwrap();
+            release.send(()).unwrap();
+        };
+        let ((data,failed),())=tokio::join!(Box::pin(c.call(GET,&args)),swap);
+        assert!(failed && !data.to_string().contains("Untrusted test input"));
+    }).await
+}

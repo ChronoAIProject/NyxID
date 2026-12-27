@@ -357,15 +357,18 @@ pub(crate) async fn introspect(
     }
     // A delegated read has no human session. Never accept either profile
     // with a missing or contradictory marker.
-    if c.purpose == operations::recurring::PURPOSE {
+    if matches!(
+        c.purpose.as_str(),
+        operations::delegated::RECURRING | operations::delegated::FACTS
+    ) {
         if c.sid.is_some()
             || c.delegated != Some(true)
             || c.name.is_some()
-            || c.exp.saturating_sub(c.iat) > operations::recurring::TTL
+            || c.exp.saturating_sub(c.iat) > operations::delegated::TTL
         {
             return Ok(None);
         }
-        if !operations::recurring::active(&state.db, &c.sub).await? {
+        if !operations::delegated::active(&state.db, &c.sub).await? {
             return Ok(None);
         }
         if state.shutdown.is_draining() {

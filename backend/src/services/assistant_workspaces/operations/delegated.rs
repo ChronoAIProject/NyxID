@@ -1,0 +1,359 @@
+//! Shared proof for a private personal NyxBot turn. Neither delegated
+//! credential ever leaves its GET reader.
+use super::*;
+use crate::services::{
+    assistant_acknowledgement_service::ChatAuthority, feature_flag_service as flags,
+};
+use crate::{
+    errors::AppResult,
+    models::user,
+    services::{assistant_workspaces as workspaces, guild::requester::goals},
+};
+use guild_client::contract::view::Team;
+use guild_client::contract::{
+    ask::{Ask, AskQuery},
+    inbox::Membership as Place,
+    org::Workspace as Info,
+    runtime::{Agent as PublicAgent, AgentQuery},
+    work::{WorkItem, WorkItemQuery},
+};
+use mongodb::Database;
+
+pub(crate) const FACTS: &str = "workspace_facts";
+pub(crate) const RECURRING: &str = "workspace_recurring";
+pub(crate) const TTL: i64 = 20;
+
+pub(crate) async fn active(db: &Database, owner: &str) -> AppResult<bool> {
+    if !flags::personal_flag_enabled(db, owner, flags::WORKSPACES_FLAG_KEY).await? {
+        return Ok(false);
+    }
+    Ok(db
+        .collection::<user::User>(user::COLLECTION_NAME)
+        .find_one(bson::doc! {
+            "_id":owner,"is_active":true,"platform_personal_deleting":{"$ne":true}
+        })
+        .await?
+        .is_some_and(|u| u.user_type.is_person()))
+}
+
+pub(crate) async fn visible(db: &Database, chat: &ChatAuthority) -> AppResult<bool> {
+    Ok(source(db, chat).await?.is_some())
+}
+
+pub(crate) async fn source(db: &Database, chat: &ChatAuthority) -> AppResult<Option<String>> {
+    if !chat.is_orchestrator()
+        || chat.guild.is_some()
+        || chat.guest
+        || !active(db, &chat.user_id).await?
+    {
+        return Ok(None);
+    }
+    Box::pin(goals::private_owner(db, chat)).await
+}
+
+async fn check(
+    state: &AppState,
+    chat: &ChatAuthority,
+    expected: Option<&str>,
+    purpose: &str,
+) -> Result<String> {
+    let binding = source(&state.db, chat).await?.ok_or(Error::Refused)?;
+    if state.shutdown.is_draining() || expected.is_some_and(|prior| prior != binding) {
+        return Err(Error::Refused);
+    }
+    chat.ensure_live_turn(&state.db, None, None, purpose)
+        .await
+        .map_err(|_| Error::Refused)?;
+    Ok(binding)
+}
+
+fn bearer(state: &AppState, chat: &ChatAuthority, purpose: &str) -> Result<header::HeaderValue> {
+    let config = state.workspaces.as_ref().ok_or(Error::Refused)?;
+    let iat = chrono::Utc::now().timestamp();
+    let claims = workspaces::Claims {
+        iss: state.config.jwt_issuer.clone(),
+        aud: state.config.jwt_audience().to_owned(),
+        sub: chat.user_id.clone(),
+        name: None,
+        sid: None,
+        delegated: Some(true),
+        client_id: config.client_id.clone(),
+        iat,
+        exp: iat + TTL,
+        jti: Uuid::new_v4(),
+        token_type: "access".into(),
+        purpose: purpose.into(),
+    };
+    workspaces::secret_header(workspaces::sign(state, &claims)?).map_err(Error::from)
+}
+
+pub(super) async fn check_recurring(
+    state: &AppState,
+    chat: &ChatAuthority,
+    expected: Option<&str>,
+) -> Result<String> {
+    check(state, chat, expected, RECURRING).await
+}
+
+pub(super) fn recurring_token(
+    state: &AppState,
+    chat: &ChatAuthority,
+) -> Result<header::HeaderValue> {
+    bearer(state, chat, RECURRING)
+}
+
+#[derive(Deserialize, PartialEq)]
+pub(super) struct Directory {
+    pub(super) subject: String,
+    pub(super) person_present: bool,
+    #[serde(default)]
+    pub(super) partial: bool,
+    pub(super) memberships: Vec<Place>,
+}
+
+pub(crate) struct Facts<'a> {
+    state: &'a AppState,
+    chat: &'a ChatAuthority,
+    token: header::HeaderValue,
+    binding: String,
+    directory: Directory,
+}
+
+fn allowed(operation: &str) -> bool {
+    matches!(
+        operation,
+        "getMe"
+            | "getWorkspace"
+            | "listMembers"
+            | "listAgents"
+            | "getTeam"
+            | "listWorkItems"
+            | "getWorkItem"
+            | "listAsks"
+    ) && OPERATIONS.iter().any(|op| {
+        op.id == operation && matches!((op.method, op.repeat), (Method::Get, Repeat::Safe))
+    })
+}
+
+impl<'a> Facts<'a> {
+    pub(crate) async fn open(
+        state: &'a AppState,
+        chat: &'a ChatAuthority,
+        expected: &str,
+    ) -> Result<Self> {
+        let binding = check(state, chat, Some(expected), FACTS).await?;
+        let token = bearer(state, chat, FACTS)?;
+        let directory = Self::directory(state, chat, &token).await?;
+        Ok(Self {
+            state,
+            chat,
+            token,
+            binding,
+            directory,
+        })
+    }
+
+    // No caller can supply a URL, a request builder, an acting-as header
+    // or an operation. The transport follows no redirects.
+    async fn get<T: DeserializeOwned>(
+        state: &AppState,
+        token: &header::HeaderValue,
+        op: &'static str,
+        ws: Option<&WorkspaceId>,
+        resource: Option<Resource<'_>>,
+        query: &impl Serialize,
+    ) -> Result<T> {
+        if !allowed(op) {
+            return Err(Error::Refused);
+        }
+        let mut request = call(state, op, ws, resource)?;
+        if !matches!(op, "getMe" | "getWorkspace" | "getWorkItem") {
+            request.request = request.request.query(query);
+        }
+        parse(&request.send_with(token.clone()).await?)
+    }
+
+    async fn directory(
+        state: &AppState,
+        chat: &ChatAuthority,
+        token: &header::HeaderValue,
+    ) -> Result<Directory> {
+        let mut d: Directory = Self::get(state, token, "getMe", None, None, &()).await?;
+        if d.person_present || d.subject != chat.user_id || d.memberships.len() > 1000 {
+            return Err(Error::Refused);
+        }
+        d.memberships
+            .sort_by(|a, b| a.workspace_id.as_str().cmp(b.workspace_id.as_str()));
+        if d.memberships
+            .windows(2)
+            .any(|pair| pair[0].workspace_id == pair[1].workspace_id)
+        {
+            return Err(Error::Refused);
+        }
+        Ok(d)
+    }
+    pub(crate) fn memberships(&self) -> &[Place] {
+        &self.directory.memberships
+    }
+    pub(crate) fn partial(&self) -> bool {
+        self.directory.partial
+    }
+
+    // Check membership again after collecting the data. In particular, a
+    // leave and rejoin is a different member even if the subject is unchanged.
+    pub(crate) async fn finish(self) -> Result<()> {
+        let now = Self::directory(self.state, self.chat, &self.token).await?;
+        if now != self.directory {
+            return Err(Error::Refused);
+        }
+        check(self.state, self.chat, Some(&self.binding), FACTS).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn select(&self, place: &Place) -> Result<WorkspaceFacts<'_>> {
+        if !self.memberships().contains(place) {
+            return Err(Error::Refused);
+        }
+        let info: Info = Self::get(
+            self.state,
+            &self.token,
+            "getWorkspace",
+            Some(&place.workspace_id),
+            None,
+            &(),
+        )
+        .await?;
+        if info.id != place.workspace_id || info.name != place.workspace_name {
+            return Err(Error::Refused);
+        }
+        Ok(WorkspaceFacts {
+            state: self.state,
+            token: &self.token,
+            info,
+            member: place.member_id.clone(),
+        })
+    }
+}
+
+pub(crate) struct WorkspaceFacts<'a> {
+    state: &'a AppState,
+    token: &'a header::HeaderValue,
+    info: Info,
+    pub(crate) member: MemberId,
+}
+
+impl WorkspaceFacts<'_> {
+    pub(crate) fn info(&self) -> &Info {
+        &self.info
+    }
+
+    async fn page<T: DeserializeOwned>(
+        &self,
+        op: &'static str,
+        query: &impl Serialize,
+    ) -> Result<T> {
+        Facts::get(self.state, self.token, op, Some(&self.info.id), None, query).await
+    }
+    pub(crate) async fn work(&self, q: &WorkItemQuery) -> Result<Page<WorkItem>> {
+        self.page("listWorkItems", q).await
+    }
+    pub(crate) async fn item(&self, key: &str) -> Result<WorkItem> {
+        Facts::get(
+            self.state,
+            self.token,
+            "getWorkItem",
+            Some(&self.info.id),
+            Some(Resource::ItemKey(key)),
+            &(),
+        )
+        .await
+    }
+    pub(crate) async fn team(&self) -> Result<Team> {
+        self.page("getTeam", &[("limit", 200)]).await
+    }
+    pub(crate) async fn asks(&self, q: &AskQuery) -> Result<Page<Ask>> {
+        self.page("listAsks", q).await
+    }
+    pub(crate) async fn agents(&self, q: &AgentQuery) -> Result<Page<PublicAgent>> {
+        self.page("listAgents", q).await
+    }
+    pub(crate) async fn labels(&self) -> Result<Vec<(MemberId, String)>> {
+        let mut cursor = None;
+        let mut labels = vec![];
+        for _ in 0..3 {
+            let page: Page<Member> = self
+                .page(
+                    "listMembers",
+                    &guild_client::contract::common::PageQuery {
+                        limit: Some(200),
+                        cursor,
+                    },
+                )
+                .await?;
+            if page.items.len() > 200 {
+                return Err(Error::Unavailable);
+            }
+            labels.extend(
+                page.items
+                    .into_iter()
+                    .filter(|m| m.active)
+                    .map(|m| (m.id, m.display_name)),
+            );
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(labels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn workspace_facts_reader_refuses_writes_and_other_gets_before_transport() {
+        use crate::services::assistant_workspaces::tests::{client, fixture};
+        let server = wiremock::MockServer::start().await;
+        let (state, auth) = fixture(&server.uri()).await;
+        let now = chrono::Utc::now().timestamp();
+        let claims = workspaces::Claims {
+            iss: state.config.jwt_issuer.clone(),
+            aud: state.config.jwt_audience().to_string(),
+            sub: auth.user_id.to_string(),
+            client_id: state.workspaces.as_ref().unwrap().client_id.clone(),
+            name: None,
+            sid: None,
+            delegated: Some(true),
+            iat: now,
+            exp: now + TTL,
+            jti: Uuid::new_v4(),
+            token_type: "access".into(),
+            purpose: FACTS.into(),
+        };
+        let (caller, _) = client(&state, "receiver").await.unwrap();
+        let token = workspaces::sign(&state, &claims).unwrap();
+        assert!(
+            workspaces::introspect(&state, &caller, &token)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let header = workspaces::secret_header(token).unwrap();
+        assert!(allowed("listWorkItems"));
+        for name in [
+            "createWorkItem",
+            "answerAsk",
+            "listTriggers",
+            "getAgent",
+            "getMyWorkspaces",
+        ] {
+            assert_eq!(
+                Facts::get::<Value>(&state, &header, name, None, None, &()).await,
+                Err(Error::Refused)
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        state.db.drop().await.unwrap();
+    }
+}

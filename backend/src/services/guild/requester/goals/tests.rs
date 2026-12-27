@@ -22,6 +22,7 @@ struct Case {
     server: tokio::task::JoinHandle<()>,
 }
 
+mod owner;
 mod reconnect;
 mod retry;
 
@@ -239,7 +240,17 @@ async fn c52_distinguishes_empty_incomplete_and_inaccessible() {
         assert_eq!(empty["workspaces"], json!([]));
         assert_eq!(empty["partial"], false);
         assert!(empty["instructions"].as_str().unwrap().contains("Offer"));
-        assert_eq!(visible(&c.state.db, &c.chat).await.unwrap(), [LIST]);
+        // Discovery is local. Membership reads can be offered without a
+        // share, while the actual read still needs Workspaces configuration.
+        assert_eq!(
+            visible(&c.state.db, &c.chat).await.unwrap(),
+            [
+                LIST,
+                "guild_list_agents",
+                "guild_list_open_work",
+                "guild_get_work"
+            ]
+        );
         let mut offline = c.state.clone();
         offline.guild = None;
         assert!(prepare(&offline, &c.chat, LIST, &json!({})).await.is_err());
@@ -1016,6 +1027,7 @@ async fn workspace_owner_name_follows_current_organization_membership() {
     scenario_with("Private request", async |c| {
         reconnect::directory(c).await;
         let id = Uuid::new_v4().to_string();
+        *c.remote.coordinator.lock().unwrap() = Some(other());
         *c.remote.workspace_org.lock().unwrap() = Some(id.clone());
         c.remote.organization_target.store(true, SeqCst);
         c.remote.open_target.store(true, SeqCst);
@@ -1036,6 +1048,8 @@ async fn workspace_owner_name_follows_current_organization_membership() {
         );
         memberships.insert_one(active).await.unwrap();
         let query = json!({"workspace":c.goal().await["workspace"]});
+        let (_server, remote) = owner::service(c).await;
+        remote.lock().unwrap().organization = Some(id.clone());
         let page = c.ok("guild_list_agents", &query).await;
         assert_eq!(page["agents"][0]["belongs_to"], "Test Org");
         memberships

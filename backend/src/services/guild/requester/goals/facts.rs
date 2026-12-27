@@ -1,6 +1,7 @@
 //! Only public labels and visible work. Never forward a directory or work DTO.
 use super::*;
 use crate::crypto::aes::RecordContext;
+use crate::services::guild::owners::Names;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use guild_client::contract::{
     ask::{Ask, AskBody, AskQuery, AskState},
@@ -8,6 +9,10 @@ use guild_client::contract::{
     operation::EventOrder,
     runtime::AgentQuery,
     view::Team,
+};
+use guild_client::contract::{
+    common::Page,
+    runtime::{Agent, StartFor},
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +26,82 @@ pub(in crate::services::guild) fn text(s: &str, max: usize) -> String {
         result.push('…');
     }
     result
+}
+
+// Both authorities share the same projection, bounds and redaction. A
+// delegated view cannot perform a held-run read or use the runtime client.
+pub(super) enum View<'a> {
+    Agent(&'a Access),
+    Member(&'a delegated::WorkspaceFacts<'a>, &'a Names),
+}
+
+impl View<'_> {
+    fn info(&self) -> &guild_client::contract::org::Workspace {
+        match self {
+            Self::Agent(a) => &a.info,
+            Self::Member(m, _) => m.info(),
+        }
+    }
+    fn involves(&self) -> Option<String> {
+        match self {
+            Self::Agent(a) if a.info.coordinator.as_ref() != Some(&a.creator) => {
+                Some(a.creator.to_string())
+            }
+            _ => None,
+        }
+    }
+    fn visibility(&self) -> &'static str {
+        match self {
+            Self::Agent(a) => visibility(a),
+            Self::Member(..) => "workspace",
+        }
+    }
+    fn member(&self) -> &str {
+        match self {
+            Self::Agent(a) => &a.share.member_id,
+            Self::Member(m, _) => m.member.as_str(),
+        }
+    }
+    fn attach(&self, row: &mut Value, owner: &AgentOwner) {
+        match self {
+            Self::Agent(a) => a.names.attach(row, &a.giver, owner),
+            Self::Member(m, names) => {
+                names.attach(row, &AgentOwner::Member(m.member.clone()), owner)
+            }
+        }
+    }
+    async fn work(&self, q: &WorkItemQuery) -> AppResult<Page<WorkItem>> {
+        match self {
+            Self::Agent(a) => a
+                .client
+                .list_work_items(&a.workspace, q)
+                .await
+                .map_err(|e| a.error(e)),
+            Self::Member(m, _) => m.work(q).await.map_err(|_| unavailable()),
+        }
+    }
+    async fn agents(&self, q: &AgentQuery) -> AppResult<Page<Agent>> {
+        match self {
+            Self::Agent(a) => a
+                .client
+                .list_agents(&a.workspace, q)
+                .await
+                .map_err(|e| a.error(e)),
+            Self::Member(m, _) => m.agents(q).await.map_err(|_| unavailable()),
+        }
+    }
+    async fn details(&self, page: &AgentQuery, query: &AskQuery) -> AppResult<(Team, Page<Ask>)> {
+        match self {
+            Self::Agent(a) => tokio::try_join!(
+                a.client.get_team(&a.workspace, page),
+                a.client.list_asks(&a.workspace, query)
+            )
+            .map_err(|e| a.error(e)),
+            Self::Member(m, _) => {
+                tokio::try_join!(m.team(), m.asks(query)).map_err(|_| unavailable())
+            }
+        }
+    }
 }
 
 // Scan active states separately, with waiting work first. Closed history
@@ -50,27 +131,22 @@ struct Position {
 
 /// Read a bounded part of the history from its new end and return what finished
 /// last first. The flag tells whether something was left out.
-async fn finished(a: &Access) -> AppResult<(Vec<WorkItem>, bool)> {
+async fn finished(view: &View<'_>) -> AppResult<(Vec<WorkItem>, bool)> {
     let history = async |status: Status| -> AppResult<(Vec<WorkItem>, bool)> {
         let mut query = WorkItemQuery {
             status: Some(status),
             order: Some(EventOrder::Newest),
             limit: Some(200),
-            involves_id: (a.info.coordinator.as_ref() != Some(&a.creator))
-                .then(|| a.creator.to_string()),
+            involves_id: view.involves(),
             ..Default::default()
         };
         let mut items: Vec<WorkItem> = Vec::new();
         for _ in 0..FINISHED_PAGES {
-            let page = a
-                .client
-                .list_work_items(&a.workspace, &query)
-                .await
-                .map_err(|e| a.error(e))?;
+            let page = view.work(&query).await?;
             if page
                 .items
                 .iter()
-                .any(|w| w.workspace_id != a.workspace || w.status != status)
+                .any(|w| w.workspace_id != view.info().id || w.status != status)
             {
                 return Err(unavailable());
             }
@@ -220,13 +296,16 @@ pub(super) async fn read(
     state: &AppState,
     c: &ChatAuthority,
     thread: &AssistantConversation,
-    share: &Share,
-    a: &Access,
+    view: View<'_>,
     name: &str,
     args: &Value,
 ) -> AppResult<Value> {
-    let binding = selection(chat_of(c), a);
-    let fields = ["workspace_tool_page", name, &binding];
+    let binding = args["workspace"].as_str().ok_or_else(unavailable)?;
+    let profile = match view {
+        View::Agent(_) => "workspace_tool_page",
+        View::Member(..) => "workspace_member_page",
+    };
+    let fields = [profile, name, binding];
     let ctx = RecordContext::new(
         assistant_conversation::COLLECTION_NAME,
         &c.conversation_id,
@@ -254,24 +333,46 @@ pub(super) async fn read(
     let mut left_out = false;
     let mut data = if name == "guild_list_agents" {
         use crate::services::guild::assignment;
-        let work = Box::pin(a.start_for(&state.db, share, c.guild.as_ref())).await?;
-        let mut agents =
-            assignment::agents(&a.client, &a.workspace, work, |e| a.error(e), deferred).await?;
+        let mut agents = match view {
+            View::Agent(a) => {
+                let work = Box::pin(a.start_for(&state.db, &a.share, c.guild.as_ref())).await?;
+                assignment::agents(&a.client, &a.workspace, work, |e| a.error(e), deferred).await?
+            }
+            View::Member(..) => {
+                // A member sees the roster, including unavailable agents.
+                let page = view
+                    .agents(&AgentQuery {
+                        limit: Some(limit),
+                        cursor: pos.cursor.take(),
+                        may_start_for: Some(StartFor::New),
+                        ..Default::default()
+                    })
+                    .await?;
+                if page.items.len() > limit as usize {
+                    return Err(unavailable());
+                }
+                pos.cursor = page.next_cursor;
+                page.items
+            }
+        };
         agents.sort_by_key(|v| (!assignment::connected(v), assignment::wait(v).is_some()));
         let mut candidates = agents
             .iter()
             .filter_map(|v| {
-                let reason = if v.id == a.creator {
-                    Some("This is the assigning agent.")
-                } else {
-                    a.allowed(v).err().map(|r| r.message())
+                let reason = match view {
+                    View::Agent(a) if v.id == a.creator => Some("This is the assigning agent."),
+                    View::Agent(a) => a.allowed(v).err().map(|r| r.message()),
+                    View::Member(..) => assignment::check(v).err().map(|r| r.message()),
                 };
-                (reason.is_none() || args["include_unavailable"] == true).then_some((v, reason))
+                (matches!(view, View::Member(..))
+                    || reason.is_none()
+                    || args["include_unavailable"] == true)
+                    .then_some((v, reason))
             })
             .skip(pos.state);
         let mut incomplete = false;
         let rows:Vec<_>=candidates.by_ref().take(limit as usize).map(|(v,reason)|{
-            incomplete |= v.description.chars().count() > 200
+            incomplete |= v.may_start.is_none() || v.description.chars().count() > 200
                 || v.capabilities.len() > 12
                 || v.capabilities.iter().any(|v| v.chars().count() > 48);
             let mut row=json!({"id":v.id,"name":text(&v.name,80),"description":text(&v.description,200),
@@ -281,12 +382,31 @@ pub(super) async fn read(
                 "active_runs":v.active_runs,"capacity":v.max_concurrent_runs,"connected":assignment::connected(v),"waiting":assignment::wait(v),
                 "last_seen_at":v.last_seen_at,
                 "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason});
-            a.names.attach(&mut row, &a.giver, &v.owner);
+            view.attach(&mut row,&v.owner);
             row
         }).collect();
-        pos.state += rows.len();
-        more = candidates.next().is_some();
-        json!({"agents":rows,"coordinator":a.info.coordinator,"details_incomplete":incomplete})
+        match view {
+            View::Agent(_) => {
+                pos.state += rows.len();
+                more = candidates.next().is_some();
+            }
+            View::Member(..) => {
+                more = pos.cursor.is_some();
+            }
+        }
+        let mut data = json!({"agents":rows,"coordinator":view.info().coordinator,"details_incomplete":incomplete});
+        if matches!(view, View::Member(..)) {
+            use crate::services::guild::capacity::{Surface, annotate};
+            Box::pin(annotate(
+                state,
+                view.info().id.as_str(),
+                Some(&c.user_id),
+                Surface::Team,
+                &mut data,
+            ))
+            .await?;
+        }
+        data
     } else {
         let detail = name == "guild_get_work";
         let items = if detail {
@@ -296,25 +416,40 @@ pub(super) async fn read(
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())
                     .ok_or_else(invalid)?;
-                return Box::pin(related_result(state, thread, share, a, key, offset)).await;
+                let View::Agent(a) = view else {
+                    return Err(unavailable());
+                };
+                return Box::pin(related_result(state, thread, &a.share, a, key, offset)).await;
             }
-            let w = a
-                .client
-                .get_work_item(&a.workspace, key)
-                .await
-                .map_err(|e| {
-                    a.directory.rejected(&e);
-                    unavailable()
-                })?;
-            if w.workspace_id != a.workspace
-                || (w.id.as_str() != key && w.key != key)
-                || !Box::pin(involved(state, c, a, &w)).await?
-            {
-                return Err(unavailable());
-            }
+            let w = match view {
+                View::Agent(a) => {
+                    let w = a
+                        .client
+                        .get_work_item(&a.workspace, key)
+                        .await
+                        .map_err(|e| {
+                            a.directory.rejected(&e);
+                            unavailable()
+                        })?;
+                    if w.workspace_id != a.workspace
+                        || (w.id.as_str() != key && w.key != key)
+                        || !Box::pin(involved(state, c, a, &w)).await?
+                    {
+                        return Err(unavailable());
+                    }
+                    w
+                }
+                View::Member(m, _) => {
+                    let w = m.item(key).await.map_err(|_| unavailable())?;
+                    if w.workspace_id != m.info().id || (w.id.as_str() != key && w.key != key) {
+                        return Err(unavailable());
+                    }
+                    w
+                }
+            };
             vec![w]
         } else if closed {
-            let (all, older) = Box::pin(finished(a)).await?;
+            let (all, older) = Box::pin(finished(&view)).await?;
             left_out = older;
             let items: Vec<_> = all
                 .iter()
@@ -332,17 +467,12 @@ pub(super) async fn read(
                     status: Some(*status),
                     limit: Some(limit - items.len() as u32),
                     cursor: pos.cursor.take(),
-                    involves_id: (a.info.coordinator.as_ref() != Some(&a.creator))
-                        .then(|| a.creator.to_string()),
+                    involves_id: view.involves(),
                     ..Default::default()
                 };
-                let page = a
-                    .client
-                    .list_work_items(&a.workspace, &query)
-                    .await
-                    .map_err(|e| a.error(e))?;
+                let page = view.work(&query).await?;
                 for w in page.items {
-                    if w.workspace_id != a.workspace
+                    if w.workspace_id != view.info().id
                         || &w.status != status
                         || items.len() >= limit as usize
                     {
@@ -364,13 +494,13 @@ pub(super) async fn read(
             more = pos.state < OPEN.len();
             items
         };
-        let mut page = Box::pin(describe(a, share, &items, detail)).await?;
+        let mut page = Box::pin(describe(&view, &items, detail, closed)).await?;
         use crate::services::guild::capacity::{Surface, annotate};
         // A worker can submit its answer to everyone in the workspace.
         let viewer = c.guild.is_none().then_some(c.user_id.as_str());
         Box::pin(annotate(
             state,
-            a.workspace.as_str(),
+            view.info().id.as_str(),
             viewer,
             Surface::Items,
             &mut page,
@@ -390,7 +520,7 @@ pub(super) async fn read(
     data["partial"] = json!(
         more || left_out
             || data["details_incomplete"] == true
-            || (name != "guild_list_agents" && a.info.coordinator.as_ref() != Some(&a.creator))
+            || (name != "guild_list_agents" && view.involves().is_some())
     );
     fit(&mut data)?;
     Ok(data)
@@ -419,6 +549,11 @@ fn fit(data: &mut Value) -> AppResult<()> {
         }
         data["details_incomplete"] = json!(true);
         data["partial"] = json!(true);
+        if keys.contains(&"asks")
+            && let Some(fields) = data.as_object_mut()
+        {
+            fields.remove("waiting_for_you");
+        }
         for group in ["agents", "items"] {
             if let Some(rows) = data.get_mut(group).and_then(Value::as_array_mut) {
                 for row in rows {
@@ -455,7 +590,7 @@ pub(in crate::services::guild) fn agent_name(
 
 // Only the owner's private view uses "you" and actionable agent IDs.
 // The coordinator can be answering another person or agent.
-fn agent(team: &Team, id: &AgentId, owner: Option<&Share>, partial: &mut bool) -> Value {
+fn agent(team: &Team, id: &AgentId, owner: Option<&str>, partial: &mut bool) -> Value {
     let mut value = json!({"name":agent_name(team,id,partial)});
     if owner.is_some() {
         value["agent"] = json!(id);
@@ -463,10 +598,10 @@ fn agent(team: &Team, id: &AgentId, owner: Option<&Share>, partial: &mut bool) -
     value
 }
 
-fn question(team: &Team, owner: Option<&Share>, ask: &Ask, partial: &mut bool) -> Value {
+fn question(team: &Team, owner: Option<&str>, ask: &Ask, partial: &mut bool) -> Value {
     let to = match &ask.to {
         Party::Agent(id) => agent(team, id, owner, partial),
-        Party::Member(id) if owner.is_some_and(|s| s.member_id == id.as_str()) => json!("you"),
+        Party::Member(id) if owner == Some(id.as_str()) => json!("you"),
         Party::Member(_) if owner.is_some() => json!("another person"),
         Party::Member(_) => json!("a person"),
     };
@@ -487,9 +622,15 @@ fn question(team: &Team, owner: Option<&Share>, ask: &Ask, partial: &mut bool) -
     result
 }
 
-async fn describe(a: &Access, share: &Share, items: &[WorkItem], detail: bool) -> AppResult<Value> {
-    if items.is_empty() {
-        return Ok(json!({"items":[],"visibility":visibility(a)}));
+async fn describe(
+    view: &View<'_>,
+    items: &[WorkItem],
+    detail: bool,
+    closed: bool,
+) -> AppResult<Value> {
+    let inbox = matches!(view, View::Member(..)) && !detail && !closed;
+    if items.is_empty() && !inbox {
+        return Ok(json!({"items":[],"visibility":view.visibility()}));
     }
     let query = AskQuery {
         state: Some(AskState::Open),
@@ -501,27 +642,25 @@ async fn describe(a: &Access, share: &Share, items: &[WorkItem], detail: bool) -
         limit: Some(200),
         ..Default::default()
     };
-    let (team, asks) = tokio::join!(
-        a.client.get_team(&a.workspace, &page),
-        a.client.list_asks(&a.workspace, &query)
-    );
-    let team = team.map_err(|e| a.error(e))?;
-    if team.coordinator != a.info.coordinator {
+    let (team, asks) = view.details(&page, &query).await?;
+    if team.coordinator != view.info().coordinator {
         return Err(unavailable());
     }
-    let asks = asks.map_err(|e| a.error(e))?;
     let mut incomplete = team.partial || team.next_cursor.is_some() || asks.next_cursor.is_some();
     let mut rows = work_rows(
         &team,
         &asks.items,
         items,
-        Some(share),
+        Some(view.member()),
         detail,
         &mut incomplete,
     );
     // Team snapshots identify participants but do not necessarily include
     // their owners. Join just the visible IDs against one bounded roster.
-    if let Ok(page) = a.client.list_agents(&a.workspace, &page).await {
+    if let Ok(page) = view.agents(&page).await {
+        if matches!(view, View::Member(..)) {
+            incomplete |= page.next_cursor.is_some();
+        }
         let owners: std::collections::HashMap<_, _> = page
             .items
             .iter()
@@ -529,7 +668,7 @@ async fn describe(a: &Access, share: &Share, items: &[WorkItem], detail: bool) -
             .collect();
         let qualify = |actor: &mut Value| {
             if let Some(owner) = actor["agent"].as_str().and_then(|id| owners.get(id)) {
-                a.names.attach(actor, &a.giver, owner);
+                view.attach(actor, owner);
             }
         };
         for row in &mut rows {
@@ -538,15 +677,37 @@ async fn describe(a: &Access, share: &Share, items: &[WorkItem], detail: bool) -
                 qualify(&mut ask["waiting_for"]);
             }
         }
+    } else if matches!(view, View::Member(..)) {
+        incomplete = true;
     }
-    Ok(json!({"items":rows,"details_incomplete":incomplete,"visibility":visibility(a)}))
+    let mut data = json!({"items":rows,"visibility":view.visibility()});
+    if inbox {
+        let mut pending = Vec::new();
+        for ask in &asks.items {
+            if ask.state != AskState::Open
+                || !matches!(&ask.to,Party::Member(id) if id.as_str()==view.member())
+            {
+                continue;
+            }
+            if pending.len() == 10 {
+                incomplete = true;
+                break;
+            }
+            let mut entry = question(&team, Some(view.member()), ask, &mut incomplete);
+            entry["item"] = json!(ask.work_item_id);
+            pending.push(entry);
+        }
+        data["waiting_for_you"] = json!(pending);
+    }
+    data["details_incomplete"] = json!(incomplete);
+    Ok(data)
 }
 
 pub(in crate::services::guild) fn work_rows(
     team: &Team,
     asks: &[Ask],
     items: &[WorkItem],
-    owner: Option<&Share>,
+    owner: Option<&str>,
     detail: bool,
     partial: &mut bool,
 ) -> Vec<Value> {
