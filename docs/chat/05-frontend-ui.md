@@ -1144,6 +1144,9 @@ weekdays and weekly. Advanced accepts five cron fields. Default to the
 browser zone, the coordinator and skipping overlaps. Show who pays and
 when a computer must be on before saving. A private review link opens a
 read-only preview with one signed-in action. Never apply on navigation.
+After confirmation the same link says that the change was already confirmed
+and shows the workspace board with its recurring work open. An expired link
+or one of another account shows one generic unavailable message.
 
 ## Sidebar and history
 

@@ -156,6 +156,13 @@ session and review, claim once before dispatch and recheck membership,
 revision and destination. In every mode only the signed-in click sends a
 write. NyxBot schedules still cannot start workspace goals.
 
+Keep a claimed proposal for seven days. During that time its owner, while a
+member of the workspace, can read only that it was confirmed and when. This
+does not prove that the workspace accepted the change, so the page shows the
+live schedules. Reading never sends the change and a second confirmation is
+refused. Unclaimed expired proposals, other people and former members get the
+same missing answer.
+
 ### Leaving and switching agents
 
 A signed-in person leaves only for themselves. The page opens a review.
