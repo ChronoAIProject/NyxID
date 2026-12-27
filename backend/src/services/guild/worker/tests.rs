@@ -1250,11 +1250,33 @@ async fn personal_worker_key_checks_the_live_run_once_after_reading_the_agent() 
                 assert_eq!(agent.id, run.agent_id);
                 assert_eq!(*reads.lock().unwrap(), ["agent", "run"]);
 
+                // Mismatched markers must take the ordinary authorization path
+                // and fail before the full agent read, even with a live run.
+                let threads = db.collection::<Document>(assistant_conversation::COLLECTION_NAME);
+                let set_marker = |id: &str| {
+                    threads.update_one(
+                        doc! {"_id": &thread.id},
+                        doc! {"$set":{"active_turn.guild.run_id":id}},
+                    )
+                };
+                reads.lock().unwrap().clear();
+                assert_eq!(
+                    set_marker(&Uuid::new_v4().to_string())
+                        .await
+                        .unwrap()
+                        .modified_count,
+                    1
+                );
+                assert!(matches!(Box::pin(load()).await, Err(AppError::NotFound(_))));
+                assert!(reads.lock().unwrap().is_empty());
+                assert_eq!(set_marker(&run.id).await.unwrap().modified_count, 1);
+
                 jobs(&db)
                     .update_one(store::local(&run), doc! {"$set":{"revoked": true}})
                     .await
                     .unwrap();
                 assert!(matches!(Box::pin(load()).await, Err(AppError::NotFound(_))));
+                assert_eq!(*reads.lock().unwrap(), ["agent", "run"]);
                 server.abort();
                 state.db.drop().await.unwrap();
             }),

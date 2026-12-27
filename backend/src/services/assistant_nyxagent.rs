@@ -2424,7 +2424,12 @@ pub(super) async fn thread_and_agent_for_key(
             .find_one(doc! {"_id":agent_id, "user_id":user_id})
             .await?
             .ok_or_else(not_found)?;
-        authorize_loaded_thread(db, &row).await?;
+        Box::pin(super::guild::worker::check_turn(db, &row))
+            .await
+            .map_err(|error| match error {
+                AppError::DatabaseError(_) => error,
+                _ => not_found(),
+            })?;
         return Ok((row, agent));
     }
 
