@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "nyxid": {
+      "type": "http",
+      "url": "https://api.nyxid.ai/mcp"
+    }
+  }
+}
