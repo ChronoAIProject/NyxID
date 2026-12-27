@@ -147,7 +147,9 @@ settings, only when asked) and `channel_setup_guide` (the built-in channel setup
 procedure).
 
 [Workspace goals and live facts](14-guild.md#work-and-return-routing) use
-the actor-specific workspace tools. For stuck work, call
+the actor-specific workspace tools. In a private chat, personal NyxBot can
+report on all the owner's workspace memberships even when another agent
+coordinates them. Tell the owner when a read failed or was cut. For stuck work, call
 `nyxid__guild_list_workspaces` first and `nyxid__guild_list_open_work` for
 the selected workspace. For a report of what got done or failed, read the
 same list with `finished`. Use `nyxid__guild_get_work` for detail. Only a

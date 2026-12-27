@@ -685,8 +685,8 @@ async fn creation_prefix_conflict_proposes_only_a_new_prefix_for_owner_review() 
         .unwrap()
         .unwrap();
     let notice = &thread.pending_events.last().unwrap().text;
-    assert!(notice.contains("You already have a workspace with this prefix. Choose another one."));
-    assert!(notice.contains(suggestion));
+    assert!(notice.contains(&format!("ABCDEFGHI2 is used. Shall I take {suggestion}?")));
+    assert!(notice.contains("confirm it on the card"));
     let resume = |prefix| {
         Request::Resume(
             serde_json::from_value(json!({

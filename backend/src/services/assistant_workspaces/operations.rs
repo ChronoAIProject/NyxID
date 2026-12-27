@@ -29,6 +29,7 @@ mod activity;
 pub(crate) mod cma;
 mod computer;
 mod connection;
+pub(crate) mod delegated;
 mod invitations;
 mod leave;
 mod map;
@@ -705,6 +706,7 @@ pub(super) enum Resource<'a> {
     Subject(Uuid),
     Agent(&'a AgentId),
     Item(&'a WorkItemId),
+    ItemKey(&'a str),
     Ask(&'a AskId),
     Department(&'a DepartmentId),
     Runtime(&'a RuntimeId),
@@ -733,6 +735,14 @@ pub(super) fn call(
             let segment = match (part, &resource) {
                 ("{workspace_id}", _) => ws.ok_or(Error::Invalid)?.as_str(),
                 ("{work_item_id}", Some(Resource::Item(id))) => id.as_str(),
+                ("{work_item_id}", Some(Resource::ItemKey(key)))
+                    if (1..=100).contains(&key.len())
+                        && key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) =>
+                {
+                    key
+                }
                 ("{trigger_id}", Some(Resource::Trigger(id))) => id.as_str(),
                 ("{ask_id}", Some(Resource::Ask(id))) => id.as_str(),
                 ("{department_id}", Some(Resource::Department(id))) => id.as_str(),

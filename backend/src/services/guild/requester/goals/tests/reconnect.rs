@@ -102,7 +102,12 @@ async fn problem(c: &Case, reason: &str) {
     assert_eq!(issue["reason"], reason, "{reply}");
     assert_eq!(issue["reconnect"], reason == "reconnect");
     assert!(issue["message"].as_str().unwrap().len() > 24);
-    assert!(reply["workspaces"].as_array().unwrap().is_empty());
+    if reason == "membership" {
+        assert!(reply["workspaces"].as_array().unwrap().is_empty());
+    } else {
+        // The person can still read while a share needs repair.
+        assert_eq!(reply["workspaces"][0]["can_start_goal"], false);
+    }
 }
 
 #[derive(Default)]
@@ -316,7 +321,8 @@ async fn withdrawn_share_invalidates_a_reconnect_card_and_never_returns() {
         assert!(c.call(DRAFT, &draft(c)).await.1);
         let found = c.ok(LIST, &json!({})).await;
         assert!(found.get("sharing_issues").is_none());
-        assert_eq!(found["workspaces"], json!([]));
+        assert_eq!(found["workspaces"][0]["name"], "Test");
+        assert_eq!(found["workspaces"][0]["can_start_goal"], false);
     })
     .await
 }

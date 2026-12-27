@@ -1,77 +1,8 @@
 //! A member read with the delegated marker is never a person at the
 //! receiver. No service-account scope is widened. This module sends GETs only.
 use super::*;
-use crate::{
-    errors::AppResult,
-    models::user,
-    services::{assistant_workspaces as workspaces, guild::requester::goals},
-};
+use delegated::check_recurring as check;
 use guild_client::contract::view::Team;
-
-pub(crate) const PURPOSE: &str = "workspace_recurring";
-pub(crate) const TTL: i64 = 20;
-
-pub(crate) async fn active(db: &Database, owner: &str) -> AppResult<bool> {
-    if !flags::personal_flag_enabled(db, owner, flags::WORKSPACES_FLAG_KEY).await? {
-        return Ok(false);
-    }
-    Ok(db
-        .collection::<user::User>(user::COLLECTION_NAME)
-        .find_one(bson::doc! {
-            "_id":owner,"is_active":true,"platform_personal_deleting":{"$ne":true}
-        })
-        .await?
-        .is_some_and(|u| u.user_type.is_person()))
-}
-
-pub(crate) async fn visible(db: &Database, chat: &ChatAuthority) -> AppResult<bool> {
-    Ok(source(db, chat).await?.is_some())
-}
-
-async fn source(db: &Database, chat: &ChatAuthority) -> AppResult<Option<String>> {
-    if !chat.is_orchestrator()
-        || chat.guild.is_some()
-        || chat.guest
-        || !active(db, &chat.user_id).await?
-    {
-        return Ok(None);
-    }
-    Box::pin(goals::recurring_owner(db, chat)).await
-}
-
-async fn check(state: &AppState, chat: &ChatAuthority, expected: Option<&str>) -> Result<String> {
-    let binding = source(&state.db, chat).await?.ok_or(Error::Refused)?;
-    if state.shutdown.is_draining() || expected.is_some_and(|prior| prior != binding) {
-        return Err(Error::Refused);
-    }
-    chat.ensure_live_turn(&state.db, None, None, "workspace_recurring")
-        .await
-        .map_err(|_| Error::Refused)?;
-    Ok(binding)
-}
-
-fn reader<'a>(state: &'a AppState, chat: &ChatAuthority) -> Result<Reader<'a>> {
-    let config = state.workspaces.as_ref().ok_or(Error::Refused)?;
-    let iat = chrono::Utc::now().timestamp();
-    let claims = workspaces::Claims {
-        iss: state.config.jwt_issuer.clone(),
-        aud: state.config.jwt_audience().to_owned(),
-        sub: chat.user_id.clone(),
-        name: None,
-        sid: None,
-        delegated: Some(true),
-        client_id: config.client_id.clone(),
-        iat,
-        exp: iat + TTL,
-        jti: Uuid::new_v4(),
-        token_type: "access".into(),
-        purpose: PURPOSE.into(),
-    };
-    Ok(Reader {
-        state,
-        bearer: workspaces::secret_header(workspaces::sign(state, &claims)?)?,
-    })
-}
 
 pub(in crate::services::assistant_workspaces) fn schema() -> Value {
     let string = |n: usize| json!({"type":"string","minLength":1,"maxLength":n});
@@ -86,22 +17,6 @@ pub(in crate::services::assistant_workspaces) fn schema() -> Value {
         "missed":{"type":"string","enum":["skip","fire_once"]},
         "overlap":{"type":"string","enum":["skip","allow"]}
     }})
-}
-
-#[derive(Deserialize)]
-struct Directory {
-    subject: String,
-    person_present: bool,
-    #[serde(default)]
-    partial: bool,
-    memberships: Vec<Place>,
-}
-#[derive(Deserialize, Serialize)]
-struct Place {
-    workspace_name: String,
-    workspace_id: WorkspaceId,
-    member_id: MemberId,
-    role: Role,
 }
 
 async fn list(
@@ -159,8 +74,11 @@ pub(in crate::services::assistant_workspaces) async fn tool(
     }
     // An owner channel can be rebound while the workspace is answering.
     let binding = check(state, chat, None).await?;
-    let reader = reader(state, chat)?;
-    let directory: Directory = reader.get(call(state, "getMe", None, None)?).await?;
+    let reader = Reader {
+        state,
+        bearer: delegated::recurring_token(state, chat)?,
+    };
+    let directory: delegated::Directory = reader.get(call(state, "getMe", None, None)?).await?;
     if directory.person_present || directory.subject != chat.user_id {
         return Err(Error::Refused);
     }

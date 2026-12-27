@@ -576,14 +576,20 @@ or groups, including for platform administrators. A refusal returns only
 `{"active":false}`. A valid profile presented to a draining replica returns
 503, as does an unavailable authority. Neither response grants access.
 
-For [recurring work](chat/14-guild.md#recurring-work) private owner turns
-also use a short-lived delegated variant. It has `purpose=workspace_recurring`,
-`delegated=true`, no session or display name and a lifetime of at most 20
-seconds. It uses the same reserved client, signature, token type, subject
-and introspection restrictions. The signed marker excludes person authority
-at the receiver. Only the bounded recurring-work GET reader can use it.
+Private owner turns use a delegated profile for [recurring work](chat/14-guild.md#recurring-work)
+(`purpose=workspace_recurring`) and [workspace reports](chat/14-guild.md#work-and-return-routing)
+(`purpose=workspace_facts`). Both require `delegated=true`, no session or
+display name, and a lifetime of at most 20 seconds. They use the same
+reserved client, signature, token type, subject and introspection restrictions.
 Check the private source at mint and before release and the live person
-and Workspaces flag at introspection. Replicas without this profile refuse it.
+and Workspaces flag at introspection. Replicas reject unknown purposes.
+
+The signed marker excludes person authority at the receiver. Introspection
+does not see the requested operation. NyxID confines the bearer to the
+first-party GET reader for that purpose. The facts reader allows only
+`getMe`, `getWorkspace`, `listMembers`, `listAgents`, `getTeam`,
+`listWorkItems`, `getWorkItem` and `listAsks`. Neither reader gives the
+credential to an agent or accepts a destination from chat.
 
 ## Token Revocation
 

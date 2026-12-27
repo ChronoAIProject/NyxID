@@ -140,6 +140,7 @@ struct Stub {
     organization: AtomicBool,
     wrong_owner: AtomicBool,
     members_read: AtomicBool,
+    second_workspace: AtomicBool,
     wrong_identity: AtomicBool,
     lose_reply: AtomicBool,
     suspended: AtomicBool,
@@ -190,7 +191,25 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
         };
         json!({"can_create_for":[],"workspaces":places})
     } else if path == "/v1/me" {
-        json!({"subject":stub.principal,"person_present":false,"memberships":[],"runtimes":[runtime]})
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let claims = req.headers()["authorization"]
+            .to_str()
+            .ok()
+            .and_then(|s| s.split('.').nth(1))
+            .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+            .and_then(|v| serde_json::from_slice::<Value>(&v).ok());
+        if claims.is_some_and(|c| c["purpose"] == "workspace_facts" && c["sub"] == stub.owner) {
+            let mut memberships = vec![];
+            if active && !stub.worker.organization_lost.load(Ordering::SeqCst) {
+                memberships.push(json!({"workspace_id":wsp,"workspace_name":"Test","member_id":member,"role":role}));
+            }
+            if stub.second_workspace.load(Ordering::SeqCst) {
+                memberships.push(json!({"workspace_id":other,"workspace_name":"Studio","member_id":member,"role":role}));
+            }
+            json!({"subject":stub.owner,"person_present":false,"memberships":memberships})
+        } else {
+            json!({"subject":stub.principal,"person_present":false,"memberships":[],"runtimes":[runtime]})
+        }
     } else if path == format!("/v1/runtimes/{runtime}") {
         json!({"id":runtime,"principal":stub.principal,"owner_subject":stub.owner,"revision":1,"name":"Test",
             "state":"active","visibility":"public","delivery":{"type":"push","url":"https://example.test/events"},
@@ -281,6 +300,9 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                     .unwrap(),
             )
             .unwrap();
+            if wsp == other {
+                stub.second_workspace.store(true, Ordering::SeqCst);
+            }
             stub.puts.lock().unwrap().push(body.clone());
             if body["owner"]["id"] == stub.owner || body["owner"]["type"] == "workspace" {
                 stub.worker

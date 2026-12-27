@@ -845,7 +845,7 @@ async fn notify(
     head: &Proposal,
     run: &Creation,
     complete: bool,
-    suggestion: Option<&str>,
+    suggestion: Option<(&str, &str)>,
 ) -> AppResult<()> {
     let source = doc! {
         "_id":&head.conversation_id,"user_id":&head.user_id,"role":"orchestrator",
@@ -892,18 +892,12 @@ async fn notify(
     let notice = json!({"proposal_id":head.id,"version":head.generation,"turn_id":head.turn_id,"complete":complete,"stopped":run.stopped,
         "workspace":link,"goal_requested":run.start_goal,"goal_started":result(run,"goal",None).is_some(),"unfinished":blocked});
     let guidance = if !run.stopped && prefix_taken(run) {
-        let next = match suggestion {
-            Some(prefix) => format!(
-                "Propose {prefix} now. Show that only the prefix changes on the plan and ask the owner to confirm it on the card."
+        match suggestion {
+            Some((used,next)) => format!(
+                "Name both prefixes in your reply. Say “{used} is used. Shall I take {next}?” Explain that only the prefix changes. Ask the owner to confirm it on the card."
             ),
-            None => {
-                "Ask the owner to stop setup and request a new proposal with a different prefix."
-                    .into()
-            }
-        };
-        format!(
-            "You already have a workspace with this prefix. Choose another one. {next} Never propose the rejected prefix again."
-        )
+            None => "The prefix is used. Ask the owner to stop setup and request a new proposal with a different prefix.".into(),
+        }
     } else {
         String::new()
     };
@@ -961,7 +955,15 @@ async fn finish(
     payload: &Value,
 ) -> Result<()> {
     let proposed = suggestion(head, run, payload);
-    let context = (db, head, run, person, proposed.as_deref());
+    let context = (
+        db,
+        head,
+        run,
+        person,
+        payload["plan"]["key_prefix"]
+            .as_str()
+            .zip(proposed.as_deref()),
+    );
     transaction_service::run_db_only(db, &context, |tx, &(db, head, run, person, proposed)| {
         Box::pin(finish_in_session(db, tx, head, run, person, proposed))
     })
@@ -975,7 +977,7 @@ async fn finish_in_session(
     head: &Proposal,
     run: &Creation,
     person: Person,
-    proposed: Option<&str>,
+    proposed: Option<(&str, &str)>,
 ) -> AppResult<()> {
     store::recheck(tx, db, &head.user_id, Actor::Human(person)).await?;
     let complete = run.steps.iter().all(|s| s.result.is_some());

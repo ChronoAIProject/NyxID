@@ -4,17 +4,15 @@ use super::super::setup::recurring as proposal;
 use super::*;
 use crate::services::{
     assistant_acknowledgement_service::ChatAuthority, assistant_continuation::canonical_digest,
-    assistant_team_service as team, feature_flag_service as flags,
+    assistant_team_service as team,
 };
 use guild_client::contract::{
     common::{OffReason, SwitchedOff},
     ids::TriggerId,
     trigger::{Missed, Overlap, TriggerSource},
 };
-use mongodb::Database;
 mod chat;
 mod history;
-pub(crate) use chat::{PURPOSE, TTL, active, visible};
 pub(in crate::services::assistant_workspaces) use chat::{schema, tool};
 
 #[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]

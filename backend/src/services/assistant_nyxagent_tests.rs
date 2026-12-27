@@ -9481,6 +9481,8 @@ fn owner_tool_map_names_real_operations_and_limits_lookup() {
         "One complete roster lookup with no match is an answer",
         "Never search the web for a missing private item",
         "After a complete answer or a miss, stop",
+        "In private read all owner workspaces, whoever coordinates",
+        "Flag failed or partial reads",
         "first call nyxid__guild_list_workspaces",
         "On confirmed empty offer setup",
         "For stuck tasks use nyxid__guild_list_open_work",

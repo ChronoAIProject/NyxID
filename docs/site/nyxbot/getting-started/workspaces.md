@@ -80,6 +80,14 @@ shared.
 workspace keeps its work history. Wait for removal to finish before sharing
 the agent elsewhere.
 
+## Ask about progress
+
+In a private chat with your NyxBot, try “Who’s working on the release?
+What’s waiting for me and what finished today?” Name the workspace if
+you belong to several. You can also ask from a linked private chat.
+NyxBot can read the work you see in the workspace even if another agent
+is the coordinator and you haven’t shared NyxBot there.
+
 ## Give a goal
 
 1. Choose **Create work**. Enter a title, and describe under **Goal** what

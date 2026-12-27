@@ -564,7 +564,7 @@ const ALLOWLIST: &[Verifier] = &[
         "RS256 by kid, issuer, audience, purpose and reserved client pinned, zero leeway, \
          Only the configured active confidential receiver may introspect. Live active \
          person and personal flag on each use. Person requires exact authenticated session, \
-         expiry, revocation and MFA (300s maximum). Only recurring reads have the delegated \
+         expiry, revocation and MFA (300s maximum). Only recurring and workspace facts reads have the delegated \
          marker, no session and a 20s maximum. Authority failures give 503. No OAuth grant \
          or protected consent. No roles in the answer. Ordinary tokens require scope.",
     ),
