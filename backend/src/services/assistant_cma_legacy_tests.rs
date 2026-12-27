@@ -1158,7 +1158,7 @@ async fn linked_watch_agent_registration_adopts_personal_linked_agent_without_sa
     .await
     .unwrap()
     .expect("watch registration must return linked Agent reference");
-    assert_eq!(observed.id, registered.id);
+    assert_eq!(observed.reference.id, registered.id);
     for collection in ["assistant_cma_sandboxes", "assistant_cma_creations"] {
         assert_eq!(
             f.db.collection::<bson::Document>(collection)

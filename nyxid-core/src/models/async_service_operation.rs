@@ -53,6 +53,16 @@ pub struct CmaOperation {
     /// descriptions and task content never enter this plaintext projection.
     #[serde(default)]
     pub approval_scan: Option<CmaApprovalScan>,
+    /// Bounded first-task outcome only. The reply uses result_encrypted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_task: Option<String>,
+    /// First terminal observation anchors the bounded wait for the matching transcript.
+    #[serde(
+        default,
+        with = "crate::models::bson_datetime::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub first_task_terminal_at: Option<DateTime<Utc>>,
     /// CMA-supplied browser destination, never a webhook or polling target.
     #[serde(default)]
     pub callback_url: Option<String>,

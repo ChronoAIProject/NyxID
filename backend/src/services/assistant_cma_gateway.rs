@@ -151,6 +151,8 @@ pub struct CmaLifecycleResult {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CmaAgent {
+    #[serde(skip)]
+    pub(crate) first_task: Option<super::cma_operation::first_task::Evidence>,
     pub id: String,
     pub owner_id: Option<String>,
     pub sandbox_id: Option<String>,
@@ -2499,6 +2501,7 @@ fn parse_agent(body: &Value, owner_id: &str, agent_id: &str) -> CmaResult<CmaAge
             .transpose()
     };
     Ok(CmaAgent {
+        first_task: super::cma_operation::first_task::evidence(value),
         id: agent_id.to_owned(),
         owner_id: owner(value, owner_id)?,
         sandbox_id: parent("sandbox")?,

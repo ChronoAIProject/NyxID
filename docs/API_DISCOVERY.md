@@ -1485,7 +1485,7 @@ connection named CMA does not activate these adapters.
 
 | Submission | Status operation | Confirmed outcome |
 | --- | --- | --- |
-| `POST /api/v1/agents` | `GET /api/v1/agent-lifecycle/{id}` | `succeeded`: agent ready |
+| `POST /api/v1/agents` | `GET /api/v1/agent-lifecycle/{id}` | `succeeded` confirms provisioning. An observed [initial task](chat/12-cma-sessions.md) keeps the watch open until it settles. |
 | `POST /api/v1/responses` | `GET /api/v1/responses/{response_id}` | `completed`: response complete |
 | `POST /api/v2/responses` | `GET /api/v2/responses/{response_id}` | `completed`: response complete |
 | `POST /api/v2/agents/{agent_id}/responses` | `GET /api/v2/responses/{response_id}` | `completed`: response complete |
