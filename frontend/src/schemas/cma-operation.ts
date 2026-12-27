@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { cmaSandboxSchema } from "./assistant-cma-sandbox";
 
 export const cmaOperationSchema = z.object({
   id: z.string(),
@@ -15,6 +16,8 @@ export const cmaOperationSchema = z.object({
   monitor_name: z.string(),
   created_at: z.string(),
   checked_at: z.string().nullable(),
+  setup_progress: z.enum(["pending", "created"]).optional().catch(undefined),
+  setup_requirement: cmaSandboxSchema.shape.setup_requirement,
   cma_url: z.string().nullish(),
   agent_ref_id: z.string().uuid().nullish(),
   response_id: z.string().max(256).nullish(),
@@ -23,5 +26,10 @@ export const cmaOperationSchema = z.object({
 export type CmaOperation = z.infer<typeof cmaOperationSchema>;
 
 export function isCmaOperationPending(operation: CmaOperation): boolean {
-  return ["submitting", "waiting", "cancelling"].includes(operation.state);
+  return ["submitting", "waiting", "cancelling"].includes(operation.state) || (
+    operation.kind === "cma_provisioning" &&
+    operation.reason === "timeout" &&
+    operation.status === "waiting_for_connection" &&
+    (Boolean(operation.setup_requirement) || operation.setup_progress === "pending")
+  );
 }

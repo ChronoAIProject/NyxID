@@ -493,8 +493,12 @@ elapsed-request-time hint, not a no-progress detector or remote execution timeou
 `checked_at` records polling, not actual work. It does not resubmit or cancel the
 request. Specific approval, connection, terminal and unavailable states take
 precedence. The notice updates while the card is open and clears on completion.
-When the existing two-hour watch deadline expires, the card explicitly explains
-that automatic tracking ended and CMA may still be running.
+At the two-hour watch deadline the card explains that automatic tracking
+ended. A request waiting for sign-in retains its link and asks the person to
+open it, sign in, then ask NyxBot for the result here. While the journal shows a
+credential wait or pending setup the selected thread keeps refreshing history.
+Confirmed creation is distinct from a task result. Other running requests warn
+that CMA may still be running.
 
 When CMA execution is enabled and the operation has a verified local Agent
 reference, the **View execution** clipboard-list header icon opens a right-side Sheet within
@@ -532,7 +536,10 @@ use a clock. Reduced-motion preferences disable the spin. Cards do not render
 inside replies.
 While a watch is submitting, waiting or cancelling, the selected
 thread refreshes history every five seconds, including after its assistant reply
-settles. Server polling continues independently of the page. Cards restore from
+settles. A provisioning request waiting for CMA credentials shows one sign-in
+sentence and an external button in place of the phase, including while minimised.
+The next history refresh without the requirement restores normal progress.
+Server polling continues independently of the page. Cards restore from
 history after reload and remain in the thread that made the call. Submission
 receipts never enter the global pin store. Verified live sessions retain the
 pin behavior from the dedicated CMA card: unpinned cards appear only in their

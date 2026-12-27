@@ -607,8 +607,8 @@ observation and races with owner recovery are safe under the existing fences.
 
 `operation_without_resource` is not a terminal non-creation result. CMA may
 have a sandbox internally while exposing no Agent in the public operation.
-Queued/running operations keep being observed; `waiting_for_connection` needs
-the owner to complete CMA's connection and retry the original request; a failed
+Queued/running operations keep being observed. For `waiting_for_connection`,
+the owner completes the connection and CMA retries the same operation. A failed
 operation with no public resource stays held pending authoritative evidence.
 The inspector reports these distinctions and guidance. Checked against CMA
 `71dfed36f8806dcc68ba4ca1d73d6688e5935c9e`,
@@ -626,9 +626,29 @@ base path, using the same rule as `sandbox_credential_setup_required`.
 The creation journal retains only a flag from the latest exact observation.
 Existing bounded recovery reads refresh it. Other services and later states
 omit the field, as do older replicas and deployments that no longer match.
-The page asks the owner to sign in to CMA once, then press **Recover creation**.
-`nyxid__list_cma_resources` also offers to recover the original creation through
-NyxBot after sign-in. The wait grants no cancellation or release authority.
+The Sandboxes page, `nyxid__list_cma_resources` and the original chat explain
+that work continues automatically after one sign-in. CMA schedules a fresh
+connection check after 30 seconds and its lifecycle worker picks up due waits
+([wait](https://github.com/ChronoAIProject/cma/blob/7a7377b38a0b0aa67224cef79afb45a60faf7631/api/crates/cma/src/store/agent_lifecycle_writes.rs#L445-L450),
+[discovery](https://github.com/ChronoAIProject/cma/blob/7a7377b38a0b0aa67224cef79afb45a60faf7631/api/crates/cma/src/agent_lifecycle_worker.rs#L166-L173)).
+**Recover creation** explicitly rechecks an unresolved receipt or covered
+creation outcome. Only an eligible uncertain creation without a saved receipt
+can require guarded replay. The wait grants no cancellation or release authority.
+
+A waiting provisioning watch uses the same occupied reservation and exact
+operation, service and deployment to project `setup_requirement` in chat history.
+NyxBot queues a single nonterminal wake with the submitting chat's delivery
+binding. A later observation that clears the requirement withdraws the pending
+notice. Stop and final delivery also remove it. No provider-supplied URL can
+select a sign-in destination.
+
+The two-hour watch and four-hour result expiry stay in force. After timeout,
+the link remains available while the reservation journal still records the
+wait. The timeout reply directs the person to open it, sign in and ask NyxBot
+for the result in that chat. The same history projection reports
+`setup_progress` as `pending` while confirming creation after the wait and
+`created` once the journal confirms the Agent. This projection does not reopen
+the watch or send a late completion.
 
 ## Refusal reference
 

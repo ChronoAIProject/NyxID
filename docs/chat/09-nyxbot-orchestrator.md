@@ -2133,6 +2133,12 @@ or cancellation, and expire after 4 hours even if delivery is deferred. An expir
 payload produces `result_expired`; terminal metadata is TTL-cleaned. Audit contains
 identifiers and stable reasons, never operation payloads, returned IDs or credentials.
 
+A [CMA sign-in wait](12-cma-sessions.md) queues at most one notice per watch
+through the nonterminal CMA wake path. It retains the original delivery binding
+and leaves the result for its own turn. Admission rechecks the reservation before
+sending a delayed notice. Timeout keeps the sign-in instructions available and
+directs the person back to the same chat for the result.
+
 A CMA provisioning receipt confirms that the agent was created. The agent's event
 snapshot carries its task output. For successful provisioning and agent-input
 wakes, NyxID supplies the observed CMA agent ID and, when available, a complete

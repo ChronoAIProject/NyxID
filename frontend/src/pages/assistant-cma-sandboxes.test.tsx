@@ -109,7 +109,7 @@ it("shows one-time CMA sign-in and recovery only for the waiting creation", () =
   expect(link).toHaveAttribute("href", login);
   expect(link).toHaveAttribute("target", "_blank");
   expect(link).toHaveAttribute("rel", "noopener noreferrer");
-  expect(screen.getByRole("status")).toHaveTextContent("Then press Recover creation.");
+  expect(screen.getByRole("status")).toHaveTextContent("Your Sandbox will continue automatically.");
   expect(screen.getByRole("button", { name: "Recover creation" })).toBeEnabled();
   expect(screen.queryByText("Cancel creation")).not.toBeInTheDocument();
   expect(screen.queryByText(/Preparing your environment/)).not.toBeInTheDocument();

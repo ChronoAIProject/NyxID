@@ -233,6 +233,9 @@ impl AsyncFixture {
                             json!({"id":"lifecycle-1","status":"queued"})
                         }
                         ("GET", "/api/v1/agents") => json!({"agents":if exists {vec![agent.clone()]} else {vec![]},"next_cursor":null}),
+                        ("GET", "/api/v1/agent-lifecycle/lifecycle-1") if status_phase == "waiting_for_connection" =>
+                            json!({"id":"lifecycle-1","status":status_phase,"phase":"sandbox_ready","connection":result_body,
+                                "login_url":"https://untrusted.example/auth/login"}),
                         ("GET", "/api/v1/agent-lifecycle/lifecycle-1") => json!({"id":"lifecycle-1","status":status_phase,"agent_id":"agt_coffee","phase":"agent_startup","callback_url":callback}),
                         ("POST", "/api/v1/agents/agt_coffee/input") => json!({"queued":true}),
                         ("GET", "/api/v1/agents/agt_coffee") if exists => agent,
@@ -2876,6 +2879,247 @@ async fn cma_observer_excludes_real_platform_routes_on_auto_provisioned_connecti
             .is_none()
     );
     assert_eq!(a.mutations.load(Ordering::SeqCst), 0);
+}
+
+async fn waiting_creation(a: &AsyncFixture) {
+    a.cma_sandbox_exists.store(false, Ordering::SeqCst);
+    *a.phase.lock().unwrap() = "waiting_for_connection".into();
+    *a.output.lock().unwrap() =
+        json!({"services":["cma-credentials"],"login_url":"https://untrusted.example/auth/login"});
+    let auth = authenticate(&a.f).await;
+    let response = call(
+        &a.f,
+        &auth,
+        "sandbox__post_api_v1_agents",
+        json!({"Idempotency-Key":"first-sandbox","name":"Coffee"}),
+    )
+    .await;
+    let bytes = axum::body::to_bytes(response.into_body(), 100_000)
+        .await
+        .unwrap();
+    let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(envelope["result"]["isError"], false);
+    a.due().await;
+}
+
+#[tokio::test]
+async fn cma_signin_wakes_once_on_the_original_channel_and_keeps_tracking() {
+    let a = Box::pin(cma_fixture()).await;
+    let db = &a.f.state.db;
+    let original = ChannelOrigin {
+        org_execution: None,
+        native_event_id: None,
+        thread: None,
+        nyxbot_channel_id: "first-channel".into(),
+        partition: "original".into(),
+        platform: "telegram".into(),
+    };
+    let conversations = db.collection::<bson::Document>(CONVERSATIONS);
+    conversations
+        .update_one(
+            doc! {"_id":&a.f.row.id},
+            doc! {"$set":{"reply_channel":bson::to_bson(&original).unwrap()}},
+        )
+        .await
+        .unwrap();
+    Box::pin(waiting_creation(&a)).await;
+    let peer = a.f.state.clone();
+    let (one, two) = tokio::join!(
+        Box::pin(async_operations::sweep(&a.f.state)),
+        Box::pin(async_operations::sweep(&peer))
+    );
+    one.unwrap();
+    two.unwrap();
+    let card = &a.history().await["cma_operations"][0];
+    let catalog = db
+        .collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+        .find_one(doc! {"slug":"cma"})
+        .await
+        .unwrap()
+        .unwrap();
+    let login = format!("{}/auth/login", catalog.get_str("base_url").unwrap());
+    assert_eq!(
+        card["setup_requirement"],
+        json!({"kind":"cma_credentials","login_url":login})
+    );
+    assert!(!card.to_string().contains("untrusted.example"));
+    finish(&a, &a.f.row, "queued").await;
+    conversations
+        .update_one(
+            doc! {"_id":&a.f.row.id},
+            doc! {"$set":{"reply_channel.partition":"later"}},
+        )
+        .await
+        .unwrap();
+    let mut row = Box::pin(admit_event(&a)).await;
+    let events = &row.active_turn.as_ref().unwrap().events;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].text.contains(&login));
+    assert!(!events[0].text.contains("untrusted.example"));
+    assert!(watches::event_id(&row).is_none());
+    let bound = watches::bound(db, &row).await.unwrap().unwrap();
+    watches::apply_delivery(&mut row, &bound);
+    assert_eq!(row.reply_channel, Some(original));
+    a.due().await;
+    Box::pin(async_operations::sweep(&a.f.state)).await.unwrap();
+    assert!(
+        engine::get(db, &a.f.owner, &row.id)
+            .await
+            .unwrap()
+            .pending_events
+            .is_empty()
+    );
+    assert_eq!(a.watch().await.state, "waiting");
+    *a.phase.lock().unwrap() = "succeeded".into();
+    Box::pin(complete(&a)).await;
+    let history = a.history().await;
+    assert!(
+        history["cma_operations"][0]
+            .get("setup_requirement")
+            .is_none()
+    );
+    assert_eq!(a.watch().await.reason.as_deref(), Some("completed"));
+}
+
+#[tokio::test]
+async fn cma_signin_only_for_exact_wait_and_suppressed_if_already_resumed() {
+    let a = Box::pin(cma_fixture()).await;
+    let db = &a.f.state.db;
+    Box::pin(waiting_creation(&a)).await;
+    for (services, waiting) in [
+        (json!(["another"]), false),
+        (json!(["other", "cma-credentials"]), true),
+        (json!([]), false),
+    ] {
+        *a.output.lock().unwrap() = json!({"services":services});
+        a.due().await;
+        Box::pin(async_operations::sweep(&a.f.state)).await.unwrap();
+        assert_eq!(
+            a.history().await["cma_operations"][0]
+                .get("setup_requirement")
+                .is_some(),
+            waiting
+        );
+        assert_eq!(
+            engine::get(db, &a.f.owner, &a.f.row.id)
+                .await
+                .unwrap()
+                .pending_events
+                .len(),
+            usize::from(waiting)
+        );
+    }
+    assert_eq!(a.mutations.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cma_signin_rechecks_the_journal_before_admitting_a_delayed_notice() {
+    let a = Box::pin(cma_fixture()).await;
+    let db = &a.f.state.db;
+    Box::pin(waiting_creation(&a)).await;
+    Box::pin(async_operations::sweep(&a.f.state)).await.unwrap();
+    assert_eq!(
+        engine::get(db, &a.f.owner, &a.f.row.id)
+            .await
+            .unwrap()
+            .pending_events
+            .len(),
+        1
+    );
+    *a.phase.lock().unwrap() = "succeeded".into();
+    Box::pin(crate::services::assistant_cma_reservation_recovery::sweep(
+        &a.f.state,
+    ))
+    .await
+    .unwrap();
+    Box::pin(finish_live(&a, &a.f.row)).await;
+    let mut start = user_start(&a.f.row.id, "");
+    start.origin = TurnOrigin::Event;
+    let admission = Box::pin(engine::begin_turn(
+        db,
+        &a.f.owner,
+        &start,
+        &a.f.state.encryption_keys,
+    ))
+    .await;
+    assert!(matches!(
+        admission,
+        Err(crate::errors::AppError::Conflict(_))
+    ));
+    let row = engine::get(db, &a.f.owner, &a.f.row.id).await.unwrap();
+    assert!(row.pending_events.is_empty() && row.active_turn.is_none());
+    assert_eq!(a.watch().await.state, "waiting");
+}
+
+#[tokio::test]
+async fn cma_signin_link_disappears_on_deployment_change() {
+    let a = Box::pin(cma_fixture()).await;
+    Box::pin(waiting_creation(&a)).await;
+    Box::pin(async_operations::sweep(&a.f.state)).await.unwrap();
+    assert!(
+        a.history().await["cma_operations"][0]
+            .get("setup_requirement")
+            .is_some()
+    );
+    a.f.state
+        .db
+        .collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"slug":"cma"},
+            doc! {"$set":{"base_url":"https://replacement.example"}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        a.history().await["cma_operations"][0]
+            .get("setup_requirement")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn cma_signin_timeout_follows_reservation_without_a_second_result() {
+    let a = Box::pin(cma_fixture()).await;
+    let db = &a.f.state.db;
+    Box::pin(waiting_creation(&a)).await;
+    Box::pin(async_operations::sweep(&a.f.state)).await.unwrap();
+    let w = a.watch().await;
+    assert_eq!(w.deadline - w.created_at, chrono::Duration::hours(2));
+    db.collection::<bson::Document>(WATCHES)
+        .update_one(
+            doc! {"_id":&w.id},
+            doc! {"$set":{"deadline":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    Box::pin(complete(&a)).await;
+    let card = &a.history().await["cma_operations"][0];
+    assert_eq!(card["reason"], "timeout");
+    let login = card["setup_requirement"]["login_url"].as_str().unwrap();
+    Box::pin(finish_live(&a, &a.f.row)).await;
+    let row = Box::pin(event_turn(&a)).await;
+    let input = watches::input_context(&a.f.state, &row).await.unwrap();
+    assert!(input.contains(login) && input.contains("ask NyxBot for the result here"));
+    finish(&a, &row, "Tracking ended").await;
+    *a.phase.lock().unwrap() = "succeeded".into();
+    crate::services::assistant_cma_reservation_recovery::sweep(&a.f.state)
+        .await
+        .unwrap();
+    let calls = a.calls.lock().unwrap().len();
+    let history = a.history().await;
+    let card = &history["cma_operations"][0];
+    assert_eq!(card["setup_progress"], "created");
+    assert!(card.get("setup_requirement").is_none());
+    assert_eq!(card["reason"], "timeout");
+    assert_eq!(calls, a.calls.lock().unwrap().len());
+    assert!(
+        engine::get(db, &a.f.owner, &row.id)
+            .await
+            .unwrap()
+            .pending_events
+            .is_empty()
+    );
+    assert_eq!(a.mutations.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

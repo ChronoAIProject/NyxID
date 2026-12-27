@@ -496,7 +496,7 @@ pub async fn inspect(
         InspectionOutcome::Unknown {
             reason: "operation_waiting_for_connection",
         } => Some(
-            "The owner may repair the connection and retry the original request, or explicitly cancel a covered operation. An older creation remains held until authoritative evidence is available.",
+            "CMA automatically rechecks the connection after the owner repairs it. The owner may explicitly cancel a covered operation. An older creation remains held until authoritative evidence is available.",
         ),
         InspectionOutcome::Unknown {
             reason: "operation_failed_without_resource" | "operation_without_resource",

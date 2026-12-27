@@ -8,7 +8,7 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CmaOperation } from "@/schemas/cma-operation";
+import { cmaOperationSchema, type CmaOperation } from "@/schemas/cma-operation";
 import { CmaOperationCard } from "./cma-operation-card";
 
 const flags = vi.hoisted(() => ({ cma: false }));
@@ -41,6 +41,61 @@ const operation: CmaOperation = {
 };
 
 describe("CMA submission card", () => {
+  const login = "https://cma.example/deployment/auth/login";
+  const waiting: CmaOperation = {
+    ...operation,
+    kind: "cma_provisioning",
+    agent_id: null,
+    status: "waiting_for_connection",
+    phase: "sandbox_ready",
+    setup_requirement: { kind: "cma_credentials", login_url: login },
+  };
+
+  it("offers a single sign-in until the same request resumes", () => {
+    const { rerender } = render(
+      <CmaOperationCard operation={cmaOperationSchema.parse(waiting)} />,
+    );
+    const link = screen.getByRole("link", { name: "Sign in to CMA" });
+    expect(link).toHaveAttribute("href", login);
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Sign in to CMA once and your Sandbox will continue automatically.",
+    );
+    expect(screen.queryByText("Preparing sandbox")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Minimise CMA submission" }));
+    expect(link).toBeVisible();
+    rerender(<CmaOperationCard operation={{ ...waiting, status: "running" }} />);
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Starting");
+  });
+
+  it("keeps the link after timeout, then shows the journal outcome without claiming task completion", () => {
+    const expired = { ...waiting, state: "delivered", reason: "timeout" };
+    const { rerender } = render(<CmaOperationCard operation={cmaOperationSchema.parse(expired)} />);
+    expect(screen.getByRole("link")).toHaveAttribute("href", login);
+    expect(screen.getByRole("status")).toHaveTextContent("then ask NyxBot for the result here");
+    expect(screen.queryByText(/still be running/)).toBeNull();
+    rerender(<CmaOperationCard operation={cmaOperationSchema.parse({
+      ...expired, setup_requirement: undefined, setup_progress: "created",
+    })} />);
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Your Sandbox was created.");
+    expect(screen.queryByText("Completed")).toBeNull();
+  });
+
+  it.each([
+    { kind: "cma_response" },
+    { state: "cancelled" },
+    { status: "waiting_approval" },
+    { setup_requirement: { kind: "cma_credentials", login_url: "javascript:bad" } },
+    { setup_requirement: { kind: "cma_credentials", login_url: login + "?next=x" } },
+    { setup_requirement: { kind: "other", login_url: login } },
+  ])("ignores inapplicable sign-in guidance %j", (patch) => {
+    render(<CmaOperationCard operation={cmaOperationSchema.parse({ ...waiting, ...patch })} />);
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
   it("warns about elapsed time without declaring a running request failed", () => {
     vi.setSystemTime(new Date("2026-10-22T10:11:00Z"));
     render(

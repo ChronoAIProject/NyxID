@@ -605,7 +605,7 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     let observation = crate::services::cma_operation::record_observation(state, w, &parsed).await?;
-    if observation.approval_enqueued {
+    if observation.wake_enqueued {
         crate::handlers::assistant_team::wake(state, &w.user_id, &w.conversation_id).await;
     }
     if crate::services::cma_operation::response_cancelled(

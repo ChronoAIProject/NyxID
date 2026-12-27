@@ -25,6 +25,7 @@ import {
   type CmaSessionReference,
 } from "@/schemas/cma-session";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { AssistantButton } from "./ui/button";
 import { CmaAgentPanel } from "./cma-agent-panel";
 import { CmaCardDetails, CmaCardFrame } from "./cma-card-frame";
 
@@ -159,7 +160,7 @@ export function CmaOperationCard({
   const [collapsed, setCollapsed] = useState(false);
   const detailsId = useId();
   const scrollBody = useRef<HTMLDivElement>(null);
-  const cmaUrl = safeCmaUrl(operation.cma_url);
+  const cmaUrl = setupLogin(operation) ? undefined : safeCmaUrl(operation.cma_url);
   if (!["cma_response", "cma_agent", "cma_provisioning"].includes(operation.kind))
     return <p className="text-13 text-muted-foreground">{translateUi("Activity details unavailable in this app version.")}</p>;
   const title =
@@ -277,6 +278,16 @@ function CmaInitialTaskProgress({
   return <CmaRecordedProgress operation={operation} animate={animate} outcome={outcome} />;
 }
 
+function setupLogin(operation: CmaOperation) {
+  if (
+    operation.kind !== "cma_provisioning" ||
+    !((operation.state === "waiting" && !operation.reason) || operation.reason === "timeout") ||
+    operation.status !== "waiting_for_connection" ||
+    operation.agent_id
+  ) return;
+  return operation.setup_requirement?.login_url;
+}
+
 function CmaRecordedProgress({
   operation, animate, outcome,
 }: {
@@ -302,6 +313,37 @@ function CmaRecordedProgress({
       window.clearInterval(timer);
     };
   }, [running]);
+  const login = setupLogin(operation);
+  if (login) {
+    return (
+      <>
+        <p role="status" className="type-body text-foreground">
+          {operation.reason === "timeout"
+            ? translateUi("Tracking ended. Open the link, sign in to CMA once, then ask NyxBot for the result here.")
+            : translateUi("Sign in to CMA once and your Sandbox will continue automatically.")}
+        </p>
+        <AssistantButton asChild>
+          <a href={login} target="_blank" rel="noopener noreferrer">
+            {translateUi("Sign in to CMA")}
+            <ExternalLink aria-hidden="true" />
+          </a>
+        </AssistantButton>
+      </>
+    );
+  }
+  if (
+    operation.kind === "cma_provisioning" &&
+    operation.reason === "timeout" &&
+    operation.status === "waiting_for_connection"
+  ) {
+    return (
+      <p role="status" className="type-body text-foreground">
+        {operation.setup_progress === "created"
+          ? translateUi("Your Sandbox was created. Ask NyxBot for the result here.")
+          : translateUi("Tracking ended. Ask NyxBot here to check your Sandbox and get the result.")}
+      </p>
+    );
+  }
   // Elapsed request time never changes the persisted remote outcome.
   const createdAt = Date.parse(operation.created_at);
   const takingLonger =
@@ -362,7 +404,7 @@ function CmaRecordedProgress({
       {tone === "success" && operation.reason?.startsWith("result_") ? (
         <p className="text-13 text-muted-foreground">{translateUi("CMA finished, but its final result is unavailable here.")}</p>
       ) : null}
-      {operation.state === "cancelled" ? (
+      {operation.state === "cancelled" && operation.status !== "waiting_for_connection" ? (
         <p className="text-13 text-muted-foreground">{translateUi("Tracking ended. CMA may still be running.")}</p>
       ) : null}
     </>

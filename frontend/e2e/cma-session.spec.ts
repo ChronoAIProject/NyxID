@@ -21,6 +21,7 @@ async function openCmaAssistant(
   options: Parameters<typeof openAssistant>[1] & { specialist?: boolean } = {},
 ) {
   await openAssistant(page, options);
+  await page.waitForFunction(() => sessionStorage.getItem("nyxagent-http-fixture-v5") !== null);
   const source = await page.evaluate((useSpecialist) => {
     const state = JSON.parse(
       sessionStorage.getItem("nyxagent-http-fixture-v5")!,
@@ -432,6 +433,53 @@ for (const theme of ["light", "dark"] as const) {
   }
 }
 
+
+for (const theme of ["light", "dark"]) {
+  for (const width of [1280, 390]) {
+    test(`first Sandbox sign-in in chat (${theme}, ${width}px)`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await page.addInitScript((mode) => localStorage.setItem("nyxid.theme", JSON.stringify({
+        version: 2, state: { mode, motion: "reduce" },
+      })), theme);
+      await mockCma(page, { idle: true });
+      await openCmaAssistant(page, { faults: { nyxagentEnabled: true } });
+      const login = "https://cma.example/base/auth/login";
+      await page.evaluate((login_url) => {
+        const key = "nyxagent-http-fixture-v5";
+        const state = JSON.parse(sessionStorage.getItem(key)!) as {
+          rows: [string, { history: {
+            conversation: { title: string };
+            messages: { text: string }[];
+            cma_operations: unknown[];
+          } }][];
+        };
+        const conversation = new URL(location.href).searchParams.get("c");
+        const { history } = state.rows.find(([id]) => id === conversation)![1];
+        history.conversation.title = "First Sandbox";
+        history.messages[0]!.text = "Use a Sandbox to add up the numbers from 1 to 100.";
+        history.messages[1]!.text = "I’ve queued the task.";
+        history.cma_operations = [{
+          id: "first-setup", turn_id: "create", kind: "cma_provisioning",
+          operation_id: "lifecycle", agent_id: null, idempotency_key: null,
+          status: "waiting_for_connection", phase: "sandbox_ready",
+          state: "waiting", reason: null, monitor_name: "NyxBot",
+          created_at: new Date().toISOString(), checked_at: null,
+          setup_requirement: { kind: "cma_credentials", login_url },
+        }];
+        sessionStorage.setItem(key, JSON.stringify(state));
+      }, login);
+      await page.reload();
+      const link = page.getByRole("link", { name: "Sign in to CMA" });
+      await expect(link).toHaveAttribute("href", login);
+      await expect(link).toBeInViewport({ ratio: 1 });
+      await expect(page.locator("html")).toHaveClass(new RegExp(`theme-${theme}`));
+      if (process.env.NYX_REVIEW_SHOTS) {
+        await mkdir(process.env.NYX_REVIEW_SHOTS, { recursive: true });
+        await page.screenshot({ animations: "disabled", path: join(process.env.NYX_REVIEW_SHOTS, `${theme}-${width}.png`) });
+      }
+    });
+  }
+}
 
 for (const width of [1440, 390]) {
   test(`shows an unconfirmed CMA submission in the shared assets area (${width}px)`, async ({
