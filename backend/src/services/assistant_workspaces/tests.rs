@@ -2197,6 +2197,41 @@ async fn work_picker_reads_may_start_for_the_person_and_the_exact_item() {
 }
 
 #[tokio::test]
+async fn the_first_page_of_work_starts_with_the_newest_and_parts_keep_their_order() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&format!("{}/api", server.uri())).await;
+    let person = Person::authenticated(&auth).unwrap();
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WS}/work-items")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[]})))
+        .mount(&server)
+        .await;
+    for query in [
+        json!({"workspace":WS,"view":"work"}),
+        json!({"workspace":WS,"view":"work","cursor":"next"}),
+        json!({"workspace":WS,"view":"parts","item":ITEM}),
+    ] {
+        let query = serde_json::from_value(query).unwrap();
+        operations::read(&state, person, query).await.unwrap();
+    }
+    let order: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/work-items"))
+        .map(|r| {
+            let mut pairs = r.url.query_pairs();
+            pairs
+                .find(|(k, _)| k == "order")
+                .map(|(_, v)| v.to_string())
+        })
+        .collect();
+    assert_eq!(order, [Some("newest".into()), Some("newest".into()), None]);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn agent_list_projects_public_description_without_private_metadata() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&format!("{}/api", server.uri())).await;

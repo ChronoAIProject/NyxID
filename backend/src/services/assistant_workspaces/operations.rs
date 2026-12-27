@@ -10,7 +10,7 @@ use guild_client::contract::{
         WorkItemId, WorkspaceId,
     },
     lifecycle::Status,
-    operation::{Method, OPERATIONS, Repeat},
+    operation::{EventOrder, Method, OPERATIONS, Repeat},
     org::{
         CreateDepartment, CreateWorkspace, FindWorkspaces, Lifecycle, OrganizationAccess, Owner,
         Role, Routing, UpdateDepartment, UpdateWorkspace,
@@ -1177,6 +1177,10 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         }
         if matches!(view, View::Waits) {
             request.request = request.request.query(&[("state", AskState::Open)]);
+        }
+        // The first page must have the new work, however much is finished.
+        if matches!(view, View::Work) {
+            request.request = request.request.query(&[("order", EventOrder::Newest)]);
         }
         if let Some(cursor) = cursor.as_ref() {
             request.request = request.request.query(&[("cursor", cursor)]);

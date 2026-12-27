@@ -5,6 +5,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use guild_client::contract::{
     ask::{Ask, AskBody, AskQuery, AskState},
     lifecycle::Status,
+    operation::EventOrder,
     runtime::AgentQuery,
     view::Team,
 };
@@ -47,12 +48,13 @@ struct Position {
     finished: bool,
 }
 
-/// The service lists the oldest first. Read a bounded part of the history and
-/// return the latest first. The flag tells whether something was left out.
+/// Read a bounded part of the history from its new end and return what finished
+/// last first. The flag tells whether something was left out.
 async fn finished(a: &Access) -> AppResult<(Vec<WorkItem>, bool)> {
     let history = async |status: Status| -> AppResult<(Vec<WorkItem>, bool)> {
         let mut query = WorkItemQuery {
             status: Some(status),
+            order: Some(EventOrder::Newest),
             limit: Some(200),
             involves_id: (a.info.coordinator.as_ref() != Some(&a.creator))
                 .then(|| a.creator.to_string()),

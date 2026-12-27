@@ -867,15 +867,18 @@ async fn finished_work_is_listed_latest_first_with_a_short_outcome() {
             )
             .await;
         assert!(!keys(&open).iter().any(|k| k == "T-2" || k == "T-3"));
+        let queries = c.remote.work_queries.lock().unwrap().clone();
         // Only the coordinator reads work it had no part in.
-        assert!(
-            c.remote
-                .work_queries
-                .lock()
-                .unwrap()
+        assert!(queries.iter().all(|v| v.contains("involves_id=agt_")));
+        // A bounded read of the history starts at its new end.
+        for status in ["completed", "failed", "canceled", "rejected"] {
+            let mut asked = queries
                 .iter()
-                .all(|v| v.contains("involves_id=agt_"))
-        );
+                .filter(|v| v.contains(&format!("status={status}")))
+                .peekable();
+            assert!(asked.peek().is_some());
+            assert!(asked.all(|v| v.contains("order=newest")), "{status}");
+        }
     })
     .await
 }

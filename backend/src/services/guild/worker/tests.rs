@@ -242,6 +242,10 @@ impl Remote {
         }
         if let Some(value) = self.ask_data.lock().unwrap().get(&path) {
             assert_eq!(req.headers()["acting-as"], id("agt"));
+            if path.ends_with("/work-items") {
+                let query = req.uri().query().unwrap_or_default();
+                self.work_queries.lock().unwrap().push(query.into());
+            }
             return Json(value.clone()).into_response();
         }
         if path.ends_with("/agents") || target_query {

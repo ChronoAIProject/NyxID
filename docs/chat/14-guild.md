@@ -398,6 +398,10 @@ and for every agent with a duplicate name, including the viewer's. Native
 select options include the owner inline. Names are bounded plain text.
 Keep selections and chat links keyed by ID.
 
+The work list asks the service for the newest work first, so new work is
+always on its first page. It shows each open state above the finished
+ones. The parts of one item keep their order of creation.
+
 The Map uses the same person token and bounded response reader. The
 `team` view calls `getTeam` once per page. Departments precede agents.
 The appointed coordinator and leads are agent IDs. Active work and
@@ -1709,7 +1713,7 @@ overrides. Do not publish different agent names to the workspace.
 | --- | --- |
 | `nyxid__guild_list_workspaces` | Read up to 25 desired shares. Return available names, audience, coordinator and a selection tied to the chat, agent, generation and destination. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. Never return private resources or key references. |
-| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads at most 1,000 items per state and reports `older_work_left_out` beyond that. A cursor belongs to one of the two lists. |
+| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. A cursor belongs to one of the two lists. |
 | `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure. Missing and inaccessible work look alike. During a held run use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
 | `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |

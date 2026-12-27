@@ -405,6 +405,8 @@ async fn coordinator_and_worker_questions_use_authorized_facts_and_distinct_revi
         assert_eq!(facts["partial"], false);
         assert_eq!(facts["departments"],json!([{"name":"Editing","lead":"Worker 1","agents":["Worker 2","Worker 1"]}]));
         assert_eq!(facts["agents"][0]["departments"],json!(["Editing"]));
+        // Of a long history, the coordinator sees the newest work.
+        assert!(c.stub.work_queries.lock().unwrap()[0].contains("order=newest"));
         let item = &facts["visible_work"][0];
         assert_eq!(item["key"], "T-1");
         assert_eq!(item["assigned_to"]["name"], "Worker 2");
