@@ -77,6 +77,13 @@ function PublicDetails({ agent }: { agent: Agent }) {
   </div>;
 }
 
+const finished = ["completed", "failed", "canceled", "rejected"];
+
+/** Each status once. What is still open comes before everything that is finished. */
+function sections(statuses: string[]): string[] {
+  return Array.from(new Set(statuses)).sort((a, b) => Number(finished.includes(a)) - Number(finished.includes(b)));
+}
+
 function label(code: string): string {
   const labels: Record<string, string> = {
     owner: translateUi("Owner"), admin: translateUi("Admin"), member: translateUi("Member"), viewer: translateUi("Viewer"),
@@ -448,7 +455,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
           {noAgents && !workspace.sharing_issues?.length && !workspace.stopped && role === "viewer" && workspace.state === "active" && <p className={secondary}>
             {translateUi("Ask a workspace administrator about adding agents.")}
           </p>}
-          {Array.from(new Set(work.rows.map((w) => w.status))).map((status) => {
+          {sections(work.rows.map((w) => w.status)).map((status) => {
             const rows = work.rows.filter((w) => w.status === status);
             const Icon = status === "completed" ? CheckCircle2 : status === "working" ? CircleDot : status === "waiting" ? Clock3 : status === "queued" ? CircleDashed : Circle;
             return <section key={status}>
@@ -620,7 +627,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const canPlan = writable && (picker.manage || (!!member && (member === item.originator ||
     (item.leader?.type === "member" && item.leader.id === member))));
   const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
-  const open = !["completed", "failed", "canceled", "rejected"].includes(item.status);
+  const open = !finished.includes(item.status);
   return <>
     <header>
       <p className={secondary}>{item.key} · {label(item.status)} · {who(item.assignee)}</p>

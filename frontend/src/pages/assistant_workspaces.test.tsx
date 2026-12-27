@@ -846,6 +846,18 @@ it.each([
   await waitFor(() => expect(actions).toEqual([{ kind: "settings", name: place.name + " East", revision: 5 }]));
 });
 
+it("shows open work above finished work, whatever came last", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const rows = ["completed", "working", "failed", "completed", "new_status"].map((state, n) => ({
+    ...entry, id: `wrk_${String(n).padStart(26, "0")}`, key: `PR-${n}`, title: `Task ${n}`, status: state }));
+  globalThis.__nyxidAssistantHttpMock = (args) =>
+    /view=work&/.test(args.endpoint) ? Response.json({ items: rows, as_of: position }) : request(args);
+  show();
+  await screen.findByText("Task 0");
+  const headings = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
+  expect(headings.filter((h) => /\d$/.test(h ?? ""))).toEqual(["In progress1", "new status1", "Completed2", "Failed1"]);
+});
+
 it("keeps an unfamiliar work status open without enabling start or reassignment", async () => {
   status = "unknown";
   role = "admin";

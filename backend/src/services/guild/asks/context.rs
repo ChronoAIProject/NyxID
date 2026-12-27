@@ -5,6 +5,7 @@ use super::*;
 use guild_client::contract::{
     ask::AskQuery,
     lifecycle::Status,
+    operation::EventOrder,
     org::{Department, Lifecycle},
     runtime::{Agent, AgentQuery, StartFor},
     view::Team,
@@ -291,6 +292,7 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
             return Err(Reason::Stopped.into());
         }
         let query = WorkItemQuery {
+            order: Some(EventOrder::Newest),
             limit: Some(40),
             ..Default::default()
         };
