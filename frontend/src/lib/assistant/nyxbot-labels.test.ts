@@ -58,6 +58,8 @@ describe("workspace event notices", () => {
   it.each([
     ["Workspace agent “Mara” wrote about “Prices”. “See [a_b](https://example.test).”", "message", "neutral",
       "Mara wrote about “Prices”", "Mara 发来了关于“Prices”的消息", "Mara 傳來了關於「Prices」的訊息"],
+    ["Workspace member “Mara” wrote about “Prices”. “One left”", "message", "neutral",
+      "Mara wrote about “Prices”", "Mara 发来了关于“Prices”的消息", "Mara 傳來了關於「Prices」的訊息"],
     ["A workspace agent wrote about “Prices”. “One left”", "message", "neutral",
       "Workspace message about “Prices”", "关于“Prices”的工作区消息", "關於「Prices」的工作區訊息"],
     ["Workspace agent “Mara” asks about “Prices”. “Size?” The choices are “S”, “L”.", "request", "warning",

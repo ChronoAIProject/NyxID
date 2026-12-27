@@ -93,13 +93,18 @@ pub(super) async fn message(a: &Access, w: &WorkItem, id: &str) -> AppResult<Opt
     let Some(g) = directed(&a.client, &a.workspace, &w.id, a.creator.as_str(), id).await? else {
         return Ok(None);
     };
-    let Actor::Agent(sender) = &g.from else {
-        return Err(invalid());
+    let name = match &g.from {
+        Actor::Agent(sender) => contacts::agent_label(a, sender.as_str())
+            .await
+            .map(|p| p.name)
+            .unwrap_or_else(|_| "Workspace agent".into()),
+        Actor::Member(sender) => a
+            .names
+            .member(sender.as_str())
+            .unwrap_or("Workspace member")
+            .to_owned(),
+        _ => return Err(invalid()),
     };
-    let name = contacts::agent_label(a, sender.as_str())
-        .await
-        .map(|p| p.name)
-        .unwrap_or_else(|_| "Workspace agent".into());
     Ok(Some(
         json!({"sender":g.from,"name":name,"source_item":w.key,"message":g.text}),
     ))
@@ -125,7 +130,7 @@ pub(in crate::services::guild) async fn directed(
             if g.work_item_id != *item
                 || !matches!(super::super::recipient(&g.recipient,&g.to),Some(Party::Agent(id)) if id.as_str()==recipient)
                 || g.state != GuidanceState::Pending
-                || !matches!(g.from, Actor::Agent(_))
+                || !matches!(g.from, Actor::Agent(_) | Actor::Member(_))
                 || g.from_work_item_id.as_ref() != Some(item)
             {
                 return Err(invalid());

@@ -173,6 +173,9 @@ fn message(row: &Run, g: &Guidance, sender: Option<String>) -> Value {
                 .is_some_and(|held| row.parent_hash.as_ref() == Some(&digest(held.as_str())))
     });
     let (role, instruction) = match (&g.from, gave) {
+        // A reply from a person holding another item is data, even if
+        // that person also happens to have created the receiving item.
+        (Actor::Member(_), _) if addressee(g).is_some() => ("colleague", COLLEAGUE),
         (Actor::Member(_), true) => ("requester", REQUESTER),
         (_, true) if sender.is_none() => ("requester", REQUESTER),
         (_, true) => ("giver", GIVER),
@@ -546,7 +549,7 @@ pub(super) async fn start(
             let Party::Agent(to) = party else { continue };
             if !live
                 || to.as_str() != row.remote_id
-                || !matches!(&g.from, Actor::Agent(_))
+                || !matches!(&g.from, Actor::Agent(_) | Actor::Member(_))
                 || g.from_work_item_id.as_ref() != Some(&g.work_item_id)
             {
                 continue;
