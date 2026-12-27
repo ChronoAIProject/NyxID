@@ -870,6 +870,81 @@ async fn creation_recovers_a_retry_deadline_without_resending_after_expiry() {
 }
 
 #[tokio::test]
+async fn workspace_computer_draft_creates_two_agents_and_one_verified_settings_file() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let mut p = plan(&f.chat.agent_id);
+    p["agents"] = json!([
+        {"kind":"connected","ref":"chief","name":"Coder","job":"Write code"},
+        {"kind":"connected","ref":"review","name":"Reviewer","job":"Check code"}
+    ]);
+    p["departments"] = json!([]);
+    assert!(matches!(
+        propose(&f.state, &f.chat, "draft_workspace", &json!({"plan":p})).await,
+        Err(Error::Plan {
+            reason: "computer_unavailable",
+            ..
+        })
+    ));
+    Arc::get_mut(f.state.guild.as_mut().unwrap())
+        .unwrap()
+        .runner_client_id = Some("computer-app".into());
+    let card = Box::pin(reviewed(&f, person, &p)).await;
+    let id = proposal_id(&card);
+    let head = prepared(&f, person, &card, false).await;
+    assert!(
+        !head
+            .creation
+            .as_ref()
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.kind == "bind")
+    );
+    Box::pin(process(&f.state, Some(id))).await.unwrap();
+    let final_card = Box::pin(human(&f.state, person, id, Request::Read(None)))
+        .await
+        .unwrap();
+    assert_eq!(
+        final_card["progress"]["status"], "complete",
+        "{}",
+        final_card["progress"]
+    );
+    let read = || {
+        super::super::super::operations::read(
+            &f.state,
+            person,
+            serde_json::from_value(json!({"view":"computer","workspace":WS,"proposal":id}))
+                .unwrap(),
+        )
+    };
+    let file = Box::pin(read()).await.unwrap();
+    let document = format!(
+        "{}{}{}",
+        file["header"].as_str().unwrap(),
+        file["agents"][0]["codex"]["edit"].as_str().unwrap(),
+        file["agents"][1]["claude"]["read"].as_str().unwrap()
+    );
+    let parsed: Value = toml::from_str(&document).unwrap();
+    assert_eq!(parsed["runtime"], PRIVATE);
+    assert_eq!(parsed["agents"][0]["name"], "Coder");
+    assert_eq!(parsed["agents"][0]["access"], "edit");
+    assert_eq!(parsed["agents"][1]["access"], "read");
+    assert_eq!(parsed["agents"][1]["description"], "Check code");
+    {
+        let mut db = records.lock().unwrap();
+        assert_eq!(db.agents.len(), 2);
+        for i in 0..2 {
+            assert_eq!(db.agents[i]["key_ids"], json!([]));
+            assert_eq!(parsed["agents"][i]["id"], db.agents[i]["external_id"]);
+            assert_ne!(parsed["agents"][i]["id"], db.agents[i]["id"]);
+        }
+        db.agents[1]["owner"] = json!({"type":"workspace"});
+    }
+    assert_eq!(Box::pin(read()).await.unwrap_err(), Error::Changed);
+}
+
+#[tokio::test]
 async fn creation_retries_a_short_outage_and_reports_completion_after_a_pause() {
     let (mut f, person) = fixture().await;
     let (_server, records) = serve(&mut f).await;

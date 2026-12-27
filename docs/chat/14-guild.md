@@ -554,12 +554,17 @@ owner pays and assigners receive no grants. Organization destinations come
 only from the same directory decision as the workspace page. An organization
 destination does not authorize sharing someone else's agent.
 
-Resolve IDs against live personal authority. A connected agent uses a live ordinary
-personal key chosen by ID. Register it in the owner's private stream runtime
-with the reviewed assignment choice and bind only that ID. Never issue, accept or forward a
-key value. The agent starts when its runner connects. Missing keys point to the
-private key request. Show **Cannot take work yet** for those rows, unbound CMA placeholders or
-another blocked worker. Connected rows may set assignment access. They and CMA rows take no model or permission settings.
+Resolve IDs against live personal authority. A `connected` agent on the
+owner's computer has a name and no key ID. Require the runner client and
+fleet support for `assistant:workspace-computer-setup-v1` before drafting
+or creating it. Use the registration step's stable ID. A connected agent
+with an ID, including Heca, keeps the personal key flow. Bind exactly the
+reviewed key ID before assigning roles. Never accept or forward a key
+value. A legacy placeholder without either name or ID stays blocked.
+Connected rows may set assignment access. They and CMA rows take no model
+or permission settings. Return a schema path, a closed reason and repair
+guidance for an invalid draft or revision. Give the allowed fields for
+unexpected input without repeating unknown names or values.
 Keep existing modes unless the person edits them. New specialists default
 explicitly to Auto even when NyxBot uses Full access. Only the person may
 select Full access. Explain before saving that incoming work proceeds without
@@ -652,6 +657,12 @@ stream runtime and is its principal can read a file. Use the registered
 `external_id` verbatim, never the workspace agent ID or a key. Preserve the
 assignment audience and description. The file contains only public settings
 and agent metadata. The person signs in on the computer.
+
+On the finished card, one file covers all named, keyless computer agents
+from that setup. Verify the current owner, completed proposal, workspace,
+private runtime and each registration against the recorded IDs before
+returning the shared header and TOML tables. A mismatch withholds the file.
+Each agent defaults to read access and has its own program and access choice.
 
 The person’s own runtime list and verified private stream connections
 identify computers for display. A connection lookup returns only a computer

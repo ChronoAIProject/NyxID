@@ -1008,6 +1008,9 @@ Show last contact or **Not connected yet** without polling. Offer Heca and the c
 For Heca show the signed-in person's eligible keys and instructions to keep
 the app open instead of a file. For the command line ask only for a name.
 Explain that agents on this computer can also give work. Explain when an administrator needs to connect it.
+Offer **Agent on your computer** in the draft editor when available. The
+completed card offers one file for all such agents. Let the person set the
+coding tool and repository access for each before copying the file.
 Private chat uses the same owner controls. Never ask for an agent key value.
 Invalid edits keep the form open. Show localized reasons beside the affected
 field, selecting the agent and expanding access when needed. Only schema
