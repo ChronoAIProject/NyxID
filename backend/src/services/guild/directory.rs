@@ -39,6 +39,12 @@ use zeroize::Zeroizing;
 pub(super) struct Token {
     account: String,
     secret: Zeroizing<String>,
+    address: url::Url,
+    runtime: RuntimeId,
+    // Unauthenticated base client. Only the token generation owns the
+    // verification result. Acting-As and run fences belong to each call.
+    base: Client,
+    verified: Arc<tokio::sync::OnceCell<tokio::time::Instant>>,
     bearer: Zeroizing<String>,
     principal: String,
     expires: i64,
@@ -94,16 +100,32 @@ impl Directory {
     pub async fn connect(state: &AppState) -> Result<Self, DirectoryError> {
         let config = state.guild.as_ref().ok_or(Unavailable)?;
         let runtime = RuntimeId::try_from(config.runtime_id.clone()).map_err(|_| Unavailable)?;
-        // One cache on the process-wide configuration. Serialize issuance only.
-        // An old unauthorized reply cannot invalidate a newer token.
+        // Keep one connection pool across token renewals for this exact
+        // configuration. Never send an existing bearer to a new address.
         let mut slot = config.token.lock().await;
-        if !slot.as_ref().is_some_and(|t| {
-            t.account == config.service_account_id
-                && t.secret.as_str() == config.service_account_secret.expose()
-                && t.expires > chrono::Utc::now().timestamp() + super::limits::TOKEN_MARGIN_SECONDS
-                && !t.invalid.load(Ordering::Acquire)
+        if slot.as_ref().is_some_and(|t| {
+            t.account != config.service_account_id
+                || t.secret.as_str() != config.service_account_secret.expose()
+                || t.address != config.url
+                || t.runtime != runtime
         }) {
             *slot = None;
+        }
+        if slot.as_ref().is_none_or(|t| {
+            t.expires <= chrono::Utc::now().timestamp() + super::limits::TOKEN_MARGIN_SECONDS
+                || t.invalid.load(Ordering::Acquire)
+        }) {
+            let base = match slot.take() {
+                Some(t) => t.base,
+                None => {
+                    let http = reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(DIRECTORY_TIMEOUT)
+                        .build()
+                        .map_err(|_| Unavailable)?;
+                    Client::new(http, config.url.as_str(), None)
+                }
+            };
             let bearer = Zeroizing::new(
                 service_account_service::authenticate_client_credentials(
                     &state.db,
@@ -122,42 +144,61 @@ impl Directory {
             *slot = Some(Token {
                 account: config.service_account_id.clone(),
                 secret: Zeroizing::new(config.service_account_secret.expose().to_owned()),
+                address: config.url.clone(),
+                runtime: runtime.clone(),
+                base,
+                verified: Default::default(),
                 principal: claims.sub,
                 expires: claims.exp,
                 bearer,
                 invalid: Default::default(),
             });
         }
-        let token = slot.as_ref().ok_or(Unavailable)?;
+        let token = slot.as_mut().ok_or(Unavailable)?;
+        if token
+            .verified
+            .get()
+            .is_some_and(|at| at.elapsed() >= super::limits::RUNTIME_CHECK_INTERVAL)
+        {
+            token.verified = Default::default();
+        }
         let principal = token.principal.clone();
         let invalid = token.invalid.clone();
-        let credential = Credential::Bearer(token.bearer.to_string());
+        let verified = token.verified.clone();
+        let client = token
+            .base
+            .with(Credential::Bearer(token.bearer.to_string()));
         drop(slot);
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(DIRECTORY_TIMEOUT)
-            .build()
-            .map_err(|_| Unavailable)?;
-        let client = Client::new(http, config.url.as_str(), Some(credential));
         let directory = Self {
             client: client.as_runtime(&runtime),
             runtime: runtime.clone(),
             invalid,
         };
-        let me = client.get_me().await.map_err(|e| directory.rejected(&e))?;
-        if me.person_present || me.subject != principal || !me.runtimes.contains(&runtime) {
-            return Err(Unavailable);
-        }
-        let info = client
-            .get_runtime(&runtime)
-            .await
-            .map_err(|e| directory.rejected(&e))?;
-        if info.id != runtime
-            || info.principal.as_deref() != Some(principal.as_str())
-            || info.state != Lifecycle::Active
-            || info.visibility != RuntimeVisibility::Public
-            || !matches!(info.delivery, Delivery::Push { .. })
-        {
+        // No token lock over I/O. Share only a successful handshake. The
+        // service checks the current principal and connection on every
+        // acting request. Never cache a workspace, agent, share or lease.
+        verified
+            .get_or_try_init(|| async {
+                let me = client.get_me().await.map_err(|e| directory.rejected(&e))?;
+                if me.person_present || me.subject != principal || !me.runtimes.contains(&runtime) {
+                    return Err(Unavailable);
+                }
+                let info = client
+                    .get_runtime(&runtime)
+                    .await
+                    .map_err(|e| directory.rejected(&e))?;
+                if info.id != runtime
+                    || info.principal.as_deref() != Some(principal.as_str())
+                    || info.state != Lifecycle::Active
+                    || info.visibility != RuntimeVisibility::Public
+                    || !matches!(info.delivery, Delivery::Push { .. })
+                {
+                    return Err(Unavailable);
+                }
+                Ok(tokio::time::Instant::now())
+            })
+            .await?;
+        if directory.invalid.load(Ordering::Acquire) {
             return Err(Unavailable);
         }
         Ok(directory)

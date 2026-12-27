@@ -152,6 +152,22 @@ it("only offers supported disclosures and lets the owner take one back independe
   }));
 });
 
+it("tells the owner to review the latest settings when sharing changed", async () => {
+  api.get.mockResolvedValue({ ...on, can_describe: true, generation: 8 });
+  const advice = "The sharing settings changed. Reopen sharing and review the new settings before you save.";
+  api.write.mockRejectedValueOnce(new ApiError(409, {
+    error: "conflict", error_code: 1, message: "Conflict: " + advice,
+  }));
+  const user = userEvent.setup();
+  mount();
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  await user.type(await screen.findByLabelText("Workspace description"), "New text");
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  expect(await screen.findByText(advice)).toBeVisible();
+  expect(api.write).toHaveBeenCalledTimes(1);
+});
+
 it("keeps a rejected description editable and offers no unsupported switches", async () => {
   api.get.mockResolvedValue({ ...on, can_describe: true, generation: 8 });
   api.write.mockRejectedValueOnce(new ApiError(400, {

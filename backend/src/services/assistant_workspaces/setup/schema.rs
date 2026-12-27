@@ -123,7 +123,112 @@ pub(in crate::services::assistant_workspaces) fn issue(
 // Walk only the failed branch of the same schema used by native dispatch.
 pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
     let (path, reason) = shape_error(args, &tool_schema(name));
-    json!({"error":"invalid","path":path,"reason":reason})
+    diagnostic(name, &path, reason)
+}
+
+// Return only server-owned paths and schema constraints. In particular
+// never put a rejected value or an unexpected property name in the reply.
+pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
+    let mut reply = json!({"error":"invalid","path":path,"reason":reason});
+    if !matches!(name, "draft_workspace" | "revise_workspace") {
+        return reply;
+    }
+    let schema = tool_schema(name);
+    let mut item = &schema;
+    if !path.is_empty() && !path.starts_with("plan.") && schema["properties"].get(path).is_none() {
+        item = &item["properties"]["plan"];
+    }
+    for field in path.split('.').filter(|s| !s.is_empty()) {
+        if let Some((key, _)) = field.split_once('[') {
+            item = &item["properties"][key]["items"];
+        } else {
+            item = &item["properties"][field];
+        }
+    }
+    let mut expected = json!({});
+    for key in [
+        "type",
+        "description",
+        "enum",
+        "pattern",
+        "minLength",
+        "maxLength",
+        "maxItems",
+        "minItems",
+        "minimum",
+        "required",
+        "uniqueItems",
+    ] {
+        if let Some(v) = item.get(key) {
+            expected[key] = v.clone();
+        }
+    }
+    if let Some(fields) = item["properties"].as_object() {
+        expected["allowed_fields"] = json!(fields.keys().collect::<Vec<_>>());
+    }
+    reply["expected"] = expected;
+    if path.is_empty() {
+        reply["path"] = json!("arguments");
+    }
+    let fix = match reason {
+        "missing_field" => "Supply this required field.",
+        "unknown_field" => "Remove any field outside allowed_fields from this object.",
+        "invalid_prefix" => "Use 2–10 uppercase letters or digits starting with a letter.",
+        "invalid_ref" => {
+            "Choose a unique ref of up to 40 ASCII letters, digits, underscores or hyphens."
+        }
+        "duplicate_ref" => {
+            "Use each ref once. A department lead is already included and must be omitted from its agents."
+        }
+        "unknown_ref" => {
+            "Use the exact ref of an agent in this plan, not its name or inventory ID."
+        }
+        "is_coordinator" => {
+            "Keep the coordinator outside departments. Choose a different lead or remove this entry."
+        }
+        "cycle" => "Remove the circular reporting relationship between department leads.",
+        "unsupported_settings" | "unexpected_field" | "person_only" => {
+            "Omit this field for this agent and preserve its existing settings."
+        }
+        "agent_kind" => "Copy the kind that matches the exact agent ID in the inventory.",
+        "invalid_name" if path.starts_with("agents[") => {
+            "Use a distinct name. For a new specialist use 1–32 ASCII letters, digits or hyphens, starting with a letter or digit. For a computer use a visible single line."
+        }
+        "invalid_name" => "Use a distinct visible name on one line without surrounding whitespace.",
+        "invalid_goal" | "invalid_job" => {
+            "Use one nonempty line without surrounding whitespace, credentials or control characters."
+        }
+        "invalid_selection"
+        | "unknown_agent"
+        | "unknown_model"
+        | "unknown_service"
+        | "unknown_skill"
+        | "unknown_operation"
+        | "invalid_operation"
+        | "unknown_machine"
+        | "unknown_organization" => {
+            "Refresh inspect_workspace_setup. Use distinct IDs from the matching inventory and only operations of the selected service. For a computer use name and omit id."
+        }
+        "computer_access" => {
+            "Computer agents support owner or workspace access during setup. Use owner unless the person explicitly requested workspace access."
+        }
+        "computer_name" => {
+            "For the owner’s computer supply a name and omit id. For Heca omit name and use the chosen key id from inventory."
+        }
+        "computer_unavailable" => {
+            "Computer setup is unavailable. Keep this computer in the plan and tell the owner setup must wait."
+        }
+        "already_granted" => "Omit this existing permission. Request additions only.",
+        "name_taken" => "Choose an unused handle or use the existing specialist ID.",
+        "invalid_count" => {
+            "Use the permitted number of distinct entries, including existing grants."
+        }
+        "scopes_disabled" => "Operation selection is unavailable. Do not request broader access.",
+        "too_large" => "Shorten the plan to at most 65536 bytes.",
+        _ => "Use the type, choices and limits in expected.",
+    };
+    reply["fix"] = json!(fix);
+    reply
 }
 
 // Parse the typed request first (including duplicate field rejection). Only
@@ -289,7 +394,20 @@ impl Plan {
                         return Err(bad("name", "invalid_name"));
                     }
                 }
-                Kind::Connected if a.id.is_none() && a.name.is_none() => {}
+                Kind::Connected if a.id.is_none() && a.name.is_some() => {
+                    if !a.name.as_deref().is_some_and(|name| {
+                        label(name, 32)
+                            && crate::services::guild::registration::valid_description(name)
+                    }) {
+                        return Err(bad("name", "invalid_name"));
+                    }
+                }
+                // Previously staged, unbound key requests stay blocked.
+                Kind::Connected if a.id.is_none() => {
+                    if !human {
+                        return Err(bad("name", "computer_name"));
+                    }
+                }
                 _ => {
                     let id = a.id.as_deref().unwrap_or_default();
                     if a.name.is_some() {
@@ -312,11 +430,22 @@ impl Plan {
                 return Err(bad("id", "invalid_selection"));
             }
             let external = matches!(a.kind, Kind::Connected | Kind::Cma);
-            if (external && (a.mode.is_some() || a.model.is_some() || !a.skill_ids.is_empty()))
-                || ((external || a.kind == Kind::Nyxbot)
-                    && (!a.services.is_empty() || !a.machine_ids.is_empty()))
-            {
-                return Err(issue(format!("agents[{i}]"), "unsupported_settings"));
+            for (field, present) in [
+                ("mode", external && a.mode.is_some()),
+                ("model", external && a.model.is_some()),
+                ("skill_ids", external && !a.skill_ids.is_empty()),
+                (
+                    "services",
+                    (external || a.kind == Kind::Nyxbot) && !a.services.is_empty(),
+                ),
+                (
+                    "machine_ids",
+                    (external || a.kind == Kind::Nyxbot) && !a.machine_ids.is_empty(),
+                ),
+            ] {
+                if present {
+                    return Err(bad(field, "unsupported_settings"));
+                }
             }
         }
         if !refs.contains(&self.coordinator) {
@@ -401,7 +530,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
     if name == "inspect_workspace_setup" {
         return object(
-            json!({"proposal_id":string(36),"workspace_id":string(30)}),
+            json!({"proposal_id":string(36),"workspace_id":string(30),"include_archived":{"type":"boolean","description":"Only when asked to include archived workspaces."}}),
             json!([]),
         );
     }
@@ -413,17 +542,20 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     job["description"] = json!(
         "Agent's role. Put any timeline or first tasks the owner supplied in the coordinator's job."
     );
-    let agent = object(
+    let mut agent = object(
         json!({
-            "ref":string(40),"kind":{"type":"string","enum":["nyxbot","specialist","new_specialist","connected","cma"]},
+            "ref":{"type":"string","minLength":1,"maxLength":40,"pattern":"^[A-Za-z0-9_-]+$","description":"Unique reference in this plan. Use it for coordinator and department assignments."},"kind":{"type":"string","enum":["nyxbot","specialist","new_specialist","connected","cma"]},
             "id":string(256),"name":string(32),"job":job,"model":string(256),
             "access":access,"mode":{"type":"string","enum":["nyxmode","ask_every_time"]},
             "services":{"type":"array","items":service,"maxItems":32},"skill_ids":strings,"machine_ids":strings
         }),
         json!(["ref", "kind", "job"]),
     );
+    agent["description"] = json!(
+        "Use id from inventory for nyxbot, specialist and cma. Use name for new_specialist. For connected on the owner’s computer use name without id. For Heca use the chosen key id without name. For connected and cma omit model, mode, skills, services and machines."
+    );
     let department = object(
-        json!({"name":string(100),"lead":string(40),"agents":strings}),
+        json!({"name":string(100),"lead":{"type":"string","minLength":1,"maxLength":40,"description":"Agent ref other than the coordinator. Included automatically."},"agents":{"type":"array","items":string(40),"uniqueItems":true,"description":"Other agent refs only. Omit the lead and coordinator. Use [] for a lead alone."}}),
         json!(["name", "lead", "agents"]),
     );
     let mut coordinator = string(40);
@@ -434,7 +566,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     goal["description"] = json!("Only the owner's stated goal, lightly tidied at most.");
     let plan = object(
         json!({
-            "name":string(100),"key_prefix":string(10),"organization_id":{"type":["string","null"],"maxLength":36},"goal":goal,
+            "name":string(100),"key_prefix":{"type":"string","minLength":2,"maxLength":10,"pattern":"^[A-Z][A-Z0-9]{1,9}$","description":"2–10 uppercase letters or digits, starting with a letter."},"organization_id":{"type":["string","null"],"maxLength":36},"goal":goal,
             "coordinator":coordinator,"agents":{"type":"array","minItems":1,"maxItems":32,"items":agent},
             "departments":{"type":"array","maxItems":12,"items":department}
         }),

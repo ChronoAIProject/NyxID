@@ -1,5 +1,5 @@
-//! Waiting holds the existing run and its independent heartbeat. No remote
-//! status scan: only signed terminal pushes make the next round runnable.
+//! Reopen the same held run from durable receipts. A mid-round wake
+//! carries outstanding links forward without touching their delivery state.
 mod input;
 use super::*;
 use crate::models::guild_turn::Execution;
@@ -14,6 +14,13 @@ pub(crate) struct Batch {
     receipts: Vec<String>,
     messages: Vec<(String, String)>,
     refused: Option<String>,
+    carry: bool,
+}
+
+impl Batch {
+    pub(in crate::services::guild) fn carried(&self) -> bool {
+        self.carry
+    }
 }
 
 pub(in crate::services::guild) async fn consume(
@@ -25,8 +32,23 @@ pub(in crate::services::guild) async fn consume(
     let mut delivered = vec![];
     for b in batches {
         let mut filter = doc! {"_id":&b.link, "user_id":&run.user_id, "parent.run":&run.id,
-        "parent.round":run.round,"phase":"linked","terminal":true,
-        "$expr":{"$eq":["$pending.receipt",&b.receipts]}};
+        "parent.round":run.round};
+        if b.carry {
+            // A return racing this transaction either moves with the link or
+            // causes a write conflict. Never reset a send, lease or receipt.
+            if links(db)
+                .update_one(filter, doc! {"$inc":{"parent.round":1}})
+                .session(&mut *tx)
+                .await?
+                .matched_count
+                != 1
+            {
+                return Err(AppError::AssistantTurnActive);
+            }
+            continue;
+        }
+        filter.extend(doc! {"phase":"linked","terminal":true,
+        "$expr":{"$eq":["$pending.receipt",&b.receipts]}});
         if let Some(reason) = &b.refused {
             filter.remove("terminal");
             filter.extend(doc! {"phase":"ended","reason":reason});
@@ -40,20 +62,14 @@ pub(in crate::services::guild) async fn consume(
             .matched_count
             != 1
         {
-            return Err(deferred());
+            return Err(AppError::AssistantTurnActive);
         }
         delivered.extend(b.messages.iter().cloned());
     }
     Ok(delivered)
 }
 
-pub(in crate::services::guild) async fn resume(
-    state: &AppState,
-    db: &Database,
-    run: &Run,
-    engine: &dyn worker::Engine,
-) -> AppResult<bool> {
-    ready(db).await?;
+async fn batch(db: &Database, run: &Run, corrected: bool) -> AppResult<Option<Vec<Link>>> {
     if run.round >= limits::SYNTHESIS_ROUNDS {
         return Err(invalid());
     }
@@ -77,9 +93,37 @@ pub(in crate::services::guild) async fn resume(
     {
         return Err(invalid());
     }
-    if !children.iter().all(|c| c.terminal || c.phase == "ended") {
-        return Ok(false);
+    let blocked = children
+        .iter()
+        .any(|c| c.phase == "ended" || (c.terminal && c.communication.is_some()));
+    // Reserve the last round for the complete result.
+    if children.iter().any(|c| !c.terminal && c.phase != "ended")
+        && (run.round + 1 >= limits::SYNTHESIS_ROUNDS || (!blocked && !corrected))
+    {
+        return Ok(None);
     }
+    Ok(Some(children))
+}
+
+pub(in crate::services::guild) async fn actionable(
+    db: &Database,
+    run: &Run,
+    corrected: bool,
+) -> AppResult<bool> {
+    Ok(batch(db, run, corrected).await?.is_some())
+}
+
+pub(in crate::services::guild) async fn resume(
+    state: &AppState,
+    db: &Database,
+    run: &Run,
+    engine: &dyn worker::Engine,
+    correction: Option<worker::Correction>,
+) -> AppResult<bool> {
+    ready(db).await?;
+    let Some(children) = batch(db, run, correction.is_some()).await? else {
+        return Ok(false);
+    };
     let thread = access::thread(db, &children[0]).await?;
     if thread.active_turn.is_some() || Some(&thread.id) != run.conversation_id.as_ref() {
         return Err(invalid());
@@ -105,6 +149,17 @@ pub(in crate::services::guild) async fn resume(
                 worker::values::expected(run, &a.client, &a.directory, &worker::held(run)?).await?,
             );
         }
+        if !child.terminal && child.phase != "ended" {
+            results.push(json!({"status":"still_pending","question":child.communication.is_some(),"item":child.item}));
+            batches.push(Batch {
+                link: child.id,
+                receipts: vec![],
+                messages: vec![],
+                refused: None,
+                carry: true,
+            });
+            continue;
+        }
         if child.communication.is_some() {
             let refused = child.phase == "ended";
             let result = if refused {
@@ -118,6 +173,7 @@ pub(in crate::services::guild) async fn resume(
                 receipts: vec![],
                 messages: vec![],
                 refused: child.reason,
+                carry: false,
             });
             continue;
         }
@@ -130,6 +186,7 @@ pub(in crate::services::guild) async fn resume(
                 receipts: vec![],
                 messages: vec![],
                 refused: child.reason,
+                carry: false,
             });
             continue;
         }
@@ -144,6 +201,7 @@ pub(in crate::services::guild) async fn resume(
             receipts: vec![],
             messages: vec![],
             refused: None,
+            carry: false,
         };
         for d in &child.pending {
             if d.turn.is_some() || d.kind != "message" {
@@ -178,7 +236,15 @@ pub(in crate::services::guild) async fn resume(
             )
         })
         .unwrap_or_default();
-    let text = synthesis(&format!("{note}{fields}"), results, &mut batches)?;
+    let mut guidance = run.delivered.clone();
+    let mut events = run.inputs.clone();
+    let mut note = format!("{note}{fields}");
+    if let Some(c) = correction {
+        guidance.push(c.guidance);
+        events.push(c.event);
+        note.push_str(&c.note);
+    }
+    let text = synthesis(&note, results, &mut batches)?;
     let claim = worker::ClaimInput {
         part_notice: create::part_notice(db, run, run.round + 1).await?,
         checkpoint: None,
@@ -193,8 +259,11 @@ pub(in crate::services::guild) async fn resume(
         },
         children: batches,
         directed: vec![],
-        guidance: run.delivered.clone(),
-        events: run.inputs.clone(),
+        guidance,
+        events,
+    };
+    let Some(_admission) = state.shutdown.background() else {
+        return Ok(false);
     };
     engine.start(state, run, claim, text).await
 }

@@ -27,6 +27,7 @@ struct Listing {
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Hint {
+    Saving,
     Ready,
     Owner,
     Administrator,
@@ -51,13 +52,10 @@ async fn assess(
         || !a.enabled
         || a.revision.is_none()
         || !share.desired
-        || share.status != guild_share::Status::Active
         || share.ended_generation == Some(share.generation)
-        || share.observed_generation != Some(share.generation)
         || share.remote_id.as_deref() != Some(a.id.as_str())
         || share.runtime_id != a.runtime_id.as_str()
         || row.external_id.as_deref() != Some(&share.agent_id)
-        || a.access != assignment::remote(share.access)
         || !match &a.owner {
             AgentOwner::Member(member) => {
                 share.organization.is_none() && member.as_str() == share.member_id
@@ -70,6 +68,18 @@ async fn assess(
                     && share.member_id.is_empty()
             }
         }
+    {
+        return Ok(Hint::Unavailable);
+    }
+    if matches!(
+        share.status,
+        guild_share::Status::Pending | guild_share::Status::Retrying
+    ) {
+        return Ok(Hint::Saving);
+    }
+    if share.status != guild_share::Status::Active
+        || share.observed_generation != Some(share.generation)
+        || a.access != assignment::remote(share.access)
     {
         return Ok(Hint::Unavailable);
     }

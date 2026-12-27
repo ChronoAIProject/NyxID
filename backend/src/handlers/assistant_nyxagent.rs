@@ -1307,6 +1307,11 @@ pub struct HistoryResponse {
 
 #[derive(Serialize)]
 pub struct CmaOperationResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup_requirement:
+        Option<crate::services::assistant_cma_sandbox_service::SandboxSetupRequirement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup_progress: Option<&'static str>,
     id: String,
     turn_id: String,
     service_id: String,
@@ -1545,6 +1550,10 @@ async fn history_page(
     let agents = crate::services::assistant_team_service::agents(&state.db, &user_id, true).await?;
     let agent_id = conversation.agent_id.clone();
     let cma_rows = crate::services::cma_operation::cards(&state.db, &user_id, &id).await?;
+    let setup = Box::pin(crate::services::cma_operation::signin::current(
+        &state.db, &cma_rows,
+    ))
+    .await?;
     let cma_operations = cma_rows
         .into_iter()
         .filter_map(|row| {
@@ -1560,7 +1569,10 @@ async fn history_page(
                         .to_owned()
                 })
                 .unwrap_or_else(|| "NyxBot".into());
+            let setup = setup.as_ref().filter(|s| s.watch_id == row.id);
             Some(CmaOperationResponse {
+                setup_requirement: setup.and_then(|s| s.requirement.clone()),
+                setup_progress: setup.and_then(|s| s.progress),
                 cma_url: crate::services::cma_operation::card_url(&cma),
                 id: row.id,
                 turn_id: row.turn_id,

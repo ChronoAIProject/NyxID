@@ -1,10 +1,12 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderValue, Request, StatusCode, header};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{
     AccessToken, Agent, AgentKey, Client, Endpoint, Error, NoAnswer, NyxId, Refusal, Service,
     nyxid::{About, name, read},
+    tokens::details,
 };
 
 /// NyxID answers this many checks or people in one question.
@@ -185,6 +187,7 @@ struct Introspection {
     jti: Option<String>,
     exp: Option<i64>,
     org_id: Option<String>,
+    authorization_details: Option<Value>,
 }
 
 impl NyxId {
@@ -194,6 +197,8 @@ impl NyxId {
     /// It says nothing about sign-out. A person who signs out at NyxID, or whose every token was ended
     /// there, still has a good access token until it expires, after 15 minutes at most by default. The
     /// [events](crate::events) tell you sooner, and [`Self::refresh`] fails once every token was ended.
+    ///
+    /// For a token with [`details`](AccessToken::details), NyxID must name the same ones.
     ///
     /// NyxID gives the same "no" if your client's own secret is wrong. Call [`Self::check_client`] when
     /// the server starts, so that this does not look as if everybody had signed out.
@@ -211,6 +216,10 @@ impl NyxId {
         }
         if said.sub.as_deref() != Some(&token.subject) {
             return Err(Refusal::Subject.into());
+        }
+        // A NyxID that does not say it cannot have checked it either.
+        if details(said.authorization_details)? != token.details {
+            return Err(Refusal::Limited.into());
         }
         Ok(LiveToken {
             subject: token.subject.clone(),

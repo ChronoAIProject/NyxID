@@ -43,6 +43,8 @@ export function failure(error: Error) {
     switch (error.reason) {
       case "draft_limit": return t("This chat already has eight open drafts. Edit one of them.");
       case "version_limit": return t("This draft has 32 versions. Ask NyxBot for a new proposal.");
+      case "computer_unavailable": return t("Computer setup is unavailable. Try again later.");
+      case "computer_access": return t("Choose who can assign work on this computer. Department access is unavailable during setup.");
       case "invalid_selection": return t("Choose each available item only once.");
       case "missing_field": return t("Fill in this field.");
       case "unknown_field": case "unexpected_field": return t("Remove the unsupported field.");

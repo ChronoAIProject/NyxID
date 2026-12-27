@@ -159,6 +159,7 @@ use crate::{
 pub const PLATFORM_POLICY: &str = "platform:operation-policy";
 pub const CAPABILITIES: &[&str] = &[
     super::catalog_spec_sync::GITHUB_FILE_WRITE,
+    super::catalog_spec_sync::GITHUB_PR_WRITE,
     super::ownership_transfer_service::consent::READINESS,
     super::ownership_transfer_service::connection::FLAG,
     super::saved_login_service::receipt_create::READINESS,
@@ -175,6 +176,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::guild::REPLAY_READINESS,
     super::guild::MULTI_SHARE_READINESS,
     super::assistant_workspaces::setup::READINESS,
+    super::assistant_workspaces::setup::COMPUTER_READY,
     super::assistant_workspaces::setup::CREATE_READY,
     super::assistant_workspaces::setup::cma::READY,
     super::assistant_workspaces::setup::cma::planning::READY,

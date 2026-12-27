@@ -12,7 +12,7 @@ import { useAuthStore } from "@/stores/auth-store";
 import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/lib/workspace-invite";
 import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
@@ -57,6 +57,7 @@ let pausedRun: string | undefined;
 let actions: unknown[];
 let recipient: string;
 let askKind: string;
+let askState: string;
 let planning: Record<string, unknown>;
 let options: string[];
 let worker: boolean;
@@ -95,6 +96,7 @@ beforeAll(() => Promise.all([
 beforeEach(() => {
   location.workspace = workspace;
   delete location.item;
+  delete location.ask;
   delete location.recurring;
   delete location.agent;
   delete location.tab;
@@ -112,6 +114,7 @@ beforeEach(() => {
   pausedRun = undefined;
   recipient = member;
   askKind = "review";
+  askState = "open";
   worker = false;
   planning = {};
   options = [];
@@ -141,6 +144,7 @@ beforeEach(() => {
       const sent = JSON.parse(String(init.body));
       keys.push(sent.key);
       actions.push(sent.action);
+      if (sent.action.kind === "create" && response === 0) throw new TypeError("Lost reply");
       if (sent.action.kind === "recurring") return Response.json(response === 200 ?
         sent.action.command?.action === "delete" ? { deleted: true } : { id: schedule.id, enabled: true, revision: 4 } : { error: refusal }, { status: response });
       if (sent.action.kind === "leave" && response === 200) return Response.json({ ok: true });
@@ -177,8 +181,11 @@ beforeEach(() => {
 
     if (view === "item") return Response.json({ ...entry, status, resume_run: pausedRun,
       waiting_for: pausedRun ? { type: "authorization", reason: "Work was interrupted" } : undefined, ...planning });
+    if (view === "questions" && location.ask && !endpoint.includes("ask=")) {
+      return Response.json({ items: [], next_cursor: "next" });
+    }
     if (view === "questions") return Response.json({ items: [{
-      id: "ask_00000000000000000000000000", state: "open", from: agent.owner, to: { type: "member", id: recipient },
+      id: "ask_00000000000000000000000000", state: askState, from: agent.owner, to: { type: "member", id: recipient },
       body: { kind: askKind, options, text: askKind === "question" ? "Ready?" : undefined },
     }] });
     return Response.json({ items: view === "work" ? [entry] : view === "agents" ? [agent, pixel] : [], as_of: position });
@@ -188,6 +195,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   client.clear();
+  sessionStorage.removeItem("nyxid:pending-work:v1");
   clearWorkspaceInvite();
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.setState({ user: null });
@@ -305,6 +313,29 @@ it("reviews the chat link without a form and sends only its bound decision", asy
   expect(actions).toEqual([{ kind: "recurring", proposal: location.recurring, review: "bound" }]);
 });
 
+it("says that a review link was already confirmed and shows the recurring work", async () => {
+  location.recurring = "recurring-00000000-1234-4000-8000-000000000000";
+  mapResponses((view, q) => view !== "recurring" ? undefined
+    : q.has("proposal") ? { confirmed_at: "2026-12-26T14:00:00Z" } : { items: [schedule] });
+  show();
+  expect(await screen.findByText("You already confirmed this change. It won’t be applied again.")).toBeVisible();
+  expect(await screen.findByText("Daily triage")).toBeVisible();
+  expect(screen.queryByText(/This review is unavailable/)).toBeNull();
+  expect(actions).toEqual([]);
+});
+
+it("keeps one generic answer for an expired review and one of another account", async () => {
+  location.recurring = "recurring-00000000-1234-4000-8000-000000000000";
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => {
+    seen.push(endpoint);
+    return Response.json({ error: "missing" }, { status: 404 });
+  };
+  show();
+  expect(await screen.findByText("This review is unavailable. It may have expired or belong to another account.")).toBeVisible();
+  expect(screen.queryByText(/already confirmed/)).toBeNull();
+  expect(seen).toHaveLength(1);
+});
+
 it("does not fetch for a disabled feature or an invalid path", () => {
   login("first", false);
   show();
@@ -323,6 +354,21 @@ it("does not claim the workspace list is empty when the directory is partial", a
   show();
   expect(await screen.findByText(/Some workspaces may be missing/)).toBeVisible();
   expect(screen.queryByText("No workspaces yet")).toBeNull();
+});
+
+it("shows who reviews this work, the current round and the previous verdict", async () => {
+  location.item = item;
+  status = "in_review";
+  const reviewer = { type: "agent", id: pixel.id };
+  planning = { reviewer, revisions_requested: 1 };
+  mapResponses(view => view === "questions" ? { items: [
+    { id: "ask_00000000000000000000000002", from: person, to: reviewer, state: "open",
+      body: { kind: "review", round: 2 } },
+    { id: "ask_00000000000000000000000001", from: person, to: reviewer, state: "answered",
+      body: { kind: "review", round: 1 }, answer: { verdict: "request_changes" } },
+  ] } : undefined);
+  show();
+  expect(await screen.findByText(/Reviewer: Pixel.*Round 2.*Last review \(round 1\): Changes requested/)).toBeVisible();
 });
 
 it.each(["unknown", "review"])("shows an unfamiliar review and open %s ask without approving", async kind => {
@@ -644,6 +690,53 @@ it("shows the organization payer and keeps a single action key on retry", async 
   expect(keys[1]).toBe(keys[0]);
 });
 
+async function submitFromNewPage(status: number, goal = "Private request") {
+  const view = show();
+  const user = userEvent.setup();
+  const button = { name: "Create work" };
+  await user.click(await screen.findByRole("button", button));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText("Title"), "Private title");
+  await user.type(dialog.getByLabelText("Goal"), goal);
+  response = status;
+  await user.click(dialog.getByRole("button", button));
+  if (status === 200) await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  else await dialog.findByRole("alert");
+  view.unmount();
+  client.clear();
+  return keys.at(-1);
+}
+
+it("keeps the open work key across reload and clears it on a definite reply", async () => {
+  const lost = await submitFromNewPage(0);
+  expect(lost).toBeTruthy();
+  expect(await submitFromNewPage(503)).toBe(lost);
+  const saved = sessionStorage.getItem("nyxid:pending-work:v1");
+  expect(saved).toContain(lost);
+  for (const value of ["Private", "first", workspace]) expect(saved).not.toContain(value);
+  expect(await submitFromNewPage(409)).toBe(lost);
+  expect(sessionStorage.getItem("nyxid:pending-work:v1")).toBeNull();
+  const retry = await submitFromNewPage(503);
+  expect(retry).not.toBe(lost);
+  expect(await submitFromNewPage(200)).toBe(retry);
+  expect(sessionStorage.getItem("nyxid:pending-work:v1")).toBeNull();
+});
+
+it("separates unfinished work by account and exact request and expires old keys", async () => {
+  const original = await submitFromNewPage(503);
+  expect(await submitFromNewPage(503, "Changed")).not.toBe(original);
+  login("second");
+  expect(await submitFromNewPage(503)).not.toBe(original);
+  login("first");
+  expect(await submitFromNewPage(503)).toBe(original);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 60_000);
+  try {
+    expect(await submitFromNewPage(503)).not.toBe(original);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it("explains the live stream limit and refreshes on a timer until a slot opens", async () => {
   const request = globalThis.__nyxidAssistantHttpMock!;
   let attempts = 0;
@@ -920,6 +1013,29 @@ it.each([
   await user.type(dialog.getByLabelText(field),"Ready");
   await user.click(dialog.getByRole("button", {name:button}));
   await waitFor(() => expect(actions).toEqual([action]));
+});
+
+it.each(["mine", "other", "answered"])("opens the linked answer field only for an open question to me (%s)", async mode => {
+  const user = userEvent.setup();
+  location.item = item;
+  location.ask = "ask_00000000000000000000000000";
+  askKind = "question";
+  status = "waiting";
+  if (mode === "other") recipient = member.slice(0, -1) + "1";
+  if (mode === "answered") askState = "answered";
+  show();
+  await waitFor(() => expect(seen.some(url => url.includes("view=questions") && url.includes("ask=" + location.ask))).toBe(true));
+  if (mode !== "mine") {
+    expect(await screen.findByText("Ready?")).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    return;
+  }
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByText("Ready?")).toBeVisible();
+  expect(actions).toEqual([]);
+  await user.type(dialog.getByLabelText("Your answer"), "Yes");
+  await user.click(dialog.getByRole("button", { name: "Answer" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "answer", ask: location.ask, text: "Yes" }]));
 });
 
 it.each(["routing","decision"])("answers a %s ask with a worker and payer confirmation", async (kind) => {
@@ -1821,6 +1937,20 @@ it.each([
   expect(actions[0]).toEqual(coordinator
     ? { kind: "settings", name: place.name, revision: place.revision, coordinator: { action: "appoint", agent: pixel.id, reads_all: true } }
     : { kind: "create_department", fields: { name: "Design", leader: pixel.id, description: "", routing: "leader", members: [] } });
+});
+
+it("shows saving without a refusal while a leadership grant syncs", async () => {
+  role = "admin";
+  mapResponses(view => view === "agents" ? { items: [agent, { ...pixel, leadership: { status: "saving" } }] } : undefined);
+  const u = userEvent.setup();
+  show();
+  await u.click(await screen.findByRole("button", { name: "Create department" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await u.type(dialog.getByLabelText("Department name"), "Design");
+  await u.selectOptions(dialog.getByLabelText("Department lead"), pixel.id);
+  expect(dialog.getByRole("status")).toHaveTextContent("Saving…");
+  expect(dialog.queryByRole("alert")).toBeNull();
+  expect(dialog.getByRole("button", { name: "Create department" })).toBeDisabled();
 });
 
 it("keeps the department key after a lost response when the grant is already active", async () => {

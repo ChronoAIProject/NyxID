@@ -695,7 +695,7 @@ fn tool_sandbox_summary(sandbox: &sandboxes::SandboxDto) -> Value {
             &sandbox.setup_requirement
         {
             summary["message"] = json!(format!(
-                "Sign in to CMA once at {login_url}, then ask NyxBot to recover the original creation or press Recover creation on the Sandboxes page."
+                "Sign in to CMA once at {login_url} and your Sandbox will continue automatically."
             ));
         }
         summary
@@ -1180,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn cma_signin_tool_guidance_names_the_original_creation_and_recovery_action() {
+    fn cma_signin_tool_guidance_explains_automatic_resumption() {
         let mut sandbox = tracked_dto(0);
         assert!(tool_sandbox_summary(&sandbox).get("message").is_none());
         sandbox.cma_sandbox_id = None;
@@ -1191,7 +1191,7 @@ mod tests {
         });
         assert_eq!(
             tool_sandbox_summary(&sandbox)["message"],
-            "Sign in to CMA once at https://cma.example/base/auth/login, then ask NyxBot to recover the original creation or press Recover creation on the Sandboxes page."
+            "Sign in to CMA once at https://cma.example/base/auth/login and your Sandbox will continue automatically."
         );
     }
 

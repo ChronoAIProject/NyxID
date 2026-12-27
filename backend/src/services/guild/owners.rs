@@ -86,6 +86,10 @@ impl Names {
             .and_then(|r| plain(r.get_str("display_name").ok()?));
     }
 
+    pub fn member(&self, id: &str) -> Option<&str> {
+        self.members.get(id).map(String::as_str)
+    }
+
     pub fn attach(&self, row: &mut serde_json::Value, viewer: &AgentOwner, owner: &AgentOwner) {
         if self.failed {
             return;
@@ -105,6 +109,20 @@ impl Names {
 
     fn qualify(&self, text: &mut String, label: &Label, language: &str) {
         if self.failed {
+            return;
+        }
+        // A zero-length label anchors a member speaker. Older replicas
+        // ignore empty ranges and keep the generic attribution.
+        if label.start == 0
+            && label.end == 0
+            && text.starts_with(MEMBER_SPEAKER)
+            && let Some(name) = label.member.as_deref().and_then(|id| self.member(id))
+        {
+            let name = name.replace(['“', '”'], "\"");
+            text.replace_range(
+                ..MEMBER_SPEAKER.len(),
+                &format!("Workspace member “{name}”"),
+            );
             return;
         }
         let chinese = language.starts_with("zh");
@@ -141,6 +159,17 @@ pub(super) async fn visible_organization(db: &Database, viewer: &str, org: &str)
         .organization(db, viewer, &Owner::Organization(org.to_owned()))
         .await;
     names.organization
+}
+
+pub(super) const MEMBER_SPEAKER: &str = "A workspace member";
+
+pub(super) fn member_speaker(workspace: &WorkspaceId, member: &str) -> Label {
+    Label {
+        workspace: workspace.to_string(),
+        member: Some(member.to_owned()),
+        start: 0,
+        end: 0,
+    }
 }
 
 pub(super) fn reference(

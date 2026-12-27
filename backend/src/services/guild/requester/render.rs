@@ -27,6 +27,93 @@ pub(super) async fn question(a: &Access, w: &WorkItem, id: &AskId) -> AppResult<
     })
 }
 
+pub(super) fn answer_url(
+    frontend: &str,
+    workspace: &WorkspaceId,
+    item: &WorkItemId,
+    id: &AskId,
+) -> String {
+    format!(
+        "{}/assistant/workspaces?workspace={workspace}&item={item}&ask={id}",
+        frontend.trim_end_matches('/')
+    )
+}
+
+/// Re-read both ends. The goal's agent may not see a grandchild. The
+/// runtime can read work created by its other agents, but only the checked
+/// originator gets this single question. A stale part never closes the goal.
+pub(super) async fn part_question(
+    state: &AppState,
+    a: &Access,
+    row: &Link,
+    d: &Delivery,
+) -> AppResult<Option<Notice>> {
+    let goal = a.read(row).await?;
+    if row.parent.is_some()
+        || row.communication.is_some()
+        || row.terminal
+        || goal.originator.as_str() != row.member_id
+        || goal.status.is_terminal()
+    {
+        return Ok(None);
+    }
+    let Some(child) = links(&state.db)
+        .find_one(doc! {
+            "runtime_id": &row.runtime_id, "workspace_id": &row.workspace_id,
+            "item": &d.item, "root": goal.id.as_str(), "user_id": &row.user_id,
+            "originator": &row.member_id, "phase": "linked", "communication":null,
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(parent) = &child.parent else {
+        return Ok(None);
+    };
+    let client = &a.directory.client;
+    let part = match client.get_work_item(&a.workspace, &d.item).await {
+        Ok(part) => part,
+        Err(e) if worker::denied(&e) => return Ok(None),
+        Err(e) => return Err(a.error(e)),
+    };
+    if part.workspace_id != a.workspace
+        || part.id.as_str() != d.item
+        || part.root_id != goal.id
+        || part.originator != goal.originator
+        || part.parent_id.as_ref().map(WorkItemId::as_str) != Some(parent.item.as_str())
+        || (part.depth == 1) != (parent.item == goal.id.as_str())
+        || part.depth.checked_sub(1) != Some(parent.depth)
+        || part.status.is_terminal()
+        || !matches!(&part.created_by, Actor::Agent(id) if id.as_str() == child.remote_id)
+        || part.creator_ref.as_ref() != Some(&child.creator_ref)
+    {
+        return Ok(None);
+    }
+    let id = AskId::try_from(d.ask.clone().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let ask = match client.get_ask(&a.workspace, &id).await {
+        Ok(ask) => ask,
+        Err(e) if worker::denied(&e) => return Ok(None),
+        Err(e) => return Err(a.error(e)),
+    };
+    if ask.id != id || ask.work_item_id.as_ref() != Some(&part.id) || ask.state != AskState::Open {
+        return Ok(None);
+    }
+    if d.revision.is_some_and(|rev| ask.revision.0 < rev as u64) {
+        return Err(deferred());
+    }
+    if ask.to != Party::Member(goal.originator) {
+        return Ok(None);
+    }
+    let AskBody::Question { text, choices } = ask.body else {
+        return Ok(None);
+    };
+    let url = answer_url(&state.config.frontend_url, &a.workspace, &part.id, &id);
+    let data = json!({"sender":ask.from,"question":text,"choices":choices});
+    Ok(Some(
+        notice::part_question(a, &part.title, &goal.title, &data, &url).await,
+    ))
+}
+
 pub(super) fn result_values(w: &WorkItem) -> Option<&Value> {
     w.result
         .as_ref()?
@@ -93,13 +180,18 @@ pub(super) async fn message(a: &Access, w: &WorkItem, id: &str) -> AppResult<Opt
     let Some(g) = directed(&a.client, &a.workspace, &w.id, a.creator.as_str(), id).await? else {
         return Ok(None);
     };
-    let Actor::Agent(sender) = &g.from else {
-        return Err(invalid());
+    let name = match &g.from {
+        Actor::Agent(sender) => contacts::agent_label(a, sender.as_str())
+            .await
+            .map(|p| p.name)
+            .unwrap_or_else(|_| "Workspace agent".into()),
+        Actor::Member(sender) => a
+            .names
+            .member(sender.as_str())
+            .unwrap_or("Workspace member")
+            .to_owned(),
+        _ => return Err(invalid()),
     };
-    let name = contacts::agent_label(a, sender.as_str())
-        .await
-        .map(|p| p.name)
-        .unwrap_or_else(|_| "Workspace agent".into());
     Ok(Some(
         json!({"sender":g.from,"name":name,"source_item":w.key,"message":g.text}),
     ))
@@ -125,7 +217,7 @@ pub(in crate::services::guild) async fn directed(
             if g.work_item_id != *item
                 || !matches!(super::super::recipient(&g.recipient,&g.to),Some(Party::Agent(id)) if id.as_str()==recipient)
                 || g.state != GuidanceState::Pending
-                || !matches!(g.from, Actor::Agent(_))
+                || !matches!(g.from, Actor::Agent(_) | Actor::Member(_))
                 || g.from_work_item_id.as_ref() != Some(item)
             {
                 return Err(invalid());

@@ -46,7 +46,7 @@ export const inventory = resources.extend({
   agents: z.array(named.extend({
     ...availability.shape, organization, kind: z.enum(["nyxbot", "specialist", "connected", "cma"]), existing: access.optional(),
   })),
-  cma_available: z.boolean().optional(), cma_incomplete: z.boolean().optional(),
+  computer_available: z.boolean().optional(), cma_available: z.boolean().optional(), cma_incomplete: z.boolean().optional(),
   organizations: z.array(named), models: z.array(named),
 });
 const resolved = availability.extend({

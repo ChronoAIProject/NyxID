@@ -140,6 +140,7 @@ export interface EventNotice {
   readonly summary: string;
   /** The rest (a reply excerpt, a reason), shown when the card is expanded. */
   readonly detail?: string;
+  readonly answerHref?: string;
   /** The specialist the notice is about, when it names one. */
   readonly agent?: string;
 }
@@ -225,6 +226,20 @@ export function workspaceLimitNotice(notice: string, t = translateUi) {
   }
 }
 
+// Only a final, unindented server line can offer this action. Rebuild a
+// local URL from typed IDs. Never follow a URL supplied by another agent.
+function workspaceQuestion(detail: string, t: typeof translateUi) {
+  const suffix = /\nNyxBot can’t answer for you\. Answer here: https?:\/\/[^\s/?#]+\/assistant\/workspaces\?workspace=(wsp_[0-7][0-9a-hjkmnp-tv-z]{25})&item=(wrk_[0-7][0-9a-hjkmnp-tv-z]{25})&ask=(ask_[0-7][0-9a-hjkmnp-tv-z]{25})$/.exec(detail);
+  if (!suffix) return { detail };
+  const [, workspace, item, ask] = suffix;
+  if (!workspace || !item || !ask) return { detail };
+  return {
+    detail: detail.slice(0, suffix.index).replace(/ This is part of “([^“”]*)”\.$/, (_, title: string) =>
+      " " + t("This is part of “{{title}}”.", { title })) + "\n" + t("NyxBot can’t answer for you."),
+    answerHref: "/assistant/workspaces?" + new URLSearchParams({ workspace, item, ask }),
+  };
+}
+
 // The server quotes each external value with “…” and replaces inner curly
 // quotes. Match the surrounding sentence, never words inside a name or title.
 // Keep the full text on expansion, including other questions and pause reasons.
@@ -248,7 +263,7 @@ function describeWorkspaceNotice(detail: string, t: typeof translateUi): EventNo
     }
   }
 
-  const sender = /^(?:Workspace agent “([^“”]*)”|A workspace agent|A workspace member|The assigned department|The workspace|Someone in the workspace) /.exec(detail);
+  const sender = /^(?:Workspace (?:agent|member) “([^“”]*)”|A workspace agent|A workspace member|The assigned department|The workspace|Someone in the workspace) /.exec(detail);
   if (sender) {
     const rest = detail.slice(sender[0].length);
     const message = /^(wrote about|asks about|needs approval to continue) “([^“”]*)”\. “/.exec(rest);
@@ -262,7 +277,7 @@ function describeWorkspaceNotice(detail: string, t: typeof translateUi): EventNo
               : t("Workspace message about “{{title}}”", { title }),
           };
         case "asks about":
-          return { kind: "request", tone: "warning", summary: t("Answer needed for “{{title}}”", { title }), detail };
+          return { kind: "request", tone: "warning", summary: t("Answer needed for “{{title}}”", { title }), ...workspaceQuestion(detail, t) };
         case "needs approval to continue":
           return { kind: "request", tone: "warning", summary: t("Approval needed for “{{title}}”", { title }), detail };
       }

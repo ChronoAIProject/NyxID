@@ -6,6 +6,9 @@ use crate::{
 };
 use guild_client::contract::ids::WorkspaceId;
 
+/// How long the link of a confirmed review can still say that it was confirmed.
+const CONFIRMED_DAYS: i64 = 7;
+
 fn deployment(state: &AppState) -> Result<String> {
     let config = state.workspaces.as_ref().ok_or(Error::Refused)?;
     Ok(crate::services::assistant_continuation::canonical_digest(
@@ -78,6 +81,8 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     )
 }
 
+/// Also returns a review that its owner already confirmed. Check `approved_at`
+/// before treating it as open.
 pub(in crate::services::assistant_workspaces) async fn load(
     state: &AppState,
     person: Person,
@@ -96,7 +101,7 @@ pub(in crate::services::assistant_workspaces) async fn load(
         .collection::<Proposal>(COLLECTION_NAME)
         .find_one(doc! {
             "_id":id,"proposal_id":id,"user_id":person.user.to_string(),"phase":"proposal",
-            "generation":1_i64,"approved_at":null,"expires_at":{"$gt":bson::DateTime::now()}
+            "generation":1_i64,"expires_at":{"$gt":bson::DateTime::now()}
         })
         .await?
         .ok_or(Error::Missing)?;
@@ -117,12 +122,17 @@ pub(in crate::services::assistant_workspaces) async fn consume(
     transaction_service::run_db_only(&state.db, &inputs, |tx, &(db, actor, row)| {
         Box::pin(async move {
             store::recheck(tx, db, &row.user_id, actor).await?;
+            let now = bson::DateTime::now();
+            let keep = now.to_chrono() + chrono::Duration::days(CONFIRMED_DAYS);
+            // The digest still covers the original expiry.
             let result = db
                 .collection::<Proposal>(COLLECTION_NAME)
                 .update_one(
                     doc! {"_id":&row.id,"user_id":&row.user_id,"digest":&row.digest,
-                    "approved_at":null,"expires_at":{"$gt":bson::DateTime::now()}},
-                    doc! {"$set":{"approved_at":bson::DateTime::now()}},
+                    "approved_at":null,"expires_at":{"$gt":now}},
+                    doc! {"$set":{"approved_at":now,
+                    "draft_expires_at":bson::DateTime::from_chrono(row.expires_at),
+                    "expires_at":bson::DateTime::from_chrono(keep)}},
                 )
                 .session(&mut *tx)
                 .await?;

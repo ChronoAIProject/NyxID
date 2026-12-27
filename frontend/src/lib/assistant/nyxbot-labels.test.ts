@@ -58,6 +58,8 @@ describe("workspace event notices", () => {
   it.each([
     ["Workspace agent “Mara” wrote about “Prices”. “See [a_b](https://example.test).”", "message", "neutral",
       "Mara wrote about “Prices”", "Mara 发来了关于“Prices”的消息", "Mara 傳來了關於「Prices」的訊息"],
+    ["Workspace member “Mara” wrote about “Prices”. “One left”", "message", "neutral",
+      "Mara wrote about “Prices”", "Mara 发来了关于“Prices”的消息", "Mara 傳來了關於「Prices」的訊息"],
     ["A workspace agent wrote about “Prices”. “One left”", "message", "neutral",
       "Workspace message about “Prices”", "关于“Prices”的工作区消息", "關於「Prices」的工作區訊息"],
     ["Workspace agent “Mara” asks about “Prices”. “Size?” The choices are “S”, “L”.", "request", "warning",
@@ -103,6 +105,18 @@ describe("workspace event notices", () => {
     expect(describeEventNotice(detail)).toEqual({ kind: "task", tone: "success", summary: `“${title}” is done`, detail });
     const message = `Workspace agent “Mara asks about "A".” wrote about “${title}”. “Hi”`;
     expect(describeEventNotice(message)).toMatchObject({ kind: "message", tone: "neutral", detail: message });
+  });
+
+  it.each([
+    ["en", "This is part of “Goal”.", "NyxBot can’t answer for you."],
+    ["zh-CN", "这是“Goal”的一部分。", "NyxBot 无法代你回答。"],
+    ["zh-TW", "這是「Goal」的一部分。", "NyxBot 無法代你回答。"],
+  ])("keeps the linked part and goal literal in %s", async (language, goal, help) => {
+    await appI18n.changeLanguage(language);
+    const path = "/assistant/workspaces?workspace=wsp_00000000000000000000000001&item=wrk_00000000000000000000000001&ask=ask_00000000000000000000000001";
+    const question = "Workspace agent “Coder” asks about “Part”. “Where?”";
+    const notice = describeEventNotice(question + " This is part of “Goal”.\nNyxBot can’t answer for you. Answer here: https://app.test" + path);
+    expect(notice).toMatchObject({ tone: "warning", answerHref: path, detail: question + " " + goal + "\n" + help });
   });
 
   it("keeps a batch of questions together and falls back to plain text for an unknown sentence", () => {

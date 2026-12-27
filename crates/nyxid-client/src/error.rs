@@ -103,6 +103,10 @@ pub enum Refusal {
     /// NyxID issued it to an app or a service account that is not in [`Accepted`](crate::Accepted).
     #[error("issued to another client")]
     Client,
+    /// It is good for certain things only. Either you did not set
+    /// [`Accepted::limited`](crate::Accepted::limited), or NyxID names other things than the token does.
+    #[error("good for certain things only")]
+    Limited,
     /// Its claims about who is calling do not fit together.
     #[error("contradictory caller")]
     Contradiction,

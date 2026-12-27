@@ -23,6 +23,7 @@ pub enum Purpose {
     CheckingNotice,
     CapacityNotice,
     MachineDesktopNotice,
+    WorkspaceQuestion,
     TeamResult,
     TeamAdditionalResult,
     PermissionResult,

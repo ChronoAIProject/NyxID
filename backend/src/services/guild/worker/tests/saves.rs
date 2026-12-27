@@ -171,7 +171,7 @@ async fn workspace_withdrawal_recovers_a_lost_approval_after_restart() {
                     stub.resume_status.store(status, SeqCst);
                     let wake = state.guild.as_ref().unwrap().wake.subscribe();
                     let job = acquire(&state).await;
-                    Box::pin(process(&state, db, job, &Driver::default(), wake)).await;
+                    Box::pin(process(&state, db, job, &Driver::default(), wake, None)).await;
                     jobs(db)
                         .update_one(
                             doc! {"_id":&row.id,"resume_due_at":{"$type":"date"}},
@@ -228,6 +228,8 @@ async fn workspace_child_reads_ancestors_as_runtime_and_still_rejects_cycles() {
                             &state,
                             &thread,
                             requester::create::Request {
+                                reviewer: None,
+                                max_revisions: None,
                                 expected_values: vec![],
                                 workspace: None,
                                 operation: Uuid::new_v4(),

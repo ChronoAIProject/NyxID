@@ -109,6 +109,7 @@ function validReporting(plan: Plan) {
 function validate(plan: Plan) {
   if (!plan.name.trim() || !plan.goal.trim() || plan.agents.some(a => !a.job.trim()))
     return t("Enter a name, goal and a job for each agent.");
+  if (plan.agents.some(a => a.kind === "connected" && !a.id && !a.name?.trim())) return t("Enter an agent name.");
   const handles = plan.agents.filter(a => !a.id && a.kind !== "connected").map(a => a.name?.toLowerCase() ?? "");
   if (handles.some(name => !ASSISTANT_AGENT_NAME.test(name)) || new Set(handles).size !== handles.length)
     return t("Use a unique handle of 1–32 letters, numbers or hyphens. Start with a letter or number.");
@@ -167,7 +168,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
     const next: PlanAgent = {
       ref: replace?.ref ?? crypto.randomUUID(), job: replace?.job ?? "", services: [], skill_ids: [], machine_ids: [],
       ...(existing ? { kind: existing.kind, id: existing.id } :
-        { kind: "new_specialist", name: "" }),
+        { kind: value === "computer" ? "connected" : "new_specialist", name: "" }),
     };
     if (replace) update(next);
     else form.setValue("agents", [...agents, next]);
@@ -177,6 +178,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
     return <>
       {inventory?.agents.filter(a => !agents.some(item => agentKey(item) === agentKey(a)) && (!a.organization || (a.organization.id === plan.organization_id && a.organization.can_publish))).map(a =>
         <option value={agentKey(a)} key={agentKey(a)}>{a.name} · {a.organization ? t("Organization") : kindName(a.kind)}{!a.ready && " · " + t("Cannot take work yet")}</option>)}
+      {inventory?.computer_available && <option value="computer">{t("Agent on your computer")}</option>}
       <option value="new">{t("New specialist")}</option>
     </>;
   }
@@ -243,7 +245,9 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
             <option value="" disabled>{t("Replace agent")}</option>{choices()}
           </NativeSelect>
           {hint(prefix, prefix+".id", prefix+".kind", prefix+".ref")}
-          {agent.kind === "connected" && !agent.id && <p className="type-secondary text-ask">{t("Choose a live personal agent key or ask NyxBot to request one.")}</p>}
+          {agent.kind === "connected" && !agent.id && (inventory?.computer_available ? <Label className="block">{t("Agent name")}
+            <Input className={field} value={agent.name ?? ""} maxLength={32} onChange={e => update({ ...agent, name: e.target.value })} />
+          </Label> : <p className="type-secondary text-ask">{t("Choose a live personal agent key or ask NyxBot to request one.")}</p>)}
           {!agent.id && agent.kind !== "connected" && <Label className="block">{t("Agent handle")}
             <Input className={field} value={agent.name ?? ""} maxLength={32} onChange={e => update({ ...agent, name: e.target.value })} />
           </Label>}
@@ -255,7 +259,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           <Label className="block">{t("Agent job")}<Input className={field} value={agent.job} maxLength={240}
             onChange={e => update({ ...agent, job: e.target.value })} /></Label>
           {hint(prefix+".job")}
-          {card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment department={card.can_choose_department} organization={!!source?.organization} nyxbot={agent.kind === "nyxbot"}
+          {card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment department={agent.kind !== "connected" && card.can_choose_department} organization={!!source?.organization} nyxbot={agent.kind === "nyxbot"}
             value={agent.access ?? (source?.organization ? "workspace" : "owner")} choose={access => update({ ...agent, access })} />}
           {source?.organization?.restricted_chat && <p>{t("Direct chat is restricted. Sharing can let more people give this agent work in this workspace.")}</p>}
           {!external && !source?.organization && <>

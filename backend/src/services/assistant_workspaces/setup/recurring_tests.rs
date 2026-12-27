@@ -18,6 +18,7 @@ struct Service {
     role: &'static str,
     item: Value,
     stopped: bool,
+    left: bool,
     keys: std::collections::HashMap<String, (Value, Value)>,
     hold: Option<(
         tokio::sync::oneshot::Sender<()>,
@@ -51,6 +52,12 @@ impl Service {
                 .unwrap(),
         )
         .unwrap();
+        if r.url.path() == "/v1/people/workspaces" {
+            assert_ne!(claims["delegated"], true);
+            return ok(
+                json!({"can_create_for":[],"workspaces":[{"id":WS,"name":"Team","role":self.role,"state":"archived","entered":true,"owner":{"type":"person","id":subject}}]}),
+            );
+        }
         assert_eq!(claims["sub"], subject);
         let person = claims["sid"].is_string() && claims.get("delegated").is_none();
         if !person {
@@ -58,6 +65,9 @@ impl Service {
             assert_eq!(claims["purpose"], "workspace_recurring");
             assert!(claims.get("sid").is_none());
             assert!(claims.get("name").is_none());
+        }
+        if r.url.path() == "/v1/me" && self.left {
+            return ok(json!({"person_present":person,"subject":subject,"memberships":[]}));
         }
         if r.url.path() == "/v1/me" {
             return ok(
@@ -194,6 +204,7 @@ async fn service(server: &MockServer, person: Person) -> Arc<Mutex<Service>> {
         role: "member",
         item: schedule(),
         stopped: false,
+        left: false,
         keys: Default::default(),
         hold: None,
         writes: 0,
@@ -359,6 +370,20 @@ async fn workspace_recurring_private_link_bound_to_person_workspace_and_single_c
     let server = tests::directory_fixture(&mut f).await;
     let remote = service(&server, p).await;
     tests::flag(&f, flags::WORKSPACE_SETUP_FLAG_KEY, false).await;
+    for include in [false, true] {
+        let listing = Box::pin(propose(
+            &f.state,
+            &f.chat,
+            "workspace_recurring",
+            &json!({"action":"list","include_archived":include}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            listing["workspaces"].as_array().unwrap().len(),
+            usize::from(include)
+        );
+    }
     let name = "workspace_recurring";
     let mut cmd = create();
     cmd["workspace_id"] = json!(WS);
@@ -438,7 +463,50 @@ async fn workspace_recurring_private_link_bound_to_person_workspace_and_single_c
     write(&f.state, p, click.clone(), Uuid::new_v4())
         .await
         .unwrap();
-    assert!(write(&f.state, p, click, Uuid::new_v4()).await.is_err());
+    assert_eq!(
+        write(&f.state, p, click.clone(), Uuid::new_v4()).await,
+        Err(Error::Missing)
+    );
+    // The link now only says that its owner confirmed it, also after the
+    // ten minutes of an open review.
+    let again = page(&f.state, p, WS, Some(id)).await.unwrap();
+    assert!(again["confirmed_at"].is_string());
+    assert_eq!(again.as_object().unwrap().len(), 1);
+    let rows = f
+        .state
+        .db
+        .collection::<Document>(crate::models::workspace_proposal::COLLECTION_NAME);
+    let kept = rows.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+    let expiry = kept.get_datetime("expires_at").unwrap().to_chrono();
+    assert!(expiry > Utc::now() + chrono::Duration::days(6));
+    assert_eq!(
+        page(&f.state, other, WS, Some(id)).await,
+        Err(Error::Missing)
+    );
+    assert_eq!(
+        page(&f.state, p, "wsp_00000000000000000000000001", Some(id)).await,
+        Err(Error::Missing)
+    );
+    remote.lock().unwrap().left = true;
+    assert_eq!(page(&f.state, p, WS, Some(id)).await, Err(Error::Missing));
+    remote.lock().unwrap().left = false;
+    tests::flag(&f, flags::WORKSPACES_FLAG_KEY, false).await;
+    assert!(page(&f.state, p, WS, Some(id)).await.is_err());
+    tests::flag(&f, flags::WORKSPACES_FLAG_KEY, true).await;
+    let past = bson::DateTime::from_chrono(Utc::now() - chrono::Duration::seconds(1));
+    rows.update_one(doc! {"_id":id}, doc! {"$set":{"expires_at":past}})
+        .await
+        .unwrap();
+    assert_eq!(page(&f.state, p, WS, Some(id)).await, Err(Error::Missing));
+    // A review that nobody confirmed in time.
+    let late = propose(&f.state, &f.chat, name, &cmd).await.unwrap();
+    let late = late["review_url"].as_str().unwrap();
+    let late = late.split_once("recurring=").unwrap().1;
+    assert!(page(&f.state, p, WS, Some(late)).await.is_ok());
+    rows.update_one(doc! {"_id":late}, doc! {"$set":{"expires_at":past}})
+        .await
+        .unwrap();
+    assert_eq!(page(&f.state, p, WS, Some(late)).await, Err(Error::Missing));
     assert_eq!(remote.lock().unwrap().writes, 1);
     f.chat.guest = true;
     assert!(propose(&f.state, &f.chat, name, &cmd).await.is_err());

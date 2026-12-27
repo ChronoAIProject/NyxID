@@ -1,4 +1,7 @@
-//! Sign people in with NyxID and check who is calling, for Rust servers and desktop apps.
+//! Sign people in with NyxID and check who is calling, for Rust servers, desktop apps and web pages.
+//!
+//! For `wasm32-unknown-unknown`, turn off default features, enable `browser` and `rust-crypto`,
+//! and supply a [transport](Builder::transport) for your page. Use a [public client](Client::public).
 //!
 //! A server meets NyxID in up to four ways. Use the ones that you need.
 //!
@@ -32,12 +35,15 @@ compile_error!("choose one of the features `aws-lc-rs` and `rust-crypto` to chec
 compile_error!("choose only one of the features `aws-lc-rs` and `rust-crypto`");
 
 mod ask;
+#[cfg(feature = "device-sign-in")]
+pub mod device;
 mod error;
 pub mod events;
 mod headers;
 mod keys;
 mod nyxid;
 mod once;
+mod platform;
 mod rules;
 mod secret;
 mod sign_in;
@@ -53,8 +59,10 @@ pub use once::{InMemory, SeenOnce, StoreUnavailable};
 pub use rules::{Agent, AgentKey, Caller, Holder};
 pub use secret::Secret;
 pub use sign_in::{
-    Callback, Expected, IdToken, Person, SignIn, SignInMemory, SignInRequest, SignedIn, Tokens,
-    verify_id_token,
+    Callback, Expected, IdToken, Person, Prompt, SignIn, SignInMemory, SignInRequest, SignedIn,
+    Tokens, verify_id_token,
 };
 pub use tokens::{Accepted, AccessToken, Assertion, Identity};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub use transport::on_page;
 pub use transport::{ResponseFuture, Transport};

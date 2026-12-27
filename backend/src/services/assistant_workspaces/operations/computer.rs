@@ -131,21 +131,18 @@ impl Registration {
                 .contains(|c: char| c.is_control() || matches!(c, '/' | '\\'))
     }
 
-    fn settings(&self, state: &AppState, ws: &WorkspaceId) -> Result<Value> {
-        let client = setup::runner_client(state)?;
-        let config = state.guild.as_ref().ok_or(Error::Refused)?;
+    fn settings(&self, ws: &WorkspaceId, header: &str) -> Result<Value> {
         let agent = &self.agent;
         let file = |program: &str, access: &str| {
             // Runner registration replaces the description and assignment
             // audience. Omitting offered_by resets it to owner on startup.
-            toml::to_string(&json!({
-                "url":config.url.as_str(), "folder":"state", "runtime":agent.runtime_id,
-                "nyxid":{"issuer":issuer(state, client),"client":client},
+            let section = toml::to_string(&json!({
                 "agents":[{"id":self.external_id,"name":agent.name,"description":agent.description,
                     "offered_by":agent.access,"workspace":ws,"program":program,"access":access,
                     "repository":"/path/to/your/repository"}]
             }))
-            .map_err(|_| Error::Unavailable)
+            .map_err(|_| Error::Unavailable)?;
+            Ok::<_, Error>(format!("{header}{section}"))
         };
         Ok(
             json!({"id":agent.id,"name":agent.name,"last_seen_at":agent.last_seen_at,
@@ -153,6 +150,45 @@ impl Registration {
             "codex":{"read":file("codex","read")?,"edit":file("codex","edit")?}}),
         )
     }
+}
+
+fn header(state: &AppState, runtime: &RuntimeId) -> Result<String> {
+    let client = setup::runner_client(state)?;
+    let config = state.guild.as_ref().ok_or(Error::Refused)?;
+    toml::to_string(&json!({
+        "url":config.url.as_str(),"folder":"state","runtime":runtime,
+        "nyxid":{"issuer":issuer(state,client),"client":client}
+    }))
+    .map_err(|_| Error::Unavailable)
+}
+
+async fn together(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    proposal: &str,
+) -> Result<Value> {
+    let (runtime, ids) = setup::computer::completed(state, person, ws, proposal).await?;
+    let runtime = RuntimeId::try_from(runtime).map_err(|_| Error::Changed)?;
+    let (me, _) = context(state, person, ws).await?;
+    verify_runtime(state, person, &runtime).await?;
+    let rows = person_pages(state, person, "listAgents", Some(ws)).await?;
+    let mut agents = vec![];
+    for (id, external) in ids {
+        let current = rows.iter().find(|v| v["id"] == id).ok_or(Error::Changed)?;
+        let r: Registration =
+            serde_json::from_value(current.clone()).map_err(|_| Error::Changed)?;
+        if !r.owned(&me.member_id)
+            || r.agent.runtime_id != runtime
+            || r.external_id != external
+            || !r.key_ids.is_empty()
+        {
+            return Err(Error::Changed);
+        }
+        agents.push(r.settings(ws, "")?);
+    }
+    SetupActor::Human(person).check(state, true).await?;
+    Ok(json!({"header":header(state,&runtime)?,"agents":agents}))
 }
 
 async fn verify_runtime(state: &AppState, person: Person, id: &RuntimeId) -> Result<()> {
@@ -170,6 +206,7 @@ async fn verify_runtime(state: &AppState, person: Person, id: &RuntimeId) -> Res
 pub(super) async fn read(state: &AppState, person: Person, query: Read) -> Result<Value> {
     let Read {
         view: View::Computer,
+        ask: None,
         workspace,
         agent,
         proposal,
@@ -190,6 +227,9 @@ pub(super) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     let actor = SetupActor::Human(person);
     actor.check(state, false).await?;
     let response = match (workspace, agent, proposal) {
+        (Some(ws), None, Some(proposal)) => {
+            Box::pin(together(state, person, &ws, &proposal)).await?
+        }
         (Some(ws), Some(id), None) => {
             let (me, _) = context(state, person, &ws).await?;
             let mut request = call(state, "getAgent", Some(&ws), Some(Resource::Agent(&id)))?;
@@ -213,7 +253,7 @@ pub(super) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             if heca {
                 json!({"id":row.agent.id,"heca":true})
             } else {
-                row.settings(state, &ws)?
+                row.settings(&ws, &header(state, &row.agent.runtime_id)?)?
             }
         }
         (Some(ws), None, None) => {

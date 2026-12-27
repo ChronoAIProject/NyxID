@@ -7,6 +7,7 @@ pub(super) const RECEIPT_TTL: chrono::TimeDelta = chrono::TimeDelta::days(90);
 pub(super) const DIRECTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub(super) const ELIGIBILITY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 pub(super) const ELIGIBILITY_BATCH: i64 = 100;
+pub(super) const RUNTIME_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(120);
 pub(super) const TOKEN_MARGIN_SECONDS: i64 = 60;
 pub(super) const SYNC_SWEEP: std::time::Duration = std::time::Duration::from_secs(15);
 pub(super) const SYNC_LEASE: chrono::TimeDelta = chrono::TimeDelta::seconds(60);

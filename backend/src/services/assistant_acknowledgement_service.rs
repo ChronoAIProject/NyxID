@@ -2250,7 +2250,7 @@ pub(crate) async fn bound_thread_for_key(
         return Ok(None);
     };
     let conversation_id = row.get_str("conversation_id").map_err(|_| not_found())?;
-    let (conversation, agent) = if row.get_bool("collaboration").unwrap_or(false) {
+    let delegated = if row.get_bool("collaboration").unwrap_or(false) {
         let conversation = db
             .collection::<AssistantConversation>(CONVERSATIONS)
             .find_one(doc! {"_id":conversation_id,"user_id":user,"credential_api_key_id":key})
@@ -2260,7 +2260,7 @@ pub(crate) async fn bound_thread_for_key(
             super::collaboration_group_service::runtime::agent_for_thread(db, &conversation),
         )
         .await?;
-        (conversation, agent)
+        Some((conversation, agent))
     } else if let Some(access) = access {
         // Authentication already resolved live membership. Retain the private
         // thread/owner/agent fences while reusing that request's snapshot.
@@ -2272,16 +2272,23 @@ pub(crate) async fn bound_thread_for_key(
                 conversation.agent_id.as_deref().ok_or_else(not_found)?,
             )
             .await?;
+        Some((conversation, agent))
+    } else {
+        None
+    };
+    let (conversation, agent) = if let Some((conversation, agent)) = delegated {
+        if super::guild::requires_authority(&conversation) {
+            Box::pin(super::guild::worker::check_turn(db, &conversation)).await?;
+        }
         (conversation, agent)
     } else {
-        let conversation = super::assistant_nyxagent::get(db, user, conversation_id).await?;
-        let agent =
-            super::assistant_team_service::agent_for_conversation(db, &conversation).await?;
-        (conversation, agent)
+        Box::pin(super::assistant_nyxagent::thread_and_agent_for_key(
+            db,
+            user,
+            conversation_id,
+        ))
+        .await?
     };
-    if super::guild::requires_authority(&conversation) {
-        Box::pin(super::guild::worker::check_turn(db, &conversation)).await?;
-    }
     if agent.destroyed_at.is_some() {
         return Err(not_found());
     }

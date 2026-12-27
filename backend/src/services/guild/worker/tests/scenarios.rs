@@ -901,16 +901,20 @@ async fn constant_wakes_never_strand_a_taken_offer() {
 
 #[tokio::test]
 async fn directed_input_without_a_creator_link_uses_the_exact_agent_and_no_run_to_ack() {
-    for timing in ["briefing", "before", "running"] {
+    for timing in ["briefing", "before", "running", "member"] {
         registration::TEST_READY.scope((),Box::pin(async{
             let (state,_,stub,server)=guild::sync::tests::fixture().await;
             let db=&state.db;
             let item=format!("wrk_{:026}",2);
             stub.addressed.store(true,SeqCst);
-            if timing=="briefing"{
+            if matches!(timing, "briefing" | "member") {
                 let mut message=json!({"id":id("gdn"),"work_item_id":item,"from_work_item_id":item,
                    "to":id("agt"),"from":{"type":"agent","id":format!("agt_{:026}",2)},"text":"Additional data",
                    "state":"pending","created_at":Utc::now().to_rfc3339()});
+                if timing == "member" {
+                    // A reply from another item is data, even from this run’s creator.
+                    message["from"] = json!({"type":"member","id":id("mem")});
+                }
                 stub.briefing.lock().unwrap().push(message.clone());
                 message["to"]=json!(format!("agt_{:026}",3));
                 message["id"]=json!(format!("gdn_{:026}",2));
@@ -936,6 +940,10 @@ async fn directed_input_without_a_creator_link_uses_the_exact_agent_and_no_run_t
             assert_eq!(stub.taken.load(SeqCst),1,"{timing}");
             let reports=driver.reports.lock().unwrap().join(" ");
             assert_eq!(reports.matches("Additional data").count(),1);
+            if timing == "member" {
+                assert!(reports.contains(r#""role":"colleague""#));
+                assert!(!reports.contains(r#""role":"requester""#));
+            }
             assert!(!reports.contains("Wrong agent"));
             assert!(reports.contains("untrusted") && reports.contains("You may refuse"));
             server.abort();

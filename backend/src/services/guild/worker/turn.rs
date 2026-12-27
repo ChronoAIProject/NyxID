@@ -65,6 +65,19 @@ pub(crate) async fn admit(
             .session(&mut *tx)
             .await?
             .ok_or_else(invalid)?;
+        store::admit_synthesis(db, tx, &prior).await?;
+        update.insert("$unset", doc! {"synthesis_wait":1});
+        if claim.children.iter().any(requester::Batch::carried) {
+            update
+                .get_document_mut("$set")
+                .map_err(|_| invalid())?
+                .insert("has_children", true);
+            // Older workers also look up links by child_turns after a handoff.
+            update.insert(
+                "$addToSet",
+                doc! {"child_turns":prior.turn_id.as_deref().ok_or_else(invalid)?},
+            );
+        }
         let delivered = requester::consume(db, tx, &prior, &claim.children).await?;
         let receipts = bson::to_bson(&delivered).map_err(|_| invalid())?;
         update

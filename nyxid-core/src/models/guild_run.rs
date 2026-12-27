@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 pub const COLLECTION_NAME: &str = "guild_runs";
 
 #[derive(Serialize, Deserialize, Clone)]
+pub struct SynthesisWait {
+    pub epoch: i64,
+    pub since: DateTime,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Run {
     #[serde(rename = "_id")]
     pub id: String,
@@ -88,6 +94,9 @@ pub struct Run {
     pub previous_turns: Vec<String>,
     #[serde(default)]
     pub has_children: bool,
+    /// Queue hint only. A live lease and the owner transaction decide admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesis_wait: Option<SynthesisWait>,
     /// The reply format is determined by the claim, never inferred from prose.
     #[serde(default, skip_serializing_if = "is_false")]
     pub expects_values: bool,

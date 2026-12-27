@@ -98,7 +98,7 @@ fn version(
         agent.org_maintain_revision,
         organization::grant_digest(agent)?,
     ))
-    .map_err(|_| changed())?;
+    .map_err(|_| permissions_changed())?;
     Ok(crate::services::guild::routing::digest(&rendered))
 }
 
@@ -186,15 +186,11 @@ pub(super) async fn verify(
         return Err(absent());
     }
     let ws = WorkspaceId::try_from(workspace.to_owned()).map_err(|_| absent())?;
-    tokio::time::timeout(limits::DIRECTORY_TIMEOUT, async {
-        Directory::connect(state)
-            .await?
-            .participant(&ws, actor)
-            .await
+    let ws = &ws;
+    verify_read(state, |directory| async move {
+        directory.participant(ws, actor).await
     })
-    .await
-    .unwrap_or(Err(Unavailable))
-    .map_err(|_| changed())?
+    .await?
     .ok_or_else(absent)?;
     Ok(())
 }
@@ -235,7 +231,7 @@ impl Approval {
         if let Some(p) = &publication
             && p.version != version(agent, &public_skills, route.as_ref())?
         {
-            return Err(changed());
+            return Err(permissions_changed());
         }
         Ok(Self {
             owner: agent.user_id.clone(),
@@ -271,27 +267,29 @@ impl Approval {
         let Some(target) = &change.target else {
             return Ok(None);
         };
-        let p = self.publication.as_ref().ok_or_else(changed)?;
+        let p = self.publication.as_ref().ok_or_else(permissions_changed)?;
         if p.version != version(&agent, &self.public_skills, self.route.as_ref())?
             || self.route != Box::pin(organization::model::resolve(db, &agent)).await?
             || !organization::enabled(db, &self.owner, &target.runtime_id).await?
             || !actor_enabled(db, actor).await?
         {
-            return Err(changed());
+            return Err(permissions_changed());
         }
         let digest = organization::grant_digest(&agent)?;
         let publication_id = if p.confirm_publication {
             if !rights.can_govern || (agent.org_user_ids.is_some() && !p.confirm_restricted_chat) {
-                return Err(changed());
+                return Err(permissions_changed());
             }
             Uuid::new_v4().to_string()
         } else {
-            let old = previous.filter(|s| s.desired).ok_or_else(changed)?;
+            let old = previous
+                .filter(|s| s.desired)
+                .ok_or_else(permissions_changed)?;
             let consent = old
                 .organization
                 .as_ref()
                 .filter(|c| !c.requires_confirmation && c.grant_digest.as_ref() == Some(&digest))
-                .ok_or_else(changed)?;
+                .ok_or_else(permissions_changed)?;
             if old.status == Status::Blocked
                 || change.reconnect.is_some()
                 || !organization::model::matches_choice(
@@ -314,7 +312,10 @@ impl Approval {
             {
                 organization::model::audit_change(db, tx, old, prior, next).await?;
             }
-            consent.publication_id.clone().ok_or_else(changed)?
+            consent
+                .publication_id
+                .clone()
+                .ok_or_else(permissions_changed)?
         };
         Ok(Some(OrganizationConsent {
             model_route: self.route.clone(),

@@ -165,6 +165,7 @@ enum View {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
+    ask: Option<AskId>,
     proposal: Option<String>,
     view: View,
     may_start_for: Option<StartFor>,
@@ -550,13 +551,8 @@ struct Item {
     resume_run: Option<RunId>,
     holds: Vec<Hold>,
     blocked_by: Vec<WorkItemId>,
-    #[serde(
-        default,
-        rename(deserialize = "review"),
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "unknown_review"
-    )]
-    unknown_review: Option<bool>,
+    #[serde(flatten)]
+    review: ItemReview,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     expected_values: Vec<guild_client::contract::values::ExpectedValue>,
     acceptance_criteria: Vec<String>,
@@ -564,15 +560,32 @@ struct Item {
     failure: Option<Failure>,
 }
 
-fn unknown_review<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<bool>, D::Error> {
-    use guild_client::contract::work::ReviewPolicy;
-    Ok(matches!(
-        ReviewPolicy::deserialize(deserializer)?,
-        ReviewPolicy::Unknown
-    )
-    .then_some(true))
+#[derive(Deserialize)]
+struct ItemReview {
+    #[serde(default)]
+    review: guild_client::contract::work::ReviewPolicy,
+    #[serde(default)]
+    revisions_requested: u32,
+}
+
+impl Serialize for ItemReview {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use guild_client::contract::work::ReviewPolicy;
+        match &self.review {
+            ReviewPolicy::None => json!({}),
+            ReviewPolicy::Unknown => json!({"unknown_review":true}),
+            ReviewPolicy::Leader => {
+                json!({"leader_review":true,"revisions_requested":self.revisions_requested})
+            }
+            ReviewPolicy::Reviewer { reviewer } => {
+                json!({"reviewer":reviewer,"revisions_requested":self.revisions_requested})
+            }
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -946,16 +959,31 @@ pub(super) async fn setup_status(
     .map_err(|_| Error::Unavailable)?
 }
 
+async fn directory_token(state: &AppState) -> Result<header::HeaderValue> {
+    use crate::services::service_account_service;
+    let account = state.guild.as_ref().ok_or(Error::Refused)?;
+    let credential = service_account_service::authenticate_client_credentials(
+        &state.db,
+        &state.config,
+        &state.jwt_keys,
+        &account.service_account_id,
+        account.service_account_secret.expose(),
+        None,
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?;
+    Ok(super::secret_header(zeroize::Zeroizing::new(
+        credential.access_token,
+    ))?)
+}
+
 async fn directory_for(
     state: &AppState,
     person: DirectoryCaller<'_>,
     include_personal: bool,
     target: Option<WorkspaceId>,
 ) -> Result<Value> {
-    use crate::services::{
-        organization_directory::{self, Audience},
-        service_account_service,
-    };
+    use crate::services::organization_directory::{self, Audience};
     use std::collections::{HashMap, HashSet};
 
     person.check(state).await?;
@@ -977,17 +1005,7 @@ async fn directory_for(
     if ids.is_empty() && !include_personal {
         return Ok(json!({"can_create_for":[]}));
     }
-    let credential = service_account_service::authenticate_client_credentials(
-        &state.db,
-        &state.config,
-        &state.jwt_keys,
-        &account.service_account_id,
-        account.service_account_secret.expose(),
-        None,
-    )
-    .await
-    .map_err(|_| Error::Unavailable)?;
-    let bearer = super::secret_header(zeroize::Zeroizing::new(credential.access_token))?;
+    let bearer = directory_token(state).await?;
     let mut workspaces = vec![];
     let mut seen = HashSet::new();
     let mut allowed = HashSet::new();
@@ -1108,6 +1126,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     {
         return Err(Error::Invalid);
     }
+    if query.ask.is_some() && !matches!(query.view, View::Questions) {
+        return Err(Error::Invalid);
+    }
     if matches!(query.view, View::Computer) {
         return Box::pin(computer::read(state, person, query)).await;
     }
@@ -1121,6 +1142,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Box::pin(activity::read(state, person, query)).await;
     }
     let Read {
+        ask,
         proposal,
         view,
         may_start_for,
@@ -1138,6 +1160,32 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     else {
         return Err(Error::Invalid);
     };
+    // A chat link can point past the first page. Read just that ask as
+    // the signed-in person and verify its item before showing an answer field.
+    if let Some(id) = ask {
+        if cursor.is_some() || item.is_none() {
+            return Err(Error::Invalid);
+        }
+        let bytes = call(
+            state,
+            "getAsk",
+            workspace.as_ref(),
+            Some(Resource::Ask(&id)),
+        )?
+        .send(state, person)
+        .await?;
+        #[derive(Deserialize)]
+        struct OnItem {
+            work_item_id: WorkItemId,
+            #[serde(flatten)]
+            question: Question,
+        }
+        let result: OnItem = parse(&bytes)?;
+        if Some(result.work_item_id) != item || result.question.id != id {
+            return Err(Error::Unavailable);
+        }
+        return Ok(json!({"items":[result.question]}));
+    }
     let name = match view {
         View::Recurring => {
             if item.is_some() {
@@ -1213,7 +1261,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             request.request = request.request.query(&[("state", AskState::Open)]);
         }
         // The first page must have the new work, however much is finished.
-        if matches!(view, View::Work) {
+        if matches!(view, View::Work | View::Questions) {
             request.request = request.request.query(&[("order", EventOrder::Newest)]);
         }
         if let Some(cursor) = cursor.as_ref() {
@@ -1865,6 +1913,13 @@ mod contract_tests {
     fn unknown_review_policy_is_visible_without_copying_the_reviewer() {
         let mut w = json!({"id":format!("wrk_{:026}",1),"key":"P-1","title":"Title","goal":"Goal","status":"working",
           "originator":format!("mem_{:026}",1),"holds":[],"blocked_by":[],"acceptance_criteria":[]});
+        let reviewer = json!({"type":"agent","id":format!("agt_{:026}",2)});
+        w["review"] = json!({"type":"reviewer","reviewer":reviewer,"private":"hidden"});
+        w["revisions_requested"] = json!(2);
+        let view = json!(serde_json::from_value::<Item>(w.clone()).unwrap());
+        assert_eq!(view["reviewer"], reviewer);
+        assert_eq!(view["revisions_requested"], 2);
+        assert!(!view.to_string().contains("hidden"));
         w["review"] = json!({"type":"future","reviewer":"private"});
         let item: Item = serde_json::from_value(w).unwrap();
         let view = json!(item);

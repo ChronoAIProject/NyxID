@@ -173,6 +173,9 @@ fn message(row: &Run, g: &Guidance, sender: Option<String>) -> Value {
                 .is_some_and(|held| row.parent_hash.as_ref() == Some(&digest(held.as_str())))
     });
     let (role, instruction) = match (&g.from, gave) {
+        // A reply from a person holding another item is data, even if
+        // that person also happens to have created the receiving item.
+        (Actor::Member(_), _) if addressee(g).is_some() => ("colleague", COLLEAGUE),
         (Actor::Member(_), true) => ("requester", REQUESTER),
         (_, true) if sender.is_none() => ("requester", REQUESTER),
         (_, true) => ("giver", GIVER),
@@ -480,6 +483,61 @@ async fn events(db: &Database, row: &Run) -> AppResult<Vec<Receipt>> {
     Ok(cursor.try_collect().await?)
 }
 
+pub(in crate::services::guild) struct Correction {
+    pub event: String,
+    pub guidance: String,
+    pub note: String,
+}
+
+// A signed push prompts one live sender check. Directed messages and
+// colleagues' guidance still wait for the normal response boundary.
+pub(super) async fn correction(
+    db: &Database,
+    row: &Run,
+    session: &remote::Session,
+    ignored: &mut Vec<String>,
+) -> AppResult<Option<Correction>> {
+    use futures::TryStreamExt;
+    let pending: Vec<Receipt> = db
+        .collection(guild_event::COLLECTION_NAME)
+        .find(doc! {
+            "runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,
+            "event_type":"guidance.sent","route.item":&row.item,"route.run":&row.run_id,
+            "route.requester":false,"sequence":{"$gt":row.sequence},
+            "event_id":{"$nin":row.inputs.iter().chain(ignored.iter()).collect::<Vec<_>>()},
+            "route.guidance":{"$type":"string","$nin":&row.delivered}
+        })
+        .sort(doc! {"sequence":1})
+        .limit(limits::MAX_PENDING as i64)
+        .await?
+        .try_collect()
+        .await?;
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let messages = messages_for(db, row, session, GuidanceState::Pending).await?;
+    for event in pending {
+        let id = event.route.and_then(|r| r.guidance).ok_or_else(invalid)?;
+        if let Some(g) = messages
+            .iter()
+            .find(|g| g.id.as_str() == id && matches!(g.from, Actor::Member(_)))
+        {
+            let value = message(row, g, Some(name(session, &g.from).await));
+            if value["role"] == "requester" {
+                return Ok(Some(Correction {
+                    event: event.identity.event_id,
+                    guidance: id,
+                    note: format!("{}{}\n{value}\n", lead(std::iter::once(&value)), BOUNDARY),
+                }));
+            }
+        }
+        if ignored.len() < limits::MAX_PENDING {
+            ignored.push(event.identity.event_id);
+        }
+    }
+    Ok(None)
+}
+
 fn update(event: &Receipt) -> Value {
     let route = event.route.as_ref().unwrap();
     json!({"source":"workspace","event":event.identity.event_type,"revision":route.revision,"status":route.status, "assignee_changed":route.assignee_changed})
@@ -546,7 +604,7 @@ pub(super) async fn start(
             let Party::Agent(to) = party else { continue };
             if !live
                 || to.as_str() != row.remote_id
-                || !matches!(&g.from, Actor::Agent(_))
+                || !matches!(&g.from, Actor::Agent(_) | Actor::Member(_))
                 || g.from_work_item_id.as_ref() != Some(&g.work_item_id)
             {
                 continue;

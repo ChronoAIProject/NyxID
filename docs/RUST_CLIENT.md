@@ -1,7 +1,8 @@
 # Rust client for NyxID
 
-`crates/nyxid-client` lets Rust servers and desktop apps sign people in with NyxID and check who is
-calling. NyxID's own backend does not use it.
+`nyxid-client` 0.5.0 lets Rust apps sign people in with NyxID on a server, on a device or
+[in a web page](#in-a-web-page). Servers can also check who is calling.
+NyxID's own backend does not use it.
 
 The [API documentation](../crates/nyxid-client/src/lib.rs) describes each function, and
 [`examples/server.rs`](../crates/nyxid-client/examples/server.rs) is a small server that uses most of
@@ -17,8 +18,8 @@ nyxid-client = { git = "https://github.com/ChronoAIProject/NyxID", rev = "<full 
 Pin a full commit of the branch
 [`nyxid-client`](https://github.com/ChronoAIProject/NyxID/commits/nyxid-client). It holds only this
 library, so Cargo downloads a few hundred kilobytes and not all of NyxID. A commit of any other branch
-works too. The library has no release tags, and it is not on crates.io. It needs Rust 1.93 and a Tokio
-runtime, and it depends on no web framework.
+works too. The library has no release tags, and it is not on crates.io. It needs Rust 1.93.
+Native apps need a Tokio runtime. No web framework is required.
 
 ```rust,ignore
 let nyxid = NyxId::builder("https://nyx-api.example.com")
@@ -33,7 +34,7 @@ Make one `NyxId` when the server starts and share it. [`check_client`](#what-nyx
 secret before the first person comes. After any other error of it, start anyway, because an outage ends by
 itself.
 
-NyxID sees `my-app/1.0 nyxid-client/0.3.0` as the user agent, so whoever runs it knows which product asks.
+NyxID sees `my-app/1.0 nyxid-client/0.5.0` as the user agent, so whoever runs it knows which product asks.
 Give a name and a version there and nothing else, above all nothing about a person or a computer.
 
 One feature chooses the library that checks signatures: `aws-lc-rs`, the default, or `rust-crypto`.
@@ -128,6 +129,105 @@ With a nonce, the token must have the same one. With an access token, `at_hash` 
 has that. Leave out neither unless you do not have it. Reload the keys on `Refusal::UnknownKey`.
 A bad signature gives `Refusal::Signature`.
 
+## In a web page
+
+For `wasm32-unknown-unknown`, set `default-features = false` and
+`features = ["browser", "rust-crypto"]`. Use `Client::public`. A page cannot keep a client secret.
+The page needs no Tokio runtime. On native targets the `browser` feature has no effect.
+`NyxId` stays `Send + Sync + Clone` and its futures stay `Send` on both targets.
+
+Supply a transport through `Builder::transport`. Here `fetch_once` is your app's async Fetch adapter.
+It returns `Result<http::Response<Vec<u8>>, NoAnswer>` and can hold JavaScript values across
+an await. `on_page` runs it locally and returns a `Send` future.
+
+```rust,ignore
+use http::Request;
+use nyxid_client::{ResponseFuture, Transport, on_page};
+
+struct Page;
+
+impl Transport for Page {
+    fn send(&self, request: Request<Vec<u8>>, limit: usize) -> ResponseFuture<'_> {
+        on_page(fetch_once(request, limit))
+    }
+}
+```
+
+Send once with credentials omitted and redirects set to `error`. Respect the [body limit](#in-a-desktop-app).
+Keep an `AbortController` guard in `fetch_once`. When the caller drops the returned future,
+the page drops the work and the guard must abort Fetch. The library leaves `User-Agent` to the
+browser, even with `product`. Use only `content-type`, `authorization`, `accept` and `dpop`.
+
+The library stores no tokens and takes no lock across tabs. Use one lock per session across all
+tabs, for example with Web Locks. Hold it while you read the latest token, refresh and save the
+replacement. If a page closes during refresh, NyxID can return the replacement for only
+[120 seconds after the first exchange](#sign-ins-and-new-tokens). After that, sign in again.
+
+All checks remain available. Check incoming access tokens, assertions and identity events on
+your server. Use `SeenOnce` there to stop replays.
+
+## Sign in with a short code or QR code
+
+Enable `device-sign-in` on native or web builds. In a page, also use the
+[browser setup](#in-a-web-page). The `/api/v1/auth` routes, including preview and approval,
+allow cross-origin requests only from configured origins (the frontend, its aliases and
+`CORS_ALLOWED_ORIGINS`). Omit cookies. The page receives the same token result as a terminal.
+
+```rust,ignore
+use nyxid_client::device::{Grant, Requester};
+
+let request = nyxid.request_device(&Requester::default()).await?;
+show_separately(request.verification_uri(), request.user_code().expose());
+match request.wait().await? {
+    Grant::Account(session) => save_account(session).await?,
+    Grant::AgentKey(key) => save_agent_credential(key).await?,
+}
+```
+
+For a terminal, show the bare link and the human code separately. For a browser-owned QR,
+encode `request.qr_payload().expose()` locally. Check the expected NyxID frontend origin
+before presenting a link. Read `request.remaining()` before starting the wait. Hide the code
+and QR when that time runs out or the wait ends. Keep codes, QR payloads, tokens and
+credentials out of logs and history.
+The private poll secret stays in the request. It goes only in the poll body.
+
+The person chooses account access or a restricted Agent Key in NyxID. The exchange uses v2
+only. If only restricted access is acceptable, start with `request_agent_key`. Its wait
+can return only an `AgentCredential`. Waiting observes the server interval, adds five seconds
+on each slowdown and continues through outages. Drop the wait to cancel it. Approval starts
+a separate 60-second delivery window, so collection can outlast the code. No new poll
+starts once that extra minute has passed. Pass through `Retry-After` on rate limits
+when the transport can read it.
+
+For a one-time code made in NyxID, call `redeem_login_code(&code, &requester)` once.
+It returns the same two choices. After a lost answer, get a new code. Only
+`DeviceError::never_sent()` guarantees the code did not go out.
+
+Use `agent_key_self(&credential)` to read a child credential's metadata and
+`end_agent_key(&credential)` to revoke just that child. It has no refresh token.
+
+For an account, call `refresh_account(&session.refresh)` and save the replacement pair
+before doing anything else. Serialize refreshes across replicas and tabs. Only
+`DeviceError::Refused(_)` from refresh ends the sign-in. Keep the session on an outage.
+NyxID can return the active replacement for 120 seconds after rotation, up to five
+replacements ahead, while the session is live. Retry promptly. After that window an old
+token can revoke the session. Sign in again instead. To sign out, end the local session
+and call `logout_account(&session.access)` with its access token.
+
+### Review a device
+
+Preview is public. Call `preview(&access, &code)` with the person's access token and
+show the requester alongside the code. Treat reported device details as untrusted.
+Check `supports_grant_choice` for the choices NyxID offers. Both
+eight-character and older marked codes can identify v2 requests. Scanning, opening a link
+and previewing never approve a sign-in.
+
+Only after the person compares the code and explicitly chooses full account access,
+call `approve(&access, &compared_code)`. Use `deny(&access, &code)` to decline. Approval
+and denial require a first-party human sign-in. On `DeviceError::OpenNyxId`, open NyxID's
+approval page for the person. Use that page for restricted grants too. Never substitute
+full access. See the [device login protocol](DEVICE_LOGIN_PROTOCOL.md).
+
 ## What NyxID needs
 
 | To use | Set in NyxID |
@@ -182,6 +282,10 @@ let nyxid = NyxId::builder("https://old-api.example.com")
   [What an error means](#what-an-error-means) has the list.
 - **Save new tokens before you check them.** The old refresh token is used up by then.
   [Sign-ins and new tokens](#sign-ins-and-new-tokens) has the order.
+- **Know what a token is good for.** NyxID can sign a token that is good for certain things only and names
+  them in `authorization_details`. `access_token` refuses it with `Refusal::Limited`. If your server
+  understands such tokens, set `Accepted::limited`, compare `AccessToken::details` with each request, and
+  refuse every entry and field that you do not know. `confirm` checks that NyxID still names the same ones.
 - **Use an identity token once.** `identity` returns an `Assertion`. Choose `once` with a store that all
   replicas share. `InMemory` is for a server with one replica. For a request that only reads, choose
   `repeatable`: NyxID sends the same token again when it repeats such a request through another node.
@@ -224,6 +328,11 @@ Of the HTTP statuses, 408, 425, 429 and all from 500 up are always an outage. On
 `invalid_grant` can decline a sign-in or new tokens.
 
 ## Sign-ins and new tokens
+
+To ask NyxID for a fresh login and consent, use
+`SignInRequest::new(redirect_uri).prompt(Prompt::LoginConsent)`. Use `Prompt::Login` or
+`Prompt::Consent` for just one. `Prompt::None` asks for a silent sign-in. Omit the call to
+leave `prompt` out of the address.
 
 A code and a refresh token count once. The library never sends one twice, and new tokens reach you before
 anything else can fail:
@@ -277,7 +386,8 @@ ends at `exp`, with no extra time.
 By default a question takes at most 5 seconds. Up to 32 questions about agent keys run at once,
 32 about sign-ins and 32 about everything else. Public key requests run one at a time. The library
 rejects redirects and answers over 1 MiB with any transport. The built-in transport follows no
-redirect and uses no proxy from the environment. The library never retries a request.
+redirect and uses no proxy from the environment. Only a pending device sign-in polls again.
+The library never repeats an exchange, decision or logout.
 
 A question may wait for room for 2 of these seconds. After that it ends as `Error::Busy`. If that comes
 often, your server asks more than NyxID can answer in time. Keep answers for a moment, or limit how many
@@ -312,6 +422,17 @@ person.name = Some("A Person".into());
 Use these only in tests, because nothing checks what you give them. Only `AgentKey::new` is also for a
 server that remembers a key. `AccessToken` has no `new`, so whoever has one knows that the library has
 checked it.
+
+## From 0.4 to 0.5
+
+No changes are required. Enable `device-sign-in` to use
+[short codes and QR codes](#sign-in-with-a-short-code-or-qr-code).
+
+## From 0.3 to 0.4
+
+Native apps need no changes. A pending sign-in works in either version. In a web page,
+[enable the browser features](#in-a-web-page) and supply your transport. You can remove
+the separate `getrandom/wasm_js` setting for this library.
 
 ## From 0.2 to 0.3
 

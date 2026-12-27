@@ -8,7 +8,9 @@ pub(super) struct Directory {
     pub(super) organization: Option<String>,
     wrong_subject: bool,
     cut: bool,
+    archived: bool,
     many: bool,
+    crowded: bool,
     left: bool,
     leave_on_read: bool,
     failed: bool,
@@ -23,6 +25,19 @@ impl Directory {
     fn answer(&mut self, r: &Request, owner: &str) -> ResponseTemplate {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         self.calls += 1;
+        if r.url.path() == "/v1/people/workspaces" {
+            assert_eq!(r.method, "POST");
+            assert_eq!(r.body_json::<Value>().unwrap()["subject"], owner);
+            let mut places = vec![
+                json!({"id":id("wsp"),"name":"Test","role":"member","entered":true,
+                "state":if self.archived{"archived"}else{"active"},"owner":{"type":"person","id":owner}}),
+            ];
+            if self.many {
+                places.extend((2..=27).map(|i|json!({"id":format!("wsp_{i:026}"),"name":format!("Place {i}"),"role":"viewer","state":"active","entered":true,"owner":{"type":"person","id":owner}})));
+            }
+            return ResponseTemplate::new(200)
+                .set_body_json(json!({"can_create_for":[],"workspaces":places}));
+        }
         assert_eq!(r.method, "GET");
         assert!(!r.headers.contains_key("acting-as"));
         let token = r.headers["authorization"]
@@ -95,6 +110,23 @@ impl Directory {
             "/team" => ok(
                 json!({"coordinator":other(),"agents":[agent],"departments":[],"partial":false,"as_of":"0000000000000000001"}),
             ),
+            "/asks"
+                if self.crowded
+                    && !r
+                        .url
+                        .query_pairs()
+                        .any(|(k, v)| k == "to_id" && v == id("mem")) =>
+            {
+                ok(json!({"items":[],"next_cursor":"more"}))
+            }
+            "/asks" if self.crowded => {
+                let mut items:Vec<_> = (2..=12).map(|n|json!({"id":format!("ask_{n:026}"),"revision":1,
+                    "state":"open","work_item_id":id("wrk"),"from":party(),"to":{"type":"member","id":id("mem")},
+                    "body":{"kind":"routing"},"created_at":now})).collect();
+                items.push(json!({"id":id("ask"),"revision":1,"state":"open","work_item_id":id("wrk"),
+                    "from":party(),"to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":now}));
+                ok(json!({"items":items}))
+            }
             "/asks" => ok(
                 json!({"items":[{"id":id("ask"),"revision":1,"state":"open","work_item_id":id("wrk"),"from":party(),
                 "to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":now}]}),
@@ -147,6 +179,31 @@ pub(super) async fn service(c: &mut Case) -> (MockServer, Arc<Mutex<Directory>>)
 
 const OPEN: &str = "guild_list_open_work";
 const GET: &str = "guild_get_work";
+
+#[tokio::test]
+async fn open_status_puts_a_question_for_the_person_first_even_on_a_crowded_board() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().crowded = true;
+        let listed = c.ok(LIST, &json!({})).await;
+        let page = c
+            .ok(
+                OPEN,
+                &json!({"workspace":listed["workspaces"][0]["workspace"]}),
+            )
+            .await;
+        let first = &page["waiting_for_you"][0];
+        assert_eq!(first["question"], "Which option?");
+        assert!(first["answer_url"].as_str().unwrap().ends_with(&format!(
+            "?workspace={}&item={}&ask={}",
+            id("wsp"),
+            id("wrk"),
+            id("ask")
+        )));
+        assert_eq!(page["partial"], true);
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn private_owner_reads_other_agents_work_with_or_without_a_share() {
@@ -217,6 +274,33 @@ async fn private_owner_failed_cut_mismatched_and_revoked_reads_are_not_empty_rep
         assert!(failed && !result.to_string().contains("Untrusted test input"));
         assert!(remote.lock().unwrap().left);
         assert_eq!(c.ok(LIST, &json!({})).await["workspaces"], json!([]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn workspace_owner_sees_active_first_and_archived_only_on_request() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().archived = true;
+        let list = c.ok(LIST, &json!({})).await;
+        assert_eq!(list["workspaces"], json!([]));
+        assert_eq!(list["partial"], false);
+        assert!(list.get("sharing_issues").is_none());
+        assert_eq!(remote.lock().unwrap().calls, 3); // identity before and after, one directory
+        remote.lock().unwrap().many = true;
+        let page = c.ok(LIST, &json!({"include_archived":true})).await;
+        assert_eq!(page["workspaces"][0]["name"], "Place 2");
+        let next = c
+            .ok(
+                LIST,
+                &json!({"include_archived":true,"cursor":page["next_cursor"]}),
+            )
+            .await;
+        assert_eq!(next["workspaces"][0]["state"], "active");
+        assert_eq!(next["workspaces"][1]["name"], "Test");
+        assert_eq!(next["workspaces"][1]["state"], "archived");
+        assert_eq!(next["workspaces"][1]["can_start_goal"], false);
     })
     .await;
 }

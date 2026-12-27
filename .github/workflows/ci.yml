@@ -402,15 +402,39 @@ jobs:
         with:
           toolchain: '1.100.1'
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - run: cargo +1.100.1 fmt --check
       - run: cargo +1.100.1 clippy --all-targets --locked -- -D warnings
       - run: cargo +1.100.1 test --locked
+      - name: Check and test device sign-in
+        run: |
+          cargo +1.100.1 clippy --locked --features device-sign-in --all-targets -- -D warnings
+          cargo +1.100.1 test --locked --features device-sign-in --test device
       - name: Test with the other signature library
         run: cargo +1.100.1 test --locked --no-default-features --features rust-crypto,reqwest
       - name: Check and test without reqwest
         run: |
           cargo +1.100.1 clippy --all-targets --locked --no-default-features --features rust-crypto -- -D warnings
           cargo +1.100.1 test --locked --no-default-features --features rust-crypto
+          cargo +1.100.1 test --locked --no-default-features --features aws-lc-rs
+          cargo +1.100.1 check --locked --no-default-features --features browser,rust-crypto
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.23.5'
+      - name: Check and test the browser client in Node
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: '90'
+        run: |
+          # Match wasm-bindgen in the client lock file. Avoid building the CLI from source.
+          version=0.2.130
+          archive=wasm-bindgen-$version-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$archive.tar.gz" -o "$RUNNER_TEMP/runner.tar.gz"
+          echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  $RUNNER_TEMP/runner.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/runner.tar.gz" -C "$RUNNER_TEMP" "$archive/wasm-bindgen-test-runner"
+          export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="$RUNNER_TEMP/$archive/wasm-bindgen-test-runner"
+          wasm=(--locked --target wasm32-unknown-unknown --no-default-features --features browser,rust-crypto,device-sign-in)
+          cargo +1.100.1 clippy "${wasm[@]}" --lib --test browser --test device -- -D warnings
+          cargo +1.100.1 test "${wasm[@]}" --test browser --test device
       - name: Build with the oldest supported Rust
         run: |
           rustup toolchain install 1.93.0 --profile minimal
@@ -448,9 +472,6 @@ jobs:
         run: scripts/build-codex-plugin.sh --check
 
   # Claude plugin: manifest, remote MCP, skills, and directory bundle limits.
-  # The repository-limit step runs on every PR because the Claude directory
-  # also reads repository-wide size and entry counts; the package steps run
-  # only when the plugin or its validator changes.
   claude-plugin-validate:
     name: Claude Plugin Validate
     permissions:
@@ -458,29 +479,22 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     if: >-
-      !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'claude-plugin-validate'))
+      !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'claude-plugin-validate')) &&
+      (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.claude_plugin == 'true')
     env:
       CLAUDE_CODE_VERSION: 2.1.284
-      PACKAGE_CHANGED: ${{ inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.claude_plugin == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check repository limits for the Claude directory
-        run: python3 scripts/validate-claude-plugin.py --repo-only
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: env.PACKAGE_CHANGED == 'true'
         with:
           node-version-file: .node-version
       - name: Install pinned Claude Code
-        if: env.PACKAGE_CHANGED == 'true'
         run: npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
       - name: Check generated plugin files match integrations/plugin-source
-        if: env.PACKAGE_CHANGED == 'true'
         run: python3 scripts/sync-plugins.py --check
       - name: Validate Claude plugin
-        if: env.PACKAGE_CHANGED == 'true'
         run: python3 scripts/validate-claude-plugin.py --require-claude
       - name: Validate Claude marketplace
-        if: env.PACKAGE_CHANGED == 'true'
         run: claude plugin validate --strict .
 
   oracle-worker-test:

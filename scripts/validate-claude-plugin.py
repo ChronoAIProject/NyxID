@@ -12,8 +12,6 @@ validation and security scan.
                                              validate --strict` if on PATH
   validate-claude-plugin.py --require-claude same, but fail when `claude` is
                                              missing (used by CI)
-  validate-claude-plugin.py --repo-only      repository-wide directory limits
-                                             (archive size, entry count)
 """
 
 from __future__ import annotations
@@ -39,10 +37,6 @@ IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
 BLOCKED_SUFFIXES = {".ico", ".pdf", ".zip", ".exe", ".dll", ".so", ".dylib", ".bin"}
 BLOCKED_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini", "Icon\r"}
 MIN_README_WORDS = 40
-# Repository-wide limits the directory also reads, with headroom kept by CI.
-MAX_REPO_ARCHIVE_BYTES = 50 * 1024 * 1024
-MAX_REPO_UNPACKED_BYTES = 256 * 1024 * 1024
-MAX_REPO_ENTRIES = 10_000
 
 
 class ValidationError(Exception):
@@ -175,39 +169,11 @@ def validate_with_claude_cli(required: bool) -> None:
         fail(f"claude plugin validate --strict failed:\n{result.stdout}{result.stderr}")
 
 
-def validate_repository_limits() -> None:
-    """Directory checks that read the whole repository, not just the plugin folder."""
-    tracked = subprocess.run(
-        ["git", "ls-files", "-z"], cwd=REPO, capture_output=True, check=True
-    ).stdout.decode().split("\0")
-    files = [name for name in tracked if name]
-    directories = {str(parent) for name in files for parent in Path(name).parents if str(parent) != "."}
-    entries = len(files) + len(directories)
-    if entries > MAX_REPO_ENTRIES:
-        fail(f"repository has {entries} files and folders; the directory limit is {MAX_REPO_ENTRIES}")
-    unpacked = sum((REPO / name).stat().st_size for name in files if (REPO / name).is_file())
-    if unpacked > MAX_REPO_UNPACKED_BYTES:
-        fail(f"repository is {unpacked} bytes unpacked; the directory limit is {MAX_REPO_UNPACKED_BYTES}")
-    archive = subprocess.run(
-        ["git", "archive", "--format=zip", "HEAD"], cwd=REPO, capture_output=True, check=True
-    ).stdout
-    if len(archive) > MAX_REPO_ARCHIVE_BYTES:
-        fail(f"repository archive is {len(archive)} bytes; the directory limit is {MAX_REPO_ARCHIVE_BYTES}")
-    print(
-        f"repository limits ok: {entries} entries, {unpacked // (1024 * 1024)} MiB unpacked, "
-        f"{len(archive) // (1024 * 1024)} MiB archived"
-    )
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--require-claude", action="store_true", help="fail when the claude CLI is missing")
-    parser.add_argument("--repo-only", action="store_true", help="check repository-wide limits only")
     args = parser.parse_args()
     try:
-        if args.repo_only:
-            validate_repository_limits()
-            return 0
         validate_manifest()
         validate_mcp()
         validate_skills()

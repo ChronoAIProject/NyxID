@@ -1,3 +1,5 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { useEffect, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { z } from "zod";
@@ -15,7 +17,7 @@ type View = "recurring" | "computer" | "leave" | "activity" | "usage" | "period_
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
-  Record<"proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
+  Record<"ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
 > };
 
 export function accountKey({ user, revision }: Session) {
@@ -131,21 +133,64 @@ export async function sendInvitation<T>(
   return parsed.data;
 }
 
+// A reload resets the in-memory identity revision. Bind the key to the
+// signed-in account and exact work request, never persist the body itself.
+const pendingWork = "nyxid:pending-work:v1";
+const lifetime = 10 * 60_000;
+const maxPending = 16;
+const receipt = z.object({ digest: z.string().regex(/^[a-f0-9]{64}$/), key: z.string().uuid(), until: z.number() });
+type Receipt = z.infer<typeof receipt>;
+
+function openWork(now: number) {
+  try {
+    const rows = receipt.array().max(maxPending).parse(JSON.parse(sessionStorage.getItem(pendingWork) ?? "[]"));
+    return rows.filter(row => row.until > now && row.until <= now + lifetime);
+  } catch { return []; }
+}
+
+function saveWork(rows: Receipt[]) {
+  try {
+    if (rows.length) sessionStorage.setItem(pendingWork, JSON.stringify(rows.slice(-maxPending)));
+    else sessionStorage.removeItem(pendingWork);
+  } catch { /* Keep the in-memory key if the tab blocks storage. */ }
+}
+
+function createDigest(board: Session & { workspace?: string }, action: Extract<Action, { kind: "create" }>) {
+  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([board.user, board.workspace, action]))));
+}
+
+function reserveWork(digest: string) {
+  const now = Date.now();
+  const rows = openWork(now);
+  const previous = rows.find(r => r.digest === digest);
+  if (previous) return previous;
+  const row = { digest, key: crypto.randomUUID(), until: now + lifetime };
+  saveWork([...rows, row]);
+  return row;
+}
+
 // Keep only a non-secret action identity here, including for invitation acceptance.
 export function useWorkspaceKey() {
-  const pending = useRef<{ payload: string; key: string } | null>(null);
-  return async <T>(payload: string, send: (key: string) => Promise<T>) => {
-    if (pending.current?.payload !== payload) pending.current = { payload, key: crypto.randomUUID() };
+  const pending = useRef<{ payload: string; key: string; until?: number } | null>(null);
+  return async <T>(payload: string, send: (key: string) => Promise<T>, workDigest?: string) => {
+    if (pending.current?.payload !== payload || (pending.current.until ?? Infinity) <= Date.now()) {
+      const key = workDigest ? reserveWork(workDigest) : { key: crypto.randomUUID() };
+      pending.current = { payload, ...key };
+    }
     const attempt = pending.current;
+    function forget() {
+      if (pending.current === attempt) pending.current = null;
+      if (workDigest) saveWork(openWork(Date.now()).filter(r => r.digest !== workDigest || r.key !== attempt.key));
+    }
     try {
       const result = await send(attempt.key);
-      if (pending.current === attempt) pending.current = null;
+      forget();
       return result;
     } catch (error) {
-      if (pending.current === attempt && error instanceof ApiError && error.status >= 400 && error.status < 500 &&
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500 &&
           error.status !== 401 && error.status !== 408 && error.status !== 429 &&
           !["person_required", "idempotency_in_flight", "workspace_stopped"].includes(error.errorResponse.error)) {
-        pending.current = null;
+        forget();
       }
       throw error;
     }
@@ -217,10 +262,10 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
       }
       return action.kind === "create" ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
-    }),
+    }, action.kind === "create" ? createDigest(board, action) : undefined),
     onSuccess: (_, action) => {
       if (action.kind === "recurring" && "proposal" in action) {
-        // A consumed review is no longer readable. Refresh the board, excluding the link itself.
+        // The review page already shows the result. Refresh the board, excluding the link itself.
         return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey.at(-1) === undefined });
       }
       if (action.kind === "leave") {

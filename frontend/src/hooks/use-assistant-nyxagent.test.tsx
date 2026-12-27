@@ -12,12 +12,16 @@ import {
   requests, setAgents, wrapper,
 } from "./use-assistant-nyxagent-test-fixture";
 
-it("keeps polling a CMA job after the assistant turn has ended", async () => {
+it.each(["waiting", "delivered"])("keeps polling a CMA job after the assistant turn has ended (%s)", async (state) => {
   page.conversation.active_turn = null;
   page.cma_operations = [{
     id: "watch-1", turn_id: "turn", kind: "cma_response", operation_id: "resp_agt_test_1",
     agent_id: "agt_test", idempotency_key: null, status: "in_progress", phase: null,
-    state: "waiting", reason: null, monitor_name: "NyxBot", created_at: "2026-10-22T10:00:00Z", checked_at: null,
+    state, reason: null, monitor_name: "NyxBot", created_at: "2026-10-22T10:00:00Z", checked_at: null,
+    ...(state === "delivered" ? {
+      kind: "cma_provisioning", agent_id: null, status: "waiting_for_connection", reason: "timeout",
+      setup_requirement: { kind: "cma_credentials" as const, login_url: "https://cma.example/auth/login" },
+    } : {}),
   }];
   const { result, unmount } = renderHook(() => useNyxAgentAssistantChat({
     selectedConversationId: id, onConversationAdopted: vi.fn(), threadsAgentId: NYXBOT,

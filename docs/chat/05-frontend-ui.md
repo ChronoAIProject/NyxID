@@ -493,8 +493,12 @@ elapsed-request-time hint, not a no-progress detector or remote execution timeou
 `checked_at` records polling, not actual work. It does not resubmit or cancel the
 request. Specific approval, connection, terminal and unavailable states take
 precedence. The notice updates while the card is open and clears on completion.
-When the existing two-hour watch deadline expires, the card explicitly explains
-that automatic tracking ended and CMA may still be running.
+At the two-hour watch deadline the card explains that automatic tracking
+ended. A request waiting for sign-in retains its link and asks the person to
+open it, sign in, then ask NyxBot for the result here. While the journal shows a
+credential wait or pending setup the selected thread keeps refreshing history.
+Confirmed creation is distinct from a task result. Other running requests warn
+that CMA may still be running.
 
 When CMA execution is enabled and the operation has a verified local Agent
 reference, the **View execution** clipboard-list header icon opens a right-side Sheet within
@@ -532,7 +536,10 @@ use a clock. Reduced-motion preferences disable the spin. Cards do not render
 inside replies.
 While a watch is submitting, waiting or cancelling, the selected
 thread refreshes history every five seconds, including after its assistant reply
-settles. Server polling continues independently of the page. Cards restore from
+settles. A provisioning request waiting for CMA credentials shows one sign-in
+sentence and an external button in place of the phase, including while minimised.
+The next history refresh without the requirement restores normal progress.
+Server polling continues independently of the page. Cards restore from
 history after reload and remain in the thread that made the call. Submission
 receipts never enter the global pin store. Verified live sessions retain the
 pin behavior from the dedicated CMA card: unpinned cards appear only in their
@@ -840,8 +847,15 @@ when the [personal feature](14-guild.md#assistant-workspaces) is available.
 `/assistant/workspaces` lists memberships with role and ownership. The
 `workspace` search parameter opens a board by status with agents and connection
 health. The optional `item` opens the goal, result, runs, messages, comments,
-child work (plan parts) and questions. Links work at phone widths. This page
+child work (plan parts) and questions. A notice with an additional `ask`
+opens the answer field only for its current recipient on an open question
+on that item. Opening a link sends no answer. Links work at phone widths. This page
 is separate from Sandbox storage.
+
+An unresolved **Create work** request keeps its [request key](14-guild.md#planning-and-invitations)
+in this tab’s session storage for ten minutes. Reloading never submits work
+by itself. Only the same account sending the same work in the same workspace
+can reuse the key.
 
 Show [current waits](14-guild.md#waiting-for-an-agent) beside work, open
 questions, agents, both Map views and activity. Keep an owner's count and
@@ -873,7 +887,9 @@ Explain its workspace-wide read access before saving. Both the coordinator
 picker and the department lead picker disclose any new permission to create
 work. If only the agent’s owner or an organization administrator can grant it,
 show who can do so under **Agents** and allow the appointment without it.
-An unavailable agent stays blocked. Show [the repair action](14-guild.md#departments)
+An unavailable agent stays blocked. Show a neutral **Saving…** while
+publication is pending, including after a repair. Keep appointment disabled
+until the share is ready. Show [the repair action](14-guild.md#departments)
 on an existing lead or coordinator to the person who can grant creation,
 including an ordinary member who owns the agent.
 
@@ -999,6 +1015,9 @@ Show last contact or **Not connected yet** without polling. Offer Heca and the c
 For Heca show the signed-in person's eligible keys and instructions to keep
 the app open instead of a file. For the command line ask only for a name.
 Explain that agents on this computer can also give work. Explain when an administrator needs to connect it.
+Offer **Agent on your computer** in the draft editor when available. The
+completed card offers one file for all such agents. Let the person set the
+coding tool and repository access for each before copying the file.
 Private chat uses the same owner controls. Never ask for an agent key value.
 Invalid edits keep the form open. Show localized reasons beside the affected
 field, selecting the agent and expanding access when needed. Only schema
@@ -1139,6 +1158,9 @@ weekdays and weekly. Advanced accepts five cron fields. Default to the
 browser zone, the coordinator and skipping overlaps. Show who pays and
 when a computer must be on before saving. A private review link opens a
 read-only preview with one signed-in action. Never apply on navigation.
+After confirmation the same link says that the change was already confirmed
+and shows the workspace board with its recurring work open. An expired link
+or one of another account shows one generic unavailable message.
 
 ## Sidebar and history
 

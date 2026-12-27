@@ -2,6 +2,7 @@
 //! while only a confirmed Guild lease can authorize a model turn.
 pub(crate) mod authorization;
 mod input;
+mod parents;
 mod recovery;
 mod remote;
 mod store;
@@ -36,7 +37,7 @@ use guild_client::{
     },
 };
 pub(crate) use input::ClaimInput;
-pub(super) use input::creator_hash;
+pub(super) use input::{Correction, creator_hash};
 use mongodb::{
     Database,
     bson::{self, DateTime, Document, doc},
@@ -56,6 +57,14 @@ pub(super) use usage::answer_usage;
 
 #[async_trait::async_trait]
 pub(crate) trait Engine: Send + Sync {
+    async fn question(
+        &self,
+        state: &AppState,
+        thread: &AssistantConversation,
+        origin: &assistant_conversation::ChannelOrigin,
+        text: &str,
+        receipt: &str,
+    );
     async fn deliver(
         &self,
         state: &AppState,
@@ -115,7 +124,8 @@ pub(super) async fn listen(
             {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"updateDescription.updatedFields.in_flight":{"$exists":true}},
             {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"updateDescription.updatedFields.phase":{"$type":"string"}},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.reason":{"$type":"string"}},
-            {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.phase":"settled"},
+            {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.phase":{"$in":["settled","ended"]}},
+            {"ns.coll":crate::models::assistant_settings::COLLECTION_NAME,"updateDescription.updatedFields.max_concurrent_subagent_turns":{"$exists":true}},
             {"ns.coll":COLLECTION_NAME,"updateDescription.removedFields":"capacity_wait"},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.answered":true},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.revoked":true},
@@ -179,6 +189,7 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
         let mut sweep = tokio::time::interval(limits::SYNC_SWEEP);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut workers=FuturesUnordered::new();
+        let mut parents=parents::Keeper::new(&state,&db);
         let mut more=false;
         let mut returns=FuturesUnordered::new();
         let mut pending=false;
@@ -193,18 +204,25 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
         loop {
             // Clear the flag before the call, so that a wake during the call
             // asks for another one.
-            if more && taking.is_empty() && workers.len()<limits::MAX_WORKERS {
+            if more && taking.is_empty() && (workers.len()>=limits::MAX_WORKERS || !parents.has_ready()) {
                 more=false;
-                taking.push(store::acquire(&db,&runtime));
+                taking.push(store::take(&db,&runtime,workers.len()>=limits::MAX_WORKERS));
             }
             if pending && collecting.is_empty() && returns.len()<limits::MAX_WORKERS {
                 pending=false;
                 collecting.push(requester::acquire(&db,&runtime));
             }
+            let room=workers.len()+taking.len()<limits::MAX_WORKERS;
             tokio::select! {
                 biased;
                 ()=state.shutdown.intake_stopped()=>break,
-                Some(_)=workers.next(), if !workers.is_empty()=>more=true,
+                Some(wait)=workers.next(), if !workers.is_empty()=>{
+                    if let Some(wait)=wait { parents.push(wait); }
+                    more=true;
+                }
+                (row,session)=parents.next(room)=>{
+                    workers.push(Box::pin(process(&state,&db,row,engine.as_ref(),wake.subscribe(),Some(session))));
+                }
                 Some(_)=returns.next(), if !returns.is_empty()=>{
                     pending=true;
                     retry.get_or_insert_with(||tokio::time::Instant::now()+limits::RETURN_RETRY);
@@ -213,8 +231,8 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
                     pending=true;
                     retry=None;
                 }
-                _=receiver.recv()=>{more=true;pending=true;},
-                _=sweep.tick()=>{more=true;pending=true;},
+                _=receiver.recv()=>{more=true;pending=true;parents.wake();},
+                _=sweep.tick()=>{more=true;pending=true;parents.sweep();},
                 Some(result)=collecting.next(), if !collecting.is_empty()=>{
                     match result {
                         Ok(Some(link))=>{
@@ -229,11 +247,11 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
                     match result {
                         Ok(Some(row))=>{
                             more=true;
-                            // Infrastructure alone does not hold the drain open.
-                            // Account for the whole pass through finish/release.
-                            let work=state.shutdown.work();
-                            let pass=process(&state,&db,row,engine.as_ref(),wake.subscribe());
-                            workers.push(Box::pin(async move {let _work=work; pass.await}));
+                            if parents::waiting(&row) {
+                                parents.push(parents::Wait::new(&row,None));
+                            } else {
+                                workers.push(Box::pin(process(&state,&db,row,engine.as_ref(),wake.subscribe(),None)));
+                            }
                         }
                         Ok(None)=>{}
                         Err(_)=>tracing::warn!("Guild work acquisition deferred"),
@@ -248,46 +266,72 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
         if let Some(Ok(Some(link)))=collecting.next().await {
             let _=requester::release(&db,&link,Some(Duration::ZERO)).await;
         }
-        while workers.next().await.is_some(){}
+        parents.drain().await;
+        while let Some(wait)=workers.next().await {
+            if let Some(wait)=wait { parents.push(wait); }
+        }
+        parents.drain().await;
         while returns.next().await.is_some(){}
     });
 }
 
-async fn process(
-    state: &AppState,
-    db: &Database,
+fn process<'a>(
+    state: &'a AppState,
+    db: &'a Database,
     row: Run,
-    engine: &dyn Engine,
+    engine: &'a dyn Engine,
     mut wake: broadcast::Receiver<()>,
-) {
-    if row.phase == "ended" {
-        if authorization::resume_lost(state, db, &row).await.is_err() {
-            tracing::warn!("Workspace approval cleanup deferred");
-        }
-        return;
-    }
-    let renewal = async {
-        loop {
-            tokio::time::sleep(Duration::from_secs(limits::LOCAL_RENEW_SECONDS)).await;
-            if !matches!(
-                tokio::time::timeout(
-                    Duration::from_secs(limits::LOCAL_RENEW_SECONDS),
-                    store::renew(db, &row)
-                )
-                .await,
-                Ok(Ok(()))
-            ) {
-                return;
+    session: Option<remote::Session>,
+) -> impl Future<Output = Option<parents::Wait>> + 'a {
+    // Count admission immediately, even before this future is first polled.
+    let work = state.shutdown.work();
+    async move {
+        let _work = work;
+        if row.phase == "ended" {
+            if authorization::resume_lost(state, db, &row).await.is_err() {
+                tracing::warn!("Workspace approval cleanup deferred");
             }
+            return None;
         }
-    };
-    tokio::select! {
-        biased;
-        ()=renewal=>tracing::warn!("Guild worker lease lost"),
-        result=Box::pin(drive(state,db,row.clone(),engine,&mut wake))=>{
-            if result.is_err(){
-                tracing::warn!("Guild operation deferred");
-                let _=defer(db,&row,Duration::from_secs(5)).await;
+        let renewal = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(limits::LOCAL_RENEW_SECONDS)).await;
+                if !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(limits::LOCAL_RENEW_SECONDS),
+                        store::renew(db, &row)
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    return;
+                }
+            }
+        };
+        let run = async {
+            if let Some(session) = session {
+                return Box::pin(supervise(
+                    state,
+                    db,
+                    row.clone(),
+                    engine,
+                    &mut wake,
+                    session,
+                ))
+                .await;
+            }
+            Box::pin(drive(state, db, row.clone(), engine, &mut wake)).await
+        };
+        tokio::select! {
+            biased;
+            ()=renewal=>{tracing::warn!("Guild worker lease lost");None},
+            result=Box::pin(run)=>match result {
+                Ok(wait)=>wait,
+                Err(_)=>{
+                    tracing::warn!("Guild operation deferred");
+                    let _=defer(db,&row,Duration::from_secs(5)).await;
+                    None
+                }
             }
         }
     }
@@ -299,37 +343,39 @@ async fn drive(
     mut row: Run,
     engine: &dyn Engine,
     wake: &mut broadcast::Receiver<()>,
-) -> AppResult<()> {
+) -> AppResult<Option<parents::Wait>> {
     if row.phase == "waiting" {
-        return Box::pin(authorization::resume(state, db, &row)).await;
+        return Box::pin(authorization::resume(state, db, &row))
+            .await
+            .map(|()| None);
     }
     if row.phase == "finishing" {
-        return remote::finish(state, db, &row).await;
+        return remote::finish(state, db, &row).await.map(|()| None);
     }
     if row.run_id.is_none() {
         if state.shutdown.is_draining() {
-            return defer(db, &row, Duration::ZERO).await;
+            return defer(db, &row, Duration::ZERO).await.map(|()| None);
         }
         if row.phase == "offered" && store::superseded(db, &row).await? {
-            return end(db, &row, "superseded").await;
+            return end(db, &row, "superseded").await.map(|()| None);
         }
         if store::refreshing(db, &row).await? {
-            return defer(db, &row, limits::SYNC_SWEEP).await;
+            return defer(db, &row, limits::SYNC_SWEEP).await.map(|()| None);
         }
         if !state.encryption_keys.contextual_record_writes()
             || store::share(db, &row).await?.is_none()
         {
             if store::pending(db, &row).await? {
-                return defer(db, &row, limits::SYNC_SWEEP).await;
+                return defer(db, &row, limits::SYNC_SWEEP).await.map(|()| None);
             }
-            return end(db, &row, "ineligible").await;
+            return end(db, &row, "ineligible").await.map(|()| None);
         }
         if !registration::capability_ready(db, super::MODES_READINESS).await? {
-            return defer(db, &row, limits::SYNC_SWEEP).await;
+            return defer(db, &row, limits::SYNC_SWEEP).await.map(|()| None);
         }
         // Ask the service about an offer only when it is its turn.
         if row.phase == "offered" && store::keeps_waiting(db, &row).await? {
-            return Ok(());
+            return Ok(None);
         }
         let directory = Directory::connect(state).await.map_err(|_| invalid())?;
         if !matches!(
@@ -337,41 +383,54 @@ async fn drive(
             remote::Eligibility::Ready
         ) {
             if store::share(db, &row).await?.is_none() && store::pending(db, &row).await? {
-                return defer(db, &row, limits::SYNC_SWEEP).await;
+                return defer(db, &row, limits::SYNC_SWEEP).await.map(|()| None);
             }
-            return end(db, &row, "ineligible").await;
+            return end(db, &row, "ineligible").await.map(|()| None);
         }
         if row.phase == "offered" {
             let Some(reserved) = store::reserve(db, &row).await? else {
-                return Ok(());
+                return Ok(None);
             };
             row = reserved;
         }
         if state.shutdown.is_draining() {
-            return defer(db, &row, Duration::ZERO).await;
+            return defer(db, &row, Duration::ZERO).await.map(|()| None);
         }
         let Some(claim) = remote::claim(state, db, &row, &directory).await? else {
-            return Ok(());
+            return Ok(None);
         };
         row = claim;
     }
     // Re-establish W9 after every acquisition, including a fresh repeat.
     if store::revoked(db, &row).await? {
-        return turn::lost(db, &row).await;
+        return turn::lost(db, &row).await.map(|()| None);
     }
     if row.phase == "held" && row.reason.is_none() {
         if state.shutdown.is_draining() {
-            return remote::settle(state, db, &row, Some("shutdown")).await;
+            return remote::settle(state, db, &row, Some("shutdown"))
+                .await
+                .map(|()| None);
         }
         row = recovery::prepare(db, &row).await?;
     }
     let Some(session) = remote::Session::resume(state, db, &row).await? else {
-        return Ok(());
+        return Ok(None);
     };
+    Box::pin(supervise(state, db, row, engine, wake, session)).await
+}
+
+async fn supervise(
+    state: &AppState,
+    db: &Database,
+    row: Run,
+    engine: &dyn Engine,
+    wake: &mut broadcast::Receiver<()>,
+    session: remote::Session,
+) -> AppResult<Option<parents::Wait>> {
     let (renew, session) = tokio::sync::watch::channel(session);
     tokio::select! {
         biased;
-        result=Box::pin(remote::Session::maintain(state,db,&row,renew))=>result,
+        result=Box::pin(remote::Session::maintain(state,db,&row,renew))=>result.map(|()|None),
         result=Box::pin(execute(state,db,row.clone(),engine,wake,session))=>result,
     }
 }
@@ -422,13 +481,13 @@ async fn execute(
     engine: &dyn Engine,
     wake: &mut broadcast::Receiver<()>,
     current: tokio::sync::watch::Receiver<remote::Session>,
-) -> AppResult<()> {
+) -> AppResult<Option<parents::Wait>> {
     let mut abandoned = row.phase == "running";
     if row.phase == "held" && row.repeats > 0 && row.reason.is_none() {
         let session = current.borrow().clone();
         tokio::select! {
             biased;
-            ()=state.shutdown.intake_stopped()=>return remote::settle(state,db,&row,Some("shutdown")).await,
+            ()=state.shutdown.intake_stopped()=>return remote::settle(state,db,&row,Some("shutdown")).await.map(|()|None),
             result=Box::pin(input::restore(state,db,&row,&session))=>result?,
         }
     }
@@ -439,7 +498,7 @@ async fn execute(
         row = store::owned(db, &row).await?;
         let session = current.borrow().clone();
         if store::revoked(db, &row).await? {
-            return turn::lost(db, &row).await;
+            return turn::lost(db, &row).await.map(|()| None);
         }
         if row.stop_check.is_some()
             || row.phase == "held"
@@ -458,12 +517,12 @@ async fn execute(
                     && !recovery::lost_reply(db, &row).await?
                 {
                     let reason = expired(&row);
-                    return remote::settle(state, db, &row, reason).await;
+                    return remote::settle(state, db, &row, reason).await.map(|()| None);
                 }
                 if stopped.is_err() {
-                    return turn::freeze(db, &row).await;
+                    return turn::freeze(db, &row).await.map(|()| None);
                 }
-                return remote::stop(state, db, &row).await;
+                return remote::stop(state, db, &row).await.map(|()| None);
             }
             if let Some(event) = &row.stop_check {
                 let mut filter = store::local(&row);
@@ -513,11 +572,14 @@ async fn execute(
         } else if let Some(share) = store::observed(db, &row).await? {
             if share.status != guild_share::Status::Active {
                 if completed_organization_turn(&row) {
-                    return store::wait_to_deliver(db, &row).await;
+                    return store::wait_to_deliver(db, &row).await.map(|()| None);
                 }
                 // Keep the same worker epoch and independent heartbeat.
                 if row.phase == "settled" && state.shutdown.is_draining() {
-                    return defer(db, &row, Duration::ZERO).await;
+                    return defer(db, &row, Duration::ZERO).await.map(|()| None);
+                }
+                if parents::waiting(&row) {
+                    return Ok(Some(parents::Wait::new(&row, Some(session))));
                 }
                 tokio::select! {
                     _=wake.recv()=>{},
@@ -535,10 +597,10 @@ async fn execute(
             }
         } else if store::pending(db, &row).await? {
             if completed_organization_turn(&row) {
-                return store::wait_to_deliver(db, &row).await;
+                return store::wait_to_deliver(db, &row).await.map(|()| None);
             }
             if row.phase == "settled" {
-                return defer(db, &row, limits::SYNC_SWEEP).await;
+                return defer(db, &row, limits::SYNC_SWEEP).await.map(|()| None);
             }
             if row.phase == "running" {
                 turn::pause_publication(db, &row).await?;
@@ -561,10 +623,18 @@ async fn execute(
         {
             // Between rounds there is no running model to interrupt. Let a
             // new replica heartbeat the same run and continue the wait.
-            return defer(db, &row, Duration::ZERO).await;
+            return defer(db, &row, Duration::ZERO).await.map(|()| None);
         }
         if reason.is_none() && row.phase == "settled" && row.has_children {
-            match Box::pin(requester::resume(state, db, &row, engine)).await {
+            if row
+                .synthesis_wait
+                .as_ref()
+                .is_none_or(|w| w.epoch != row.epoch)
+            {
+                return Ok(Some(parents::Wait::new(&row, Some(session))));
+            }
+            let correction = input::correction(db, &row, &session, &mut vec![]).await?;
+            match Box::pin(requester::resume(state, db, &row, engine, correction)).await {
                 Ok(true) => {
                     abandoned = false;
                     continue;
@@ -578,18 +648,21 @@ async fn execute(
                     turn::latch(db, &row, "child_unavailable").await?;
                     continue;
                 }
-                _ => {}
+                _ => return Ok(Some(parents::Wait::new(&row, Some(session)))),
             }
         } else if reason.is_some()
             || (row.phase == "settled"
                 && !values::pending(&row)
                 && (row.finish_attempt == 0 || remote::children_closed(db, &row, &session).await?))
         {
-            return remote::settle(state, db, &row, reason).await;
+            return remote::settle(state, db, &row, reason).await.map(|()| None);
         } else if completed_organization_turn(&row) {
             // A refused submission can expose children created elsewhere.
             // The result is complete, but delivery is still waiting.
-            return store::wait_to_deliver(db, &row).await;
+            return store::wait_to_deliver(db, &row).await.map(|()| None);
+        }
+        if parents::waiting(&row) {
+            return Ok(Some(parents::Wait::new(&row, Some(session))));
         }
         let step = async {
             if values::pending(&row) {

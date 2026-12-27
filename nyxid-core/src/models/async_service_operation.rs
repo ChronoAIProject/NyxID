@@ -138,6 +138,9 @@ pub struct AsyncServiceOperation {
     pub secret_context_versions: std::collections::BTreeMap<String, u8>,
     #[serde(default)]
     pub cma: Option<CmaOperation>,
+    /// Kept outside cma because older observers replace that whole subdocument.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cma_signin_notified: bool,
     #[serde(rename = "_id")]
     pub id: String,
     pub user_id: String,

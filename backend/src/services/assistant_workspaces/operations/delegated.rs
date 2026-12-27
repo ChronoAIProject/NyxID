@@ -111,6 +111,71 @@ pub(super) struct Directory {
     pub(super) memberships: Vec<Place>,
 }
 
+pub(crate) struct Choices<'a> {
+    pub rows: Vec<(&'a Place, Lifecycle)>,
+    pub partial: bool,
+    pub skip_shares: std::collections::HashSet<&'a str>,
+}
+
+impl Directory {
+    // getMyWorkspaces requires person_present. Use the service's directory
+    // operation for state only. An empty organization list asks for entered
+    // places alone. A directory entry never grants a delegated read.
+    pub(super) async fn choices(
+        &self,
+        state: &AppState,
+        include_archived: bool,
+    ) -> Result<Choices<'_>> {
+        let mut rows = vec![];
+        let mut partial = self.partial;
+        // Leave missing memberships available for the existing reconnect
+        // check, but never resolve a known archive as a live share.
+        let mut skip_shares = std::collections::HashSet::new();
+        if !self.memberships.is_empty() {
+            let bearer = directory_token(state).await?;
+            let mut request = call(state, "findWorkspaces", None, None)?;
+            request.request = request.request.json(&FindWorkspaces {
+                subject: self.subject.clone(),
+                organization_ids: vec![],
+            });
+            let found: Found = parse(&request.send_with(bearer).await?)?;
+            partial |= found.partial;
+            let mut entries = std::collections::HashMap::new();
+            for place in found.workspaces {
+                if place.entered && entries.insert(place.id.clone(), place).is_some() {
+                    return Err(Error::Unavailable);
+                }
+            }
+            for member in &self.memberships {
+                skip_shares.insert(member.workspace_id.as_str());
+                let Some(p) = entries.get(&member.workspace_id) else {
+                    partial = true;
+                    continue;
+                };
+                if p.name != member.workspace_name
+                    || p.role != member.role
+                    || p.state == Lifecycle::Unknown
+                {
+                    partial = true;
+                    continue;
+                }
+                if p.state == Lifecycle::Active {
+                    skip_shares.remove(member.workspace_id.as_str());
+                }
+                if p.state == Lifecycle::Active || include_archived {
+                    rows.push((member, p.state));
+                }
+            }
+            rows.sort_by_key(|(m, l)| (*l == Lifecycle::Archived, m.workspace_id.clone()));
+        }
+        Ok(Choices {
+            rows,
+            partial,
+            skip_shares,
+        })
+    }
+}
+
 pub(crate) struct Facts<'a> {
     state: &'a AppState,
     chat: &'a ChatAuthority,
@@ -192,13 +257,13 @@ impl<'a> Facts<'a> {
         }
         Ok(d)
     }
+    pub(crate) async fn choices(&self, include_archived: bool) -> Result<Choices<'_>> {
+        self.directory.choices(self.state, include_archived).await
+    }
+
     pub(crate) fn memberships(&self) -> &[Place] {
         &self.directory.memberships
     }
-    pub(crate) fn partial(&self) -> bool {
-        self.directory.partial
-    }
-
     // Check membership again after collecting the data. In particular, a
     // leave and rejoin is a different member even if the subject is unchanged.
     pub(crate) async fn finish(self) -> Result<()> {

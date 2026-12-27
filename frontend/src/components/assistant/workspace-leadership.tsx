@@ -6,7 +6,7 @@ import type { Agent } from "@/schemas/assistant_workspaces";
 
 export function CreationNotice({ choice }: { choice?: ReturnType<typeof appointment> }) {
   if (!choice?.text) return null;
-  return <div className="space-y-1 type-secondary text-text-secondary" role={choice.blocked ? "alert" : "status"}>
+  return <div className="space-y-1 type-secondary text-text-secondary" role={choice.blocked && !choice.saving ? "alert" : "status"}>
     <p>{choice.text}</p>
     {choice.restricted && <p>{t("Direct chat is restricted. Sharing can let more people give this agent work in this workspace.")}</p>}
     {choice.grant && <p>{t("This permission stays until you change it, even if the role changes or can’t be saved.")}</p>}

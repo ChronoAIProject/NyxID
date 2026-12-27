@@ -38,10 +38,10 @@ pub(super) async fn narrower(
     let Some(remote) = row.remote_id.clone() else {
         return Ok(None);
     };
-    let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| changed())?;
-    let id = AgentId::try_from(remote).map_err(|_| changed())?;
-    let directory = Directory::connect(state).await.map_err(|_| changed())?;
-    let client = directory.client.as_agent(&id);
+    let workspace =
+        WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| connection_changed())?;
+    let id = AgentId::try_from(remote).map_err(|_| connection_changed())?;
+    let (workspace, id) = (&workspace, &id);
     let mut members = HashSet::from([row.member_id.clone()]);
     let mut colleagues = HashSet::new();
     if access == Assignment::Department {
@@ -50,10 +50,16 @@ pub(super) async fn narrower(
             cursor: None,
         };
         for _ in 0..16 {
-            let page = client
-                .list_departments(&workspace, &query)
-                .await
-                .map_err(|_| changed())?;
+            let request = &query;
+            let page = verify_read(state, |directory| async move {
+                directory
+                    .client
+                    .as_agent(id)
+                    .list_departments(workspace, request)
+                    .await
+                    .map_err(|e| directory.rejected(&e))
+            })
+            .await?;
             for d in page.items.into_iter().filter(|d| {
                 d.state == Lifecycle::Active && d.members.contains(&Party::Agent(id.clone()))
             }) {
@@ -74,7 +80,7 @@ pub(super) async fn narrower(
             }
         }
         if query.cursor.is_some() {
-            return Err(changed());
+            return Err(access_unverified());
         }
     }
     let mut agents = Vec::new();
@@ -83,10 +89,16 @@ pub(super) async fn narrower(
         ..Default::default()
     };
     for _ in 0..16 {
-        let page = client
-            .list_agents(&workspace, &query)
-            .await
-            .map_err(|_| changed())?;
+        let request = &query;
+        let page = verify_read(state, |directory| async move {
+            directory
+                .client
+                .as_agent(id)
+                .list_agents(workspace, request)
+                .await
+                .map_err(|e| directory.rejected(&e))
+        })
+        .await?;
         for agent in page.items {
             if let AgentOwner::Member(owner) = agent.owner {
                 if agent.state != AgentState::Archived && colleagues.contains(agent.id.as_str()) {
@@ -101,7 +113,7 @@ pub(super) async fn narrower(
         }
     }
     if query.cursor.is_some() {
-        return Err(changed());
+        return Err(access_unverified());
     }
     let mut actors: Vec<_> = members.iter().map(|m| digest(m)).collect();
     let beneficiaries = actors.clone();
@@ -124,9 +136,23 @@ pub(super) async fn narrower(
         )
         .await?;
     while let Some(job) = jobs.try_next().await? {
-        match client.get_work_item(&workspace, &job.item).await {
-            Ok(work)
-                if work.workspace_id == workspace
+        let item = &job.item;
+        let child = verify_read(state, |directory| async move {
+            match directory
+                .client
+                .as_agent(id)
+                .get_work_item(workspace, item)
+                .await
+            {
+                Ok(w) => Ok(Some(w)),
+                Err(e) if super::super::worker::denied(&e) => Ok(None),
+                Err(e) => Err(directory.rejected(&e)),
+            }
+        })
+        .await?;
+        match child {
+            Some(work)
+                if &work.workspace_id == workspace
                     && work.id.as_str() == job.item
                     && work.root_id.as_str() == job.root
                     && members.contains(work.originator.as_str())
@@ -134,7 +160,6 @@ pub(super) async fn narrower(
             {
                 previous.push(job.id)
             }
-            Err(e) if !super::super::worker::denied(&e) => return Err(changed()),
             _ => {}
         }
     }
@@ -206,8 +231,8 @@ pub(super) async fn transfer(
     running.extend(doc! {"generation":generation,"phase":"running"});
     if let Some(run) = runs.find_one(running).session(&mut *tx).await? {
         db.collection::<Document>(assistant_conversation::COLLECTION_NAME).update_one(
-            doc!{"_id":run.get_str("conversation_id").map_err(|_|changed())?,"user_id":&row.user_id,
-                "guild_run_id":run.get_str("_id").map_err(|_|changed())?,"active_turn.turn_id":run.get_str("turn_id").map_err(|_|changed())?,
+            doc!{"_id":run.get_str("conversation_id").map_err(|_|connection_changed())?,"user_id":&row.user_id,
+                "guild_run_id":run.get_str("_id").map_err(|_|connection_changed())?,"active_turn.turn_id":run.get_str("turn_id").map_err(|_|connection_changed())?,
                 "active_turn.guild.share_generation":row.generation},
             doc!{"$set":{"active_turn.guild.share_generation":generation}}).session(&mut *tx).await?;
     }

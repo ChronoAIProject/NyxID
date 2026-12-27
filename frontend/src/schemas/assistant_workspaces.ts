@@ -47,7 +47,7 @@ export const localWait = z.object({
 export type LocalWait = NonNullable<z.infer<typeof localWait>>;
 export const agent = z.object({
   leadership: z.union([
-    z.object({ status: z.enum(["ready", "owner", "administrator", "unavailable"]) }),
+    z.object({ status: z.enum(["ready", "owner", "administrator", "unavailable", "saving"]) }),
     z.object({ status: z.literal("grant"), review: z.string().min(1), restricted_chat: z.boolean().optional() }),
   ]).optional(),
   revision: z.number().int().positive().optional(),
@@ -94,6 +94,7 @@ export const workItem = z.object({
   assignee: actor.nullish(), result, failure,
   expected_values: z.array(expectedValue).optional(),
   unknown_review: z.boolean().optional(),
+  reviewer: actor.optional(), leader_review: z.boolean().optional(), revisions_requested: z.number().int().nonnegative().optional(),
   originator: memberId.optional(), leader: actor.nullish(),
   root_id: itemId.nullish(), department_id: id("dep").nullish(), parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),
   acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
@@ -111,7 +112,7 @@ export const question = z.object({
   local_wait: localWait,
   id: id("ask"), from: actor, to: actor, state: z.string(), pass_reason: z.string().nullish(), escalated_from: actor.nullish(),
   body: z.object({
-    kind: z.string(), text: z.string().optional(), choices: z.array(z.string()).optional(),
+    kind: z.string(), round: z.number().int().positive().optional(), text: z.string().optional(), choices: z.array(z.string()).optional(),
     options: z.array(z.string()).optional(), unclaimed: z.boolean().optional(),
     detail: z.string().nullish(), reason: z.string().optional(), declined_reason: z.string().nullish(),
   }),
@@ -153,14 +154,14 @@ export const recurring = z.object({
 export type Recurring = z.infer<typeof recurring>;
 const recurringOp = z.enum(["create", "edit", "pause", "resume", "delete"]);
 export type RecurringOp = z.infer<typeof recurringOp>;
-export const recurringReview = z.object({
+export const recurringReview = z.union([z.object({ confirmed_at: z.string() }), z.object({
   review: z.string().min(1), expires_at: z.string(),
   change: z.object({
     ...scheduleFields, workspace: workspaceId, workspace_name: z.string(), member: memberId,
     action: recurringOp, target_name: z.string().optional(), department_name: z.string().optional(),
     agent_owner: actor.optional(), owner_type: z.string(),
   }),
-});
+})]);
 type RecurringCommand = {
   action: RecurringOp; id?: string; revision?: number; title?: string; name?: string; goal?: string;
   assignee?: string; expected_lead?: string; cron?: string; time_zone?: string; missed?: string; overlap?: string;

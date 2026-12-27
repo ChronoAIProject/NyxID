@@ -93,10 +93,19 @@ pub(in crate::services::guild) fn schedule() -> Document {
     }}
 }
 
+#[cfg(test)]
 pub(super) async fn acquire(db: &Database, runtime: &str) -> AppResult<Option<Run>> {
+    take(db, runtime, false).await
+}
+
+pub(super) async fn take(
+    db: &Database,
+    runtime: &str,
+    parents_only: bool,
+) -> AppResult<Option<Run>> {
     // Older workers never acquire this queue. The finish transaction
     // frees capacity and records the obligation on the same receipt.
-    if let Some(job)=jobs(db).find_one_and_update(
+    if !parents_only && let Some(job)=jobs(db).find_one_and_update(
         doc!{"runtime_id":runtime,"phase":"ended","resume_due_at":{"$type":"date","$lte":DateTime::now()}},
         vec![doc!{"$set":{"epoch":{"$add":["$epoch",1_i64]},"resume_due_at":{"$add":["$$NOW",limits::LOCAL_LEASE_MS]}}}])
         .sort(doc!{"resume_due_at":1}).return_document(ReturnDocument::After).await? {
@@ -105,6 +114,10 @@ pub(super) async fn acquire(db: &Database, runtime: &str) -> AppResult<Option<Ru
     for field in ["synthesis_due_at", "due_at"] {
         let mut filter = doc! {"runtime_id":runtime,
         "$expr":{"$lte":[{"$ifNull":["$lease_until",null]},"$$NOW"]}};
+        if parents_only {
+            filter.extend(doc!{"phase":"settled","active":true,"reason":null,
+                "$or":[{"has_children":true},{"finish_attempt":{"$gt":0},"owner_kind":{"$ne":"organization"},"sealed":null}]});
+        }
         filter.insert(field, doc! {"$type":"date","$lte":DateTime::now()});
         if field == "synthesis_due_at" {
             filter.insert("active", true);
@@ -261,7 +274,7 @@ async fn finish(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
     if row.reason.as_deref() == Some(authorization::WAIT) {
         authorization::retire(db, row).await?;
     }
-    let mut set = doc! {"synthesis_due_at":null,"active":false,"phase":"ended","credit_wait":false,"credit_need":null,"local_wait":null,"reason":reason,"sealed":null,"pending_arguments":null,
+    let mut set = doc! {"synthesis_wait":null,"synthesis_due_at":null,"active":false,"phase":"ended","credit_wait":false,"credit_need":null,"local_wait":null,"reason":reason,"sealed":null,"pending_arguments":null,
     "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL),"lease_until":null,"due_at":null};
     if row.reason.as_deref() == Some(authorization::WAIT)
         && row.card.is_some()
@@ -476,8 +489,16 @@ fn eligible(
     } else if !taken.goals.is_empty() {
         filter.insert("$and", vec![doc! {"$or":[resumed,{"$nor":taken.goals}]}]);
     }
+    // A returning parent already owns its agent and item and pays no new
+    // start. Join at readiness, never at the original offer's arrival.
+    let parent = doc! {"user_id":&row.user_id,"runtime_id":&row.runtime_id,
+    "phase":"settled","active":true,"has_children":true,"reason":null,"stop_check":null,
+    "revoked":{"$ne":true},"synthesis_wait.since":{"$type":"date"},
+    "$expr":{"$and":[{"$eq":["$epoch","$synthesis_wait.epoch"]},
+        {"$gt":["$lease_until","$$NOW"]},{"$gt":["$remote_until","$$NOW"]},before_deadline()]}};
     vec![
-        doc! {"$match":filter},
+        doc! {"$match":{"$or":[filter,parent]}},
+        doc! {"$project":{"workspace_id":1,"sequence":1,"created_at":{"$ifNull":["$synthesis_wait.since","$created_at"]}}},
         doc! {"$sort":{"created_at":1,"sequence":1,"_id":1}},
     ]
 }
@@ -672,6 +693,48 @@ async fn continuing(db: &Database, tx: &mut mongodb::ClientSession, row: &Run) -
     }))
 }
 
+pub(super) async fn synthesis_turn(db: &Database, row: &Run) -> AppResult<bool> {
+    if row
+        .synthesis_wait
+        .as_ref()
+        .is_none_or(|w| w.epoch != row.epoch)
+    {
+        let mut filter = live(&row.id, row.epoch, row.generation);
+        filter.extend(
+            doc! {"phase":"settled","round":row.round,"has_children":true,"stop_check":null},
+        );
+        if jobs(db)
+            .update_one(
+                filter,
+                vec![doc! {"$set":{"synthesis_wait":{"epoch":"$epoch","since":"$$NOW"}}}],
+            )
+            .await?
+            .matched_count
+            != 1
+        {
+            return Ok(false);
+        }
+    }
+    Ok(matches!(attempt(db, row, false).await?, Attempt::Ready))
+}
+
+// Recheck inside the admission transaction, before consuming any receipts.
+// A competing reservation writes the same owner fence. The chat adapter
+// treats this race exactly like a busy team pool.
+pub(super) async fn admit_synthesis(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    row: &Run,
+) -> AppResult<()> {
+    if !matches!(
+        attempt_in_session(db, tx, row, false).await?,
+        Attempt::Ready
+    ) {
+        return Err(AppError::AssistantTurnActive);
+    }
+    Ok(())
+}
+
 /// Whether this offer went back to waiting. Most offers of a long line only
 /// learn that. Decide it from reads and the offer's own lease, so the line
 /// never holds the owner's write row and cannot delay the owner's other
@@ -774,6 +837,35 @@ async fn attempt_in_session(
                 pending_root += 1;
             }
         }
+    }
+    if row.phase == "settled" && row.has_children {
+        if free == 0 {
+            return Ok(Attempt::Waits(Line::Quiet));
+        }
+        let windows = Budget::Work
+            .windows(
+                db,
+                tx,
+                &row.user_id,
+                row.owner_kind,
+                Some((&row.workspace_id, &row.root)),
+            )
+            .await?;
+        return Ok(
+            match turn(
+                db,
+                tx,
+                row,
+                i64::from(free),
+                true,
+                windows.owner_available() <= pending,
+            )
+            .await?
+            {
+                Turn::Mine => Attempt::Ready,
+                Turn::Other(_) => Attempt::Waits(Line::Quiet),
+            },
+        );
     }
     let continuing = continuing(db, tx, row).await?;
     if free == 0 {

@@ -1,6 +1,7 @@
 //! Transcript text for a person. The model receives the original JSON projection.
 use super::*;
 use crate::models::guild_link::Communication;
+use crate::services::guild::owners;
 
 const PAUSED: &str =
     "This chat reached its limit for automatic workspace replies. Send a message here to continue.";
@@ -112,7 +113,14 @@ async fn question(a: &Access, title: &str, data: &Value) -> Notice {
     let who = sender(a, &data["sender"]).await;
     let text = quoted(data["question"].as_str().unwrap_or_default());
     let mut line = Notice::default();
-    line.speaker(a, &who, data["sender"]["id"].as_str());
+    if data["sender"]["type"] == "member"
+        && let Some(id) = data["sender"]["id"].as_str()
+    {
+        line.text.push_str(owners::MEMBER_SPEAKER);
+        line.labels.push(owners::member_speaker(&a.workspace, id));
+    } else {
+        line.speaker(a, &who, data["sender"]["id"].as_str());
+    }
     line.text.push_str(&format!(" asks about {title}. {text}"));
     let choices: Vec<_> = data["choices"]
         .as_array()
@@ -128,12 +136,46 @@ async fn question(a: &Access, title: &str, data: &Value) -> Notice {
     line
 }
 
+pub(super) async fn part_question(
+    a: &Access,
+    part: &str,
+    goal: &str,
+    data: &Value,
+    url: &str,
+) -> Notice {
+    let mut line = question(a, &quoted(part), data).await;
+    let reply = format!("\nNyxBot can’t answer for you. Answer here: {url}");
+    line.text
+        .push_str(&format!(" This is part of {}.{reply}", quoted(goal)));
+    if !safe(&line.text) {
+        line = question(
+            a,
+            &quoted(part),
+            &json!({"sender":data["sender"], "question":WITHHELD}),
+        )
+        .await;
+        line.text
+            .push_str(&format!(" This is part of {}.{reply}", quoted(goal)));
+        if !safe(&line.text) {
+            return WITHHELD.to_owned().into();
+        }
+    }
+    line
+}
+
 async fn work(a: &Access, title: &str, data: &Value) -> Notice {
     let mut notice = Notice::default();
     let title = quoted(title);
     if let Some(text) = data["message"].as_str() {
-        let who = agent(data["name"].as_str());
-        notice.speaker(a, &who, data["sender"]["id"].as_str());
+        let id = data["sender"]["id"].as_str();
+        if data["sender"]["type"] == "member" {
+            notice.text.push_str(owners::MEMBER_SPEAKER);
+            if let Some(id) = id {
+                notice.labels.push(owners::member_speaker(&a.workspace, id));
+            }
+        } else {
+            notice.speaker(a, &agent(data["name"].as_str()), id);
+        }
         notice
             .text
             .push_str(&format!(" wrote about {title}. {}", quoted(text)));

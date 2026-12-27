@@ -1038,6 +1038,10 @@ fn supplemental_part_key(
             .map(|turn| {
                 side_message_key(&(decision.purpose, turn, saved_key(turn, origin)), index)
             }),
+        Purpose::WorkspaceQuestion => decision
+            .question_receipt
+            .as_ref()
+            .map(|receipt| side_message_key(&(decision.purpose, receipt), index)),
         Purpose::MachineDesktopNotice => decision
             .machine_control
             .as_ref()

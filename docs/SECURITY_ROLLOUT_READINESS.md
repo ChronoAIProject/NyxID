@@ -253,6 +253,11 @@ without the connection kind.
 in shared endpoint rows. It activates automatically when every live reader
 understands the destructive action and the explicit branch requirement.
 
+`catalog:github-pr-write-v1` independently gates publication of the
+[GitHub merge and POST edits](API_DISCOVERY.md#hosted-catalog-overlay-specs)
+until every serving reader enforces the merge preconditions and destructive
+classification and recognizes the POST operations that require guest `all`.
+
 ### Saved-login create receipts
 
 `machine:saved-login-create-receipts-v1` covers keyed saved-login creation

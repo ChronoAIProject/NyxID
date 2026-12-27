@@ -8,6 +8,8 @@ use std::sync::{Arc, atomic::Ordering::SeqCst};
 
 fn task(operation: Uuid) -> create::Request {
     create::Request {
+        reviewer: None,
+        max_revisions: None,
         expected_values: vec![],
         workspace: None,
         operation,
@@ -202,6 +204,8 @@ impl Case {
         self.state.db.drop().await.unwrap()
     }
 }
+
+mod part_questions;
 
 async fn with_notice(f: impl AsyncFnOnce(&access::Access, Link)) {
     registration::TEST_READY

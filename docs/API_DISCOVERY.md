@@ -421,7 +421,9 @@ parameter metadata, so adding or removing the opt-in invalidates an old exact
 approval; argument and execution-authority digest formats are unchanged.
 
 The [GitHub overlay](#hosted-catalog-overlay-specs) opts in the path for both
-contents operations and the ref for `get_ref`. For example, `heads/feature/x`
+contents operations, `ref` for `get_ref`, `delete_ref`, `get_commit`,
+`get_combined_status` and `list_check_runs_for_ref`, and `basehead` for
+`compare_commits`. For example, `heads/feature/x`
 retains its slashes and `src/a b/file.ts` becomes `src/a%20b/file.ts`. The
 fully qualified ref in the create request is a JSON string. Drive and Lark/Feishu
 overlays use file/document IDs or tokens.
@@ -604,50 +606,88 @@ Admin-created catalog services get the same treatment: any active HTTP service w
 
 A weekly `catalog-spec-drift` workflow (`scripts/check-catalog-spec-drift.py`) verifies every overlay operation still exists in the official upstream spec for providers that publish one (including GitHub, OpenAI, X, Discord, ElevenLabs, Telnyx and Twilio). A red run means a provider moved or removed an operation. Update the overlay by hand.
 
-The GitHub OAuth and PAT catalogs share 28 operations. For a one-file change,
-use the owner's selected connection and repository throughout.
+The GitHub OAuth and PAT catalogs share 52 operations. Keep the owner's
+selected connection, owner and repository throughout the task.
 
-1. Read the base with `get_ref` (for example, `heads/main`). Pass its
-   `object.sha` to `create_ref` with the new `refs/heads/feature/x`. This is a
-   Change, like `create_pull_request`. It cannot move an existing ref.
-2. Use `create_or_update_file` with a repository-relative path, commit message,
-   base64 content and explicit branch name such as `feature/x`. Replacing a file
-   also requires the current blob `sha` from `get_file_contents` on that branch.
-   GitHub enforces the blob precondition. The tool schema requires `branch`
-   and typed MCP dispatch rejects a missing, blank or non-string branch. Only
-   write to the default branch if the owner explicitly names it. This is
-   guidance because the tool does not look up the repository's default branch
-   or verify owner intent. Raw HTTP proxy requests keep GitHub's own contract.
-3. Stop after the commit unless the owner requests a PR. For a PR use
-   `create_pull_request` with the new branch as `head` and the requested
-   target as `base`. After an interruption or a duplicate-ref 422, check the
-   ref, file and existing PRs before resuming.
+1. Read the issue and its discussion with `get_issue` and `list_issue_comments`.
+   Use `list_labels` and `list_milestones` to choose names and milestone numbers.
+   `add_labels` and `add_assignees` retain existing entries. `update_issue`
+   replaces supplied lists and can set `milestone` and a `state_reason` with
+   the new state.
+2. For a file change, read the base with `get_ref` (for example, `heads/main`).
+   Pass its `object.sha` to `create_ref` with the new `refs/heads/feature/x`.
+   This cannot move an existing ref. Use `create_or_update_file` with a
+   repository-relative path, commit message, base64 content and explicit
+   branch such as `feature/x`. Replacing a file also requires the current
+   blob `sha` from `get_file_contents` on that branch. GitHub enforces this
+   precondition. Only write to the default branch if the owner explicitly
+   names it. The tool cannot verify that intent or identify the default branch.
+3. Stop after the commit unless the owner requests a PR. Use
+   `create_pull_request` with the new branch as `head` and the requested target
+   as `base`. After an interruption or duplicate-ref 422, check the ref, file
+   and existing PRs before resuming. `update_pull_request` edits the title,
+   body, state or base. `request_reviewers` accepts user logins and team slugs.
+4. Read `get_pull_request` and record `head.sha`. Inspect
+   `list_pull_request_files`, `list_pull_request_reviews` and
+   `list_pull_request_review_comments`. Use `get_commit`, `compare_commits`
+   (`basehead` such as `main...feature/x`) and `list_releases` for context.
+   Submit `create_pull_request_review` against that `commit_id` with
+   `APPROVE`, `REQUEST_CHANGES` or `COMMENT` and optional line comments.
+   Include a body for the latter two. Use `reply_to_review_comment` for a
+   diff thread and `create_issue_comment` for general PR discussion.
+5. Check both `get_combined_status` and `list_check_runs_for_ref` on the
+   recorded SHA. For CI failures, use `list_workflow_runs` with `head_sha`,
+   `get_workflow_run` and `list_workflow_run_jobs` before `rerun_failed_jobs`.
+   A retry can repeat workflow side effects. To bring the base into the PR
+   branch, pass the current SHA as `expected_head_sha` to
+   `update_pull_request_branch`. Recheck reviews and CI whenever the head moves.
+6. A draft must be marked ready on GitHub before `merge_pull_request` works.
+   Pass the checked head as `sha` and choose `merge_method` from `merge`,
+   `squash` or `rebase`. GitHub refuses a changed head. Check the result
+   before cleanup. Use `delete_ref` only for a branch whose work is merged
+   or that the owner explicitly names for deletion, for example
+   `heads/feature/x`. The tool does not verify branch intent or merge status.
 
-The file operation can overwrite data, so it is Destructive even for a new
-file. Auto asks for the file write. Ask every time also asks for branch and
-PR creation. Full access skips ordinary confirmations. Independent service
-and organization rules still apply. Specialist guests need at least `read` for
-the ref, `use` for the creates and `all` for the file write. Saved operation
-selections remain in force and gain no new endpoint IDs.
+`merge_pull_request` acts with the rights of the connected GitHub account.
+An administrator's account may merge past the repository's rules.
+
+Typed MCP dispatch rejects missing, blank or non-string file branches and
+merge SHAs, and requires a supported merge method. Raw HTTP proxy requests
+keep GitHub's own body contract. Use [Agent Key input limits](AGENT_OPERATION_SCOPES.md#github-agent-key)
+to restrict both routes. Saved operation selections gain no new endpoint IDs.
+
+| Owner class | Operations | Minimum specialist guest level |
+| --- | --- | --- |
+| Read | Lookups, lists, searches and comparisons | `read` |
+| Change | Create a ref, issue, PR, issue comment or review reply | `use` |
+| Change | Edit issues or PRs, submit reviews, request reviewers, add labels or assignees, update branches or rerun failed jobs | `all` |
+| Destructive | Commit a file (including a new file), merge a PR or delete a ref | `all` |
+
+Auto asks for Destructive operations. Ask every time asks for Changes and
+Destructive operations. Full access skips ordinary confirmations. Independent
+service and organization rules still apply. A submitted review can change the
+account's effective vote, and a rerun changes the attempt of an existing run.
 
 The seeded OAuth defaults are `read:user` and `user:email`. The optional
 [assistant readiness profile](ASSISTANT_READINESS.md) checks for `repo`.
 Repository writes need repository access and `public_repo` for public-only
-OAuth access or `repo` for private repositories. Fine-grained PATs need
-Contents write access and Pull requests write access to open a PR. GitHub
-403 and 404 responses can reflect restricted access or other causes, including
-a missing resource. Chat keeps the provider error and suggests checking the
-selected connection's permissions.
+OAuth access or `repo` for private repositories. Fine-grained PATs need the
+selected repositories and applicable permissions, including Contents write
+for commits and merges, Pull requests write for PRs and reviews, and Actions
+write for reruns. A 403 or 404 can reflect restricted access or a missing
+resource. Check the selected connection's permissions.
 
-Startup sync adds both ref operations immediately. Before adding the shared
-file-write row it waits for [fleet readiness](SECURITY_ROLLOUT_READINESS.md)
-for `catalog:github-file-write-v1`. Older readers classify stored rows from
-their own compiled overlay and lack the branch check. Every ten seconds the
-startup worker checks readiness and retries the deferred publication until it
-succeeds. Existing rows and admin deactivations are preserved. The hosted
-document itself is local to each binary. Avoid manual rediscovery during the
-upgrade. After publication, drain the new writers and deactivate the file
-operation on both catalogs before rolling back to an older binary.
+Startup sync waits for [fleet readiness](SECURITY_ROLLOUT_READINESS.md)
+independently for `catalog:github-file-write-v1` (file commits) and
+`catalog:github-pr-write-v1` (merges, reviews, reviewer requests, label and
+assignee additions and failed-job reruns). Other operations publish immediately.
+Each server classifies stored rows from its compiled overlay. Older readers
+lack the merge checks and treat those POST edits as creates. Every ten seconds
+the startup worker retries deferred publication until it succeeds. Additive
+sync preserves existing IDs and admin deactivations. Each binary serves its
+own hosted document. Avoid manual rediscovery during upgrades. Before rolling
+back, drain new writers and deactivate the operations whose capability the
+target binary lacks on both catalogs.
 
 ElevenLabs and Twilio both publish JSON specifications that currently fit under the 5MB fetch limit (roughly 2.0MB and 1.9MB respectively), but NyxID deliberately uses hosted overlays for them. The upstream documents expose much broader, frequently changing surfaces than the default MCP catalog needs. The overlays keep discovery focused on ElevenLabs speech/voice/ConvAI operations and Twilio Calls/Messages/Recordings operations, while preserving Aevatar risk annotations. ElevenLabs realtime WebSocket paths are transport capabilities rather than OpenAPI operations; clients use the normal proxy WebSocket route with the vendor frame protocol.
 
@@ -1398,8 +1438,10 @@ object (inside `response` for SSE). NyxID stores a validated HTTP(S) URL and
 projects it as `cma_url` in history. Missing fields preserve the last valid
 callback; explicit null or invalid values clear it. History never constructs a
 link from an agent ID or catalog homepage. Old producers and old stored rows
-without a callback show status without a link. Rendering history reads only
-stored metadata, without credentials, catalog lookups, or calls to CMA.
+without a callback omit that link. Waiting provisioning cards can separately
+include the [optional Sandbox setup requirement](chat/12-cma-sessions.md#automatic-reservation-reconciliation).
+Only this projection checks the current catalog against the local creation
+journal. History makes no calls to CMA and exposes no credentials.
 Each history operation also includes its `service_id`, so the browser can
 replace a receipt with the live assets-column card only for the exact same
 connection and agent. Older responses without this field retain their receipt.

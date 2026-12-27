@@ -428,7 +428,11 @@ impl Inventory {
     }
 }
 
-pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value> {
+pub(super) async fn inspect(
+    state: &AppState,
+    actor: Actor<'_>,
+    include_archived: bool,
+) -> Result<Value> {
     let inv = Box::pin(load(state, actor, true)).await?;
     let mut problems = BTreeMap::new();
     if matches!(actor, Actor::Chat(_)) && inv.worker_available {
@@ -437,6 +441,10 @@ pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value>
             .iter()
             .filter(|s| {
                 s.desired
+                    && inv
+                        .workspace_names
+                        .get(&s.workspace_id)
+                        .is_none_or(|v| v["state"] == "active")
                     && (s.status != guild_share::Status::Active
                         || s.organization
                             .as_ref()
@@ -461,18 +469,38 @@ pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value>
             }
         }
     }
+    let shares = |id: &str, org: bool| {
+        let mut rows = inv
+            .shares
+            .iter()
+            .filter(|s| s.agent_id == id && s.desired)
+            .filter_map(|s| {
+                let place = inv.workspace_names.get(&s.workspace_id);
+                if org && place.is_none() {
+                    return None;
+                }
+                let state = place.map(|v| &v["state"]);
+                if !include_archived && state.is_some_and(|s| s != "active") {
+                    return None;
+                }
+                let issue = problems.get(&(s.agent_id.clone(), s.workspace_id.clone()));
+                Some(json!({"id":s.workspace_id,"name":place.map(|v| &v["name"]),
+                    "state":state,"status":s.status,"issue":issue}))
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|s| s["state"] != "active");
+        rows
+    };
     let mut agents: Vec<_> = inv.agents.iter().map(|a| {
         let reason = inv.reason(&a.id);
-        let workspaces:Vec<_>=inv.shares.iter().filter(|s|s.agent_id==a.id && s.desired)
-            .map(|s|json!({"id":s.workspace_id,"name":inv.workspace_names.get(&s.workspace_id).map(|v|&v["name"]),"status":s.status,"issue":problems.get(&(s.agent_id.clone(),s.workspace_id.clone()))})).collect();
+        let workspaces=shares(&a.id,false);
         json!({"id":a.id,"name":a.name,"kind":if a.is_nyxbot(){"nyxbot"}else{"specialist"},
             "mode":a.access_mode_override.unwrap_or(inv.mode),"model":inv.model(a),"ready":reason.is_none(),"reason":reason,
             "workspaces":workspaces,"existing":inv.existing(a)})
     }).collect();
     agents.extend(inv.unavailable.iter().cloned());
     for (a, policy, existing) in inv.specialists.values() {
-        let workspaces=inv.shares.iter().filter(|s|s.agent_id==a.id && s.desired && inv.workspace_names.contains_key(&s.workspace_id))
-            .map(|s|json!({"id":s.workspace_id,"name":inv.workspace_names.get(&s.workspace_id).map(|v| &v["name"]),"status":s.status,"issue":problems.get(&(s.agent_id.clone(),s.workspace_id.clone()))})).collect::<Vec<_>>();
+        let workspaces = shares(&a.id, true);
         agents.push(json!({"id":a.id,"name":a.name,"kind":"specialist","mode":"nyxmode","model":existing["model"],
            "organization":policy,"ready":policy["can_publish"]==true && inv.reason(&a.id).is_none(),"existing":existing,"workspaces":workspaces}));
     }
@@ -495,7 +523,7 @@ pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value>
         }
     }
     Ok(
-        json!({"agents":agents,"partial":inv.partial,"cma_available":cma_available,"cma_incomplete":cma_incomplete,"organizations":inv.organizations,"key_request":"nyxid__create_key_request",
+        json!({"agents":agents,"partial":inv.partial,"computer_available":computers_enabled(state).await,"cma_available":cma_available,"cma_incomplete":cma_incomplete,"organizations":inv.organizations,"key_request":"nyxid__create_key_request",
         "models":inv.models.values().collect::<Vec<_>>(),"skills":inv.skills.values().map(skill).collect::<Vec<_>>(),
         "machines":inv.machines.values().collect::<Vec<_>>(),"services":inv.services.values().map(|s|service(s,None,None)).collect::<Vec<_>>()}),
     )
@@ -564,6 +592,12 @@ async fn resolve_agent(
         return Ok((row, json!({"share":null,"publication":org["version"]})));
     }
     if a.kind == Kind::Connected {
+        if let Some(name) = &a.name {
+            row["name"] = json!(name);
+            row["ready"] = json!(true);
+            row["note"] = json!(RUNNER);
+            return Ok((row, Value::Null));
+        }
         let Some(key) = inv.keys.get(id) else {
             if !id.is_empty() {
                 return Err(bad("id", "unknown_agent"));
@@ -866,6 +900,17 @@ async fn resolve_inner(
         .count()
         > inv.remaining;
     let mut agents = vec![];
+    if let Some(i) = plan
+        .agents
+        .iter()
+        .position(|a| a.kind == Kind::Connected && a.name.is_some())
+        && !computers_enabled(state).await
+    {
+        return Err(schema::issue(
+            format!("agents[{i}].kind"),
+            "computer_unavailable",
+        ));
+    }
     let mut revisions = vec![];
     let describe = security_readiness_service::require_serving(
         &state.db,
@@ -893,13 +938,24 @@ async fn resolve_inner(
         {
             revision = Box::pin(cma::planning::resolve(state, actor, id, &mut resolved)).await?;
         }
+        if agent.kind == Kind::Connected
+            && agent.access == Some(guild_share::Assignment::Department)
+        {
+            return Err(schema::issue(
+                format!("agents[{index}].access"),
+                "computer_access",
+            ));
+        }
         if let Some(choice) = agent.access
             && (agent.kind == Kind::Cma
                 || choice == guild_share::Assignment::Department
                     && !crate::services::guild::requester::live(&state.db).await?
                 || !crate::services::guild::registration::assignment_ready(&state.db).await?)
         {
-            return Err(schema::issue("access", "invalid_value"));
+            return Err(schema::issue(
+                format!("agents[{index}].access"),
+                "invalid_value",
+            ));
         }
         if !describe
             && matches!(agent.kind, Kind::NewSpecialist | Kind::Specialist)

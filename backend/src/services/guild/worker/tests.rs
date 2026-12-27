@@ -2,6 +2,7 @@ use super::*;
 pub(in crate::services::guild) mod execution;
 mod modes;
 pub(in crate::services::guild) mod organization;
+mod parents;
 mod refresh;
 mod rounds;
 mod saves;
@@ -78,6 +79,7 @@ pub(in crate::services::guild) struct Remote {
     pub ask_status: AtomicUsize,
     pub stopped: std::sync::atomic::AtomicBool,
     pub team_unavailable: std::sync::atomic::AtomicBool,
+    pub part_data: Mutex<std::collections::HashMap<String, Value>>,
     pub ask_data: Mutex<std::collections::HashMap<String, Value>>,
     pub claimed_at: Mutex<Option<tokio::time::Instant>>,
     pub(in crate::services::guild) created: Mutex<Vec<(String, Value)>>,
@@ -240,6 +242,10 @@ impl Remote {
                 return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "35")]).into_response();
             }
         }
+        if let Some(value) = self.part_data.lock().unwrap().get(&path) {
+            assert_eq!(req.headers()["acting-as"], runtime);
+            return Json(value.clone()).into_response();
+        }
         if let Some(value) = self.ask_data.lock().unwrap().get(&path) {
             assert_eq!(req.headers()["acting-as"], id("agt"));
             if path.ends_with("/work-items") {
@@ -365,6 +371,18 @@ impl Remote {
             }
             self.ancestor_reads.fetch_add(1, SeqCst);
             return Json(ancestor).into_response();
+        }
+        if path.ends_with("/heartbeat")
+            && let Some(n) = path.split('/').find_map(|p| p.strip_prefix("run_"))
+            && n.parse::<usize>().unwrap() >= 100
+        {
+            assert_eq!(headers["acting-as"], format!("agt_{n}"));
+            assert_eq!(headers["fencing-token"], "1");
+            self.beats.fetch_add(1, SeqCst);
+            active["id"] = json!(format!("run_{n}"));
+            active["work_item_id"] = json!(format!("wrk_{n}"));
+            active["holder"]["id"] = json!(format!("agt_{n}"));
+            return Json(active).into_response();
         }
         assert_eq!(headers["acting-as"], id("agt"));
         let key = headers
@@ -789,6 +807,7 @@ async fn acquire(state: &AppState) -> Run {
 
 #[derive(Default)]
 pub(in crate::services::guild) struct Driver {
+    pub(in crate::services::guild) questions: Mutex<Vec<(String, String, String)>>,
     pub(in crate::services::guild) reports: Mutex<Vec<String>>,
     pub(in crate::services::guild) guidance: Mutex<Vec<String>>,
     pub(in crate::services::guild) starts: AtomicUsize,
@@ -798,6 +817,20 @@ pub(in crate::services::guild) struct Driver {
 }
 #[async_trait::async_trait]
 impl Engine for Driver {
+    async fn question(
+        &self,
+        _state: &AppState,
+        _thread: &AssistantConversation,
+        origin: &assistant_conversation::ChannelOrigin,
+        text: &str,
+        receipt: &str,
+    ) {
+        self.questions.lock().unwrap().push((
+            origin.nyxbot_channel_id.clone(),
+            text.to_owned(),
+            receipt.to_owned(),
+        ));
+    }
     async fn deliver(
         &self,
         state: &AppState,
@@ -1190,6 +1223,88 @@ async fn revoked_move_preceding_claim_binding_blocks_the_turn() {
 }
 
 #[tokio::test]
+async fn personal_worker_key_checks_the_live_run_once_after_reading_the_agent() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, _, server) = guild::sync::tests::fixture().await;
+                let (held, session) = ready(&state).await;
+                let (run, thread) = start(&state, &Driver::default(), &held, &session).await;
+                let reads = Arc::new(Mutex::new(Vec::new()));
+                let observed = reads.clone();
+                let mut options = mongodb::options::ClientOptions::parse(
+                    crate::test_utils::selected_test_database_uri(),
+                )
+                .await
+                .unwrap();
+                options.app_name = Some(state.db.name().to_owned());
+                options.command_event_handler = Some(EventHandler::callback(move |event| {
+                    if let CommandEvent::Started(command) = event
+                        && let Ok(collection) = command.command.get_str("find")
+                    {
+                        if collection == COLLECTION_NAME {
+                            observed.lock().unwrap().push("run");
+                        } else if collection == crate::models::assistant_agent::COLLECTION_NAME
+                            && !command.command.contains_key("projection")
+                        {
+                            observed.lock().unwrap().push("agent");
+                        }
+                    }
+                }));
+                let client = mongodb::Client::with_options(options).unwrap();
+                let db = client.database(state.db.name());
+                let load = || {
+                    acks::bound_thread_for_key(
+                        &db,
+                        &owner,
+                        &thread.credential_api_key_id,
+                        thread.credential_version_floor(),
+                        None,
+                    )
+                };
+                let (bound, agent) = Box::pin(load()).await.unwrap().unwrap();
+                assert_eq!(bound.id, thread.id);
+                assert_eq!(agent.id, run.agent_id);
+                assert_eq!(*reads.lock().unwrap(), ["agent", "run"]);
+
+                // Mismatched markers must take the ordinary authorization path
+                // and fail before the full agent read, even with a live run.
+                let threads = db.collection::<Document>(assistant_conversation::COLLECTION_NAME);
+                let set_marker = |id: &str| {
+                    threads.update_one(
+                        doc! {"_id": &thread.id},
+                        doc! {"$set":{"active_turn.guild.run_id":id}},
+                    )
+                };
+                reads.lock().unwrap().clear();
+                assert_eq!(
+                    set_marker(&Uuid::new_v4().to_string())
+                        .await
+                        .unwrap()
+                        .modified_count,
+                    1
+                );
+                assert!(matches!(Box::pin(load()).await, Err(AppError::NotFound(_))));
+                assert!(reads.lock().unwrap().is_empty());
+                assert_eq!(set_marker(&run.id).await.unwrap().modified_count, 1);
+
+                jobs(&db)
+                    .update_one(store::local(&run), doc! {"$set":{"revoked": true}})
+                    .await
+                    .unwrap();
+                assert!(matches!(Box::pin(load()).await, Err(AppError::NotFound(_))));
+                assert_eq!(*reads.lock().unwrap(), ["agent", "run"]);
+                server.abort();
+                state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
 async fn remote_deadline_and_non_active_heartbeat_stop_a_live_turn() {
     registration::TEST_READY
         .scope((), async {
@@ -1504,6 +1619,8 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             let operation = Uuid::new_v4();
             stub.disconnected_target.store(true, SeqCst);
             let request = || requester::create::Request {
+                reviewer: Some(id("agt").try_into().unwrap()),
+                max_revisions: Some(4),
                 expected_values: vec![],
                 workspace: None,
                 operation,
@@ -1539,6 +1656,12 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             assert_eq!(child.phase, "linked");
             // The child's offer is already in backoff when its lead settles.
             slots::queue_part(db,&row,child.item.as_deref().unwrap()).await;
+            {
+                let calls = stub.created.lock().unwrap();
+                assert_eq!(calls[0].1["review"], json!({"type":"reviewer","reviewer":party()}));
+                assert_eq!(calls[0].1["limits"]["max_revisions"], 4);
+                assert!(calls[0].1["limits"]["max_depth"].is_null());
+            }
             assert_eq!(stub.created.lock().unwrap()[0].1["parent_id"], id("wrk"));
             assert!(
                 stub.start_queries
@@ -1581,7 +1704,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             assert_eq!(expired(&draft),None);
             assert!(jobs(db).find_one(store::live(&draft.id,draft.epoch,draft.generation)).await.unwrap().is_some());
             assert!(
-                !Box::pin(requester::resume(&state, db, &draft, &driver))
+                !Box::pin(requester::resume(&state, db, &draft, &driver,None))
                     .await
                     .unwrap()
             );
@@ -1617,13 +1740,22 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             )
             .await;
             step().await;
-            // Fresh work has taken the released place. Synthesis still starts.
+            // Hold both the process and owner limits at the return boundary.
             let other=format!("wrk_{:026}",3);
             slots::offer(db,&row,&other,&other).await;
             let fresh=store::reserve(db,&acquire(&state).await).await.unwrap().unwrap();
             change(db,&fresh,doc!{"phase":"running","admitted_at":DateTime::now()}).await.unwrap();
+            let mut wait=super::parents::Wait::new(&draft,Some(session.clone()));
+            assert!(matches!(wait.check(&state,db).await.unwrap(), super::parents::Step::Sleep));
+            assert!(matches!(
+                Box::pin(requester::resume(&state,db,&draft,&driver,None)).await,
+                Err(AppError::AssistantTurnActive)
+            ));
+            assert_eq!(stub.taken.load(SeqCst),0);
+            store::end(db,&store::owned(db,&fresh).await.unwrap(),"submitted").await.unwrap();
+            assert!(matches!(wait.check(&state,db).await.unwrap(),super::parents::Step::Start(_)));
             assert!(
-                Box::pin(requester::resume(&state, db, &draft, &driver))
+                Box::pin(requester::resume(&state, db, &draft, &driver,None))
                     .await
                     .unwrap()
             );
@@ -1633,7 +1765,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
                 .unwrap()
                 .unwrap();
             assert_eq!(resumed.round, 1);
-            assert_eq!(jobs(db).count_documents(doc!{"active":true,"phase":"running"}).await.unwrap(),2);
+            assert_eq!(jobs(db).count_documents(doc!{"active":true,"phase":"running"}).await.unwrap(),1);
             assert_eq!(resumed.sent_at,Some(earlier));
             assert_eq!(expired(&resumed),None);
             let left=resumed.deadline.unwrap().to_chrono()-Utc::now();
@@ -1663,7 +1795,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             modes::finish_model(db,&active,"Combined result").await;
             let done=store::owned(db,&row).await.unwrap();
             remote::settle(&state,db,&done,None).await.unwrap();
-            assert_eq!(jobs(db).count_documents(doc!{"reason":"submitted","phase":"ended"}).await.unwrap(),2);
+            assert_eq!(jobs(db).count_documents(doc!{"reason":"submitted","phase":"ended"}).await.unwrap(),3);
             server.abort();
             db.drop().await.unwrap();
         })
@@ -1961,6 +2093,8 @@ async fn ask_every_time_overrides_child_consent_before_dispatch() {
                 .await
                 .unwrap();
             let child = requester::create::Request {
+                reviewer: None,
+                max_revisions: None,
                 expected_values: vec![],
                 workspace: None,
                 operation: Uuid::new_v4(),

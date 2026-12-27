@@ -2,13 +2,14 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use jsonwebtoken::{Algorithm, Validation, errors::ErrorKind};
 use serde::{Deserialize, de::DeserializeOwned, de::IgnoredAny};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::{
     Caller, Error, Holder, Jwks, NyxId, Refusal, Secret, SeenOnce, Service, StoreUnavailable,
     keys::Need,
     nyxid::{Inner, name},
-    once::now,
+    platform::now,
     rules::{self, Marks, Stated},
 };
 
@@ -28,15 +29,20 @@ pub struct Accepted {
     pub clients: BTreeSet<String>,
     /// The service accounts whose tokens count.
     pub service_accounts: BTreeSet<String>,
+    /// Whether a token counts that is good for certain things only. It names them in
+    /// [`AccessToken::details`]. If you set this, read them for every token, and refuse what you do not
+    /// know. If you do not, such a token never reaches you, so nobody takes it for one that may do more.
+    pub limited: bool,
 }
 
 impl Accepted {
     /// Only tokens that were issued to these clients. Set [`Self::service_accounts`] afterwards if some
-    /// count too.
+    /// count too. Tokens that are good for certain things only do not count.
     pub fn clients<I: Into<String>>(clients: impl IntoIterator<Item = I>) -> Self {
         Self {
             clients: clients.into_iter().map(Into::into).collect(),
             service_accounts: BTreeSet::new(),
+            limited: false,
         }
     }
 }
@@ -150,6 +156,9 @@ pub struct AccessToken {
     pub name: Option<String>,
     /// When it stops to count, in seconds since 1970.
     pub expires: i64,
+    /// The only things that it is good for, as NyxID signed them in `authorization_details` (RFC 9396).
+    /// Empty for an ordinary token. It is never filled unless you set [`Accepted::limited`].
+    pub details: Vec<Map<String, Value>>,
     pub(crate) token: Secret,
 }
 
@@ -206,6 +215,13 @@ struct AccessClaims {
     relay: Option<bool>,
     assistant_forward: Option<bool>,
     cnf: Option<IgnoredAny>,
+    authorization_details: Option<Value>,
+}
+
+/// Something that is there in another form must not look as if the token had no limits.
+pub(crate) fn details(said: Option<Value>) -> Result<Vec<Map<String, Value>>, Refusal> {
+    let Some(said) = said else { return Ok(vec![]) };
+    serde_json::from_value(said).map_err(|_| Refusal::Malformed)
 }
 
 impl NyxId {
@@ -290,6 +306,10 @@ impl NyxId {
         if !listed {
             return Err(Refusal::Client.into());
         }
+        let details = details(claims.authorization_details)?;
+        if !details.is_empty() && !accepted.limited {
+            return Err(Refusal::Limited.into());
+        }
         Ok(AccessToken {
             subject: claims.sub,
             holder,
@@ -302,6 +322,7 @@ impl NyxId {
                 .collect(),
             name: claims.name,
             expires: claims.exp,
+            details,
             token: Secret::new(token),
         })
     }
