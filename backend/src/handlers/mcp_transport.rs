@@ -1,3 +1,4 @@
+mod github_reads;
 #[path = "mcp_lark_diagnostics.rs"]
 mod lark_diagnostics;
 #[path = "mcp_tool_results.rs"]
@@ -4847,7 +4848,7 @@ fn dispatch_service_tool<'a>(
             }
         };
         let operation = prepared.operation_descriptor();
-        match box_tool_future(|| {
+        let approval = match box_tool_future(|| {
             authorize_mcp_tool_operation(
                 state,
                 auth,
@@ -4859,17 +4860,7 @@ fn dispatch_service_tool<'a>(
         })
         .await
         {
-            Ok(Some(auto)) => {
-                auto_allowed = Some((
-                    auto,
-                    format!(
-                        "{} on {}",
-                        operation.operation_summary(),
-                        service.service_name
-                    ),
-                ));
-            }
-            Ok(None) => {}
+            Ok(auto) => auto,
             Err(resp) => {
                 return attach_chat_service_outcome_response(
                     auth,
@@ -4881,6 +4872,33 @@ fn dispatch_service_tool<'a>(
                 )
                 .await;
             }
+        };
+
+        if endpoint.name == "review_pending_deployments"
+            && let Err(message) = Box::pin(github_reads::prepare_review(
+                state,
+                auth,
+                service,
+                endpoint,
+                &arguments,
+                &mut prepared,
+                billing_egress_permit,
+            ))
+            .await
+        {
+            return github_reads::invalid_review(
+                auth,
+                request.id.clone(),
+                &message,
+                visible_connection_id,
+            );
+        }
+
+        if let Some(auto) = approval {
+            auto_allowed = Some((
+                auto,
+                prepared.service_approval_summary(service, endpoint, &operation),
+            ));
         }
 
         let async_watch = if endpoint.async_operation.is_some() {
@@ -5096,6 +5114,17 @@ fn dispatch_service_tool<'a>(
             );
         }
 
+        if mcp_service::github::job_log::enabled(endpoint) {
+            Box::pin(github_reads::annotate_log(
+                state,
+                auth,
+                service,
+                &arguments,
+                &mut response,
+                billing_egress_permit,
+            ))
+            .await;
+        }
         let concurrency = response.concurrency.take();
         let provider_detail = response.provider_detail.take();
         let is_policy_refusal = response.is_policy_refusal();
@@ -6101,7 +6130,7 @@ async fn webhook_service_gate(
         "{} {} on {}",
         prepared.method(),
         prepared
-            .attachment_summary(endpoint, args)
+            .confirmation_summary(endpoint, args)
             .unwrap_or_else(|| crate::services::assistant_nyxagent::identifier(&endpoint.name)),
         crate::services::assistant_nyxagent::identifier(&service.service_slug),
     );
@@ -7285,7 +7314,7 @@ async fn handle_meta_call_tool(
         }
     };
     let operation = prepared.operation_descriptor();
-    match box_tool_future(|| {
+    let approval = match box_tool_future(|| {
         authorize_mcp_tool_operation(
             state,
             auth,
@@ -7297,17 +7326,7 @@ async fn handle_meta_call_tool(
     })
     .await
     {
-        Ok(Some(auto)) => {
-            auto_allowed = Some((
-                auto,
-                format!(
-                    "{} on {}",
-                    operation.operation_summary(),
-                    service.service_name
-                ),
-            ));
-        }
-        Ok(None) => {}
+        Ok(auto) => auto,
         Err(resp) => {
             return attach_chat_service_outcome_response(
                 auth,
@@ -7319,6 +7338,33 @@ async fn handle_meta_call_tool(
             )
             .await;
         }
+    };
+
+    if endpoint.name == "review_pending_deployments"
+        && let Err(message) = Box::pin(github_reads::prepare_review(
+            state,
+            auth,
+            service,
+            endpoint,
+            &inner_args,
+            &mut prepared,
+            billing_egress_permit,
+        ))
+        .await
+    {
+        return github_reads::invalid_review(
+            auth,
+            request_id.clone(),
+            &message,
+            visible_connection_id,
+        );
+    }
+
+    if let Some(auto) = approval {
+        auto_allowed = Some((
+            auto,
+            prepared.service_approval_summary(service, endpoint, &operation),
+        ));
     }
 
     // Auto-activate so future tools/list responses include this service.
@@ -7520,6 +7566,17 @@ async fn handle_meta_call_tool(
         );
     }
 
+    if mcp_service::github::job_log::enabled(endpoint) {
+        Box::pin(github_reads::annotate_log(
+            state,
+            auth,
+            service,
+            &inner_args,
+            &mut response,
+            billing_egress_permit,
+        ))
+        .await;
+    }
     let concurrency = response.concurrency.take();
     let provider_detail = response.provider_detail.take();
     let is_policy_refusal = response.is_policy_refusal();

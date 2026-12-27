@@ -36,6 +36,7 @@ pub struct AttachmentInput {
 #[serde(tag = "provenance", content = "contract", rename_all = "snake_case")]
 pub enum Projection {
     ImagePublication,
+    GithubJobLog,
     BaseAttachmentRead,
     Stored(AttachmentInput),
     ApprovalUpload,
@@ -201,10 +202,18 @@ pub fn stored_projection(
     catalog: Option<&DownstreamService>,
     endpoint: &McpToolEndpoint,
 ) -> Option<Projection> {
-    project(StoredOverlay::load(catalog).as_ref(), endpoint)
+    project(catalog, StoredOverlay::load(catalog).as_ref(), endpoint)
 }
 
-fn project(overlay: Option<&StoredOverlay<'_>>, endpoint: &McpToolEndpoint) -> Option<Projection> {
+fn project(
+    catalog: Option<&DownstreamService>,
+    overlay: Option<&StoredOverlay<'_>>,
+    endpoint: &McpToolEndpoint,
+) -> Option<Projection> {
+    if catalog.is_some_and(|catalog| super::mcp_service::github::job_log::stored(catalog, endpoint))
+    {
+        return Some(Projection::GithubJobLog);
+    }
     if super::lark_base_attachment_read::candidate(endpoint) {
         return Some(
             if super::lark_base_attachment_read::matches_overlay(overlay, endpoint) {
@@ -243,7 +252,7 @@ fn project(overlay: Option<&StoredOverlay<'_>>, endpoint: &McpToolEndpoint) -> O
 pub fn stored_projections(catalog: Option<&DownstreamService>, endpoints: &mut [McpToolEndpoint]) {
     let overlay = StoredOverlay::load(catalog);
     for endpoint in endpoints.iter_mut() {
-        endpoint.attachment_input = project(overlay.as_ref(), endpoint);
+        endpoint.attachment_input = project(catalog, overlay.as_ref(), endpoint);
     }
     let managed = (|| {
         let overlay = overlay.as_ref()?;
@@ -583,7 +592,12 @@ pub(super) async fn validate_contract(
     loaded.attachment_input = stored_projection(Some(&catalog), &loaded);
     if !matches!(
         loaded.attachment_input,
-        Some(Projection::Stored(_) | Projection::ApprovalUpload | Projection::Im(_))
+        Some(
+            Projection::Stored(_)
+                | Projection::ApprovalUpload
+                | Projection::Im(_)
+                | Projection::GithubJobLog
+        )
     ) {
         return Err(Reason::UntrustedContract.error());
     }

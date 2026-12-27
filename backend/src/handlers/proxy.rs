@@ -5700,6 +5700,18 @@ async fn execute_resolved_proxy_inner<'a>(
             &operation,
         );
 
+    if let Some(receipt) = assistant_approval_slot.as_mut()
+        && matches!(
+            target.catalog_slug.as_deref(),
+            Some("api-github" | "api-github-pat")
+        )
+        && method_str == "POST"
+        && path.ends_with("/pending_deployments")
+        && let Some(admission) = assistant_decision.admission.as_ref()
+    {
+        receipt.use_admission_summary(admission);
+    }
+
     if let Err(error) = crate::services::agent_operation_scope_service::check_guest_approval(
         (operation_guest || channel_guest_sheets.is_some()) && channel_guest_skill.is_none(),
         &approval_outcome,

@@ -51,7 +51,7 @@ nyxid service add api-github --oauth
 To grant write/admin capabilities up front, request extra scopes at connect time, e.g.:
 
 ```bash
-nyxid service add api-github --oauth --scope "repo,workflow,read:org,gist"
+nyxid service add api-github --oauth --scope "repo,read:org,gist"
 ```
 
 Do **not** ask the user to paste a GitHub token into chat — the OAuth flow handles it.
@@ -113,17 +113,16 @@ placeholders.
 | Create or update a file | `PUT /repos/{owner}/{repo}/contents/{path}` | `{"message":"...","content":"<base64>","branch":"main","sha":"<existing-sha-if-updating>"}` |
 | Create a branch (git ref) | `POST /repos/{owner}/{repo}/git/refs` | `{"ref":"refs/heads/<name>","sha":"<base-commit-sha>"}` |
 | Open a pull request | `POST /repos/{owner}/{repo}/pulls` | `{"title":"...","head":"<branch>","base":"main","body":"..."}` |
-| Merge a pull request | `PUT /repos/{owner}/{repo}/pulls/{number}/merge` | `{"merge_method":"squash"}` |
+| Merge a pull request | `PUT /repos/{owner}/{repo}/pulls/{number}/merge` | `{"sha":"<head-sha>","merge_method":"squash"}` |
 | Create a gist | `POST /gists` | `{"description":"...","public":false,"files":{"a.txt":{"content":"..."}}}` |
-| Trigger a workflow | `POST /repos/{owner}/{repo}/actions/workflows/{id}/dispatches` | `{"ref":"main","inputs":{}}` |
+| Trigger a workflow | `POST /repos/{owner}/{repo}/actions/workflows/{id}/dispatches` | `{"ref":"main","return_run_details":true}` |
 | Star a repo | `PUT /user/starred/{owner}/{repo}` | _(empty)_ |
 
-**Updating a file** is read-then-write: `GET .../contents/{path}` to obtain the current
-blob `sha`, then `PUT` with that `sha` and the new base64 `content`. Omitting `sha` on an
-existing file returns **409 Conflict**.
+**Updating a file** requires the current blob `sha` and new base64 `content`.
+If you need the SHA, use `GET .../contents/{path}` with the target branch as `ref`.
 
-**Creating a branch** is two steps: `GET /repos/{owner}/{repo}/git/ref/heads/{base}` for the
-base commit `sha`, then `POST /git/refs` with `refs/heads/<new-name>`.
+**Creating a branch** takes the base commit `sha` and `refs/heads/<new-name>`.
+If you need the SHA, use `GET /repos/{owner}/{repo}/git/ref/heads/{base}`.
 
 ## 4. Pagination, rate limits, conditional requests
 
@@ -143,7 +142,8 @@ The real capability ceiling is the **OAuth scopes** granted when the user connec
 | To do this | Needs scope |
 |---|---|
 | Read/write **private** repos & contents | `repo` |
-| Trigger/manage Actions | `workflow` |
+| Start, monitor or cancel Actions runs | `repo` |
+| Change files under `.github/workflows/`, including through merges or branch updates | `repo` and `workflow` |
 | Read org membership/teams | `read:org` |
 | Create/manage gists | `gist` |
 | Delete a repo | `delete_repo` |
@@ -173,11 +173,10 @@ nyxid service add api-github --oauth --scope "repo,workflow"   # re-consent with
 
 - **Never** ask for, echo, log, or store a GitHub token, and never try to read the stored
   credential back — NyxID owns it.
-- GitHub writes are **at-least-once**, not exactly-once. Before creating issues/PRs/comments,
-  **search first** (`GET /search/issues?q=...`) to avoid duplicates.
-- **Confirm destructive or high-blast-radius actions** with the user before doing them —
-  deleting a repo/branch, force-merging, closing or commenting in bulk — unless explicitly
-  authorized for that specific action.
+- GitHub writes can repeat. A search can help avoid duplicate issues, PRs or comments.
+- Follow the person's instructions and the access mode's confirmation flow. For a merge,
+  read reviews and checks unless the person already did or asks you to go ahead.
+  Use the head SHA they supply. GitHub rejects a moved head.
 - **Report exactly what GitHub returns** (status + message). Never claim success on a
   non-2xx response.
 - Act only within the user's granted scopes; when blocked, name the missing scope and the

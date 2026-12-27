@@ -258,6 +258,14 @@ understands the destructive action and the explicit branch requirement.
 until every serving reader enforces the merge preconditions and destructive
 classification and recognizes the POST operations that require guest `all`.
 
+`catalog:github-actions-write-v1` gates the [GitHub Actions tools](API_DISCOVERY.md#hosted-catalog-overlay-specs)
+that need a compiled reader or stronger checks than the stored method and
+risk provide. It covers job logs, dispatch, full and single-job reruns,
+normal and forced cancellation, fork approval, deployment review and
+disabling workflows. The other reads, creating and updating variables,
+enabling workflows and both deletes publish immediately. Before rollback,
+drain new writers and deactivate the nine gated rows on both GitHub catalogs.
+
 ### Saved-login create receipts
 
 `machine:saved-login-create-receipts-v1` covers keyed saved-login creation
