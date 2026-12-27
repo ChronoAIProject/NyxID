@@ -1,6 +1,7 @@
 //! Transcript text for a person. The model receives the original JSON projection.
 use super::*;
 use crate::models::guild_link::Communication;
+use crate::services::guild::owners;
 
 const PAUSED: &str =
     "This chat reached its limit for automatic workspace replies. Send a message here to continue.";
@@ -132,8 +133,15 @@ async fn work(a: &Access, title: &str, data: &Value) -> Notice {
     let mut notice = Notice::default();
     let title = quoted(title);
     if let Some(text) = data["message"].as_str() {
-        let who = agent(data["name"].as_str());
-        notice.speaker(a, &who, data["sender"]["id"].as_str());
+        let id = data["sender"]["id"].as_str();
+        if data["sender"]["type"] == "member" {
+            notice.text.push_str(owners::MEMBER_SPEAKER);
+            if let Some(id) = id {
+                notice.labels.push(owners::member_speaker(&a.workspace, id));
+            }
+        } else {
+            notice.speaker(a, &agent(data["name"].as_str()), id);
+        }
         notice
             .text
             .push_str(&format!(" wrote about {title}. {}", quoted(text)));

@@ -141,6 +141,7 @@ beforeEach(() => {
       const sent = JSON.parse(String(init.body));
       keys.push(sent.key);
       actions.push(sent.action);
+      if (sent.action.kind === "create" && response === 0) throw new TypeError("Lost reply");
       if (sent.action.kind === "recurring") return Response.json(response === 200 ?
         sent.action.command?.action === "delete" ? { deleted: true } : { id: schedule.id, enabled: true, revision: 4 } : { error: refusal }, { status: response });
       if (sent.action.kind === "leave" && response === 200) return Response.json({ ok: true });
@@ -188,6 +189,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   client.clear();
+  sessionStorage.removeItem("nyxid:pending-work:v1");
   clearWorkspaceInvite();
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.setState({ user: null });
@@ -642,6 +644,53 @@ it("shows the organization payer and keeps a single action key on retry", async 
   await waitFor(() => expect(keys).toHaveLength(2));
   expect(keys[0]).toBeTruthy();
   expect(keys[1]).toBe(keys[0]);
+});
+
+async function submitFromNewPage(status: number, goal = "Private request") {
+  const view = show();
+  const user = userEvent.setup();
+  const button = { name: "Create work" };
+  await user.click(await screen.findByRole("button", button));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText("Title"), "Private title");
+  await user.type(dialog.getByLabelText("Goal"), goal);
+  response = status;
+  await user.click(dialog.getByRole("button", button));
+  if (status === 200) await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  else await dialog.findByRole("alert");
+  view.unmount();
+  client.clear();
+  return keys.at(-1);
+}
+
+it("keeps the open work key across reload and clears it on a definite reply", async () => {
+  const lost = await submitFromNewPage(0);
+  expect(lost).toBeTruthy();
+  expect(await submitFromNewPage(503)).toBe(lost);
+  const saved = sessionStorage.getItem("nyxid:pending-work:v1");
+  expect(saved).toContain(lost);
+  for (const value of ["Private", "first", workspace]) expect(saved).not.toContain(value);
+  expect(await submitFromNewPage(409)).toBe(lost);
+  expect(sessionStorage.getItem("nyxid:pending-work:v1")).toBeNull();
+  const retry = await submitFromNewPage(503);
+  expect(retry).not.toBe(lost);
+  expect(await submitFromNewPage(200)).toBe(retry);
+  expect(sessionStorage.getItem("nyxid:pending-work:v1")).toBeNull();
+});
+
+it("separates unfinished work by account and exact request and expires old keys", async () => {
+  const original = await submitFromNewPage(503);
+  expect(await submitFromNewPage(503, "Changed")).not.toBe(original);
+  login("second");
+  expect(await submitFromNewPage(503)).not.toBe(original);
+  login("first");
+  expect(await submitFromNewPage(503)).toBe(original);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 60_000);
+  try {
+    expect(await submitFromNewPage(503)).not.toBe(original);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 it("explains the live stream limit and refreshes on a timer until a slot opens", async () => {

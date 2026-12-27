@@ -687,6 +687,11 @@ and leaves the run active. For each unchanged page action, including creating
 or accepting an invitation, retain its key on a lost or unreadable answer,
 5xx, 401, 408, 429, `person_required`, `idempotency_in_flight` or
 `workspace_stopped`. Clear the key on success or any other refusal.
+For **Create work**, preserve up to 16 unresolved keys across reloads of
+the same tab for ten minutes from the first send. Match a digest of the
+signed-in account, workspace and exact action. Retrying requires another
+explicit submission. Store no work text, account identifiers or credentials.
+If session storage is unavailable, keep the in-memory behavior.
 
 Administrators list, create and revoke invitations. Only an owner can
 offer admin access and nobody can offer owner access. Preview and acceptance
@@ -1356,10 +1361,16 @@ current organization administrators receive its private limit notices.
 
 ### Registration and withdrawal
 
-The runtime authenticates with its own service account. Reuse one token
-per process until a minute before expiry. A 401 invalidates that generation.
-Changing the configured account or secret discards the cached token. Verify the token
-subject against `getMe` and the active public push runtime's principal.
+The runtime authenticates with its own service account. Share one HTTP
+connection pool per runtime configuration and address, even across token
+renewals. Reuse the service token until a minute before expiry. A 401
+invalidates only that generation. A changed account, secret, runtime ID or
+address discards both the pool and the token. Verify the token subject
+against `getMe` and the active public push runtime's principal. Share one
+successful verification for at most two minutes and only for that token.
+Keep each acting identity and run fence local to the call. The service
+checks the current runtime principal and connection on acting requests.
+Never reuse a membership, agent, share or lease decision from this check.
 Read connections and members through all required pages, even across empty
 pages. Personal sharing requires the owner's active membership. All sharing
 requires an active workspace with spend unit `credit`, working delivery and the scopes `agents_manage`,
@@ -1593,8 +1604,11 @@ agent message untrusted, including messages from a creating agent and a
 parent holder. Identify the sender from the service. The recipient can
 refuse. Ask the recipient to follow the agent that gave the work on how to
 do, write or present it where that fits the goal, and to say in the final
-result what it leaves out. A verified human requester is the authenticated creator or a person
-holding the direct parent at send time. Before live collaboration the same
+result what it leaves out. A directed reply from a member holding delegated
+work is always information from a colleague, even if that member created
+the receiving work. For corrections addressed to the worker, a verified
+human requester is the authenticated creator or a person holding the
+direct parent at send time. Before live collaboration the same
 requester test applies to agents. Only requester corrections have the same task
 authority as the goal. Follow their refinements, corrections and narrower
 instructions in the final answer. Consider every other message, including
@@ -1935,10 +1949,14 @@ item's `created_by`. The parent may be invisible. Read labels up to four
 at a time when listing. A send checks only the chosen edge. The destination for a delegated part is
 its worker. The card identifies the part and its current worker.
 Verify the live holder and use the service fence on each send from a run.
-A directed message uses
-its creator link first. Without a creator reference use the service-selected
-run or next briefing, taking the message as its agent without a run. No
-message conveys private context or a permission. The Map and Activity show
+A directed message uses its creator link first. Accept a pending reply from
+an agent or member only for the exact destination agent and the item the
+sender held. Treat the service's sender, name and message as untrusted data.
+Show a member as the speaker in the transcript. Resolve their display name
+on history reads using the same reference and lookup as agent owners. If
+unavailable, show a generic member label. Without a creator reference use
+the service-selected run or next briefing, taking the message as its agent
+without a run. No message conveys private context or a permission. The Map and Activity show
 the two parties and load text only through the authorized item view.
 
 Reserve encrypted communication intents on `guild_links`. Coalesce the

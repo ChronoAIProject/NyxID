@@ -843,6 +843,11 @@ health. The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. Links work at phone widths. This page
 is separate from Sandbox storage.
 
+An unresolved **Create work** request keeps its [request key](14-guild.md#planning-and-invitations)
+in this tab’s session storage for ten minutes. Reloading never submits work
+by itself. Only the same account sending the same work in the same workspace
+can reuse the key.
+
 Show [current waits](14-guild.md#waiting-for-an-agent) beside work, open
 questions, agents, both Map views and activity. Keep an owner's count and
 local estimated restart time private. Shared views explain whether the

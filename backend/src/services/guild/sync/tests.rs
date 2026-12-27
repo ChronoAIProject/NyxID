@@ -141,6 +141,7 @@ struct Stub {
     wrong_owner: AtomicBool,
     members_read: AtomicBool,
     second_workspace: AtomicBool,
+    streaming: AtomicBool,
     wrong_identity: AtomicBool,
     lose_reply: AtomicBool,
     suspended: AtomicBool,
@@ -212,7 +213,9 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
         }
     } else if path == format!("/v1/runtimes/{runtime}") {
         json!({"id":runtime,"principal":stub.principal,"owner_subject":stub.owner,"revision":1,"name":"Test",
-            "state":"active","visibility":"public","delivery":{"type":"push","url":"https://example.test/events"},
+            "state":"active","visibility":"public","delivery":if stub.streaming.load(Ordering::SeqCst) {
+                json!({"type":"stream"})
+            } else {json!({"type":"push","url":"https://example.test/events"})},
             "created_at":now,"updated_at":now})
     } else {
         assert_eq!(req.headers()["acting-as"].to_str().unwrap(), runtime);
@@ -867,13 +870,14 @@ async fn fleet_support_does_not_replace_local_configuration_or_consent() {
 #[tokio::test]
 async fn token_single_flight_and_late_unauthorized_reply() {
     let (mut state, owner, _) = setup().await;
-    let (_, server) = serve(&mut state, &owner).await;
+    let (stub, server) = serve(&mut state, &owner).await;
     let tokens = state
         .db
         .collection::<bson::Document>(crate::models::service_account_token::COLLECTION_NAME);
     let (a, b) = tokio::join!(Directory::connect(&state), Directory::connect(&state));
     let old = a.ok().unwrap();
     assert!(b.is_ok());
+    assert_eq!(stub.requests.load(Ordering::SeqCst), 2);
     assert_eq!(tokens.count_documents(doc! {}).await.unwrap(), 1);
     let error = guild_client::Error::Status {
         status: reqwest::StatusCode::UNAUTHORIZED,
@@ -885,10 +889,56 @@ async fn token_single_flight_and_late_unauthorized_reply() {
     assert!(Directory::connect(&state).await.is_ok());
     old.rejected(&error);
     assert!(Directory::connect(&state).await.is_ok());
+    assert_eq!(stub.requests.load(Ordering::SeqCst), 4);
     assert_eq!(tokens.count_documents(doc! {}).await.unwrap(), 2);
     let config = Arc::get_mut(state.guild.as_mut().unwrap()).unwrap();
     config.service_account_id.push('x');
     assert!(Directory::connect(&state).await.is_err());
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_runtime_verification_expires_and_does_not_cache_failures() {
+    let (mut state, owner, _) = setup().await;
+    let (stub, server) = serve(&mut state, &owner).await;
+    assert!(Directory::connect(&state).await.is_ok());
+    stub.streaming.store(true, Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(guild::limits::RUNTIME_CHECK_INTERVAL).await;
+    tokio::time::resume();
+    assert!(Directory::connect(&state).await.is_err());
+    stub.streaming.store(false, Ordering::SeqCst);
+    assert!(Directory::connect(&state).await.is_ok());
+    assert_eq!(stub.requests.load(Ordering::SeqCst), 6);
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_client_rechecks_a_changed_runtime_address_or_secret() {
+    let (mut state, owner, _) = setup().await;
+    let (stub, server) = serve(&mut state, &owner).await;
+    assert!(Directory::connect(&state).await.is_ok());
+    let config = Arc::get_mut(state.guild.as_mut().unwrap()).unwrap();
+    let original = config.runtime_id.clone();
+    config.runtime_id = format!("rtm_{:026}", 9);
+    assert!(Directory::connect(&state).await.is_err());
+    let config = Arc::get_mut(state.guild.as_mut().unwrap()).unwrap();
+    config.runtime_id = original;
+    assert!(Directory::connect(&state).await.is_ok());
+    let config = Arc::get_mut(state.guild.as_mut().unwrap()).unwrap();
+    let url = config.url.clone();
+    config.url.set_port(Some(0)).unwrap();
+    assert!(Directory::connect(&state).await.is_err());
+    Arc::get_mut(state.guild.as_mut().unwrap()).unwrap().url = url;
+    assert!(Directory::connect(&state).await.is_ok());
+    let calls = stub.requests.load(Ordering::SeqCst);
+    Arc::get_mut(state.guild.as_mut().unwrap())
+        .unwrap()
+        .service_account_secret = guild::configured().service_account_secret;
+    assert!(Directory::connect(&state).await.is_err());
+    assert_eq!(stub.requests.load(Ordering::SeqCst), calls);
     server.abort();
     state.db.drop().await.unwrap();
 }

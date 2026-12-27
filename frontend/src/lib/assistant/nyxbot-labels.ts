@@ -248,7 +248,7 @@ function describeWorkspaceNotice(detail: string, t: typeof translateUi): EventNo
     }
   }
 
-  const sender = /^(?:Workspace agent “([^“”]*)”|A workspace agent|A workspace member|The assigned department|The workspace|Someone in the workspace) /.exec(detail);
+  const sender = /^(?:Workspace (?:agent|member) “([^“”]*)”|A workspace agent|A workspace member|The assigned department|The workspace|Someone in the workspace) /.exec(detail);
   if (sender) {
     const rest = detail.slice(sender[0].length);
     const message = /^(wrote about|asks about|needs approval to continue) “([^“”]*)”\. “/.exec(rest);
