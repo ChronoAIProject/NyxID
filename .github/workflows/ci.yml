@@ -466,9 +466,6 @@ jobs:
         run: scripts/build-codex-plugin.sh --check
 
   # Claude plugin: manifest, remote MCP, skills, and directory bundle limits.
-  # The repository-limit step runs on every PR because the Claude directory
-  # also reads repository-wide size and entry counts; the package steps run
-  # only when the plugin or its validator changes.
   claude-plugin-validate:
     name: Claude Plugin Validate
     permissions:
@@ -476,29 +473,22 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     if: >-
-      !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'claude-plugin-validate'))
+      !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'claude-plugin-validate')) &&
+      (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.claude_plugin == 'true')
     env:
       CLAUDE_CODE_VERSION: 2.1.284
-      PACKAGE_CHANGED: ${{ inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.claude_plugin == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Check repository limits for the Claude directory
-        run: python3 scripts/validate-claude-plugin.py --repo-only
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: env.PACKAGE_CHANGED == 'true'
         with:
           node-version-file: .node-version
       - name: Install pinned Claude Code
-        if: env.PACKAGE_CHANGED == 'true'
         run: npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
       - name: Check generated plugin files match integrations/plugin-source
-        if: env.PACKAGE_CHANGED == 'true'
         run: python3 scripts/sync-plugins.py --check
       - name: Validate Claude plugin
-        if: env.PACKAGE_CHANGED == 'true'
         run: python3 scripts/validate-claude-plugin.py --require-claude
       - name: Validate Claude marketplace
-        if: env.PACKAGE_CHANGED == 'true'
         run: claude plugin validate --strict .
 
   oracle-worker-test:

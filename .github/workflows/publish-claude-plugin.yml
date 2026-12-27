@@ -1,0 +1,34 @@
+# Keeps the `claude-plugin` branch, the source of the Claude directory listing,
+# equal to integrations/claude-plugin on main. See docs/CLAUDE_PLUGIN.md.
+name: Publish Claude Plugin Branch
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'integrations/claude-plugin/**'
+      - 'scripts/publish-claude-plugin-branch.sh'
+      - '.github/workflows/publish-claude-plugin.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-claude-plugin
+
+jobs:
+  publish:
+    name: Publish Claude plugin branch
+    if: github.repository == 'ChronoAIProject/NyxID'
+    permissions:
+      contents: write # pushes the claude-plugin branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GIT_AUTHOR_NAME: github-actions[bot]
+      GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+      GIT_COMMITTER_NAME: github-actions[bot]
+      GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/publish-claude-plugin-branch.sh

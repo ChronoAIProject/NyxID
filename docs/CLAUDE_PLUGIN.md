@@ -11,19 +11,24 @@ The repository-root `.claude-plugin/marketplace.json` lists this folder as plugi
 ```bash
 python3 scripts/validate-claude-plugin.py                  # package checks
 python3 scripts/validate-claude-plugin.py --require-claude # also require `claude plugin validate --strict`
-python3 scripts/validate-claude-plugin.py --repo-only      # repository-wide directory limits
 ```
 
-These are conservative local checks, not the directory's full validation or security scan. They cover the manifest (https listing URLs, icon), the remote MCP server declaration, skill frontmatter, README length outside code blocks, LICENSE, and the bundle limits (512 files and 256 KiB per non-image file, which the directory treats as review holds; a 5 MiB cap on any file; no symlinks, executables, archives, or OS metadata files). `--repo-only` checks the limits the directory reads across the whole repository: under 10,000 files and folders, 256 MiB unpacked, and 50 MiB archived.
+These are conservative local checks, not the directory's full validation or security scan. They cover the manifest (https listing URLs, icon), the remote MCP server declaration, skill frontmatter, README length outside code blocks, LICENSE, and the bundle limits (512 files and 256 KiB per non-image file, which the directory treats as review holds; a 5 MiB cap on any file; no symlinks, executables, archives, or OS metadata files).
 
-CI runs the repository check on every PR as **Claude Plugin Validate**, and the package checks with a pinned Claude Code (`CLAUDE_CODE_VERSION`) whenever the folder or validator changes.
+CI runs the package checks with a pinned Claude Code (`CLAUDE_CODE_VERSION`) as **Claude Plugin Validate** whenever the folder or validator changes.
+
+## Source branch
+
+The directory follows the `claude-plugin` branch of this repository. It holds the content of `integrations/claude-plugin/` at its root and nothing else. The directory [stops the validation](https://claude.com/docs/plugins/pre-submission-checklist) of a repository with 10,000 or more files and folders, 50 MiB archived or 256 MiB unpacked, and `main` is not kept under these limits.
+
+`.github/workflows/publish-claude-plugin.yml` runs `scripts/publish-claude-plugin-branch.sh` when the folder changes on `main`. It adds one commit per change and never rewrites the branch. Do not edit the branch by hand.
 
 ## Submit
 
 Submit from the Claude organization that should own the listing (on Team or Enterprise plans an Owner submits), at <https://claude.ai/directory/manage> → **Submit new**:
 
 1. **MCP connector**: `https://api.nyxid.ai/mcp`, OAuth via dynamic client registration.
-2. **Plugin**: this repository and the `integrations/claude-plugin` folder.
+2. **Plugin**: this repository with the branch `claude-plugin`. Leave the plugin path empty.
 
 Before submitting, connect the server as a custom connector in Claude and run the example prompts from the README end to end.
 

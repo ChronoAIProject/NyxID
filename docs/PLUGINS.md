@@ -52,7 +52,7 @@ Never edit generated files by hand. CI fails when they differ from the source.
 | Skill or listing metadata | Bump the version, run `sync-plugins.py`, merge, then publish both stores below. |
 
 - **Codex / ChatGPT:** run `scripts/build-codex-plugin.sh` and upload `dist/nyxid-codex-plugin-<version>.zip` as a new version in the OpenAI plugin portal ([docs/CODEX_PLUGIN.md](CODEX_PLUGIN.md)).
-- **Claude:** resubmit from <https://claude.ai/directory/manage> ([docs/CLAUDE_PLUGIN.md](CLAUDE_PLUGIN.md)). Claude Code users get the new version through `claude plugin update nyxid@nyxid`.
+- **Claude:** the release to `main` updates the branch `claude-plugin`, which the directory follows; resubmit from <https://claude.ai/directory/manage> ([docs/CLAUDE_PLUGIN.md](CLAUDE_PLUGIN.md)). Claude Code users get the new version through `claude plugin update nyxid@nyxid`.
 
 ## App access and consent
 
