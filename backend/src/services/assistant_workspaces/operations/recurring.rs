@@ -483,6 +483,16 @@ async fn review(
     decision: Option<String>,
 ) -> Result<Value> {
     let (row, payload) = proposal::load(state, person, ws, id).await?;
+    if row.approved_at.is_some() {
+        if decision.is_some() {
+            return Err(Error::Missing);
+        }
+        // Someone who left the workspace gets the same answer as a stranger.
+        leave::membership(state, person, ws)
+            .await?
+            .ok_or(Error::Missing)?;
+        return Ok(json!({"confirmed_at":row.approved_at}));
+    }
     let cmd = serde_json::from_value(payload["command"].clone()).map_err(|_| Error::Changed)?;
     let prepared = human(state, person, ws, cmd).await?;
     if payload["expected"] != prepared.binding() {

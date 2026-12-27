@@ -1557,6 +1557,7 @@
   "Yesterday": "昨天",
   "You allowed read-only account access": "你已允許以唯讀方式存取帳號",
   "You allowed {{service}}": "你已允許使用 {{service}}",
+  "You already confirmed this change. It won’t be applied again.": "你已確認過此變更，不會再次套用。",
   "You approved the {{service}} request": "你已核准 {{service}} 請求",
   "You approved the {{service}} request via {{platform}}": "你已透過 {{platform}} 核准 {{service}} 請求",
   "You are in control": "你掌控一切",

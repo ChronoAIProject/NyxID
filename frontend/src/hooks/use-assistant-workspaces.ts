@@ -265,7 +265,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
     }, action.kind === "create" ? createDigest(board, action) : undefined),
     onSuccess: (_, action) => {
       if (action.kind === "recurring" && "proposal" in action) {
-        // A consumed review is no longer readable. Refresh the board, excluding the link itself.
+        // The review page already shows the result. Refresh the board, excluding the link itself.
         return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey.at(-1) === undefined });
       }
       if (action.kind === "leave") {

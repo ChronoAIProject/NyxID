@@ -153,14 +153,14 @@ export const recurring = z.object({
 export type Recurring = z.infer<typeof recurring>;
 const recurringOp = z.enum(["create", "edit", "pause", "resume", "delete"]);
 export type RecurringOp = z.infer<typeof recurringOp>;
-export const recurringReview = z.object({
+export const recurringReview = z.union([z.object({ confirmed_at: z.string() }), z.object({
   review: z.string().min(1), expires_at: z.string(),
   change: z.object({
     ...scheduleFields, workspace: workspaceId, workspace_name: z.string(), member: memberId,
     action: recurringOp, target_name: z.string().optional(), department_name: z.string().optional(),
     agent_owner: actor.optional(), owner_type: z.string(),
   }),
-});
+})]);
 type RecurringCommand = {
   action: RecurringOp; id?: string; revision?: number; title?: string; name?: string; goal?: string;
   assignee?: string; expected_lead?: string; cron?: string; time_zone?: string; missed?: string; overlap?: string;

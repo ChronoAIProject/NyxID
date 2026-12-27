@@ -193,7 +193,9 @@ export function WorkspacesPage() {
       return <p role="alert">{translateUi("This workspace or work item could not be found.")}</p>;
     }
     return <RecurringReview key={JSON.stringify([session, workspace, recurring])}
-      board={{ ...session, workspace }} proposal={recurring} />;
+      board={{ ...session, workspace }} proposal={recurring}>
+      <Workspace board={{ ...session, workspace }} recurring />
+    </RecurringReview>;
   }
   return <div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
     {setup && <PendingSetups key={JSON.stringify([user,session.revision,workspace])} owner={user} revision={session.revision} workspace={workspace} />}
@@ -337,7 +339,7 @@ function WorkspaceList({ places, organizations }: { places: Membership[]; organi
   </div>;
 }
 
-function Workspace({ board, item }: { board: Board; item?: string }) {
+function Workspace({ board, item, recurring }: { board: Board; item?: string; recurring?: boolean }) {
   const { map, tree, activity } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
@@ -355,7 +357,7 @@ function Workspace({ board, item }: { board: Board; item?: string }) {
         header={<><div className="min-w-0 flex-1"><div className={secondary}>{ownerLabel(info.data.owner)}{role && ` · ${label(role)}`}{info.data.state !== "active" && ` · ${label(info.data.state)}`}</div>
           <h1 className={heading}>{info.data.name}</h1></div><BoardSwitch workspace={board.workspace} map /></>}
         back={<Back>{translateUi("Workspaces")}</Back>} />
-    </Suspense> : <BoardView board={board} item={item} work={work} initial={work.data?.pages[0]?.as_of}
+    </Suspense> : <BoardView board={board} item={item} recurring={recurring} work={work} initial={work.data?.pages[0]?.as_of}
       workspace={info.data} role={role} activity={!!activity} organization={directory.data?.organizations[info.data.owner.id ?? ""]} places={directory.data?.workspaces ?? []} />}
     </CapacityVisible>
   </>;
@@ -363,8 +365,8 @@ function Workspace({ board, item }: { board: Board; item?: string }) {
 
 type Names = (actor?: Actor | null) => string;
 type WorkspaceInfo = ReturnType<typeof schema.workspace.parse>;
-function BoardView({ board, work, item, initial, workspace, role, places, activity, organization }: {
-  board: Board; work: Pages & { rows: Item[] }; item?: string; initial?: string | null;
+function BoardView({ board, work, item, recurring, initial, workspace, role, places, activity, organization }: {
+  board: Board; work: Pages & { rows: Item[] }; item?: string; recurring?: boolean; initial?: string | null;
   workspace: WorkspaceInfo; role?: string; places: Membership[]; activity: boolean; organization?: string;
 }) {
   const { name, owner } = workspace;
@@ -450,7 +452,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
           members={members} departments={departments} me={picker.member} problem={problem} />
       </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-6">
-          <RecurringWork board={board} agents={agents} departments={departments} who={who} label={label}
+          <RecurringWork board={board} initialOpen={recurring} agents={agents} departments={departments} who={who} label={label}
             coordinator={workspace.coordinator} member={picker.member} manage={manage} participant={participant} writable={writable} />
           {work.rows.length === 0 && <p className={secondary}>{translateUi("No work items yet.")}</p>}
           {empty && setup(false)}

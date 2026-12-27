@@ -307,6 +307,29 @@ it("reviews the chat link without a form and sends only its bound decision", asy
   expect(actions).toEqual([{ kind: "recurring", proposal: location.recurring, review: "bound" }]);
 });
 
+it("says that a review link was already confirmed and shows the recurring work", async () => {
+  location.recurring = "recurring-00000000-1234-4000-8000-000000000000";
+  mapResponses((view, q) => view !== "recurring" ? undefined
+    : q.has("proposal") ? { confirmed_at: "2026-12-26T14:00:00Z" } : { items: [schedule] });
+  show();
+  expect(await screen.findByText("You already confirmed this change. It won’t be applied again.")).toBeVisible();
+  expect(await screen.findByText("Daily triage")).toBeVisible();
+  expect(screen.queryByText(/This review is unavailable/)).toBeNull();
+  expect(actions).toEqual([]);
+});
+
+it("keeps one generic answer for an expired review and one of another account", async () => {
+  location.recurring = "recurring-00000000-1234-4000-8000-000000000000";
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => {
+    seen.push(endpoint);
+    return Response.json({ error: "missing" }, { status: 404 });
+  };
+  show();
+  expect(await screen.findByText("This review is unavailable. It may have expired or belong to another account.")).toBeVisible();
+  expect(screen.queryByText(/already confirmed/)).toBeNull();
+  expect(seen).toHaveLength(1);
+});
+
 it("does not fetch for a disabled feature or an invalid path", () => {
   login("first", false);
   show();

@@ -1557,6 +1557,7 @@
   "Yesterday": "Yesterday",
   "You allowed read-only account access": "You allowed read-only account access",
   "You allowed {{service}}": "You allowed {{service}}",
+  "You already confirmed this change. It won’t be applied again.": "You already confirmed this change. It won’t be applied again.",
   "You approved the {{service}} request": "You approved the {{service}} request",
   "You approved the {{service}} request via {{platform}}": "You approved the {{service}} request via {{platform}}",
   "You are in control": "You are in control",

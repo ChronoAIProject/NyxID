@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { CalendarClock, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -28,6 +28,7 @@ type Props = {
   writable: boolean;
   label: (code: string) => string;
   who: (actor?: Actor | null) => string;
+  initialOpen?: boolean;
 };
 type Selection = { action: RecurringOp; row?: Recurring };
 
@@ -86,18 +87,25 @@ function Explanation({ action }: { action: RecurringOp }) {
   return <>{t("The coordinator or department lead can check the work and give parts to other agents.")}</>;
 }
 
-export function RecurringReview({ board, proposal }: { board: Board; proposal: string }) {
+// The children show the workspace after a review that was already confirmed.
+export function RecurringReview({ board, proposal, children }: { board: Board; proposal: string; children: ReactNode }) {
   const review = useWorkspaceRead({ ...board, view: "recurring", filters: { proposal } }, recurringReview);
   const submit = useWorkspaceChange(board);
-  const row = review.data?.change;
+  const pending = review.data && "change" in review.data ? review.data : undefined;
+  const row = pending?.change;
   const back = <Link className="type-action-link text-violet-deep" to="/assistant/workspaces"
     search={{ workspace: board.workspace }}>{t("Open workspace")}</Link>;
   if (submit.isSuccess) return <div className="space-y-4"><p role="status">{t("Recurring work updated.")}</p>{back}</div>;
   if (review.isPending) return <p role="status">{t("Loading…")}</p>;
-  if (!row || !review.data || row.workspace !== board.workspace || review.isError) {
+  if (review.isSuccess && "confirmed_at" in review.data) return <div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
+    <p role="status">{t("You already confirmed this change. It won’t be applied again.")}</p>
+    {submit.isError && <p role="alert">{problem(submit.error)}</p>}
+    {children}
+  </div>;
+  if (!pending || !row || row.workspace !== board.workspace || review.isError) {
     return <div className="space-y-4"><p role="alert">{t("This review is unavailable. It may have expired or belong to another account.")}</p>{back}</div>;
   }
-  const { review: digest } = review.data;
+  const { review: digest } = pending;
   return <section className="mx-auto w-full max-w-xl space-y-4 [overflow-wrap:anywhere]">
     <h1 className="type-section-heading">{t("Recurring work")} · <bdi>{row.workspace_name}</bdi></h1>
     <p><Explanation action={row.action} /></p>
@@ -154,7 +162,7 @@ function Row({ row, props, open }: { row: Recurring; props: Props; open: (value:
 }
 
 export function RecurringWork(props: Props) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(!!props.initialOpen);
   const [selection, setSelection] = useState<Selection>();
   const schedules = useWorkspacePages({ ...props.board, view: "recurring" }, recurring, { enabled: open, staleTime: 0 });
   return <section className="border-b border-hairline pb-3">
