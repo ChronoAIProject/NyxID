@@ -16,6 +16,38 @@ use support::*;
 
 const BACK: &str = "https://app.test/callback?from=nyxid";
 
+#[tokio::test]
+async fn prompt_is_optional_and_appears_only_once() {
+    use nyxid_client::Prompt;
+
+    let nyxid = StandIn::start().await.nyxid();
+    let request = SignInRequest::new(BACK).scopes(&["email"]);
+    for (prompt, suffix) in [
+        (None, ""),
+        (Some(Prompt::None), "&prompt=none"),
+        (Some(Prompt::Login), "&prompt=login"),
+        (Some(Prompt::Consent), "&prompt=consent"),
+        (Some(Prompt::LoginConsent), "&prompt=login+consent"),
+    ] {
+        let mut request = request.clone();
+        if let Some(prompt) = prompt {
+            request = request.prompt(Prompt::None).prompt(prompt);
+        }
+        let sign_in = nyxid.start_sign_in(&client(), &request);
+        let memory = serde_json::to_value(sign_in.memory).unwrap();
+        let state = memory["state"].as_str().unwrap();
+        let nonce = memory["nonce"].as_str().unwrap();
+        let verifier = memory["verifier"].as_str().unwrap();
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier));
+        let expected = format!(
+            "response_type=code&client_id=app&redirect_uri=https%3A%2F%2Fapp.test%2Fcallback%3Ffrom%3Dnyxid\
+             &scope=openid+email&state={state}&nonce={nonce}&code_challenge={challenge}\
+             &code_challenge_method=S256{suffix}"
+        );
+        assert!(sign_in.address.query() == Some(&expected));
+    }
+}
+
 fn start(nyxid: &NyxId) -> (SignIn, BTreeMap<String, String>) {
     let request = SignInRequest::new(BACK).scopes(&["profile", "openid", "email"]);
     let sign_in = nyxid.start_sign_in(&client(), &request);
