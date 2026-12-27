@@ -304,7 +304,7 @@ class GateReuseTests(unittest.TestCase):
                 self.assertTrue(decision.reuse, decision.reason)
                 self.assertIn("machine-container", decision.jobs)
                 self.assertIn("coverage-backend", decision.jobs)
-                self.assertNotIn("claude-plugin-validate", decision.jobs)
+                self.assertIn("claude-plugin-validate", decision.jobs)
 
     def test_real_machine_skipped_failed_missing_or_different_tree_is_not_reused(self):
         workflows, _ = _load_workflow_bundle(Path("."), ".github/workflows/ci.yml")
@@ -333,6 +333,7 @@ class GateReuseTests(unittest.TestCase):
             "permissions-test": ("Google Permissions",),
             "rust-client-test": ("Rust Client",),
             "coverage-cli": ("Coverage (CLI)",),
+            "claude-plugin-validate": ("Claude Plugin Validate",),
         }
         for job_id, names in expected.items():
             with self.subTest(job=job_id):
@@ -340,8 +341,6 @@ class GateReuseTests(unittest.TestCase):
                 self.assertEqual(analysis.reusable[job_id].exact_names, names)
         self.assertIn("coverage-frontend", analysis.reusable)
         self.assertEqual(len(analysis.leaf_names), len(set(analysis.leaf_names)))
-        self.assertNotIn("claude-plugin-validate", analysis.reusable)
-        self.assertTrue(_has_event_sensitive_steps(workflow["jobs"]["claude-plugin-validate"]))
         for job_id in ("backend-image-smoke", "coverage-cli-base", "coverage-cli-summary"):
             self.assertNotIn(job_id, analysis.candidates)
 
