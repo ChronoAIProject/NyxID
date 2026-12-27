@@ -80,7 +80,7 @@ pub(super) async fn transfer(
         .find_one(doc! {"_id":&row.agent_id,"user_id":&row.user_id})
         .session(&mut *tx)
         .await?
-        .ok_or_else(changed)?;
+        .ok_or_else(absent)?;
     while let Some(job) = cursor.next(&mut *tx).await.transpose()? {
         let pending = job.card.as_deref();
         let carried = job

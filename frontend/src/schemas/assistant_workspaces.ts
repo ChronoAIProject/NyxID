@@ -47,7 +47,7 @@ export const localWait = z.object({
 export type LocalWait = NonNullable<z.infer<typeof localWait>>;
 export const agent = z.object({
   leadership: z.union([
-    z.object({ status: z.enum(["ready", "owner", "administrator", "unavailable"]) }),
+    z.object({ status: z.enum(["ready", "owner", "administrator", "unavailable", "saving"]) }),
     z.object({ status: z.literal("grant"), review: z.string().min(1), restricted_chat: z.boolean().optional() }),
   ]).optional(),
   revision: z.number().int().positive().optional(),

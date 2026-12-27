@@ -401,7 +401,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
     if name == "inspect_workspace_setup" {
         return object(
-            json!({"proposal_id":string(36),"workspace_id":string(30)}),
+            json!({"proposal_id":string(36),"workspace_id":string(30),"include_archived":{"type":"boolean","description":"Only when asked to include archived workspaces."}}),
             json!([]),
         );
     }

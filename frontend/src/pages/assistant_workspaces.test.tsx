@@ -1895,6 +1895,20 @@ it.each([
     : { kind: "create_department", fields: { name: "Design", leader: pixel.id, description: "", routing: "leader", members: [] } });
 });
 
+it("shows saving without a refusal while a leadership grant syncs", async () => {
+  role = "admin";
+  mapResponses(view => view === "agents" ? { items: [agent, { ...pixel, leadership: { status: "saving" } }] } : undefined);
+  const u = userEvent.setup();
+  show();
+  await u.click(await screen.findByRole("button", { name: "Create department" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await u.type(dialog.getByLabelText("Department name"), "Design");
+  await u.selectOptions(dialog.getByLabelText("Department lead"), pixel.id);
+  expect(dialog.getByRole("status")).toHaveTextContent("Saving…");
+  expect(dialog.queryByRole("alert")).toBeNull();
+  expect(dialog.getByRole("button", { name: "Create department" })).toBeDisabled();
+});
+
 it("keeps the department key after a lost response when the grant is already active", async () => {
   role = "admin";
   let ready = false;

@@ -22,6 +22,7 @@ export function offMessage(agent: Agent) {
 
 export function appointment(agent?: Agent) {
   const hint = agent?.leadership;
+  if (hint?.status === "saving") return { blocked: true, saving: true, text: t("Saving…") };
   if (!agent || !agent.enabled || agent.state !== "active" || hint?.status === "unavailable")
     return { blocked: true, text: t("This agent can’t take this role right now. Check its sharing settings.") };
   if (hint?.status === "owner")

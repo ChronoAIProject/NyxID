@@ -226,7 +226,7 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
         <DialogTitle>{translateUi("Workspace sharing")}</DialogTitle>
         <DialogDescription role="alert">{target.suggestion
           ? translateUi("This draft is out of date. Ask NyxBot for a new one.")
-          : translateUi("Could not confirm workspace sharing. Check the current status and try again.")}</DialogDescription>
+          : translateUi("The sharing settings changed. Reopen sharing and review the new settings before you save.")}</DialogDescription>
       </DialogHeader>;
     }
     return <WorkspaceConsent key={JSON.stringify([current.organization, current.enabled, current.workspace_id, current.tools, current.generation, current.can_describe, current.can_show_details])}
@@ -268,7 +268,7 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
               ? invalidChoice(save.error, false)
               : isRolloutConflict(save.error) ? unavailable()
               : save.error instanceof ApiError && save.error.status === 409
-                ? translateUi("Could not confirm workspace sharing. Reopen the settings to check the current status.")
+                ? sharingConflict(save.error, translateUi("Could not confirm workspace sharing. Reopen the settings to check the current status."))
                 : translateUi("Could not save workspace sharing settings. Try again.")
           } />}
         </GroupedFormScope>
@@ -711,11 +711,40 @@ function isRolloutConflict(error: Error) {
     error.errorResponse.message.endsWith("Sharing this agent with another workspace is temporarily unavailable. Try again later.");
 }
 
+function sharingConflict(error: ApiError, fallback: string) {
+  const message = error.errorResponse.message;
+  if (message.endsWith("The sharing settings changed. Reopen sharing and review the new settings before you save.")) {
+    return translateUi("The sharing settings changed. Reopen sharing and review the new settings before you save.");
+  }
+  if (message.endsWith("This agent is shared with several workspaces. Choose a workspace and press Stop sharing.")) {
+    return translateUi("This agent is shared with several workspaces. Choose a workspace and press Stop sharing.");
+  }
+  if (message.endsWith("The agent’s sharing permissions changed. Reopen sharing and review the permissions before you save.")) {
+    return translateUi("The agent’s sharing permissions changed. Reopen sharing and review the permissions before you save.");
+  }
+  if (message.endsWith("The workspace connection changed. Reopen Agents in this workspace and check the agent before sharing again.")) {
+    return translateUi("The workspace connection changed. Reopen Agents in this workspace and check the agent before sharing again.");
+  }
+  if (message.endsWith("NyxID couldn’t check workspace access. Reopen sharing and try again.")) {
+    return translateUi("NyxID couldn’t check workspace access. Reopen sharing and try again.");
+  }
+  if (message.endsWith("Sharing is still updating. Wait for it to finish, then reopen sharing.")) {
+    return translateUi("Sharing is still updating. Wait for it to finish, then reopen sharing.");
+  }
+  if (message.endsWith("This sharing option is temporarily unavailable. Reopen sharing after the update.")) {
+    return translateUi("This sharing option is temporarily unavailable. Reopen sharing after the update.");
+  }
+  if (message.endsWith("The agent changed since the review. Ask NyxBot for a new sharing review.")) {
+    return translateUi("The agent changed since the review. Ask NyxBot for a new sharing review.");
+  }
+  return fallback;
+}
+
 function shareError(error: Error) {
   if (error instanceof ApiError) {
     if (error.status === 400) return invalidChoice(error, true);
     if (isRolloutConflict(error)) return unavailable();
-    if (error.status === 409) return translateUi("Could not confirm workspace sharing. Check the current status and try again.");
+    if (error.status === 409) return sharingConflict(error, translateUi("Could not confirm workspace sharing. Check the current status and try again."));
     if (error.status === 404) return translateUi("Agent sharing is unavailable in this workspace.");
     if (error.status === 403) return translateUi("You don’t have access to this workspace or action.");
   }

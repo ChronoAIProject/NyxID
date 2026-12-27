@@ -52,6 +52,12 @@ impl Service {
                 .unwrap(),
         )
         .unwrap();
+        if r.url.path() == "/v1/people/workspaces" {
+            assert_ne!(claims["delegated"], true);
+            return ok(
+                json!({"can_create_for":[],"workspaces":[{"id":WS,"name":"Team","role":self.role,"state":"archived","entered":true,"owner":{"type":"person","id":subject}}]}),
+            );
+        }
         assert_eq!(claims["sub"], subject);
         let person = claims["sid"].is_string() && claims.get("delegated").is_none();
         if !person {
@@ -364,6 +370,20 @@ async fn workspace_recurring_private_link_bound_to_person_workspace_and_single_c
     let server = tests::directory_fixture(&mut f).await;
     let remote = service(&server, p).await;
     tests::flag(&f, flags::WORKSPACE_SETUP_FLAG_KEY, false).await;
+    for include in [false, true] {
+        let listing = Box::pin(propose(
+            &f.state,
+            &f.chat,
+            "workspace_recurring",
+            &json!({"action":"list","include_archived":include}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            listing["workspaces"].as_array().unwrap().len(),
+            usize::from(include)
+        );
+    }
     let name = "workspace_recurring";
     let mut cmd = create();
     cmd["workspace_id"] = json!(WS);

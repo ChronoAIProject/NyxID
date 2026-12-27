@@ -68,7 +68,14 @@ configured service account calls `findWorkspaces` with the session subject
 and active organization IDs read from the primary, up to 100 per call.
 [Private setup](#workspace-setup-in-chat) may also check eligible destinations
 through this call using the authenticated chat owner. No person token is
-issued to the chat. For a specific connected destination in that result,
+issued to the chat. Workspace pickers in setup, private work lists and
+recurring work show active destinations first. Include archived destinations
+only with an explicit `include_archived` request. A private delegated list
+uses the service account's `findWorkspaces` with an empty organization list
+to obtain state for entered memberships. Match the ID, name and role against
+`getMe` and mark incomplete or inconsistent results partial. The person-only
+`getMyWorkspaces` operation stays outside delegated authority.
+For a specific connected destination in the setup result,
 the private tool can read the stop state and reason as the configured
 runtime. It checks the owner turn again before returning the projection.
 The receiver verifies each candidate and returns accessible workspaces,
@@ -456,6 +463,8 @@ someone else can grant it, the appointment can still proceed without a
 grant. The agent can route and review work. Explain who can enable
 creation under **Agents**. Reject attempts to grant on someone else's
 behalf and block an appointment when the share cannot be verified.
+While a desired share for the same agent and owner is pending or retrying,
+the hint is `saving`. Wait for publication before using the new permission.
 An external runtime controls its own tools.
 
 Agent pages check the viewer's personal sharing flags once per request.
@@ -1368,6 +1377,12 @@ current organization administrators receive its private limit notices.
 
 ### Registration and withdrawal
 
+Before saving, retry a transient directory read once within the existing
+deadline and honor Retry-After. A refusal ends the check. Preserve the
+reviewed version, generation and permissions. Never repeat a write to
+recover a read. On conflict identify what changed and how to review it,
+choose a destination or wait for a pending change.
+
 The runtime authenticates with its own service account. Share one HTTP
 connection pool per runtime configuration and address, even across token
 renewals. Reuse the service token until a minute before expiry. A 401
@@ -1787,7 +1802,7 @@ overrides. Do not publish different agent names to the workspace.
 
 | Tool | Contract |
 | --- | --- |
-| `nyxid__guild_list_workspaces` | Show up to 25 desired shares with audience, coordinator and a selection tied to the chat, agent, generation and destination. For personal reads include other active memberships with a read-only selection. Follow `next_cursor` for more. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
+| `nyxid__guild_list_workspaces` | Show up to 25 desired shares with audience, coordinator and a selection tied to the chat, agent, generation and destination. For personal reads include other active memberships with a read-only selection. Include archived memberships after active ones only with `include_archived: true`. Report state and exclude archived memberships from reconnection suggestions. Follow `next_cursor` for more. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. Never return private resources or key references. |
 | `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. A cursor belongs to one of the two lists. |
 | `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure. Missing and inaccessible work look alike. During a held run use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |

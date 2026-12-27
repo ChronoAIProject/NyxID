@@ -309,7 +309,7 @@ pub(crate) async fn human(
             apply::resume(state, person, id, r).await?;
             Box::pin(card(state, actor, id, Request::Read(None))).await?
         }
-        Request::Inventory => inventory::inspect(state, actor).await?,
+        Request::Inventory => inventory::inspect(state, actor, true).await?,
         Request::List(conversation) => {
             let owner = actor.owner();
             let mut list = store::list(&state.db, &owner, &conversation).await?;
@@ -659,7 +659,8 @@ async fn propose(
             result["progress"] = card["progress"].clone();
             result
         } else {
-            let mut value = inventory::inspect(state, actor).await?;
+            let mut value =
+                inventory::inspect(state, actor, args["include_archived"] == true).await?;
             let mut list = store::list(&state.db, &chat.user_id, &chat.conversation_id).await?;
             value["proposals"] = list["proposals"].take();
             value
