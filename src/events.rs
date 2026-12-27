@@ -18,6 +18,7 @@ const OLDEST: u64 = 300;
 
 /// One event.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Event {
     /// It stays the same when NyxID sends the event again. Do nothing for one that you already handled.
     pub id: String,
@@ -25,6 +26,17 @@ pub struct Event {
     pub occurred_at: String,
     /// What happened.
     pub change: Change,
+}
+
+impl Event {
+    /// For your own tests.
+    pub fn new(id: impl Into<String>, occurred_at: impl Into<String>, change: Change) -> Self {
+        Self {
+            id: id.into(),
+            occurred_at: occurred_at.into(),
+            change,
+        }
+    }
 }
 
 /// What is no longer true.
