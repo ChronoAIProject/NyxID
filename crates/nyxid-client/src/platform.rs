@@ -11,6 +11,11 @@ pub(crate) use tokio::{
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) use web::*;
 
+#[cfg(feature = "device-sign-in")]
+pub(crate) async fn sleep(delay: std::time::Duration) {
+    let _ = timeout(delay, std::future::pending::<()>()).await;
+}
+
 pub(crate) fn now() -> i64 {
     let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)

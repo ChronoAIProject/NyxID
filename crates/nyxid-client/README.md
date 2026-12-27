@@ -33,12 +33,17 @@ For [web pages](../../docs/RUST_CLIENT.md#in-a-web-page), disable the default fe
 `browser` and `rust-crypto`. Supply a `Transport` that uses `on_page` to run Fetch locally.
 `NyxId` and its futures stay `Send`. The `browser` feature has no effect on native builds.
 
+For [short codes and QR codes](../../docs/RUST_CLIENT.md#sign-in-with-a-short-code-or-qr-code),
+enable `device-sign-in`. Use `request_device` to let the person choose their grant or
+`request_agent_key` to accept only a restricted credential.
+
 Run its tests in this directory with `cargo test`. They need no database and no NyxID.
 
 For the browser tests, install the `wasm32-unknown-unknown` target and Node. Install
 `wasm-bindgen-test-runner` from `wasm-bindgen-cli` at the `wasm-bindgen` version in `Cargo.lock`.
 
 ```sh
-CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
-  cargo test --locked --target wasm32-unknown-unknown --no-default-features --features browser,rust-crypto --test browser
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner WASM_BINDGEN_TEST_TIMEOUT=90 \
+  cargo test --locked --target wasm32-unknown-unknown --no-default-features \
+  --features browser,rust-crypto,device-sign-in --test browser --test device
 ```

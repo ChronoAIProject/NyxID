@@ -35,6 +35,8 @@ compile_error!("choose one of the features `aws-lc-rs` and `rust-crypto` to chec
 compile_error!("choose only one of the features `aws-lc-rs` and `rust-crypto`");
 
 mod ask;
+#[cfg(feature = "device-sign-in")]
+pub mod device;
 mod error;
 pub mod events;
 mod headers;
