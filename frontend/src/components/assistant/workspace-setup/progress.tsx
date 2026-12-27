@@ -93,9 +93,13 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
     {status === "paused" && workspace && permissions.map(step => step.index !== null &&
       <CmaSetupDecision key={step.index} card={card} scope={scope} index={step.index} />)}
     {!stopped && card.agents.some(a => a.kind === "connected") && <p>{t("Keep Heca open for Heca agents. For command-line agents, sign in with NyxID on your computer.")}</p>}
+    {status === "complete" && workspace && steps.some(step =>
+      step.kind === "register" && step.computer_agent && step.index !== null && !card.agents[step.index]?.id) &&
+      <ConnectComputer board={{ user: scope.owner, revision: scope.revision, workspace }}
+        proposal={card.proposal_id} showName />}
     {status === "complete" && workspace && steps.map(step => {
       const agent = step.index === null ? undefined : card.agents[step.index];
-      return step.kind === "register" && step.status === "done" && step.computer_agent && agent?.kind === "connected" &&
+      return step.kind === "register" && step.status === "done" && step.computer_agent && agent?.kind === "connected" && agent.id &&
         <ConnectComputer key={step.computer_agent} board={{ user: scope.owner, revision: scope.revision, workspace }}
           agent={step.computer_agent} name={agent.name} showName />;
     })}

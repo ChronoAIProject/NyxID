@@ -176,6 +176,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::guild::REPLAY_READINESS,
     super::guild::MULTI_SHARE_READINESS,
     super::assistant_workspaces::setup::READINESS,
+    super::assistant_workspaces::setup::COMPUTER_READY,
     super::assistant_workspaces::setup::CREATE_READY,
     super::assistant_workspaces::setup::cma::READY,
     super::assistant_workspaces::setup::cma::planning::READY,

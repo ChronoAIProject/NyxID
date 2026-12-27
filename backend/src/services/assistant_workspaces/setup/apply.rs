@@ -84,7 +84,9 @@ fn steps_for(
         for (i, a) in plan.agents.iter().enumerate() {
             if a.kind == Kind::Connected {
                 add("register", Some(i as i32));
-                add("bind", Some(i as i32));
+                if a.id.is_some() {
+                    add("bind", Some(i as i32));
+                }
             }
         }
     }
@@ -134,7 +136,12 @@ pub(in crate::services::assistant_workspaces) fn remote(
 ) -> Option<&str> {
     let i = Some(index as i32);
     result(run, "share", i)
-        .or_else(|| result(run, "bind", i))
+        .or_else(|| {
+            // Never unblock assignments on a keyed registration until its
+            // binding receipt has also been recorded.
+            let keyed = run.steps.iter().any(|s| s.kind == "bind" && s.index == i);
+            result(run, if keyed { "bind" } else { "register" }, i)
+        })
         .or_else(|| result(run, "cma_registration", i))
 }
 
@@ -1031,6 +1038,14 @@ async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
         )
     {
         return Err(Error::Changed);
+    }
+    if plan
+        .agents
+        .iter()
+        .any(|a| a.kind == Kind::Connected && a.name.is_some())
+        && !computers_enabled(state).await
+    {
+        return Err(Error::Unavailable);
     }
     let expected = steps_for(head, &plan, person, run.start_goal, run.nonce.clone());
     if expected.steps.len() != run.steps.len()

@@ -122,7 +122,7 @@ beforeEach(() => {
     if (path.startsWith("?conversation_id=")) return Response.json({ proposals: [current] });
     if (refusedRead) return Response.json({ error: "untrusted response" }, { status: refusedRead });
     if (path === "/inventory") return Response.json({
-      ...access, cma_available: true, agents: [...current.agents.filter(a => a.id),
+      ...access, cma_available: true, computer_available: true, agents: [...current.agents.filter(a => a.id),
         { kind: "cma", name: "Illustrator", id: "art", ready: true }], organizations: [], models: [{ id: "mini", name: "Mini" }],
     });
     return Response.json(path.endsWith("?version=1") ? { ...fixture(), current_version: current.version } : current);
@@ -228,6 +228,20 @@ it("explains incoming Full access before saving, preserves all other settings an
   expect(writes[0]?.data.plan).toEqual({ ...plan, agents: plan.agents.map(a => a.ref === "writer" ? { ...a, mode: "autopilot" } : a) });
   expect(current.confirmed_agents).toEqual([]);
   expect(screen.getByText("Full access")).toBeVisible();
+});
+
+it("adds a computer by name without requiring a key", async () => {
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await u.selectOptions(await dialog.findByLabelText("Add agent"), "computer");
+  await u.type(dialog.getByLabelText("Agent name"), "Reviewer");
+  await u.type(dialog.getByLabelText("Agent job"), "Review changes");
+  await u.click(click("Save new draft"));
+  await screen.findByText("Draft 2");
+  const agent = (writes[0]!.data.plan as Plan).agents[3];
+  expect(agent).toMatchObject({ kind: "connected", name: "Reviewer", job: "Review changes" });
+  expect(agent).not.toHaveProperty("id");
 });
 
 it("edits the closed plan, adding a specialist and department with only agent choices", async () => {
@@ -648,6 +662,36 @@ it("binds organization publication to the policy shown on the individual card", 
   expect(within(dialog).getByText("Studio Team")).toBeVisible();
   await u.click(click("Approve publication"));
   await waitFor(() => expect(writes[1]?.data).toMatchObject({ agent_ref: "lead", access: "workspace", publication_version: "approved" }));
+});
+
+it("offers one settings file with separate tools and repository access for two computer agents", async () => {
+  const input = structuredClone(plan);
+  const workspace = "wsp_00000000000000000000000000";
+  const agents = ["Coder", "Reviewer"].map((name, i) => {
+    input.agents[i + 1] = { ref: i ? "writer" : "lead", kind: "connected", name, job: name,
+      machine_ids: [], skill_ids: [], services: [] };
+    return { id: "agt_" + String(i).padStart(26, "0"), name,
+      claude: { read: name + " read", edit: name + " edit" },
+      codex: { read: name + " read codex", edit: name + " edit codex" } };
+  });
+  current = fixture(1, input);
+  current.status = "approved";
+  current.progress = { status: "complete", workspace_id: workspace, start_goal: false,
+    steps: agents.map((agent, index) => ({ kind: "register", index: index + 1, status: "done", computer_agent: agent.id })) };
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = request => {
+    if (!request.endpoint.includes("view=computer")) return original(request);
+    expect(request.endpoint).toContain("proposal=" + id);
+    expect(request.endpoint).toContain("workspace=" + workspace);
+    return Response.json({ header: "runtime ", agents });
+  };
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /One settings file/ }));
+  const coder = within(await screen.findByRole("group", { name: "Coder" }));
+  await u.selectOptions(coder.getByLabelText("Coding tool"), "codex");
+  await u.selectOptions(coder.getByLabelText("Repository access"), "edit");
+  expect(screen.getByLabelText("guild-runner.toml")).toHaveTextContent("runtime Coder edit codex Reviewer read");
+  expect(screen.getAllByRole("button", { name: "Copy settings" })).toHaveLength(1);
 });
 
 it("links each completed connected registration by its workspace agent ID only when configured", async () => {

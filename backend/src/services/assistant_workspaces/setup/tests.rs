@@ -702,17 +702,20 @@ async fn workspace_setup_personal_key_ready_cma_and_missing_keys_block() {
     .await
     .unwrap();
     p["agents"][1].as_object_mut().unwrap().remove("id");
-    let missing = propose(state, &f.chat, "draft_workspace", &json!({"plan":p}))
+    let (reply, error) = Box::pin(tool(state, &f.chat, "draft_workspace", &json!({"plan":p})))
         .await
         .unwrap();
-    let card = human(state, person, proposal_id(&missing), Request::Read(None))
+    assert!(error);
+    assert_eq!(reply["path"], "agents[1].name");
+    assert!(reply["fix"].as_str().unwrap().contains("Heca"));
+    // Older unbound records must never acquire a new kind of consent.
+    let legacy: Plan = serde_json::from_value(p).unwrap();
+    legacy.validate(true).unwrap();
+    let old = Box::pin(inventory::resolve(state, Actor::Human(person), &legacy))
         .await
         .unwrap();
-    assert_eq!(card["agents"][1]["ready"], false);
-    assert_eq!(
-        card["agents"][1]["key_request"],
-        "nyxid__create_key_request"
-    );
+    assert_eq!(old["agents"][1]["ready"], false);
+    assert_eq!(old["agents"][1]["key_request"], "nyxid__create_key_request");
     state
         .db
         .collection::<Document>(crate::models::api_key::COLLECTION_NAME)
@@ -1181,10 +1184,26 @@ async fn workspace_setup_diagnostics_use_only_schema_paths_and_closed_reasons() 
         ))
         .await;
         assert!(error);
-        assert_eq!(
-            reply,
-            json!({"error":"invalid","path":path,"reason":reason})
-        );
+        assert_eq!(reply["error"], "invalid");
+        assert_eq!(reply["path"], path);
+        assert_eq!(reply["reason"], reason);
+        assert!(reply["fix"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(!reply.to_string().contains("private-"));
+        match field {
+            "services" => assert_eq!(reply["expected"]["required"], json!(["id"])),
+            "mode" => assert_eq!(
+                reply["expected"]["enum"],
+                json!(["nyxmode", "ask_every_time"])
+            ),
+            "private-name" => assert!(
+                reply["expected"]["allowed_fields"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("job"))
+            ),
+            "lead" => assert!(reply["fix"].as_str().unwrap().contains("coordinator")),
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -1278,7 +1297,14 @@ async fn workspace_setup_human_edit_returns_the_tool_issue_at_the_selected_field
         tool(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
             .await
             .unwrap(),
-        (expected, true)
+        (
+            schema::diagnostic(
+                "draft_workspace",
+                "agents[1].services[0]",
+                "unknown_service"
+            ),
+            true
+        )
     );
 }
 

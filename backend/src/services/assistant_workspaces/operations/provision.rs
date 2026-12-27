@@ -312,8 +312,8 @@ pub(super) fn register(
 }
 
 // Connected-agent setup is intentionally independent of key issuance.
-// Revalidate both the personal key metadata and the private stream principal
-// at registration and binding. No raw key material crosses this interface.
+// Verify the private stream principal and, only for keyed programs,
+// the reviewed personal key metadata at registration and binding.
 async fn connected(
     w: &Work<'_>,
     ticket: &Ticket,
@@ -322,8 +322,8 @@ async fn connected(
     s: &Step,
 ) -> Result<String> {
     let i = s.index.ok_or(Error::Changed)? as usize;
-    let key_id = w.plan.agents[i].id.as_deref().ok_or(Error::Changed)?;
-    let key = Uuid::parse_str(key_id).map_err(|_| Error::Changed)?;
+    let spec = &w.plan.agents[i];
+    let key_id = spec.id.as_deref();
     let runtime = checked_runtime(w).await?;
     let external = w
         .run
@@ -336,8 +336,12 @@ async fn connected(
     let known = agents
         .iter()
         .find(|v| v["runtime_id"] == runtime.as_str() && v["external_id"] == external.to_string());
-    let personal = personal_key(&w.state.db, &w.head.user_id, key_id).await?;
-    require(personal.name == w.payload["resolved"]["agents"][i]["name"])?;
+    let name = match (key_id, &spec.name) {
+        (Some(id), None) => personal_key(&w.state.db, &w.head.user_id, id).await?.name,
+        (None, Some(name)) if s.kind == "register" => name.clone(),
+        _ => return Err(Error::Changed),
+    };
+    require(name == w.payload["resolved"]["agents"][i]["name"])?;
     let access = w.plan.agents[i].access.unwrap_or_default();
     if access != crate::models::guild_share::Assignment::Owner {
         require(
@@ -353,7 +357,8 @@ async fn connected(
                 && v["state"] == "active"
                 && v["access"] == json!(access)
                 && v["enabled"] == true
-                && v["name"] == personal.name,
+                && v["name"] == name
+                && (key_id.is_some() || v["key_ids"].is_null() || v["key_ids"] == json!([])),
         )?;
         id(&v["id"])
     };
@@ -362,7 +367,7 @@ async fn connected(
             return Ok(check(v)?.to_string());
         }
         may_write(s)?;
-        require(guild_client::contract::common::name_problem(&personal.name).is_none())?;
+        require(guild_client::contract::common::name_problem(&name).is_none())?;
         let req = register(
             w.state,
             w.person,
@@ -370,13 +375,15 @@ async fn connected(
             &runtime,
             &external,
             PersonalAgent {
-                name: personal.name.clone(),
+                name: name.clone(),
                 description: w.plan.agents[i].job.clone(),
                 access: crate::services::guild::assignment::remote(access),
             },
         )?;
         return Ok(check(&write(w, ticket, req).await?)?.to_string());
     }
+    let key_id = key_id.ok_or(Error::Changed)?;
+    let key = Uuid::parse_str(key_id).map_err(|_| Error::Changed)?;
     let v = known.ok_or(Error::Changed)?;
     let agent = check(v)?;
     require(Some(agent.as_str()) == result(w.run, "register", s.index))?;
@@ -537,7 +544,10 @@ async fn workers(
             require(
                 row["runtime_id"] == result(w.run, "runtime", None).ok_or(Error::Changed)?
                     && row["external_id"] == register.key
-                    && row["key_ids"] == json!([w.plan.agents[i].id]),
+                    && match &w.plan.agents[i].id {
+                        Some(id) => row["key_ids"] == json!([id]),
+                        None => row["key_ids"].is_null() || row["key_ids"] == json!([]),
+                    },
             )?;
         }
     }

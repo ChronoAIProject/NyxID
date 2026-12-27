@@ -73,3 +73,42 @@ pub(in crate::services::assistant_workspaces) async fn load(
         .map_err(|_| Error::Missing)?;
     Ok((ws, action))
 }
+
+// Only the server's completed receipts identify registrations for a file.
+// Loading settings never resumes a setup or sends a write.
+pub(in crate::services::assistant_workspaces) async fn completed(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    id: &str,
+) -> Result<(String, Vec<(String, String)>)> {
+    Actor::Human(person).check(state, true).await?;
+    let head = store::current(&state.db, &person.user.to_string(), id).await?;
+    let run = head
+        .creation
+        .as_ref()
+        .filter(|r| r.complete && !r.stopped)
+        .ok_or(Error::Changed)?;
+    if apply::result(run, "workspace", None) != Some(ws.as_str()) {
+        return Err(Error::Refused);
+    }
+    let (_, payload) = store::open(state, &head, head.generation).await?;
+    let plan: Plan = serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+    plan.validate(true)?;
+    let runtime = apply::result(run, "runtime", None).ok_or(Error::Changed)?;
+    let mut ids = Vec::new();
+    for (i, a) in plan.agents.iter().enumerate() {
+        if a.kind == schema::Kind::Connected && a.id.is_none() && a.name.is_some() {
+            let step = run
+                .steps
+                .iter()
+                .find(|s| s.kind == "register" && s.index == Some(i as i32))
+                .ok_or(Error::Changed)?;
+            ids.push((step.result.clone().ok_or(Error::Changed)?, step.key.clone()));
+        }
+    }
+    if ids.is_empty() {
+        return Err(Error::Changed);
+    }
+    Ok((runtime.into(), ids))
+}

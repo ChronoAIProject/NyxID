@@ -21,9 +21,12 @@ import { DecisionCardInteractionBlocked } from "./decision-card-presentation";
 const guide = "https://github.com/ChronoAIProject/chrono-guild/blob/main/docs/runner.md#get-the-runner";
 const options = z.object({ read: z.string().min(1), edit: z.string().min(1) });
 const target = z.object({ id: id("agt"), name: z.string() });
-const settings = z.union([z.object({ id: id("agt"), heca: z.literal(true) }), target.extend({
+const registration = target.extend({
   last_seen_at: z.iso.datetime({ offset: true }).nullish(), claude: options, codex: options,
-})]);
+});
+const settings = z.union([z.object({ id: id("agt"), heca: z.literal(true) }), registration,
+  z.object({ header: z.string().min(1), agents: z.array(registration).min(1).max(32) }),
+]);
 const preview = z.object({
   workspace: workspaceId, name: z.string(), conversation: z.string(),
   agents: target.array().optional(), heca: z.literal(true).optional(), add: z.string().optional(),
@@ -43,45 +46,61 @@ export function ComputerStatus({ seen }: { seen?: string | null }) {
     : t("Last seen {{time}}", { time: new Date(at).toLocaleString(language) });
 }
 
-function Settings({ board, agent }: { board: Board; agent: string }) {
+type Runner = { program: "claude" | "codex"; access: "read" | "edit" };
+const defaults: Runner = { program: "claude", access: "read" };
+type Destination = { agent: string; proposal?: never } | { proposal: string; agent?: never };
+
+function Settings({ board, agent, proposal }: { board: Board } & Destination) {
   const { t } = useCardTranslation();
-  const [program, setProgram] = useState<"claude" | "codex">("claude");
-  const [access, setAccess] = useState<"read" | "edit">("read");
+  const [choices, setChoices] = useState<Record<string, Runner>>({});
   const [copied, setCopied] = useState<{ content: string; ok: boolean }>();
-  const query = useWorkspaceRead({ ...board, view: "computer", filters: { agent } }, settings);
+  const query = useWorkspaceRead({ ...board, view: "computer", filters: { agent, proposal } }, settings);
   const data = query.data;
-  if (query.error || (data && data.id !== agent)) return <p role="alert">{t("Couldn’t load this agent’s settings. Check your workspace access.")}</p>;
+  if (query.error || (data && ("id" in data ? data.id !== agent : !proposal))) return <p role="alert">{t("Couldn’t load this agent’s settings. Check your workspace access.")}</p>;
   if (!data) return <p role="status">{t("Loading…")}</p>;
   if ("heca" in data) return <p role="status">{t("Heca runs this agent. Keep Heca open on that computer.")}</p>;
-  const content = data[program][access];
+  const agents = "agents" in data ? data.agents : [data];
+  // The server serializes complete TOML tables. No names or descriptions
+  // from the card are interpolated into the file here.
+  const content = ("header" in data ? data.header : "") + agents.map(row => {
+    const { program, access } = choices[row.id] ?? defaults;
+    return row[program][access];
+  }).join("\n");
   return <div className="min-w-0 space-y-3 type-secondary">
-    <div className="flex flex-wrap justify-between gap-2">
+    {"id" in data && <div className="flex flex-wrap justify-between gap-2">
       <bdi className="type-body-strong [overflow-wrap:anywhere]">{data.name}</bdi>
       <span><ComputerStatus key={data.last_seen_at} seen={data.last_seen_at} /></span>
-    </div>
+    </div>}
     <p>{t("Agents on this computer can also give work to this workspace.")}</p>
     <ol className="list-decimal space-y-4 pl-5 marker:text-muted-foreground">
       <li><a className="inline-flex items-center gap-1 type-action-link text-primary-text" href={guide} target="_blank" rel="noopener noreferrer">
         {t("Get the runner")} <ExternalLink className="size-3" /></a></li>
       <li className="space-y-2">
-        <p>{t("Save this as guild-runner.toml. Replace the repository path with the path to your Git repository. Keep the agent ID unchanged.")}</p>
-        <div className="grid gap-2 sm:grid-cols-2">
-          <Label className="block">{t("Coding tool")}
-            <NativeSelect className="mt-1 w-full" value={program} onChange={e => setProgram(e.target.value === "codex" ? "codex" : "claude")}>
-              <option value="claude">{t("Claude Code")}</option><option value="codex">{t("Codex")}</option>
-            </NativeSelect>
-          </Label>
-          <Label className="block">{t("Repository access")}
-            <NativeSelect className="mt-1 w-full" value={access} onChange={e => setAccess(e.target.value === "edit" ? "edit" : "read")}>
-              <option value="read">{t("Read only")}</option><option value="edit">{t("Read and edit")}</option>
-            </NativeSelect>
-          </Label>
-        </div>
-        {access === "edit" && <p className="text-ask">{program === "codex"
-          ? t("The tool can change files and may run commands without asking.")
-          : t("The tool can change files without asking. It runs other commands only if you allow them.")}</p>}
-        {program === "claude" && <p>{t("To let it run a command such as your tests, add this line below the program line.")}
-          <code dir="ltr" className="mt-1 block type-code [overflow-wrap:anywhere]">{'arguments = ["--allowedTools", "Bash(npm test)"]'}</code></p>}
+        <p>{proposal ? t("Save this as guild-runner.toml. Set the repository path for each agent and keep every agent ID unchanged.") : t("Save this as guild-runner.toml. Replace the repository path with the path to your Git repository. Keep the agent ID unchanged.")}</p>
+        {agents.map(row => {
+          const { program, access } = choices[row.id] ?? defaults;
+          const change = (value: Runner) => setChoices(previous => ({ ...previous, [row.id]: value }));
+          return <fieldset className="space-y-2" key={row.id}>
+            {proposal && <Label asChild><legend className="[overflow-wrap:anywhere]"><bdi>{row.name}</bdi></legend></Label>}
+            <div className="grid gap-2 sm:grid-cols-2">
+              <Label className="block">{t("Coding tool")}
+                <NativeSelect className="mt-1 w-full" value={program} onChange={e => change({ program: e.target.value === "codex" ? "codex" : "claude", access })}>
+                  <option value="claude">{t("Claude Code")}</option><option value="codex">{t("Codex")}</option>
+                </NativeSelect>
+              </Label>
+              <Label className="block">{t("Repository access")}
+                <NativeSelect className="mt-1 w-full" value={access} onChange={e => change({ program, access: e.target.value === "edit" ? "edit" : "read" })}>
+                  <option value="read">{t("Read only")}</option><option value="edit">{t("Read and edit")}</option>
+                </NativeSelect>
+              </Label>
+            </div>
+            {access === "edit" && <p className="text-ask">{program === "codex"
+              ? t("The tool can change files and may run commands without asking.")
+              : t("The tool can change files without asking. It runs other commands only if you allow them.")}</p>}
+            {program === "claude" && <p>{t("To let it run a command such as your tests, add this line below the program line.")}
+              <code dir="ltr" className="mt-1 block type-code [overflow-wrap:anywhere]">{'arguments = ["--allowedTools", "Bash(npm test)"]'}</code></p>}
+          </fieldset>;
+        })}
         <pre dir="ltr" tabIndex={0} aria-label="guild-runner.toml" className="max-h-56 overflow-auto rounded-lg bg-field p-3 type-code">{content}</pre>
         <Button size="sm" onClick={async () => {
           try { await navigator.clipboard.writeText(content); setCopied({ content, ok: true }); }
@@ -96,24 +115,24 @@ function Settings({ board, agent }: { board: Board; agent: string }) {
   </div>;
 }
 
-function SettingsDialog({ board, agent, close }: { board: Board; agent: string; close: () => void }) {
+function SettingsDialog({ board, close, ...destination }: { board: Board; close: () => void } & Destination) {
   const { t } = useCardTranslation();
   return <Dialog open onOpenChange={open => { if (!open) close(); }}>
     <DialogContent aria-describedby={undefined} className="max-h-[90dvh] overflow-y-auto">
       <DialogHeader><DialogTitle>{t("Connect your computer")}</DialogTitle></DialogHeader>
-      <Settings board={board} agent={agent} />
+      <Settings board={board} {...destination} />
     </DialogContent>
   </Dialog>;
 }
 
-export function ConnectComputer({ board, agent, name, showName }: { board: Board; agent: string; name: string; showName?: boolean }) {
+export function ConnectComputer({ board, name, showName, ...destination }: { board: Board; name?: string; showName?: boolean } & Destination) {
   const { t } = useCardTranslation();
   const [open, show] = useState(false);
   return <>
     <Button size="sm" variant="link" className="h-auto whitespace-normal px-0 text-left [overflow-wrap:anywhere]" onClick={() => show(true)}>
-      {t("Connect your computer")}<span className={showName ? undefined : "sr-only"}> · <bdi>{name}</bdi></span>
+      {t("Connect your computer")}<span className={showName ? undefined : "sr-only"}> · <bdi>{destination.proposal ? t("One settings file for all agents on this computer") : name}</bdi></span>
     </Button>
-    {open && <SettingsDialog board={board} agent={agent} close={() => show(false)} />}
+    {open && <SettingsDialog board={board} {...destination} close={() => show(false)} />}
   </>;
 }
 
