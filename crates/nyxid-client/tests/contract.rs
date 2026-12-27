@@ -174,9 +174,8 @@ async fn it_reads_every_answer() {
     );
 
     stand_in.answer("/oauth/token", 200, example("/grant/refresh"));
-    let refreshed = nyxid.refresh(&client(), &"token".into()).await.unwrap();
-    assert_eq!(refreshed.id_token, Ok(None));
-    let tokens = refreshed.tokens;
+    let (tokens, id_token) = nyxid.refresh(&client(), &"token".into()).await.unwrap();
+    assert_eq!(id_token.check(PERSON).await, Ok(None));
     assert_eq!((tokens.expires_in.as_secs(), tokens.scopes), (900, None));
 
     stand_in.answer("/oauth/userinfo", 200, example("/userinfo"));

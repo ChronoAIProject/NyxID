@@ -21,7 +21,10 @@ pub enum Caller {
 }
 
 /// An agent that calls through NyxID.
+///
+/// For your own tests, begin with `Agent::default()` and set the fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Agent {
     /// The key that made the call. None if NyxID acts for someone without one.
     pub key: Option<AgentKey>,
@@ -33,11 +36,22 @@ pub struct Agent {
 
 /// An agent key of NyxID.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AgentKey {
     /// Its id, never the key itself.
     pub id: String,
     /// The person or organization whose key it is.
     pub owner: String,
+}
+
+impl AgentKey {
+    /// For your own tests, or for a key that your server remembers.
+    pub fn new(id: impl Into<String>, owner: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            owner: owner.into(),
+        }
+    }
 }
 
 /// Who holds an access token.

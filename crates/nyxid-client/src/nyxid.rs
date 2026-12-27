@@ -1,13 +1,14 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use http::{Request, StatusCode, header};
-use serde::{Deserialize, Deserializer};
+use http::{HeaderValue, Request, StatusCode, header};
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::{sync::Semaphore, time::Instant};
 use url::Url;
 
 use crate::{
-    Error, Secret, SettingsError, Transport, TransportError, keys::Keys,
+    Error, NoAnswer, Secret, SettingsError, Transport,
+    keys::{Keys, Need},
     transport::default_transport,
 };
 
@@ -21,45 +22,9 @@ const QUESTIONS_AT_ONCE: usize = 32;
 /// No answer of NyxID is close to this size.
 const LONGEST_ANSWER: usize = 1024 * 1024;
 
-/// Where NyxID is and how its tokens name it.
-#[derive(Clone, Debug)]
-pub struct Settings {
-    /// The address of NyxID's API, such as `https://nyx-api.example.com`.
-    pub url: String,
-    /// `iss` of its tokens.
-    pub issuer: String,
-    /// `aud` of its access tokens.
-    pub audience: String,
-}
-
-impl Settings {
-    /// For a NyxID that names its own address as issuer and audience, as it does by default.
-    pub fn at(url: impl Into<String>) -> Self {
-        let url = url.into();
-        let url = url.trim_end_matches('/').to_owned();
-        Self {
-            issuer: url.clone(),
-            audience: url.clone(),
-            url,
-        }
-    }
-}
-
-/// More names of the same NyxID, beside those in [`Settings`]. A NyxID that moves to another address
-/// uses both for a while, so an app that has moved sends tokens with other names than one that has not.
-///
-/// The same keys sign all of them. Never list another NyxID here, because its people and agents have
-/// ids of their own.
-#[derive(Clone, Debug, Default)]
-pub struct Aliases {
-    /// Each is an `iss` that counts too.
-    pub issuers: Vec<String>,
-    /// Each is an `aud` of access tokens that counts too, whichever issuer the token names.
-    pub audiences: Vec<String>,
-}
-
 /// An OAuth client of your server in NyxID.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Client {
     /// Its id.
     pub id: String,
@@ -106,7 +71,7 @@ pub struct Service {
     pub audience: String,
 }
 
-/// An address that can differ from its usual path under [`Settings::url`].
+/// An address that can differ from its usual path under the address of NyxID.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Endpoint {
@@ -140,23 +105,44 @@ impl Endpoint {
     }
 }
 
-/// Optional settings for [`NyxId::builder`].
+/// What differs from the usual. [`NyxId::builder`] makes one.
+#[must_use = "call `build`"]
 pub struct Builder {
-    settings: Settings,
-    aliases: Aliases,
+    url: String,
+    issuers: Vec<String>,
+    audiences: Vec<String>,
     endpoints: HashMap<Endpoint, String>,
     transport: Option<Box<dyn Transport>>,
     grant_timeout: Option<Duration>,
+    product: Option<(String, String)>,
 }
 
 impl Builder {
-    /// Accept other names of the same NyxID.
-    pub fn aliases(mut self, aliases: Aliases) -> Self {
-        self.aliases = aliases;
+    /// Every name that this NyxID has as `iss` in its tokens. Without a call, that is its address. A
+    /// NyxID that moves to another address has two for a while, and the same keys sign for both.
+    ///
+    /// Never list another NyxID, because its people and agents have ids of their own.
+    pub fn issuers<I: Into<String>>(mut self, all: impl IntoIterator<Item = I>) -> Self {
+        self.issuers = all.into_iter().map(Into::into).collect();
         self
     }
 
-    /// Set a full address from trusted configuration. The same rules apply as to [`Settings::url`].
+    /// Every name that this NyxID has as `aud` in its access tokens. Without a call, that is its
+    /// address. Each one counts with each issuer.
+    pub fn audiences<I: Into<String>>(mut self, all: impl IntoIterator<Item = I>) -> Self {
+        self.audiences = all.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Names your product to NyxID, as in `user-agent: my-app/1.0 nyxid-client/0.3.0`. Whoever runs
+    /// NyxID then sees in its logs who asks. Give no more than a name and a version, and nothing about a
+    /// person or a computer.
+    pub fn product(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {
+        self.product = Some((name.into(), version.into()));
+        self
+    }
+
+    /// Set a full address from trusted configuration. The same rules apply as to the address of NyxID.
     pub fn endpoint(mut self, endpoint: Endpoint, address: impl Into<String>) -> Self {
         self.endpoints.insert(endpoint, address.into());
         self
@@ -178,42 +164,50 @@ impl Builder {
 
     /// Check all settings without contacting NyxID.
     pub fn build(self) -> Result<NyxId, SettingsError> {
-        let Self {
-            settings,
-            aliases,
-            mut endpoints,
-            transport,
-            grant_timeout,
-        } = self;
-        let url = address(settings.url.trim_end_matches('/'))?;
-        for value in endpoints.values_mut() {
-            *value = address(value)?.into();
-        }
-        let empty = [&settings.issuer, &settings.audience]
-            .into_iter()
-            .chain(&aliases.issuers)
-            .chain(&aliases.audiences)
-            .any(String::is_empty);
-        if empty {
-            return Err(SettingsError::Empty);
+        let url = address(self.url.trim_end_matches('/'))?;
+        let endpoints = self.endpoints.into_iter();
+        let endpoints = endpoints
+            .map(|(endpoint, text)| Ok((endpoint, address(&text)?)))
+            .collect::<Result<_, SettingsError>>()?;
+        for names in [&self.issuers, &self.audiences] {
+            if names.is_empty() || names.iter().any(String::is_empty) {
+                return Err(SettingsError::Empty);
+            }
         }
         let room = || Semaphore::new(QUESTIONS_AT_ONCE);
         Ok(NyxId(Arc::new(Inner {
-            settings,
-            aliases,
             url,
+            issuers: self.issuers,
+            audiences: self.audiences,
             endpoints,
+            user_agent: user_agent(self.product)?,
             keys: Keys::default(),
-            transport: match transport {
+            transport: match self.transport {
                 Some(transport) => transport,
                 None => default_transport()?,
             },
-            grant_timeout,
+            grant_timeout: self.grant_timeout,
             agent_keys: room(),
             sign_ins: room(),
             others: room(),
         })))
     }
+}
+
+fn user_agent(product: Option<(String, String)>) -> Result<HeaderValue, SettingsError> {
+    let mut text = concat!("nyxid-client/", env!("CARGO_PKG_VERSION")).to_owned();
+    if let Some((name, version)) = product {
+        // What HTTP calls a token. So nobody can add a header or another product.
+        let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte);
+        if [&name, &version]
+            .iter()
+            .any(|word| word.is_empty() || !word.bytes().all(plain))
+        {
+            return Err(SettingsError::Product);
+        }
+        text = format!("{name}/{version} {text}");
+    }
+    HeaderValue::try_from(text).map_err(|_| SettingsError::Product)
 }
 
 fn address(text: &str) -> Result<Url, SettingsError> {
@@ -233,10 +227,11 @@ fn address(text: &str) -> Result<Url, SettingsError> {
 pub struct NyxId(pub(crate) Arc<Inner>);
 
 pub(crate) struct Inner {
-    pub settings: Settings,
-    pub aliases: Aliases,
     url: Url,
-    endpoints: HashMap<Endpoint, String>,
+    pub issuers: Vec<String>,
+    pub audiences: Vec<String>,
+    endpoints: HashMap<Endpoint, Url>,
+    user_agent: HeaderValue,
     pub keys: Keys,
     transport: Box<dyn Transport>,
     grant_timeout: Option<Duration>,
@@ -260,37 +255,33 @@ pub(crate) enum About {
 impl std::fmt::Debug for NyxId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NyxId")
-            .field("settings", &self.0.settings)
-            .field("aliases", &self.0.aliases)
+            .field("url", &self.0.url.as_str())
+            .field("issuers", &self.0.issuers)
+            .field("audiences", &self.0.audiences)
             .finish_non_exhaustive()
     }
 }
 
 impl NyxId {
-    /// Checks the settings. It asks NyxID nothing.
-    pub fn new(settings: Settings) -> Result<Self, SettingsError> {
-        Self::with_aliases(settings, Aliases::default())
+    /// For the NyxID at this address, such as `https://nyx-api.example.com`, with everything as usual. It
+    /// asks NyxID nothing.
+    pub fn new(url: impl Into<String>) -> Result<Self, SettingsError> {
+        Self::builder(url).build()
     }
 
-    /// The same for a NyxID that has more than one name.
-    pub fn with_aliases(settings: Settings, aliases: Aliases) -> Result<Self, SettingsError> {
-        Self::builder(settings).aliases(aliases).build()
-    }
-
-    /// Choose a transport, endpoint addresses or additional names for this NyxID.
-    pub fn builder(settings: Settings) -> Builder {
+    /// For a NyxID with more than one name, or with a transport, addresses or a deadline of your own.
+    pub fn builder(url: impl Into<String>) -> Builder {
+        let url = url.into();
+        let name = url.trim_end_matches('/').to_owned();
         Builder {
-            settings,
-            aliases: Aliases::default(),
+            url,
+            issuers: vec![name.clone()],
+            audiences: vec![name],
             endpoints: HashMap::new(),
             transport: None,
             grant_timeout: Some(QUESTION),
+            product: None,
         }
-    }
-
-    /// The settings that it was made with.
-    pub fn settings(&self) -> &Settings {
-        &self.0.settings
     }
 
     /// Asks for NyxID's public keys again before the next check. Call it when
@@ -298,16 +289,21 @@ impl NyxId {
     pub fn forget_keys(&self) {
         self.0.keys.forget();
     }
+
+    /// Whether NyxID's public keys can be had, so that tokens can be checked. It asks NyxID, unless the
+    /// keys came in the last 5 seconds. Call it when the server starts, or to see the end of an outage.
+    pub async fn check_keys(&self) -> Result<(), Error> {
+        self.0.keys.get(&self.0, Need::JustNow).await.map(drop)
+    }
 }
 
 impl Inner {
-    pub fn address(&self, endpoint: Endpoint) -> String {
+    pub fn address(&self, endpoint: Endpoint) -> Url {
         self.endpoints.get(&endpoint).cloned().unwrap_or_else(|| {
-            format!(
-                "{}{}",
-                self.url.as_str().trim_end_matches('/'),
-                endpoint.path()
-            )
+            let mut url = self.url.clone();
+            let base = url.path().trim_end_matches('/').to_owned();
+            url.set_path(&(base + endpoint.path()));
+            url
         })
     }
 
@@ -317,7 +313,7 @@ impl Inner {
         fields: &[(&str, &str)],
     ) -> Result<Request<Vec<u8>>, Error> {
         let body = serde_urlencoded::to_string(fields).map_err(|_| Error::Misconfigured)?;
-        Request::post(self.address(endpoint))
+        Request::post(self.address(endpoint).as_str())
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(body.into_bytes())
             .map_err(|_| Error::Misconfigured)
@@ -328,8 +324,10 @@ impl Inner {
     pub async fn ask(
         &self,
         about: About,
-        request: Request<Vec<u8>>,
+        mut request: Request<Vec<u8>>,
     ) -> Result<(StatusCode, Vec<u8>), Error> {
+        let agent = self.user_agent.clone();
+        request.headers_mut().insert(header::USER_AGENT, agent);
         let room = match about {
             About::PublicKeys => None,
             About::AgentKey => Some(&self.agent_keys),
@@ -357,19 +355,15 @@ impl Inner {
         let response = match timeout {
             Some(limit) => tokio::time::timeout(limit.saturating_sub(start.elapsed()), send)
                 .await
-                .map_err(|_| Error::Unavailable)?,
+                .map_err(|_| NoAnswer::TooSlow)?,
             None => send.await,
-        }
-        .map_err(|error| match error {
-            TransportError::NotSent => Error::NotSent,
-            TransportError::Unknown => Error::Unavailable,
-        })?;
+        }?;
         let status = response.status();
         if response.body().len() > LONGEST_ANSWER
             || status.is_redirection()
             || matches!(status.as_u16(), 408 | 425 | 429 | 500..)
         {
-            return Err(Error::Unavailable);
+            return Err(NoAnswer::Status(status).into());
         }
         Ok((status, response.into_body()))
     }
@@ -384,6 +378,6 @@ pub(crate) fn name<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>,
 }
 
 /// Reads an answer. One that cannot be read is no answer.
-pub(crate) fn read<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
-    serde_json::from_slice(body).map_err(|_| Error::Unavailable)
+pub(crate) fn read<T: DeserializeOwned>(status: StatusCode, body: &[u8]) -> Result<T, NoAnswer> {
+    serde_json::from_slice(body).map_err(|_| NoAnswer::Status(status))
 }

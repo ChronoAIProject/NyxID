@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use jsonwebtoken::Algorithm;
 use nyxid_client::{
-    Accepted, Check, Client, Error, InMemory, NyxId, Refusal, Role, SeenOnce, Service, Settings,
+    Accepted, Check, Client, Error, InMemory, NoAnswer, NyxId, Refusal, Role, SeenOnce, Service,
     SettingsError, SignInRequest, StoreUnavailable,
 };
 use serde_json::{Value, json};
@@ -260,7 +260,7 @@ async fn an_identity_counts_once() {
             .is_ok()
     );
 
-    // If nobody knows whether it was used, it does not count.
+    // If nobody knows whether it was used, it does not count. That is no outage of NyxID.
     struct Away;
     impl SeenOnce for Away {
         async fn claim(&self, id: &str, until: i64) -> Result<bool, StoreUnavailable> {
@@ -270,7 +270,7 @@ async fn an_identity_counts_once() {
     }
     let token = Key::first().sign(&changed("/identity/person", &json!({ "jti": "new" })));
     let assertion = nyxid.identity(&[service()], &token).await.unwrap();
-    assert_eq!(assertion.once(&Away).await, Err(Error::Unavailable));
+    assert_eq!(assertion.once(&Away).await, Err(Error::Store));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -330,6 +330,30 @@ async fn keys_are_asked_for_together_and_can_be_forgotten() {
     assert_eq!(asked(), 2);
 }
 
+/// The known keys still count for a while in an outage. Whoever asks for them hears about it at once.
+#[tokio::test]
+async fn whether_the_keys_can_be_had_is_asked_anew() {
+    const PATH: &str = "/.well-known/jwks.json";
+    let stand_in = StandIn::start().await;
+    let nyxid = stand_in.nyxid();
+    let asked = || stand_in.asked(PATH).len();
+    assert_eq!(nyxid.check_keys().await, Ok(()));
+    stand_in.answer(PATH, 503, "");
+    // They have just come. Many who ask at once cost NyxID nothing.
+    assert_eq!(nyxid.check_keys().await, Ok(()));
+    assert_eq!(asked(), 1);
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    assert_eq!(nyxid.check_keys().await, Err(useless(503)));
+    let token = Key::first().sign(&example("/identity/person"));
+    assert_eq!(identity(&nyxid, &token).await, Ok(()));
+    assert_eq!(asked(), 2);
+
+    stand_in.recover(PATH);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(nyxid.check_keys().await, Ok(()));
+    assert_eq!(asked(), 3);
+}
+
 /// A caller who does not wait for the answer must not cost the others anything.
 #[tokio::test]
 async fn who_leaves_early_does_not_make_nyxid_say_it_again() {
@@ -377,7 +401,7 @@ async fn made_up_agent_keys_hold_up_nobody_else() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let others = async {
-        let _ = nyxid.refresh(&client(), &"token".into()).await.unwrap();
+        nyxid.refresh(&client(), &"token".into()).await.map(drop)?;
         identity(&nyxid, &Key::first().sign(&example("/identity/person"))).await
     };
     let quick = tokio::time::timeout(Duration::from_secs(1), others).await;
@@ -400,7 +424,7 @@ async fn a_question_without_room_is_never_sent() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(ask().await.unwrap(), Err(Error::Busy));
     for asked in first {
-        assert_eq!(asked.await.unwrap(), Err(Error::Unavailable));
+        assert_eq!(asked.await.unwrap(), Err(NoAnswer::TooSlow.into()));
     }
     assert_eq!(stand_in.asked("/oauth/token").len(), 32);
 }
@@ -426,7 +450,8 @@ async fn a_crowd_that_lasts_still_gets_answers() {
     for one in all {
         said.push(one.await.unwrap());
     }
-    assert!(!said.contains(&Err(Error::Unavailable)));
+    let silent = |said: &&Result<(), Error>| matches!(said, Err(Error::Unavailable(_)));
+    assert_eq!(said.iter().find(silent), None);
     // Those who came last, when others had waited for seconds.
     let last = &said[1000..];
     assert!(last.contains(&Ok(())) && last.contains(&Err(Error::Busy)));
@@ -476,7 +501,7 @@ async fn no_answer_is_never_a_yes_or_a_no() {
         stand_in.answer("/.well-known/jwks.json", status, body);
         assert_eq!(
             identity(&stand_in.nyxid(), &token).await,
-            Err(Error::Unavailable),
+            Err(useless(status)),
             "{status} {body}"
         );
     }
@@ -502,7 +527,7 @@ async fn no_answer_is_never_a_yes_or_a_no() {
         nyxid.answer("/oauth/introspect", status, body);
         assert_eq!(
             checked.confirm(&client(), &access).await.unwrap_err(),
-            Error::Unavailable,
+            useless(status),
             "{status}"
         );
         nyxid.answer("/oauth/organization-memberships", status, body);
@@ -512,47 +537,28 @@ async fn no_answer_is_never_a_yes_or_a_no() {
         };
         assert_eq!(
             checked.memberships(&client(), &[check]).await.unwrap_err(),
-            Error::Unavailable,
+            useless(status),
             "{status}"
         );
         assert_eq!(
             checked.can_sign_in(&client(), &[PERSON]).await.unwrap_err(),
-            Error::Unavailable,
+            useless(status),
             "{status}"
         );
         if status >= 300 {
             nyxid.answer("/oauth/revoke", status, body);
             assert_eq!(
                 checked.revoke(&client(), &"refresh".into()).await,
-                Err(Error::Unavailable)
+                Err(useless(status))
             );
         }
         nyxid.answer("/oauth/userinfo", status, body);
         assert_eq!(
             checked.profile(&access).await.unwrap_err(),
-            Error::Unavailable,
+            useless(status),
             "{status}"
         );
     }
-}
-
-#[cfg(feature = "reqwest")]
-#[tokio::test]
-async fn a_connect_error_means_no_grant_was_sent() {
-    let token = Key::first().sign(&example("/identity/person"));
-    // Nobody listens there.
-    let away = NyxId::new(Settings {
-        url: "http://127.0.0.1:9".into(),
-        issuer: ISSUER.into(),
-        audience: ISSUER.into(),
-    })
-    .unwrap();
-    assert_eq!(
-        away.refresh(&client(), &"token".into()).await.unwrap_err(),
-        Error::NotSent
-    );
-    // A failed key fetch says nothing about an earlier token exchange.
-    assert_eq!(identity(&away, &token).await, Err(Error::Unavailable));
 }
 
 #[tokio::test]
@@ -680,10 +686,7 @@ async fn only_nyxids_forbidden_response_refuses_a_profile_on_403() {
         r#"["forbidden",1002]"#,
     ] {
         server.answer("/oauth/userinfo", 403, body);
-        assert_eq!(
-            nyxid.profile(&access).await.unwrap_err(),
-            Error::Unavailable
-        );
+        assert_eq!(nyxid.profile(&access).await.unwrap_err(), useless(403));
     }
 }
 
@@ -770,7 +773,7 @@ async fn memberships_keep_their_order() {
         ],
         vec![],
     ] {
-        assert_eq!(ask(wrong).await, Err(Error::Unavailable));
+        assert_eq!(ask(wrong).await, Err(useless(200)));
     }
     let asked = stand_in
         .asked("/oauth/organization-memberships")
@@ -826,7 +829,7 @@ async fn people_keep_their_order() {
         json!({ "people": [{ "subject": "a" }, one("b", true)] }),
         json!({ "people": [{ "subject": "a", "active": null }, one("b", true)] }),
     ] {
-        assert_eq!(ask(wrong.clone()).await, Err(Error::Unavailable), "{wrong}");
+        assert_eq!(ask(wrong.clone()).await, Err(useless(200)), "{wrong}");
     }
 
     // One id that cannot exist must not spoil the answers about the others.
@@ -864,7 +867,7 @@ async fn a_wrong_secret_is_never_the_callers_fault() {
         (200, Ok(())),
         (403, Ok(())),
         (401, Err(Error::Misconfigured)),
-        (503, Err(Error::Unavailable)),
+        (503, Err(useless(503))),
     ] {
         stand_in.answer("/oauth/organization-memberships", status, "{}");
         assert_eq!(nyxid.check_client(&client()).await, expected, "{status}");
@@ -888,7 +891,7 @@ async fn a_wrong_secret_is_never_the_callers_fault() {
 
 #[test]
 fn only_a_safe_address_is_taken() {
-    let new = |url: &str| NyxId::new(Settings::at(url)).map(|_| ());
+    let new = |url: &str| NyxId::new(url).map(|_| ());
     let valid = if cfg!(feature = "reqwest") {
         Ok(())
     } else {
@@ -908,6 +911,7 @@ fn only_a_safe_address_is_taken() {
         "ftp://nyxid.test",
         "nyxid.test",
         "",
+        "https://a@nyxid.test",
         "https://a:b@nyxid.test",
         "https://nyxid.test?x",
         "https://nyxid.test#x",
@@ -915,15 +919,6 @@ fn only_a_safe_address_is_taken() {
     ] {
         assert_eq!(new(bad), Err(SettingsError::Address), "{bad}");
     }
-    let empty = Settings {
-        issuer: String::new(),
-        ..Settings::at("https://nyxid.test")
-    };
-    assert_eq!(NyxId::new(empty).map(|_| ()), Err(SettingsError::Empty));
-    assert_eq!(
-        Settings::at("https://nyxid.test/").issuer,
-        "https://nyxid.test"
-    );
 }
 
 #[tokio::test]
@@ -934,11 +929,8 @@ async fn nothing_prints_a_secret() {
         .access_token(&Accepted::clients(["app"]), &token)
         .await
         .unwrap();
-    let request = SignInRequest {
-        redirect_uri: "https://app.test/back",
-        scopes: &[],
-    };
-    let sign_in = nyxid.start_sign_in(&client(), &request).unwrap();
+    let request = SignInRequest::new("https://app.test/back");
+    let sign_in = nyxid.start_sign_in(&client(), &request);
     let printed = format!(
         "{access:?} {:?} {:?} {nyxid:?} {sign_in:?}",
         client(),

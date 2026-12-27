@@ -4,7 +4,7 @@
 
 [package]
 name = "nyxid-client"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 # Lower than NyxID's own, because every product that connects to NyxID builds it.
 rust-version = "1.93"
@@ -22,7 +22,7 @@ all = { level = "deny", priority = -1 }
 
 [features]
 default = ["aws-lc-rs", "reqwest"]
-reqwest = ["dep:reqwest"]
+reqwest = ["dep:reqwest", "tokio/net"]
 # The library that checks signatures. Choose exactly one in the whole build.
 aws-lc-rs = ["jsonwebtoken/aws_lc_rs"]
 rust-crypto = ["jsonwebtoken/rust_crypto"]

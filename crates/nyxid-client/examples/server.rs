@@ -22,7 +22,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use nyxid_client::{
-    Accepted, Callback, Client, Error, InMemory, NyxId, Refusal, Service, Settings, SignInMemory,
+    Accepted, Callback, Client, Error, InMemory, NyxId, Refusal, Service, SignInMemory,
     SignInRequest, bearer, identity_token, is_agent_key,
 };
 
@@ -40,7 +40,9 @@ struct App {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let id = env::var("NYXID_CLIENT_ID")?;
     let app = App {
-        nyxid: NyxId::new(Settings::at(env::var("NYXID_URL")?))?,
+        nyxid: NyxId::builder(env::var("NYXID_URL")?)
+            .product("example-server", "1.0")
+            .build()?,
         accepted: Accepted::clients([id.clone()]),
         client: Client::confidential(id, env::var("NYXID_CLIENT_SECRET")?),
         service: Service {
@@ -49,8 +51,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         seen: InMemory::default(),
     };
-    // A wrong secret would look as if everybody had signed out, so find out now.
-    app.nyxid.check_client(&app.client).await?;
+    // A wrong secret would look as if everybody had signed out, so find out now. An outage ends by itself, so
+    // start anyway.
+    if let Err(error @ Error::Misconfigured) = app.nyxid.check_client(&app.client).await {
+        return Err(error.into());
+    }
     let router = Router::new()
         .route("/me", get(me))
         .route("/sign-in", get(sign_in))
@@ -104,7 +109,7 @@ fn refuse(error: Error) -> Response {
     eprintln!("{error}");
     match error {
         Error::Refused(_) => StatusCode::UNAUTHORIZED,
-        Error::NotSent | Error::Unavailable | Error::Busy | Error::Misconfigured => {
+        Error::Unavailable(_) | Error::Busy | Error::Misconfigured | Error::Store => {
             StatusCode::SERVICE_UNAVAILABLE
         }
     }
@@ -112,14 +117,8 @@ fn refuse(error: Error) -> Response {
 }
 
 async fn sign_in(State(app): State<Arc<App>>) -> Response {
-    let request = SignInRequest {
-        redirect_uri: BACK,
-        scopes: &["profile", "email"],
-    };
-    let sign_in = match app.nyxid.start_sign_in(&app.client, &request) {
-        Ok(sign_in) => sign_in,
-        Err(error) => return refuse(error),
-    };
+    let request = SignInRequest::new(BACK).scopes(&["profile", "email"]);
+    let sign_in = app.nyxid.start_sign_in(&app.client, &request);
     let memory = serde_json::to_vec(&sign_in.memory).expect("it is plain text");
     let response = Redirect::to(sign_in.address.as_str()).into_response();
     remember(response, &URL_SAFE_NO_PAD.encode(memory), 600)

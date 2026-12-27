@@ -3,7 +3,7 @@ use http::{HeaderValue, Request, StatusCode, header};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AccessToken, Agent, AgentKey, Client, Endpoint, Error, NyxId, Refusal, Service,
+    AccessToken, Agent, AgentKey, Client, Endpoint, Error, NoAnswer, NyxId, Refusal, Service,
     nyxid::{About, name, read},
 };
 
@@ -21,6 +21,7 @@ fn is_id(text: &str) -> bool {
 
 /// What NyxID says now about an access token that still counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LiveToken {
     /// The person or service account.
     pub subject: String,
@@ -32,8 +33,21 @@ pub struct LiveToken {
     pub permissions: Vec<String>,
 }
 
+impl LiveToken {
+    /// For your own tests. The other fields are empty until you set them.
+    pub fn new(subject: impl Into<String>) -> Self {
+        Self {
+            subject: subject.into(),
+            name: None,
+            roles: vec![],
+            permissions: vec![],
+        }
+    }
+}
+
 /// An agent key that counts, and what it may do in NyxID.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AgentKeyAnswer {
     /// Which key it is, and whose. The owner is not the caller.
     pub agent: Agent,
@@ -43,6 +57,18 @@ pub struct AgentKeyAnswer {
     pub permissions: Vec<String>,
     /// When it stops to count, in seconds since 1970. None if it has no end.
     pub expires: Option<i64>,
+}
+
+impl AgentKeyAnswer {
+    /// For your own tests. The other fields are empty until you set them.
+    pub fn new(agent: Agent) -> Self {
+        Self {
+            agent,
+            scopes: vec![],
+            permissions: vec![],
+            expires: None,
+        }
+    }
 }
 
 /// Whether somebody belongs to an organization.
@@ -90,6 +116,7 @@ impl Said {
 
 /// Who a person is.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Profile {
     /// Their id.
     pub subject: String,
@@ -106,8 +133,23 @@ pub struct Profile {
     pub organizations: Option<Vec<Membership>>,
 }
 
+impl Profile {
+    /// For your own tests. The other fields are empty until you set them.
+    pub fn new(subject: impl Into<String>) -> Self {
+        Self {
+            subject: subject.into(),
+            name: None,
+            email: None,
+            email_verified: false,
+            picture: None,
+            organizations: None,
+        }
+    }
+}
+
 /// One organization of a person.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Membership {
     /// The organization's id.
     pub organization_id: String,
@@ -115,6 +157,17 @@ pub struct Membership {
     pub organization_name: Option<String>,
     /// What the person is there.
     pub role: Role,
+}
+
+impl Membership {
+    /// For your own tests. The other fields are empty until you set them.
+    pub fn new(organization_id: impl Into<String>, role: Role) -> Self {
+        Self {
+            organization_id: organization_id.into(),
+            organization_name: None,
+            role,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -232,9 +285,9 @@ impl NyxId {
             .ask(about, self.0.post_form(Endpoint::Introspection, &form)?)
             .await?;
         match status {
-            StatusCode::OK => read(&body),
+            StatusCode::OK => Ok(read(status, &body)?),
             StatusCode::UNAUTHORIZED => Err(Error::Misconfigured),
-            _ => Err(Error::Unavailable),
+            _ => Err(NoAnswer::Status(status).into()),
         }
     }
 
@@ -281,7 +334,7 @@ impl NyxId {
             said.organization_id == check.organization_id && said.subject == check.subject
         };
         if said.len() != checks.len() || !said.iter().zip(checks).all(same) {
-            return Err(Error::Unavailable);
+            return Err(NoAnswer::Status(StatusCode::OK).into());
         }
         Ok(said
             .into_iter()
@@ -315,7 +368,7 @@ impl NyxId {
                 .map(|one| one.subject.as_str())
                 .eq(asked.iter().copied())
             {
-                return Err(Error::Unavailable);
+                return Err(NoAnswer::Status(StatusCode::OK).into());
             }
             said.extend(answers.into_iter().map(|one| one.active));
         }
@@ -334,11 +387,11 @@ impl NyxId {
     ) -> Result<T, Error> {
         let (status, body) = self.ask_directory(client, question).await?;
         match status {
-            StatusCode::OK => read(&body),
+            StatusCode::OK => Ok(read(status, &body)?),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
                 Err(Error::Misconfigured)
             }
-            _ => Err(Error::Unavailable),
+            _ => Err(NoAnswer::Status(status).into()),
         }
     }
 
@@ -349,7 +402,7 @@ impl NyxId {
     ) -> Result<(StatusCode, Vec<u8>), Error> {
         let secret = client.secret.as_ref().map_or("", crate::Secret::expose);
         let credentials = STANDARD.encode(format!("{}:{secret}", client.id));
-        let request = Request::post(self.0.address(Endpoint::Memberships))
+        let request = Request::post(self.0.address(Endpoint::Memberships).as_str())
             .header(
                 header::AUTHORIZATION,
                 authorization(format!("Basic {credentials}"))?,
@@ -369,7 +422,7 @@ impl NyxId {
             // It knows the client. Whether the client may ask about organizations is another matter.
             StatusCode::OK | StatusCode::FORBIDDEN => Ok(()),
             StatusCode::UNAUTHORIZED => Err(Error::Misconfigured),
-            _ => Err(Error::Unavailable),
+            _ => Err(NoAnswer::Status(status).into()),
         }
     }
 
@@ -393,7 +446,7 @@ impl NyxId {
             picture: Option<String>,
             org_memberships: Option<Vec<Belongs>>,
         }
-        let request = Request::get(self.0.address(Endpoint::UserInfo))
+        let request = Request::get(self.0.address(Endpoint::UserInfo).as_str())
             .header(
                 header::AUTHORIZATION,
                 authorization(format!("Bearer {}", token.token.expose()))?,
@@ -406,15 +459,15 @@ impl NyxId {
             StatusCode::UNAUTHORIZED => return Err(Refusal::Inactive.into()),
             StatusCode::FORBIDDEN => {
                 // A proxy may also answer 403. NyxID uses 1002 for more than one error.
-                let denied: serde_json::Value = read(&body)?;
+                let denied: serde_json::Value = read(status, &body)?;
                 if denied["error"] == "forbidden" && denied["error_code"] == 1002 {
                     return Err(Refusal::Inactive.into());
                 }
-                return Err(Error::Unavailable);
+                return Err(NoAnswer::Status(status).into());
             }
-            _ => return Err(Error::Unavailable),
+            _ => return Err(NoAnswer::Status(status).into()),
         }
-        let said: UserInfo = read(&body)?;
+        let said: UserInfo = read(status, &body)?;
         if said.sub != token.subject {
             return Err(Refusal::Subject.into());
         }
