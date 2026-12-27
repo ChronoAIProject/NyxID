@@ -72,6 +72,9 @@ pub(super) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Choice {
+    // Internal only. A role review may edit only this live publication.
+    #[serde(skip)]
+    leadership: Option<String>,
     workspace_id: WorkspaceId,
     reconnect_draft: Option<Uuid>,
     #[serde(default)]
@@ -412,6 +415,7 @@ struct Change<'a> {
 }
 
 struct Target {
+    leadership: Option<String>,
     narrower: Option<personal::Audience>,
     versioned: bool,
     runtime_id: String,
@@ -530,6 +534,7 @@ pub(crate) async fn share_for_setup(
         actor,
         id,
         Some(Choice {
+            leadership: None,
             workspace_id,
             reconnect_draft: None,
             tools: serde_json::from_value(reviewed["sharing"]["tools"].clone())
@@ -551,6 +556,54 @@ pub(crate) async fn share_for_setup(
         Some((ticket, previous)),
         None,
     )
+    .await
+}
+
+/// Grant the one reviewed capability through the normal sharing transaction.
+/// Never infer a new audience, mode, or publication from a role alone.
+pub(crate) async fn grant_creation(
+    state: &AppState,
+    actor: AuditActor,
+    share: &Share,
+    policy: Option<&governance::Policy>,
+) -> AppResult<()> {
+    let organization = match (&share.organization, policy) {
+        (Some(old), Some(p)) if p.can_publish && p.current(share) && p.id == share.user_id => {
+            Some(governance::Publication {
+                version: p.version.clone(),
+                mode: old.mode,
+                confirm_publication: true,
+                confirm_restricted_chat: p.restricted_chat,
+            })
+        }
+        (None, None) if share.user_id == actor.user_id => None,
+        _ => return Err(absent()),
+    };
+    let choice = Choice {
+        leadership: Some(share.remote_id.clone().ok_or_else(changed)?),
+        workspace_id: share
+            .workspace_id
+            .clone()
+            .try_into()
+            .map_err(|_| changed())?,
+        generation: Some(share.generation),
+        tools: Some(Tools::ReadAndCreate),
+        access: Some(share.access),
+        organization,
+        description: None,
+        show_skills: None,
+        show_model: None,
+        reconnect_draft: None,
+    };
+    Box::pin(update_as(
+        state,
+        actor,
+        &share.agent_id,
+        Some(choice),
+        None,
+        None,
+        None,
+    ))
     .await
 }
 
@@ -740,6 +793,7 @@ async fn update_as(
             None
         };
         Some(Target {
+            leadership: choice.leadership,
             narrower,
             tools: if kind.is_person()
                 && agent.kind == AgentKind::Specialist
@@ -845,6 +899,22 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         return Err(absent());
     }
     if old.as_ref().map(|r| r.generation) != change.previous {
+        return Err(changed());
+    }
+    if let Some(t) = &change.target
+        && let Some(remote) = &t.leadership
+        && !old.as_ref().is_some_and(|s| {
+            s.desired
+                && s.status == Status::Active
+                && s.remote_id.as_ref() == Some(remote)
+                && s.ended_generation != Some(s.generation)
+                && s.observed_generation == Some(s.generation)
+                && s.member_id == t.member_id
+                && s.runtime_id == t.runtime_id
+                && s.access == t.access
+                && s.tools != Tools::ReadAndCreate
+        })
+    {
         return Err(changed());
     }
     let consent = match &change.organization {

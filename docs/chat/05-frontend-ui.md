@@ -868,6 +868,20 @@ organization access as **Unknown**. Missing access on an existing organization
 workspace means **Invitation only**. A rename leaves access unchanged unless the
 administrator explicitly selects another setting.
 
+Workspace settings let an administrator or owner choose a coordinator.
+Explain its workspace-wide read access before saving. Both the coordinator
+picker and the department lead picker disclose any new permission to create
+work. If only the agent’s owner or an organization administrator can grant it,
+show who can do so under **Agents** and allow the appointment without it.
+An unavailable agent stays blocked. Show [the repair action](14-guild.md#departments)
+on an existing lead or coordinator to the person who can grant creation,
+including an ordinary member who owns the agent.
+
+Personal computer agents show **Not connected yet** until a first contact,
+then **Last seen a moment ago** for the first minute and the local date
+and time thereafter. **Create work** names the computer by its owner.
+Connection health and assignment obstacles remain separate.
+
 An open question or review offers a response to its recipient. Treat an
 unfamiliar work status as open. Start and assignment still require their
 specific statuses.

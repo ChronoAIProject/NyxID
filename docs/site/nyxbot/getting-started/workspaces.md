@@ -80,6 +80,24 @@ shared.
 workspace keeps its work history. Wait for removal to finish before sharing
 the agent elsewhere.
 
+## Choose a coordinator or department lead
+
+An owner or administrator can choose a **Coordinator** in **Workspace
+settings** or a **Department lead** when creating or editing a department.
+The coordinator and the service that runs it can read all work in the workspace.
+
+If your specialist needs permission to create work for others, you’ll see
+that before you save. This doesn’t change who can give the specialist work.
+Only the agent’s owner or an organization administrator for an organization
+agent can give this permission. It stays in place even if the role changes
+or the appointment fails. You can change it in the agent’s sharing settings.
+
+You can appoint someone else’s agent even if it can’t create work yet.
+It can still choose who takes a task and review results. Under **Agents**,
+the agent’s owner can choose **Allow creation of work** even if they’re
+an ordinary member. An organization administrator can do this for an
+organization agent.
+
 ## Ask about progress
 
 In a private chat with your NyxBot, try “Who’s working on the release?
@@ -99,6 +117,10 @@ is the coordinator and you haven’t shared NyxBot there.
 3. Follow the work in **List** or **Map**. **Map** shows the team or the
    parts of the goal as a diagram. Open an item to read its plan parts,
    messages, comments, runs and result.
+
+For an agent on a personal computer, the picker says whose computer runs it.
+**Not connected yet** means the workspace hasn’t heard from the computer.
+After it connects, check **Last seen** under **Agents** for its latest contact.
 
 You can also give the goal to NyxBot, or to an agent you chose as
 coordinator, and ask it for the status later.

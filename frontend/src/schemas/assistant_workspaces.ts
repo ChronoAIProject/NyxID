@@ -46,6 +46,10 @@ export const localWait = z.object({
 }).optional();
 export type LocalWait = NonNullable<z.infer<typeof localWait>>;
 export const agent = z.object({
+  leadership: z.union([
+    z.object({ status: z.enum(["ready", "owner", "administrator", "unavailable"]) }),
+    z.object({ status: z.literal("grant"), review: z.string().min(1), restricted_chat: z.boolean().optional() }),
+  ]).optional(),
   revision: z.number().int().positive().optional(),
   switched_off: z.object({ reason: z.string() }).nullish(),
   local_wait: localWait,
@@ -76,7 +80,7 @@ type DepartmentFields = {
   members: string[];
   routing: "leader" | "open";
 };
-export const connection = z.object({ runtime_id: id("rtm"), delivery_state: z.string(), scopes: z.array(z.string()).default([]) });
+export const connection = z.object({ computer: z.boolean().optional(), runtime_id: id("rtm"), delivery_state: z.string(), scopes: z.array(z.string()).default([]) });
 const result = z.object({ summary: z.string(), values: z.record(z.string(), z.unknown()).optional() }).nullish();
 const expectedValue = z.object({
   name: z.string(), type: z.string(), required: z.boolean().optional(),
@@ -170,10 +174,12 @@ export type Action =
   | { kind: "add_computer"; heca_key: string; proposal?: string }
   | { kind: "leave"; proposal?: string; review: string; new_owner?: string }
   | { kind: "new_workspace"; name: string; key_prefix: string; organization?: string; access?: Access }
-  | { kind: "create_department"; fields: DepartmentFields }
-  | { kind: "edit_department"; department: string; revision: number; fields: Partial<DepartmentFields> }
+  | { kind: "grant_creation"; agent: string; grant: string; department?: string }
+  | { kind: "create_department"; grant?: string; fields: DepartmentFields }
+  | { kind: "edit_department"; grant?: string; department: string; revision: number; fields: Partial<DepartmentFields> }
   | { kind: "archive_department"; department: string; revision: number }
-  | { kind: "settings"; name: string; revision: number; access?: Access }
+  | { kind: "settings"; name: string; revision: number; access?: Access;
+      coordinator?: { action: "remove" } | { action: "appoint"; agent: string; reads_all: true; grant?: string } }
   | { kind: "create"; title: string; goal: string; assignee?: string }
   | { kind: "comment"; item: string; text: string }
   | { kind: "connect_nyxid" }

@@ -31,6 +31,7 @@ mod computer;
 mod connection;
 pub(crate) mod delegated;
 mod invitations;
+mod leadership;
 mod leave;
 mod map;
 pub(super) mod provision;
@@ -216,15 +217,23 @@ enum Action {
         organization: Option<Uuid>,
         access: Option<Access>,
     },
+    GrantCreation {
+        agent: AgentId,
+        department: Option<DepartmentId>,
+        grant: String,
+    },
     Settings {
+        coordinator: Option<CoordinatorChange>,
         name: String,
         revision: Revision,
         access: Option<Access>,
     },
     CreateDepartment {
+        grant: Option<String>,
         fields: DepartmentFields,
     },
     EditDepartment {
+        grant: Option<String>,
         department: DepartmentId,
         revision: Revision,
         fields: DepartmentFields,
@@ -307,6 +316,17 @@ impl From<Assignment> for Assignee {
             Assignment::Department(id) => Self::Department(id),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum CoordinatorChange {
+    Appoint {
+        agent: AgentId,
+        reads_all: bool,
+        grant: Option<String>,
+    },
+    Remove {},
 }
 
 // Only the fields this page can change. Omitted fields survive an edit.
@@ -670,11 +690,15 @@ fn value(body: impl Serialize) -> Result<Value> {
 }
 
 fn page<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<Value> {
+    value(checked_page::<T>(bytes)?)
+}
+
+fn checked_page<T: DeserializeOwned>(bytes: &[u8]) -> Result<Page<T>> {
     let page: Page<T> = parse(bytes)?;
     if page.items.len() > PAGE_SIZE || page.next_cursor.as_ref().is_some_and(|v| v.len() > 512) {
         return Err(Error::Unavailable);
     }
-    value(page)
+    Ok(page)
 }
 
 fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
@@ -1285,10 +1309,18 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             }
             Ok(result)
         }
-        View::Agents => page::<Agent>(&bytes),
+        View::Agents => {
+            Box::pin(leadership::agents(
+                state,
+                person,
+                workspace.as_ref().ok_or(Error::Invalid)?,
+                &bytes,
+            ))
+            .await
+        }
         View::Departments => page::<Department>(&bytes),
         View::Members => page::<Member>(&bytes),
-        View::Connections => page::<Connection>(&bytes),
+        View::Connections => Box::pin(computer::connections(state, person, &bytes)).await,
         View::Work | View::Parts => page::<Item>(&bytes),
         View::Item => {
             let mut detail = detail(
@@ -1484,24 +1516,67 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             return invitations::change(state, person, ws.ok_or(Error::Invalid)?, key, action)
                 .await;
         }
-        Action::CreateDepartment { fields } => (
-            call(state, "createDepartment", ws, None)?,
-            value(fields.create()?)?,
-        ),
+        Action::GrantCreation {
+            agent,
+            department,
+            grant,
+        } => {
+            Box::pin(leadership::ensure(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                &agent,
+                Some(&grant),
+                leadership::RoleChange::Repair(department.as_ref()),
+            ))
+            .await?;
+            return Ok(json!({"ok":true}));
+        }
+        Action::CreateDepartment { fields, grant } => {
+            let body = fields.create()?;
+            let leader = body.leader.agent().ok_or(Error::Invalid)?;
+            Box::pin(leadership::ensure(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                leader,
+                grant.as_deref(),
+                leadership::RoleChange::Create,
+            ))
+            .await?;
+            (call(state, "createDepartment", ws, None)?, value(body)?)
+        }
         Action::EditDepartment {
             department,
             revision,
             fields,
-        } => (
-            call(
-                state,
-                "updateDepartment",
-                ws,
-                Some(Resource::Department(&department)),
-            )?
-            .at_revision(revision)?,
-            value(fields.update()?)?,
-        ),
+            grant,
+        } => {
+            let body = fields.update()?;
+            if let Some(Leader::Agent(leader)) = &body.leader {
+                Box::pin(leadership::ensure(
+                    state,
+                    person,
+                    ws.ok_or(Error::Invalid)?,
+                    leader,
+                    grant.as_deref(),
+                    leadership::RoleChange::Edit(&department, revision),
+                ))
+                .await?;
+            } else if grant.is_some() {
+                return Err(Error::Invalid);
+            }
+            (
+                call(
+                    state,
+                    "updateDepartment",
+                    ws,
+                    Some(Resource::Department(&department)),
+                )?
+                .at_revision(revision)?,
+                value(body)?,
+            )
+        }
         Action::ArchiveDepartment {
             department,
             revision,
@@ -1597,11 +1672,36 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             name,
             revision,
             access,
+            coordinator,
         } => {
             let request = call(state, "updateWorkspace", ws, None)?.at_revision(revision)?;
+            let name = name_text(name, 100)?;
+            let coordinator = match coordinator {
+                Some(CoordinatorChange::Appoint {
+                    agent,
+                    reads_all: true,
+                    grant,
+                }) => {
+                    Box::pin(leadership::ensure(
+                        state,
+                        person,
+                        ws.ok_or(Error::Invalid)?,
+                        &agent,
+                        grant.as_deref(),
+                        leadership::RoleChange::Coordinator(revision),
+                    ))
+                    .await?;
+                    Some(Some(agent))
+                }
+                Some(CoordinatorChange::Appoint { .. }) => return Err(Error::Invalid),
+                Some(CoordinatorChange::Remove {}) => Some(None),
+                None => None,
+            };
             let body = value(UpdateWorkspace {
+                coordinator_reads_all: matches!(coordinator, Some(Some(_))),
+                coordinator,
                 organization_access: access.map(Into::into),
-                name: Some(name_text(name, 100)?),
+                name: Some(name),
                 ..Default::default()
             })?;
             (request, body)

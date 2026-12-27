@@ -221,6 +221,12 @@ fn respond(
             r.departments.push(body.clone());
             body
         }
+        ("GET", p) if p.contains("/departments/") => r
+            .departments
+            .iter()
+            .find(|d| p.ends_with(d["id"].as_str().unwrap()))
+            .unwrap()
+            .clone(),
         ("GET", p) if p.ends_with("/departments") => json!({"items":r.departments}),
         ("POST", p) if p.ends_with("/work-items") => {
             code = 201;
@@ -1281,3 +1287,4 @@ async fn creation_idle_sweep_skips_readiness_and_worker_waits_for_share_without_
 }
 
 mod computer;
+mod leadership;

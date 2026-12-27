@@ -1,4 +1,4 @@
-import { useContext, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Copy, ExternalLink } from "lucide-react";
 import { z } from "zod";
@@ -11,6 +11,7 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { useWorkspaceChange, useWorkspaceRead, type Board, type Session } from "@/hooks/use-assistant-workspaces";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { ApiError } from "@/lib/api-error";
+import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { id, workspaceId } from "@/schemas/assistant_workspaces";
 import { useAuthStore } from "@/stores/auth-store";
@@ -28,8 +29,22 @@ const preview = z.object({
   agents: target.array().optional(), heca: z.literal(true).optional(), add: z.string().optional(),
 });
 
-function Settings({ board, agent }: { board: Board; agent: string }) {
+export function ComputerStatus({ seen }: { seen?: string | null }) {
   const { t, language } = useCardTranslation();
+  const at = seen ? Date.parse(seen) : NaN;
+  const [now, setNow] = useState(Date.now);
+  // Age the label locally without polling the runner.
+  useEffect(() => {
+    if (Number.isFinite(at)) return scheduleDeadline(at + 60_000, setNow);
+  }, [at]);
+  if (!Number.isFinite(at)) return t("Not connected yet");
+  const age = now - at;
+  return age >= 0 && age < 60_000 ? t("Last seen a moment ago")
+    : t("Last seen {{time}}", { time: new Date(at).toLocaleString(language) });
+}
+
+function Settings({ board, agent }: { board: Board; agent: string }) {
+  const { t } = useCardTranslation();
   const [program, setProgram] = useState<"claude" | "codex">("claude");
   const [access, setAccess] = useState<"read" | "edit">("read");
   const [copied, setCopied] = useState<{ content: string; ok: boolean }>();
@@ -42,7 +57,7 @@ function Settings({ board, agent }: { board: Board; agent: string }) {
   return <div className="min-w-0 space-y-3 type-secondary">
     <div className="flex flex-wrap justify-between gap-2">
       <bdi className="type-body-strong [overflow-wrap:anywhere]">{data.name}</bdi>
-      <span>{data.last_seen_at ? t("Last seen {{time}}", { time: new Date(data.last_seen_at).toLocaleString(language) }) : t("Not connected yet")}</span>
+      <span><ComputerStatus key={data.last_seen_at} seen={data.last_seen_at} /></span>
     </div>
     <p>{t("Agents on this computer can also give work to this workspace.")}</p>
     <ol className="list-decimal space-y-4 pl-5 marker:text-muted-foreground">

@@ -901,6 +901,13 @@ async fn resolve_inner(
         {
             return Err(schema::issue("access", "invalid_value"));
         }
+        if !describe
+            && matches!(agent.kind, Kind::NewSpecialist | Kind::Specialist)
+            && plan.directs(&agent.reference)
+        {
+            // Never present a review that omits the creation grant.
+            return Err(Error::Busy);
+        }
         if describe
             && !resolved.is_null()
             && matches!(
@@ -1082,6 +1089,13 @@ pub(super) async fn check_step(
         let index = Some(i as i32);
         let old = &approved["agents"][i];
         let previous = &approved["revisions"][i];
+        let directs = plan.directs(&plan.agents[i].reference);
+        if directs
+            && matches!(plan.agents[i].kind, Kind::NewSpecialist | Kind::Specialist)
+            && old["sharing"]["tools"] != "read_and_create"
+        {
+            return Err(Error::Changed);
+        }
         let (row, rev) = if plan.agents[i].kind == Kind::Cma {
             // A worker may only verify the registration through the workspace.
             // The signed-in decision already checked the preset and ownership.
@@ -1108,6 +1122,7 @@ pub(super) async fn check_step(
             if let Some(generation) = result(run, "consent", index) {
                 let share = current.ok_or(Error::Changed)?;
                 if share.generation.to_string() != generation
+                    || directs && share.tools != guild_share::Tools::ReadAndCreate
                     || !share.desired
                     || json!(share.access) != old["access"]
                     || share
@@ -1149,6 +1164,7 @@ pub(super) async fn check_step(
             if let Some(generation) = result(run, "consent", index) {
                 let share = current.ok_or(Error::Changed)?;
                 if share.generation.to_string() != generation
+                    || directs && share.tools != guild_share::Tools::ReadAndCreate
                     || share.access != plan.agents[i].access.unwrap_or_default()
                     || !share.desired
                     || Some(share.workspace_id.as_str()) != result(run, "workspace", None)
