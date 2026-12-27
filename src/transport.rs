@@ -91,6 +91,12 @@ mod built_in {
                 }
                 let mut response = Response::new(body);
                 *response.status_mut() = reply.status();
+                #[cfg(feature = "device-sign-in")]
+                if let Some(delay) = reply.headers().get(http::header::RETRY_AFTER) {
+                    response
+                        .headers_mut()
+                        .insert(http::header::RETRY_AFTER, delay.clone());
+                }
                 Ok(response)
             })
         }
