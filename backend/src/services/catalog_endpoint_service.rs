@@ -72,6 +72,97 @@ pub(crate) fn apply_live_target(
     }
 }
 
+/// Only a concrete previous address identifies copies. A missing address may
+/// represent an explicit opt-out, including when the catalog gains its first spec.
+pub(crate) fn propagate_spec_change(
+    db: &Database,
+    before: &DownstreamService,
+    after: &DownstreamService,
+) {
+    use super::service_history::context;
+    let Some(previous) = before
+        .openapi_spec_url
+        .as_deref()
+        .filter(|url| !url.trim().is_empty())
+    else {
+        return;
+    };
+    if before.service_type != "http" || before.openapi_spec_url == after.openapi_spec_url {
+        return;
+    }
+    let db = db.clone();
+    let catalog = before.id.clone();
+    let previous = previous.to_owned();
+    let actor = context::current().unwrap_or_else(|| context::system("catalog_spec_update"));
+    super::shutdown::process().spawn(async move {
+        if context::scope(actor, update_spec_copies(&db, &catalog, &previous))
+            .await
+            .is_err()
+        {
+            tracing::warn!(catalog_service_id = %catalog, "Catalog spec propagation failed");
+        }
+    });
+}
+
+async fn update_spec_copies(db: &Database, catalog: &str, previous: &str) -> AppResult<()> {
+    use super::service_history;
+    let copies =
+        doc! {"catalog_service_id":catalog, "openapi_spec_url":previous, "deleted_at":null};
+    let mut pages = db
+        .collection::<Document>(ENDPOINTS)
+        .find(copies.clone())
+        .projection(doc! {"_id":1})
+        .sort(doc! {"_id":1})
+        .batch_size(PAGE_SIZE as u32)
+        .await?
+        .try_chunks(PAGE_SIZE as usize);
+    while let Some(page) = pages.try_next().await.map_err(|error| error.1)? {
+        let ids: Vec<_> = page
+            .into_iter()
+            .filter_map(|mut row| row.remove("_id"))
+            .collect();
+        let mut filter = copies.clone();
+        filter.insert("_id", doc! {"$in":ids});
+        // Serialize each page with subsequent catalog edits and recheck the
+        // previous value in the journal transaction to preserve concurrent edits.
+        service_history::transaction::run_send(
+            db,
+            &(db.clone(), catalog.to_owned(), filter),
+            |tx, (db, catalog, filter)| {
+                Box::pin(async move {
+                    let mut parent =
+                        crate::models::downstream_service::legacy_http_service_type_filter();
+                    parent.insert("_id", catalog);
+                    let Some(live) = db
+                        .collection::<DownstreamService>(CATALOG)
+                        .find_one_and_update(parent, doc! {"$inc":{"authority_fence":1_i64}})
+                        .session(&mut **tx)
+                        .await?
+                    else {
+                        return Ok(());
+                    };
+                    if live.openapi_spec_url.as_deref() == filter.get_str("openapi_spec_url").ok() {
+                        return Ok(());
+                    }
+                    let now = bson::DateTime::now();
+                    let update = match live.openapi_spec_url {
+                        Some(url) => doc! {"$set":{"openapi_spec_url":url, "updated_at":now}},
+                        None => doc! {"$unset":{"openapi_spec_url":""}, "$set":{"updated_at":now}},
+                    };
+                    service_history::collection::<UserEndpoint>(db, ENDPOINTS)
+                        .update_many(filter.clone(), update)
+                        .session(tx)
+                        .await?;
+                    Ok(())
+                })
+            },
+        )
+        .await?;
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
 /// IDs only enter this transaction; every retry reads current authority/targets.
 async fn repair(db: &Database, id: &str) -> AppResult<bool> {
     super::transaction_service::run_db_only(db, &(db.clone(), id.to_owned()), |tx, (db, id)| {

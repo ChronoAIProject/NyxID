@@ -3762,6 +3762,11 @@ pub(crate) async fn update_service_at_revision(
         .await?
     };
 
+    crate::services::catalog_endpoint_service::propagate_spec_change(
+        &state.db,
+        &service,
+        &committed_service,
+    );
     if body.base_url.is_some()
         || body.openapi_spec_url.is_some()
         || service.base_url != committed_service.base_url
