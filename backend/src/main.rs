@@ -2313,6 +2313,10 @@ async fn server_run(cli: Cli) {
         internal_app,
     );
     services::shutdown::startup::listeners_bound(&shutdown_state, listeners_bound_at);
+    services::billing::usage_rollup::allowance_index::start(
+        shutdown_state.db.clone(),
+        &shutdown_state.shutdown,
+    );
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("serving").await;
     let (signal, fresh) = tokio::select! {

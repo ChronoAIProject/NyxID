@@ -60,7 +60,10 @@ export function groupRows(
   >();
   const slugOf = serviceSlugResolver(catalog, rows);
   for (const row of rows) {
-    const detailSuffix = row.detail_retained === false ? ":older-than-30-days" : "";
+    const older = row.detail_retained === false && !row.summarized_for_volume;
+    const summarized = row.summarized_for_volume &&
+      (dimension === "agent" || dimension === "operation");
+    const detailSuffix = older ? ":older-than-30-days" : summarized ? ":summary" : "";
     const key =
       dimension === "service"
         ? `${serviceKey(row)}${detailSuffix}`
@@ -75,9 +78,12 @@ export function groupRows(
               : dimension === "layer"
                 ? `${row.layer}${detailSuffix}`
                 : `${row.metric}${detailSuffix}`;
-    const olderLabel = row.detail_retained === false ? ` · ${translateUi("Older than 30 days")}` : "";
-    const name =
-      dimension === "service"
+    const olderLabel = older ? ` · ${translateUi("Older than 30 days")}` : "";
+    const name = summarized
+      ? dimension === "operation"
+        ? `${serviceName(catalog, slugOf(row))} · ${translateUi("Summarized usage")}`
+        : translateUi("Summarized usage")
+      : dimension === "service"
         ? `${serviceName(catalog, slugOf(row))}${olderLabel}`
         : dimension === "operation"
           ? row.detail_retained === false

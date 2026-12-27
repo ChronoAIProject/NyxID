@@ -599,6 +599,29 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     await user.click(screen.getByRole("button", { name: "Add credits" }));
     expect(screen.getByRole("dialog")).toBeVisible();
   });
+  it("explains volume summaries and keeps the service filter and allowance units intact", async () => {
+    mocks.usage.mockReturnValue(query(usage([
+      row({ model: "Folded model", detail_retained: false, summarized_for_volume: true, allowance_quantity: 1200, allowance_credits_micros: 1200 }),
+      row({ model: "Recent model" }),
+    ])));
+    await renderPage("/billing?tab=usage", false);
+    expect(screen.getByText(/Choose a shorter period to see more detail/)).toBeVisible();
+    await user.click(serviceFilter());
+    expect(picker().getAllByRole("checkbox")).toHaveLength(1);
+    await selectServices(["Example LLM"]);
+    await visitBilling("usage/explorer");
+    await user.click(screen.getByText("All metrics & funding"));
+    expect(within(screen.getByText("Funding breakdown").parentElement!).getByText("1,200")).toBeVisible();
+    await select("Group by", "Model");
+    expect(screen.queryByText("Summarized usage")).toBeNull();
+    expect(screen.getByText("Folded model", { selector: ".expandable-name > strong" })).toBeVisible();
+    expect(screen.getByText("Recent model", { selector: ".expandable-name > strong" })).toBeVisible();
+    expect(screen.queryByText(/Older than 30 days/)).toBeNull();
+    await select("Group by", "Agent");
+    expect(screen.getByText("Summarized usage", { selector: ".expandable-name > strong" })).toBeVisible();
+    await select("Group by", "Operation");
+    expect(screen.getByText("Example LLM · Summarized usage", { selector: ".expandable-name > strong" })).toBeVisible();
+  });
   it("preserves exact fractional funding and independent allowance quantities in disclosures", async () => {
     mocks.usage.mockReturnValue(
       query(

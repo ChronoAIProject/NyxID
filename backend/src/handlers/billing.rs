@@ -29,6 +29,8 @@ use crate::mw::auth::AuthUser;
 
 #[path = "billing_usage_groups.rs"]
 mod usage_groups;
+#[path = "billing_usage_window.rs"]
+mod usage_window;
 #[path = "billing_work_export.rs"]
 pub mod work_export;
 
@@ -94,7 +96,7 @@ pub struct BillingUsageRow {
     pub metric: BillingMetric,
     pub lago_metric_code: String,
     pub layer: String,
-    /// Compatibility field containing the same owner-visible selection as model_label.
+    /// Selection on detail rows, folded model on recent volume summaries.
     pub model: Option<String>,
     /// Agent (API key) the usage is attributed to; None for session auth.
     pub api_key_id: Option<String>,
@@ -107,6 +109,9 @@ pub struct BillingUsageRow {
     pub events: i64,
     pub lago_acked: bool,
     pub detail_retained: bool,
+    /// Recent usage summarized to keep the owner report bounded.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub summarized_for_volume: bool,
     /// False for observability-only usage without a chargeable wallet,
     /// including owners outside rollout: no cost, never pushed to Lago.
     pub billable: bool,
@@ -317,7 +322,7 @@ pub struct InvoiceDownloadResponse {
     tag = "Billing",
     params(
         ("owner_id" = Option<String>, Query, description = "Organization owner; requires org admin"),
-        ("period" = Option<String>, Query, description = "Usage period: 24h, 7d, 30d, 90d, or all; periods longer than 30 days align to whole UTC days and use permanent rollups; allowance quantity is reported only for rows with detail_retained: true"),
+        ("period" = Option<String>, Query, description = "Usage period: 24h, 7d, 30d, 90d, or all; periods longer than 30 days align to whole UTC days and use permanent rollups; high-volume windows also use summaries within retention"),
         ("from" = Option<String>, Query, description="Inclusive RFC3339 start, paired with to"),
         ("to" = Option<String>, Query, description="Exclusive RFC3339 end, up to 31 days after from"),
         ("group_by" = Option<String>, Query, description="Comma-separated day, turn, conversation, agent, trigger"),
@@ -546,53 +551,26 @@ async fn owner_usage(
     let until = window.as_ref().map(|w| w.to);
     let long_period = matches!(period.as_str(), "90d" | "all");
     let filtered_long = long_period && (machine_id.is_some() || job_id.is_some());
-    let boundary = usage_rollup_boundary(Utc::now());
-    let historical = window.is_some() && requested_since < Utc::now() - Duration::days(30);
-    let db = state.db.clone();
-    let (mut rows, use_rollups, since) = if (long_period && !filtered_long) || historical {
-        let owner_for_read = owner_id.clone();
-        let period_for_read = period.clone();
-        let machine_for_read = machine_id.clone();
-        let job_for_read = job_id.clone();
-        let (result, _, _) = crate::services::admin_usage_service::with_rollup_read(
-            &state.db,
-            boundary,
-            move |context| {
-                let db = db.clone();
-                let owner_id = owner_for_read.clone();
-                let period = period_for_read.clone();
-                let machine_id = machine_for_read.clone();
-                let job_id = job_for_read.clone();
-                async move {
-                    read_usage_rows(
-                        &db,
-                        &owner_id,
-                        &period,
-                        requested_since,
-                        boundary,
-                        machine_id.as_deref(),
-                        job_id.as_deref(),
-                        by_day,
-                        context,
-                        until,
-                        group,
-                        historical,
-                    )
-                    .await
-                }
+    let now = Utc::now();
+    let boundary = usage_rollup_boundary(now);
+    let historical = window.is_some() && requested_since < now - Duration::days(30);
+    let permanent = (long_period && !filtered_long) || historical;
+    let eligible = !long_period && !group.enabled() && machine_id.is_none() && job_id.is_none();
+    let recent = if eligible {
+        usage_window::Window::new(
+            if historical {
+                boundary.max(requested_since)
+            } else {
+                requested_since
             },
+            until,
+            now,
         )
-        .await?;
-        result
     } else {
-        let context = crate::services::admin_usage_service::RollupReadContext {
-            use_snapshot: false,
-            folded_before: None,
-            daily_ready: false,
-            rollup_normalized: false,
-            fallback: false,
-        };
-        read_usage_rows(
+        None
+    };
+    let read = |context, volume| {
+        Box::pin(read_usage_rows(
             &state.db,
             &owner_id,
             &period,
@@ -605,8 +583,73 @@ async fn owner_usage(
             until,
             group,
             historical,
+            volume,
+        ))
+    };
+    let tiered = async |volume: Option<usage_window::Window>| {
+        use crate::services::billing::usage_rollup::allowance_index;
+        if volume.is_some() && !allowance_index::ready(&state.db).await {
+            return Ok(None);
+        }
+        let result = crate::services::admin_usage_service::with_rollup_read(
+            &state.db,
+            volume.map_or(boundary, |w| w.to),
+            |context| async move {
+                if volume.is_some() && !context.daily_ready {
+                    return Ok(None);
+                }
+                read(context, volume).await.map(Some)
+            },
         )
-        .await?
+        .await;
+        // The catalog can change between inspection and the hinted command.
+        if volume.is_some()
+            && matches!(result, Err(AppError::DatabaseError(_)))
+            && !allowance_index::ready(&state.db).await
+        {
+            return Ok(None);
+        }
+        let (rows, _, validated) = result?;
+        // An unvalidated handover cannot replace retained detail.
+        Ok::<_, AppError>(if volume.is_none() || validated {
+            rows
+        } else {
+            None
+        })
+    };
+    let detailed = async || {
+        if permanent {
+            tiered(None).await?.ok_or(AppError::AdminUsageQueryTimeout)
+        } else {
+            read(
+                crate::services::admin_usage_service::RollupReadContext {
+                    use_snapshot: false,
+                    folded_before: None,
+                    daily_ready: false,
+                    rollup_normalized: false,
+                    fallback: false,
+                },
+                None,
+            )
+            .await
+        }
+    };
+    let (mut rows, use_rollups, since) = if let Some(range) = recent {
+        if range.large(&state.db, &owner_id).await? {
+            match tiered(Some(range)).await? {
+                Some(rows) => rows,
+                None => detailed().await?,
+            }
+        } else {
+            match detailed().await {
+                Err(AppError::AdminUsageQueryTimeout) => tiered(Some(range))
+                    .await?
+                    .ok_or(AppError::AdminUsageQueryTimeout)?,
+                result => result?,
+            }
+        }
+    } else {
+        detailed().await?
     };
 
     resolve_api_key_names(&state.db, &owner_id, &mut rows).await?;
@@ -712,6 +755,7 @@ async fn read_usage_rows(
     until: Option<DateTime<Utc>>,
     group: usage_groups::Grouping,
     historical: bool,
+    volume: Option<usage_window::Window>,
 ) -> AppResult<(Vec<BillingUsageRow>, bool, DateTime<Utc>)> {
     #[cfg(test)]
     if context.use_snapshot
@@ -784,7 +828,6 @@ async fn read_usage_rows(
     );
 
     let mut pipeline = vec![
-        doc! { "$match": match_doc },
         doc! { "$set": {
             "primary": { "$eq": ["$transaction_id", { "$concat": ["$billing_request_id", ":platform"] }] },
             "exact_cost": crate::services::billing::amounts::funding_cost_present(),
@@ -940,7 +983,61 @@ async fn read_usage_rows(
             usage_groups::verify_raw_hour(db, owner_id, edge, snapshot.as_mut()).await?;
         }
     }
-    let documents = usage_documents(db, USAGE_METER, pipeline, snapshot.as_mut()).await?;
+    #[cfg(test)]
+    if volume.is_none() && TEST_USAGE_TIMEOUT.try_with(|v| *v).unwrap_or(false) {
+        return Err(AppError::AdminUsageQueryTimeout);
+    }
+    let mut documents = if let Some(range) = volume {
+        let mut raw = range.raw(&match_doc, since, until);
+        raw.extend_from_slice(&pipeline);
+        usage_documents_hinted(
+            db,
+            USAGE_METER,
+            raw,
+            snapshot.as_mut(),
+            Some(crate::services::billing::usage_rollup::PENDING_INDEX),
+        )
+        .await?
+    } else {
+        pipeline.insert(0, doc! { "$match": match_doc.clone() });
+        usage_documents(
+            db,
+            USAGE_METER,
+            std::mem::take(&mut pipeline),
+            snapshot.as_mut(),
+        )
+        .await?
+    };
+    #[cfg(test)]
+    if let Ok(Some((read, resume))) =
+        TEST_USAGE_READ_PAUSE.try_with(|pause| pause.borrow_mut().take())
+    {
+        read.notify_one();
+        resume.notified().await;
+    }
+    let mut summarized = Vec::new();
+    if let Some(range) = volume {
+        let mut summaries = rollup_documents(
+            db,
+            USAGE_METER,
+            range.accounting(owner_id),
+            by_day,
+            context.rollup_normalized,
+            true,
+            snapshot.as_mut(),
+        )
+        .await?;
+        usage_window::retain_legacy_pricing(
+            db,
+            &mut documents,
+            &mut summaries,
+            match_doc,
+            pipeline,
+            snapshot.as_mut(),
+        )
+        .await?;
+        summarized = rollup_rows(db, summaries, true).await?;
+    }
     if (group.enabled() || until.is_some()) && documents.len() > usage_groups::ROW_LIMIT as usize {
         return Err(AppError::ValidationError(
             "Too many usage rows. Choose a narrower window".into(),
@@ -1021,6 +1118,7 @@ async fn read_usage_rows(
             events: doc_i64(&doc, "events").unwrap_or(0),
             lago_acked: id_doc.get_bool("lago_acked").unwrap_or(false),
             detail_retained: true,
+            summarized_for_volume: false,
             billable,
             funding_pending: billable && !doc.get_bool("funding_complete").unwrap_or(false),
             estimated_credits_micros: costs.total.map(Credits::display_micros),
@@ -1040,26 +1138,27 @@ async fn read_usage_rows(
             day: id_doc.get_datetime("day").ok().map(|day| day.to_chrono()),
         });
     }
-    #[cfg(test)]
-    if let Ok(Some((read, resume))) =
-        TEST_USAGE_READ_PAUSE.try_with(|pause| pause.borrow_mut().take())
-    {
-        read.notify_one();
-        resume.notified().await;
-    }
+    rows.append(&mut summarized);
     if use_rollups && summary_from < summary_to {
-        let mut older = aggregate_rollup_usage(
+        let (collection, bucket) = if historical {
+            (crate::models::usage_rollup_hourly::COLLECTION_NAME, "hour")
+        } else {
+            (crate::models::usage_rollup_daily::COLLECTION_NAME, "day")
+        };
+        let stages = vec![doc! { "$match": { "owner": owner_id, bucket: {
+            "$gte": bson::DateTime::from_chrono(summary_from), "$lt": bson::DateTime::from_chrono(summary_to)
+        } } }];
+        let docs = rollup_documents(
             db,
-            owner_id,
-            summary_from,
-            summary_to,
-            historical,
+            collection,
+            stages,
             by_day,
             context.rollup_normalized,
+            false,
             snapshot.as_mut(),
         )
         .await?;
-        rows.append(&mut older);
+        rows.extend(rollup_rows(db, docs, false).await?);
     }
     Ok((rows, use_rollups, since))
 }
@@ -2137,12 +2236,27 @@ async fn usage_documents(
     pipeline: Vec<Document>,
     session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<Vec<Document>> {
+    usage_documents_hinted(db, collection, pipeline, session, None).await
+}
+
+async fn usage_documents_hinted(
+    db: &mongodb::Database,
+    collection: &str,
+    pipeline: Vec<Document>,
+    session: Option<&mut mongodb::ClientSession>,
+    index: Option<&str>,
+) -> AppResult<Vec<Document>> {
     let collection = db.collection::<Document>(collection);
     use crate::services::admin_usage_service::query_error;
     let aggregate = collection
         .aggregate(pipeline)
         .allow_disk_use(true)
         .max_time(std::time::Duration::from_secs(10));
+    let aggregate = if let Some(index) = index {
+        aggregate.hint(mongodb::options::Hint::Name(index.into()))
+    } else {
+        aggregate
+    };
     match session {
         Some(session) => Ok(aggregate
             .session(&mut *session)
@@ -2161,29 +2275,21 @@ async fn usage_documents(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn aggregate_rollup_usage(
+async fn rollup_documents(
     db: &mongodb::Database,
-    owner_id: &str,
-    since: DateTime<Utc>,
-    boundary: DateTime<Utc>,
-    hourly: bool,
+    collection: &str,
+    mut pipeline: Vec<Document>,
     by_day: bool,
     rollup_normalized: bool,
+    volume: bool,
     session: Option<&mut mongodb::ClientSession>,
-) -> AppResult<Vec<BillingUsageRow>> {
-    let (collection, bucket) = if hourly {
-        (crate::models::usage_rollup_hourly::COLLECTION_NAME, "hour")
-    } else {
-        (crate::models::usage_rollup_daily::COLLECTION_NAME, "day")
-    };
+) -> AppResult<Vec<Document>> {
     let day_key = if by_day {
-        Bson::Document(doc! {"$dateTrunc":{"date":format!("${bucket}"),"unit":"day"}})
+        Bson::Document(doc! {"$dateTrunc":{"date":{"$ifNull":["$hour","$day"]},"unit":"day"}})
     } else {
         Bson::Null
     };
-    let pipeline = vec![
-        doc! { "$match": { "owner": owner_id, bucket: { "$gte": bson::DateTime::from_chrono(since), "$lt": bson::DateTime::from_chrono(boundary) } } },
+    pipeline.extend([
         // The admin tier reader selects exact mirrors after normalization and
         // handles nested/legacy mirrors before the marker. Keep this user
         // reader on that same expression so both tiers remain parity-safe.
@@ -2197,13 +2303,28 @@ async fn aggregate_rollup_usage(
         doc! { "$group": {
             "_id": { "service_slug": "$service_slug", "service_id": "$service_id", "metric": "$metric", "lago_metric_code": "$code", "layer": "$layer", "model": "$model", "billable": "$billable", "day": day_key },
             "quantity": { "$sum": "$quantity" }, "requests": { "$sum": "$requests" }, "events": { "$sum": "$events" },
+            "allowance_quantity": { "$sum": "$allowance_quantity" },
             "exact_rows": { "$sum": "$exact_cost_events" }, "legacy_quantity": { "$sum": "$legacy_quantity" }, "legacy_rows": { "$sum": "$legacy_cost_events" },
             "legacy_allowance_quantity": { "$sum": "$legacy_allowance_quantity" }, "legacy_grant_micros": { "$sum": "$rollup_legacy_grant" },
             "total_charge": { "$sum": "$rollup_gross" }, "wallet_funded": { "$sum": "$rollup_wallet" }, "grant_funded": { "$sum": "$rollup_grant" }, "allowance_funded": { "$sum": "$rollup_allowance" },
             "prompt_tokens": { "$sum": "$prompt_tokens" }, "completion_tokens": { "$sum": "$completion_tokens" }, "cached_tokens": { "$sum": "$cached_tokens" }, "cache_creation_tokens": { "$sum": "$cache_creation_tokens" },
         } },
-    ];
-    let documents = usage_documents(db, collection, pipeline, session).await?;
+    ]);
+    usage_documents_hinted(
+        db,
+        collection,
+        pipeline,
+        session,
+        volume.then_some(crate::services::billing::usage_rollup::allowance_index::NAME),
+    )
+    .await
+}
+
+async fn rollup_rows(
+    db: &mongodb::Database,
+    documents: Vec<Document>,
+    volume: bool,
+) -> AppResult<Vec<BillingUsageRow>> {
     let mut rows = Vec::new();
     for doc in documents {
         let id = doc
@@ -2243,7 +2364,11 @@ async fn aggregate_rollup_usage(
             metric,
             lago_metric_code: id.get_str("lago_metric_code").unwrap_or("").to_string(),
             layer: id.get_str("layer").unwrap_or("platform").to_string(),
-            model: None,
+            model: if volume {
+                id.get_str("model").ok().map(str::to_owned)
+            } else {
+                None
+            },
             api_key_id: None,
             api_key_name: None,
             quantity: doc_i64(&doc, "quantity").unwrap_or(0),
@@ -2260,6 +2385,7 @@ async fn aggregate_rollup_usage(
             events: doc_i64(&doc, "events").unwrap_or(0),
             lago_acked: false,
             detail_retained: false,
+            summarized_for_volume: volume,
             billable,
             // The fold excludes wallet-backed meters still awaiting settlement.
             funding_pending: false,
@@ -2271,7 +2397,7 @@ async fn aggregate_rollup_usage(
             grant_credits: costs.grant,
             allowance_credits_micros: costs.allowance.map(Credits::display_micros),
             allowance_credits: costs.allowance,
-            allowance_quantity: 0,
+            allowance_quantity: doc_i64(&doc, "allowance_quantity").unwrap_or(0),
             token_breakdown: usage_row_breakdown(&doc),
             day: id.get_datetime("day").ok().map(|day| day.to_chrono()),
         });
@@ -2625,6 +2751,8 @@ mod tests {
 
 #[cfg(test)]
 tokio::task_local! {
+    pub(crate) static TEST_USAGE_EVENT_LIMIT: i64;
+    pub(crate) static TEST_USAGE_TIMEOUT: bool;
     pub(crate) static TEST_USAGE_SNAPSHOT_EXPIRED: bool;
     pub(crate) static TEST_USAGE_READ_PAUSE: std::cell::RefCell<Option<(std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>)>>;
 }

@@ -1144,6 +1144,7 @@ pub fn spawn_worker(db: Database, config: Arc<AppConfig>) -> Option<tokio::task:
     )
 }
 
+pub(crate) mod allowance_index;
 pub(super) mod retention;
 
 #[cfg(test)]

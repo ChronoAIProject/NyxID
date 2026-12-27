@@ -378,7 +378,7 @@ fn legacy_cost(quantity: &str) -> Bson {
 /// Report model: the pricing model, else the provider-reported model. Legacy
 /// billable rows keep their pricing model alone because their historical cost
 /// is estimated from a model-keyed cached rate. Requires `meter_flags`.
-fn reported_model_fallback() -> Bson {
+pub(crate) fn reported_model_fallback() -> Bson {
     doc! { "$ifNull": ["$model", { "$cond": [
         { "$or": ["$exact", { "$eq": [{ "$ifNull": ["$wallet_id", null] }, null] }] },
         { "$ifNull": ["$reported_model", null] },
