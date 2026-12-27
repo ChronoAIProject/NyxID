@@ -135,7 +135,7 @@ impl Builder {
         self
     }
 
-    /// Names your product to NyxID, as in `user-agent: my-app/1.0 nyxid-client/0.4.0`. Whoever runs
+    /// Names your product to NyxID, as in `user-agent: my-app/1.0 nyxid-client/0.5.0`. Whoever runs
     /// NyxID then sees in its logs who asks. Give no more than a name and a version, and nothing about a
     /// person or a computer. In a web page the browser sets its own user agent.
     pub fn product(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {
@@ -211,7 +211,7 @@ fn user_agent(product: Option<(String, String)>) -> Result<HeaderValue, Settings
     HeaderValue::try_from(text).map_err(|_| SettingsError::Product)
 }
 
-fn address(text: &str) -> Result<Url, SettingsError> {
+pub(crate) fn address(text: &str) -> Result<Url, SettingsError> {
     let url = Url::parse(text).map_err(|_| SettingsError::Address)?;
     let here = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     let safe = url.scheme() == "https" || (url.scheme() == "http" && here);
@@ -249,6 +249,8 @@ pub(crate) enum About {
     PublicKeys,
     AgentKey,
     SignIn,
+    #[cfg(feature = "device-sign-in")]
+    Poll,
     Refresh,
     Other,
 }
@@ -300,12 +302,17 @@ impl NyxId {
 
 impl Inner {
     pub fn address(&self, endpoint: Endpoint) -> Url {
-        self.endpoints.get(&endpoint).cloned().unwrap_or_else(|| {
-            let mut url = self.url.clone();
-            let base = url.path().trim_end_matches('/').to_owned();
-            url.set_path(&(base + endpoint.path()));
-            url
-        })
+        self.endpoints
+            .get(&endpoint)
+            .cloned()
+            .unwrap_or_else(|| self.under(endpoint.path()))
+    }
+
+    pub fn under(&self, path: &str) -> Url {
+        let mut url = self.url.clone();
+        let base = url.path().trim_end_matches('/').to_owned();
+        url.set_path(&(base + path));
+        url
     }
 
     pub fn post_form(
@@ -325,8 +332,22 @@ impl Inner {
     pub async fn ask(
         &self,
         about: About,
-        mut request: Request<Vec<u8>>,
+        request: Request<Vec<u8>>,
     ) -> Result<(StatusCode, Vec<u8>), Error> {
+        let response = self.send(about, request).await?;
+        let status = response.status();
+        if matches!(status.as_u16(), 408 | 425 | 429 | 500..) {
+            return Err(NoAnswer::Status(status).into());
+        }
+        Ok((status, response.into_body()))
+    }
+
+    // A private poll must also see the reason for a 429 and the Retry-After header.
+    pub async fn send(
+        &self,
+        about: About,
+        mut request: Request<Vec<u8>>,
+    ) -> Result<http::Response<Vec<u8>>, Error> {
         if !cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
             request
                 .headers_mut()
@@ -336,6 +357,8 @@ impl Inner {
             About::PublicKeys => None,
             About::AgentKey => Some(&self.agent_keys),
             About::SignIn => Some(&self.sign_ins),
+            #[cfg(feature = "device-sign-in")]
+            About::Poll => Some(&self.sign_ins),
             About::Refresh | About::Other => Some(&self.others),
         };
         let timeout = match about {
@@ -363,13 +386,10 @@ impl Inner {
             None => send.await,
         }?;
         let status = response.status();
-        if response.body().len() > LONGEST_ANSWER
-            || status.is_redirection()
-            || matches!(status.as_u16(), 408 | 425 | 429 | 500..)
-        {
+        if response.body().len() > LONGEST_ANSWER || status.is_redirection() {
             return Err(NoAnswer::Status(status).into());
         }
-        Ok((status, response.into_body()))
+        Ok(response)
     }
 }
 
