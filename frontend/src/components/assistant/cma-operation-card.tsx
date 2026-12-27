@@ -40,6 +40,17 @@ function presentation(operation: CmaOperation) {
   if (reason === "timeout")
     return { label: "Tracking timed out", tone: "warning" };
   if (
+    kind === "cma_provisioning" && status === "succeeded" && operation.first_task &&
+    (!reason || ["completed", "operation_failed", "operation_cancelled"].includes(reason) ||
+      reason.startsWith("result_"))
+  ) {
+    if (operation.first_task === "waiting_approval")
+      return { label: "Needs approval", tone: "warning" };
+    if (operation.first_task === "cancelled")
+      return { label: "Cancelled", tone: "muted" };
+    return initialTaskPresentation[operation.first_task];
+  }
+  if (
     kind === "cma_response" &&
     reason === "operation_cancelled" &&
     status === "incomplete"
@@ -378,7 +389,7 @@ function CmaRecordedProgress({
               className={cn("h-2 w-2 fill-current", tones[tone])}
             />
           )}
-          {outcome === "needs_attention" ? translateUi("Needs attention") : label}
+          {label === "Needs attention" ? translateUi("Needs attention") : label}
         </span>
         <span aria-hidden="true" className="text-text-tertiary">
           ·

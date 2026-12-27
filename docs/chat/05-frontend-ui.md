@@ -512,6 +512,10 @@ links continue to render the same view as a standalone page.
 
 History returns an owner/thread-scoped `cma_operations` metadata snapshot,
 including settled operations whose initiating turn is on an older message page.
+A successful provisioning receipt can include `first_task` with `pending`,
+`waiting_approval`, `completed`, `failed`, `cancelled` or `needs_attention`.
+Its card shows that task status even without a live session. Older receipts
+keep the [Agent detail lookup](12-cma-sessions.md).
 The transport carries this snapshot on the conversation session independently
 of loaded message pages, so a pending or unconfirmed submission appears even
 without an agent ID or its original reply. A live session card replaces its

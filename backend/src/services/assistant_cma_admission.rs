@@ -2586,6 +2586,7 @@ mod tests {
             assert_eq!(owner, "owner");
             assert_eq!(id, "agent_1");
             Ok(CmaAgent {
+                first_task: None,
                 id: id.into(),
                 owner_id: Some(owner.into()),
                 sandbox_id: Some("sandbox_1".into()),

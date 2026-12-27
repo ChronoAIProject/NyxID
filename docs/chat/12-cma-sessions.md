@@ -288,9 +288,11 @@ Pinned subscriptions continue across routes.
 Discovery requests also have a 30-second deadline. Route discovery is cached for
 five minutes per account and connection.
 
-The card for a successful provisioning receipt can also show its initial task
-outcome. The authenticated lifecycle receipt supplies the Agent ID. A mounted
-history card reauthorizes the exact owner, source conversation, connection and
+A successful provisioning receipt identifies the Agent. During registration,
+the personal watch checks that Agent's initial task under the existing leased
+observer authority. A watch without evidence of an initial task keeps the
+provisioning receipt. A mounted history card without a recorded task outcome
+reauthorizes the exact owner, source conversation, connection and
 Agent, then reads that Agent directly. A live card for the same verified source
 uses its existing Agent detail read for the request row. CMA exposes
 `bootstrap.operation_id` only during early startup. When supplied, it must match
@@ -301,12 +303,29 @@ Agent show **Needs attention**. A durable completed or failed task result takes
 precedence over the Agent status. Setup, missing task evidence and lineage
 mismatches retain the recorded receipt status.
 
-Pending initial tasks and retryable read failures poll every 15 seconds in a
-mounted history card. A terminal result, **Needs attention**, missing task
+When the watch observes a first task, history includes its bounded `first_task`
+status. A pending task keeps the original watch open. An Agent waiting for
+approval during that task produces a separate nonterminal notice. The watch
+uses the existing authorized transcript GET only for a terminal first message.
+The transcript must name the same Agent and contain the exact positive
+`first_message.turn_sequence`. Only a completed turn's last assistant message
+can supply the answer. A failed task with an interrupted turn is cancelled.
+The first terminal observation starts a 60-second grace period for a missing
+or unfinished turn or a completed turn with no assistant message. The existing
+poll schedule and watch deadline apply. After that period missing output
+returns `result_unavailable` and an unconfirmed interruption stays a failure.
+A conflicting transcript or oversized answer fails immediately. A completed task
+that asks a question passes that question to the user like any other answer.
+The [watch result rules](09-nyxbot-orchestrator.md) govern encryption, size,
+expiry and delivery. After timeout an explicit request uses the original
+lifecycle ID, its Agent and that same transcript turn under live permissions.
+
+For receipts without a recorded task outcome, pending initial tasks and
+retryable read failures poll every 15 seconds in a mounted history card. A terminal result, **Needs attention**, missing task
 evidence or definitive denial stops that polling. A withdrawn receipt or
 definitive denial renders the recorded receipt status. Remounting, including
 after reload, checks current authorization and reads CMA's durable evidence
-again. Provisioning watches and async delivery retain their recorded state.
+again. These browser reads leave watch state unchanged.
 [CMA `agent_openapi_shapes.rs`](https://github.com/ChronoAIProject/cma/blob/7fc711bd427338d85ad1bc645522808af26a66de/api/crates/layer1-public/src/rest/agent_openapi_shapes.rs)
 [CMA `lifecycle_bootstrap.rs`](https://github.com/ChronoAIProject/cma/blob/7fc711bd427338d85ad1bc645522808af26a66de/api/crates/layer2-core/src/sandbox/lifecycle_bootstrap.rs#L54-L66)
 [CMA `first_message.rs`](https://github.com/ChronoAIProject/cma/blob/7fc711bd427338d85ad1bc645522808af26a66de/api/crates/layer2-core/src/sandbox/first_message.rs)

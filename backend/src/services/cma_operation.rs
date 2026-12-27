@@ -6,6 +6,9 @@ use crate::models::async_service_operation::{
 };
 use serde_json::Value;
 
+#[path = "cma_first_task.rs"]
+pub(crate) mod first_task;
+
 #[path = "cma_operation_signin.rs"]
 pub(crate) mod signin;
 
@@ -215,6 +218,8 @@ pub fn metadata(contract: &AsyncOperationContract, args: &Value) -> Option<CmaOp
         agent_ref_id: None,
         response_id: None,
         approval_scan: None,
+        first_task: None,
+        first_task_terminal_at: None,
         callback_url: None,
         idempotency_key: identifier(args["Idempotency-Key"].as_str(), None),
         status: None,
@@ -478,7 +483,9 @@ pub fn card_url(cma: &CmaOperation) -> Option<String> {
     validated_callback_url(cma.callback_url.as_deref())
 }
 
+#[derive(Default)]
 pub struct Observation {
+    pub first_task: Option<first_task::ResultData>,
     pub awaiting_activity: bool,
     pub wake_enqueued: bool,
 }
@@ -491,52 +498,48 @@ pub async fn record_observation(
     use mongodb::bson::{self, doc};
     let db = &state.db;
     let Some(mut cma) = watch.cma.clone() else {
-        return Ok(Observation {
-            awaiting_activity: false,
-            wake_enqueued: false,
-        });
+        return Ok(Observation::default());
     };
     observed(&mut cma, value);
-    let awaiting_activity = cma.kind == Presentation::Agent && !cma.seen_working;
+    let mut observation = Observation {
+        awaiting_activity: (cma.kind == Presentation::Agent && !cma.seen_working)
+            || (cma.kind == Presentation::Provisioning && cma.first_task.is_some()),
+        ..Default::default()
+    };
     let updated = db.collection::<bson::Document>(crate::models::async_service_operation::COLLECTION_NAME)
         .update_one(
             doc! {"_id":&watch.id,"state":&watch.state,"lease_id":&watch.lease_id},
             doc! {"$set":{"cma":bson::to_bson(&cma).map_err(|_| crate::errors::AppError::Internal("Could not serialize CMA status".into()))?}},
         )
         .await?;
-    let wake_enqueued = if updated.matched_count == 1 {
+    if updated.matched_count == 1 {
         super::cma_session_origin::record_best_effort(db, watch, &cma).await;
-        match register_observed_reference(state, watch, &cma, value).await {
+        match register_observed_reference(state, watch, &cma, value, &mut observation).await {
             Ok(_)
                 if cma.kind == Presentation::Provisioning
                     && watch.state == "waiting"
                     && (watch.cma_signin_notified
                         || cma.status.as_deref() == Some("waiting_for_connection")) =>
             {
-                Box::pin(signin::observe(db, watch, &cma)).await?
+                observation.wake_enqueued |= Box::pin(signin::observe(db, watch, &cma)).await?;
             }
-            Ok(queued) => queued,
+            Ok(queued) => observation.wake_enqueued |= queued,
             Err(error) => {
                 tracing::debug!(watch_id=%watch.id,code=error.error_code(),"CMA reference observation deferred");
-                false
             }
         }
-    } else {
-        false
-    };
-    Ok(Observation {
-        awaiting_activity,
-        wake_enqueued,
-    })
+    }
+    Ok(observation)
 }
 
 /// Called only after a guarded watch update accepted the authenticated receipt.
 /// Registration is a live owner read; request-supplied Agent IDs alone are untrusted.
-pub async fn register_observed_reference(
+async fn register_observed_reference(
     state: &crate::AppState,
     watch: &crate::models::async_service_operation::AsyncServiceOperation,
     cma: &CmaOperation,
     value: &Value,
+    observation: &mut Observation,
 ) -> crate::errors::AppResult<bool> {
     use super::assistant_cma_gateway::CmaGateway;
     use mongodb::bson::doc;
@@ -597,14 +600,33 @@ pub async fn register_observed_reference(
         },
         ..Default::default()
     };
-    let Some(reference) =
+    let Some(observed) =
         register_observed_agent(db, &gateway, &watch.user_id, agent, &source).await?
     else {
         return Ok(false);
     };
     let updated=db.collection::<mongodb::bson::Document>(crate::models::async_service_operation::COLLECTION_NAME)
         .update_one(doc! {"_id":&watch.id,"user_id":&watch.user_id,"cma.agent_id":agent,"cma.checked_at":cma.checked_at.map(mongodb::bson::DateTime::from_chrono)},
-            doc! {"$set":{"cma.agent_ref_id":&reference.id,"cma.response_id":&response}}).await?;
+            doc! {"$set":{"cma.agent_ref_id":&observed.reference.id,"cma.response_id":&response}}).await?;
+    if updated.matched_count == 1
+        && watch.state == "waiting"
+        && cma.kind == Presentation::Provisioning
+        && cma.status.as_deref() == Some("succeeded")
+        && value["agent_id"].as_str() == Some(agent)
+        && watch.operation_id.as_deref() == value["id"].as_str()
+        && let Some(task) = observed.first_task
+    {
+        Box::pin(first_task::observe(
+            db,
+            &gateway,
+            watch,
+            cma,
+            agent,
+            task,
+            observation,
+        ))
+        .await?;
+    }
     if updated.matched_count == 1
         && watch.state == "waiting"
         && cma.kind == Presentation::Response
@@ -629,9 +651,15 @@ pub(super) async fn register_observed_agent(
     owner: &str,
     agent: &str,
     source: &super::assistant_cma_agent_service::AgentSource,
-) -> crate::errors::AppResult<Option<crate::models::assistant_cma_agent::AssistantCmaAgent>> {
-    match super::assistant_cma_agent_service::register_live(db, gateway, owner, agent, Some(source))
-        .await
+) -> crate::errors::AppResult<Option<super::assistant_cma_agent_service::ObservedAgent>> {
+    match super::assistant_cma_agent_service::register_live_with_task(
+        db,
+        gateway,
+        owner,
+        agent,
+        Some(source),
+    )
+    .await
     {
         Ok(reference) => Ok(Some(reference)),
         Err(error) if super::assistant_cma_sandbox_service::is_missing_creation(&error) => Ok(None),

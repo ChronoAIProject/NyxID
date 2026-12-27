@@ -2139,9 +2139,16 @@ and leaves the result for its own turn. Admission rechecks the reservation befor
 sending a delayed notice. Timeout keeps the sign-in instructions available and
 directs the person back to the same chat for the result.
 
-A CMA provisioning receipt confirms that the agent was created. The agent's event
-snapshot carries its task output. For successful provisioning and agent-input
-wakes, NyxID supplies the observed CMA agent ID and, when available, a complete
+A CMA provisioning receipt confirms that the agent was created. When the
+[initial task](12-cma-sessions.md) is observed, the watch follows its outcome
+and delivers the final answer as untrusted quoted data through the same
+encrypted result path as Responses. A native approval wait uses the original
+delivery binding without consuming the result. A completed first task needs
+no further tool calls. Unavailable and oversized answers retain the task
+outcome and the usual result error. The watch grants no additional read scope.
+
+For provisioning without an observed initial task and for agent-input wakes,
+NyxID supplies the observed CMA agent ID and, when available, a complete
 `nyx__call_tool` request for the published snapshot GET. The event turn resolves
 the name from its current catalog using the watch's connection and target.
 The model can call it directly under the turn's ordinary permissions. If the

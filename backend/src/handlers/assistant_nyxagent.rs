@@ -1312,6 +1312,8 @@ pub struct CmaOperationResponse {
         Option<crate::services::assistant_cma_sandbox_service::SandboxSetupRequirement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     setup_progress: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_task: Option<String>,
     id: String,
     turn_id: String,
     service_id: String,
@@ -1574,6 +1576,7 @@ async fn history_page(
                 setup_requirement: setup.and_then(|s| s.requirement.clone()),
                 setup_progress: setup.and_then(|s| s.progress),
                 cma_url: crate::services::cma_operation::card_url(&cma),
+                first_task: cma.first_task,
                 id: row.id,
                 turn_id: row.turn_id,
                 service_id: row.service_id,

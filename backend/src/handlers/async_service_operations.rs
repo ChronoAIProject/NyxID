@@ -608,6 +608,16 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
     if observation.wake_enqueued {
         crate::handlers::assistant_team::wake(state, &w.user_id, &w.conversation_id).await;
     }
+    if let Some(task) = observation.first_task {
+        return watches::ready(
+            &state.db,
+            w,
+            Some(&state.encryption_keys),
+            task.reason,
+            task.answer.as_ref().map(|text| text.as_str()),
+        )
+        .await;
+    }
     if crate::services::cma_operation::response_cancelled(
         w.cma.as_ref(),
         w.operation_id.as_deref(),

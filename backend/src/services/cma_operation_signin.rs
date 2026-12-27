@@ -126,8 +126,9 @@ pub(crate) async fn timeout_notice(db: &Database, w: &Watch) -> Option<String> {
         ),
         None => "Tell the user to ask NyxBot for the result here.".to_owned(),
     };
+    let operation = super::identifier(w.operation_id.as_deref(), None)?;
     Some(format!(
-        "Automatic tracking ended. {guidance} Do not claim that CMA is running or submit the task again."
+        "Automatic tracking ended for CMA lifecycle {operation}. {guidance} Do not claim that CMA is running or submit the task again."
     ))
 }
 
@@ -148,7 +149,7 @@ fn notice(w: &Watch, login_url: &str) -> AgentEvent {
         w,
         event_id(&w.id),
         format!(
-            "Tell the user in their language in one sentence with this exact link: Sign in to CMA once at {login_url} and your Sandbox will continue automatically. No retry or recovery is needed."
+            "The Sandbox is waiting for a sign-in to CMA. Tell the user in their language in one sentence with this exact link: Sign in to CMA once at {login_url} and your Sandbox will continue automatically. No retry or recovery is needed."
         ),
     )
 }
@@ -200,16 +201,24 @@ pub(crate) async fn prune(
             .collection::<Watch>(COLLECTION_NAME)
             .find_one(doc! {
                 "_id":id,"user_id":&row.user_id,"conversation_id":&row.id,"state":"waiting",
-                "deadline":{"$gt":bson::DateTime::now()},"cma_signin_notified":true
+                "deadline":{"$gt":bson::DateTime::now()},"cma.kind":"cma_provisioning"
             })
             .await?
-            && let Some(SandboxSetupRequirement::CmaCredentials { login_url }) =
-                current(db, std::slice::from_ref(&w))
-                    .await?
-                    .and_then(|s| s.requirement)
-            && notice(&w, &login_url).text == event.text
         {
-            continue;
+            if super::first_task::is_notice(event, id) {
+                if w.cma.as_ref().and_then(|c| c.first_task.as_deref()) == Some("waiting_approval")
+                {
+                    continue;
+                }
+            } else if w.cma_signin_notified
+                && let Some(SandboxSetupRequirement::CmaCredentials { login_url }) =
+                    current(db, std::slice::from_ref(&w))
+                        .await?
+                        .and_then(|s| s.requirement)
+                && notice(&w, &login_url).text == event.text
+            {
+                continue;
+            }
         }
         row.pending_events.remove(index);
     }
