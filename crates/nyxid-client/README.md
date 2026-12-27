@@ -4,9 +4,9 @@ Sign people in with [NyxID](https://github.com/ChronoAIProject/NyxID) and check 
 Rust servers and desktop apps.
 
 ```rust,ignore
-use nyxid_client::{InMemory, NyxId, Service, Settings, identity_token};
+use nyxid_client::{InMemory, NyxId, Service, identity_token};
 
-let nyxid = NyxId::new(Settings::at("https://nyx-api.example.com"))?;
+let nyxid = NyxId::new("https://nyx-api.example.com")?;
 let service = Service {
     id: "the id of your catalog service".into(),
     audience: "https://app.example.com".into(),

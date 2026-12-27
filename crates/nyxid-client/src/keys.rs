@@ -12,14 +12,16 @@ use jsonwebtoken::{
 use tokio::sync::watch;
 
 use crate::{
-    Endpoint, Error, Refusal,
-    nyxid::{About, Inner, read},
+    Endpoint, Error, NoAnswer, Refusal,
+    nyxid::{About, Inner},
 };
 
 /// A key that NyxID withdraws counts here no longer than this.
 const LIVES: Duration = Duration::from_secs(60);
 /// A token can name any key, so an unknown one leads to a question only this often.
 const UNKNOWN: Duration = Duration::from_secs(5);
+/// Keys that are younger than this last through a sign-in.
+const YOUNG: Duration = Duration::from_secs(30);
 /// Those who waited for a question that failed do not each wait for one more.
 const FAILED: Duration = Duration::from_secs(1);
 /// A question that was already on its way may not say what this caller needs, but the next one does.
@@ -34,8 +36,8 @@ struct State {
     known: Option<Set>,
     /// How often [`Keys::forget`] was called.
     forgotten: u64,
-    /// When the last question failed, if it did.
-    failed: Option<Instant>,
+    /// When and why the last question failed, if it did.
+    failed: Option<(Instant, Error)>,
     /// It closes when the question that is on its way has ended.
     asking: Option<watch::Receiver<()>>,
 }
@@ -46,10 +48,32 @@ struct Set {
     forgotten: u64,
 }
 
+/// What a caller needs from the set. No set counts longer than [`LIVES`].
+#[derive(Clone, Copy)]
+pub(crate) enum Need<'a> {
+    /// The key with this name.
+    Key(&'a str),
+    /// Any keys that will not run out in the middle of a sign-in.
+    Young,
+    /// Keys that show that NyxID gives them now.
+    JustNow,
+}
+
+impl Set {
+    fn has(&self, need: Need<'_>) -> bool {
+        let age = self.asked.elapsed();
+        match need {
+            Need::Key(id) => age < UNKNOWN || (age < LIVES && self.keys.0.contains_key(id)),
+            Need::Young => age < YOUNG,
+            Need::JustNow => age < UNKNOWN,
+        }
+    }
+}
+
 enum Found {
     Keys(Arc<Jwks>),
     /// NyxID has just not answered.
-    Failed,
+    Failed(Error),
     /// Look again when this closes.
     Wait(watch::Receiver<()>),
 }
@@ -63,26 +87,24 @@ impl Keys {
         self.state().forgotten += 1;
     }
 
-    /// Get the set for this token, refreshing once if its key is new.
-    pub async fn get(&self, nyxid: &Arc<Inner>, id: &str) -> Result<Arc<Jwks>, Error> {
+    /// Get the set that this caller needs, asking NyxID once if it is not at hand.
+    pub async fn get(&self, nyxid: &Arc<Inner>, need: Need<'_>) -> Result<Arc<Jwks>, Error> {
         for _ in 0..=QUESTIONS {
-            match self.find(nyxid, id) {
+            match self.find(nyxid, need) {
                 Found::Keys(keys) => return Ok(keys),
-                Found::Failed => break,
+                Found::Failed(why) => return Err(why),
                 // It never sends anything, so this ends when the question ends.
                 Found::Wait(mut end) => drop(end.changed().await),
             }
         }
-        // Even if this lookup was never sent, a preceding grant may have been spent.
-        Err(Error::Unavailable)
+        Err(NoAnswer::TooSlow.into())
     }
 
-    fn find(&self, nyxid: &Arc<Inner>, id: &str) -> Found {
+    fn find(&self, nyxid: &Arc<Inner>, need: Need<'_>) -> Found {
         let mut state = self.state();
         if let Some(set) = &state.known
-            && set.asked.elapsed() < LIVES
             && set.forgotten == state.forgotten
-            && (set.asked.elapsed() < UNKNOWN || set.keys.0.contains_key(id))
+            && set.has(need)
         {
             return Found::Keys(Arc::clone(&set.keys));
         }
@@ -91,8 +113,10 @@ impl Keys {
         {
             return Found::Wait(end.clone());
         }
-        if state.failed.is_some_and(|at| at.elapsed() < FAILED) {
-            return Found::Failed;
+        if let Some((at, why)) = state.failed
+            && at.elapsed() < FAILED
+        {
+            return Found::Failed(why);
         }
         let (ends, end) = watch::channel(());
         state.asking = Some(end.clone());
@@ -104,7 +128,7 @@ impl Keys {
         tokio::spawn(async move {
             let said = ask(&nyxid).await;
             let mut state = nyxid.keys.state();
-            state.failed = said.is_err().then(Instant::now);
+            state.failed = said.as_ref().err().map(|why| (Instant::now(), *why));
             if let Ok(keys) = said {
                 state.known = Some(Set {
                     keys: Arc::new(keys),
@@ -120,14 +144,12 @@ impl Keys {
 }
 
 async fn ask(nyxid: &Inner) -> Result<Jwks, Error> {
-    let request = Request::get(nyxid.address(Endpoint::PublicKeys))
+    let request = Request::get(nyxid.address(Endpoint::PublicKeys).as_str())
         .body(Vec::new())
         .map_err(|_| Error::Misconfigured)?;
     let (status, body) = nyxid.ask(About::PublicKeys, request).await?;
-    if status != StatusCode::OK {
-        return Err(Error::Unavailable);
-    }
-    Jwks::from_json(&body)
+    let keys = (status == StatusCode::OK).then(|| Jwks::from_json(&body));
+    Ok(keys.flatten().ok_or(NoAnswer::Status(status))?)
 }
 
 /// A trusted set of public keys for offline ID token checks.
@@ -138,10 +160,10 @@ impl Jwks {
         self.0.get(id).ok_or(Refusal::UnknownKey)
     }
 
-    /// Read the JWKS document from your own trusted source. An unreadable set or one
-    /// with no usable signing keys gives [`Error::Unavailable`].
-    pub fn from_json(body: &[u8]) -> Result<Self, Error> {
-        let set: JwkSet = read(body)?;
+    /// Read the JWKS document from your own trusted source. None if it cannot be read or has no key for
+    /// signatures.
+    pub fn from_json(body: &[u8]) -> Option<Self> {
+        let set: JwkSet = serde_json::from_slice(body).ok()?;
         let mut keys = HashMap::new();
         for key in &set.keys {
             let signs = key
@@ -160,10 +182,6 @@ impl Jwks {
             }
         }
         // NyxID always has a key that signs.
-        if keys.is_empty() {
-            Err(Error::Unavailable)
-        } else {
-            Ok(Self(keys))
-        }
+        (!keys.is_empty()).then_some(Self(keys))
     }
 }

@@ -5,7 +5,8 @@ use serde::{Deserialize, de::DeserializeOwned, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Caller, Error, Holder, Jwks, NyxId, Refusal, Secret, SeenOnce, Service,
+    Caller, Error, Holder, Jwks, NyxId, Refusal, Secret, SeenOnce, Service, StoreUnavailable,
+    keys::Need,
     nyxid::{Inner, name},
     once::now,
     rules::{self, Marks, Stated},
@@ -21,6 +22,7 @@ const CLOCKS_DIFFER: i64 = 60;
 /// Every access token of NyxID names the same audience, also one that was issued to a completely
 /// different app. So the client to which it was issued decides.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Accepted {
     /// The clients whose tokens count, such as your own sign-in client and your command line.
     pub clients: BTreeSet<String>,
@@ -29,7 +31,8 @@ pub struct Accepted {
 }
 
 impl Accepted {
-    /// Only tokens that were issued to these clients.
+    /// Only tokens that were issued to these clients. Set [`Self::service_accounts`] afterwards if some
+    /// count too.
     pub fn clients<I: Into<String>>(clients: impl IntoIterator<Item = I>) -> Self {
         Self {
             clients: clients.into_iter().map(Into::into).collect(),
@@ -40,6 +43,7 @@ impl Accepted {
 
 /// Who calls, as NyxID's proxy signed it for this one request.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Identity {
     /// Whose account the call uses. For an agent, this is not who calls. See [`Self::person`].
     pub subject: String,
@@ -62,6 +66,26 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// For your own tests. The other fields are empty until you set them.
+    pub fn new(
+        subject: impl Into<String>,
+        caller: Caller,
+        service: impl Into<String>,
+        expires: i64,
+    ) -> Self {
+        Self {
+            subject: subject.into(),
+            caller,
+            service: service.into(),
+            email: None,
+            name: None,
+            roles: vec![],
+            groups: vec![],
+            permissions: vec![],
+            expires,
+        }
+    }
+
     /// The person who calls. None for an agent, for a service account, and if NyxID does not say.
     pub fn person(&self) -> Option<&str> {
         (self.caller == Caller::Person).then_some(&self.subject)
@@ -94,7 +118,7 @@ impl Assertion {
         {
             Ok(true) => Ok(self.identity),
             Ok(false) => Err(Refusal::Again.into()),
-            Err(_) => Err(Error::Unavailable),
+            Err(StoreUnavailable) => Err(Error::Store),
         }
     }
 
@@ -108,7 +132,10 @@ impl Assertion {
 /// An access token that NyxID issued to one of the clients that you accept.
 ///
 /// Its signature is good, but it may have ended since. Ask [`NyxId::confirm`] whether it still counts.
+///
+/// Only [`NyxId::access_token`] makes one, so whoever has one knows that the token was checked.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct AccessToken {
     /// The person or service account. For a delegated token, this is not who calls. See
     /// [`Self::person`].
@@ -234,7 +261,7 @@ impl NyxId {
         accepted: &Accepted,
         token: &str,
     ) -> Result<AccessToken, Error> {
-        let audiences = names(&self.0.settings.audience, &self.0.aliases.audiences);
+        let audiences: Vec<&str> = self.0.audiences.iter().map(String::as_str).collect();
         let claims: AccessClaims = self
             .0
             .claims(token, &audiences, &["JWT", "nyxid-workspaces+jwt"])
@@ -296,18 +323,15 @@ impl Inner {
         kinds: &[&str],
     ) -> Result<C, Error> {
         let id = key_id(token, kinds)?;
-        let keys = self.keys.get(self, &id).await?;
-        keys.claims(&id, token, audiences, &self.issuers())
-    }
-
-    pub fn issuers(&self) -> Vec<&str> {
-        names(&self.settings.issuer, &self.aliases.issuers)
+        let keys = self.keys.get(self, Need::Key(&id)).await?;
+        let issuers: Vec<&str> = self.issuers.iter().map(String::as_str).collect();
+        Ok(keys.claims(&id, token, audiences, &issuers)?)
     }
 }
 
-pub(crate) fn key_id(token: &str, kinds: &[&str]) -> Result<String, Error> {
+pub(crate) fn key_id(token: &str, kinds: &[&str]) -> Result<String, Refusal> {
     if token.len() > LONGEST {
-        return Err(Refusal::Malformed.into());
+        return Err(Refusal::Malformed);
     }
     let header = jsonwebtoken::decode_header(token).map_err(|_| Refusal::Malformed)?;
     if header.alg != Algorithm::RS256
@@ -315,9 +339,9 @@ pub(crate) fn key_id(token: &str, kinds: &[&str]) -> Result<String, Error> {
             .typ
             .is_some_and(|kind| !kinds.contains(&kind.as_str()))
     {
-        return Err(Refusal::Kind.into());
+        return Err(Refusal::Kind);
     }
-    header.kid.ok_or(Refusal::Malformed.into())
+    header.kid.ok_or(Refusal::Malformed)
 }
 
 impl Jwks {
@@ -327,7 +351,7 @@ impl Jwks {
         token: &str,
         audiences: &[&str],
         issuers: &[&str],
-    ) -> Result<C, Error> {
+    ) -> Result<C, Refusal> {
         let key = self.key(id)?;
         let mut rules = Validation::new(Algorithm::RS256);
         rules.set_audience(audiences);
@@ -340,18 +364,12 @@ impl Jwks {
             .map_err(|error| why(&error))?;
         // `jsonwebtoken` takes a list too, if one of the names is in it.
         if !claims.claims["iss"].is_string() {
-            return Err(Refusal::Malformed.into());
+            return Err(Refusal::Malformed);
         }
         let times = Times::deserialize(&claims.claims).map_err(|_| Refusal::Malformed)?;
         rules::in_time(times.nbf, times.exp, now())?;
-        Ok(C::deserialize(claims.claims).map_err(|_| Refusal::Malformed)?)
+        C::deserialize(claims.claims).map_err(|_| Refusal::Malformed)
     }
-}
-
-fn names<'a>(first: &'a str, more: &'a [String]) -> Vec<&'a str> {
-    std::iter::once(first)
-        .chain(more.iter().map(String::as_str))
-        .collect()
 }
 
 fn why(error: &jsonwebtoken::errors::Error) -> Refusal {

@@ -2,11 +2,13 @@
 
 mod support;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::Algorithm;
 use nyxid_client::{
-    Callback, Error, NyxId, Refusal, SignIn, SignInMemory, SignInRequest, SignedIn,
+    Callback, Error, Expected, Jwks, NyxId, Refusal, SignIn, SignInMemory, SignInRequest, SignedIn,
+    verify_id_token,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -15,11 +17,8 @@ use support::*;
 const BACK: &str = "https://app.test/callback?from=nyxid";
 
 fn start(nyxid: &NyxId) -> (SignIn, BTreeMap<String, String>) {
-    let request = SignInRequest {
-        redirect_uri: BACK,
-        scopes: &["profile", "openid", "email"],
-    };
-    let sign_in = nyxid.start_sign_in(&client(), &request).unwrap();
+    let request = SignInRequest::new(BACK).scopes(&["profile", "openid", "email"]);
+    let sign_in = nyxid.start_sign_in(&client(), &request);
     let query = sign_in.address.query_pairs().into_owned().collect();
     (sign_in, query)
 }
@@ -176,8 +175,8 @@ async fn each_kind_of_no_means_something_else() {
         ("access_denied", Refusal::Declined.into()),
         ("something_new", Refusal::Declined.into()),
         ("invalid_scope", Error::Misconfigured),
-        ("server_error", Error::Unavailable),
-        ("temporarily_unavailable", Error::Unavailable),
+        ("server_error", useless(503)),
+        ("temporarily_unavailable", useless(503)),
     ] {
         let back = callback(&[("error", error), state]);
         let result = nyxid
@@ -199,15 +198,11 @@ async fn each_kind_of_no_means_something_else() {
         ),
         (401, r#"{"error":"invalid_client"}"#, Error::Misconfigured),
         (400, r#"{"error":"invalid_request"}"#, Error::Misconfigured),
-        (
-            400,
-            r#"{"error":"temporarily_unavailable"}"#,
-            Error::Unavailable,
-        ),
-        (400, r#"{"error":"server_error"}"#, Error::Unavailable),
-        (429, "", Error::Unavailable),
-        (503, "", Error::Unavailable),
-        (200, "{}", Error::Unavailable),
+        (400, r#"{"error":"temporarily_unavailable"}"#, useless(400)),
+        (400, r#"{"error":"server_error"}"#, useless(400)),
+        (429, "", useless(429)),
+        (503, "", useless(503)),
+        (200, "{}", useless(200)),
     ] {
         stand_in.answer("/oauth/token", status, body);
         let result = finish(&nyxid, sign_in.memory.clone(), &query["state"]).await;
@@ -233,9 +228,8 @@ async fn tokens_are_renewed_and_given_back() {
         200,
         json!({ "token_type": "bEaReR", "access_token": "a2", "refresh_token": "r2", "expires_in": 60 }),
     );
-    let refreshed = nyxid.refresh(&client(), &"r1".into()).await.unwrap();
-    assert_eq!(refreshed.id_token, Ok(None));
-    let tokens = refreshed.tokens;
+    let (tokens, id_token) = nyxid.refresh(&client(), &"r1".into()).await.unwrap();
+    assert_eq!(id_token.check(PERSON).await, Ok(None));
     assert_eq!(
         (tokens.access.expose(), tokens.refresh.unwrap().expose()),
         ("a2", "r2")
@@ -250,7 +244,7 @@ async fn tokens_are_renewed_and_given_back() {
     stand_in.answer("/oauth/revoke", 503, "");
     assert_eq!(
         nyxid.revoke(&client(), &"r2".into()).await,
-        Err(Error::Unavailable)
+        Err(useless(503))
     );
 }
 
@@ -264,26 +258,51 @@ async fn an_outage_cannot_decline_a_refresh() {
             .refresh(&client(), &"refresh".into())
             .await
             .unwrap_err();
-        assert_eq!(error, Error::Unavailable, "{status}");
+        assert_eq!(error, useless(status), "{status}");
     }
 }
 
+/// NyxID has used up the code or the refresh token by then. So this can never mean that the sign-in is over.
 #[tokio::test]
-async fn only_bearer_grants_count() {
+async fn a_grant_that_makes_no_sense_is_no_refusal() {
     let server = StandIn::start().await;
     let nyxid = server.nyxid();
-    for kind in [json!("DPoP"), json!(""), json!(42), Value::Null] {
-        let response = changed("/grant/refresh", &json!({"token_type": kind}));
-        server.answer("/oauth/token", 200, response);
-        let error = nyxid
-            .refresh(&client(), &"refresh".into())
-            .await
-            .unwrap_err();
-        assert_eq!(error, Refusal::Kind.into());
+    let kind = |kind: Value| changed("/grant/refresh", &json!({ "token_type": kind })).to_string();
+    for grant in [
+        kind(json!("DPoP")),
+        kind(json!("")),
+        kind(json!(42)),
+        kind(Value::Null),
+        changed("/grant/refresh", &json!({ "access_token": null })).to_string(),
+        changed("/grant/refresh", &json!({ "expires_in": "soon" })).to_string(),
+        "<html>Welcome</html>".into(),
+        String::new(),
+    ] {
+        server.answer("/oauth/token", 200, &grant);
+        let renewed = nyxid.refresh(&client(), &"refresh".into()).await;
+        assert_eq!(renewed.map(|_| ()), Err(useless(200)), "{grant}");
         let (sign_in, query) = start(&nyxid);
-        let result = finish(&nyxid, sign_in.memory, &query["state"]).await;
-        assert_eq!(result.unwrap_err(), Refusal::Kind.into());
+        let signed_in = finish(&nyxid, sign_in.memory, &query["state"]).await;
+        assert_eq!(signed_in.map(|_| ()), Err(useless(200)), "{grant}");
     }
+}
+
+/// A code counts once. So what its answer is checked with must be there first.
+#[tokio::test]
+async fn an_outage_of_the_keys_uses_up_no_code() {
+    let server = StandIn::start().await;
+    let nyxid = server.nyxid();
+    let (sign_in, query) = start(&nyxid);
+    grant(&server, &query["nonce"], &json!({}));
+    server.answer("/.well-known/jwks.json", 503, "");
+    let failed = finish(&nyxid, sign_in.memory.clone(), &query["state"]).await;
+    assert_eq!(failed.map(|_| ()), Err(useless(503)));
+    assert_eq!(server.asked("/oauth/token").len(), 0);
+
+    server.recover("/.well-known/jwks.json");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let signed_in = finish(&nyxid, sign_in.memory, &query["state"]).await;
+    assert_eq!(signed_in.unwrap().person.subject, PERSON);
 }
 
 #[tokio::test]
@@ -324,58 +343,67 @@ async fn a_sign_in_from_0_1_still_finishes() {
 
 #[test]
 fn an_id_token_can_be_checked_offline() {
-    use jsonwebtoken::Algorithm;
-    use nyxid_client::{Jwks, verify_id_token};
     let key = Key::first();
     let keys = Jwks::from_json(&key.jwks()).unwrap();
     let hash = URL_SAFE_NO_PAD.encode(&Sha256::digest("access")[..16]);
     let claims = changed("/id_token", &json!({"at_hash": hash, "iat": now() + 5}));
-    let verify = |token: &str| {
-        verify_id_token(
-            token,
-            &keys,
-            "app",
-            &["https://alias.test", ISSUER],
-            Some("access"),
-            Some("nonce"),
-        )
+    let expected = Expected {
+        client_id: "app",
+        issuers: &["https://alias.test", ISSUER],
+        nonce: Some("nonce"),
+        access_token: Some("access"),
     };
+    let verify = |token: &str| verify_id_token(token, &keys, &expected);
     let signed = key.sign(&claims);
-    let id = verify(&signed).unwrap();
-    assert_eq!(id.issuer, ISSUER);
-    assert_eq!(id.person.subject, PERSON);
-    assert_eq!(verify(&key.sign_as(None, &claims)), Ok(id.clone()));
+    let person = verify(&signed).unwrap();
+    assert_eq!(
+        (person.subject.as_str(), person.issuer.as_str()),
+        (PERSON, ISSUER)
+    );
+    assert_eq!(verify(&key.sign_as(None, &claims)), Ok(person.clone()));
+
+    // With new tokens, no nonce comes. The hash of the access token may be missing too.
     let bare = changed("/id_token", &json!({"nonce": null, "at_hash": null}));
-    assert_eq!(
-        verify_id_token(
-            &key.sign(&bare),
-            &keys,
-            "app",
-            &[ISSUER],
-            Some("access"),
-            None
-        ),
-        Ok(id.clone())
-    );
-    assert_eq!(
-        verify_id_token(
-            &key.sign(&example("/id_token")),
-            &keys,
-            "app",
-            &[ISSUER],
-            None,
-            None
-        ),
-        Ok(id)
-    );
-    assert_eq!(
-        verify_id_token(&signed, &keys, "different", &[ISSUER], None, None),
-        Err(Refusal::Audience.into())
-    );
-    assert_eq!(
-        verify_id_token(&signed, &keys, "app", &["https://other.test"], None, None),
-        Err(Refusal::Issuer.into())
-    );
+    let later = Expected {
+        nonce: None,
+        ..expected.clone()
+    };
+    let check = |token: &str, expected: Expected<'_>| verify_id_token(token, &keys, &expected);
+    assert_eq!(check(&key.sign(&bare), later.clone()), Ok(person.clone()));
+    let alone = Expected {
+        access_token: None,
+        ..later.clone()
+    };
+    let other = key.sign(&example("/id_token"));
+    assert_eq!(check(&other, alone), Ok(person));
+    assert_eq!(check(&other, later.clone()), Err(Refusal::Signature));
+
+    // An empty name matches nothing, not even an empty name in the token.
+    let nobody = key.sign(&changed("/id_token", &json!({"aud": "", "at_hash": hash})));
+    let nowhere = key.sign(&changed("/id_token", &json!({"iss": "", "at_hash": hash})));
+    for (token, client_id) in [(&signed, "different"), (&signed, ""), (&nobody, "")] {
+        let expected = Expected {
+            client_id,
+            ..expected.clone()
+        };
+        assert_eq!(check(token, expected), Err(Refusal::Audience));
+    }
+    let without = key.sign(&changed(
+        "/id_token",
+        &json!({"nonce": "", "at_hash": hash}),
+    ));
+    let lost = Expected {
+        nonce: Some(""),
+        ..expected.clone()
+    };
+    assert_eq!(check(&without, lost), Err(Refusal::State));
+    for issuers in [&["https://other.test"][..], &[], &[""], &["", ISSUER]] {
+        let expected = Expected {
+            issuers,
+            ..expected.clone()
+        };
+        assert_eq!(check(&nowhere, expected), Err(Refusal::Issuer));
+    }
     for (token, reason) in [
         (Key::second().sign(&claims), Refusal::UnknownKey),
         (
@@ -390,7 +418,7 @@ fn an_id_token_can_be_checked_offline() {
         (key.sign(&bare), Refusal::State),
         (key.sign(&example("/id_token")), Refusal::Signature),
     ] {
-        assert_eq!(verify(&token), Err(reason.into()));
+        assert_eq!(verify(&token), Err(reason));
     }
     for (field, value, reason) in [
         ("sub", json!(""), Refusal::Malformed),
@@ -401,67 +429,88 @@ fn an_id_token_can_be_checked_offline() {
     ] {
         let mut wrong = claims.clone();
         wrong[field] = value;
-        assert_eq!(verify(&key.sign(&wrong)), Err(reason.into()), "{field}");
+        assert_eq!(verify(&key.sign(&wrong)), Err(reason), "{field}");
     }
 }
 
+/// NyxID's answer with new tokens and this beside them.
+fn renewed(id_token: Value) -> Value {
+    let new = json!({
+        "id_token": id_token, "refresh_token": "rotated", "access_token": "new-access"
+    });
+    changed("/grant/refresh", &new)
+}
+
+/// The old refresh token is used up. So the new one must reach the app before anything that can fail.
 #[tokio::test]
-async fn a_refresh_reports_the_signed_issuer_and_person() {
+async fn new_tokens_wait_for_nothing() {
     let server = StandIn::start().await;
     let nyxid = server.nyxid();
     let claims = changed("/id_token", &json!({"at_hash": null, "nonce": null}));
-    let response = changed(
-        "/grant/refresh",
-        &json!({"id_token": Key::first().sign(&claims)}),
+    let token = json!(Key::first().sign(&claims));
+    server.answer("/oauth/token", 200, renewed(token));
+    server.answer("/.well-known/jwks.json", 503, "");
+    let (tokens, id_token) = nyxid.refresh(&client(), &"old".into()).await.unwrap();
+    assert_eq!(tokens.refresh.unwrap().expose(), "rotated");
+    assert_eq!(tokens.access.expose(), "new-access");
+    assert_eq!(server.asked("/.well-known/jwks.json").len(), 0);
+
+    // An outage decides nothing, and the check can come again when it is over.
+    assert_eq!(id_token.check(PERSON).await, Err(useless(503)));
+    server.recover("/.well-known/jwks.json");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let person = id_token.check(PERSON).await.unwrap().unwrap();
+    assert_eq!(
+        (person.subject.as_str(), person.issuer.as_str()),
+        (PERSON, ISSUER)
     );
-    server.answer("/oauth/token", 200, response);
-    let result = nyxid
-        .refresh_for(&client(), &"old".into(), PERSON)
-        .await
-        .unwrap();
-    let id = result.id_token.unwrap().unwrap();
-    assert_eq!(id.issuer, ISSUER);
-    assert_eq!(id.person.subject, PERSON);
-    assert_eq!(server.asked("/.well-known/jwks.json").len(), 1);
+    assert_eq!(id_token.check(OWNER).await, Err(Refusal::Subject.into()));
+    assert_eq!(server.asked("/oauth/token").len(), 1);
 }
 
 #[tokio::test]
-async fn a_failed_id_check_never_hides_rotated_tokens() {
-    use jsonwebtoken::Algorithm;
+async fn a_wrong_id_token_never_hides_new_tokens() {
     let server = StandIn::start().await;
+    let nyxid = server.nyxid();
     let claims = changed("/id_token", &json!({"at_hash": null}));
     let valid = Key::first().sign(&claims);
-    let wrong = Key::second().sign_with(Some("first"), Algorithm::RS256, &claims);
-    for (id_token, expected, error) in [
-        (json!(valid), OWNER, Refusal::Subject.into()),
-        (json!(wrong), PERSON, Refusal::Signature.into()),
+    let forged = Key::second().sign_with(Some("first"), Algorithm::RS256, &claims);
+    let with = |changes: Value| {
+        let mut claims = claims.clone();
+        for (name, value) in changes.as_object().unwrap() {
+            claims[name] = value.clone();
+        }
+        json!(Key::first().sign(&claims))
+    };
+    for (id_token, subject, refusal) in [
+        (json!(valid), OWNER, Refusal::Subject),
+        (json!(valid), "", Refusal::Subject),
+        (json!(forged), PERSON, Refusal::Signature),
+        // It belongs to another access token.
         (
             json!(Key::first().sign(&example("/id_token"))),
             PERSON,
-            Refusal::Signature.into(),
+            Refusal::Signature,
         ),
-        (json!("bad"), PERSON, Refusal::Malformed.into()),
-        (json!({}), PERSON, Refusal::Malformed.into()),
-        (json!(valid), PERSON, Error::Unavailable),
+        (
+            with(json!({"iss": "https://other.test"})),
+            PERSON,
+            Refusal::Issuer,
+        ),
+        (
+            with(json!({"aud": "another-app"})),
+            PERSON,
+            Refusal::Audience,
+        ),
+        (with(json!({"exp": now() - 1})), PERSON, Refusal::Expired),
+        (with(json!({"sub": ""})), "", Refusal::Malformed),
+        (json!("bad"), PERSON, Refusal::Malformed),
+        (json!({}), PERSON, Refusal::Malformed),
     ] {
-        if error == Error::Unavailable {
-            server.answer("/.well-known/jwks.json", 503, "");
-        }
-        let response = changed(
-            "/grant/refresh",
-            &json!({
-                "id_token": id_token, "refresh_token": "rotated", "access_token": "new-access"
-            }),
-        );
-        server.answer("/oauth/token", 200, response);
-        let result = server
-            .nyxid()
-            .refresh_for(&client(), &"old".into(), expected)
-            .await
-            .unwrap();
-        assert_eq!(result.id_token, Err(error));
-        assert!(result.tokens.refresh.unwrap().expose() == "rotated");
-        assert!(result.tokens.access.expose() == "new-access");
+        server.answer("/oauth/token", 200, renewed(id_token));
+        let (tokens, id_token) = nyxid.refresh(&client(), &"old".into()).await.unwrap();
+        assert_eq!(id_token.check(subject).await, Err(refusal.into()));
+        assert_eq!(tokens.refresh.unwrap().expose(), "rotated");
+        assert_eq!(tokens.access.expose(), "new-access");
     }
-    assert_eq!(server.asked("/oauth/token").len(), 6);
 }

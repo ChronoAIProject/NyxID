@@ -26,7 +26,8 @@ pub trait SeenOnce: Sync {
     ) -> impl Future<Output = Result<bool, StoreUnavailable>> + Send;
 }
 
-/// The store did not answer, so nobody knows whether the token was used.
+/// The store did not answer, so nobody knows whether the token was used. The request gets
+/// [`Error::Store`](crate::Error::Store).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the store of used identity tokens does not answer")]
 pub struct StoreUnavailable;

@@ -16,9 +16,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use nyxid_client::{
-    Aliases, Client, NyxId, ResponseFuture, Service, Settings, Transport, TransportError,
-};
+use nyxid_client::{Builder, Client, Error, NoAnswer, NyxId, ResponseFuture, Service, Transport};
 use serde_json::{Value, json};
 
 pub const ISSUER: &str = "https://nyxid.test";
@@ -107,6 +105,7 @@ pub struct Asked {
     pub form: BTreeMap<String, String>,
     pub json: Value,
     pub authorization: Option<String>,
+    pub agent: Option<String>,
 }
 
 #[derive(Default)]
@@ -137,25 +136,22 @@ impl StandIn {
     }
 
     pub fn nyxid(&self) -> NyxId {
-        self.configured(
-            Settings {
-                url: self.url.clone(),
-                issuer: ISSUER.into(),
-                audience: ISSUER.into(),
-            },
-            Aliases::default(),
-        )
+        self.named(&[ISSUER], &[ISSUER])
     }
 
-    pub fn configured(&self, settings: Settings, aliases: Aliases) -> NyxId {
-        #[cfg(feature = "reqwest")]
-        let result = NyxId::with_aliases(settings, aliases);
+    /// With all names that NyxID has as issuer and as audience.
+    pub fn named(&self, issuers: &[&str], audiences: &[&str]) -> NyxId {
+        let builder = self.builder().issuers(issuers.iter().copied());
+        let builder = builder.audiences(audiences.iter().copied());
+        builder.build().unwrap()
+    }
+
+    /// With the transport of the library if it has one.
+    pub fn builder(&self) -> Builder {
+        let builder = NyxId::builder(&self.url);
         #[cfg(not(feature = "reqwest"))]
-        let result = NyxId::builder(settings)
-            .aliases(aliases)
-            .transport(self.clone())
-            .build();
-        result.unwrap()
+        let builder = builder.transport(self.clone());
+        builder
     }
 
     /// From now on, this path gets this answer.
@@ -165,6 +161,11 @@ impl StandIn {
             .unwrap()
             .answers
             .insert(path.into(), (status, body.to_string()));
+    }
+
+    /// From now on, this path has its usual answer again.
+    pub fn recover(&self, path: &str) {
+        self.known.lock().unwrap().answers.remove(path);
     }
 
     pub fn publish(&self, keys: &[Key]) {
@@ -211,7 +212,7 @@ impl Transport for StandIn {
             let (parts, body) = response.into_parts();
             let bytes = axum::body::to_bytes(body, limit)
                 .await
-                .map_err(|_| TransportError::Unknown)?;
+                .map_err(|_| NoAnswer::Status(parts.status))?;
             Ok(http::Response::from_parts(parts, bytes.to_vec()))
         })
     }
@@ -242,6 +243,7 @@ async fn answer(
             },
             json: serde_json::from_slice(&body).unwrap_or_default(),
             authorization: text("authorization"),
+            agent: text("user-agent"),
         });
         let answer = match (known.answers.get(uri.path()), uri.path()) {
             (Some(answer), _) => answer.clone(),
@@ -257,6 +259,11 @@ async fn answer(
         return (status, [("location", answer.1)]).into_response();
     }
     (status, answer.1).into_response()
+}
+
+/// The outage of a NyxID that answers with this status and nothing that helps.
+pub fn useless(status: u16) -> Error {
+    NoAnswer::Status(StatusCode::from_u16(status).unwrap()).into()
 }
 
 pub fn now() -> i64 {
