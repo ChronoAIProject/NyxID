@@ -6,6 +6,11 @@ use crate::models::async_service_operation::{
 };
 use serde_json::Value;
 
+#[path = "cma_operation_signin.rs"]
+pub(crate) mod signin;
+
+// Preserve the existing nonterminal wake envelope so old servers keep it
+// separate from user turns and apply their normal Stop and completion cleanup.
 pub const APPROVAL_EVENT_KIND: &str = "cma_approval_requested";
 
 #[path = "cma_response_submission.rs"]
@@ -475,7 +480,7 @@ pub fn card_url(cma: &CmaOperation) -> Option<String> {
 
 pub struct Observation {
     pub awaiting_activity: bool,
-    pub approval_enqueued: bool,
+    pub wake_enqueued: bool,
 }
 
 pub async fn record_observation(
@@ -488,7 +493,7 @@ pub async fn record_observation(
     let Some(mut cma) = watch.cma.clone() else {
         return Ok(Observation {
             awaiting_activity: false,
-            approval_enqueued: false,
+            wake_enqueued: false,
         });
     };
     observed(&mut cma, value);
@@ -499,9 +504,17 @@ pub async fn record_observation(
             doc! {"$set":{"cma":bson::to_bson(&cma).map_err(|_| crate::errors::AppError::Internal("Could not serialize CMA status".into()))?}},
         )
         .await?;
-    let approval_enqueued = if updated.matched_count == 1 {
+    let wake_enqueued = if updated.matched_count == 1 {
         super::cma_session_origin::record_best_effort(db, watch, &cma).await;
         match register_observed_reference(state, watch, &cma, value).await {
+            Ok(_)
+                if cma.kind == Presentation::Provisioning
+                    && watch.state == "waiting"
+                    && (watch.cma_signin_notified
+                        || cma.status.as_deref() == Some("waiting_for_connection")) =>
+            {
+                Box::pin(signin::observe(db, watch, &cma)).await?
+            }
             Ok(queued) => queued,
             Err(error) => {
                 tracing::debug!(watch_id=%watch.id,code=error.error_code(),"CMA reference observation deferred");
@@ -513,7 +526,7 @@ pub async fn record_observation(
     };
     Ok(Observation {
         awaiting_activity,
-        approval_enqueued,
+        wake_enqueued,
     })
 }
 
@@ -739,7 +752,6 @@ fn approval_event(
     scan: &crate::models::async_service_operation::CmaApprovalScan,
     approval: &crate::models::async_service_operation::CmaPendingApproval,
 ) -> crate::models::assistant_conversation::AgentEvent {
-    use crate::models::assistant_conversation::{REPORT_PROVENANCE_V1, carried_report_to};
     let id = uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_OID,
         format!(
@@ -752,13 +764,23 @@ fn approval_event(
     let target = serde_json::json!({"agent_id":agent,"response_id":response,
         "turn_sequence":scan.turn_sequence,"expected_agent_revision":scan.revision,
         "approval_id":approval.approval_id,"Idempotency-Key":format!("cma-approval-{id}")});
-    let mut event = super::assistant_team_service::event(
-        APPROVAL_EVENT_KIND,
+    wake_event(
+        watch,
+        id,
         format!(
             "CMA requested approval for this exact observed task: {target}. Read this Agent's approval details and verify this response is still awaiting the same approval. Do not infer approval from an in_progress status. If the action is appropriate for the user's request, use the published control_task operation with the exact observed Agent, response, turn_sequence and expected_agent_revision; command.type is resolve_approval, approval_id is the observed ID, and decision is allow, deny or abort. Preserve this Idempotency-Key and body on retries. The existing action access policy handles any owner confirmation. If the revision or target changed, re-read and report the change; never approve a different task. This notification does not finish the original task watch."
         ),
-        Some(&watch.agent_id),
-    );
+    )
+}
+
+fn wake_event(
+    watch: &crate::models::async_service_operation::AsyncServiceOperation,
+    id: String,
+    text: String,
+) -> crate::models::assistant_conversation::AgentEvent {
+    use crate::models::assistant_conversation::{REPORT_PROVENANCE_V1, carried_report_to};
+    let mut event =
+        super::assistant_team_service::event(APPROVAL_EVENT_KIND, text, Some(&watch.agent_id));
     event.id = id;
     event.question_key = Some(super::async_service_operation::cma_approval_watch_key(
         &watch.id,
@@ -820,7 +842,6 @@ async fn observe_approval(
     response: &str,
 ) -> crate::errors::AppResult<bool> {
     use super::assistant_cma_gateway::CmaGateway;
-    use crate::models::async_service_operation::COLLECTION_NAME;
     use mongodb::bson::{self, doc};
     let controls = gateway
         .get_controls(&watch.user_id, agent, response)
@@ -875,7 +896,31 @@ async fn observe_approval(
             }
         }
     }
-    let db = super::transaction_service::durable_database(&state.db);
+    let scan = bson::to_bson(&scan).map_err(|_| {
+        crate::errors::AppError::Internal("Invalid CMA approval observation".into())
+    })?;
+    publish_wake(
+        &state.db,
+        watch,
+        cma,
+        doc! {},
+        doc! {"cma.approval_scan":scan},
+        events,
+    )
+    .await
+}
+
+async fn publish_wake(
+    db: &mongodb::Database,
+    watch: &crate::models::async_service_operation::AsyncServiceOperation,
+    cma: &CmaOperation,
+    guard: mongodb::bson::Document,
+    fields: mongodb::bson::Document,
+    events: Vec<crate::models::assistant_conversation::AgentEvent>,
+) -> crate::errors::AppResult<bool> {
+    use crate::models::async_service_operation::COLLECTION_NAME;
+    use mongodb::bson::{self, doc};
+    let db = super::transaction_service::durable_database(db);
     let watch = watch.clone();
     let checked_at = cma.checked_at.map(bson::DateTime::from_chrono);
     let mut session = db.client().start_session().await?;
@@ -886,8 +931,9 @@ async fn observe_approval(
             if !super::assistant_invocation_service::fence_in_session(&db,session,&watch.user_id,watch.delivery.invocation_id.as_deref()).await? {return Ok(false);}
             if let Some(work) = watch.delivery.automation_work.as_ref() {super::trigger_schedule::continuation::fence_work(&db, &watch.user_id, &watch.conversation_id, work, session).await?;}
             if let Some(task) = &watch.execution_task {super::execution_permission_dispatch::tasks::fence(&db, session, task).await?;}
-            let filter=doc!{"_id":&watch.id,"user_id":&watch.user_id,"state":"waiting","lease_id":&watch.lease_id,"cma.checked_at":checked_at};
-            let changed=db.collection::<bson::Document>(COLLECTION_NAME).update_one(filter,doc!{"$set":{"cma.approval_scan":bson::to_bson(&scan).map_err(|_|crate::errors::AppError::Internal("Invalid CMA approval observation".into()))?}}).session(&mut *session).await?;
+            let mut filter=doc!{"_id":&watch.id,"user_id":&watch.user_id,"state":"waiting","lease_id":&watch.lease_id,"lease_until":{"$gt":bson::DateTime::now()},"cma.checked_at":checked_at};
+            filter.extend(guard.clone());
+            let changed=db.collection::<bson::Document>(COLLECTION_NAME).update_one(filter,doc!{"$set":fields.clone()}).session(&mut *session).await?;
             if changed.matched_count==1 && !events.is_empty() {
                 if !super::assistant_nyxagent::append_events_in_session(&db,&watch.user_id,&watch.conversation_id,&events,session).await? {
                     return Err(crate::errors::AppError::NotFound("CMA task conversation unavailable".into()));

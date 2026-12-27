@@ -300,6 +300,7 @@ pub async fn reserve_with_artifacts(
             }
             let now=Utc::now();
             let watch=AsyncServiceOperation {
+            cma_signin_notified: false,
             meta_contexts,
             execution_task: super::execution_permission_dispatch::tasks::child(&chat),
             artifact_catalog_service_id: artifact_catalog.clone().filter(|_|super::generated_artifacts::web_delivery(&delivery) && turn.origin == TurnOrigin::User && turn.asked_from.is_none() && turn.also_deliver.is_empty() && turn.report_to.is_none()),
@@ -1099,6 +1100,14 @@ pub(crate) fn watch_delivery_event(event: &AgentEvent) -> bool {
     event.kind == EVENT_KIND || event.kind == super::cma_operation::APPROVAL_EVENT_KIND
 }
 
+pub(crate) fn cma_notice_watch(event: &AgentEvent) -> Option<&str> {
+    let id = event
+        .question_key
+        .as_deref()?
+        .strip_prefix(CMA_APPROVAL_WATCH_PREFIX)?;
+    super::cma_operation::signin::is_notice(event, id).then_some(id)
+}
+
 fn delivery_watch_filter(
     row: &AssistantConversation,
     admission: bool,
@@ -1132,8 +1141,16 @@ fn delivery_watch_filter(
     let mut filter = doc! {
         "_id":id,"user_id":&row.user_id,"conversation_id":&row.id,
         "agent_id":&event.agent_id,"delivery.invocation_id":&event.invocation_id,
-        "cma.kind":"cma_response"
     };
+    if cma_notice_watch(event).is_some() {
+        filter.insert("cma.kind", "cma_provisioning");
+        filter.insert("cma_signin_notified", true);
+        if admission {
+            filter.insert("cma.status", "waiting_for_connection");
+        }
+    } else {
+        filter.insert("cma.kind", "cma_response");
+    }
     filter.insert(
         "state",
         if admission {
@@ -1333,6 +1350,12 @@ pub async fn input_context(
     let Some(w) = bound(&state.db, row).await? else {
         return Ok(zeroize::Zeroizing::new(String::new()));
     };
+    if w.reason.as_deref() == Some("timeout")
+        && let Some(text) =
+            Box::pin(super::cma_operation::signin::timeout_notice(&state.db, &w)).await
+    {
+        return Ok(zeroize::Zeroizing::new(text));
+    }
     let mut read = None;
     if w.reason.as_deref() == Some("completed")
         && let Some(cma) = w.cma.as_ref()

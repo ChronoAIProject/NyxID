@@ -1438,8 +1438,10 @@ object (inside `response` for SSE). NyxID stores a validated HTTP(S) URL and
 projects it as `cma_url` in history. Missing fields preserve the last valid
 callback; explicit null or invalid values clear it. History never constructs a
 link from an agent ID or catalog homepage. Old producers and old stored rows
-without a callback show status without a link. Rendering history reads only
-stored metadata, without credentials, catalog lookups, or calls to CMA.
+without a callback omit that link. Waiting provisioning cards can separately
+include the [optional Sandbox setup requirement](chat/12-cma-sessions.md#automatic-reservation-reconciliation).
+Only this projection checks the current catalog against the local creation
+journal. History makes no calls to CMA and exposes no credentials.
 Each history operation also includes its `service_id`, so the browser can
 replace a receipt with the live assets-column card only for the exact same
 connection and agent. Older responses without this field retain their receipt.

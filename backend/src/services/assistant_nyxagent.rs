@@ -3829,6 +3829,7 @@ async fn begin_owner_turn_with_handoff(
         )
         .await?;
     }
+    Box::pin(super::cma_operation::signin::prune(db, &mut row)).await?;
     if row.pending_events.len() != before {
         collection
             .update_one(

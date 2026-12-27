@@ -307,7 +307,7 @@ export function CmaSandboxCard({
                   >
                     {translateUi("Sign in to CMA once")}
                   </a>
-                  {translateUi("Then press Recover creation.")}
+                  {translateUi("Your Sandbox will continue automatically.")}
                 </>
               ) : linked
                 ? unknown
