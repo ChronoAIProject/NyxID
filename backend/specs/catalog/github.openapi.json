@@ -373,6 +373,89 @@
             }
           }
         }
+      },
+      "get": {
+        "operationId": "list_issue_comments",
+        "summary": "List conversation comments on an issue or pull request",
+        "description": "Read the discussion before replying. For comments on diff lines use list_pull_request_review_comments.",
+        "x-aevatar-tool": {
+          "name": "list_issue_comments",
+          "description": "Read the discussion before replying. For comments on diff lines use list_pull_request_review_comments.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issue_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only entries updated after this ISO 8601 timestamp (UTC)."
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List conversation comments on an issue or pull request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/search/repositories": {
@@ -621,6 +704,89 @@
         "responses": {
           "200": {
             "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "update_pull_request",
+        "summary": "Update a pull request",
+        "description": "Edit the title or description, close or reopen a pull request, or retarget its base branch. Changing the base can invalidate reviews.",
+        "x-aevatar-tool": {
+          "name": "update_pull_request",
+          "description": "Edit the title or description, close or reopen a pull request, or retarget its base branch. Changing the base can invalidate reviews.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "title": {
+                    "type": "string"
+                  },
+                  "body": {
+                    "type": "string",
+                    "description": "New pull request description."
+                  },
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "open",
+                      "closed"
+                    ]
+                  },
+                  "base": {
+                    "type": "string",
+                    "description": "New target branch in the same repository."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Update a pull request",
             "content": {
               "application/json": {
                 "schema": {
@@ -1121,7 +1287,7 @@
         "summary": "Update an issue",
         "x-aevatar-tool": {
           "name": "update_issue",
-          "description": "Update a GitHub issue (title, body, state, labels).",
+          "description": "Edit an issue, replace its labels or assignees, set its milestone, or close or reopen it with a reason.",
           "readOnly": false,
           "destructive": false,
           "requiresApproval": true
@@ -1178,6 +1344,27 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "assignees": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Replace assignees with these GitHub logins. Use add_assignees to keep existing assignees."
+                  },
+                  "milestone": {
+                    "type": "integer",
+                    "description": "Milestone number from list_milestones."
+                  },
+                  "state_reason": {
+                    "type": "string",
+                    "enum": [
+                      "completed",
+                      "not_planned",
+                      "duplicate",
+                      "reopened"
+                    ],
+                    "description": "Reason for a state change. Supply state as well."
                   }
                 }
               }
@@ -1196,7 +1383,9 @@
               }
             }
           }
-        }
+        },
+        "description": "Edit an issue, replace its labels or assignees, set its milestone, or close or reopen it with a reason.",
+        "x-nyxid-changes-existing": true
       }
     },
     "/search/issues": {
@@ -1876,6 +2065,1897 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/labels": {
+      "get": {
+        "operationId": "list_labels",
+        "summary": "List repository labels",
+        "description": "Find the label names available for issues and pull requests before using add_labels.",
+        "x-aevatar-tool": {
+          "name": "list_labels",
+          "description": "Find the label names available for issues and pull requests before using add_labels.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List repository labels",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/milestones": {
+      "get": {
+        "operationId": "list_milestones",
+        "summary": "List repository milestones",
+        "description": "Find a milestone number for update_issue. Filter by state to include closed milestones.",
+        "x-aevatar-tool": {
+          "name": "list_milestones",
+          "description": "Find a milestone number for update_issue. Filter by state to include closed milestones.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "open",
+                "closed",
+                "all"
+              ],
+              "default": "open"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "due_on",
+                "completeness"
+              ],
+              "default": "due_on"
+            }
+          },
+          {
+            "name": "direction",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "default": "asc"
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List repository milestones",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/pulls/{pull_number}/files": {
+      "get": {
+        "operationId": "list_pull_request_files",
+        "summary": "List changed files in a pull request",
+        "description": "Inspect file changes and available diff patches before reviewing. Page through large changes and check the head SHA again before submitting.",
+        "x-aevatar-tool": {
+          "name": "list_pull_request_files",
+          "description": "Inspect file changes and available diff patches before reviewing. Page through large changes and check the head SHA again before submitting.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List changed files in a pull request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/pulls/{pull_number}/reviews": {
+      "get": {
+        "operationId": "list_pull_request_reviews",
+        "summary": "List submitted and pending pull request reviews",
+        "description": "Check reviewer decisions and their commit IDs against the current head. Read inline feedback separately with list_pull_request_review_comments.",
+        "x-aevatar-tool": {
+          "name": "list_pull_request_reviews",
+          "description": "Check reviewer decisions and their commit IDs against the current head. Read inline feedback separately with list_pull_request_review_comments.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The list of reviews returns in chronological order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "create_pull_request_review",
+        "summary": "Submit a pull request review",
+        "description": "Approve, request changes or comment on the reviewed commit. Supply body for REQUEST_CHANGES or COMMENT. Use comments for inline feedback.",
+        "x-aevatar-tool": {
+          "name": "create_pull_request_review",
+          "description": "Approve, request changes or comment on the reviewed commit. Supply body for REQUEST_CHANGES or COMMENT. Use comments for inline feedback.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "event"
+                ],
+                "properties": {
+                  "event": {
+                    "type": "string",
+                    "enum": [
+                      "APPROVE",
+                      "REQUEST_CHANGES",
+                      "COMMENT"
+                    ]
+                  },
+                  "body": {
+                    "type": "string",
+                    "description": "Overall review text."
+                  },
+                  "commit_id": {
+                    "type": "string",
+                    "description": "SHA reviewed, from get_pull_request head.sha."
+                  },
+                  "comments": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "path",
+                        "body"
+                      ],
+                      "properties": {
+                        "path": {
+                          "type": "string",
+                          "description": "Repository-relative path of the changed file."
+                        },
+                        "body": {
+                          "type": "string",
+                          "description": "Text of the inline comment."
+                        },
+                        "line": {
+                          "type": "integer",
+                          "description": "Line number on the selected side, or the last line of a range."
+                        },
+                        "side": {
+                          "type": "string",
+                          "enum": [
+                            "LEFT",
+                            "RIGHT"
+                          ],
+                          "description": "LEFT for the old version, RIGHT for the new version."
+                        },
+                        "start_line": {
+                          "type": "integer",
+                          "description": "First line of a multi-line comment."
+                        },
+                        "start_side": {
+                          "type": "string",
+                          "enum": [
+                            "LEFT",
+                            "RIGHT"
+                          ],
+                          "description": "Side of the first line of a range."
+                        },
+                        "position": {
+                          "type": "integer",
+                          "description": "Legacy diff offset. Prefer line and side."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Submit a pull request review",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/pulls/{pull_number}/comments": {
+      "get": {
+        "operationId": "list_pull_request_review_comments",
+        "summary": "List inline pull request review comments",
+        "description": "Read diff discussions and find the top-level comment ID for reply_to_review_comment. For general discussion use list_issue_comments.",
+        "x-aevatar-tool": {
+          "name": "list_pull_request_review_comments",
+          "description": "Read diff discussions and find the top-level comment ID for reply_to_review_comment. For general discussion use list_issue_comments.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "created",
+                "updated"
+              ],
+              "default": "created"
+            }
+          },
+          {
+            "name": "direction",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only entries updated after this ISO 8601 timestamp (UTC)."
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List inline pull request review comments",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/commits/{ref}/status": {
+      "get": {
+        "operationId": "get_combined_status",
+        "summary": "Get combined commit status for a ref",
+        "description": "Check the combined state of commit status contexts for the reviewed head. Also inspect check runs with list_check_runs_for_ref.",
+        "x-aevatar-tool": {
+          "name": "get_combined_status",
+          "description": "Check the combined state of commit status contexts for the reviewed head. Also inspect check runs with list_check_runs_for_ref.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ref",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Commit SHA, branch or tag. Use the reviewed head SHA to check a pull request.",
+            "x-nyxid-path-segments": true
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Get combined commit status for a ref",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/commits/{ref}/check-runs": {
+      "get": {
+        "operationId": "list_check_runs_for_ref",
+        "summary": "List check runs for a ref",
+        "description": "Inspect individual check statuses and conclusions for the reviewed head SHA. Use get_combined_status for commit statuses.",
+        "x-aevatar-tool": {
+          "name": "list_check_runs_for_ref",
+          "description": "Inspect individual check statuses and conclusions for the reviewed head SHA. Use get_combined_status for commit statuses.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ref",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Commit SHA, branch or tag. Use the reviewed head SHA to check a pull request.",
+            "x-nyxid-path-segments": true
+          },
+          {
+            "name": "check_name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Exact name of a check run."
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "queued",
+                "in_progress",
+                "completed"
+              ]
+            }
+          },
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "latest",
+                "all"
+              ],
+              "default": "latest"
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          },
+          {
+            "name": "app_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Only checks created by this GitHub App."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List check runs for a ref",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/actions/runs": {
+      "get": {
+        "operationId": "list_workflow_runs",
+        "summary": "List GitHub Actions workflow runs",
+        "description": "Locate CI runs for a branch or pull request head_sha. Use the run ID to inspect jobs or retry failures.",
+        "x-aevatar-tool": {
+          "name": "list_workflow_runs",
+          "description": "Locate CI runs for a branch or pull request head_sha. Use the run ID to inspect jobs or retry failures.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "actor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "GitHub login of the user who triggered the run."
+          },
+          {
+            "name": "branch",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Event that triggered the run, for example pull_request or push."
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "completed",
+                "action_required",
+                "cancelled",
+                "failure",
+                "neutral",
+                "skipped",
+                "stale",
+                "success",
+                "timed_out",
+                "in_progress",
+                "queued",
+                "requested",
+                "waiting",
+                "pending"
+              ]
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          },
+          {
+            "name": "created",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Filter by creation date or range using GitHub search syntax."
+          },
+          {
+            "name": "exclude_pull_requests",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Omit associated pull requests from the response."
+          },
+          {
+            "name": "check_suite_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Only runs from this check suite."
+          },
+          {
+            "name": "head_sha",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Return runs for this exact commit SHA."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List GitHub Actions workflow runs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/actions/runs/{run_id}": {
+      "get": {
+        "operationId": "get_workflow_run",
+        "summary": "Get a GitHub Actions workflow run",
+        "description": "Check the status, conclusion, head SHA and attempt of one workflow run before acting on it.",
+        "x-aevatar-tool": {
+          "name": "get_workflow_run",
+          "description": "Check the status, conclusion, head SHA and attempt of one workflow run before acting on it.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "exclude_pull_requests",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Omit associated pull requests from the response."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Get a GitHub Actions workflow run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs": {
+      "get": {
+        "operationId": "list_workflow_run_jobs",
+        "summary": "List jobs in a GitHub Actions workflow run",
+        "description": "Inspect jobs and steps for the latest attempt or all attempts to identify the cause of CI failures.",
+        "x-aevatar-tool": {
+          "name": "list_workflow_run_jobs",
+          "description": "Inspect jobs and steps for the latest attempt or all attempts to identify the cause of CI failures.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "latest",
+                "all"
+              ],
+              "default": "latest"
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List jobs in a GitHub Actions workflow run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/commits/{ref}": {
+      "get": {
+        "operationId": "get_commit",
+        "summary": "Get a commit by SHA or ref",
+        "description": "Inspect the commit message, parents and changed files. Prefer a commit SHA to identify the exact revision.",
+        "x-aevatar-tool": {
+          "name": "get_commit",
+          "description": "Inspect the commit message, parents and changed files. Prefer a commit SHA to identify the exact revision.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "ref",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Commit SHA, branch or tag. Use the reviewed head SHA to check a pull request.",
+            "x-nyxid-path-segments": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Get a commit by SHA or ref",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/compare/{basehead}": {
+      "get": {
+        "operationId": "compare_commits",
+        "summary": "Compare two commits or branches",
+        "description": "Inspect the commits and changed files between a base and a head before opening or reviewing a pull request.",
+        "x-aevatar-tool": {
+          "name": "compare_commits",
+          "description": "Inspect the commits and changed files between a base and a head before opening or reviewing a pull request.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "basehead",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "BASE...HEAD, for example main...feature/x. For forks use USERNAME:BASE...USERNAME:HEAD.",
+            "x-nyxid-path-segments": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Compare two commits or branches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/releases": {
+      "get": {
+        "operationId": "list_releases",
+        "summary": "List repository releases",
+        "description": "Check release notes and tags. The connected account determines which drafts are visible.",
+        "x-aevatar-tool": {
+          "name": "list_releases",
+          "description": "Check release notes and tags. The connected account determines which drafts are visible.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 30
+            },
+            "description": "Results per page, up to 100."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List repository releases",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/pulls/{pull_number}/comments/{comment_id}/replies": {
+      "post": {
+        "operationId": "reply_to_review_comment",
+        "summary": "Reply to an inline review comment",
+        "description": "Add a reply to a top-level diff comment. Use create_issue_comment for general pull request discussion.",
+        "x-aevatar-tool": {
+          "name": "reply_to_review_comment",
+          "description": "Add a reply to a top-level diff comment. Use create_issue_comment for general pull request discussion.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "comment_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "ID of the top-level review comment to reply to."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "body"
+                ],
+                "properties": {
+                  "body": {
+                    "type": "string",
+                    "description": "Reply text."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Reply to an inline review comment",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/pulls/{pull_number}/requested_reviewers": {
+      "post": {
+        "operationId": "request_reviewers",
+        "summary": "Request pull request reviewers",
+        "description": "Request review from GitHub users or teams. Supply reviewers, team_reviewers or both.",
+        "x-aevatar-tool": {
+          "name": "request_reviewers",
+          "description": "Request review from GitHub users or teams. Supply reviewers, team_reviewers or both.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "reviewers": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "User logins."
+                  },
+                  "team_reviewers": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Team slugs."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Request pull request reviewers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/issues/{issue_number}/labels": {
+      "post": {
+        "operationId": "add_labels",
+        "summary": "Add labels to an issue or pull request",
+        "description": "Add one or more repository labels while retaining existing labels. Use list_labels to find their names.",
+        "x-aevatar-tool": {
+          "name": "add_labels",
+          "description": "Add one or more repository labels while retaining existing labels. Use list_labels to find their names.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issue_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "labels"
+                ],
+                "properties": {
+                  "labels": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Label names to add."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Add labels to an issue or pull request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/issues/{issue_number}/assignees": {
+      "post": {
+        "operationId": "add_assignees",
+        "summary": "Add assignees to an issue or pull request",
+        "description": "Assign users by login while retaining existing assignees. Use request_reviewers for a review request.",
+        "x-aevatar-tool": {
+          "name": "add_assignees",
+          "description": "Assign users by login while retaining existing assignees. Use request_reviewers for a review request.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issue_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "assignees"
+                ],
+                "properties": {
+                  "assignees": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "GitHub logins to add."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Add assignees to an issue or pull request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/pulls/{pull_number}/update-branch": {
+      "put": {
+        "operationId": "update_pull_request_branch",
+        "summary": "Update a pull request branch from its base",
+        "description": "Merge the latest base into the pull request branch. Pass its current head SHA and recheck the resulting head, reviews and CI before merging.",
+        "x-aevatar-tool": {
+          "name": "update_pull_request_branch",
+          "description": "Merge the latest base into the pull request branch. Pass its current head SHA and recheck the resulting head, reviews and CI before merging.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "expected_head_sha"
+                ],
+                "properties": {
+                  "expected_head_sha": {
+                    "type": "string",
+                    "description": "Current head.sha from get_pull_request. GitHub rejects a changed head."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Update a pull request branch from its base",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs": {
+      "post": {
+        "operationId": "rerun_failed_jobs",
+        "summary": "Rerun failed GitHub Actions jobs",
+        "description": "Retry failed jobs and their dependent jobs in the selected run after inspecting failures. This can repeat workflow side effects.",
+        "x-aevatar-tool": {
+          "name": "rerun_failed_jobs",
+          "description": "Retry failed jobs and their dependent jobs in the selected run after inspecting failures. This can repeat workflow side effects.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "enable_debug_logging": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable debug logging for this attempt."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Rerun failed GitHub Actions jobs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/pulls/{pull_number}/merge": {
+      "put": {
+        "operationId": "merge_pull_request",
+        "summary": "Merge a pull request at the checked head SHA",
+        "description": "Merge only after verifying reviews and checks for head.sha. GitHub refuses a changed head. A draft must be marked ready on GitHub first.",
+        "x-aevatar-tool": {
+          "name": "merge_pull_request",
+          "description": "Merge only after verifying reviews and checks for head.sha. GitHub refuses a changed head. A draft must be marked ready on GitHub first.",
+          "readOnly": false,
+          "destructive": true,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "pull_number",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sha",
+                  "merge_method"
+                ],
+                "properties": {
+                  "sha": {
+                    "type": "string",
+                    "description": "Exact head.sha whose reviews and checks were verified."
+                  },
+                  "merge_method": {
+                    "type": "string",
+                    "enum": [
+                      "merge",
+                      "squash",
+                      "rebase"
+                    ]
+                  },
+                  "commit_title": {
+                    "type": "string",
+                    "description": "Optional title for the merge commit."
+                  },
+                  "commit_message": {
+                    "type": "string",
+                    "description": "Optional extra text for the merge commit."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "if merge was successful",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/git/refs/{ref}": {
+      "delete": {
+        "operationId": "delete_ref",
+        "summary": "Delete a Git branch reference",
+        "description": "Delete only a branch whose work is merged or that the owner explicitly names for deletion. Verify the repository and exact ref with get_ref first.",
+        "x-aevatar-tool": {
+          "name": "delete_ref",
+          "description": "Delete only a branch whose work is merged or that the owner explicitly names for deletion. Verify the repository and exact ref with get_ref first.",
+          "readOnly": false,
+          "destructive": true,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ref",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Branch ref without the refs/ prefix, for example heads/feature/x.",
+            "x-nyxid-path-segments": true
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Branch reference deleted"
           }
         }
       }
