@@ -56,6 +56,38 @@ async fn lead(db: &Database) -> Run {
 }
 
 #[tokio::test]
+async fn workspace_ready_parent_queues_between_older_and_newer_work() {
+    let db = offered(&["a", "a", "a"]).await;
+    limit(&db, "owner", 1).await;
+    let until = DateTime::from_chrono(Utc::now() + chrono::Duration::minutes(5));
+    let row = change(
+        &db,
+        &lead(&db).await,
+        doc! {"remote_until":until,"deadline":until,"round":0},
+    )
+    .await
+    .unwrap();
+    jobs(&db)
+        .update_one(doc! {"_id":"2"}, doc! {"$set":{"created_at":until}})
+        .await
+        .unwrap();
+    assert!(!store::synthesis_turn(&db, &row).await.unwrap());
+    let older = store::reserve(&db, &next_offer(&db).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(older.id, "1");
+    let parent = store::owned(&db, &row).await.unwrap();
+    assert!(!store::synthesis_turn(&db, &parent).await.unwrap());
+    store::end(&db, &older, "submitted").await.unwrap();
+    let newer = next_offer(&db).await;
+    assert_eq!(newer.id, "2");
+    assert!(store::reserve(&db, &newer).await.unwrap().is_none());
+    assert!(store::synthesis_turn(&db, &parent).await.unwrap());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn workspace_two_waiting_leads_leave_both_places_to_their_parts() {
     for org in [false, true] {
         let db = offered(&["a", "b", "a", "b"]).await;
@@ -107,7 +139,7 @@ async fn workspace_two_waiting_leads_leave_both_places_to_their_parts() {
 }
 
 #[tokio::test]
-async fn workspace_synthesis_can_start_when_new_work_fills_the_team_pool() {
+async fn workspace_synthesis_waits_its_turn_when_new_work_fills_the_team_pool() {
     registration::TEST_READY
         .scope(
             (),
@@ -124,9 +156,21 @@ async fn workspace_synthesis_can_start_when_new_work_fills_the_team_pool() {
                 modes::finish_model(db, &thread, "Draft").await;
                 let lead = store::owned(db, &row).await.unwrap();
                 let regular = ChatEngine::work_pool(&state, &row).await;
-                let _occupied = team::acquire(&state, regular).await.unwrap().unwrap();
+                let occupied = team::acquire(&state, regular).await.unwrap().unwrap();
                 assert!(team::acquire(&state, regular).await.unwrap().is_none());
                 let synthesis = ChatEngine::work_pool(&state, &lead).await;
+                assert!(team::acquire(&state, synthesis).await.unwrap().is_none());
+                // Drop schedules asynchronous cleanup. Release this exact
+                // grant first so the next acquisition observes the free slot.
+                assert!(
+                    crate::services::coordination_service::SlotStore::release(
+                        db,
+                        occupied.token().unwrap()
+                    )
+                    .await
+                    .unwrap()
+                );
+                drop(occupied);
                 let _returning = team::acquire(&state, synthesis).await.unwrap().unwrap();
                 assert!(team::acquire(&state, synthesis).await.unwrap().is_none());
                 assert!(team::acquire(&state, regular).await.unwrap().is_none());

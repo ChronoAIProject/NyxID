@@ -229,7 +229,7 @@ pub(in crate::services::guild) fn ends(error: &guild_client::Error) -> bool {
         || matches!(error,guild_client::Error::Refused(r) if matches!(r.problem.status,403|404))
 }
 
-enum Renewal {
+pub(super) enum Renewal {
     Active(Box<Session>),
     Retry(Duration),
     Lost,
@@ -292,7 +292,7 @@ impl Session {
         }
     }
 
-    async fn beat(state: &AppState, db: &Database, row: &Run) -> AppResult<Renewal> {
+    pub(super) async fn beat(state: &AppState, db: &Database, row: &Run) -> AppResult<Renewal> {
         let Ok(directory) = Directory::connect(state).await else {
             return Ok(Renewal::Retry(Duration::from_secs(5)));
         };

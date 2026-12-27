@@ -1523,7 +1523,9 @@ async fn blocking_question_restarts_synthesis_only_from_an_answer_or_withdrawal(
                 Box::pin(requester::drive(&state,db,job,&driver)).await;
             };
             step().await;
-            assert!(draft.has_children && !Box::pin(requester::resume(&state,db,&draft,&driver)).await.unwrap());
+            let mut parked=super::super::parents::Wait::new(&draft,Some(session.clone()));
+            assert!(matches!(parked.check(&state,db).await.unwrap(),super::super::parents::Step::Sleep));
+            assert!(draft.has_children && !Box::pin(requester::resume(&state,db,&draft,&driver,None)).await.unwrap());
             assert!(requester::acquire(db,&held.runtime_id).await.unwrap().is_none());
             let path=format!("/v1/workspaces/{}/asks/{}",id("wsp"),id("ask"));
             let mut snapshot=stub.ask_data.lock().unwrap()[&path].clone();
@@ -1540,7 +1542,8 @@ async fn blocking_question_restarts_synthesis_only_from_an_answer_or_withdrawal(
             push(&state,4,kind,event.clone()).await;
             push(&state,4,kind,event).await;
             step().await;
-            assert!(Box::pin(requester::resume(&state,db,&draft,&driver)).await.unwrap());
+            assert!(matches!(parked.check(&state,db).await.unwrap(),super::super::parents::Step::Start(_)));
+            assert!(Box::pin(requester::resume(&state,db,&draft,&driver,None)).await.unwrap());
             assert_eq!(driver.starts.load(SeqCst),2);
             assert!(driver.reports.lock().unwrap().last().unwrap().contains(if answered{"The second draft."}else{"canceled"}));
             server.abort();

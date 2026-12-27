@@ -171,7 +171,7 @@ async fn workspace_withdrawal_recovers_a_lost_approval_after_restart() {
                     stub.resume_status.store(status, SeqCst);
                     let wake = state.guild.as_ref().unwrap().wake.subscribe();
                     let job = acquire(&state).await;
-                    Box::pin(process(&state, db, job, &Driver::default(), wake)).await;
+                    Box::pin(process(&state, db, job, &Driver::default(), wake, None)).await;
                     jobs(db)
                         .update_one(
                             doc! {"_id":&row.id,"resume_due_at":{"$type":"date"}},

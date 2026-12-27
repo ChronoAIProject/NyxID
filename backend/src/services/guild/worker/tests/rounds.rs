@@ -2,7 +2,7 @@ use super::*;
 use crate::handlers::assistant_team::execute_tool;
 use crate::models::guild_link::{self, Link};
 
-fn part(n: usize) -> requester::create::Request {
+pub(super) fn part(n: usize) -> requester::create::Request {
     requester::create::Request {
         workspace: None,
         expected_values: vec![],
@@ -218,7 +218,7 @@ async fn successive_parts(count: usize) {
             );
         }
         assert!(
-            Box::pin(requester::resume(&state, db, &draft, &driver))
+            Box::pin(requester::resume(&state, db, &draft, &driver, None))
                 .await
                 .unwrap()
         );

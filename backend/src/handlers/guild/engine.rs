@@ -10,11 +10,6 @@ pub(crate) struct Engine;
 
 impl Engine {
     pub(crate) async fn work_pool<'a>(state: &AppState, row: &'a Run) -> team::Pool<'a> {
-        // Only a held parent can enter synthesis. The admission transaction
-        // verifies the same round and consumes its terminal child receipts.
-        if row.phase == "settled" && row.has_children && row.reason.is_none() {
-            return team::Pool::WorkspaceSynthesis { run: &row.id };
-        }
         team::Pool::Team {
             owner: &row.user_id,
             limit: team::team_pool_limit(state, &row.user_id).await,
