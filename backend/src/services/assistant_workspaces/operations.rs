@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use guild_client::contract::{
     ask::{Answer, AnswerAsk, AskBody, AskState, Choice, Verdict},
-    common::{Actor, Assignee, Fence, Leader, Page, Party, Revision, Timestamp},
+    common::{
+        Actor, Assignee, Fence, Leader, Limits, Page, Party, Revision, Timestamp, UpdateLimits,
+        UpdateWorkspaceLimits, WorkspaceLimits,
+    },
     ids::{
         AgentId, AskId, CommentId, DepartmentId, GuidanceId, MemberId, RunId, RuntimeId,
         WorkItemId, WorkspaceId,
@@ -36,6 +39,7 @@ mod leave;
 mod map;
 pub(super) mod provision;
 pub(crate) mod recurring;
+pub(super) mod starts;
 mod switches;
 
 const PAGE_SIZE: usize = 30;
@@ -138,6 +142,7 @@ impl Error {
 enum View {
     Computer,
     Recurring,
+    StartLimit,
     Leave,
     Activity,
     Usage,
@@ -202,6 +207,9 @@ enum Action {
         proposal: Option<String>,
         review: Option<String>,
     },
+    StartLimit {
+        proposal: String,
+    },
     Leave {
         proposal: Option<String>,
         review: String,
@@ -213,6 +221,7 @@ enum Action {
         enabled: bool,
     },
     NewWorkspace {
+        starts: Option<u32>,
         name: String,
         key_prefix: String,
         organization: Option<Uuid>,
@@ -225,6 +234,7 @@ enum Action {
     },
     Settings {
         coordinator: Option<CoordinatorChange>,
+        starts: Option<u32>,
         name: String,
         revision: Revision,
         access: Option<Access>,
@@ -1132,7 +1142,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     if matches!(query.view, View::Computer) {
         return Box::pin(computer::read(state, person, query)).await;
     }
-    if query.proposal.is_some() && !matches!(query.view, View::Leave | View::Recurring) {
+    if query.proposal.is_some()
+        && !matches!(query.view, View::Leave | View::Recurring | View::StartLimit)
+    {
         return Err(Error::Invalid);
     }
     if query.may_start_for.is_some() && !matches!(query.view, View::Agents) {
@@ -1197,6 +1209,18 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 workspace.ok_or(Error::Invalid)?,
                 cursor,
                 proposal,
+            ))
+            .await;
+        }
+        View::StartLimit => {
+            if workspace.is_some() || item.is_some() || cursor.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(starts::review(
+                state,
+                person,
+                &proposal.ok_or(Error::Invalid)?,
+                None,
             ))
             .await;
         }
@@ -1296,6 +1320,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         | View::Mine
         | View::Invitations
         | View::Recurring
+        | View::StartLimit
         | View::Leave => Err(Error::Invalid),
         View::Identity => {
             let me: Me = parse(&bytes)?;
@@ -1314,6 +1339,14 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             place.nyxid_runtime = state.guild.as_ref().map(|config| config.runtime_id.clone());
             if Some(&place.id) != workspace.as_ref() {
                 return Err(Error::Unavailable);
+            }
+            if let Some(limits) = &mut place.limits {
+                limits.max_runs_per_period = limits
+                    .max_runs_per_period
+                    .or(WorkspaceLimits::DEFAULTS.ceilings.max_runs_per_period);
+                limits.period_seconds = limits
+                    .period_seconds
+                    .or(WorkspaceLimits::DEFAULTS.period_seconds);
             }
             let mut result = value(&place)?;
             if place.stopped.is_none()
@@ -1486,8 +1519,10 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     } = change;
     let ws = workspace.as_ref();
     let new_workspace = matches!(action, Action::NewWorkspace { .. });
-    if !matches!(action, Action::Leave { .. } | Action::AddComputer { .. })
-        && new_workspace != ws.is_none()
+    if !matches!(
+        action,
+        Action::Leave { .. } | Action::AddComputer { .. } | Action::StartLimit { .. }
+    ) && new_workspace != ws.is_none()
     {
         return Err(Error::Invalid);
     }
@@ -1518,6 +1553,12 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 review,
             ))
             .await;
+        }
+        Action::StartLimit { proposal } => {
+            if ws.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(starts::review(state, person, &proposal, Some(key))).await;
         }
         Action::Leave {
             proposal,
@@ -1687,12 +1728,14 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             )
         }
         Action::NewWorkspace {
+            starts,
             name,
             key_prefix,
             organization,
             access,
         } => {
-            if !(2..=10).contains(&key_prefix.len())
+            if starts.is_some_and(|count| !(1..=100_000).contains(&count))
+                || !(2..=10).contains(&key_prefix.len())
                 || !key_prefix.as_bytes()[0].is_ascii_uppercase()
                 || !key_prefix
                     .bytes()
@@ -1711,13 +1754,22 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 name: name_text(name, 100)?,
                 key_prefix,
                 spend_unit: Some("credit".into()),
-                limits: Default::default(),
+                limits: WorkspaceLimits {
+                    period_seconds: Some(86_400),
+                    ceilings: Limits {
+                        max_runs_per_period: Some(
+                            starts.unwrap_or(super::setup::DEFAULT_DAILY_STARTS),
+                        ),
+                        ..Default::default()
+                    },
+                },
                 extensions: Default::default(),
             })?;
             (call(state, "createWorkspace", None, None)?, body)
         }
         Action::Settings {
             name,
+            starts,
             revision,
             access,
             coordinator,
@@ -1745,11 +1797,13 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 Some(CoordinatorChange::Remove {}) => Some(None),
                 None => None,
             };
+            let limits = starts.map(starts::update).transpose()?;
             let body = value(UpdateWorkspace {
                 coordinator_reads_all: matches!(coordinator, Some(Some(_))),
                 coordinator,
                 organization_access: access.map(Into::into),
                 name: Some(name),
+                limits,
                 ..Default::default()
             })?;
             (request, body)

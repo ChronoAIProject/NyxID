@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { NativeSelect } from "@/components/ui/native-select";
+import type { Item } from "@/schemas/assistant_workspaces";
 import { useWorkspaceRead } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { period, type Meter } from "@/schemas/workspace-activity";
@@ -9,7 +10,7 @@ import { localTime, number, spend, windowLength } from "./format";
 function Limit({ meter, label, unit }: { meter: Meter; label: string; unit?: string | null }) {
   const money = meter.metric === "spend";
   const format = (v: string) => money ? spend(v, unit)
-    : meter.metric === "runs" ? t("{{value}} runs", { value: number(v) }) : number(v);
+    : meter.metric === "runs" ? t("{{value}} starts", { value: number(v) }) : number(v);
   const visible = meter.used != null && meter.left != null;
   const percent = visible && meter.limit !== "0" ? Math.min(100, 100 * Number(meter.used) / Number(meter.limit)) : undefined;
   const when = meter.used_up
@@ -33,6 +34,24 @@ function Limit({ meter, label, unit }: { meter: Meter; label: string; unit?: str
     {(when || meter.used_up) && <p className={meter.used_up ? "text-warning" : "text-muted-foreground"}>
       {meter.used_up && t("Limit reached")} {when}
     </p>}
+  </div>;
+}
+
+function editable(m: Meter) {
+  return !m.daily && !m.department && m.metric === "runs";
+}
+
+export function LimitHold({ board, item, unit, settings }: Pick<Context, "board" | "settings"> & {
+  item: Item; unit?: string | null;
+}) {
+  const department = item.department_id ?? "";
+  const query = useWorkspaceRead({ ...board, view: "period_use", filters: { department } }, period);
+  const full = query.data?.limits.filter(m => m.used_up) ?? [];
+  return <div className="mt-2 space-y-2 type-secondary">
+    {full.map((meter, i) => <Limit key={i} meter={meter} unit={unit}
+      label={meter.department ? t("Department") : meter.daily ? t("Daily cap") : t("Workspace")} />)}
+    {!query.isPending && !full.length && <p>{t("Work is waiting for a limit. The workspace did not report which one.")}</p>}
+    {full.some(editable) && settings}
   </div>;
 }
 
@@ -62,6 +81,7 @@ export function Room({ ctx, groups }: { ctx: Context; groups: Map<string, string
       {current.used_up && <p role="status" className="text-warning">{current.resets_at
         ? t("All current limits have room again {{time}}.", { time: localTime(current.resets_at) })
         : t("A limit has been reached. Waiting alone won’t free up room.")}</p>}
+      {meters.some(m => m.used_up && editable(m)) && ctx.settings}
       {main && show(main)}
       {unknown.map(show)}
       {own.map(show)}

@@ -663,6 +663,9 @@ pub(super) async fn start(
     let Some(_admission) = state.shutdown.background() else {
         return Ok(false);
     };
+    if !remote::start_allowed(db, row, &session.directory).await? {
+        return Ok(true);
+    }
     engine.start(state, row, claim, text).await
 }
 

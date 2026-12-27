@@ -151,7 +151,7 @@ async fn workspace_old_worker_cannot_take_a_later_round_after_drain() {
         .await
 }
 
-async fn successive_parts(count: usize) {
+async fn successive_parts(count: usize, switch_off: bool) {
     let (state, _, stub, server) = guild::sync::tests::fixture().await;
     let db = &state.db;
     let (held, session) = ready(&state).await;
@@ -196,6 +196,7 @@ async fn successive_parts(count: usize) {
             ),
             w.clone(),
         );
+        stub.switch_off_now.store(switch_off, SeqCst);
         push(
             &state,
             n as u64 + 1,
@@ -203,11 +204,47 @@ async fn successive_parts(count: usize) {
             json!({"work_item":w,"from":"working","cause":"submit"}),
         )
         .await;
+        if switch_off {
+            use super::super::parents::{Step, Wait};
+            let mut wait = Wait::new(&draft, Some(session.clone()));
+            let next = requester::acquire(db, &held.runtime_id)
+                .await
+                .unwrap()
+                .unwrap();
+            Box::pin(requester::drive(&state, db, next, &driver)).await;
+            assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
+            assert_eq!(driver.starts.load(SeqCst), n);
+            assert!(stub.finishes.lock().unwrap().is_empty());
+            // Advance the delivery sweep without waiting on a wall clock.
+            let result=db.collection::<Document>(guild_link::COLLECTION_NAME)
+                .update_one(doc!{"_id":&link,"phase":"linked","pending.0.kind":"terminal","due_at":{"$type":"date"}},
+                    doc!{"$set":{"due_at":DateTime::from_millis(0)}}).await.unwrap();
+            assert_eq!(result.matched_count, 1);
+            stub.switch_off_now.store(false, SeqCst);
+        }
         for _ in 0..2 {
             let Some(next) = requester::acquire(db, &held.runtime_id).await.unwrap() else {
                 break;
             };
             Box::pin(requester::drive(&state, db, next, &driver)).await;
+        }
+        if switch_off {
+            use super::super::parents::{Step, Wait};
+            let mut wait = Wait::new(&draft, Some(session.clone()));
+            // Also cover a stop after the part receipt and before admission.
+            stub.switch_off_now.store(true, SeqCst);
+            assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
+            let still = store::owned(db, &draft).await.unwrap();
+            assert!(still.synthesis_wait.is_none() && still.reason.is_none());
+            assert_eq!(still.admitted_at, row.admitted_at);
+            assert_eq!(still.repeats, 0);
+            assert_eq!(still.run_id, held.run_id);
+            assert_eq!(still.fence, held.fence);
+            stub.switch_off_now.store(false, SeqCst);
+            assert!(matches!(
+                wait.check(&state, db).await.unwrap(),
+                Step::Start(_)
+            ));
         }
         if n == 3 {
             defer(db, &draft, Duration::ZERO).await.unwrap();
@@ -236,6 +273,7 @@ async fn successive_parts(count: usize) {
         row = store::owned(db, &draft).await.unwrap();
         thread = engine::get(db, &row.user_id, &thread.id).await.unwrap();
         assert_eq!(row.round, n as i32);
+        assert_eq!(row.admitted_at, draft.admitted_at);
         if n == 2 {
             store::renew(db, &row).await.unwrap();
             assert!(
@@ -297,13 +335,20 @@ async fn successive_parts(count: usize) {
 #[tokio::test]
 async fn workspace_coordinator_completes_five_successive_parts() {
     registration::TEST_READY
-        .scope((), Box::pin(successive_parts(5)))
+        .scope((), Box::pin(successive_parts(5, false)))
         .await
 }
 
 #[tokio::test]
 async fn workspace_last_round_refuses_more_parts_and_blocking_questions() {
     registration::TEST_READY
-        .scope((), Box::pin(successive_parts(12)))
+        .scope((), Box::pin(successive_parts(12, false)))
+        .await
+}
+
+#[tokio::test]
+async fn switched_off_parent_keeps_the_claim_and_resumes_with_each_part_once() {
+    registration::TEST_READY
+        .scope((), Box::pin(successive_parts(2, true)))
         .await
 }

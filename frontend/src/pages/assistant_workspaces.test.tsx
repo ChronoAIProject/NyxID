@@ -961,6 +961,45 @@ it("keeps an unfamiliar work status open without enabling start or reassignment"
   expect(screen.queryByRole("button", { name: /Start work|Assign work/ })).toBeNull();
 });
 
+it.each([12, 400])("changes only the start limit to %s at the displayed revision", async starts => {
+  role = "admin";
+  const user = userEvent.setup();
+  mapResponses(view => view === "workspace" ? { ...place, limits: { period_seconds: 86400, max_runs_per_period: 30 } } : undefined);
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  const field = screen.getByRole("spinbutton", { name: "Starts in 24 hours" });
+  expect(field).toHaveValue(30);
+  await user.clear(field);
+  await user.type(field, String(starts));
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "settings", revision: 5, name: place.name, starts }]));
+});
+
+it.each([["en", "30 starts"], ["zh-CN", "30 次启动"], ["zh-TW", "30 次啟動"]])(
+  "names the full start meter on held work in %s", async (language, count) => {
+    location.item = item;
+    role = "member";
+    mapResponses(view => {
+      if (view === "item") return { ...entry, holds: ["limit"], status: "queued" };
+      if (view === "period_use") return { used_up: true, limits: [
+        { metric: "runs", daily: false, seconds: 86400, limit: "30", used: "30", left: "0", used_up: true, resets_at: "2026-12-24T01:00:00Z" },
+      ] };
+    });
+    await appI18n.changeLanguage(language);
+    try {
+      show();
+      expect((await screen.findAllByText(new RegExp(count))).length).toBeGreaterThan(1);
+      if (language === "en") {
+        expect(screen.getByText(/Room again/)).toBeVisible();
+        expect(screen.queryByRole("button", { name: "Workspace settings" })).toBeNull();
+      }
+    } finally {
+      cleanup();
+      await appI18n.changeLanguage("en");
+    }
+  },
+);
+
 it("keeps the original settings revision", async () => {
   const user = userEvent.setup();
   role = "admin";
@@ -2714,8 +2753,8 @@ it("shows unknown limits alongside known ones without assuming runs or spend", a
   ] }) : undefined);
   expect(await screen.findAllByText(/Limit · Unknown · 7/)).toHaveLength(6);
   await userEvent.setup().click(screen.getByText("Run limits and daily caps"));
-  expect(screen.getByText(/12 runs/)).toBeVisible();
-  expect(screen.queryByText(/7 runs/)).toBeNull();
+  expect(screen.getByText(/12 starts/)).toBeVisible();
+  expect(screen.queryByText(/7 starts/)).toBeNull();
 });
 
 it("describes reset times, hard stops and missing cost reports without inventing a balance", async () => {

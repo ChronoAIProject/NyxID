@@ -21,7 +21,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use guild_client::{
     Client,
     contract::{
-        ask::{Answer, Ask, AskBody, AskState},
+        ask::{Answer, Ask, AskBody, AskState, PassReason},
         common::{Assignee, PageQuery, Party, Usage},
         ids::{AgentId, AskId, WorkspaceId},
         runtime::AgentState,
@@ -98,15 +98,29 @@ impl Access {
     }
 
     async fn open(&self, row: &Job) -> AppResult<Option<Ask>> {
+        self.read_open(row, false).await
+    }
+
+    async fn read_open(&self, row: &Job, finishing: bool) -> AppResult<Option<Ask>> {
         let ask = match self.client.get_ask(&self.workspace, &self.id).await {
             Ok(ask) => ask,
             Err(e) if worker::denied(&e) => return Ok(None),
             Err(e) => return Err(self.error(e)),
         };
+        let revision = i64::try_from(ask.revision.0).ok();
+        let addressed =
+            ask.to == Party::Agent(self.agent.clone()) && revision == Some(row.revision);
+        // Only publication may follow a switch-off. Never take a new turn
+        // or submit a pass for the person who now holds the question.
+        let begun = finishing
+            && !row.turns.is_empty()
+            && matches!(ask.to, Party::Member(_))
+            && ask.pass_reason == Some(PassReason::AgentStopped)
+            && ask.escalated_from == Some(Party::Agent(self.agent.clone()))
+            && revision.is_some_and(|n| n - 1 == row.revision);
         Ok((ask.id == self.id
             && ask.state == AskState::Open
-            && ask.to == Party::Agent(self.agent.clone())
-            && i64::try_from(ask.revision.0).ok() == Some(row.revision)
+            && (addressed || begun)
             && ask.work_item_id.as_ref().map(|id| id.as_str()) == row.item.as_deref())
         .then_some(ask))
     }
@@ -115,6 +129,7 @@ impl Access {
         &self,
         db: &Database,
         row: &Job,
+        finishing: bool,
     ) -> AppResult<Option<(guild_client::contract::runtime::Agent, String)>> {
         let Some(share) = db
             .collection::<Share>(guild_share::COLLECTION_NAME)
@@ -160,8 +175,8 @@ impl Access {
             .await
             .map_err(|e| self.error(e))?;
         Ok((agent.id == self.agent
-            && agent.enabled
-            && agent.state == AgentState::Active
+            && ((agent.enabled && agent.state == AgentState::Active)
+                || (finishing && matches!(agent.state, AgentState::Active | AgentState::Paused)))
             && agent.owner == binding.owner
             && agent.access == super::assignment::remote(share.access)
             && agent.external_id == row.agent_id
@@ -297,7 +312,7 @@ async fn drive(
         return Ok(Some(next));
     }
     let access = Access::connect(state, row).await?;
-    let Some(ask) = access.open(row).await? else {
+    let Some(ask) = access.read_open(row, row.phase == "sending").await? else {
         store::end(db, row).await?;
         return Ok(None);
     };
@@ -327,7 +342,7 @@ async fn drive(
     let deadline =
         DateTime::from_millis(at.0.as_millisecond() - limits::SAFETY_SECONDS as i64 * 1000);
     let mut current = row.clone();
-    let profile = access.profile(db, row).await?;
+    let profile = access.profile(db, row, false).await?;
     let retry = row.credit_wait && row.credit_reason.as_deref() == Some("provider_retry");
     if retry && deadline <= DateTime::now() {
         // Let the service own escalation. An outage is never an answer or a pass.
@@ -370,23 +385,33 @@ async fn drive(
             match store::admit(db, row, input.root.as_deref(), deadline).await? {
                 store::Admission::Admitted(admitted) => {
                     current = *admitted;
-                    let profile = match access.profile(db, &current).await {
+                    if access.stopped().await? {
+                        return store::wait_for_resume(db, &current).await;
+                    }
+                    store::unchanged(db, &current).await?;
+                    let payer = match super::organization::Payer::question(db, &current).await {
+                        Ok(proof) => proof,
+                        Err(_) => return store::retry_admission(db, &current).await,
+                    };
+                    // Evidence collection and admission can outlive a reassignment.
+                    // Check the exact ask and the agent together at the turn boundary.
+                    let (open, active) = match tokio::try_join!(
+                        access.open(&current),
+                        access.profile(db, &current, false)
+                    ) {
                         Err(_) if !current.owner_kind.is_person() => {
                             return store::retry_admission(db, &current).await;
                         }
                         result => result?,
                     };
-                    if profile.is_none() {
+                    if open.is_none() {
+                        store::end(db, &current).await?;
+                        return Ok(None);
+                    }
+                    if active.is_none() {
                         Err(Reason::Stopped)
                     } else {
-                        if access.stopped().await? {
-                            return store::wait_for_resume(db, &current).await;
-                        }
                         store::unchanged(db, &current).await?;
-                        let payer = match super::organization::Payer::question(db, &current).await {
-                            Ok(proof) => proof,
-                            Err(_) => return store::retry_admission(db, &current).await,
-                        };
                         tokio::select! {
                             biased;
                             () = lost.notified() => return store::wait_for_resume(db,&current).await,
@@ -451,8 +476,20 @@ async fn publish(
     // A pass has its own key. Commit it before dispatch, so losing access or
     // a definitive refusal can never revive the old answer on recovery.
     loop {
-        let allowed = reply.decision.is_err() || access.profile(db, row).await?.is_some();
-        if access.open(row).await?.is_none() {
+        let profile = if reply.decision.is_ok() {
+            access.profile(db, row, true).await?
+        } else {
+            None
+        };
+        let Some(ask) = access.read_open(row, reply.decision.is_ok()).await? else {
+            break;
+        };
+        let moved = matches!(ask.to, Party::Member(_));
+        let allowed = reply.decision.is_err()
+            || profile.is_some_and(|(agent, _)| {
+                moved || (agent.enabled && agent.state == AgentState::Active)
+            });
+        if !allowed && moved {
             break;
         }
         if access.stopped().await? {

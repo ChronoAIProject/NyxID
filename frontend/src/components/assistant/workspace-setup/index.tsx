@@ -16,6 +16,7 @@ import { Review } from "./review";
 import { ComputerDecision } from "../workspace-computer";
 import { LeaveDecision } from "../workspace-leave";
 import { CmaDecision } from "./cma-decision";
+import { StartLimitDecision } from "../workspace-start-limit";
 import { SharingDraft } from "./sharing";
 
 export default function WorkspaceProposals(scope: Scope) {
@@ -29,6 +30,7 @@ export default function WorkspaceProposals(scope: Scope) {
   const leave = list.data?.leave_button;
   const sharing = <>
     {list.data?.computer_button && <ComputerDecision key={list.data.computer_button} proposal={list.data.computer_button} conversation={scope.conversation} />}
+    {list.data?.settings_button && <StartLimitDecision key={list.data.settings_button} proposal={list.data.settings_button} conversation={scope.conversation} />}
     {leave && <LeaveDecision key={leave} proposal={leave} conversation={scope.conversation} />}
     {button && <CmaDecision key={button} id={button} conversation={scope.conversation} />}
     {draftShare && <SharingDraft key={draftShare.id} draft={draftShare} scope={scope} />}

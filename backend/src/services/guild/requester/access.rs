@@ -281,7 +281,13 @@ impl Access {
     }
     pub async fn read_link(state: &AppState, row: &Link, labels: bool) -> AppResult<Self> {
         let share = current(&state.db, row).await?;
-        Self::resolve(state, &share, labels).await
+        Self::resolve_for(
+            state,
+            &share,
+            labels,
+            row.parent.is_some() && matches!(row.phase.as_str(), "linked" | "ended"),
+        )
+        .await
     }
 
     pub async fn for_share(state: &AppState, share: &Share) -> AppResult<Self> {
@@ -289,6 +295,15 @@ impl Access {
     }
 
     pub async fn resolve(state: &AppState, share: &Share, labels: bool) -> AppResult<Self> {
+        Self::resolve_for(state, share, labels, false).await
+    }
+
+    async fn resolve_for(
+        state: &AppState,
+        share: &Share,
+        labels: bool,
+        child_return: bool,
+    ) -> AppResult<Self> {
         if share.organization.is_some()
             && !super::super::organization::eligible(&state.db, share).await?
         {
@@ -346,12 +361,22 @@ impl Access {
         if a.id != access.creator
             || a.external_id != agent
             || a.runtime_id.as_str() != runtime
-            || !a.enabled
-            || a.state != AgentState::Active
+            || !matches!(a.state, AgentState::Active | AgentState::Paused)
             || a.owner != b.owner
             || a.access != assignment::remote(share.access)
         {
             return Err(invalid());
+        }
+        if !a.enabled || a.state == AgentState::Paused {
+            // The held parent still owns the receipt. Do not read or
+            // consume it until the same agent can take work again.
+            return Err(if child_return {
+                AppError::RateLimitedWithRetry {
+                    retry_after: limits::SYNC_SWEEP.as_secs(),
+                }
+            } else {
+                invalid()
+            });
         }
         Ok(access)
     }

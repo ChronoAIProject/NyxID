@@ -126,7 +126,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
   const form = useAppForm<Plan>({ defaultValues: card.plan });
   const plan = form.watch();
   const [choice, setChoice] = useState<{ ref: string; issue?: Error | null }>({ ref: initial ?? plan.coordinator });
-  const [daily, setDaily] = useState(String(card.daily_starts ?? 30));
+  const [daily, setDaily] = useState(String(card.daily_starts ?? 200));
   const invalid = issue instanceof PlanIssue ? issue : undefined;
   const badIndex = invalid?.path.match(/^agents\[(\d+)\]/)?.[1];
   const affected = badIndex === undefined ? undefined : plan.agents[Number(badIndex)]?.ref;
@@ -309,7 +309,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
         {(!invalid || !/^(agents|departments)\[|^(name|goal|coordinator|key_prefix|organization_id|daily_starts)$/.test(invalid.path)) && error}
         {problem && <p role="alert" className="type-secondary text-ask">{problem}</p>}
         <p className="type-secondary text-muted-foreground">{t("Saving creates a new draft and clears every confirmation.")}</p>
-        <Button type="submit" disabled={!!problem || (!form.formState.isDirty && daily === String(card.daily_starts ?? 30))}>{t("Save new draft")}</Button>
+        <Button type="submit" disabled={!!problem || (!form.formState.isDirty && daily === String(card.daily_starts ?? 200))}>{t("Save new draft")}</Button>
       </fieldset>
     </form>
   </>;

@@ -167,6 +167,9 @@ impl Wait {
                 Err(e) => return Err(e),
                 Ok(true) => {}
             }
+            if !remote::start_allowed(db, &row, &session.directory).await? {
+                return Self::unqueue(db, &row).await;
+            }
             if !store::synthesis_turn(db, &row).await? {
                 return Ok(Step::Sleep);
             }

@@ -587,7 +587,7 @@ and Workspaces flag at introspection. Replicas reject unknown purposes.
 The signed marker excludes person authority at the receiver. Introspection
 does not see the requested operation. NyxID confines the bearer to the
 first-party GET reader for that purpose. The facts reader allows only
-`getMe`, `getWorkspace`, `listMembers`, `listAgents`, `getTeam`,
+`getMe`, `getWorkspace`, `getPeriodUse`, `listMembers`, `listAgents`, `getTeam`,
 `listWorkItems`, `getWorkItem` and `listAsks`. Neither reader gives the
 credential to an agent or accepts a destination from chat.
 

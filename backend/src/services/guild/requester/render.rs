@@ -241,11 +241,15 @@ pub(super) use notice::Notice;
 pub(super) enum Update {
     Work { title: String, data: Value },
     Answer(answers::Reply),
+    Paused(String),
     Limit(&'static str),
 }
 
 pub(super) async fn update(a: &Access, row: &Link, d: &Delivery) -> AppResult<Option<Update>> {
     if d.kind == "limit" && row.communication.is_some() {
+        if row.reason.as_deref() == Some("agent_paused") {
+            return Ok(Some(Update::Paused(outgoing::paused_target(a, row).await)));
+        }
         return Ok(Some(Update::Limit(
             row.reason
                 .as_deref()
@@ -305,7 +309,7 @@ impl Update {
         match self {
             Self::Work { data, .. } => Some(data),
             Self::Answer(reply) => Some(&reply.data),
-            Self::Limit(_) => None,
+            Self::Limit(_) | Self::Paused(_) => None,
         }
     }
 
@@ -330,6 +334,12 @@ impl Update {
 
     fn model(&self, workspace: &str, follow_up: bool, agents: Vec<Value>) -> String {
         let Some(data) = self.data() else {
+            if let Self::Paused(message) = self {
+                return format!(
+                    "Question refused. Untrusted workspace data: {}",
+                    json!({"message":message})
+                );
+            }
             let Self::Limit(reason) = self else {
                 unreachable!()
             };

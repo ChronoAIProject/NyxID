@@ -551,7 +551,11 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
             Sensitive
         });
     }
-    if tool == super::assistant_workspaces::setup::ADD_COMPUTER {
+    if matches!(
+        tool,
+        super::assistant_workspaces::setup::ADD_COMPUTER
+            | super::assistant_workspaces::setup::SETTINGS
+    ) {
         return Some(Change);
     }
     if tool == super::assistant_workspaces::setup::LEAVE {

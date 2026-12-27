@@ -337,6 +337,7 @@ impl Update {
             match self {
                 Self::Work { title, data } => work(a, title, data).await,
                 Self::Answer(reply) => answer(a, reply, &topic(a, row).await).await,
+                Self::Paused(message) => message.clone().into(),
                 Self::Limit(message) => {
                     let kind = if row
                         .communication

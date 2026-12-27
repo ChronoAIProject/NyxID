@@ -5,7 +5,7 @@ pub(crate) use apply::spawn;
 pub(super) mod computer;
 #[cfg(test)]
 mod departure_tests;
-mod intent;
+pub(super) mod intent;
 pub(super) mod inventory;
 pub(super) mod leave;
 pub(crate) mod reconnect;
@@ -14,6 +14,8 @@ pub(super) mod recurring;
 mod recurring_tests;
 mod review;
 pub(super) mod schema;
+#[cfg(test)]
+mod starts_tests;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -45,7 +47,7 @@ use store::Write;
 pub(crate) use store::ensure_indexes;
 
 type Result<T> = std::result::Result<T, Error>;
-const DEFAULT_DAILY_STARTS: u64 = 200;
+pub(super) const DEFAULT_DAILY_STARTS: u32 = 200;
 // Older workers expect a bind step after every registration.
 pub(crate) const COMPUTER_READY: &str = "assistant:workspace-computer-setup-v1";
 pub(super) async fn computers_enabled(state: &AppState) -> bool {
@@ -66,12 +68,17 @@ pub(crate) fn runner_client(state: &AppState) -> Result<&str> {
         .ok_or(Error::Refused)
 }
 pub(crate) const ADD_COMPUTER: &str = "nyxid__workspace_add_computer";
+pub(crate) const SETTINGS: &str = "nyxid__workspace_settings";
 pub(crate) const LEAVE: &str = "nyxid__workspace_leave";
 pub(crate) fn signed_card_tool(name: Option<&str>) -> bool {
-    matches!(name, Some(cma::LINK | cma::END | LEAVE | ADD_COMPUTER))
+    matches!(
+        name,
+        Some(cma::LINK | cma::END | LEAVE | ADD_COMPUTER | SETTINGS)
+    )
 }
 pub(crate) const TOOLS: &[&str] = &[
     "workspace_recurring",
+    "workspace_settings",
     "workspace_leave",
     "workspace_computer",
     "workspace_add_computer",
@@ -330,6 +337,11 @@ pub(crate) async fn human(
                 list["computer_button"] = json!(button);
             }
             if let Some(button) =
+                intent::button(&state.db, &owner, &conversation, intent::Kind::Settings).await?
+            {
+                list["settings_button"] = json!(button);
+            }
+            if let Some(button) =
                 intent::button(&state.db, &owner, &conversation, intent::Kind::Leave).await?
             {
                 list["leave_button"] = json!(button);
@@ -480,7 +492,7 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
     card["daily_starts"] = json!(
         payload["daily_starts"]
             .as_u64()
-            .unwrap_or(DEFAULT_DAILY_STARTS)
+            .unwrap_or(u64::from(DEFAULT_DAILY_STARTS))
     );
     card["refresh_required"] =
         json!(current && ready && payload["create_ready"] != true && head.approved_at.is_none());
@@ -564,7 +576,7 @@ fn revision(
     let daily = daily
         .map(u64::from)
         .or_else(|| previous.and_then(|p| p["daily_starts"].as_u64()))
-        .unwrap_or(DEFAULT_DAILY_STARTS);
+        .unwrap_or(u64::from(DEFAULT_DAILY_STARTS));
     if !(1..=100_000).contains(&daily) {
         return Err(schema::issue("daily_starts", "invalid_count"));
     }
@@ -642,6 +654,9 @@ async fn propose(
     if matches!(name, "workspace_computer" | "workspace_add_computer") {
         return Box::pin(computer::prepare(state, chat, name, args)).await;
     }
+    if name == "workspace_settings" {
+        return Box::pin(super::operations::starts::prepare(state, chat, args)).await;
+    }
     if name == "workspace_leave" {
         return Box::pin(leave::prepare(state, chat, args)).await;
     }
@@ -706,7 +721,14 @@ async fn propose(
     let ready = security_readiness_service::require_serving(&state.db, CREATE_READY)
         .await
         .is_ok();
-    let payload = revision(&plan, next, prior.as_ref(), actor, ready, None)?;
+    let daily = args
+        .get("daily_starts")
+        .map(|value| {
+            serde_json::from_value(value.clone())
+                .map_err(|_| schema::issue("daily_starts", "invalid_count"))
+        })
+        .transpose()?;
+    let payload = revision(&plan, next, prior.as_ref(), actor, ready, daily)?;
     let next = store::save(state, actor, &head, Write::Revision(&payload)).await?;
     let mut result = store::reference(&next);
     result["reply_guidance"] = json!(

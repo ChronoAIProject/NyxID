@@ -189,6 +189,7 @@ fn allowed(operation: &str) -> bool {
         operation,
         "getMe"
             | "getWorkspace"
+            | "getPeriodUse"
             | "listMembers"
             | "listAgents"
             | "getTeam"
@@ -296,6 +297,7 @@ impl<'a> Facts<'a> {
             token: &self.token,
             info,
             member: place.member_id.clone(),
+            can_manage: matches!(place.role, Role::Owner | Role::Admin),
         })
     }
 }
@@ -305,6 +307,7 @@ pub(crate) struct WorkspaceFacts<'a> {
     token: &'a header::HeaderValue,
     info: Info,
     pub(crate) member: MemberId,
+    pub(crate) can_manage: bool,
 }
 
 impl WorkspaceFacts<'_> {
@@ -318,6 +321,12 @@ impl WorkspaceFacts<'_> {
         query: &impl Serialize,
     ) -> Result<T> {
         Facts::get(self.state, self.token, op, Some(&self.info.id), None, query).await
+    }
+    pub(crate) async fn period(
+        &self,
+        q: &guild_client::contract::org::PeriodUseQuery,
+    ) -> Result<guild_client::contract::org::PeriodUse> {
+        self.page("getPeriodUse", q).await
     }
     pub(crate) async fn work(&self, q: &WorkItemQuery) -> Result<Page<WorkItem>> {
         self.page("listWorkItems", q).await
@@ -406,6 +415,7 @@ mod tests {
         );
         let header = workspaces::secret_header(token).unwrap();
         assert!(allowed("listWorkItems"));
+        assert!(allowed("getPeriodUse"));
         for name in [
             "createWorkItem",
             "answerAsk",

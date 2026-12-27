@@ -525,6 +525,12 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             json!(["workspace_id"]),
         );
     }
+    if name == "workspace_settings" {
+        return object(
+            json!({"workspace_id":string(30),"starts":{"type":"integer","minimum":1,"maximum":100000}}),
+            json!(["workspace_id", "starts"]),
+        );
+    }
     if matches!(name, "workspace_leave" | "workspace_computer") {
         return object(json!({"workspace_id":string(30)}), json!(["workspace_id"]));
     }
@@ -579,11 +585,13 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             "departments"
         ]),
     );
+    let starts = json!({"type":"integer","minimum":1,"maximum":100000,
+        "description":"Starts per rolling 24 hours for the whole workspace, counting runs and questions to agents. Default 200. Omit to preserve an existing draft."});
     if name == "draft_workspace" {
-        object(json!({"plan":plan}), json!(["plan"]))
+        object(json!({"plan":plan,"daily_starts":starts}), json!(["plan"]))
     } else {
         object(
-            json!({"proposal_id":string(36),"version":{"type":"integer","minimum":1},"digest":string(64),"plan":plan}),
+            json!({"proposal_id":string(36),"version":{"type":"integer","minimum":1},"digest":string(64),"plan":plan,"daily_starts":starts}),
             json!(["proposal_id", "version", "digest", "plan"]),
         )
     }

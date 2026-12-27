@@ -395,6 +395,12 @@ failure or missing figure leaves the amount hidden. Never infer totals.
   next release and reset times when known. The combined reset covers all
   exhausted limits. Accept up to 30 meters. Project unfamiliar reasons as
   `unknown` and preserve the visible counters, scope and release times.
+  The work detail and Activity show exhausted meters, visible usage and
+  reset times for work held by a limit. NyxBot reports the same facts
+  under `waiting_for_limit` and `limits_reached`, reading at most four
+  distinct department or workspace scopes per page. Only owners and admins
+  get a settings link for an exhausted workspace start limit. If no meter
+  explains the hold, keep it visible and leave its cause unspecified.
   Owners and admins see rolling spend. Other people
   can still see eligible dated amounts under the receiver's visibility rules.
 
@@ -590,7 +596,22 @@ explicit coordinator confirmation. Approval closes editing. No message or
 model tool can decide or apply. The decision, erasure fence and metadata-only
 audit commit together. Drafts expire seven days after the first draft.
 Create binds the reviewed version, explicit start choice and daily starts
-(default 200 over 24 hours). The server sets the limit when creating the workspace,
+(default 200 over a rolling 24 hours, including questions to agents).
+Both draft tools accept optional daily_starts. Omission preserves an existing
+draft's choice. The page uses the same default on creation. Owners and admins
+can change the start count in workspace settings at the current revision.
+This leaves the shared spending window and every other ceiling alone.
+
+In private chat `nyxid__workspace_settings` reads as the owner and prepares
+a sealed ten-minute review of an entered workspace. The signed-in owner
+or administrator clicks once to change the limit. In Ask every time this
+is the approval itself. Auto and Full access show a button. Recheck the
+account, deployment, membership, role, active workspace, revision, period
+and old count before consuming the exact proposal. Send only the reviewed
+new count with the revision and request key. Read back an uncertain result
+and never claim success without confirmation.
+
+The server sets the limit when creating the workspace,
 verifies it before the goal, and never adopts an existing workspace. The
 coordinator can read all work. Personal agents charge their owner, including
 in an organization workspace. Organization agents charge their organization.
@@ -785,7 +806,27 @@ ask and revision. Push wakes a separate processor. A local sweep recovers
 missed wakes. Never poll the workspace for asks. Require serving readiness
 for `assistant:guild-answers-v1`, contextual encryption, a live personal
 share, owner, flags and exact agent binding. Recheck the addressed open
-revision before admission and publication. Later events revoke older work.
+revision before admission and publication. Immediately before generation,
+recheck the open ask and the active, enabled agent. A paused or switched-off
+agent cannot start a turn, including a continuation or a values correction.
+For a matching stopped agent release an unused claim with `counts: false`
+and “<agent> is paused or switched off. The work goes on when it is
+switched on again.” If an earlier action makes a restart unsafe, pause
+instead and say “<agent> is paused or switched off. When it is switched
+on again, check what happened, then resume the work.” Missing or
+mismatched agents and denied reads still mean lost access.
+A parent waiting for parts keeps its claim and pending results under
+the usual lease and deadline. It leaves the start queue while switched
+off and resumes on the same claim without repeating parts or charging
+another start when its agent can work again.
+Only an answer already underway may survive an `agent_stopped` escalation
+to a member. Recheck the share, agent identity and access, the open ask
+and the original recipient. Send that answer with the original revision
+in `If-Match`, never the member's revision. No new generation or pass
+follows the escalation. A human answer or cancellation ends the job.
+For a paused question target, including a refusal with conflict status
+`paused`, name the agent and suggest giving work or asking someone else.
+Do not retry the refusal. All other later revisions revoke older work.
 An expiring database lease fences every transition. An interrupted generation or lost lease
 can admit a second tool-free attempt, at most two per revision. Persist the
 answer or escalation and cumulative usage in an encrypted envelope before

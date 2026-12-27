@@ -868,6 +868,10 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         let mut q=work();q["status"]=json!("queued");q["id"]=json!(format!("wrk_{:026}",2));
         q["holds"]=json!(["blocked","unrouted","limit"]);q["key"]=json!("T-2");
         c.set("work-items/queued",json!({"items":[q]}));
+        c.set("period-use",json!({"used_up":true,"limits":[
+            {"reason":"runs_per_period","period_seconds":86400,"limit":30,"used":30,"used_up":true,
+             "resets_at":"2026-12-28T01:00:00Z"}
+        ]}));
         let mut read=json!({"workspace":args["workspace"],"limit":1});
         let first=c.ok("guild_list_open_work",&read).await;
         let item=&first["items"][0];
@@ -886,6 +890,10 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         assert!(read["cursor"].is_string());
         let next=c.ok("guild_list_open_work",&read).await;
         assert_eq!(next["items"][0]["holds"],q["holds"]);
+        assert_eq!(next["items"][0]["waiting_for_limit"],true);
+        let limit=&next["items"][0]["limits_reached"][0];
+        assert_eq!(limit["maximum"],30);
+        assert!(limit.get("workspace_settings").is_none());
         assert!(c.remote.work_queries.lock().unwrap().iter().all(|v|v.contains("involves_id=agt_")));
         assert!(c.call("guild_list_agents",&read).await.1);
         let detail=c.ok("guild_get_work",&json!({"workspace":args["workspace"],"item":"T-1"})).await;
@@ -2282,6 +2290,43 @@ async fn two_agents_exchanging_messages_stop_at_the_chat_limit_with_a_visible_re
         }
     })
     .await
+}
+
+#[tokio::test]
+async fn a_paused_question_target_is_named_before_send_and_on_a_racing_refusal() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        let args = c.goal().await;
+        let request = json!({"workspace":args["workspace"],"text":"What is waiting?"});
+        c.remote.paused_target.store(true, SeqCst);
+        let (result, error) = c.call(COORDINATOR, &request).await;
+        assert!(
+            error
+                && result
+                    .to_string()
+                    .contains("agent is paused. Give it work instead, or ask somebody else."),
+            "{result}"
+        );
+        assert!(c.remote.messages.lock().unwrap().is_empty());
+        c.remote.paused_target.store(false, SeqCst);
+        c.remote.paused_question.store(true, SeqCst);
+        let (result, error) = c.call(COORDINATOR, &request).await;
+        assert!(error);
+        assert_eq!(result["error"], "agent_paused");
+        assert_eq!(
+            result["message"],
+            "agent is paused. Give it work instead, or ask somebody else."
+        );
+        assert_eq!(c.remote.messages.lock().unwrap().len(), 1);
+        assert!(
+            links(&c.state.db)
+                .find_one(doc! {"phase":"ended","reason":"agent_paused"})
+                .await
+                .unwrap()
+                .is_some()
+        );
+    })
+    .await;
 }
 
 #[tokio::test]

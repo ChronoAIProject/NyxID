@@ -114,6 +114,8 @@ pub(super) async fn drive(state: &AppState, db: &Database, row: Link, engine: &d
                 Ok(next)=>release(db,&row,next).await,
                 Err(AppError::AssistantTurnRequired | AppError::NotFound(_))=>store::close(db,&row,"access_lost").await,
                 Err(_) if matches!(row.phase.as_str(),"creating"|"sending")=>release(db,&row,Some(create::retry(&row,Duration::ZERO))).await,
+                Err(AppError::RateLimitedWithRetry{retry_after}) if row.parent.is_some() =>
+                    release(db,&row,Some(limits::RETURN_RETRY.max(Duration::from_secs(retry_after)))).await,
                 Err(_)=>release(db,&row,Some(limits::RETURN_RETRY)).await
             };
             if outcome.is_err(){tracing::warn!("Workspace delivery checkpoint deferred")}
