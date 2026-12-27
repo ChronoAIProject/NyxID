@@ -732,7 +732,17 @@ async fn check_http_projected_inner(
             }
         }
     }
-    let summary = if raw_inference {
+    let summary = if matches!(
+        target.catalog_slug.as_deref(),
+        Some("api-github" | "api-github-pat")
+    ) && let Some(review) =
+        crate::services::mcp_service::github::review_summary(method, path, body, None)
+    {
+        format!(
+            "{review} using {}",
+            crate::services::assistant_nyxagent::identifier(&target.service.slug)
+        )
+    } else if raw_inference {
         format!(
             "Use {} / {} for this turn",
             crate::services::assistant_nyxagent::identifier(&target.service.slug),

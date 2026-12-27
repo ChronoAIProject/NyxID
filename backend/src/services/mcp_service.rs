@@ -3096,7 +3096,7 @@ pub fn generate_tool_definitions(
                 "scopes": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Additional OAuth scopes to request on top of the provider defaults, e.g. [\"public_repo\"]. Rejected for services whose provider does not accept scopes."
+                    "description": "Extra OAuth scopes. For GitHub runs request repo. Offer workflow in addition only for workflow file changes, including merges and branch updates."
                 }
             },
             "required": []
@@ -4281,6 +4281,7 @@ type ServiceApprovalWait = Box<
         + Sync,
 >;
 
+pub(crate) mod github;
 mod published;
 pub(crate) use published::available_without_chat;
 pub use published::prepare_chat_proxy_tool_call;
@@ -4592,11 +4593,41 @@ impl PreparedProxyCall {
                 .is_some_and(super::lark_attachment_tool::Binding::is_raw)
     }
 
-    pub(crate) fn attachment_summary(
+    // A service approval can take precedence over the access-mode receipt.
+    // Keep the selected environments in either case, including on platform calls.
+    pub(crate) fn service_approval_summary(
+        &self,
+        service: &McpToolService,
+        endpoint: &McpToolEndpoint,
+        operation: &operation_descriptor::OperationDescriptor,
+    ) -> String {
+        if endpoint.name == "review_pending_deployments"
+            && let Some(review) = self.confirmation_summary(endpoint, &serde_json::Value::Null)
+        {
+            return format!("{review} on {}", service.service_slug);
+        }
+        format!(
+            "{} on {}",
+            operation.operation_summary(),
+            service.service_name
+        )
+    }
+
+    pub(crate) fn confirmation_summary(
         &self,
         endpoint: &McpToolEndpoint,
         args: &serde_json::Value,
     ) -> Option<String> {
+        if endpoint.name == "review_pending_deployments"
+            && let Some(summary) = github::review_summary(
+                self.method.as_str(),
+                &self.path,
+                self.body.as_deref()?,
+                self.operation.review_environments.as_deref(),
+            )
+        {
+            return Some(summary);
+        }
         if let Some(publication) = &self.operation.image_publication {
             return Some(publication.summary());
         }
@@ -4995,6 +5026,15 @@ fn prepare_proxy_tool_call_inner(
     args: &serde_json::Value,
 ) -> AppResult<PreparedProxyCall> {
     let is_generic_proxy_endpoint = is_generic_proxy_dispatch(service, endpoint);
+    let mut wire_args;
+    let mut job_log = None;
+    let args = if github::job_log::enabled(endpoint) {
+        wire_args = args.clone();
+        job_log = Some(Box::new(github::job_log::Options::take(&mut wire_args)?));
+        &wire_args
+    } else {
+        args
+    };
     let (method, path, query, parameter_headers, body) = if is_generic_proxy_endpoint {
         build_generic_proxy_args(args)?
     } else {
@@ -5049,7 +5089,8 @@ fn prepare_proxy_tool_call_inner(
     };
 
     let mut body = body;
-    let operation = published::prepare(endpoint, &mut body)?;
+    let mut operation = published::prepare(endpoint, &mut body)?;
+    operation.job_log = job_log;
     Ok(PreparedProxyCall {
         operation,
         resource_source: None,
@@ -5181,7 +5222,7 @@ fn validate_github_write(endpoint: &McpToolEndpoint, body: &serde_json::Value) -
         ),
         ("PUT", GITHUB_MERGE) => (
             "sha",
-            "Specify the checked head sha for the GitHub pull request merge.",
+            "Specify the head sha for the GitHub pull request merge.",
         ),
         _ => return Ok(()),
     };
@@ -5226,12 +5267,13 @@ fn build_request_body(
 
     match request_body_mode(endpoint) {
         RequestBodyMode::Json => {
-            let body_value = if json_body_uses_wrapper(endpoint) {
+            let mut body_value = if json_body_uses_wrapper(endpoint) {
                 extract_body_field(body_fields, endpoint, "a JSON value")?
             } else {
                 serde_json::Value::Object(body_fields)
             };
             validate_github_write(endpoint, &body_value)?;
+            github::prepare_body(endpoint, &mut body_value)?;
             let bytes = serde_json::to_vec(&body_value).map_err(|e| {
                 AppError::BadRequest(format!("Failed to serialize request body as JSON: {e}"))
             })?;
@@ -6698,6 +6740,7 @@ pub fn execute_tool_resolved<'a>(
         let redirects = if super::assistant_everyday::checks::active()
             || resource_source.is_some()
             || wiki_slug.is_some()
+            || prepared.operation.job_log.is_some()
             || scoped_execution(exec_ctx, service)
         {
             proxy_service::Redirects::Return
@@ -6758,14 +6801,23 @@ pub fn execute_tool_resolved<'a>(
         if super::assistant_everyday::checks::active() {
             return Ok(outcome);
         }
-        if exec_ctx.assistant_chat.is_some_and(|chat| !chat.guest)
-            && let McpToolExecutionOutcome::Response(response) = &mut outcome
-            && matches!(response.wire_downstream_status(), Some(403 | 404))
+        if let McpToolExecutionOutcome::Response(response) = &mut outcome
+            && let Some(status @ (400 | 403 | 404 | 409 | 422)) = response.wire_downstream_status()
             && response.body_error.is_none()
             && !response.has_html_error_page()
-            && let Some(hint) = github_access_hint(catalog_service_slug, &endpoint.path)
         {
-            response.text.insert_str(0, hint);
+            let hint = github::hint(catalog_service_slug, endpoint, status).or_else(|| {
+                if matches!(status, 403 | 404)
+                    && exec_ctx.assistant_chat.is_some_and(|chat| !chat.guest)
+                {
+                    github_access_hint(catalog_service_slug, &endpoint.path)
+                } else {
+                    None
+                }
+            });
+            if let Some(hint) = hint {
+                response.text.insert_str(0, hint);
+            }
         }
         if sheets
             && let McpToolExecutionOutcome::Response(response) = &mut outcome
@@ -7103,6 +7155,24 @@ async fn execute_tool_resolved_inner(
         &target,
     );
     prepared.validate_destination(&target)?;
+    if prepared.operation.job_log.is_some() {
+        if !github::job_log::enabled(endpoint)
+            || !matches!(catalog_service_slug, Some("api-github" | "api-github-pat"))
+            || !github::job_log::api_origin(&target.base_url)
+            || target.target_id.is_some()
+            || prepared.is_generic_proxy_endpoint
+            || prepared.method != reqwest::Method::GET
+            || prepared.query.is_some()
+            || producer_operation_generation(service, endpoint).is_none()
+        {
+            return Err(github::job_log::refused());
+        }
+        Box::pin(super::lark_attachment_tool::validate_contract(
+            db, service, endpoint,
+        ))
+        .await
+        .map_err(|_| github::job_log::refused())?;
+    }
     let assistant_chat = if let Some(chat) = exec_ctx.assistant_chat {
         Some(chat.clone())
     } else {
@@ -7245,7 +7315,7 @@ async fn execute_tool_resolved_inner(
                 "{} {} on {}",
                 prepared.method(),
                 prepared
-                    .attachment_summary(endpoint, &serde_json::json!({}))
+                    .confirmation_summary(endpoint, &serde_json::json!({}))
                     .unwrap_or_else(|| endpoint.name.clone()),
                 service.service_slug
             )
@@ -7419,7 +7489,7 @@ async fn execute_tool_resolved_inner(
         let PreparedProxyCall {
             service_approval: _,
             channel_guest_approval: _,
-            operation: published::Prepared { managed_base, base_attachment_read, image_publication, attachment_binding, .. },
+            operation: published::Prepared { managed_base, base_attachment_read, image_publication, attachment_binding, job_log, .. },
             resource_source: _,
             automatic_receipt,
             async_submission,
@@ -8148,6 +8218,11 @@ async fn execute_tool_resolved_inner(
                                 admission.receipt(db, chat, assistant_auto).await;
                             }
                         }
+                        if let Some(log) = job_log {
+                            let location = header_value(&resp.headers, "location");
+                            let result = Box::pin(log.response(resp.status, location, response_body_limit)).await;
+                            return Ok(McpToolExecutionOutcome::Response(result));
+                        }
                         // Complete replies already passed the legacy frame buffer.
                         let mime = header_value(&resp.headers,"content-type").unwrap_or_default();
                         if let Some(chat) = node_file_chat.filter(|_| super::assistant_tool_files::candidate(resp.status,mime)) {
@@ -8211,6 +8286,11 @@ async fn execute_tool_resolved_inner(
                             .await?;
                         destination_audit.complete(status);
                         request_audit.response(status).await;
+                        if let Some(log) = job_log {
+                            let location = header_value(&headers, "location");
+                            let result = Box::pin(log.response(status, location, response_body_limit)).await;
+                            return Ok(McpToolExecutionOutcome::Response(result));
+                        }
                         if (200..300).contains(&status)
                             && let (Some(chat), Some(admission)) =
                                 (assistant_chat.as_ref(), assistant_admission.as_ref())
@@ -8430,6 +8510,20 @@ async fn execute_tool_resolved_inner(
         let status = response.status().as_u16();
         if let (Some(chat), Some(admission)) = (assistant_chat.as_ref(), assistant_admission.as_ref()) {
             admission.response(db, chat, status).await?;
+        }
+        if let Some(log) = job_log {
+            let usage = mcp_platform_usage_for_path(&[], request_len, &target.service, &path, status);
+            billing.settle(&metered, usage, None, None).await?;
+            destination_audit.complete(status);
+            request_audit.response(status).await;
+            let location = if status == 302 && github::job_log::api_origin(&response.url().origin().ascii_serialization()) {
+                let mut values = response.headers().get_all(reqwest::header::LOCATION).iter();
+                values.next().filter(|_| values.next().is_none()).and_then(|v| v.to_str().ok())
+            } else {
+                None
+            };
+            let result = Box::pin(log.response(status, location, response_body_limit)).await;
+            return Ok(McpToolExecutionOutcome::Response(result));
         }
         let response_mime = response.headers().get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()).unwrap_or_default().to_owned();
@@ -12687,6 +12781,29 @@ mod tests {
                 ("rerun_failed_jobs", false, false, Some(true)),
                 ("merge_pull_request", false, true, Some(true)),
                 ("delete_ref", false, true, Some(true)),
+                ("list_workflows", true, false, Some(false)),
+                ("get_workflow", true, false, Some(false)),
+                ("list_runs_for_workflow", true, false, Some(false)),
+                ("dispatch_workflow", false, false, Some(true)),
+                ("enable_workflow", false, false, Some(true)),
+                ("disable_workflow", false, true, Some(true)),
+                ("rerun_workflow", false, false, Some(true)),
+                ("cancel_workflow_run", false, false, Some(true)),
+                ("force_cancel_workflow_run", false, true, Some(true)),
+                ("approve_workflow_run", false, true, Some(true)),
+                ("delete_workflow_run", false, true, Some(true)),
+                ("get_workflow_job", true, false, Some(false)),
+                ("get_workflow_job_log", true, false, Some(false)),
+                ("rerun_workflow_job", false, false, Some(true)),
+                ("list_check_run_annotations", true, false, Some(false)),
+                ("list_workflow_run_artifacts", true, false, Some(false)),
+                ("list_pending_deployments", true, false, Some(false)),
+                ("review_pending_deployments", false, true, Some(true)),
+                ("list_environments", true, false, Some(false)),
+                ("list_repo_variables", true, false, Some(false)),
+                ("create_repo_variable", false, false, Some(false)),
+                ("update_repo_variable", false, false, Some(true)),
+                ("delete_repo_variable", false, true, Some(true)),
             ] {
                 let endpoint = parsed
                     .endpoints
@@ -14235,7 +14352,7 @@ mod tests {
             .unwrap();
         let actor = uuid::Uuid::new_v4().to_string();
         let scopes = parse_connect_scopes(Some(&serde_json::json!(
-            "public_repo, read:org read:project project public_repo"
+            "public_repo, read:org read:project project workflow public_repo"
         )))
         .unwrap();
         let result = connect_service(
@@ -14255,7 +14372,13 @@ mod tests {
         assert_eq!(result["status"], "pending_connection");
         assert_eq!(
             result["scopes"],
-            serde_json::json!(["public_repo", "read:org", "read:project", "project"])
+            serde_json::json!([
+                "public_repo",
+                "read:org",
+                "read:project",
+                "project",
+                "workflow"
+            ])
         );
         let view = connect_link_service::get_for_actor(
             &db,
@@ -14266,7 +14389,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             view.link.scopes,
-            ["public_repo", "read:org", "read:project", "project"]
+            [
+                "public_repo",
+                "read:org",
+                "read:project",
+                "project",
+                "workflow"
+            ]
         );
         let error = connect_service(
             &db,

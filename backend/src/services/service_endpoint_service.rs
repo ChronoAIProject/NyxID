@@ -183,11 +183,17 @@ async fn commit_mutation_inner(
                 }
                 Mutation::Reconcile {inputs, ..} | Mutation::SpecSync {inputs, ..} => {
                     let authoritative = matches!(&mutation, Mutation::Reconcile {authoritative: true, ..});
+                    let github_startup = matches!(&mutation, Mutation::Reconcile {authoritative: false, ..})
+                        && authority.is_none() && parent.created_by == "system" && !parent.tools_manager_created
+                        && super::catalog_spec_registry::spec_key_for_slug(&parent.slug) == Some("github");
                     let mut names = std::collections::HashSet::new();
                     for input in inputs {
                         if !names.insert(input.name.as_str()) { return Err(AppError::ValidationError("Spec contains duplicate operation names".into())); }
                         if let Some(row) = rows.iter().find(|row| row.name == input.name) {
                             let mut update = update_from_input(input.clone());
+                            if github_startup && !super::catalog_spec_sync::github_stock_description(&row.name, row.description.as_deref()) {
+                                update.description = None;
+                            }
                             if !tool && authoritative { update.is_active = Some(true); }
                             let mut fields = endpoint_update_fields(row, update)?;
                             if row.async_operation != input.async_operation {

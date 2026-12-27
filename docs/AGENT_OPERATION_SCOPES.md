@@ -154,8 +154,9 @@ webhook automation policy.
   Encoded separators, traversal, empty ordinary parameters and a second layer
   of percent encoding are refused.
 - Scoped requests and permission-bound requests never follow upstream
-  redirects: the authorized URL is the only URL requested, and a 3xx is
-  returned to the caller.
+  redirects. The HTTP proxy returns the 3xx. The compiled [GitHub job log
+  reader](API_DISCOVERY.md#hosted-catalog-overlay-specs) consumes a 302
+  privately and makes a separate, bounded download without credentials.
 - WebSocket upgrades are denied for any scoped service.
 - Services that inject a delegation token are refused for any key holding
   operation scopes: a delegated token carries service/node allowlists but no
@@ -333,6 +334,75 @@ When choosing other read operations, check their path templates. For
 example, the multi-segment `ref` on `get_commit` also matches a concrete
 `/commits/{sha}/status` or `/commits/{sha}/check-runs` path on the proxy.
 For access to a single commit, add an exact `ref` limit for that SHA.
+
+**Start only one workflow.** For a separate key select only the endpoint ID
+for `POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches`.
+This example permits only `ci.yml` in `octo/example` with `ref` equal to
+`dev`. It allows the `return_run_details` boolean that MCP adds by default.
+The closed body excludes workflow inputs. GitHub resolves the ref, which
+can name a branch or tag. The key pins its spelling, not a commit.
+
+```json
+{
+  "expected_revision": 0,
+  "endpoint_ids": ["<dispatch>"],
+  "inputs": {
+    "<dispatch>": {
+      "path": {
+        "owner": {"type": "exact", "value": "octo"},
+        "repo": {"type": "exact", "value": "example"},
+        "workflow_id": {"type": "exact", "value": "ci.yml"}
+      },
+      "query": {},
+      "body": {
+        "type": "object",
+        "required": ["ref"],
+        "properties": {
+          "ref": {"type": "exact", "value": "dev"},
+          "return_run_details": {"type": "boolean"}
+        }
+      }
+    }
+  }
+}
+```
+
+**Reject only selected deployments.** For a different key use just the ID for
+`POST /repos/{owner}/{repo}/actions/runs/{run_id}/pending_deployments`.
+The example permits rejection for environment IDs 31 and 33 in one
+repository. Each array entry must match. An approval or even one other
+ID fails before dispatch. To allow either decision, use
+`{"type":"one_of","values":["approved","rejected"]}` for `state`.
+Reading pending deployments requires its own GET selection.
+
+```json
+{
+  "expected_revision": 0,
+  "endpoint_ids": ["<review>"],
+  "inputs": {
+    "<review>": {
+      "path": {
+        "owner": {"type": "exact", "value": "octo"},
+        "repo": {"type": "exact", "value": "example"}
+      },
+      "query": {},
+      "body": {
+        "type": "object",
+        "required": ["environment_ids", "state", "comment"],
+        "properties": {
+          "environment_ids": {
+            "type": "array",
+            "max_items": 2,
+            "items": {"type": "one_of", "values": [31, 33]}
+          },
+          "state": {"type": "exact", "value": "rejected"},
+          "comment": {"type": "string", "max_length": 200}
+        }
+      }
+    }
+  }
+}
+```
 
 ## Receipt-Bot recipe
 

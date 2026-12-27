@@ -8,6 +8,10 @@ pub(crate) struct HttpApprovalReceipt {
     summary: String,
 }
 impl HttpApprovalReceipt {
+    pub(crate) fn use_admission_summary(&mut self, admission: &Admission) {
+        self.summary.clone_from(&admission.summary);
+    }
+
     pub(crate) fn new(
         auto: Option<acks::AutoAllowed>,
         service: &str,

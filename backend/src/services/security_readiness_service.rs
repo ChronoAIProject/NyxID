@@ -160,6 +160,7 @@ pub const PLATFORM_POLICY: &str = "platform:operation-policy";
 pub const CAPABILITIES: &[&str] = &[
     super::catalog_spec_sync::GITHUB_FILE_WRITE,
     super::catalog_spec_sync::GITHUB_PR_WRITE,
+    super::catalog_spec_sync::GITHUB_ACTIONS_WRITE,
     super::ownership_transfer_service::consent::READINESS,
     super::ownership_transfer_service::connection::FLAG,
     super::saved_login_service::receipt_create::READINESS,
