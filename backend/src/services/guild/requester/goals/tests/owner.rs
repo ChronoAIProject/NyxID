@@ -10,6 +10,7 @@ pub(super) struct Directory {
     cut: bool,
     archived: bool,
     many: bool,
+    crowded: bool,
     left: bool,
     leave_on_read: bool,
     failed: bool,
@@ -109,6 +110,23 @@ impl Directory {
             "/team" => ok(
                 json!({"coordinator":other(),"agents":[agent],"departments":[],"partial":false,"as_of":"0000000000000000001"}),
             ),
+            "/asks"
+                if self.crowded
+                    && !r
+                        .url
+                        .query_pairs()
+                        .any(|(k, v)| k == "to_id" && v == id("mem")) =>
+            {
+                ok(json!({"items":[],"next_cursor":"more"}))
+            }
+            "/asks" if self.crowded => {
+                let mut items:Vec<_> = (2..=12).map(|n|json!({"id":format!("ask_{n:026}"),"revision":1,
+                    "state":"open","work_item_id":id("wrk"),"from":party(),"to":{"type":"member","id":id("mem")},
+                    "body":{"kind":"routing"},"created_at":now})).collect();
+                items.push(json!({"id":id("ask"),"revision":1,"state":"open","work_item_id":id("wrk"),
+                    "from":party(),"to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":now}));
+                ok(json!({"items":items}))
+            }
             "/asks" => ok(
                 json!({"items":[{"id":id("ask"),"revision":1,"state":"open","work_item_id":id("wrk"),"from":party(),
                 "to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":now}]}),
@@ -161,6 +179,31 @@ pub(super) async fn service(c: &mut Case) -> (MockServer, Arc<Mutex<Directory>>)
 
 const OPEN: &str = "guild_list_open_work";
 const GET: &str = "guild_get_work";
+
+#[tokio::test]
+async fn open_status_puts_a_question_for_the_person_first_even_on_a_crowded_board() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().crowded = true;
+        let listed = c.ok(LIST, &json!({})).await;
+        let page = c
+            .ok(
+                OPEN,
+                &json!({"workspace":listed["workspaces"][0]["workspace"]}),
+            )
+            .await;
+        let first = &page["waiting_for_you"][0];
+        assert_eq!(first["question"], "Which option?");
+        assert!(first["answer_url"].as_str().unwrap().ends_with(&format!(
+            "?workspace={}&item={}&ask={}",
+            id("wsp"),
+            id("wrk"),
+            id("ask")
+        )));
+        assert_eq!(page["partial"], true);
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn private_owner_reads_other_agents_work_with_or_without_a_share() {

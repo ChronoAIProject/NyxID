@@ -203,6 +203,8 @@ impl Case {
     }
 }
 
+mod part_questions;
+
 async fn with_notice(f: impl AsyncFnOnce(&access::Access, Link)) {
     registration::TEST_READY
         .scope((), async {

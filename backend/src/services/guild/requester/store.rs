@@ -79,6 +79,7 @@ pub(in crate::services::guild) async fn signal(
     tx: &mut ClientSession,
     id: &Identity,
     r: &Route,
+    ask: Option<&guild_client::contract::event::AskChanged>,
 ) -> AppResult<()> {
     let kind = match id.event_type.as_str() {
         "guidance.sent" if r.requester => "message",
@@ -103,9 +104,32 @@ pub(in crate::services::guild) async fn signal(
     } else {
         return Ok(());
     }
-    let Some(row) = links(db).find_one(query).session(&mut *tx).await? else {
+    let Some(mut row) = links(db).find_one(query).session(&mut *tx).await? else {
         return Ok(());
     };
+    // A part's worker conversation is not the chat where its person
+    // started the goal. Never search by agent, current chat or membership
+    // alone. In-app chats have no channel destination.
+    if kind == "question"
+        && let Some(ask) = ask
+        && ask.kind == guild_client::contract::event::AskKind::Question
+        && let Party::Member(to) = &ask.to
+        && row.parent.is_some()
+        && row.owner_kind.is_person()
+        && row.originator.as_deref() == Some(to.as_str())
+        && let Some(root) = &row.root
+        && let Some(chat) = links(db)
+            .find_one(doc! {
+                "runtime_id": &row.runtime_id, "workspace_id": &row.workspace_id,
+                "item": root, "root": root, "user_id": &row.user_id, "member_id": to.as_str(),
+                "parent": null, "communication": null, "phase":"linked", "terminal": {"$ne":true},
+            })
+            .session(&mut *tx)
+            .await?
+        && chat.owner_kind.is_person()
+    {
+        row = chat;
+    }
     if kind == "message"
         && (r.guidance.is_none() || r.recipient_hash.as_deref() != Some(&digest(&row.remote_id)))
     {

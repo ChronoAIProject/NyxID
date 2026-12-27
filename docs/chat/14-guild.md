@@ -757,7 +757,12 @@ same transaction. A matching revoked or expired run loses authority even
 if a newer item revision exists. Earlier receipts without routing fields
 remain inert. The ask ID also covers coordinator questions without an item
 route. A question addressed to an agent goes to the answer worker. Only
-questions for the originator enter requester delivery.
+questions for the originator enter requester delivery. For an open question
+created on a part or passed to its originator, use the chat link for the
+root goal when it has the same person, member, workspace and runtime.
+Use the part’s own link as before if there is no matching root chat.
+Keep the signed item and ask IDs. Different events about the same ask
+on that part share one receipt in the destination chat.
 
 ## Answering workspace asks
 
@@ -1818,7 +1823,9 @@ as recurring work and a [delegated GET reader](../OIDC.md#first-party-workspaces
 Check the subject and entered memberships before reading a workspace and
 again before release, including member identity, role and the private route.
 Only current membership gives a read selection. A failed or cut read never
-establishes that nothing is running. Report assignments, decisions, questions,
+establishes that nothing is running. Start a status report with open
+questions for the person and their answer links, even for work outside
+the first page. Then report assignments, decisions, other questions,
 spending holds and recent outcomes from the visible data. No read grants
 a share, a write or access to an unentered workspace.
 
@@ -1902,7 +1909,8 @@ and use the existing result pages to read a full summary. A definitive
 `open_children` refusal preserves the lease. List direct children once per
 refusal for up to four reconciliation attempts and wait for their terminal
 receipts. Re-evaluate submission under a fresh key only after closure. Never change the key on an uncertain reply.
-Children return to their held parent. Only the root returns to the original
+Child results return to their held parent. The root result and
+[questions for the originator](#answering-workspace-asks) return to the original
 chat. Recheck the person, agent, membership, share generation, item access,
 thread binding and saved destination at delivery. Suppress unauthorized
 content without redirecting it. A pending, retrying or disabled publication
@@ -1930,7 +1938,15 @@ workspace returns too. At the limit append one authorized transcript notice
 with the update and a reason automatic replies paused. A message from the
 owner lets replies continue. Each link reserves the terminal return
 independently of wait receipts. A newer terminal push supersedes queued waits.
-A question alone cannot start a turn. An actionable wait can show its open
+A question alone cannot start a turn. For a part’s question routed to the
+root chat, recheck the root’s authority, the creating link for the part,
+its live root, parent and originator, and the current open question addressed
+to that person. Drop a closed or redirected question. Append a notice even
+during a reply without steering, authorizing a follow-up or spending a wait.
+Commit the notice and receipt together. For a saved private channel, also
+attempt one literal delivery to that same verified route after commit.
+Do not resend on an uncertain external dispatch.
+An actionable wait can show its open
 questions, authorization or needed decision. Child and timer waits do not
 spend that allowance. Routine progress stays on the Map without adding
 idle chat notices. Signed outcomes and directed messages return to the
@@ -1952,6 +1968,8 @@ the opening event of a separate report and a notice without a model turn.
 Queue only references. Render the transcript text at authorized delivery.
 Identify the workspace agent or member and the work title. Include the
 workspace name for completed or failed work and coordinator questions.
+Name the part, goal and asker in a part question. State that NyxBot cannot
+answer for the person. Link to the exact workspace, part and ask.
 Quote messages, results, reasons and choices as literal text. Preserve
 links, punctuation and line breaks.
 Indent each continuation line of an external value by two spaces. Replace

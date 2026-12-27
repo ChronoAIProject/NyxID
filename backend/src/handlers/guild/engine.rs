@@ -34,6 +34,19 @@ impl reconnect::Driver for Engine {
 
 #[async_trait::async_trait]
 impl worker::Engine for Engine {
+    async fn question(
+        &self,
+        state: &AppState,
+        thread: &crate::models::assistant_conversation::AssistantConversation,
+        origin: &crate::models::assistant_conversation::ChannelOrigin,
+        text: &str,
+        receipt: &str,
+    ) {
+        Box::pin(crate::handlers::nyxbot::workspace_question(
+            state, thread, origin, text, receipt,
+        ))
+        .await;
+    }
     async fn deliver(
         &self,
         state: &AppState,

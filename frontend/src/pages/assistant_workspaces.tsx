@@ -181,10 +181,11 @@ export function WorkspacesPage() {
   const user = useAuthStore((s) => s.user?.id);
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
-  const { workspace, item, recurring } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { workspace, item, ask, recurring } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   if (!user || !enabled) return <p role="status" className={secondary}>{translateUi("Workspaces are not enabled for this account.")}</p>;
   const session = { user, revision: getAssistantIdentityRevision() };
   if ((workspace !== undefined && !schema.workspaceId.safeParse(workspace).success) ||
+      (ask !== undefined && (!item || !schema.id("ask").safeParse(ask).success)) ||
       (item !== undefined && (!workspace || !schema.itemId.safeParse(item).success))) {
     return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("This workspace or work item could not be found.")}</p></>;
   }
@@ -627,7 +628,13 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const { who, member } = picker;
   const request = { ...board, item: id };
   const detail = useWorkspaceRead({ ...request, view: "item" }, schema.workItem);
+  const { ask } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const questions = useWorkspacePages({ ...request, view: "questions" }, schema.question);
+  // The linked question can be outside the first page. Read it directly
+  // and keep the same recipient and live-state checks as the list.
+  const selected = useWorkspacePages({ ...request, view: "questions", filters: { ask } }, schema.question, { enabled: !!ask });
+  const linked = selected.rows.find(q => q.id === ask);
+  const rows = linked ? [linked, ...questions.rows.filter(q => q.id !== ask)] : questions.rows;
   const parts = useWorkspacePages({ ...request, view: "parts" }, schema.workItem);
   const runs = useWorkspacePages({ ...request, view: "runs" }, schema.run);
   const messages = useWorkspacePages({ ...request, view: "messages" }, schema.message);
@@ -675,8 +682,9 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
             ? translateUi("The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.")
             : item.failure?.message ?? item.result?.summary}</p>
         </section>}
+        {ask && <Feedback query={selected} />}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
-          {questions.rows.map((q) => <Ask key={q.id} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
+          {rows.map((q) => <Ask key={q.id} linked={q.id === ask} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
             answerable={writable && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
         </Section>
         <Section title={translateUi("Comments")} query={comments} empty={translateUi("No comments yet.")}>
@@ -713,7 +721,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   </>;
 }
 
-function Ask({ board, question: q, picker, answerable, unknownReview }: { unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
+function Ask({ board, question: q, picker, answerable, unknownReview, linked }: { linked?: boolean; unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
   const { who } = picker;
   const reason = passReason(q.pass_reason);
   const previous = q.state === "canceled" && q.to.type === "agent" ? q.to : q.escalated_from;
@@ -737,7 +745,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview }: { unknow
       q.answer.feedback, q.answer.choice && label(q.answer.choice), q.answer.note, q.answer.assignee && who(q.answer.assignee)].filter(Boolean).join(" · ")}</p>}
     {answerable && q.body.kind === "routing" && <Change board={board} kind="route" target={q.id} picker={picker} />}
     {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options} />}
-    {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} />}
+    {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} initialOpen={linked} question={q.body.text} />}
     {answerable && !unknownReview && q.body.kind === "review" && <div className="flex flex-wrap gap-2">
       <Change board={board} kind="accept" target={q.id} />
       <Change board={board} kind="revise" target={q.id} />
@@ -772,12 +780,13 @@ function decisionLabel(choice: Decision) {
   return label(choice);
 }
 
-function Change({ board, kind, target = "", picker, choices = [], options = [], restart, current, working }: {
+function Change({ board, kind, target = "", picker, choices = [], options = [], restart, current, working, initialOpen, question }: {
+  initialOpen?: boolean; question?: string;
   board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[];
   options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
 }) {
   const navigate = useNavigate();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initialOpen ?? false);
   const submit = useWorkspaceChange(board);
   const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "" } });
   const requested = form.watch("choice");
@@ -851,6 +860,7 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
             working ? translateUi("Reassigning stops the current run.") :
             restart ? translateUi("Check what the agent already did. Starting again may repeat those actions.") : translateUi("Review the details before sending.")}</DialogDescription>
         </DialogHeader>
+        {question && <p className="max-h-48 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{question}</p>}
         {pick && picker && !agents.length && !departments.length && !picker.agents.hasNextPage &&
           !picker.agents.isPending && !picker.agents.isError && <div className="space-y-2 rounded-lg bg-overlay p-3">
             {picker.setup}

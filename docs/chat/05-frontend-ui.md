@@ -840,7 +840,9 @@ when the [personal feature](14-guild.md#assistant-workspaces) is available.
 `/assistant/workspaces` lists memberships with role and ownership. The
 `workspace` search parameter opens a board by status with agents and connection
 health. The optional `item` opens the goal, result, runs, messages, comments,
-child work (plan parts) and questions. Links work at phone widths. This page
+child work (plan parts) and questions. A notice with an additional `ask`
+opens the answer field only for its current recipient on an open question
+on that item. Opening a link sends no answer. Links work at phone widths. This page
 is separate from Sandbox storage.
 
 An unresolved **Create work** request keeps its [request key](14-guild.md#planning-and-invitations)
