@@ -686,7 +686,7 @@ async fn process_inner(state: &AppState, event_id: &str, gateway_only: bool) -> 
         }
         return Ok(());
     }
-    let text = settled_answer(&message, &d);
+    let text = channel_answer(state, &conversation, &message, &d, settled_answer(&message, &d)).await?;
     // The first check authorizes preparation; each provider boundary revalidates
     // after credential and attachment loading.
     let claim = Uuid::new_v4().to_string();
@@ -801,7 +801,9 @@ pub(super) async fn stream_images(
             "user_id": crate::services::org_channel_service::event_actor(&event), "conversation_id": conversation_id, "turn_id": turn_id, "role":"assistant",
         }).await? else { return Ok(bounded_reply(text)); };
         let report = event_images(state, &event, delivery, &channel, &thread, &conversation, &message, Some(deadline)).await;
-        Ok(super::images::append_failure(&bounded_reply(text), &report))
+        let text = channel_answer(state, &conversation, &message, delivery, bounded_reply(text))
+            .await.unwrap_or_else(|_| bounded_reply(text));
+        Ok(super::images::append_failure(&text, &report))
     }.await;
     match result {
         Ok(text) => text,
@@ -1328,6 +1330,28 @@ pub(super) async fn dispatch_occurrence(
         None,
     );
     result
+}
+
+async fn channel_answer(
+    state: &AppState,
+    conversation: &AssistantConversation,
+    message: &AssistantMessage,
+    delivery: &ChannelTurnDelivery,
+    mut text: String,
+) -> AppResult<String> {
+    if !delivery.guest && message.status == "completed" {
+        let review = Box::pin(
+            crate::services::guild::requester::goals::decision::channel_reviews(
+                state,
+                conversation,
+                &message.turn_id,
+                &delivery.origin,
+            ),
+        )
+        .await?;
+        text.push_str(&review);
+    }
+    Ok(text)
 }
 
 fn settled_answer(message: &AssistantMessage, d: &ChannelTurnDelivery) -> String {

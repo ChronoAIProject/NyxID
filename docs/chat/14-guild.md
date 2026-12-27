@@ -1713,7 +1713,13 @@ delivery and sending are verified end to end.
 ### Review rounds
 
 Include the reviewer and limit in the approval summary and the exact create
-request. Check the reviewer separately from the assignee. Guild decides
+request. For a pending work approval the private card also shows the one-line
+title, full goal and acceptance criteria. Agent and coordinator questions show
+the recipient and full question, including whether work waits for a reply.
+Keep request bodies separate from the summary and the message continuation
+marker. The original private channel gets the title where applicable, the
+first 300 characters of the goal or question and a link to the exact card.
+Check the reviewer separately from the assignee. Guild decides
 access and independence on creation. A request for changes continues the
 same work item with the same assignee. At the effective revision limit
 Guild waits for a decision. Do not issue a new part for each round.

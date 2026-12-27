@@ -64,6 +64,68 @@ pub(crate) async fn capture(
         .map(|ctx| ctx.origin)
 }
 
+/// Render from immutable card fields so a delayed reply and its receipt
+/// reconstruction agree even if the owner has since decided in the app.
+pub(crate) async fn channel_reviews(
+    state: &AppState,
+    thread: &AssistantConversation,
+    turn: &str,
+    origin: &assistant_conversation::ChannelOrigin,
+) -> AppResult<String> {
+    let Some(agent) = &thread.agent_id else {
+        return Ok(String::new());
+    };
+    if !access::private(thread, false) || origin.org_execution.is_some() || origin.thread.is_some()
+    {
+        return Ok(String::new());
+    }
+    let cards: Vec<_> = state
+        .db
+        .collection::<AssistantAcknowledgement>(ACKS)
+        .find(
+            doc! {"user_id":&thread.user_id,"conversation_id":&thread.id,"creation_turn_id":turn,
+            "requester_agent_id":agent,"api_key_id":&thread.credential_api_key_id,
+            "kind":"action","decider":"user","workspace_origin.kind":"channel",
+            "confirmation.workspace_request":{"$exists":true}},
+        )
+        .sort(doc! {"created_at":1,"_id":1})
+        .await?
+        .try_collect()
+        .await?;
+    if cards.is_empty() {
+        return Ok(String::new());
+    }
+    let live = access::destination(&state.db, &thread.user_id, origin).await?;
+    let mut notice = String::new();
+    for card in cards {
+        if !matches!(card.workspace_origin.as_deref(),Some(CardOrigin::Channel{destination})
+            if destination.origin == *origin && destination.binding_hash == live.binding_hash)
+        {
+            continue;
+        }
+        let Some(request) = card.confirmation.and_then(|c| c.workspace_request) else {
+            continue;
+        };
+        let link = crate::services::assistant_links::AssistantPage::ReviewCard {
+            conversation: &thread.id,
+            card: &card.id,
+        }
+        .url(&state.config.frontend_url);
+        notice.push_str(&format!("\n\n{}", card.summary));
+        if let Some(title) = request.title {
+            notice.push_str(&format!("\n{title}"));
+        }
+        notice.push('\n');
+        let mut chars = request.text.chars();
+        notice.extend(chars.by_ref().take(300));
+        if chars.next().is_some() {
+            notice.push('…');
+        }
+        notice.push_str(&format!("\nReview in NyxID <{link}>"));
+    }
+    Ok(notice)
+}
+
 /// The browser clears the last reply channel on admission. A channel card
 /// still cannot turn that thread into a private setup request.
 pub(crate) async fn private_setup(db: &Database, c: &ChatAuthority) -> AppResult<bool> {

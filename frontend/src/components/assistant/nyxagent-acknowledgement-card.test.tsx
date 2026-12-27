@@ -685,3 +685,42 @@ it("shows a rotation by key name in the decision and receipt", () => {
   expect(screen.getByRole("status")).toHaveTextContent("Reports");
   expect(screen.queryByText(/old-key/)).toBeNull();
 });
+
+it.each(["guild_create_work", "guild_ask_agent", "guild_ask_coordinator"])("reviews the full literal %s request before allowing it", (tool) => {
+  const create = tool === "guild_create_work";
+  const title = create ? "Compare reports" : undefined;
+  const text = "Keep  spaces.\n<em>Text only</em>" + "检查".repeat(500);
+  const summary = create ? "Give Ada work in Research. Reviewer: Ari. Revision limit: 0." : "Ask Ada a question in Research.";
+  const card = nyxAgentAcknowledgementSchema.parse({
+    ...acknowledgement,
+    kind: "action",
+    tool_name: `nyxid__${tool}`,
+    summary,
+    confirmation: { risk: "change", reason: "access_mode", access_mode: "ask_every_time",
+      workspace_request: { title, text, criteria: create ? ["Include  evidence."] : undefined } },
+  });
+  const decide = vi.fn();
+  render(<DecisionStack items={[{ id: card.id, content:
+    <NyxAgentAcknowledgementCard acknowledgement={card} deciding={false} onDecision={decide} />,
+  }]} onEmptyFocus={vi.fn()} />);
+  expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+  if (title) expect(screen.getByText(title)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Review full request" }));
+  expect(screen.getByRole("heading", { name: /Ada/ })).toHaveTextContent(summary);
+  expect(screen.getByRole("blockquote").textContent).toBe(text);
+  if (create) expect(screen.getByText("Include evidence.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
+  expect(decide).not.toHaveBeenCalled();
+});
+
+it("shows a short workspace question inline and keeps its line breaks", () => {
+  const text = "What is waiting?\nAny blockers?";
+  const card = nyxAgentAcknowledgementSchema.parse({
+    ...acknowledgement, kind: "action", tool_name: "nyxid__guild_ask_coordinator",
+    summary: "Ask Ada a question in Research.",
+    confirmation: { risk: "change", reason: "access_mode", workspace_request: { text } },
+  });
+  render(<NyxAgentAcknowledgementCard acknowledgement={card} deciding={false} onDecision={vi.fn()} />);
+  expect(screen.getByRole("blockquote").textContent).toBe(text);
+  expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
+});

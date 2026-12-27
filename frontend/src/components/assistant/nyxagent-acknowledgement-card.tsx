@@ -130,10 +130,21 @@ export function NyxAgentAcknowledgementCard({
       disabled={deciding} deny={() => onDecision("deny")} />;
   }
   const key = acknowledgement.confirmation?.key_request;
-  const message = acknowledgement.confirmation?.workspace_message?.text;
-  const messagePreview = message && (
+  const request = acknowledgement.confirmation?.workspace_request;
+  const message = request?.text ?? acknowledgement.confirmation?.workspace_message?.text;
+  const workTitle = request?.title && <p dir="auto" className="mt-2 whitespace-pre-wrap break-words type-row-title">{request.title}</p>;
+  const messagePreview = message && <>
+    {workTitle}
     <blockquote dir="auto" className="my-3 whitespace-pre-wrap break-words border-l-2 border-line pl-3 type-body text-foreground">{message}</blockquote>
-  );
+    {request?.criteria?.length ? <>
+      <p className="type-secondary-emphasis">{translateUi("Acceptance criteria")}</p>
+      <ul className="mb-3 list-disc space-y-1 pl-5 type-body">
+        {request.criteria.map((criterion, index) => (
+          <li key={index} dir="auto" className="whitespace-pre-wrap break-words">{criterion}</li>
+        ))}
+      </ul>
+    </> : null}
+  </>;
   const skills = skillReview(translateUi, acknowledgement);
   const label = skills?.heading ?? title(translateUi, acknowledgement);
   const routed = acknowledgement.decider === "orchestrator";
@@ -268,10 +279,13 @@ export function NyxAgentAcknowledgementCard({
         <div className="mb-3.5 space-y-2"><ConnectOwnAction slug={acknowledgement.connect_own.service_slug} /></div>
       ) : null}
   </>;
-  const reviewText = message ? [label, message].join("\n") : skills?.summary ?? label;
-  if (pinned && (key?.services.length || acknowledgement.kind === "account" || reviewText.length > 200 || reviewText.split("\n").length > 3)) {
+  const reviewText = message
+    ? [label, request?.title, message, ...(request?.criteria ?? [])].filter(Boolean).join("\n")
+    : skills?.summary ?? label;
+  const longRequest = reviewText.length > 200 || reviewText.split("\n").length > 3;
+  if ((pinned && (key?.services.length || acknowledgement.kind === "account" || longRequest)) || (request && longRequest)) {
     return <DecisionReview title={translateUi("Review action")} busy={deciding} onDeny={() => void decide("deny")} actions={actions}
-      summary={<><p className="line-clamp-2 break-words">{label}</p>{error ? <p role="alert" className="text-destructive">{translateUi(error)}</p> : null}</>}
+      summary={<><p className="line-clamp-2 break-words">{label}</p>{workTitle}{error ? <p role="alert" className="text-destructive">{translateUi(error)}</p> : null}</>}
     ><div>{content}</div></DecisionReview>;
   }
   return <section lang={language} aria-label={label} className={pinned ? "p-4" : cn(ASSISTANT_BOX, STATUS_CARD_MAX_W, "ml-[30px] rounded-[18px] p-5")}>

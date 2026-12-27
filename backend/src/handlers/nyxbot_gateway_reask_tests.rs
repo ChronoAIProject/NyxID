@@ -341,6 +341,41 @@ async fn gateway_reask_transport_matrix_expires_with_truthful_health_and_lookup(
 }
 
 #[tokio::test]
+async fn gateway_reask_defers_when_the_workspace_card_cannot_be_read() {
+    Box::pin(async {
+        let f = prepared("reask_card_unreadable").await;
+        let server = gateway(&f, vec![IN_PROGRESS, CONFIRMED]).await;
+        late_delivery::process(&f.state, &f.event.id).await;
+        let db = &f.state.db;
+        let thread = engine::get(db, OWNER, f.event.conversation_id.as_deref().unwrap())
+            .await
+            .unwrap();
+        // A matching row that cannot be decoded simulates a failed review read.
+        let cards = db.collection::<bson::Document>(
+            crate::models::assistant_acknowledgement::COLLECTION_NAME,
+        );
+        let broken = cards.insert_one(doc! {
+            "user_id":OWNER, "conversation_id":thread.id, "creation_turn_id":&f.event.turn_id,
+            "requester_agent_id":thread.agent_id.unwrap(), "api_key_id":thread.credential_api_key_id,
+            "kind":"action", "decider":"user", "workspace_origin":{"kind":"channel"},
+            "confirmation":{"workspace_request":false},
+        }).await.unwrap();
+        due(&f).await;
+        late_delivery::sweep(&f.state).await.unwrap();
+        assert_eq!(wait_row(&f).await.get_bool("pending"), Ok(true));
+        assert_eq!(server.requests().len(), 1);
+
+        cards.delete_one(doc! {"_id":broken.inserted_id}).await.unwrap();
+        expire_text_preparation(&f).await;
+        due(&f).await;
+        late_delivery::sweep(&f.state).await.unwrap();
+        assert_eq!(status(&f).await, "sent");
+        server.assert_one_message(2);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn gateway_reask_admission_is_only_recorded_at_first_exact_409() {
     Box::pin(async {
         let f = prepared("reask_late_admission").await;

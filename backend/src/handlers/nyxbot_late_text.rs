@@ -422,7 +422,15 @@ pub(super) async fn resume_receipt(state: &AppState, event: &NyxbotEvent) -> App
             automation: notice.automation,
             ..Default::default()
         };
-        let text = super::super::images::append_failure(&settled_answer(&message, d), &report);
+        let text = channel_answer(
+            state,
+            &conversation,
+            &message,
+            d,
+            settled_answer(&message, d),
+        )
+        .await?;
+        let text = super::super::images::append_failure(&text, &report);
         gateway_request(state, event, d, channel, &text).await?
     };
     if saved.gateway_request_version != Some(1)

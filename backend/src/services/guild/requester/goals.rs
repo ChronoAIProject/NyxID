@@ -21,6 +21,37 @@ pub(crate) const SEND: &str = "guild_send_message";
 pub(crate) const ASK: &str = "guild_ask_agent";
 pub(crate) const COORDINATOR: &str = "guild_ask_coordinator";
 
+/// The caller has prepared and validated this exact call. Keep private
+/// request text off shared summaries, automatic receipts and tool results.
+pub(crate) fn request_review(
+    tool: &str,
+    args: &Value,
+) -> AppResult<Option<Box<crate::models::assistant_acknowledgement::WorkspaceRequestReview>>> {
+    use crate::models::assistant_acknowledgement::WorkspaceRequestReview;
+    let review = match tool.strip_prefix("nyxid__") {
+        Some(CREATE) => WorkspaceRequestReview {
+            title: Some(super::super::one_line(
+                args["title"].as_str().ok_or_else(invalid)?,
+            )),
+            text: args["goal"].as_str().ok_or_else(invalid)?.into(),
+            criteria: args
+                .get("criteria")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|_| invalid())?
+                .unwrap_or_default(),
+        },
+        Some(ASK | COORDINATOR) => WorkspaceRequestReview {
+            title: None,
+            text: outgoing::message_text(args)?.into(),
+            criteria: Vec::new(),
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(Box::new(review)))
+}
+
 pub(crate) fn native(tool: &str) -> bool {
     tool.strip_prefix("nyxid__")
         .is_some_and(|name| TOOLS.contains(&name))
@@ -695,7 +726,7 @@ pub(crate) async fn prepare(
         {
             return Err(unavailable());
         }
-        if name == SEND {
+        if matches!(name, SEND | ASK | COORDINATOR) {
             outgoing::message_text(args)?;
         }
         if matches!(name, ASK | COORDINATOR) {
@@ -722,13 +753,18 @@ pub(crate) async fn prepare(
             };
             let target = Box::pin(a.eligible_target(&id, work)).await?;
             prepared.waiting_for_agent = target.wait;
+            let wait = if name == ASK && args["wait"] == true {
+                " Work will wait for the answer."
+            } else {
+                ""
+            };
             let name = facts::text(&target.agent.name, 80);
             if crate::services::guild::assignment::paused(&target.agent) {
                 return Err(AppError::ValidationError(outgoing::paused(&name)));
             }
             prepared.label = a.label(&target.agent.owner, "Ask ", &name);
             prepared.summary = Some(format!(
-                "Ask {} a question in {}. People with access can read it.",
+                "Ask {} a question in {}. People with access can read it.{wait}",
                 name,
                 facts::text(&a.info.name, 100)
             ));
@@ -825,6 +861,9 @@ pub(crate) async fn prepare(
             if let Some(id) = &request.reviewer {
                 let reviewer = Box::pin(a.eligible_target(id, work)).await?.agent;
                 summary.push_str(&format!(" Reviewer: {}.", facts::text(&reviewer.name, 80)));
+                if max_revisions.is_none() {
+                    summary.push_str(" Up to 3 revisions by default, subject to tighter limits.");
+                }
             }
             if let Some(limit) = max_revisions {
                 summary.push_str(&format!(" Revision limit: {limit}."));
