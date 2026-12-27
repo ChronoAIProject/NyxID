@@ -12,7 +12,7 @@ import { useAuthStore } from "@/stores/auth-store";
 import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/lib/workspace-invite";
 import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
@@ -95,6 +95,7 @@ beforeAll(() => Promise.all([
 beforeEach(() => {
   location.workspace = workspace;
   delete location.item;
+  delete location.recurring;
   delete location.agent;
   delete location.tab;
   delete location.client_id;
@@ -140,6 +141,8 @@ beforeEach(() => {
       const sent = JSON.parse(String(init.body));
       keys.push(sent.key);
       actions.push(sent.action);
+      if (sent.action.kind === "recurring") return Response.json(response === 200 ?
+        sent.action.command?.action === "delete" ? { deleted: true } : { id: schedule.id, enabled: true, revision: 4 } : { error: refusal }, { status: response });
       if (sent.action.kind === "leave" && response === 200) return Response.json({ ok: true });
       if (sent.action.kind === "switch_agent" && response === 200) {
         return Response.json({ ...agent, revision: sent.action.revision + 1, enabled: sent.action.enabled });
@@ -165,7 +168,13 @@ beforeEach(() => {
     if (view === "identity") return Response.json(member);
     if (view === "invitations") return Response.json({items:[link]});
     if (view === "connections" && worker) return Response.json({items:[{runtime_id:agent.runtime_id, delivery_state:"healthy", scopes:["work_create","work_perform","agents_manage"]}]});
-    if (view === "workspace") return Response.json({...place,nyxid_runtime:agent.runtime_id,spend_unit:"credit"});
+    if (view === "workspace") return Response.json({...place,coordinator: agent.id,nyxid_runtime:agent.runtime_id,spend_unit:"credit"});
+    if (view === "recurring") return Response.json(location.recurring
+      ? { review: "bound", change: { ...schedule, action: "create", target_name: "Editor", member, owner_type: "organization",
+        workspace, workspace_name: place.name }, expires_at: "2030-01-01T00:00:00Z" }
+      : { items: [schedule, { ...schedule, id: schedule.id.slice(0, -1) + "2", enabled: false, name: "Paused triage",
+        originator: member.slice(0, -1) + "1", switched_off: { reason: "admin", by: person, at: "2026-12-26T14:00:00Z" } }] });
+
     if (view === "item") return Response.json({ ...entry, status, resume_run: pausedRun,
       waiting_for: pausedRun ? { type: "authorization", reason: "Work was interrupted" } : undefined, ...planning });
     if (view === "questions") return Response.json({ items: [{
@@ -182,6 +191,118 @@ afterEach(() => {
   clearWorkspaceInvite();
   globalThis.__nyxidAssistantHttpMock = undefined;
   useAuthStore.setState({ user: null });
+});
+
+const schedule = {
+  id: "trg_00000000000000000000000001", revision: 3, name: "Daily triage", originator: member, enabled: true,
+  title: "Check issues", goal: "Pick unclaimed issues", assignee: editor, cron: "30 2 * * *", time_zone: "America/New_York",
+  missed: "skip", overlap: "skip", next_fire_at: "2027-03-14T07:00:00Z",
+  last: { id: item, key: "PR-42", status: "completed", summary: "Reviewed three issues" },
+};
+
+it("lists local starts and last results and schedules a department without rewriting the goal", async () => {
+  departments = [department, archived];
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Recurring work" }));
+  const mine = (await screen.findByText("Daily triage")).closest("li")!;
+  expect(within(mine).getByText(/Every day at 02:30/)).toHaveTextContent("America/New_York");
+  expect(mine.querySelector("time")).toHaveAttribute("datetime", schedule.next_fire_at);
+  expect(within(mine).getByRole("link", { name: /Last result/ })).toHaveAttribute("href", expect.stringContaining(item));
+  const other = screen.getByText("Paused triage").closest("li")!;
+  expect(other).toHaveTextContent(/administrator switched it off/);
+  expect(within(other).queryByRole("button")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Add recurring work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const target = dialog.getByLabelText("Who gets the work?");
+  expect(target).toHaveValue(agent.id);
+  expect(dialog.queryByRole("option", { name: /Archives/ })).toBeNull();
+  await user.selectOptions(target, department.id);
+  await user.type(dialog.getByLabelText("Title"), "Triage");
+  await user.type(dialog.getByLabelText("Goal"), "Check open issues");
+  await user.selectOptions(dialog.getByLabelText("How often?"), "weekdays");
+  expect(dialog.getByLabelText("Time zone")).toHaveValue(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  expect(dialog.getByText(/workspace owner pays/)).toHaveTextContent(/computer/);
+  await user.click(dialog.getByRole("button", { name: "Add recurring work" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "recurring", command: expect.objectContaining({
+    action: "create", title: "Triage", goal: "Check open issues", assignee: department.id, expected_lead: lead.id, overlap: "skip", cron: "0 9 * * 1-5",
+  }) }]));
+});
+
+it("limits administrators to switching off and deleting another member’s recurring work", async () => {
+  role = "admin";
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Recurring work" }));
+  const other = within((await screen.findByText("Paused triage")).closest("li")!);
+  expect(other.queryByRole("button", { name: "Edit" })).toBeNull();
+  expect(other.queryByRole("button", { name: "Switch on" })).toBeNull();
+  await user.click(other.getByRole("button", { name: "Delete schedule" }));
+  expect(screen.getByRole("dialog")).toHaveTextContent(/Work it already started stays/);
+  expect(actions).toEqual([]);
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete schedule" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "recurring", command: {
+    action: "delete", id: schedule.id.slice(0, -1) + "2", revision: 3,
+  } }]));
+});
+
+it.each([
+  [400, "schedule_cron", /at least 5 minutes/],
+  [409, "limit_triggers_per_workspace", /limit of 200/],
+] as const)("explains the recurring work limit %s", async (status, code, message) => {
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Recurring work" }));
+  const row = (await screen.findByText("Daily triage")).closest("li")!;
+  await user.click(within(row).getByRole("button", { name: "Edit" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.selectOptions(dialog.getByLabelText("How often?"), "advanced");
+  response = status;
+  refusal = code;
+  await user.clear(dialog.getByLabelText("Cron expression"));
+  await user.type(dialog.getByLabelText("Cron expression"), "*/2 * * * *");
+  await user.click(dialog.getByRole("button", { name: "Save changes" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent(message);
+});
+
+it("keeps existing work readable and permits only schedule deletion while stopped", async () => {
+  mapResponses(view => view === "workspace" ? { ...place, stopped } : undefined);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Recurring work" }));
+  const row = within((await screen.findByText("Daily triage")).closest("li")!);
+  expect(row.getByRole("link", { name: /Last result/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Add recurring work" })).toBeNull();
+  expect(row.getAllByRole("button")).toEqual([row.getByRole("button", { name: "Delete schedule" })]);
+});
+
+it("shows a coordinator on a later page and omits departments without an agent lead", async () => {
+  const user = userEvent.setup();
+  mapResponses((view, q) => {
+    if (view === "agents") return q.has("cursor") ? { items: [agent] } : { items: [pixel], next_cursor: "more" };
+    if (view === "departments") return { items: [department, { ...second, leader: person }] };
+  });
+  show();
+  await user.click(await screen.findByRole("button", { name: "Recurring work" }));
+  await user.click(screen.getByRole("button", { name: "Add recurring work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const target = dialog.getByLabelText("Who gets the work?");
+  expect(target).toHaveValue(agent.id);
+  expect(dialog.queryByRole("option", { name: /Design/ })).toBeNull();
+  await user.click(dialog.getByRole("button", { name: "Load more agents" }));
+  expect(await dialog.findByRole("option", { name: /Coordinator.*Editor/ })).toBeVisible();
+  expect(target).toHaveValue(agent.id);
+});
+
+it("reviews the chat link without a form and sends only its bound decision", async () => {
+  location.recurring = "recurring-00000000-1234-4000-8000-000000000000";
+  show();
+  expect(await screen.findByText(schedule.goal)).toBeVisible();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(actions).toEqual([]);
+  await userEvent.click(screen.getByRole("button", { name: "Add recurring work" }));
+  expect(await screen.findByText("Recurring work updated.")).toBeVisible();
+  expect(actions).toEqual([{ kind: "recurring", proposal: location.recurring, review: "bound" }]);
 });
 
 it("does not fetch for a disabled feature or an invalid path", () => {

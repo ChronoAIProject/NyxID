@@ -27,7 +27,7 @@ pub(super) const WS: &str = "wsp_00000000000000000000000000";
 const ITEM: &str = "wrk_00000000000000000000000000";
 const ASK: &str = "ask_00000000000000000000000000";
 
-async fn client(state: &AppState, id: &str) -> AppResult<(OauthClient, Option<String>)> {
+pub(super) async fn client(state: &AppState, id: &str) -> AppResult<(OauthClient, Option<String>)> {
     oauth_client_service::create_client_with_id(
         &state.db,
         id,
@@ -60,7 +60,7 @@ pub(super) async fn flag(state: &AppState, auth: &AuthUser, enabled: bool) {
     .unwrap();
 }
 
-async fn login(state: &AppState, admin: bool) -> AuthUser {
+pub(super) async fn login(state: &AppState, admin: bool) -> AuthUser {
     let id = Uuid::new_v4().to_string();
     let mut account = test_user(&id, UserType::Person);
     if admin {

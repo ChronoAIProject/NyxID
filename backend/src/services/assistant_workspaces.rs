@@ -94,7 +94,10 @@ pub(crate) struct Claims {
     pub sub: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    sid: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sid: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delegated: Option<bool>,
     pub client_id: String,
     pub iat: i64,
     pub exp: i64,
@@ -206,7 +209,8 @@ impl Person {
             aud: state.config.jwt_audience().to_owned(),
             sub: self.user.to_string(),
             name,
-            sid: self.sid,
+            sid: Some(self.sid),
+            delegated: None,
             client_id: config.client_id.clone(),
             iat,
             exp: iat + LIFETIME,
@@ -214,17 +218,21 @@ impl Person {
             token_type: "access".into(),
             purpose: PURPOSE.into(),
         };
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some(state.jwt_keys.kid.clone());
-        header.typ = Some(TOKEN_TYPE.into());
-        jsonwebtoken::encode(&header, &claims, &state.jwt_keys.encoding)
-            .map(Zeroizing::new)
-            .map_err(|_| AppError::OAuthAuthorityUnavailable)
+        sign(state, &claims)
     }
 
     async fn bearer(self, state: &AppState) -> AppResult<HeaderValue> {
         secret_header(self.mint(state).await?)
     }
+}
+
+fn sign(state: &AppState, claims: &Claims) -> AppResult<Zeroizing<String>> {
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(state.jwt_keys.kid.clone());
+    header.typ = Some(TOKEN_TYPE.into());
+    jsonwebtoken::encode(&header, claims, &state.jwt_keys.encoding)
+        .map(Zeroizing::new)
+        .map_err(|_| AppError::OAuthAuthorityUnavailable)
 }
 
 #[derive(Deserialize)]
@@ -341,14 +349,34 @@ pub(crate) async fn introspect(
     if data.header.typ.as_deref() != Some(TOKEN_TYPE)
         || c.client_id != config.client_id
         || c.token_type != "access"
-        || c.purpose != PURPOSE
         || c.iat > now
         || c.exp <= now
         || c.exp.saturating_sub(c.iat) > LIFETIME
     {
         return Ok(None);
     }
-    let person = Person { user, sid: c.sid };
+    // A delegated read has no human session. Never accept either profile
+    // with a missing or contradictory marker.
+    if c.purpose == operations::recurring::PURPOSE {
+        if c.sid.is_some()
+            || c.delegated != Some(true)
+            || c.name.is_some()
+            || c.exp.saturating_sub(c.iat) > operations::recurring::TTL
+        {
+            return Ok(None);
+        }
+        if !operations::recurring::active(&state.db, &c.sub).await? {
+            return Ok(None);
+        }
+        if state.shutdown.is_draining() {
+            return Err(AppError::OAuthAuthorityUnavailable);
+        }
+        return Ok((c.exp > Utc::now().timestamp()).then_some(c));
+    }
+    let (PURPOSE, None, Some(sid)) = (c.purpose.as_str(), c.delegated, c.sid) else {
+        return Ok(None);
+    };
+    let person = Person { user, sid };
     let draining = state.shutdown.is_draining();
     match person.check(state).await {
         Ok(_) if c.exp <= Utc::now().timestamp() => Ok(None),
