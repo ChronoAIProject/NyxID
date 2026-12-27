@@ -178,15 +178,39 @@ during a rolling upgrade. No new index, setting or operator step is required.
 Failed/abandoned rows without quantities and unacknowledged wallet-backed rows
 keep their existing retention behavior.
 
-`GET /api/v1/billing/usage` keeps the exact raw aggregate for `24h`, `7d`, and
-`30d`. Longer periods align their start to a UTC midnight and use permanent
-daily rollups before the retained raw window. The additive `covers_from` field
-states the earliest source time included. Rows from the permanent part set
-`detail_retained` to false because operation, machine, key, and acknowledgement
-detail is not stored there; the endpoint returns permanent rows separately from
-newer raw rows so consumers can sum service totals without inventing request
-detail. Allowance units are reported only on retained raw rows. `machine_id` and
-`job_id` filters remain raw queries and expose the retention boundary in
+`GET /api/v1/billing/usage` normally reads retained meters for `24h`, `7d`,
+`30d` and explicit windows. Ungrouped reads, including `bucket=day`, check the
+owner's folded event count in the requested window before reading detail. Above
+the detail limit, or after a raw query timeout, a summary read requires both
+the ready daily tier and the completed allowance index. The start stays exact.
+Complete UTC days use daily totals and the other complete hours use hourly
+totals. An open-ended read includes the current hour. Partial boundary hours of
+bounded windows use retained meters. Inside summary ranges only pending or
+unmarked meters contribute raw events. The shared rollup journal and snapshot
+checks cover the handover between reads.
+
+Summary rows set `detail_retained` to false. Recent summary rows also set
+`summarized_for_volume` to true. Costs and allowance units share the stored
+rollup model dimension. The units come from folded meters selected by the
+partial allowance index, including zero-price units. The supplement applies the
+same model fallback as the fold and contributes no events or money. For
+billable codes with legacy pricing, retained rows use the original detail
+grouping to preserve grant-only, reservation-rate and unknown costs. Explicit
+grouping and machine or job filters keep their existing detail reads and range
+errors.
+
+After the server starts serving, a worker builds
+`usage_rollup_allowance_window` under a renewable cluster lease. It retries
+after errors and stops waiting at drain. Each volume read checks the MongoDB
+index catalog for the finished partial index. Before completion, or if the
+index disappears during the read, the existing detail path and its timeout
+apply. No startup migration or manual action is required.
+
+Longer periods align their start to a UTC midnight and use permanent daily
+rollups before the retained raw window. `covers_from` states the earliest
+source time included. Older summaries lack allowance units, operation, machine,
+key and acknowledgement detail. They remain separate from newer raw rows.
+`machine_id` and `job_id` filters expose the retention boundary in
 `covers_from`.
 
 Final funding amounts, `settled=true`, the Lago quantity, the diagnostic
