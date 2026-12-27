@@ -1544,6 +1544,10 @@ stop watcher and local settlement may still observe the exact live turn.
 Admission, tools, steering and submission require an active share. Retry
 a sealed submission under the same key and renew its remote lease while
 waiting for the share.
+
+When binding a personal worker key to its thread, read the owner's agent
+and then check the live run and share once. Read current authority again
+at each later check, including the one before model dispatch.
 A busy model pool has 60 seconds to admit the held work before a release
 without an attempt.
 
