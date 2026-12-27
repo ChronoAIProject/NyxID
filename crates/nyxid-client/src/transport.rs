@@ -17,9 +17,25 @@ pub type ResponseFuture<'a> =
 /// certainly never went out, because an app then sends the same code or refresh token again. In doubt,
 /// return [`NoAnswer::Lost`]. If the body exceeds `limit` bytes, stop reading and return
 /// [`NoAnswer::Status`]. The library checks the length again.
+///
+/// In a web page use `on_page` to wrap Fetch. Keep JavaScript values inside the local
+/// future so the transport itself stays `Send + Sync`.
 pub trait Transport: Send + Sync {
     /// Send without blocking. Dropping the future on timeout must cancel the request.
     fn send(&self, request: Request<Vec<u8>>, limit: usize) -> ResponseFuture<'_>;
+}
+
+/// Run a Fetch future on the JavaScript thread and return a [`Send`] future to the caller.
+///
+/// Dropping the returned future wakes the local task to drop `work`. Keep an
+/// `AbortController` guard in `work` to abort Fetch on drop. If the task ends without
+/// an answer, the caller gets [`NoAnswer::Lost`].
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn on_page(
+    work: impl Future<Output = Result<Response<Vec<u8>>, NoAnswer>> + 'static,
+) -> ResponseFuture<'static> {
+    let answer = crate::platform::run_local(work);
+    Box::pin(async move { answer.await.unwrap_or(Err(NoAnswer::Lost)) })
 }
 
 #[cfg(not(feature = "reqwest"))]

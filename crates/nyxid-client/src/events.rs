@@ -11,7 +11,7 @@ use http::HeaderMap;
 use serde::Deserialize;
 use sha2::Sha256;
 
-use crate::{Secret, once::now};
+use crate::{Secret, platform::now};
 
 /// NyxID signs each attempt again, so an honest one is never older.
 const OLDEST: u64 = 300;

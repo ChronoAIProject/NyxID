@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use http::{Request, StatusCode};
@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use crate::{
     Endpoint, Error, NoAnswer, Refusal,
     nyxid::{About, Inner},
+    platform::{KeyInstant as Instant, spawn},
 };
 
 /// A key that NyxID withdraws counts here no longer than this.
@@ -125,7 +126,7 @@ impl Keys {
         let nyxid = Arc::clone(nyxid);
         // In a task of its own, because the caller may leave before the answer comes. Otherwise callers
         // who are in a hurry would ask again and again, and never learn a key.
-        tokio::spawn(async move {
+        spawn(async move {
             let said = ask(&nyxid).await;
             let mut state = nyxid.keys.state();
             state.failed = said.as_ref().err().map(|why| (Instant::now(), *why));
