@@ -457,7 +457,7 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
             }
             Box::pin(execute(&proof, slot)).await.unwrap();
             if matches!(step.kind.as_str(), "workspace" | "goal") {
-                records.lock().unwrap().place["limits"]["max_runs_per_period"] = json!(30);
+                records.lock().unwrap().place["limits"]["max_runs_per_period"] = json!(200);
             }
             let restored = store::current(db, &f.owner, id).await.unwrap();
             assert_eq!(
@@ -572,7 +572,8 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
         1
     );
     let data = records.lock().unwrap();
-    assert_eq!(data.place["limits"]["max_runs_per_period"], 30);
+    assert_eq!(data.place["limits"]["period_seconds"], 86_400);
+    assert_eq!(data.place["limits"]["max_runs_per_period"], 200);
     assert_eq!(data.connections.len(), 2);
     let private = data
         .connections
@@ -1002,6 +1003,7 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
     p["agents"] = json!([{"kind":"connected","ref":"chief","id":key,"job":"Lead"}]);
     p["departments"] = json!([]);
     let initial = reviewed(&f, person, &p).await;
+    assert_eq!(initial["daily_starts"], 200);
     let id = proposal_id(&initial);
     let limit = |daily_starts| {
         Request::Edit(Edit {

@@ -397,7 +397,7 @@ async fn reviewed_team_waits_for_the_signed_owner_to_link_the_exact_cma_agent() 
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "state":"active","id":WS,"name":"Studio","owner":{"type":"person","id":f.owner},
             "key_prefix":"ST","revision":1,"spend_unit":"credit","extensions":{"nyxid.ai/setup":key},
-            "limits":{"period_seconds":86400,"max_runs_per_period":30}}))).with_priority(1).mount_as_scoped(&t._ws).await;
+            "limits":{"period_seconds":86400,"max_runs_per_period":200}}))).with_priority(1).mount_as_scoped(&t._ws).await;
     let _member=Mock::given(path("/v1/me"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"subject":f.owner,"person_present":true,
             "memberships":[{"workspace_id":WS,"member_id":"mem_00000000000000000000000000","role":"owner"}]})))
