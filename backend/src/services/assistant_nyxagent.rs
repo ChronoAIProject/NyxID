@@ -2355,6 +2355,16 @@ pub(crate) async fn get_authorized(
     AssistantConversation,
     Option<std::sync::Arc<super::org_agent_service::RequestAccess>>,
 )> {
+    let row = load_owned_thread(db, user_id, id).await?;
+    let access = authorize_loaded_thread(db, &row).await?;
+    Ok((row, access))
+}
+
+async fn load_owned_thread(
+    db: &Database,
+    user_id: &str,
+    id: &str,
+) -> AppResult<AssistantConversation> {
     let collection = db.collection::<AssistantConversation>(CONVERSATIONS);
     let query = collection.find_one(owner_filter(user_id, id)?);
     #[cfg(test)]
@@ -2363,15 +2373,72 @@ pub(crate) async fn get_authorized(
     } else {
         query
     };
-    let row = query.await?.ok_or_else(not_found)?;
-    if super::guild::execution_thread(&row) {
-        Box::pin(super::guild::worker::check_turn(db, &row))
+    query.await?.ok_or_else(not_found)
+}
+
+async fn authorize_loaded_thread(
+    db: &Database,
+    row: &AssistantConversation,
+) -> AppResult<Option<std::sync::Arc<super::org_agent_service::RequestAccess>>> {
+    if super::guild::execution_thread(row) {
+        Box::pin(super::guild::worker::check_turn(db, row))
             .await
             .map_err(|_| not_found())?;
-        return Ok((row, None));
+        return Ok(None);
     }
-    let access = authorize_thread_read(db, &row).await?;
-    Ok((row, access))
+    authorize_thread_read(db, row).await
+}
+
+/// Resolve the thread and agent together so a personal worker needs just
+/// one live authority check, after the last asynchronous read.
+pub(super) async fn thread_and_agent_for_key(
+    db: &Database,
+    user_id: &str,
+    id: &str,
+) -> AppResult<(
+    AssistantConversation,
+    crate::models::assistant_agent::AssistantAgent,
+)> {
+    use crate::models::assistant_agent::{AssistantAgent, COLLECTION_NAME as AGENTS};
+
+    let row = load_owned_thread(db, user_id, id).await?;
+    if row.automation_thread
+        && row.channel.is_none()
+        && row.group_id.is_none()
+        && !row.guest_turn
+        && let Some(agent_id) = row.agent_id.as_deref()
+        && row.owns_agent(agent_id)
+        && row
+            .active_turn
+            .as_ref()
+            .and_then(|t| t.guild.as_ref())
+            .is_some_and(|m| {
+                m.owner_kind.is_person() && Some(&m.run_id) == row.guild_run_id.as_ref()
+            })
+    {
+        // Before authorization only read an existing agent of this owner.
+        // Never provision a legacy bot or resolve delegated access here.
+        Uuid::parse_str(agent_id).map_err(|_| not_found())?;
+        let agent = db
+            .collection::<AssistantAgent>(AGENTS)
+            .find_one(doc! {"_id":agent_id, "user_id":user_id})
+            .await?
+            .ok_or_else(not_found)?;
+        Box::pin(super::guild::worker::check_turn(db, &row))
+            .await
+            .map_err(|error| match error {
+                AppError::DatabaseError(_) => error,
+                _ => not_found(),
+            })?;
+        return Ok((row, agent));
+    }
+
+    authorize_loaded_thread(db, &row).await?;
+    let agent = super::assistant_team_service::agent_for_conversation(db, &row).await?;
+    if super::guild::requires_authority(&row) {
+        Box::pin(super::guild::worker::check_turn(db, &row)).await?;
+    }
+    Ok((row, agent))
 }
 
 pub(crate) async fn authorize_thread_read(

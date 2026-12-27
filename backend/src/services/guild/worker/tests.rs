@@ -1223,6 +1223,88 @@ async fn revoked_move_preceding_claim_binding_blocks_the_turn() {
 }
 
 #[tokio::test]
+async fn personal_worker_key_checks_the_live_run_once_after_reading_the_agent() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, _, server) = guild::sync::tests::fixture().await;
+                let (held, session) = ready(&state).await;
+                let (run, thread) = start(&state, &Driver::default(), &held, &session).await;
+                let reads = Arc::new(Mutex::new(Vec::new()));
+                let observed = reads.clone();
+                let mut options = mongodb::options::ClientOptions::parse(
+                    crate::test_utils::selected_test_database_uri(),
+                )
+                .await
+                .unwrap();
+                options.app_name = Some(state.db.name().to_owned());
+                options.command_event_handler = Some(EventHandler::callback(move |event| {
+                    if let CommandEvent::Started(command) = event
+                        && let Ok(collection) = command.command.get_str("find")
+                    {
+                        if collection == COLLECTION_NAME {
+                            observed.lock().unwrap().push("run");
+                        } else if collection == crate::models::assistant_agent::COLLECTION_NAME
+                            && !command.command.contains_key("projection")
+                        {
+                            observed.lock().unwrap().push("agent");
+                        }
+                    }
+                }));
+                let client = mongodb::Client::with_options(options).unwrap();
+                let db = client.database(state.db.name());
+                let load = || {
+                    acks::bound_thread_for_key(
+                        &db,
+                        &owner,
+                        &thread.credential_api_key_id,
+                        thread.credential_version_floor(),
+                        None,
+                    )
+                };
+                let (bound, agent) = Box::pin(load()).await.unwrap().unwrap();
+                assert_eq!(bound.id, thread.id);
+                assert_eq!(agent.id, run.agent_id);
+                assert_eq!(*reads.lock().unwrap(), ["agent", "run"]);
+
+                // Mismatched markers must take the ordinary authorization path
+                // and fail before the full agent read, even with a live run.
+                let threads = db.collection::<Document>(assistant_conversation::COLLECTION_NAME);
+                let set_marker = |id: &str| {
+                    threads.update_one(
+                        doc! {"_id": &thread.id},
+                        doc! {"$set":{"active_turn.guild.run_id":id}},
+                    )
+                };
+                reads.lock().unwrap().clear();
+                assert_eq!(
+                    set_marker(&Uuid::new_v4().to_string())
+                        .await
+                        .unwrap()
+                        .modified_count,
+                    1
+                );
+                assert!(matches!(Box::pin(load()).await, Err(AppError::NotFound(_))));
+                assert!(reads.lock().unwrap().is_empty());
+                assert_eq!(set_marker(&run.id).await.unwrap().modified_count, 1);
+
+                jobs(&db)
+                    .update_one(store::local(&run), doc! {"$set":{"revoked": true}})
+                    .await
+                    .unwrap();
+                assert!(matches!(Box::pin(load()).await, Err(AppError::NotFound(_))));
+                assert_eq!(*reads.lock().unwrap(), ["agent", "run"]);
+                server.abort();
+                state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
 async fn remote_deadline_and_non_active_heartbeat_stop_a_live_turn() {
     registration::TEST_READY
         .scope((), async {
