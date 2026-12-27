@@ -134,7 +134,7 @@ impl Builder {
         self
     }
 
-    /// Names your product to NyxID, as in `user-agent: my-app/1.0 nyxid-client/0.3.0`. Whoever runs
+    /// Names your product to NyxID, as in `user-agent: my-app/1.0 nyxid-client/0.3.1`. Whoever runs
     /// NyxID then sees in its logs who asks. Give no more than a name and a version, and nothing about a
     /// person or a computer.
     pub fn product(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {

@@ -33,7 +33,7 @@ Make one `NyxId` when the server starts and share it. [`check_client`](#what-nyx
 secret before the first person comes. After any other error of it, start anyway, because an outage ends by
 itself.
 
-NyxID sees `my-app/1.0 nyxid-client/0.3.0` as the user agent, so whoever runs it knows which product asks.
+NyxID sees `my-app/1.0 nyxid-client/0.3.1` as the user agent, so whoever runs it knows which product asks.
 Give a name and a version there and nothing else, above all nothing about a person or a computer.
 
 One feature chooses the library that checks signatures: `aws-lc-rs`, the default, or `rust-crypto`.
@@ -182,6 +182,10 @@ let nyxid = NyxId::builder("https://old-api.example.com")
   [What an error means](#what-an-error-means) has the list.
 - **Save new tokens before you check them.** The old refresh token is used up by then.
   [Sign-ins and new tokens](#sign-ins-and-new-tokens) has the order.
+- **Know what a token is good for.** NyxID can sign a token that is good for certain things only and names
+  them in `authorization_details`. `access_token` refuses it with `Refusal::Limited`. If your server
+  understands such tokens, set `Accepted::limited`, compare `AccessToken::details` with each request, and
+  refuse every entry and field that you do not know. `confirm` checks that NyxID still names the same ones.
 - **Use an identity token once.** `identity` returns an `Assertion`. Choose `once` with a store that all
   replicas share. `InMemory` is for a server with one replica. For a request that only reads, choose
   `repeatable`: NyxID sends the same token again when it repeats such a request through another node.

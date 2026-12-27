@@ -4,7 +4,7 @@
 
 [package]
 name = "nyxid-client"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 # Lower than NyxID's own, because every product that connects to NyxID builds it.
 rust-version = "1.93"

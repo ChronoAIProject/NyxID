@@ -135,6 +135,20 @@ async fn an_access_token_counts_only_for_accepted_clients() {
         (json!({ "sa": "yes" }), Some(Refusal::Malformed)),
         (json!({ "name": 7 }), None),
         (json!({ "aud": "app" }), Some(Refusal::Audience)),
+        (
+            json!({ "authorization_details": [{ "type": "one_answer" }] }),
+            Some(Refusal::Limited),
+        ),
+        (
+            json!({ "authorization_details": "one_answer" }),
+            Some(Refusal::Malformed),
+        ),
+        (
+            json!({ "authorization_details": ["one_answer"] }),
+            Some(Refusal::Malformed),
+        ),
+        (json!({ "authorization_details": [] }), None),
+        (json!({ "authorization_details": null }), None),
     ];
     for (changes, expected) in cases {
         let token = Key::first().sign(&changed("/access/person", &changes));
@@ -165,6 +179,56 @@ async fn an_access_token_counts_only_for_accepted_clients() {
             .await
             .is_err()
     );
+}
+
+/// A token that is good for one thing reaches only a server that reads for what, and only if NyxID names
+/// the same thing now.
+#[tokio::test]
+async fn a_limited_token_never_looks_like_an_ordinary_one() {
+    let stand_in = StandIn::start().await;
+    let nyxid = stand_in.nyxid();
+    let limits = json!([{ "type": "one_answer", "answer": 7 }]);
+    let read = async |changes: Value, limited: bool| {
+        let mut accepted = Accepted::clients(["app"]);
+        accepted.limited = limited;
+        let token = Key::first().sign(&changed("/access/person", &changes));
+        nyxid.access_token(&accepted, &token).await
+    };
+    let signed = json!({ "authorization_details": limits });
+    let good = read(signed.clone(), true).await.unwrap();
+    assert_eq!(json!(good.details), limits);
+    assert_eq!(
+        read(signed, false).await.unwrap_err(),
+        Refusal::Limited.into()
+    );
+    let ordinary = read(json!({}), true).await.unwrap();
+    assert!(ordinary.details.is_empty());
+    // Another client's token is refused for that reason, whatever it is good for.
+    let other = json!({ "client_id": "another-app", "authorization_details": limits });
+    assert_eq!(read(other, true).await.unwrap_err(), Refusal::Client.into());
+
+    let confirm = async |token, said: Value| {
+        let said = json!({ "authorization_details": said });
+        let said = changed("/introspection/access_token", &said);
+        stand_in.answer("/oauth/introspect", 200, said);
+        nyxid.confirm(&client(), token).await.map(|_| ())
+    };
+    let limited = Err(Refusal::Limited.into());
+    assert_eq!(confirm(&good, limits.clone()).await, Ok(()));
+    assert_eq!(confirm(&good, Value::Null).await, limited);
+    assert_eq!(confirm(&good, json!([])).await, limited);
+    let more =
+        json!([{ "type": "one_answer", "answer": 7 }, { "type": "one_answer", "answer": 8 }]);
+    assert_eq!(confirm(&good, more).await, limited);
+    let another = json!([{ "type": "one_answer", "answer": 8 }]);
+    assert_eq!(confirm(&good, another).await, limited);
+    assert_eq!(
+        confirm(&good, json!("one_answer")).await,
+        Err(Refusal::Malformed.into())
+    );
+    assert_eq!(confirm(&ordinary, Value::Null).await, Ok(()));
+    assert_eq!(confirm(&ordinary, json!([])).await, Ok(()));
+    assert_eq!(confirm(&ordinary, limits.clone()).await, limited);
 }
 
 #[tokio::test]
