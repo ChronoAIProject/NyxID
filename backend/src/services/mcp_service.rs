@@ -5170,6 +5170,45 @@ pub(crate) fn is_generic_proxy_dispatch(
     service.is_generic_proxy && endpoint.endpoint_id == GENERIC_PROXY_ENDPOINT_ID
 }
 
+// MCP callers can skip inputSchema validation. Guard the fields whose
+// omission would let GitHub choose the default branch or merge a new head.
+fn validate_github_write(endpoint: &McpToolEndpoint, body: &serde_json::Value) -> AppResult<()> {
+    use super::catalog_spec_registry::{GITHUB_CONTENTS, GITHUB_MERGE};
+    let (field, message) = match (endpoint.method.as_str(), endpoint.path.as_str()) {
+        ("PUT", GITHUB_CONTENTS) => (
+            "branch",
+            "Specify a non-empty branch name for the GitHub file commit.",
+        ),
+        ("PUT", GITHUB_MERGE) => (
+            "sha",
+            "Specify the checked head sha for the GitHub pull request merge.",
+        ),
+        _ => return Ok(()),
+    };
+    let Some(schema) = endpoint.request_body_schema.as_ref() else {
+        return Ok(());
+    };
+    if !schema["required"]
+        .as_array()
+        .is_some_and(|fields| fields.iter().any(|f| f == field))
+    {
+        return Ok(());
+    }
+    if body[field].as_str().is_none_or(|s| s.trim().is_empty()) {
+        return Err(AppError::BadRequest(message.into()));
+    }
+    if endpoint.path == GITHUB_MERGE
+        && schema["properties"]["merge_method"]["enum"]
+            .as_array()
+            .is_some_and(|methods| !methods.contains(&body["merge_method"]))
+    {
+        return Err(AppError::BadRequest(
+            "Specify a supported merge_method for the GitHub pull request merge.".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn build_request_body(
     endpoint: &McpToolEndpoint,
     body_fields: serde_json::Map<String, serde_json::Value>,
@@ -5192,23 +5231,7 @@ fn build_request_body(
             } else {
                 serde_json::Value::Object(body_fields)
             };
-            // A caller can skip inputSchema validation. GitHub would commit to
-            // the default branch if a partial body omitted this required field.
-            if endpoint.method == "PUT"
-                && endpoint.path == super::catalog_spec_registry::GITHUB_CONTENTS
-                && endpoint.request_body_schema.as_ref().is_some_and(|schema| {
-                    schema["required"]
-                        .as_array()
-                        .is_some_and(|fields| fields.iter().any(|f| f == "branch"))
-                })
-                && body_value["branch"]
-                    .as_str()
-                    .is_none_or(|s| s.trim().is_empty())
-            {
-                return Err(AppError::BadRequest(
-                    "Specify a non-empty branch name for the GitHub file commit.".into(),
-                ));
-            }
+            validate_github_write(endpoint, &body_value)?;
             let bytes = serde_json::to_vec(&body_value).map_err(|e| {
                 AppError::BadRequest(format!("Failed to serialize request body as JSON: {e}"))
             })?;
@@ -12562,8 +12585,55 @@ mod tests {
         assert_eq!(metadata.risk, Some(EndpointRisk::Read));
     }
 
+    #[test]
+    fn github_operation_scopes_capture_owner_and_repo_on_every_repository_route() {
+        use crate::services::{catalog_spec_registry, proxy_authorization};
+        let spec = catalog_spec_registry::spec_for_key("github").unwrap();
+        let limits: nyxid_permissions::values::InputRules =
+            serde_json::from_value(serde_json::json!({
+                "path": {
+                    "owner": {"type":"exact","value":"octo"},
+                    "repo": {"type":"one_of","values":["example","site"]}
+                }
+            }))
+            .unwrap();
+        for op in openapi_parser::parse_hosted_openapi_spec_value(&spec).unwrap() {
+            if !op.path.starts_with("/repos/") {
+                continue;
+            }
+            let rule = proxy_authorization::rule_from_endpoint(
+                &op.method,
+                &op.path,
+                op.parameters.as_ref(),
+            )
+            .unwrap();
+            let mut template = op.path.clone();
+            for param in op.parameters.as_ref().unwrap().as_array().unwrap() {
+                let name = param["name"].as_str().unwrap();
+                if param["in"] == "path" && !matches!(name, "owner" | "repo") {
+                    template = template.replace(&format!("{{{name}}}"), "7");
+                }
+            }
+            for (owner, repo, allowed) in [
+                ("octo", "site", true),
+                ("other", "site", false),
+                ("octo", "other", false),
+            ] {
+                let path = template.replace("{owner}", owner).replace("{repo}", repo);
+                let canonical =
+                    proxy_authorization::CanonicalPath::from_rest_decoded(&path).unwrap();
+                let args = proxy_authorization::match_path_arguments(&rule, &canonical).unwrap();
+                assert_eq!(
+                    limits.check(&args, None, &[], None).is_ok(),
+                    allowed,
+                    "{path}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn github_branch_and_file_operations_follow_owner_and_guest_modes() {
+    async fn github_operations_follow_owner_and_guest_modes() {
         use crate::models::{
             assistant_agent::GuestAccess::{All, Read, Use},
             assistant_settings::AccessMode::{AskEveryTime, Autopilot, Nyxmode},
@@ -12587,6 +12657,36 @@ mod tests {
                 ("create_ref", false, false, Some(false)),
                 ("create_or_update_file", false, true, Some(true)),
                 ("create_pull_request", false, false, None),
+                ("list_issue_comments", true, false, Some(false)),
+                ("list_labels", true, false, Some(false)),
+                ("list_milestones", true, false, Some(false)),
+                ("list_pull_request_files", true, false, Some(false)),
+                ("list_pull_request_reviews", true, false, Some(false)),
+                (
+                    "list_pull_request_review_comments",
+                    true,
+                    false,
+                    Some(false),
+                ),
+                ("get_combined_status", true, false, Some(false)),
+                ("list_check_runs_for_ref", true, false, Some(false)),
+                ("list_workflow_runs", true, false, Some(false)),
+                ("get_workflow_run", true, false, Some(false)),
+                ("list_workflow_run_jobs", true, false, Some(false)),
+                ("get_commit", true, false, Some(false)),
+                ("compare_commits", true, false, Some(false)),
+                ("list_releases", true, false, Some(false)),
+                ("update_issue", false, false, Some(true)),
+                ("update_pull_request", false, false, Some(true)),
+                ("create_pull_request_review", false, false, Some(true)),
+                ("reply_to_review_comment", false, false, Some(false)),
+                ("request_reviewers", false, false, Some(true)),
+                ("add_labels", false, false, Some(true)),
+                ("add_assignees", false, false, Some(true)),
+                ("update_pull_request_branch", false, false, Some(true)),
+                ("rerun_failed_jobs", false, false, Some(true)),
+                ("merge_pull_request", false, true, Some(true)),
+                ("delete_ref", false, true, Some(true)),
             ] {
                 let endpoint = parsed
                     .endpoints
@@ -12594,6 +12694,9 @@ mod tests {
                     .find(|e| e.name == name)
                     .expect(name);
                 let operation = &spec["paths"][&endpoint.path][endpoint.method.to_lowercase()];
+                assert_eq!(operation["x-aevatar-tool"]["name"], name);
+                assert_eq!(operation["x-aevatar-tool"]["readOnly"], read);
+                assert_eq!(operation["x-aevatar-tool"]["destructive"], destructive);
                 assert_eq!(operation["x-aevatar-tool"]["requiresApproval"], !read);
                 let metadata = parsed.durable_metadata[&endpoint.endpoint_id];
                 assert_eq!(metadata.changes_existing, changes_existing);
@@ -12615,7 +12718,7 @@ mod tests {
                 );
                 assert_eq!(
                     [Read, Use, All].map(|level| guest_level_allows(level, effects)),
-                    [read, !destructive, true],
+                    [read, !destructive && changes_existing != Some(true), true],
                     "{slug} {name}"
                 );
             }

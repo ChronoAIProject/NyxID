@@ -248,6 +248,92 @@ Audits contain holder/service/endpoint IDs, revisions and counts only
 (`assistant_agent_operations_changed`, `api_key_operations_changed`). No request
 bodies, tool arguments, input-limit values, secrets or credential material.
 
+## GitHub Agent Key
+
+Give an ordinary Agent Key the `proxy` scope and allow only the selected
+GitHub OAuth or PAT connection. As the owner, read
+`GET /api/v1/api-keys/{key_id}/operations`. Find that connection's
+`service_id` and `revision`. Match the [GitHub operations](API_DISCOVERY.md#hosted-catalog-overlay-specs)
+to the connection's `operations[]` by method and path.
+
+| Placeholder for the returned endpoint ID | Operation | Method and path under `/repos/{owner}/{repo}` |
+| --- | --- | --- |
+| `<pr>` | `get_pull_request` | `GET /pulls/{pull_number}` |
+| `<checks>` | `list_check_runs_for_ref` | `GET /commits/{ref}/check-runs` |
+| `<merge>` | `merge_pull_request` | `PUT /pulls/{pull_number}/merge` |
+
+**Without merging**, save this selection with
+`PUT /api/v1/api-keys/{key_id}/operations/{service_id}`. Replace the ID
+placeholders in both places and use the current revision. The key can read
+PRs and check runs only in `octo/example` and `octo/site`. Repeat both path
+limits on every selected ID. Independent owner and repo lists allow every
+combination of those values.
+
+```json
+{
+  "expected_revision": 0,
+  "all_operations": false,
+  "endpoint_ids": ["<pr>", "<checks>"],
+  "inputs": {
+    "<pr>": {
+      "path": {
+        "owner": {"type": "exact", "value": "octo"},
+        "repo": {"type": "one_of", "values": ["example", "site"]}
+      }
+    },
+    "<checks>": {
+      "path": {
+        "owner": {"type": "exact", "value": "octo"},
+        "repo": {"type": "one_of", "values": ["example", "site"]}
+      }
+    }
+  }
+}
+```
+
+**With merging**, read the revision again, retain both read IDs and their
+limits, add `<merge>` to `endpoint_ids` and add this entry to `inputs`.
+Replace `<checked-head-sha>` with the exact reviewed `head.sha`. This grant
+allows only a squash merge of PR 7 in `octo/example` at that head. Path
+limits use strings even for a numeric PR number.
+
+```json
+{
+  "<merge>": {
+    "path": {
+      "owner": {"type": "exact", "value": "octo"},
+      "repo": {"type": "exact", "value": "example"},
+      "pull_number": {"type": "exact", "value": "7"}
+    },
+    "body": {
+      "type": "object",
+      "required": ["sha", "merge_method"],
+      "properties": {
+        "sha": {"type": "exact", "value": "<checked-head-sha>"},
+        "merge_method": {"type": "exact", "value": "squash"}
+      }
+    }
+  }
+}
+```
+
+The same key works at `POST /mcp` and `/api/v1/proxy/s/{slug}/…`. Use the
+connected instance's slug on the proxy. For example, a connection named
+`personal` exposes `personal__list_check_runs_for_ref` on MCP and
+`GET /api/v1/proxy/s/personal/repos/octo/site/commits/heads/feature/x/check-runs`
+on the proxy. The UUID proxy route takes the catalog ID. To select the
+connection explicitly there, pass `?_nyxid_via={service_id}`.
+The proxy checks the concrete method, path and saved inputs. It does not
+apply MCP's required merge fields by itself. The closed body above enforces
+both fields on both routes and rejects a different head. GitHub still checks
+the current head and the connected account's rights. An administrator's
+account may merge past the repository's rules.
+
+When choosing other read operations, check their path templates. For
+example, the multi-segment `ref` on `get_commit` also matches a concrete
+`/commits/{sha}/status` or `/commits/{sha}/check-runs` path on the proxy.
+For access to a single commit, add an exact `ref` limit for that SHA.
+
 ## Receipt-Bot recipe
 
 This example restricts the managed Lark Base receipt-write workflow using the

@@ -30,13 +30,32 @@ use crate::services::service_endpoint_service::{
 use crate::services::{catalog_spec_registry, openapi_parser};
 
 pub(crate) const GITHUB_FILE_WRITE: &str = "catalog:github-file-write-v1";
+pub(crate) const GITHUB_PR_WRITE: &str = "catalog:github-pr-write-v1";
+
+// Old readers have the stored risk and HTTP method but look up destructive
+// and changes-existing marks in their own compiled overlay. They also lack
+// the required branch and checked-head guards for the two PUTs.
+fn github_capability(slug: &str, op: &EndpointInput) -> Option<&'static str> {
+    match (op.method.as_str(), op.path.as_str()) {
+        ("PUT", catalog_spec_registry::GITHUB_CONTENTS) => Some(GITHUB_FILE_WRITE),
+        ("PUT", catalog_spec_registry::GITHUB_MERGE) => Some(GITHUB_PR_WRITE),
+        ("POST", _) => {
+            let marks =
+                catalog_spec_registry::operation_marks(slug, &op.method, &op.path, &op.name);
+            (marks.changes_existing == Some(true)).then_some(GITHUB_PR_WRITE)
+        }
+        _ => None,
+    }
+}
+
+type DeferredCatalogs = std::collections::BTreeMap<&'static str, Vec<&'static str>>;
 
 /// Materialize `ServiceEndpoint` rows for every seeded catalog service
 /// that has a hosted overlay spec. Idempotent; called at startup after
 /// `seed_default_services`.
 pub async fn sync_seeded_service_endpoints(db: &mongodb::Database) -> AppResult<()> {
-    let pending = sync_seeded_slugs(db, catalog_spec_registry::hydrated_slugs(), false).await?;
-    if !pending.is_empty() {
+    let deferred = sync_seeded_slugs(db, catalog_spec_registry::hydrated_slugs(), None).await?;
+    for (capability, pending) in deferred {
         // Startup sync precedes the first fleet heartbeat. Retry only the
         // deferred catalogs once the old readers have drained.
         let db = db.clone();
@@ -48,15 +67,16 @@ pub async fn sync_seeded_service_endpoints(db: &mongodb::Database) -> AppResult<
                     let Some(_work) = super::shutdown::process().background() else {
                         return;
                     };
-                    if super::security_readiness_service::require_serving(&db, GITHUB_FILE_WRITE)
+                    if super::security_readiness_service::require_serving(&db, capability)
                         .await
                         .is_err()
                     {
                         continue;
                     }
-                    match sync_seeded_slugs(&db, pending.iter().copied(), true).await {
+                    match sync_seeded_slugs(&db, pending.iter().copied(), Some(capability)).await {
                         Ok(_) => return,
                         Err(error) => tracing::warn!(
+                            capability,
                             code = error.error_code(),
                             "Deferred GitHub catalog sync failed"
                         ),
@@ -71,9 +91,9 @@ pub async fn sync_seeded_service_endpoints(db: &mongodb::Database) -> AppResult<
 async fn sync_seeded_slugs(
     db: &mongodb::Database,
     slugs: impl Iterator<Item = &'static str>,
-    deferred_only: bool,
-) -> AppResult<Vec<&'static str>> {
-    let mut pending = Vec::new();
+    retry: Option<&'static str>,
+) -> AppResult<DeferredCatalogs> {
+    let mut pending = DeferredCatalogs::new();
     let service_col = db.collection::<DownstreamService>(DOWNSTREAM_SERVICES);
 
     for slug in slugs {
@@ -113,20 +133,18 @@ async fn sync_seeded_slugs(
             }
         };
 
-        // Old binaries treat the PUT as an ordinary change and forward a
-        // missing branch. The destructive mark comes from the compiled overlay.
-        let file_write = |op: &EndpointInput| {
-            op.method == "PUT" && op.path == catalog_spec_registry::GITHUB_CONTENTS
-        };
-        if deferred_only {
-            inputs.retain(file_write);
-        } else if catalog_spec_registry::spec_key_for_slug(slug) == Some("github")
-            && super::security_readiness_service::require_serving(db, GITHUB_FILE_WRITE)
-                .await
-                .is_err()
-        {
-            inputs.retain(|op| !file_write(op));
-            pending.push(slug);
+        if let Some(capability) = retry {
+            inputs.retain(|op| github_capability(slug, op) == Some(capability));
+        } else if catalog_spec_registry::spec_key_for_slug(slug) == Some("github") {
+            for capability in [GITHUB_FILE_WRITE, GITHUB_PR_WRITE] {
+                if super::security_readiness_service::require_serving(db, capability)
+                    .await
+                    .is_err()
+                {
+                    inputs.retain(|op| github_capability(slug, op) != Some(capability));
+                    pending.entry(capability).or_default().push(slug);
+                }
+            }
         }
 
         #[cfg(test)]
@@ -146,7 +164,7 @@ async fn sync_seeded_slugs(
             require_audit_key(super::audit_service::audit_chain_hmac_key())?,
         )
         .await?;
-        if !deferred_only {
+        if retry.is_none() {
             super::credential_verification::seed_declaration(db, &service).await?;
         }
         tracing::debug!(
