@@ -200,6 +200,7 @@ pub(super) fn private_cors(
             "X-User-Email".parse().unwrap(),
             "X-User-Display-Name".parse().unwrap(),
             "X-API-Key".parse().unwrap(),
+            "Idempotency-Key".parse().unwrap(),
             "X-NyxID-Client".parse().unwrap(),
             "X-NyxID-Client-Version".parse().unwrap(),
             "X-NyxID-Chat-Capabilities".parse().unwrap(),

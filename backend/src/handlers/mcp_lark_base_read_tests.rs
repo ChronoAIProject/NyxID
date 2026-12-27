@@ -191,7 +191,7 @@ async fn provisioned_reader_fixture() -> BaseFixture {
         State(u.f.state.clone()),
         crate::test_utils::test_auth_user(&u.f.owner),
         crate::telemetry::TelemetryContext::default(),
-        Json(request),
+        crate::handlers::creation::Creation::unkeyed(request),
     )
     .await
     .unwrap();

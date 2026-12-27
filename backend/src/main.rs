@@ -3572,7 +3572,7 @@ mod tests {
                         .header("Access-Control-Request-Method", "PUT")
                         .header(
                             "Access-Control-Request-Headers",
-                            "content-type,x-nyxid-analytics,x-nyxid-analytics-account,dnt,x-nyxid-chat-capabilities",
+                            "content-type,x-nyxid-analytics,x-nyxid-analytics-account,dnt,x-nyxid-chat-capabilities,idempotency-key",
                         )
                         .body(axum::body::Body::empty())
                         .unwrap(),
@@ -3597,6 +3597,7 @@ mod tests {
                 assert!(allowed.contains("x-nyxid-analytics-account"));
                 assert!(allowed.contains("dnt"));
                 assert!(allowed.contains("x-nyxid-chat-capabilities"));
+                assert!(allowed.contains("idempotency-key"));
             } else {
                 assert!(
                     !response

@@ -11,6 +11,11 @@ fn document_size_and_build_time() {
         samples.push(start.elapsed());
         bytes = serde_json::to_vec(&document).unwrap();
     }
+    // An offline generator can capture the same document without credentials
+    // or a running server. Keep disk I/O out of the timings.
+    if let Some(output) = std::env::var_os("NYXID_API_OPENAPI_OUT") {
+        std::fs::write(output, &bytes).unwrap();
+    }
     samples.sort_unstable();
     eprintln!(
         "OpenAPI: {} bytes, median build and conversion {:?}",
@@ -464,4 +469,84 @@ fn channel_secrets_and_binary_delivery() {
             .get("enum")
             .is_none()
     );
+}
+
+#[test]
+fn creation_retry_contract_has_a_typed_conflict_and_optional_header() {
+    use crate::errors::CreationConflict;
+    let paths: BTreeSet<_> = DOCUMENT["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, item)| item["post"]["x-nyxid-idempotency"].is_object())
+        .map(|(path, _)| path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from([
+            "/api/v1/api-keys",
+            "/api/v1/keys",
+            "/api/v1/triggers",
+            "/api/v1/nodes/register-token"
+        ])
+    );
+    for path in ["/api/v1/channel-bots", "/api/v1/channel-relay/send"] {
+        let op = &DOCUMENT["paths"][path]["post"];
+        assert!(op["requestBody"].is_object());
+        assert!(!op["parameters"].as_array().is_some_and(|parameters| {
+            parameters.iter().any(|p| p["name"] == "Idempotency-Key")
+        }));
+    }
+    for path in [
+        "/api/v1/connect-links",
+        "/api/v1/api-keys/{key_id}/rotate",
+        "/api/v1/channel-bots",
+        "/api/v1/channel-bots/managed-onboarding/{platform}/start",
+        "/api/v1/channel-bots/managed-onboarding/{platform}/complete",
+        "/api/v1/nodes/{node_id}/rotate-token",
+        "/api/v1/triggers/{id}/rotate-secret",
+        "/api/v1/triggers/{id}/rotate-delivery-secret",
+    ] {
+        assert!(
+            DOCUMENT["paths"][path]["post"]["description"]
+                .as_str()
+                .is_some_and(|description| description.contains("Idempotency-Key")),
+            "missing retry guidance on {path}"
+        );
+    }
+    for path in paths {
+        let op = &DOCUMENT["paths"][path]["post"];
+        assert!(
+            op["description"]
+                .as_str()
+                .unwrap()
+                .contains("Idempotency-Key")
+        );
+        assert!(
+            op["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "Idempotency-Key"
+                    && p["in"] == "header"
+                    && p["required"] != true)
+        );
+        assert_eq!(op["responses"]["409"]["x-nyxid-errors"]["conflict"], 1004);
+        let retry = &op["x-nyxid-idempotency"];
+        assert_eq!(retry["windowSeconds"], 86400);
+        for reason in [
+            CreationConflict::Mismatch,
+            CreationConflict::Unsettled,
+            CreationConflict::Completed {
+                resource_id: "id".into(),
+                secret_unavailable: true,
+            },
+        ] {
+            let error = crate::errors::AppError::CreationConflict(reason).response_body();
+            assert!(matches_schema(
+                &retry["conflictDetails"],
+                &error.details.unwrap()
+            ));
+        }
+    }
 }

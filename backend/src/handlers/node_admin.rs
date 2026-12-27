@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult, PENDING_CREDENTIAL_NODE_OFFLINE_CODE};
+use crate::handlers::creation::Creation;
 use crate::models::downstream_service::{
     COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService,
 };
@@ -21,6 +22,7 @@ use crate::models::node_pending_credential::{
     FanOutNodeState, InjectionMethod, NodePendingCredential, RemoteCryptoState,
 };
 use crate::mw::auth::{AuthMethod, AuthUser};
+use crate::services::idempotency_service;
 use crate::services::node_pending_credential_service::{
     IntegrityVerificationAudit, PendingCredentialIntegrityVerificationRequest,
 };
@@ -40,7 +42,7 @@ use crate::telemetry::{
 
 // --- Request types ---
 
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Deserialize, utoipa::ToSchema, Serialize)]
 pub struct CreateRegistrationTokenRequest {
     pub name: String,
     pub owner_user_id: Option<String>,
@@ -1045,14 +1047,16 @@ fn log_fan_out_ciphertext_audit(
 #[utoipa::path(
     post, path = "/api/v1/nodes/register-token",
     operation_id = "node_create_registration_token",
+    description = "With Idempotency-Key a completed retry returns 409 with the registration token ID. The raw token cannot be recovered. Explicitly request a new token if needed.",
     request_body = CreateRegistrationTokenRequest,
+    params(("Idempotency-Key" = Option<String>, Header, description = "One unique key per creation. Retry the same request for 24 hours. See HTTP 409.")),
     responses((status = 200, body = CreateRegistrationTokenResponse)),
     tag = "Nodes"
 )]
 pub async fn create_registration_token(
     State(state): State<AppState>,
     auth_user: AuthUser,
-    Json(body): Json<CreateRegistrationTokenRequest>,
+    Creation(body, attempt): Creation<CreateRegistrationTokenRequest>,
 ) -> AppResult<Json<CreateRegistrationTokenResponse>> {
     ensure_registration_token_auth_allowed(&auth_user)?;
 
@@ -1072,6 +1076,14 @@ pub async fn create_registration_token(
         }
     }
 
+    let claim = Box::pin(idempotency_service::begin(
+        &state.db,
+        "nodes/register-token",
+        &auth_user,
+        owner_user_id,
+        attempt,
+    ))
+    .await?;
     let (token_id, raw_token, expires_at): (String, String, chrono::DateTime<chrono::Utc>) =
         node_service::create_registration_token_for_actor_with_audit(
             &state.db,
@@ -1086,6 +1098,9 @@ pub async fn create_registration_token(
         )
         .await?;
 
+    if let Some(claim) = claim {
+        claim.complete(&token_id, true).await;
+    }
     Ok(Json(CreateRegistrationTokenResponse {
         token_id,
         token: raw_token,
@@ -1286,6 +1301,7 @@ pub async fn delete_node(
 #[utoipa::path(
     post, path = "/api/v1/nodes/{node_id}/rotate-token",
     operation_id = "node_rotate_token",
+    description = "Idempotency-Key cannot replay the new node credentials. A second rotation replaces them again.",
     params(("node_id" = String, Path)),
     responses((status = 200, body = RotateTokenResponse)),
     tag = "Nodes"
@@ -4843,7 +4859,7 @@ mod tests {
         let Json(response) = create_registration_token(
             State(state),
             test_auth_user(&actor_id),
-            Json(CreateRegistrationTokenRequest {
+            crate::handlers::creation::Creation::unkeyed(CreateRegistrationTokenRequest {
                 name: "direct-node".to_string(),
                 owner_user_id: Some(actor_id.clone()),
             }),
@@ -5061,7 +5077,7 @@ mod tests {
         let Json(response) = create_registration_token(
             State(state),
             test_auth_user(&admin_id),
-            Json(CreateRegistrationTokenRequest {
+            crate::handlers::creation::Creation::unkeyed(CreateRegistrationTokenRequest {
                 name: "org-node".to_string(),
                 owner_user_id: Some(org_id.clone()),
             }),
@@ -5104,7 +5120,7 @@ mod tests {
         let err = create_registration_token(
             State(state),
             test_auth_user(&member_id),
-            Json(CreateRegistrationTokenRequest {
+            crate::handlers::creation::Creation::unkeyed(CreateRegistrationTokenRequest {
                 name: "org-node".to_string(),
                 owner_user_id: Some(org_id),
             }),
@@ -5148,7 +5164,7 @@ mod tests {
         let Json(response) = create_registration_token(
             State(state),
             test_auth_user(&admin_id),
-            Json(CreateRegistrationTokenRequest {
+            crate::handlers::creation::Creation::unkeyed(CreateRegistrationTokenRequest {
                 name: "org-node".to_string(),
                 owner_user_id: Some(org_id.clone()),
             }),

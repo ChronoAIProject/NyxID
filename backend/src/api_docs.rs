@@ -355,6 +355,7 @@ pub(crate) mod contract_tests;
             crate::services::options_service::OptionItem,
             crate::services::options_service::OptionsFreshness,
             crate::errors::ErrorResponse,
+            crate::errors::CreationConflict,
             crate::handlers::auth_agent_key::RequestBody,
             crate::handlers::auth_agent_key::RequestResponse,
             crate::handlers::auth_agent_key::CodeBody,

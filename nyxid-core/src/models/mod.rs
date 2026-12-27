@@ -2,6 +2,7 @@ pub mod agent_key_login_request;
 pub mod agent_operation_scope;
 pub mod agent_service_binding;
 pub mod anonymous_endpoint_usage;
+pub mod api_creation_receipt;
 pub mod api_key;
 pub mod api_key_credential;
 pub mod approval_grant;

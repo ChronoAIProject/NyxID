@@ -72,6 +72,7 @@ pub mod codex_connection;
 pub mod connect_links;
 pub mod connections;
 pub mod consent;
+pub(crate) mod creation;
 pub mod credential_accept;
 #[cfg(test)]
 pub(crate) mod credential_record_fixtures;

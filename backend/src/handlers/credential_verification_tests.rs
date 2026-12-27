@@ -560,7 +560,7 @@ async fn key_create_returns_committed_connection_when_provider_is_unavailable() 
         State(f.state.clone()),
         f.auth.clone(),
         TelemetryContext::default(),
-        Json(body),
+        crate::handlers::creation::Creation::unkeyed(body),
     )
     .await
     .unwrap()

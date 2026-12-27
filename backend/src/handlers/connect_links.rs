@@ -277,6 +277,7 @@ pub struct CompleteConnectLinkResponse {
 #[utoipa::path(
     post,
     path = "/api/v1/connect-links",
+    description = "Idempotency-Key applies only to custom links. A catalog link returns a random token in connect_url once. The server retains only its hash, so retrying a catalog request can create a second link.",
     request_body = HostedLinkRequest,
     params(("Idempotency-Key" = Option<String>, Header, description = "Reuse for retries of one custom connection request")),
     responses((status = 200, body = CreateConnectLinkResponse),

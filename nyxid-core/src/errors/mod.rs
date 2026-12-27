@@ -116,6 +116,21 @@ pub enum PoolAttemptTransportKind {
 
 // Retired error codes 11800 and 11801 are reserved; never reuse them.
 
+/// Safe metadata for an earlier create. Never includes the key or response.
+#[derive(Serialize, ToSchema)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum CreationConflict {
+    #[serde(rename = "idempotency_mismatch")]
+    Mismatch,
+    #[serde(rename = "idempotency_unsettled")]
+    Unsettled,
+    #[serde(rename = "idempotency_completed")]
+    Completed {
+        resource_id: String,
+        secret_unavailable: bool,
+    },
+}
+
 /// Application-level error variants.
 /// Each variant maps to a specific HTTP status code and error payload.
 #[derive(thiserror::Error)]
@@ -164,6 +179,9 @@ pub enum AppError {
 
     #[error("Conflict: {0}")]
     Conflict(String),
+
+    #[error("This Idempotency-Key already belongs to a creation attempt")]
+    CreationConflict(CreationConflict),
 
     #[error("Skillset selection changed; reload or manage attached skillsets")]
     SkillsetConflict(skill_read::SkillsetConflictReason),
@@ -1032,6 +1050,7 @@ impl AppError {
             Self::NotFound(_) | Self::MonitoringNotConfigured => StatusCode::NOT_FOUND,
             Self::Conflict(_)
             | Self::AssistantActionRefusal(_)
+            | Self::CreationConflict(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
@@ -1306,6 +1325,7 @@ impl AppError {
             Self::NotFound(_) => 1003,
             Self::Conflict(_)
             | Self::AssistantActionRefusal(_)
+            | Self::CreationConflict(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
@@ -1627,6 +1647,7 @@ impl AppError {
             Self::NotFound(_) => "not_found",
             Self::Conflict(_)
             | Self::AssistantActionRefusal(_)
+            | Self::CreationConflict(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)
@@ -1976,6 +1997,7 @@ impl AppError {
             )),
             AppError::CmaSandboxSlotOccupied { details, .. } => Some(details.as_ref().clone()),
             AppError::SkillPublication(failure) => Some(serde_json::json!(failure)),
+            AppError::CreationConflict(details) => Some(serde_json::json!(details)),
             AppError::SkillsetConflict(reason) => Some(serde_json::json!({"reason": reason})),
             AppError::MemoryWrite(reason) => {
                 Some(serde_json::json!({"reason": reason, "category": reason.category()}))

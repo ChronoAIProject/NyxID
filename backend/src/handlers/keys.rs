@@ -9,6 +9,7 @@ use utoipa::ToSchema;
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
+use crate::handlers::creation::Creation;
 use crate::models::downstream_service::{
     COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService,
 };
@@ -19,6 +20,7 @@ use crate::models::user_endpoint::{COLLECTION_NAME as USER_ENDPOINTS, UserEndpoi
 use crate::models::user_service::{COLLECTION_NAME as USER_SERVICES, UserService};
 use crate::models::ws_frame_injection::WsFrameInjection;
 use crate::mw::auth::{AuthMethod, AuthUser};
+use crate::services::idempotency_service;
 use crate::services::{
     catalog_service, cloud_credential_verify, credential_push_service, lark_permission,
     node_service, org_service, proxy_discovery_service, unified_key_service, user_api_key_service,
@@ -285,7 +287,7 @@ async fn resolve_key_read_owner(
     })
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Deserialize, ToSchema, Serialize)]
 pub struct CreateKeyRequest {
     #[serde(default)]
     pub use_platform_key: bool,
@@ -985,6 +987,8 @@ fn validate_optional_label_for_update(label: Option<&str>) -> AppResult<()> {
     post,
     path = "/api/v1/keys",
     request_body = CreateKeyRequest,
+    description = "With Idempotency-Key a completed retry returns 409 with the user service ID. Read the connection by ID to check verification and setup.",
+    params(("Idempotency-Key" = Option<String>, Header, description = "One unique key per creation. Retry the same request for 24 hours. See HTTP 409.")),
     responses(
         (status = 200, description = "Key created with auto-provisioned endpoint, credential, and service", body = KeyResponse),
         (status = 400, description = "Validation error", body = crate::errors::ErrorResponse),
@@ -998,9 +1002,9 @@ pub async fn create_key(
     State(state): State<AppState>,
     auth_user: AuthUser,
     tele: TelemetryContext,
-    Json(body): Json<CreateKeyRequest>,
+    request: Creation<CreateKeyRequest>,
 ) -> AppResult<Json<KeyResponse>> {
-    create_key_with_service_id(State(state), auth_user, tele, Json(body), None).await
+    create_key_with_service_id(State(state), auth_user, tele, request, None).await
 }
 
 /// Internal assistant-action create path with a receipt-reserved
@@ -1009,7 +1013,7 @@ pub(crate) async fn create_key_with_service_id(
     State(state): State<AppState>,
     auth_user: AuthUser,
     tele: TelemetryContext,
-    Json(body): Json<CreateKeyRequest>,
+    Creation(body, attempt): Creation<CreateKeyRequest>,
     reserved_service_id: Option<&str>,
 ) -> AppResult<Json<KeyResponse>> {
     let actor = auth_user.user_id.to_string();
@@ -1034,6 +1038,14 @@ pub(crate) async fn create_key_with_service_id(
         actor.clone()
     };
 
+    let claim = Box::pin(idempotency_service::begin(
+        &state.db,
+        "keys",
+        &auth_user,
+        &user_id_str,
+        attempt,
+    ))
+    .await?;
     let credential = body.credential.as_deref().unwrap_or("");
     if let Some(ref rules) = body.ws_frame_injections {
         crate::services::ws_frame_injector::validate_rules(rules)?;
@@ -1228,6 +1240,10 @@ pub(crate) async fn create_key_with_service_id(
             }
         }
     };
+
+    if let Some(claim) = claim {
+        claim.complete(&result.service.id, false).await;
+    }
 
     // Fire-and-forget: push credential to node if routed AND we have a credential to push
     let has_pushable_credential = result.api_key.as_ref().is_some_and(|api_key| {
@@ -4533,7 +4549,7 @@ mod tests {
             State(state),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .expect_err("POST /api/v1/keys should reject empty header auth_key_name");
@@ -4920,7 +4936,7 @@ mod tests {
             State(state),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .unwrap();
@@ -4956,7 +4972,7 @@ mod tests {
             State(state),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .unwrap();
@@ -4992,7 +5008,7 @@ mod tests {
             State(state),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .expect("custom key should derive slug from label");
@@ -5066,7 +5082,7 @@ mod tests {
             State(state.clone()),
             test_auth_user(&admin_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .expect("admin should create org key");
@@ -5151,7 +5167,7 @@ mod tests {
             State(state),
             test_auth_user(&member_id),
             TelemetryContext::default(),
-            Json(body2),
+            crate::handlers::creation::Creation::unkeyed(body2),
         )
         .await
         .expect_err("member should not create org key");
@@ -5183,7 +5199,7 @@ mod tests {
             State(state),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .expect_err("should reject mutually exclusive oauth fields");
@@ -5215,7 +5231,7 @@ mod tests {
             State(state),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .expect_err("should reject half-pair oauth credentials");
@@ -5247,7 +5263,7 @@ mod tests {
             State(state.clone()),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .unwrap();
@@ -5297,7 +5313,7 @@ mod tests {
             State(state.clone()),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .unwrap();
@@ -5342,7 +5358,7 @@ mod tests {
             State(state.clone()),
             test_auth_user(&owner_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .unwrap();
@@ -5386,7 +5402,7 @@ mod tests {
             State(state.clone()),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .unwrap();
@@ -5428,7 +5444,7 @@ mod tests {
             State(state.clone()),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .unwrap();
@@ -5532,7 +5548,7 @@ mod tests {
             State(state.clone()),
             test_auth_user(&owner_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .unwrap();
@@ -5573,7 +5589,7 @@ mod tests {
             State(state.clone()),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .unwrap();
@@ -5614,7 +5630,7 @@ mod tests {
             State(state.clone()),
             test_auth_user(&user_id),
             TelemetryContext::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
         )
         .await
         .unwrap();

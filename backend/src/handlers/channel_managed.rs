@@ -176,6 +176,7 @@ pub async fn bootstrap(
 #[utoipa::path(
     post, path = "/api/v1/channel-bots/managed-onboarding/{platform}/complete",
     operation_id = "channel_managed_complete",
+    description = "Uses the existing platform registration and reuse checks. Idempotency-Key cannot replay a lost webhook secret. Check the bot list after a lost response.",
     params(("platform" = String, Path)),
     request_body = CompleteRequest,
     responses((status = 201, body = CreateChannelBotResponse), (status = 200, description = "Accept text/event-stream for JSON events with stage, then result or an error envelope", content_type = "text/event-stream", body = String)),
@@ -259,6 +260,7 @@ impl std::fmt::Debug for StartResponse {
 #[utoipa::path(
     post, path = "/api/v1/channel-bots/managed-onboarding/{platform}/start",
     operation_id = "channel_managed_start",
+    description = "Starts a new authorization attempt. Idempotency-Key cannot recover a lost authorization URL or attempt nonce. Start another attempt explicitly.",
     params(("platform" = String, Path)),
     request_body = StartRequest,
     responses((status = 200, body = StartResponse)),
