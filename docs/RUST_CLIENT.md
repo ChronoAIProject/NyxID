@@ -163,6 +163,8 @@ let nyxid = NyxId::builder("https://old-api.example.com")
   other check stays as it is, and people and agents have the same ids under both names.
 - Only the address and the endpoints that you set decide where requests go. The library never opens a
   name from these lists.
+- Write each name exactly as it stands in the tokens, usually without a slash at the end. The library
+  drops such a slash from the address, but takes the names in these lists as they are.
 - Accept both names on every replica before you let an app of yours change to the new one.
 - `Assertion::once` works across replicas with different settings, because its ids take the name that
   the token has.
