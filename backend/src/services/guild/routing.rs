@@ -195,7 +195,7 @@ impl Effect {
             return Ok(());
         };
         let id = &row.identity;
-        super::requester::signal(db, tx, id, route).await?;
+        super::requester::signal(db, tx, id, route, self.ask.as_ref()).await?;
         let runs = db.collection::<bson::Document>(guild_run::COLLECTION_NAME);
         if self.invalidate_wait || route.assignee_changed {
             let mut filter = doc! {

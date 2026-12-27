@@ -26,6 +26,7 @@ pub struct Decision {
     pub(super) saved_result: bool,
     pub(super) supervisor_occurrence: Option<String>,
     pub(crate) source: Option<sources::ResultSource>,
+    pub(super) question_receipt: Option<String>,
     pub(super) machine_control: Option<(String, i64)>,
     pub(super) native_route: Option<native_responses::SupplementalRoute>,
     pub(super) require_side_message: bool,
@@ -43,6 +44,7 @@ impl Decision {
             saved_result: false,
             supervisor_occurrence: None,
             source: None,
+            question_receipt: None,
             machine_control: None,
             native_route: None,
             require_side_message: false,
@@ -292,6 +294,40 @@ pub(super) async fn send_local(
     text: &str,
     decision: &Decision,
 ) -> AppResult<()> {
+    if matches!(decision.purpose, Purpose::WorkspaceQuestion) {
+        // The Telegram adapter defaults to Markdown. An empty entity
+        // list selects literal text, but the relay cannot split structured
+        // metadata. Plan the plain text before adding it to each part.
+        use crate::services::{
+            channel_adapters::text::TextProtocol, channel_platform::OutboundReply,
+            channel_reply_plan,
+        };
+        let platform = &channel.platform;
+        if TextProtocol::resolve(platform).entities() {
+            let parts = channel_reply_plan::text_parts(
+                &OutboundReply {
+                    text: Some(text.to_owned()),
+                    metadata: None,
+                    attachments: vec![],
+                    reply_to_platform_message_id: None,
+                },
+                platform,
+            )?;
+            for part in parts {
+                direct_reply_with_metadata(
+                    state,
+                    channel,
+                    id,
+                    part.text.as_deref().unwrap_or_default(),
+                    None,
+                    Some(json!({"entities":[]})),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        return direct_reply_with_metadata(state, channel, id, text, None, None).await;
+    }
     let send = direct_reply(state, channel, id, text, None);
     if let Some(occurrence) = &decision.supervisor_occurrence {
         sources::SAVED_RELAY_KEY

@@ -79,6 +79,7 @@ pub(in crate::services::guild) struct Remote {
     pub ask_status: AtomicUsize,
     pub stopped: std::sync::atomic::AtomicBool,
     pub team_unavailable: std::sync::atomic::AtomicBool,
+    pub part_data: Mutex<std::collections::HashMap<String, Value>>,
     pub ask_data: Mutex<std::collections::HashMap<String, Value>>,
     pub claimed_at: Mutex<Option<tokio::time::Instant>>,
     pub(in crate::services::guild) created: Mutex<Vec<(String, Value)>>,
@@ -240,6 +241,10 @@ impl Remote {
             if self.team_throttled.swap(false, SeqCst) {
                 return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "35")]).into_response();
             }
+        }
+        if let Some(value) = self.part_data.lock().unwrap().get(&path) {
+            assert_eq!(req.headers()["acting-as"], runtime);
+            return Json(value.clone()).into_response();
         }
         if let Some(value) = self.ask_data.lock().unwrap().get(&path) {
             assert_eq!(req.headers()["acting-as"], id("agt"));
@@ -802,6 +807,7 @@ async fn acquire(state: &AppState) -> Run {
 
 #[derive(Default)]
 pub(in crate::services::guild) struct Driver {
+    pub(in crate::services::guild) questions: Mutex<Vec<(String, String, String)>>,
     pub(in crate::services::guild) reports: Mutex<Vec<String>>,
     pub(in crate::services::guild) guidance: Mutex<Vec<String>>,
     pub(in crate::services::guild) starts: AtomicUsize,
@@ -811,6 +817,20 @@ pub(in crate::services::guild) struct Driver {
 }
 #[async_trait::async_trait]
 impl Engine for Driver {
+    async fn question(
+        &self,
+        _state: &AppState,
+        _thread: &AssistantConversation,
+        origin: &assistant_conversation::ChannelOrigin,
+        text: &str,
+        receipt: &str,
+    ) {
+        self.questions.lock().unwrap().push((
+            origin.nyxbot_channel_id.clone(),
+            text.to_owned(),
+            receipt.to_owned(),
+        ));
+    }
     async fn deliver(
         &self,
         state: &AppState,

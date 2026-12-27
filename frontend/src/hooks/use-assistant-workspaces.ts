@@ -17,7 +17,7 @@ type View = "recurring" | "computer" | "leave" | "activity" | "usage" | "period_
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
-  Record<"proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
+  Record<"ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
 > };
 
 export function accountKey({ user, revision }: Session) {

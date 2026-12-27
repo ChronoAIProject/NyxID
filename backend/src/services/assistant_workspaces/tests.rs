@@ -977,6 +977,35 @@ fn request_change(action: Value, key: Uuid) -> operations::Change {
 }
 
 #[tokio::test]
+async fn workspace_question_link_reads_only_the_requested_ask_on_its_item() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/workspaces/{WS}/asks/{ASK}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":ASK,"work_item_id":ITEM,"from":{"type":"agent","id":AGENT},
+            "to":{"type":"member","id":MEMBER},"state":"open",
+            "body":{"kind":"question","text":"Proceed?","choices":[]}
+        })))
+        .mount(&server)
+        .await;
+    for item in [ITEM, "wrk_00000000000000000000000002"] {
+        let read = serde_json::from_value(
+            json!({"view":"questions","workspace":WS,"item":item,"ask":ASK}),
+        )
+        .unwrap();
+        let result = operations::read(&state, person, read).await;
+        if item == ITEM {
+            assert_eq!(result.unwrap()["items"][0]["body"]["text"], "Proceed?");
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn reads_a_routing_answer_naming_a_department() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;

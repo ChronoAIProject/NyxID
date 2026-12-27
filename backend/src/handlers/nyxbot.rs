@@ -7251,6 +7251,21 @@ async fn custom_replay(state: &AppState, event_key: &str, response_id: &str) -> 
     )
 }
 
+/// The requester already consumed the signed receipt and saved the
+/// transcript. Send only to its verified private route, never the current
+/// home preference or an unrelated active turn's source.
+pub(crate) async fn workspace_question(
+    state: &AppState,
+    row: &crate::models::assistant_conversation::AssistantConversation,
+    origin: &ChannelOrigin,
+    text: &str,
+    receipt: &str,
+) {
+    let mut decision = supplemental::Decision::new(supplemental::Purpose::WorkspaceQuestion);
+    decision.question_receipt = Some(receipt.to_owned());
+    let _ = deliver_from_source(state, row, origin, text, None, decision, None).await;
+}
+
 pub(crate) async fn deliver_machine_control_notice(
     state: &AppState,
     row: &crate::models::assistant_conversation::AssistantConversation,
@@ -7717,6 +7732,25 @@ async fn direct_reply(
     text: &str,
     reply_token: Option<&str>,
 ) -> AppResult<()> {
+    direct_reply_with_metadata(
+        state,
+        channel,
+        message_id,
+        text,
+        reply_token,
+        crate::services::channel_reply_plan::assistant_metadata(&channel.platform),
+    )
+    .await
+}
+
+async fn direct_reply_with_metadata(
+    state: &AppState,
+    channel: &NyxbotChannel,
+    message_id: &str,
+    text: &str,
+    reply_token: Option<&str>,
+    metadata: Option<Value>,
+) -> AppResult<()> {
     crate::services::platform_bot_authority::require_personal_routes(
         &state.db,
         &channel.channel_bot_id,
@@ -7745,9 +7779,7 @@ async fn direct_reply(
             message_id: message_id.to_owned(),
             reply: super::channel_relay::AsyncReplyBody {
                 text: Some(text.to_owned()),
-                metadata: crate::services::channel_reply_plan::assistant_metadata(
-                    &channel.platform,
-                ),
+                metadata,
                 attachments: Vec::new(),
             },
         }),

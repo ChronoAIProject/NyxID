@@ -57,6 +57,14 @@ pub(super) use usage::answer_usage;
 
 #[async_trait::async_trait]
 pub(crate) trait Engine: Send + Sync {
+    async fn question(
+        &self,
+        state: &AppState,
+        thread: &AssistantConversation,
+        origin: &assistant_conversation::ChannelOrigin,
+        text: &str,
+        receipt: &str,
+    );
     async fn deliver(
         &self,
         state: &AppState,

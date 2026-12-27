@@ -494,7 +494,14 @@ pub(super) async fn read(
             more = pos.state < OPEN.len();
             items
         };
-        let mut page = Box::pin(describe(&view, &items, detail, closed)).await?;
+        let mut page = Box::pin(describe(
+            &view,
+            &items,
+            detail,
+            closed,
+            &state.config.frontend_url,
+        ))
+        .await?;
         use crate::services::guild::capacity::{Surface, annotate};
         // A worker can submit its answer to everyone in the workspace.
         let viewer = c.guild.is_none().then_some(c.user_id.as_str());
@@ -549,11 +556,6 @@ fn fit(data: &mut Value) -> AppResult<()> {
         }
         data["details_incomplete"] = json!(true);
         data["partial"] = json!(true);
-        if keys.contains(&"asks")
-            && let Some(fields) = data.as_object_mut()
-        {
-            fields.remove("waiting_for_you");
-        }
         for group in ["agents", "items"] {
             if let Some(rows) = data.get_mut(group).and_then(Value::as_array_mut) {
                 for row in rows {
@@ -566,8 +568,16 @@ fn fit(data: &mut Value) -> AppResult<()> {
             }
         }
     }
-    if data.to_string().len() > BUDGET {
-        return Err(unavailable());
+    // Keep at least the most urgent action even when its work is on another page.
+    while data.to_string().len() > BUDGET {
+        let Some(entries) = data
+            .get_mut("waiting_for_you")
+            .and_then(Value::as_array_mut)
+            .filter(|p| p.len() > 1)
+        else {
+            return Err(unavailable());
+        };
+        entries.pop();
     }
     Ok(())
 }
@@ -627,6 +637,7 @@ async fn describe(
     items: &[WorkItem],
     detail: bool,
     closed: bool,
+    frontend: &str,
 ) -> AppResult<Value> {
     let inbox = matches!(view, View::Member(..)) && !detail && !closed;
     if items.is_empty() && !inbox {
@@ -683,18 +694,40 @@ async fn describe(
     let mut data = json!({"items":rows,"visibility":view.visibility()});
     if inbox {
         let mut pending = Vec::new();
-        for ask in &asks.items {
-            if ask.state != AskState::Open
-                || !matches!(&ask.to,Party::Member(id) if id.as_str()==view.member())
-            {
-                continue;
-            }
-            if pending.len() == 10 {
-                incomplete = true;
-                break;
-            }
+        // A full first page may contain only other people's questions.
+        let extra;
+        let candidates = if asks.next_cursor.is_some()
+            && let View::Member(m, _) = view
+        {
+            extra = m
+                .asks(&AskQuery {
+                    to_id: Some(view.member().to_owned()),
+                    ..query
+                })
+                .await
+                .map_err(|_| unavailable())?;
+            &extra.items
+        } else {
+            &asks.items
+        };
+        let mut mine: Vec<_> = candidates
+            .iter()
+            .filter(|ask| {
+                ask.state == AskState::Open
+                    && matches!(&ask.to,Party::Member(id) if id.as_str()==view.member())
+            })
+            .collect();
+        mine.sort_by_key(|ask| !matches!(ask.body, AskBody::Question { .. }));
+        incomplete |= mine.len() > 10;
+        for ask in mine.into_iter().take(10) {
             let mut entry = question(&team, Some(view.member()), ask, &mut incomplete);
             entry["item"] = json!(ask.work_item_id);
+            if let Some(item) = &ask.work_item_id
+                && matches!(ask.body, AskBody::Question { .. })
+            {
+                entry["answer_url"] =
+                    json!(render::answer_url(frontend, &view.info().id, item, &ask.id));
+            }
             pending.push(entry);
         }
         data["waiting_for_you"] = json!(pending);

@@ -196,6 +196,30 @@ async fn supplemental_native_side_messages_lark_keeps_local_relay() {
     .await;
 }
 
+#[tokio::test]
+async fn workspace_question_sends_literal_text_to_the_saved_private_telegram_chat() {
+    Box::pin(async {
+        let (f, platform, row) = Box::pin(notice_fixture()).await;
+        mock_platform(&platform, "confirmed").await;
+        let origin = &f.event.delivery.as_ref().unwrap().origin;
+        let text = format!("Workspace agent “Coder” asks about “Fix”. “**which** [branch](https://example.org)? {}”\nNyxBot can’t answer for you. Answer here: https://app.test/assistant/workspaces", "示例".repeat(2200));
+        workspace_question(&f.state, &row, origin, &text, "receipt").await;
+        let calls = platform.received_requests().await.unwrap();
+        assert!(calls.len() >= 2);
+        let mut delivered = String::new();
+        for call in calls {
+            let message: Value = serde_json::from_slice(&call.body).unwrap();
+            assert_eq!(message["entities"],json!([]));
+            assert!(message["parse_mode"].is_null());
+            delivered.push_str(message["text"].as_str().unwrap());
+        }
+        assert_eq!(delivered, text);
+        assert!(f.gateway.received_requests().await.unwrap().is_empty());
+        f.state.db.drop().await.unwrap();
+    })
+    .await;
+}
+
 async fn notice(f: &Fixture, row: &AssistantConversation) {
     assert!(
         crate::handlers::assistant_nyxagent::send_checking_notice(

@@ -107,6 +107,18 @@ describe("workspace event notices", () => {
     expect(describeEventNotice(message)).toMatchObject({ kind: "message", tone: "neutral", detail: message });
   });
 
+  it.each([
+    ["en", "This is part of “Goal”.", "NyxBot can’t answer for you."],
+    ["zh-CN", "这是“Goal”的一部分。", "NyxBot 无法代你回答。"],
+    ["zh-TW", "這是「Goal」的一部分。", "NyxBot 無法代你回答。"],
+  ])("keeps the linked part and goal literal in %s", async (language, goal, help) => {
+    await appI18n.changeLanguage(language);
+    const path = "/assistant/workspaces?workspace=wsp_00000000000000000000000001&item=wrk_00000000000000000000000001&ask=ask_00000000000000000000000001";
+    const question = "Workspace agent “Coder” asks about “Part”. “Where?”";
+    const notice = describeEventNotice(question + " This is part of “Goal”.\nNyxBot can’t answer for you. Answer here: https://app.test" + path);
+    expect(notice).toMatchObject({ tone: "warning", answerHref: path, detail: question + " " + goal + "\n" + help });
+  });
+
   it("keeps a batch of questions together and falls back to plain text for an unknown sentence", () => {
     const detail = "A workspace member asks about “A”. “Ready?”\nThe assigned department asks about “A”. “When?”";
     expect(describeEventNotice(detail)).toMatchObject({ kind: "request", tone: "warning", detail });

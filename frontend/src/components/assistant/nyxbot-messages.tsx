@@ -156,7 +156,8 @@ export function NyxBotEventNotice({ message }: { readonly message: ChatMessage }
       className={cn(ACCORDION_MAX_W, BANNER_FRAME, BANNER_NEUTRAL, "divide-y divide-hairline")}
     >
       {notices.map((notice, index) => (
-        <EventRow key={index} notice={notice} />
+        <EventRow key={index} notice={notice} action={notice.answerHref &&
+          <a className="type-action-link text-violet-deep" href={notice.answerHref}>{translateUi("Answer")}</a>} />
       ))}
       {message.images?.length ? (
         <div className="flex flex-wrap gap-2 p-3">

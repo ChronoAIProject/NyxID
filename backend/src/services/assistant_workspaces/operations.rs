@@ -165,6 +165,7 @@ enum View {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
+    ask: Option<AskId>,
     proposal: Option<String>,
     view: View,
     may_start_for: Option<StartFor>,
@@ -1113,6 +1114,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     {
         return Err(Error::Invalid);
     }
+    if query.ask.is_some() && !matches!(query.view, View::Questions) {
+        return Err(Error::Invalid);
+    }
     if matches!(query.view, View::Computer) {
         return Box::pin(computer::read(state, person, query)).await;
     }
@@ -1126,6 +1130,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Box::pin(activity::read(state, person, query)).await;
     }
     let Read {
+        ask,
         proposal,
         view,
         may_start_for,
@@ -1143,6 +1148,32 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     else {
         return Err(Error::Invalid);
     };
+    // A chat link can point past the first page. Read just that ask as
+    // the signed-in person and verify its item before showing an answer field.
+    if let Some(id) = ask {
+        if cursor.is_some() || item.is_none() {
+            return Err(Error::Invalid);
+        }
+        let bytes = call(
+            state,
+            "getAsk",
+            workspace.as_ref(),
+            Some(Resource::Ask(&id)),
+        )?
+        .send(state, person)
+        .await?;
+        #[derive(Deserialize)]
+        struct OnItem {
+            work_item_id: WorkItemId,
+            #[serde(flatten)]
+            question: Question,
+        }
+        let result: OnItem = parse(&bytes)?;
+        if Some(result.work_item_id) != item || result.question.id != id {
+            return Err(Error::Unavailable);
+        }
+        return Ok(json!({"items":[result.question]}));
+    }
     let name = match view {
         View::Recurring => {
             if item.is_some() {

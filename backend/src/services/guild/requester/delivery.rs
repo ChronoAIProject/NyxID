@@ -164,6 +164,10 @@ fn notice_only(row: &Link, d: &Delivery) -> bool {
     d.kind == "wait" && row.waits >= limits::WAIT_STARTS
 }
 
+fn part_question(row: &Link, d: &Delivery) -> bool {
+    d.kind == "question" && d.ask.is_some() && row.item.as_ref() != Some(&d.item)
+}
+
 fn stale(row: &Link, d: &Delivery) -> bool {
     (row.communication.is_none() && d.item != row.item.as_deref().unwrap_or_default())
         || (d.kind == "wait" && row.pending.iter().any(|p| p.kind == "terminal"))
@@ -412,7 +416,8 @@ async fn write_notice(
     d: &Delivery,
     text: &render::Notice,
 ) -> AppResult<()> {
-    append_notice(db, tx, row, &text.text, true, text.metadata()).await?;
+    let idle = !part_question(row, d);
+    append_notice(db, tx, row, &text.text, idle, text.metadata()).await?;
     complete(db, tx, row, d, true).await
 }
 
@@ -513,6 +518,25 @@ pub(super) async fn process(
         return Ok(None);
     }
     if d.turn.is_some() {
+        return Ok(None);
+    }
+    // This is a notice for a person, never a turn input or a new
+    // follow-up authority. Keep the signed part ID out of chat history
+    // markers and leave the normal root-item checks below unchanged.
+    if part_question(row, d) {
+        let a = Access::read_link(state, row, true).await?;
+        let Some(text) = Box::pin(render::part_question(state, &a, row, d)).await? else {
+            finish(db, row, d, false).await?;
+            return Ok(None);
+        };
+        notice(db, row, d, &text).await?;
+        // Commit the transcript and receipt together before best-effort
+        // external delivery. Never repeat an uncertain send on replay.
+        if let Some(destination) = &row.destination {
+            engine
+                .question(state, &thread, &destination.origin, &text.text, &d.receipt)
+                .await;
+        }
         return Ok(None);
     }
     if stale(row, d) {

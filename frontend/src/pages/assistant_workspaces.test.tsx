@@ -12,7 +12,7 @@ import { useAuthStore } from "@/stores/auth-store";
 import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/lib/workspace-invite";
 import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
@@ -57,6 +57,7 @@ let pausedRun: string | undefined;
 let actions: unknown[];
 let recipient: string;
 let askKind: string;
+let askState: string;
 let planning: Record<string, unknown>;
 let options: string[];
 let worker: boolean;
@@ -95,6 +96,7 @@ beforeAll(() => Promise.all([
 beforeEach(() => {
   location.workspace = workspace;
   delete location.item;
+  delete location.ask;
   delete location.recurring;
   delete location.agent;
   delete location.tab;
@@ -112,6 +114,7 @@ beforeEach(() => {
   pausedRun = undefined;
   recipient = member;
   askKind = "review";
+  askState = "open";
   worker = false;
   planning = {};
   options = [];
@@ -178,8 +181,11 @@ beforeEach(() => {
 
     if (view === "item") return Response.json({ ...entry, status, resume_run: pausedRun,
       waiting_for: pausedRun ? { type: "authorization", reason: "Work was interrupted" } : undefined, ...planning });
+    if (view === "questions" && location.ask && !endpoint.includes("ask=")) {
+      return Response.json({ items: [], next_cursor: "next" });
+    }
     if (view === "questions") return Response.json({ items: [{
-      id: "ask_00000000000000000000000000", state: "open", from: agent.owner, to: { type: "member", id: recipient },
+      id: "ask_00000000000000000000000000", state: askState, from: agent.owner, to: { type: "member", id: recipient },
       body: { kind: askKind, options, text: askKind === "question" ? "Ready?" : undefined },
     }] });
     return Response.json({ items: view === "work" ? [entry] : view === "agents" ? [agent, pixel] : [], as_of: position });
@@ -992,6 +998,29 @@ it.each([
   await user.type(dialog.getByLabelText(field),"Ready");
   await user.click(dialog.getByRole("button", {name:button}));
   await waitFor(() => expect(actions).toEqual([action]));
+});
+
+it.each(["mine", "other", "answered"])("opens the linked answer field only for an open question to me (%s)", async mode => {
+  const user = userEvent.setup();
+  location.item = item;
+  location.ask = "ask_00000000000000000000000000";
+  askKind = "question";
+  status = "waiting";
+  if (mode === "other") recipient = member.slice(0, -1) + "1";
+  if (mode === "answered") askState = "answered";
+  show();
+  await waitFor(() => expect(seen.some(url => url.includes("view=questions") && url.includes("ask=" + location.ask))).toBe(true));
+  if (mode !== "mine") {
+    expect(await screen.findByText("Ready?")).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    return;
+  }
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByText("Ready?")).toBeVisible();
+  expect(actions).toEqual([]);
+  await user.type(dialog.getByLabelText("Your answer"), "Yes");
+  await user.click(dialog.getByRole("button", { name: "Answer" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "answer", ask: location.ask, text: "Yes" }]));
 });
 
 it.each(["routing","decision"])("answers a %s ask with a worker and payer confirmation", async (kind) => {
