@@ -10525,7 +10525,7 @@ Responses are private and uncached.
 | GET `/inventory` | The same agents, services with operations, skills, machines, models and organizations as the inspect tool. |
 | GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. Optional `leave_button` names a ten-minute [departure review](chat/14-guild.md#leaving-and-switching-agents) in Full access. An approval card uses its acknowledgement ID instead. Optional `sharing` is this chat’s current private sharing draft (id, agent_id, agent_name, nullable workspace_id and description, optional show_skills, show_model and access, generation, expires_at). It grants nothing. |
 | GET `/{id}` | Current card. Optional `?version=…` selects an immutable earlier version. |
-| POST `/{id}/edit` | Supply version, digest, complete plan and optional daily_starts (1–100000, initially 30). Returns the revised card. |
+| POST `/{id}/edit` | Supply version, digest, complete plan and optional daily_starts (1–100000, initially 200). Returns the revised card. |
 | POST `/{id}/confirm` | Supply version, digest and agent_ref. For an organization specialist also supply the reviewed organization.version as publication_version. Echo the reviewed agent’s `access` when set. An omitted choice can only confirm `owner`. |
 | POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
 | POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. |

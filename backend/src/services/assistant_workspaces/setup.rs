@@ -45,6 +45,7 @@ use store::Write;
 pub(crate) use store::ensure_indexes;
 
 type Result<T> = std::result::Result<T, Error>;
+const DEFAULT_DAILY_STARTS: u64 = 200;
 // Older workers expect a bind step after every registration.
 pub(crate) const COMPUTER_READY: &str = "assistant:workspace-computer-setup-v1";
 pub(super) async fn computers_enabled(state: &AppState) -> bool {
@@ -476,7 +477,11 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
         json!(crate::services::guild::requester::live(&state.db).await?);
     card["can_choose_access"] =
         json!(crate::services::guild::registration::assignment_ready(&state.db).await?);
-    card["daily_starts"] = json!(payload["daily_starts"].as_u64().unwrap_or(30));
+    card["daily_starts"] = json!(
+        payload["daily_starts"]
+            .as_u64()
+            .unwrap_or(DEFAULT_DAILY_STARTS)
+    );
     card["refresh_required"] =
         json!(current && ready && payload["create_ready"] != true && head.approved_at.is_none());
     card["create_ready"] =
@@ -559,7 +564,7 @@ fn revision(
     let daily = daily
         .map(u64::from)
         .or_else(|| previous.and_then(|p| p["daily_starts"].as_u64()))
-        .unwrap_or(30);
+        .unwrap_or(DEFAULT_DAILY_STARTS);
     if !(1..=100_000).contains(&daily) {
         return Err(schema::issue("daily_starts", "invalid_count"));
     }

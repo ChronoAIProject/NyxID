@@ -590,7 +590,7 @@ explicit coordinator confirmation. Approval closes editing. No message or
 model tool can decide or apply. The decision, erasure fence and metadata-only
 audit commit together. Drafts expire seven days after the first draft.
 Create binds the reviewed version, explicit start choice and daily starts
-(default 30 over 24 hours). The server sets the limit when creating the workspace,
+(default 200 over 24 hours). The server sets the limit when creating the workspace,
 verifies it before the goal, and never adopts an existing workspace. The
 coordinator can read all work. Personal agents charge their owner, including
 in an organization workspace. Organization agents charge their organization.
