@@ -1469,11 +1469,12 @@ An approval or answer, a synthesis round after children finish, a result
 correction and a safe return from interruption continue the same work.
 Require the same owner, agent, runtime, share generation, workspace, item
 and root for a reoffer.
-A reoffer needs an active slot. Synthesis on a held claim takes priority
-over new work. It uses one renewable permit per returning run even when
-the team pool is full. Running turns can briefly exceed the setting by at
-most the number of returning leads. Count them again before admitting new
-workspace work. All continuations require the normal authority checks.
+A reoffer and a returning parent both need an active slot. A parent
+joins the ordinary owner line when its inputs are ready. Its own held
+agent and item do not disqualify it. Require a normal team permit and
+recheck the order and capacity in the turn admission transaction under
+the owner fence before consuming child receipts. All continuations
+require the normal authority checks.
 Keep the actual admission timestamp for recovery and exclude continuations
 from all three start counts. The service counts pauses and returns against
 its follow-up limits. Local repeat, synthesis and run time bounds still
@@ -1668,9 +1669,23 @@ the results it has. It cannot give out another part or wait for another
 answer. Nonblocking questions still use ordinary question admission. The
 initial round and each synthesis round have separate 30-minute deadlines.
 A settled parent can wait up to 24 hours for its parts between rounds.
+It occupies neither a process worker nor a model permit while it waits.
+One loop in the workspace worker renews the local leases in batches,
+heartbeats the held claims with bounded concurrency and checks changes
+and deadlines even when all 16 workers are busy. A push wakes the loop.
+The local sweep covers missed notifications. A waiting parent retains
+the same active run, item and agent. Child delivery requires both live
+leases throughout. A ready parent keeps both leases until a worker and
+an owner slot are available. The optional `synthesis_wait` timestamp
+orders ready parents only in the epoch that recorded it.
+On drain release the local leases. After a crash the usual lease expiry
+allows a new epoch to confirm the same remote claim. Never restart a
+turn or reconstruct a submission from this wait.
 A new worker schedules parents waiting for parts and later rounds
 (from round two) on `synthesis_due_at`, clearing `due_at` atomically.
-Older workers only acquire `due_at`. This keeps them from treating a
+Workers that understand `synthesis_due_at` but predate the shared loop
+resume the wait on a dedicated worker after acquisition. Earlier
+workers only acquire `due_at`. This keeps them from treating a
 later round or a larger batch as an invalid child. After a drain or
 lease expiry a new worker renews the same remote claim. It also reads
 older waits with only `due_at`.
@@ -1847,8 +1862,16 @@ assignment back to a visible waiting ancestor. Read the held item as its agent a
 On a runtime 404 stop at that boundary and use the held item's verified
 depth, root and originator. A missing held item still refuses creation.
 While children run, keep the original claim and heartbeat and release
-model capacity. Only a terminal
-push for every child admits synthesis on the same execution thread. Charge
+model capacity. Wait for all child outcomes before final synthesis.
+A definitive refusal, a reply or cancellation of a blocking question,
+or a verified human requester correction can require an interim turn
+on the same thread. Check the sender against the authenticated guidance
+before waking for a correction. Colleague messages alone never start a
+turn. Move unfinished links into the next round in the same transaction
+that consumes ready receipts. Preserve their original turn references,
+send keys, delivery leases and pending messages. An interim draft cannot
+be submitted while parts remain open. Reserve the last synthesis round
+for the complete set of outcomes. Charge
 the run budget once and meter all its turns together. The 96 KiB input
 includes instructions, escaped JSON, every part and up to four blocking
 answers. Share the space among outcomes, redistributing unused space from

@@ -1422,7 +1422,7 @@ async fn late_result(
     .unwrap();
     let draft = store::owned(db, row).await.unwrap();
     assert!(
-        !Box::pin(requester::resume(state, db, &draft, &driver))
+        !Box::pin(requester::resume(state, db, &draft, &driver, None))
             .await
             .unwrap()
     );
@@ -1460,7 +1460,7 @@ async fn late_result(
         .await
         .unwrap();
     assert!(matches!(
-        Box::pin(requester::resume(state, db, &draft, &driver)).await,
+        Box::pin(requester::resume(state, db, &draft, &driver, None)).await,
         Err(AppError::Conflict(_))
     ));
     operations
@@ -1471,7 +1471,7 @@ async fn late_result(
         .await
         .unwrap();
     assert!(
-        Box::pin(requester::resume(state, db, &draft, &driver))
+        Box::pin(requester::resume(state, db, &draft, &driver, None))
             .await
             .unwrap()
     );

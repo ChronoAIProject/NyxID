@@ -2,6 +2,7 @@ use super::*;
 pub(in crate::services::guild) mod execution;
 mod modes;
 pub(in crate::services::guild) mod organization;
+mod parents;
 mod refresh;
 mod rounds;
 mod saves;
@@ -365,6 +366,18 @@ impl Remote {
             }
             self.ancestor_reads.fetch_add(1, SeqCst);
             return Json(ancestor).into_response();
+        }
+        if path.ends_with("/heartbeat")
+            && let Some(n) = path.split('/').find_map(|p| p.strip_prefix("run_"))
+            && n.parse::<usize>().unwrap() >= 100
+        {
+            assert_eq!(headers["acting-as"], format!("agt_{n}"));
+            assert_eq!(headers["fencing-token"], "1");
+            self.beats.fetch_add(1, SeqCst);
+            active["id"] = json!(format!("run_{n}"));
+            active["work_item_id"] = json!(format!("wrk_{n}"));
+            active["holder"]["id"] = json!(format!("agt_{n}"));
+            return Json(active).into_response();
         }
         assert_eq!(headers["acting-as"], id("agt"));
         let key = headers
@@ -1581,7 +1594,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             assert_eq!(expired(&draft),None);
             assert!(jobs(db).find_one(store::live(&draft.id,draft.epoch,draft.generation)).await.unwrap().is_some());
             assert!(
-                !Box::pin(requester::resume(&state, db, &draft, &driver))
+                !Box::pin(requester::resume(&state, db, &draft, &driver,None))
                     .await
                     .unwrap()
             );
@@ -1617,13 +1630,22 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             )
             .await;
             step().await;
-            // Fresh work has taken the released place. Synthesis still starts.
+            // Hold both the process and owner limits at the return boundary.
             let other=format!("wrk_{:026}",3);
             slots::offer(db,&row,&other,&other).await;
             let fresh=store::reserve(db,&acquire(&state).await).await.unwrap().unwrap();
             change(db,&fresh,doc!{"phase":"running","admitted_at":DateTime::now()}).await.unwrap();
+            let mut wait=super::parents::Wait::new(&draft,Some(session.clone()));
+            assert!(matches!(wait.check(&state,db).await.unwrap(), super::parents::Step::Sleep));
+            assert!(matches!(
+                Box::pin(requester::resume(&state,db,&draft,&driver,None)).await,
+                Err(AppError::AssistantTurnActive)
+            ));
+            assert_eq!(stub.taken.load(SeqCst),0);
+            store::end(db,&store::owned(db,&fresh).await.unwrap(),"submitted").await.unwrap();
+            assert!(matches!(wait.check(&state,db).await.unwrap(),super::parents::Step::Start(_)));
             assert!(
-                Box::pin(requester::resume(&state, db, &draft, &driver))
+                Box::pin(requester::resume(&state, db, &draft, &driver,None))
                     .await
                     .unwrap()
             );
@@ -1633,7 +1655,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
                 .unwrap()
                 .unwrap();
             assert_eq!(resumed.round, 1);
-            assert_eq!(jobs(db).count_documents(doc!{"active":true,"phase":"running"}).await.unwrap(),2);
+            assert_eq!(jobs(db).count_documents(doc!{"active":true,"phase":"running"}).await.unwrap(),1);
             assert_eq!(resumed.sent_at,Some(earlier));
             assert_eq!(expired(&resumed),None);
             let left=resumed.deadline.unwrap().to_chrono()-Utc::now();
@@ -1663,7 +1685,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             modes::finish_model(db,&active,"Combined result").await;
             let done=store::owned(db,&row).await.unwrap();
             remote::settle(&state,db,&done,None).await.unwrap();
-            assert_eq!(jobs(db).count_documents(doc!{"reason":"submitted","phase":"ended"}).await.unwrap(),2);
+            assert_eq!(jobs(db).count_documents(doc!{"reason":"submitted","phase":"ended"}).await.unwrap(),3);
             server.abort();
             db.drop().await.unwrap();
         })

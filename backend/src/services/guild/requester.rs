@@ -52,7 +52,7 @@ use uuid::Uuid;
 
 pub(crate) use access::report_only;
 pub(crate) use children::Batch;
-pub(super) use children::{consume, resume};
+pub(super) use children::{actionable, consume, resume};
 pub(crate) use delivery::{Admission, admit, before_publish, check_turn, settled, steering};
 pub(super) use render::directed;
 pub(super) use store::{acquire, ensure_indexes, signal};
