@@ -419,62 +419,84 @@ pub struct KeyResponse {
     pub offering_kind: crate::models::downstream_service::OfferingKind,
     /// Whether the current caller may inspect and edit connection configuration.
     pub can_edit_configuration: bool,
+    #[schema(required)]
     pub preference_rank: Option<u32>,
     /// Saved position within the authorized catalog group, including disabled rows.
+    #[schema(required)]
     pub preference_position: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub authorship: Option<crate::handlers::service_history::AuthorshipResponse>,
     pub id: String,
     pub name: String,
     pub label: String,
     pub slug: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub description: Option<String>,
     pub service_category: String,
     /// Omitted for auto-connected services whose target is platform managed.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub endpoint_url: Option<String>,
     pub endpoint_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub api_key_id: Option<String>,
     /// True when the service's stored `api_key_id` no longer resolves to a
     /// credential row. The service remains manageable for recovery.
     pub credential_missing: bool,
     pub credential_binding: String,
     pub platform_key_available: bool,
+    #[schema(required)]
     pub platform_key_pricing: Option<crate::services::inference_service::LanePricingView>,
+    #[schema(required)]
     pub byok_pricing: Option<crate::services::inference_service::LanePricingView>,
+    #[schema(required)]
     pub inference: Option<crate::services::inference_service::InferenceView>,
+    #[schema(required)]
     pub capabilities: Option<crate::services::inference_service::ServiceCapabilitiesView>,
     pub credential_type: String,
     pub auth_method: String,
     pub auth_key_name: String,
     pub status: String,
+    #[schema(required)]
     pub connection_status: Option<String>,
+    #[schema(required)]
     pub credential_verification: Option<crate::services::credential_verification::VerificationView>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub catalog_service_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub catalog_service_slug: Option<String>,
     /// Per-connection icon override.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub icon_url: Option<String>,
     /// The catalog service's icon, for display when there is no override.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub catalog_icon_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub catalog_service_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub revocation: Option<KeyRevocationResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub node_id: Option<String>,
     pub node_priority: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub node_status: Option<String>,
     /// Advisory only: grants remain configurable during a routing outage.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub execution_unavailable_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub node_last_heartbeat_at: Option<String>,
     pub connected: bool,
     pub requires_connection: bool,
@@ -482,10 +504,13 @@ pub struct KeyResponse {
     pub proxy_url: String,
     pub proxy_url_slug: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub docs_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub openapi_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub asyncapi_url: Option<String>,
     pub streaming_supported: bool,
     pub websocket_supported: bool,
@@ -500,11 +525,13 @@ pub struct KeyResponse {
     pub identity_include_email: bool,
     pub identity_include_name: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub identity_jwt_audience: Option<String>,
     pub forward_access_token: bool,
     pub inject_delegation_token: bool,
     pub delegation_token_scope: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub custom_user_agent: Option<String>,
     /// Per-add OAuth connection identifier (NyxID multi-connection). Present
     /// for multi-connection oauth2 / device_code adds; absent for legacy and
@@ -512,13 +539,16 @@ pub struct KeyResponse {
     /// connections to the same provider (e.g. two Lark Custom Apps) and so
     /// audit consumers can correlate `connection_id` logs to a visible key.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub connection_id: Option<String>,
     /// Decrypted user-provided OAuth Custom App `client_id` for BYO providers
     /// (Lark / Feishu / Twitter). Non-secret — appears in OAuth redirect URLs
     /// — so safe to surface. The `client_secret` is never returned by the API.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub oauth_client_id: Option<String>,
     /// Resolved OAuth app source: platform or byo; absent only when unestablished.
+    #[schema(required)]
     pub oauth_app_source: Option<String>,
     /// Scopes currently granted on this OAuth connection (NyxID#917 follow-up),
     /// parsed from the backing `UserApiKey.token_scopes`. The connect UIs
@@ -526,15 +556,18 @@ pub struct KeyResponse {
     /// (append-only edit). Omitted for non-OAuth keys / never-authorized
     /// connections. Always serialized because authorization evidence readers
     /// distinguish an explicit null from a missing property.
+    #[schema(required)]
     pub granted_scopes: Option<Vec<String>>,
     /// RFC3339 timestamp of the last fresh OAuth authorization (NyxID#917).
     /// Completion signal for the manage-scopes re-auth flow. Always serialized
     /// because authorization evidence readers require a stable property shape.
+    #[schema(required)]
     pub last_authorized_at: Option<String>,
     /// Per-user default HTTP headers (NyxID#356). Only user-owned entries
     /// are surfaced here; catalog-level admin defaults are described on
     /// the `/catalog/{slug}` response.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub default_request_headers:
         Option<Vec<crate::models::default_request_header::DefaultRequestHeader>>,
     /// User-owned WebSocket frame-auth injection rules. Empty means no
@@ -544,15 +577,20 @@ pub struct KeyResponse {
     pub auto_connected: bool,
     /// Developer app (OAuth client) ID that triggered this auto-provision.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub source_app_id: Option<String>,
     /// Human-readable name of the developer app.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub source_app_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_used_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub error_message: Option<String>,
     pub created_at: String,
     /// Authoritative timestamp of the latest committed user-service mutation.
@@ -565,30 +603,41 @@ pub struct KeyResponse {
     /// Credential-rotation predecessor (`UserApiKey` id). Absent when this
     /// service has never rotated its stored credential.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub rotation_predecessor_id: Option<String>,
     // SSH fields
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ssh_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ssh_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ssh_ca_public_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ssh_allowed_principals: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ssh_certificate_ttl_minutes: Option<u32>,
     /// User-supplied (or catalog-inherited) OpenAPI spec URL. When present,
     /// AI agents can call `GET /api/v1/endpoints/{endpoint_id}/openapi-endpoints`
     /// to discover the concrete operations this service exposes.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub openapi_spec_url: Option<String>,
     /// Skill names (Ornn or bundled) that teach an agent how to use this
     /// service. Instance-level list; falls back to the catalog template's
     /// `recommended_skills` when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub recommended_skills: Option<Vec<String>>,
+    #[schema(required)]
     pub recommended_skill_refs: Option<Vec<crate::models::catalog_skill_revision::SkillReference>>,
+    #[schema(required)]
     pub skills_revision: Option<i64>,
+    #[schema(required)]
     pub skills_manifest_digest: Option<String>,
     /// Provenance: personal credentials, or inherited from an org membership.
     /// Mirrors the same field on the `/user-services` response so the
@@ -600,10 +649,12 @@ pub struct KeyResponse {
     /// includes an `app_id`. `None` for every other service so the field
     /// is omitted from the JSON.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub permission_setup_url: Option<String>,
     /// Scope keys encoded in `permission_setup_url`, echoed so the UI
     /// can render the list of scopes that will be granted.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub permission_setup_scopes: Option<Vec<String>>,
 }
 
@@ -632,14 +683,19 @@ pub struct KeyResponse {
 pub struct KeyAuthorizationEvidenceResponse {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub api_key_id: Option<String>,
     pub is_active: bool,
     pub status: String,
+    #[schema(required)]
     pub connection_status: Option<String>,
+    #[schema(required)]
     pub granted_scopes: Option<Vec<String>>,
+    #[schema(required)]
     pub last_authorized_at: Option<String>,
     /// Node routing for `service.route`. Always serialized: JSON `null` means
     /// unrouted. Never skipped — the reader distinguishes null from absent.
+    #[schema(required)]
     pub node_id: Option<String>,
     /// Mutation lineage (`rotation_predecessor_id`, `state_version`,
     /// `updated_at`). Emitted as a trio or not at all: the reader treats
@@ -649,10 +705,13 @@ pub struct KeyAuthorizationEvidenceResponse {
     /// a zero. `rotation_predecessor_id` is the previous `UserApiKey` id
     /// after `service.rotate_credential`; it is never credential material.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub rotation_predecessor_id: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub state_version: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub updated_at: Option<String>,
 }
 
@@ -687,6 +746,7 @@ impl KeyAuthorizationEvidenceResponse {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct KeyRevocationResponse {
     pub revokes_grant: bool,
+    #[schema(required)]
     pub effect_scope: Option<String>,
 }
 
@@ -805,6 +865,7 @@ pub struct DeleteKeyResponse {
     /// "the provider callback already converted the placeholder into
     /// an active key, so leave it alone".
     #[serde(default)]
+    #[schema(required)]
     pub deleted: bool,
     /// Whether an eligible upstream revocation request was handed off.
     pub upstream_revocation_scheduled: bool,
@@ -1302,7 +1363,7 @@ pub(crate) async fn create_key_with_service_id(
     path = "/api/v1/keys",
     params(("include_tool_bindings" = Option<bool>, Query, description = "Include otherwise hidden platform Tool bindings within the existing key read scope")),
     responses(
-        (status = 200, description = "List of user's AI service keys; catalog editor service accounts receive platform catalog metadata; other service accounts receive granted connection metadata", body = super::service_account_key_reads::KeyListReadResponse),
+        (status = 200, description = "Lists AI service connections. Ordinary account reads may provision newly available services. Agent Key and federated reads skip provisioning. For metadata reads, catalog editor service accounts receive platform catalog metadata; other service accounts receive granted connection metadata", body = super::service_account_key_reads::KeyListReadResponse),
         (status = 403, description = "Service account lacks a live read scope or key read grant", body = crate::errors::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::errors::ErrorResponse)
     ),

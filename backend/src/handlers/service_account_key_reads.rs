@@ -26,6 +26,7 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct KeyMetadataResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub resource_type: Option<String>,
     pub id: String,
     pub slug: String,
@@ -33,11 +34,17 @@ pub struct KeyMetadataResponse {
     pub label: String,
     pub service_type: String,
     pub is_active: bool,
+    #[schema(required)]
     pub catalog_service_id: Option<String>,
+    #[schema(required)]
     pub catalog_service_slug: Option<String>,
+    #[schema(required)]
     pub catalog_service_name: Option<String>,
+    #[schema(required)]
     pub recommended_skills: Option<Vec<String>>,
+    #[schema(required)]
     pub recommended_skill_refs: Option<Vec<SkillReference>>,
+    #[schema(required)]
     pub skills_revision: Option<i64>,
     pub skills_manifest_digest: String,
 }

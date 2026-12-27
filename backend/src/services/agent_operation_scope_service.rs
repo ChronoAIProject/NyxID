@@ -893,16 +893,17 @@ pub async fn set<'a>(
     Ok(agent)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct OperationOption {
     pub endpoint_id: String,
     pub method: String,
     pub path: String,
+    #[schema(required)]
     pub summary: Option<String>,
     pub read_only: bool,
     pub changes_existing: bool,
 }
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ServiceOptions {
     pub service_id: String,
     pub service_slug: String,
@@ -913,6 +914,7 @@ pub struct ServiceOptions {
     pub endpoint_ids: Vec<String>,
     pub rules: Vec<ProxyOperationRule>,
     /// Saved value limits per selected endpoint ID; clients send them back.
+    #[schema(value_type = std::collections::BTreeMap<String, crate::api_docs::OperationInputs>)]
     pub inputs: std::collections::BTreeMap<String, nyxid_permissions::values::InputRules>,
     pub operations: Vec<OperationOption>,
 }

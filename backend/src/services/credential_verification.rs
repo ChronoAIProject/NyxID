@@ -49,8 +49,10 @@ pub(crate) fn control_client() -> AppResult<reqwest::Client> {
 pub struct VerificationView {
     pub state: String,
     pub reason_code: String,
+    #[schema(required)]
     pub observed_at: Option<String>,
     /// `request` is reserved; this release only produces `check`.
+    #[schema(required)]
     pub source: Option<String>,
     pub can_check: bool,
 }

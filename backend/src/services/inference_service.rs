@@ -15,9 +15,12 @@ pub struct InferenceView {
     pub model_list: bool,
     pub binding: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub status_slug: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[schema(required = false)]
     pub realtime: bool,
+    #[schema(required)]
     pub voice: Option<VoiceInference>,
 }
 
@@ -73,6 +76,7 @@ impl From<&LanePricing> for LanePricingView {
 #[derive(Clone, Debug, Default, Serialize, ToSchema)]
 pub struct PlatformKeyView {
     pub available: bool,
+    #[schema(required)]
     pub pricing: Option<LanePricingView>,
 }
 

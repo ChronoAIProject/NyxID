@@ -204,6 +204,16 @@ async fn app_management_shadow_logs_a_template_once_and_preserves_the_handler() 
 async fn app_management_rollout_rechecks_designation_and_preserves_read_contracts() {
     let f = Fixture::new("app_management_rollout").await;
     let protected = "/api/v1/api-keys";
+    let (status, denial) = f
+        .request(
+            "GET",
+            "/api/v1/api-keys?org_id=missing",
+            &f.human,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    crate::api_docs::contract_tests::check_json(protected, "get", "403", &denial);
     // Documents written by an earlier replica may lack the designation.
     f.db.collection::<Document>(CLIENTS)
         .update_one(
@@ -227,6 +237,7 @@ async fn app_management_rollout_rechecks_designation_and_preserves_read_contract
         .unwrap();
     let (status, body) = f.request("GET", protected, &f.oauth, Value::Null).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    crate::api_docs::contract_tests::check_json("/api/v1/api-keys", "get", "403", &body);
     assert_eq!(body["error_code"], 1002);
     assert_eq!(body["error"], "forbidden");
     assert_eq!(

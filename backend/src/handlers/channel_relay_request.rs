@@ -45,6 +45,13 @@ impl FromRequest<AppState> for ReplyJson {
     }
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/channel-relay/reply",
+    operation_id = "channel_relay_reply",
+    request_body = AsyncReplyRequest,
+    responses((status = 200, body = AsyncReplyResponse)),
+    tag = "Channel relay"
+)]
 pub async fn reply(
     state: State<AppState>,
     headers: HeaderMap,

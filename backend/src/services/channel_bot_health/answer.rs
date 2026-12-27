@@ -5,7 +5,8 @@ use crate::models::{nyxbot_channel::EVENTS_COLLECTION_NAME, nyxbot_gateway_respo
 use bson::{Bson, DateTime, Document, doc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, utoipa::ToSchema)]
+#[schema(as = ChannelState)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Prepared,
@@ -15,11 +16,13 @@ pub enum State {
     Unconfirmed,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = ChannelDelivery)]
 pub struct Delivery {
     pub state: State,
     pub reason: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub settled_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 

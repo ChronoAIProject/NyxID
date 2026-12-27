@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const COLLECTION_NAME: &str = "trigger_runs";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunOutcome {
     Pending,

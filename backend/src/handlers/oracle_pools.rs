@@ -451,7 +451,7 @@ pub async fn transfer_pool(
 /// Logically delete an idle pool and schedule durable bounded physical cleanup.
 /// Authorized retries return the same acknowledgement; cleanup: asynchronous
 /// describes the policy and does not assert that physical cleanup has finished.
-#[utoipa::path(delete, path = "/api/v1/oracle/pools/{id_or_slug}",
+#[utoipa::path(delete, operation_id = "oracle_pools_delete_pool", path = "/api/v1/oracle/pools/{id_or_slug}",
     params(("id_or_slug" = String, Path)),
     responses((status = 200, body = DeleteOraclePoolResponse),
         (status = 401, description = "Authentication required"),

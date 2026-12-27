@@ -9,12 +9,16 @@ use serde::Serialize;
 
 /// Closed metadata only. Both writes and projections use this constructor;
 /// unknown historical fields/prose cannot become a public diagnostic.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = ChannelSetupDiagnostic)]
 pub struct SetupDiagnostic {
     pub operation: &'static str,
     pub outcome: &'static str,
+    #[schema(required)]
     pub http_status: Option<u16>,
+    #[schema(required)]
     pub field: Option<&'static str>,
+    #[schema(required)]
     pub problem_code: Option<&'static str>,
 }
 

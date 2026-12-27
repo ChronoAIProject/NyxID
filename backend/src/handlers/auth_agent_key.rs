@@ -152,9 +152,13 @@ pub struct CredentialResponse {
     pub label: String,
     pub secret_prefix: String,
     pub is_active: bool,
+    #[schema(required)]
     pub revoked_reason: Option<CredentialRevokedReason>,
+    #[schema(required)]
     pub revoked_at: Option<String>,
+    #[schema(required)]
     pub expires_at: Option<String>,
+    #[schema(required)]
     pub last_used_at: Option<String>,
     pub created_at: String,
 }
@@ -299,7 +303,7 @@ pub async fn request(
 }
 
 #[utoipa::path(
-    post,
+    post, operation_id = "auth_agent_key_preview",
     path = "/api/v1/auth/agent-key/preview",
     request_body = CodeBody,
     responses(
@@ -359,7 +363,7 @@ pub async fn preview(
 }
 
 #[utoipa::path(
-    post,
+    post, operation_id = "auth_agent_key_options",
     path = "/api/v1/auth/agent-key/options",
     request_body = CodeBody,
     responses(

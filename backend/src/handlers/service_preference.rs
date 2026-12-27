@@ -59,7 +59,7 @@ async fn response(
     })
 }
 
-#[utoipa::path(get, path = "/api/v1/service-preferences", tag = "AI Services", responses((status = 200, body = ServicePreferenceResponse), (status = 401, body = crate::errors::ErrorResponse), (status = 403, body = crate::errors::ErrorResponse)))]
+#[utoipa::path(get, operation_id = "service_preference_get", path = "/api/v1/service-preferences", tag = "AI Services", responses((status = 200, body = ServicePreferenceResponse), (status = 401, body = crate::errors::ErrorResponse), (status = 403, body = crate::errors::ErrorResponse)))]
 pub async fn get(
     State(state): State<AppState>,
     auth: AuthUser,

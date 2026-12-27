@@ -8,11 +8,11 @@ use crate::{AppState, errors::AppResult, mw::auth::AuthUser};
 use axum::{Json, extract::State};
 use serde::Serialize;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PlatformListResponse {
     pub platforms: Vec<PlatformItem>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PlatformItem {
     pub activities: &'static [crate::services::channel_activity_service::ActivityDescriptor],
     pub platform: String,
@@ -22,13 +22,17 @@ pub struct PlatformItem {
     pub managed_only_message: &'static str,
     pub ingestion: Ingestion,
     pub registration: RegistrationItem,
+    #[schema(required)]
     pub managed_onboarding: Option<ManagedOnboardingItem>,
+    #[schema(required)]
     pub platform_credentials: Option<PlatformCredentialsItem>,
     pub capabilities: ChannelCapabilities,
+    #[schema(required)]
     pub webhook_path: Option<String>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct RegistrationItem {
+    #[schema(required)]
     pub documentation_url: Option<&'static str>,
     pub fields: Vec<RegistrationFieldItem>,
     pub token_fields: &'static [&'static str],
@@ -36,14 +40,16 @@ pub struct RegistrationItem {
     pub required_suffix: &'static str,
     pub automatic_webhook: bool,
     pub webhook_ingestion: bool,
+    #[schema(required)]
     pub webhook_secret_label: Option<&'static str>,
     pub create_response_status: &'static str,
     pub setup_instructions: &'static [&'static str],
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct RegistrationFieldItem {
     pub name: &'static str,
     pub label: &'static str,
+    #[schema(required)]
     pub hint: Option<&'static str>,
     pub secret: bool,
     pub required: bool,
@@ -51,6 +57,7 @@ pub struct RegistrationFieldItem {
     pub clearable: bool,
     pub storage: &'static str,
     pub webhook_secret: bool,
+    #[schema(required)]
     pub platform_fallback: Option<&'static str>,
 }
 impl From<&RegistrationField> for RegistrationFieldItem {
@@ -69,14 +76,14 @@ impl From<&RegistrationField> for RegistrationFieldItem {
         }
     }
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ManagedOnboardingItem {
     pub flow: &'static str,
     pub provider: &'static str,
     pub bootstrap_fields: &'static [&'static str],
     pub completion_fields: &'static [&'static str],
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PlatformCredentialsItem {
     pub provider: &'static str,
     pub configured: bool,
@@ -124,6 +131,12 @@ impl From<PlatformCatalogEntry> for PlatformItem {
     }
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/channel-platforms",
+    operation_id = "channel_list_platforms",
+    responses((status = 200, body = PlatformListResponse)),
+    tag = "Channel platforms"
+)]
 pub async fn list_platforms(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -160,6 +173,18 @@ mod tests {
             eprintln!("no local MongoDB available");
             return;
         };
+        let Json(response) = list_platforms(
+            State(crate::test_utils::test_app_state(db.clone())),
+            crate::test_utils::test_auth_user(&uuid::Uuid::new_v4().to_string()),
+        )
+        .await
+        .unwrap();
+        crate::api_docs::contract_tests::check_json(
+            "/api/v1/channel-platforms",
+            "get",
+            "200",
+            &serde_json::to_value(response).unwrap(),
+        );
         let cache = Arc::new(TokenExchangeCache::new());
         let entries: Vec<PlatformItem> = channel_platform_catalog_service::list(&db, &cache)
             .await

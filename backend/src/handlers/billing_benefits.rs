@@ -29,7 +29,7 @@ pub struct BenefitsResponse {
     pub per_page: u32,
     pub allowances: Vec<UserAllowanceBalanceResponse>,
 }
-#[utoipa::path(get, path = "/api/v1/billing/benefits", tag = "Billing", params(BenefitsQuery), responses((status = 200, body = BenefitsResponse)), security(("bearer_auth" = [])))]
+#[utoipa::path(get, operation_id = "billing_benefits_get", path = "/api/v1/billing/benefits", tag = "Billing", params(BenefitsQuery), responses((status = 200, body = BenefitsResponse)), security(("bearer_auth" = [])))]
 pub async fn get(
     State(state): State<AppState>,
     auth: AuthUser,

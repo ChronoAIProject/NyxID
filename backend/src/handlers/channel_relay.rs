@@ -50,7 +50,7 @@ use crate::telemetry::{
 // Request types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct AsyncReplyRequest {
     /// Explicitly request the original admitted thread; absent preserves legacy sends.
     #[serde(default)]
@@ -59,7 +59,7 @@ pub struct AsyncReplyRequest {
     pub reply: AsyncReplyBody,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct UpdateReplyRequest {
     /// Upstream platform message ID. Telegram numbers messages per chat, so
     /// this alone does not identify one outbound row.
@@ -71,7 +71,7 @@ pub struct UpdateReplyRequest {
     pub reply: AsyncReplyBody,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct AsyncReplyBody {
     pub text: Option<String>,
     #[serde(default)]
@@ -88,7 +88,7 @@ impl std::fmt::Debug for AsyncReplyBody {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendMessageRequest {
     pub conversation_id: String,
@@ -104,7 +104,7 @@ impl std::fmt::Debug for SendMessageRequest {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct AgentConversationItem {
     pub id: String,
     pub platform: String,
@@ -112,10 +112,11 @@ pub struct AgentConversationItem {
     pub addressable: bool,
     pub allow_agent_initiated: bool,
     pub capabilities: crate::services::channel_platform::ChannelCapabilities,
+    #[schema(required)]
     pub last_message_at: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct AgentConversationListResponse {
     pub conversations: Vec<AgentConversationItem>,
     pub total: u64,
@@ -123,7 +124,8 @@ pub struct AgentConversationListResponse {
     pub per_page: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ListMessagesQuery {
     #[serde(default = "default_page")]
     pub page: u64,
@@ -149,17 +151,19 @@ pub struct ResolveSenderQuery {
 // Response types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct AsyncReplyResponse {
     pub message_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Platform acceptance receipt; does not prove that a recipient saw the message.
+    #[schema(nullable = false)]
     pub platform_message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub delivered_as: Option<Vec<String>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct UpdateReplyResponse {
     pub upstream_message_id: String,
     pub edited_at: String,
@@ -198,24 +202,31 @@ pub struct MessageItem {
 }
 
 /// Metadata-only projection of an authorized WhatsApp outbound record.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DeliveryItem {
     pub status: &'static str,
     pub complete: bool,
+    #[schema(required)]
     pub expected_components: Option<u32>,
     pub recipient_only: bool,
+    #[schema(required)]
     pub failure_code: Option<u32>,
     pub components: Vec<DeliveryComponentItem>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DeliveryComponentItem {
     pub platform_message_id: String,
     pub status: &'static str,
+    #[schema(required)]
     pub sent_at: Option<String>,
+    #[schema(required)]
     pub delivered_at: Option<String>,
+    #[schema(required)]
     pub read_at: Option<String>,
+    #[schema(required)]
     pub played_at: Option<String>,
+    #[schema(required)]
     pub failed_at: Option<String>,
     pub error_codes: Vec<i64>,
 }
@@ -1397,6 +1408,13 @@ fn validate_conversation_bot_scope(
 
 /// POST /api/v1/channel-relay/send. Parse only enough to key admission before
 /// invoking AuthUser: no authentication or resource lookup precedes the limiter.
+#[utoipa::path(
+    post, path = "/api/v1/channel-relay/send",
+    operation_id = "channel_relay_send",
+    request_body = SendMessageRequest,
+    responses((status = 200, body = AsyncReplyResponse)),
+    tag = "Channel relay"
+)]
 pub async fn send_message(
     State(state): State<AppState>,
     request: Request,
@@ -1743,6 +1761,13 @@ async fn deliver_initiated_inner(
 }
 
 /// GET /api/v1/channel-relay/conversations: active assignments for this agent only.
+#[utoipa::path(
+    get, path = "/api/v1/channel-relay/conversations",
+    operation_id = "channel_relay_list_agent_conversations",
+    params(ListMessagesQuery),
+    responses((status = 200, body = AgentConversationListResponse)),
+    tag = "Channel relay"
+)]
 pub async fn list_agent_conversations(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -2419,6 +2444,13 @@ pub(crate) async fn async_reply_with_test_adapter(
 /// Edit a previously-sent asynchronous reply by its upstream platform message
 /// ID. The platform edit surface is adapter-specific; unsupported platforms
 /// return `edit_unsupported`.
+#[utoipa::path(
+    post, path = "/api/v1/channel-relay/reply/update",
+    operation_id = "channel_relay_update_reply",
+    request_body = UpdateReplyRequest,
+    responses((status = 200, body = UpdateReplyResponse)),
+    tag = "Channel relay"
+)]
 pub async fn update_reply(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2632,6 +2664,13 @@ async fn edit_resolved_reply(
 }
 
 /// Authenticated, read-only media access. Reading never consumes a reply-token JTI.
+#[utoipa::path(
+    get, path = "/api/v1/channel-relay/messages/{message_id}/attachments/{index}",
+    operation_id = "channel_relay_attachment",
+    params(("message_id" = String, Path), ("index" = usize, Path)),
+    responses((status = 200, description = "Raw attachment with its response Content-Type", content_type = "*/*", body = Vec<u8>)),
+    tag = "Channel relay"
+)]
 pub async fn fetch_attachment(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3168,6 +3207,12 @@ mod tests {
             send_with_adapter(&fixture, &auth, send_body(&fixture, Some("same")), &adapter)
                 .await
                 .unwrap();
+        crate::api_docs::contract_tests::check_json(
+            "/api/v1/channel-relay/send",
+            "post",
+            "200",
+            &serde_json::to_value(&first).unwrap(),
+        );
         assert_eq!(first.message_id, second.message_id);
         assert_eq!(first.platform_message_id, second.platform_message_id);
         assert_eq!(adapter.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -4472,6 +4517,12 @@ mod tests {
         .await
         .unwrap()
         .0;
+        crate::api_docs::contract_tests::check_json(
+            "/api/v1/channel-relay/conversations",
+            "get",
+            "200",
+            &serde_json::to_value(&page).unwrap(),
+        );
         assert_eq!(page.conversations.len(), 2);
         assert_eq!(page.total, 4);
         let json = serde_json::to_value(response).unwrap();

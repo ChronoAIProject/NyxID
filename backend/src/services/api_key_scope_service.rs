@@ -128,8 +128,10 @@ pub struct EffectiveScopePlan {
     pub completeness: ScopePlanCompleteness,
     pub key_purpose: ApiKeyPurpose,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub key_expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(required = false)]
     pub durable_operations: Vec<DurableOperationPlan>,
 }
 

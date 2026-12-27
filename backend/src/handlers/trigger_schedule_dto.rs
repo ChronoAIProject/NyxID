@@ -3,7 +3,7 @@ use crate::models::trigger_schedule::{IntervalUnit, ScheduleKind, ScheduleSpec};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScheduleTimingDto {
     Cron {
@@ -20,7 +20,7 @@ pub enum ScheduleTimingDto {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, utoipa::ToSchema)]
 pub struct ScheduleDto {
     #[serde(flatten)]
     pub timing: ScheduleTimingDto,

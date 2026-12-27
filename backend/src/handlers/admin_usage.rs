@@ -10,7 +10,7 @@ use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
 use crate::{AppState, errors::AppResult, mw::auth::AuthUser};
 
 #[utoipa::path(
-    get, path = "/api/v1/admin/usage", tag = "Admin",
+    get, operation_id = "admin_usage_get_usage", path = "/api/v1/admin/usage", tag = "Admin",
     params(AdminUsageQuery),
     responses((status = 200, description = "Platform-wide usage", body = AdminUsageResponse),
         (status = 400, description = "Invalid window or filter"),

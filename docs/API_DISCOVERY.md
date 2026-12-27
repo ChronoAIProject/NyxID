@@ -8,7 +8,7 @@ NyxID now documents both its own API surface and the downstream APIs it proxies.
 
 ## NyxID's Own Docs
 
-All docs endpoints require normal NyxID authentication: a session cookie, a bearer token, or another supported authenticated caller.
+The four docs endpoints below accept human account credentials. Registered app tokens follow the [account management policy](API.md#registered-apps-and-account-management). Agent Keys and service accounts cannot fetch this document.
 
 | Endpoint | Purpose |
 |----------|---------|
@@ -16,6 +16,79 @@ All docs endpoints require normal NyxID authentication: a session cookie, a bear
 | `GET /api/v1/docs/openapi.json` | Raw OpenAPI 3.1 JSON for NyxID |
 | `GET /api/v1/docs/asyncapi.json` | Raw AsyncAPI 3.0 JSON for NyxID's streaming protocols |
 | `GET /api/v1/docs/catalog` | Unified catalog page for downstream service docs |
+
+The server builds its own OpenAPI document on request. Scalar reads it directly.
+Downstream tool discovery reads service specifications separately.
+
+For Agent Keys, connected services, the catalog, provider OAuth initiation,
+connect links, LLM status, nodes, triggers and channel management, generators can use these conventions.
+
+- `operationId` identifies a method and path. `security` describes the HTTP
+  carriers. `x-nyxid-credentials` lists the supported classes among
+  `user_session` (cookie or first-party account token), `oauth_client`,
+  `api_key` (ordinary Agent Key), `service_account` and `anonymous`.
+  This list describes possible callers. Resource and scope checks still apply.
+  Delegated and relay tokens have separate policies.
+- `x-nyxid-conditions` records additional checks. `oauth_management_rollout`
+  means the client needs designation when enforcement is enabled.
+  `api_key_write` requires write or admin. `api_key_all_services` requires
+  unrestricted service access. `llm_proxy_scope` requires proxy, proxy:* or
+  llm:proxy except for session cookies. `service_account_key_metadata`
+  selects the scoped metadata projection. `service_account_catalog_editor_only`
+  limits the service-account PUT to catalog recommendations. Chat references,
+  assistant-personal requests and bound links have first-party restrictions.
+- Application errors use [the error envelope](API.md#error-format).
+  A response's `x-nyxid-errors` maps actionable error keys to numeric codes.
+  Preserve unknown keys, details and HTTP status. Body and parameter
+  extraction can fail before the application produces JSON.
+- Redact `x-nyxid-secret: true` fields, including URLs containing grants.
+  `x-nyxid-open-response-values: true` includes all response vocabularies,
+  including statuses, kinds, platforms and tagged variants. Request validators
+  still use the documented input values.
+  Keep unknown values and tolerate new object fields. A required nullable
+  property is always present. An optional non-null property may be absent.
+- An ordinary account GET on `/keys` may provision new connections. Agent Key
+  inventory reads skip provisioning. The two list representations overlap for
+  empty lists. Only custom HTTP link creation uses `Idempotency-Key`.
+
+For [nodes](NODE_PROXY_ARCHITECTURE.md), registration accepts an Agent Key
+with write or admin scope and unrestricted node access (`api_key_all_nodes`).
+Update machine settings and binding priority separately. The agent WebSocket
+at `/nodes/ws` is part of AsyncAPI.
+
+For [trigger management](API.md#inbound-triggers), `automation_requires_session`
+applies to schedules and assistant delivery, including changes to assistant
+delivery. With `automations_filtered`, only first-party callers see automations
+in a list. Replay with preconditions requires a first-party session even for
+ordinary webhooks. The public event ingress has a separate contract.
+
+For [channels](CHANNEL_BOT_RELAY.md), use the platform catalog at runtime.
+Preserve new platforms, fields and capabilities. Managed completion accepts
+platform-specific string fields alongside the label and optional organization.
+Treat all completion inputs as secret. The JSON result uses HTTP 201. With
+`Accept: text/event-stream`, HTTP 200 starts progress events with a `stage`
+and ends with a `result` or an error envelope. The response extension
+`x-nyxid-event-schema` describes the JSON in each data event. A bot create can return 200
+when it reuses an existing bot. A delete can return 200 with a cleanup receipt
+or 204. A conversation message query with `source_event_id` returns one
+source result instead of a page.
+
+- `forward_url_requires_session` covers forwarding changes.
+  `member_bots_require_session` covers listing bots through membership alone.
+  `route_authority_requires_session` covers agent initiation and guest key
+  dedication on conversation writes.
+- `assigned_agent` limits discovery to the calling Agent Key.
+  `assigned_agent_or_bound_reply` allows the assigned key or a callback
+  `reply_token` sent as Bearer within its message and operation limits.
+  `agent_initiation_enabled` and `assigned_agent_or_owner_write` require an
+  opted-in route and the assigned key or a first-party writer. Relay send
+  accepts a JSON `idempotency_key`. Edits return `upstream_message_id` and
+  `edited_at`. Attachment download returns bytes with a response Content-Type.
+- Separate protocols excluded from this management inventory are
+  provider-specific enrollment and migration (Meta, native WhatsApp and
+  Telegram provisioning), guest policy, activities, and relay thread,
+  CommonMark, history and sender lookup operations. The coverage test lists
+  their exact templates.
 
 The AsyncAPI document covers NyxID's current streaming transports:
 - Node agent WebSocket control plane

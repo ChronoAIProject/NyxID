@@ -20,26 +20,48 @@ use crate::{
     mw::auth::AuthUser,
 };
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = ChannelManagedBootstrapResponse)]
 pub struct BootstrapResponse {
     pub available: bool,
+    #[schema(required)]
     pub flow: Option<&'static str>,
+    #[schema(required)]
     pub provider_slug: Option<&'static str>,
     pub required_scopes: &'static [&'static str],
+    #[schema(required)]
     pub authorize_start_url: Option<String>,
     #[serde(flatten)]
     pub fields: BTreeMap<String, String>,
+    #[schema(required)]
     pub graph_version: Option<&'static str>,
+    #[schema(required)]
     pub signup_version: Option<&'static str>,
     pub signup_extras: BTreeMap<String, serde_json::Value>,
     pub feature_types: &'static [&'static str],
 }
 
-#[derive(Deserialize)]
+/// A data event in the optional managed onboarding progress stream.
+#[derive(utoipa::ToSchema, Serialize)]
+#[allow(dead_code)]
+#[serde(untagged)]
+pub(crate) enum ChannelManagedEvent {
+    Progress {
+        stage: String,
+    },
+    Finished {
+        result: Box<CreateChannelBotResponse>,
+    },
+    Failed(Box<crate::errors::ErrorResponse>),
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = ChannelManagedCompleteRequest)]
 pub struct CompleteRequest {
     pub label: String,
     pub target_org_id: Option<String>,
     #[serde(flatten)]
+    #[schema(value_type = BTreeMap<String, String>)]
     pub input: BTreeMap<String, Zeroizing<String>>,
 }
 
@@ -62,6 +84,13 @@ pub(crate) async fn limit(state: &AppState, auth: &AuthUser) -> AppResult<()> {
     Ok(())
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/channel-bots/managed-onboarding/{platform}",
+    operation_id = "channel_managed_bootstrap",
+    params(("platform" = String, Path)),
+    responses((status = 200, body = BootstrapResponse)),
+    tag = "Channel bots"
+)]
 pub async fn bootstrap(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -144,6 +173,14 @@ pub async fn bootstrap(
     ))
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/channel-bots/managed-onboarding/{platform}/complete",
+    operation_id = "channel_managed_complete",
+    params(("platform" = String, Path)),
+    request_body = CompleteRequest,
+    responses((status = 201, body = CreateChannelBotResponse), (status = 200, description = "Accept text/event-stream for JSON events with stage, then result or an error envelope", content_type = "text/event-stream", body = String)),
+    tag = "Channel bots"
+)]
 pub async fn complete(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -196,17 +233,20 @@ pub async fn complete(
     .into_response())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[schema(as = ChannelManagedStartRequest)]
 #[serde(deny_unknown_fields)]
 pub struct StartRequest {
     pub label: String,
     pub target_org_id: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = ChannelManagedStartResponse)]
 pub struct StartResponse {
     pub connection_id: String,
     pub authorization_url: String,
+    #[schema(required)]
     pub attempt_nonce: Option<String>,
 }
 
@@ -216,6 +256,14 @@ impl std::fmt::Debug for StartResponse {
     }
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/channel-bots/managed-onboarding/{platform}/start",
+    operation_id = "channel_managed_start",
+    params(("platform" = String, Path)),
+    request_body = StartRequest,
+    responses((status = 200, body = StartResponse)),
+    tag = "Channel bots"
+)]
 pub async fn start(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -351,6 +399,13 @@ pub(crate) async fn complete_with_link(
     ))
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/channel-bots/{id}/reregister",
+    operation_id = "channel_managed_reregister",
+    params(("id" = String, Path)),
+    responses((status = 204, description = "No content")),
+    tag = "Channel bots"
+)]
 pub async fn reregister(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -376,12 +431,21 @@ pub async fn reregister(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[schema(as = ChannelManagedReconnectRequest)]
 #[serde(deny_unknown_fields)]
 pub struct ReconnectRequest {
     pub connection_id: String,
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/channel-bots/{id}/reconnect",
+    operation_id = "channel_managed_reconnect",
+    params(("id" = String, Path)),
+    request_body = ReconnectRequest,
+    responses((status = 204, description = "No content")),
+    tag = "Channel bots"
+)]
 pub async fn reconnect(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -421,6 +485,13 @@ pub async fn reconnect(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/channel-bots/{id}/managed-setup/repair",
+    operation_id = "channel_managed_repair",
+    params(("id" = String, Path)),
+    responses((status = 200, body = super::channel_bots::ManagedSetupResponse)),
+    tag = "Channel bots"
+)]
 pub async fn repair(
     State(state): State<AppState>,
     auth: AuthUser,

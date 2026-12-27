@@ -146,14 +146,14 @@ async fn decrypt_signing_secret(
     .await
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum NodeOwnerKind {
     User,
     Org,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct NodeOwnerInfo {
     pub kind: NodeOwnerKind,
     pub id: String,
@@ -166,17 +166,19 @@ pub struct NodeWithOwner {
     pub owner: NodeOwnerInfo,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum NodeAdminRole {
     Owner,
     Admin,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct NodeAdminInfo {
     pub user_id: String,
+    #[schema(required)]
     pub display_name: Option<String>,
+    #[schema(required)]
     pub email: Option<String>,
     pub role: NodeAdminRole,
 }

@@ -132,7 +132,7 @@ async fn admission(state: &AppState, actor: &str, org: &str) -> AppResult<()> {
     transfers::check_rollout(&state.db, actor, org, role).await
 }
 
-#[utoipa::path(post,path="/api/v1/billing/transfers",tag="Billing",request_body=CreateTransferRequest,
+#[utoipa::path(post, operation_id = "billing_transfers_create",path="/api/v1/billing/transfers",tag="Billing",request_body=CreateTransferRequest,
     responses((status=200,body=TransferResponse)),security(("bearer_auth"=[])))]
 pub async fn create(
     State(state): State<AppState>,
@@ -368,7 +368,7 @@ pub struct TransferListResponse {
     pub total: u64,
 }
 
-#[utoipa::path(get,path="/api/v1/billing/transfers",tag="Billing",
+#[utoipa::path(get, operation_id = "billing_transfers_list",path="/api/v1/billing/transfers",tag="Billing",
     params(("owner_id"=Option<String>,Query,description="Organization incoming contributions (admin only)"),
         ("destination_org_id"=Option<String>,Query,description="Filter personal contributions by organization"),
         ("mine_only"=Option<bool>,Query,description="Required when using destination_org_id"),

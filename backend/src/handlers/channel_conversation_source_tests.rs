@@ -144,6 +144,12 @@ async fn retained_channel_source_joins_exact_inbound_and_reports_turn_and_reply_
     let query = |index: usize| format!("?source_event_id={}", aliases[index]);
     let (status, first) = read(&app, &owner_token, &route, &query(0)).await;
     assert_eq!(status, StatusCode::OK);
+    crate::api_docs::contract_tests::check_json(
+        "/api/v1/channel-conversations/{id}/messages",
+        "get",
+        "200",
+        &first,
+    );
     assert_eq!(
         first,
         json!({
@@ -209,6 +215,12 @@ async fn retained_channel_source_joins_exact_inbound_and_reports_turn_and_reply_
     );
     let (status, page) = read(&app, &owner_token, &route, "").await;
     assert_eq!(status, StatusCode::OK);
+    crate::api_docs::contract_tests::check_json(
+        "/api/v1/channel-conversations/{id}/messages",
+        "get",
+        "200",
+        &page,
+    );
     assert_eq!(page["total"], 3);
     assert_eq!(page["messages"].as_array().unwrap().len(), 3);
     assert!(

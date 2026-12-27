@@ -25,58 +25,80 @@ use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
 pub struct CatalogEntryResponse {
     pub offering_kind: crate::models::downstream_service::OfferingKind,
     pub topics: Vec<String>,
+    #[schema(required)]
     pub supplier: Option<String>,
+    #[schema(required)]
     pub import_source: Option<crate::services::catalog_import_source::CatalogImportSourceDto>,
 
     pub slug: String,
     pub resource_uri: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub description: Option<String>,
     pub base_url: String,
     pub auth_method: String,
     pub auth_key_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub provider_config_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub provider_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub revocation: Option<CatalogRevocationResponse>,
     pub requires_gateway_url: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub api_key_instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub api_key_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub icon_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub documentation_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub credential_mode: Option<String>,
     // SSH fields
     pub service_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ssh_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ssh_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ssh_ca_public_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ssh_allowed_principals: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ssh_certificate_ttl_minutes: Option<u32>,
     // OAuth config fields
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub authorization_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub token_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub device_code_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub device_verification_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub device_token_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub default_scopes: Option<Vec<String>>,
     pub supports_oauth_scopes: bool,
     /// Curated menu of notable available scopes for this provider (NyxID#917).
@@ -84,25 +106,34 @@ pub struct CatalogEntryResponse {
     /// and a free-form field covers anything not listed. `None` for providers
     /// with no curated catalog.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub scope_catalog: Option<Vec<crate::services::scope_catalog::ScopeCatalogEntry>>,
     /// How safely granted scopes can be removed from an existing connection
     /// (`auto` / `manual` / `unsupported`). Drives the Permissions panel.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub scope_removal: Option<crate::services::scope_catalog::ScopeRemoval>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub supports_pkce: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub device_code_format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub token_endpoint_auth_method: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub token_request_encoding: Option<String>,
     pub oauth_request_headers: HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub extra_auth_params: Option<HashMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub oauth_client_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub client_id_param_name: Option<String>,
     /// Platform OAuth app credentials are provisioned for this provider
     /// (ciphertext presence only). With `credential_mode` "both" this drives
@@ -111,44 +142,61 @@ pub struct CatalogEntryResponse {
     /// Scopes the shared platform OAuth app may request. The picker disables
     /// non-listed scopes on the platform path (they need "your own OAuth app").
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub platform_scope_allowlist: Option<Vec<String>>,
     /// Whether this catalog entry needs credential setup before it can be used
     pub requires_credential: bool,
     // --- Rich metadata for AI agent discovery ---
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub openapi_spec_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub asyncapi_spec_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub homepage_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub repository_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub issues_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub capabilities: Option<crate::services::inference_service::ServiceCapabilitiesView>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub billing: Option<ServiceBilling>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub inference: Option<crate::services::inference_service::InferenceView>,
     pub platform_key: crate::services::inference_service::PlatformKeyView,
+    #[schema(required)]
     pub byok_pricing: Option<crate::services::inference_service::LanePricingView>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub auth_notes: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub known_limitations: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub required_permissions: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub examples_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub recommended_skills: Option<Vec<String>>,
+    #[schema(required)]
     pub recommended_skill_refs: Option<Vec<crate::models::catalog_skill_revision::SkillReference>>,
     pub skills_revision: i64,
     pub skills_manifest_digest: String,
     /// Declared credential fields for `token_exchange` services. Clients
     /// read this to render the correct multi-field credential form.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub token_exchange_credential_fields: Option<Vec<CredentialFieldSpec>>,
     /// Admin-configured default HTTP headers inherited from this catalog
     /// entry (NyxID#356). Read-only on this response; see the admin
@@ -156,6 +204,7 @@ pub struct CatalogEntryResponse {
     /// UI displays these as `(from catalog)` alongside the user's own
     /// entries.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub default_request_headers:
         Option<Vec<crate::models::default_request_header::DefaultRequestHeader>>,
 }
@@ -163,6 +212,7 @@ pub struct CatalogEntryResponse {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CatalogRevocationResponse {
     pub revokes_grant: bool,
+    #[schema(required)]
     pub effect_scope: Option<String>,
 }
 
@@ -171,6 +221,7 @@ pub struct CatalogListResponse {
     pub entries: Vec<CatalogEntryResponse>,
     /// Present only when another visible page exists.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub next_cursor: Option<String>,
 }
 
@@ -178,14 +229,18 @@ pub struct CatalogListResponse {
 pub struct CatalogEndpointResponse {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub description: Option<String>,
     pub method: String,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub parameters: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub request_body_schema: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub request_content_type: Option<String>,
     pub request_body_required: bool,
     pub response: crate::models::service_endpoint::OperationResponseContract,
@@ -195,6 +250,7 @@ pub struct CatalogEndpointResponse {
 pub struct CatalogEndpointsListResponse {
     pub slug: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub openapi_spec_url: Option<String>,
     pub endpoints: Vec<CatalogEndpointResponse>,
 }

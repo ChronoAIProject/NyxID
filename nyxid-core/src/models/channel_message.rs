@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 pub const COLLECTION_NAME: &str = "channel_messages";
 
 /// Completeness of the normalized UTF-8 text at one delivery boundary.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct TextCompleteness {
     pub original_bytes: usize,
     pub truncated: bool,

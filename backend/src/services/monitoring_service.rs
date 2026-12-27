@@ -95,20 +95,31 @@ pub enum Freshness {
 #[derive(Clone, Default, Deserialize, Serialize, ToSchema)]
 pub struct CheckResult {
     pub status: CheckStatus,
+    #[schema(required)]
     pub reachable: Option<bool>,
+    #[schema(required)]
     pub configured: Option<bool>,
     #[serde(default)]
+    #[schema(required)]
     pub source: Source,
     #[serde(default)]
+    #[schema(required)]
     pub path: String,
     #[serde(default)]
+    #[schema(required)]
     pub reason: String,
+    #[schema(required)]
     pub checked_at: Option<DateTime<Utc>>,
+    #[schema(required)]
     pub duration_ms: Option<f64>,
+    #[schema(required)]
     pub status_code: Option<u16>,
     #[serde(default)]
+    #[schema(required)]
     pub freshness: Freshness,
+    #[schema(required)]
     pub interval_ms: Option<f64>,
+    #[schema(required)]
     pub stale_at: Option<DateTime<Utc>>,
 }
 
@@ -121,9 +132,12 @@ pub struct ServiceIdentity {
 pub struct ProbeResult {
     pub service: ServiceIdentity,
     #[serde(default)]
+    #[schema(required)]
     pub health: CheckResult,
     #[serde(default)]
+    #[schema(required)]
     pub snapshot_present: bool,
+    #[schema(required)]
     pub readiness: Option<CheckResult>,
 }
 

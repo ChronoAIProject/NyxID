@@ -881,9 +881,13 @@ NyxID requires PKCE with S256 for all authorization code flows. Ensure:
 
 ### CORS issues
 
-If your frontend makes direct requests to NyxID's OAuth endpoints, ensure
-`FRONTEND_URL` is set to your frontend's origin. NyxID only allows CORS
-from the configured `FRONTEND_URL`.
+The routes under `/oauth` and `/.well-known` allow any origin for GET and POST
+without browser credentials. Cross-origin JavaScript can send `Authorization`,
+`DPoP`, `Content-Type` and `Accept`. Use `credentials: "omit"`. The browser still
+navigates to the authorization page for sign-in and consent.
+
+The private API, including device sign-in under `/api/v1/auth`, allows
+`FRONTEND_URL`, configured frontend aliases and `CORS_ALLOWED_ORIGINS`.
 
 ---
 

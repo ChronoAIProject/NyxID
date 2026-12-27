@@ -312,7 +312,7 @@ pub struct InvoiceDownloadResponse {
 }
 
 #[utoipa::path(
-    get,
+    get, operation_id = "billing_get_usage",
     path = "/api/v1/billing/usage",
     tag = "Billing",
     params(

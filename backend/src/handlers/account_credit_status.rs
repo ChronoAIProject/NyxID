@@ -30,7 +30,7 @@ pub async fn no_store(
     response
 }
 
-#[utoipa::path(get, path = "/api/v1/billing/credit-status", tag = "Billing",
+#[utoipa::path(get, operation_id = "account_credit_status_get", path = "/api/v1/billing/credit-status", tag = "Billing",
     params(AccountQuery), responses((status = 200, body = account_credit_status::Observation),
     (status = 403, description = "Account credit read authority required"),
     (status = 503, description = "Current account observation unavailable")), security(("bearer_auth" = [])))]
