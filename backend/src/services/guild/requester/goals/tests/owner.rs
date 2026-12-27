@@ -8,6 +8,7 @@ pub(super) struct Directory {
     pub(super) organization: Option<String>,
     wrong_subject: bool,
     cut: bool,
+    archived: bool,
     many: bool,
     left: bool,
     leave_on_read: bool,
@@ -23,6 +24,19 @@ impl Directory {
     fn answer(&mut self, r: &Request, owner: &str) -> ResponseTemplate {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         self.calls += 1;
+        if r.url.path() == "/v1/people/workspaces" {
+            assert_eq!(r.method, "POST");
+            assert_eq!(r.body_json::<Value>().unwrap()["subject"], owner);
+            let mut places = vec![
+                json!({"id":id("wsp"),"name":"Test","role":"member","entered":true,
+                "state":if self.archived{"archived"}else{"active"},"owner":{"type":"person","id":owner}}),
+            ];
+            if self.many {
+                places.extend((2..=27).map(|i|json!({"id":format!("wsp_{i:026}"),"name":format!("Place {i}"),"role":"viewer","state":"active","entered":true,"owner":{"type":"person","id":owner}})));
+            }
+            return ResponseTemplate::new(200)
+                .set_body_json(json!({"can_create_for":[],"workspaces":places}));
+        }
         assert_eq!(r.method, "GET");
         assert!(!r.headers.contains_key("acting-as"));
         let token = r.headers["authorization"]
@@ -217,6 +231,33 @@ async fn private_owner_failed_cut_mismatched_and_revoked_reads_are_not_empty_rep
         assert!(failed && !result.to_string().contains("Untrusted test input"));
         assert!(remote.lock().unwrap().left);
         assert_eq!(c.ok(LIST, &json!({})).await["workspaces"], json!([]));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn workspace_owner_sees_active_first_and_archived_only_on_request() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().archived = true;
+        let list = c.ok(LIST, &json!({})).await;
+        assert_eq!(list["workspaces"], json!([]));
+        assert_eq!(list["partial"], false);
+        assert!(list.get("sharing_issues").is_none());
+        assert_eq!(remote.lock().unwrap().calls, 3); // identity before and after, one directory
+        remote.lock().unwrap().many = true;
+        let page = c.ok(LIST, &json!({"include_archived":true})).await;
+        assert_eq!(page["workspaces"][0]["name"], "Place 2");
+        let next = c
+            .ok(
+                LIST,
+                &json!({"include_archived":true,"cursor":page["next_cursor"]}),
+            )
+            .await;
+        assert_eq!(next["workspaces"][0]["state"], "active");
+        assert_eq!(next["workspaces"][1]["name"], "Test");
+        assert_eq!(next["workspaces"][1]["state"], "archived");
+        assert_eq!(next["workspaces"][1]["can_start_goal"], false);
     })
     .await;
 }

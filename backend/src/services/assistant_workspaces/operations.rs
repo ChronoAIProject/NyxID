@@ -946,16 +946,31 @@ pub(super) async fn setup_status(
     .map_err(|_| Error::Unavailable)?
 }
 
+async fn directory_token(state: &AppState) -> Result<header::HeaderValue> {
+    use crate::services::service_account_service;
+    let account = state.guild.as_ref().ok_or(Error::Refused)?;
+    let credential = service_account_service::authenticate_client_credentials(
+        &state.db,
+        &state.config,
+        &state.jwt_keys,
+        &account.service_account_id,
+        account.service_account_secret.expose(),
+        None,
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?;
+    Ok(super::secret_header(zeroize::Zeroizing::new(
+        credential.access_token,
+    ))?)
+}
+
 async fn directory_for(
     state: &AppState,
     person: DirectoryCaller<'_>,
     include_personal: bool,
     target: Option<WorkspaceId>,
 ) -> Result<Value> {
-    use crate::services::{
-        organization_directory::{self, Audience},
-        service_account_service,
-    };
+    use crate::services::organization_directory::{self, Audience};
     use std::collections::{HashMap, HashSet};
 
     person.check(state).await?;
@@ -977,17 +992,7 @@ async fn directory_for(
     if ids.is_empty() && !include_personal {
         return Ok(json!({"can_create_for":[]}));
     }
-    let credential = service_account_service::authenticate_client_credentials(
-        &state.db,
-        &state.config,
-        &state.jwt_keys,
-        &account.service_account_id,
-        account.service_account_secret.expose(),
-        None,
-    )
-    .await
-    .map_err(|_| Error::Unavailable)?;
-    let bearer = super::secret_header(zeroize::Zeroizing::new(credential.access_token))?;
+    let bearer = directory_token(state).await?;
     let mut workspaces = vec![];
     let mut seen = HashSet::new();
     let mut allowed = HashSet::new();

@@ -428,7 +428,11 @@ impl Inventory {
     }
 }
 
-pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value> {
+pub(super) async fn inspect(
+    state: &AppState,
+    actor: Actor<'_>,
+    include_archived: bool,
+) -> Result<Value> {
     let inv = Box::pin(load(state, actor, true)).await?;
     let mut problems = BTreeMap::new();
     if matches!(actor, Actor::Chat(_)) && inv.worker_available {
@@ -437,6 +441,10 @@ pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value>
             .iter()
             .filter(|s| {
                 s.desired
+                    && inv
+                        .workspace_names
+                        .get(&s.workspace_id)
+                        .is_none_or(|v| v["state"] == "active")
                     && (s.status != guild_share::Status::Active
                         || s.organization
                             .as_ref()
@@ -461,18 +469,38 @@ pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value>
             }
         }
     }
+    let shares = |id: &str, org: bool| {
+        let mut rows = inv
+            .shares
+            .iter()
+            .filter(|s| s.agent_id == id && s.desired)
+            .filter_map(|s| {
+                let place = inv.workspace_names.get(&s.workspace_id);
+                if org && place.is_none() {
+                    return None;
+                }
+                let state = place.map(|v| &v["state"]);
+                if !include_archived && state.is_some_and(|s| s != "active") {
+                    return None;
+                }
+                let issue = problems.get(&(s.agent_id.clone(), s.workspace_id.clone()));
+                Some(json!({"id":s.workspace_id,"name":place.map(|v| &v["name"]),
+                    "state":state,"status":s.status,"issue":issue}))
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|s| s["state"] != "active");
+        rows
+    };
     let mut agents: Vec<_> = inv.agents.iter().map(|a| {
         let reason = inv.reason(&a.id);
-        let workspaces:Vec<_>=inv.shares.iter().filter(|s|s.agent_id==a.id && s.desired)
-            .map(|s|json!({"id":s.workspace_id,"name":inv.workspace_names.get(&s.workspace_id).map(|v|&v["name"]),"status":s.status,"issue":problems.get(&(s.agent_id.clone(),s.workspace_id.clone()))})).collect();
+        let workspaces=shares(&a.id,false);
         json!({"id":a.id,"name":a.name,"kind":if a.is_nyxbot(){"nyxbot"}else{"specialist"},
             "mode":a.access_mode_override.unwrap_or(inv.mode),"model":inv.model(a),"ready":reason.is_none(),"reason":reason,
             "workspaces":workspaces,"existing":inv.existing(a)})
     }).collect();
     agents.extend(inv.unavailable.iter().cloned());
     for (a, policy, existing) in inv.specialists.values() {
-        let workspaces=inv.shares.iter().filter(|s|s.agent_id==a.id && s.desired && inv.workspace_names.contains_key(&s.workspace_id))
-            .map(|s|json!({"id":s.workspace_id,"name":inv.workspace_names.get(&s.workspace_id).map(|v| &v["name"]),"status":s.status,"issue":problems.get(&(s.agent_id.clone(),s.workspace_id.clone()))})).collect::<Vec<_>>();
+        let workspaces = shares(&a.id, true);
         agents.push(json!({"id":a.id,"name":a.name,"kind":"specialist","mode":"nyxmode","model":existing["model"],
            "organization":policy,"ready":policy["can_publish"]==true && inv.reason(&a.id).is_none(),"existing":existing,"workspaces":workspaces}));
     }

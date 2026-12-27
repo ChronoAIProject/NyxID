@@ -261,7 +261,11 @@ async fn sharing_reasons_follow_reinvite_role_organization_archive_and_stop() {
         );
         c.remote.viewer.store(false, SeqCst);
         c.remote.archived_workspace.store(true, SeqCst);
-        problem(c, "archived").await;
+        let list = c.ok(LIST, &json!({})).await;
+        assert_eq!(list["workspaces"], json!([]));
+        assert!(list.get("sharing_issues").is_none());
+        let archived = c.ok(LIST, &json!({"include_archived":true})).await;
+        assert_eq!(archived["workspaces"][0]["state"], "archived");
         assert_eq!(c.ok(DRAFT, &draft(c)).await["reason"], "archived");
         c.remote.archived_workspace.store(false, SeqCst);
         c.remote.stopped.store(true, SeqCst);

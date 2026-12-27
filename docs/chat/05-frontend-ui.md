@@ -878,7 +878,9 @@ Explain its workspace-wide read access before saving. Both the coordinator
 picker and the department lead picker disclose any new permission to create
 work. If only the agent’s owner or an organization administrator can grant it,
 show who can do so under **Agents** and allow the appointment without it.
-An unavailable agent stays blocked. Show [the repair action](14-guild.md#departments)
+An unavailable agent stays blocked. Show a neutral **Saving…** while
+publication is pending, including after a repair. Keep appointment disabled
+until the share is ready. Show [the repair action](14-guild.md#departments)
 on an existing lead or coordinator to the person who can grant creation,
 including an ordinary member who owns the agent.
 

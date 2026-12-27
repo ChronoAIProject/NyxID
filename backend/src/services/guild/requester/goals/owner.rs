@@ -20,32 +20,34 @@ fn key(c: &ChatAuthority, m: &Membership) -> String {
 
 pub(super) fn choices(
     c: &ChatAuthority,
-    reader: &delegated::Facts<'_>,
+    places: delegated::Choices<'_>,
     mut shares: Vec<(&Share, Value)>,
 ) -> Vec<Value> {
-    reader
-        .memberships()
-        .iter()
-        .map(|m| {
+    places
+        .rows
+        .into_iter()
+        .map(|(m, state)| {
             let current = shares.iter().position(|(share, row)| {
                 share.workspace_id == m.workspace_id.as_str()
                     && share.member_id == m.member_id.as_str()
                     && row["name"] == facts::text(&m.workspace_name, 64)
                     && m.role != guild_client::contract::org::Role::Viewer
             });
-            if let Some(i) = current {
+            let mut result = if let Some(i) = current {
                 let mut row = shares.swap_remove(i).1;
                 row["visibility"] = json!("workspace");
                 row
             } else {
                 json!({"workspace":key(c,m),"name":facts::text(&m.workspace_name,100),
                 "visibility":"workspace","creation_granted":false,"can_start_goal":false})
-            }
+            };
+            result["state"] = json!(state);
+            result
         })
         .collect()
 }
 
-fn failed() -> AppError {
+pub(super) fn failed() -> AppError {
     AppError::ValidationError("I could not verify the workspace report. Tell the person the read failed. Do not infer that nothing is running or try a different workspace.".into())
 }
 

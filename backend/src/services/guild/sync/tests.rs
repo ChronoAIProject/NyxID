@@ -175,7 +175,7 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
     let next = req.uri().query().is_some_and(|q| q.contains("cursor=next"));
     assert!(req.headers().get("authorization").is_some());
     let result = if path == "/v1/people/workspaces" {
-        let places = if active && !stub.worker.organization_lost.load(Ordering::SeqCst) {
+        let mut places = if active && !stub.worker.organization_lost.load(Ordering::SeqCst) {
             let owner = if let Some(org) = stub.worker.workspace_org.lock().unwrap().as_deref() {
                 json!({"type":"organization","id":org})
             } else if stub.worker.organization_owner.load(Ordering::SeqCst) {
@@ -190,6 +190,9 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
         } else {
             vec![]
         };
+        if stub.second_workspace.load(Ordering::SeqCst) {
+            places.push(json!({"id":other,"name":"Studio","state":"active","role":role,"entered":true,"owner":{"type":"person","id":stub.owner}}));
+        }
         json!({"can_create_for":[],"workspaces":places})
     } else if path == "/v1/me" {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -479,6 +482,26 @@ pub(in crate::services::guild) async fn publish_fixture(
     let remote = stub.worker.clone();
     *remote.agent.lock().unwrap() = agent.into();
     (remote, server)
+}
+
+#[tokio::test]
+async fn workspace_sharing_rechecks_a_lost_connection_but_never_replays_stale_consent() {
+    registration::TEST_READY.scope((), Box::pin(async {
+        let (state, owner, remote, server) = fixture().await;
+        let agent = remote.agent.lock().unwrap().clone();
+        let auth = test_auth_user(&owner);
+        let edit = || serde_json::from_value(json!({"workspace_id":workspace(),"generation":1,"description":"Updated"})).unwrap();
+        *remote.fail_read.lock().unwrap() = Some(("/connections".into(),401));
+        registration::update(&state,&auth,&agent,Some(edit())).await.unwrap();
+        assert!(remote.fail_read.lock().unwrap().is_none());
+        assert!(matches!(registration::update(&state,&auth,&agent,Some(edit())).await,
+            Err(AppError::Conflict(reason)) if reason.contains("Reopen sharing and review the new settings")));
+        let saved = registration::get(&state.db,&auth,&agent).await.unwrap().single;
+        assert_eq!(saved.generation,2);
+        assert_eq!(saved.description.as_deref(),Some("Updated"));
+        server.abort();
+        state.db.drop().await.unwrap();
+    })).await;
 }
 
 #[tokio::test]

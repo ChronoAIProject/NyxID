@@ -55,5 +55,20 @@ async fn workspace_leadership_reads_personal_flags_once_for_a_full_agent_page() 
         assert_eq!(out["items"].as_array().unwrap().len(), PAGE_SIZE);
         assert_eq!(reads.load(Ordering::Relaxed), n);
     }
+    for (status, hint) in [
+        ("pending", "saving"),
+        ("retrying", "saving"),
+        ("blocked", "unavailable"),
+    ] {
+        db.collection::<mongodb::bson::Document>(guild_share::COLLECTION_NAME)
+            .update_one(
+                doc! {"agent_id":"local-0"},
+                doc! {"$set":{"generation":2_i64,"status":status,"tools":"read_and_create"}},
+            )
+            .await
+            .unwrap();
+        let out = agents(&state, person, &ws, &bytes).await.unwrap();
+        assert_eq!(out["items"][0]["leadership"]["status"], hint);
+    }
     db.drop().await.unwrap();
 }

@@ -8,6 +8,7 @@ pub(in crate::services::assistant_workspaces) fn schema() -> Value {
     let string = |n: usize| json!({"type":"string","minLength":1,"maxLength":n});
     json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
         "action":{"type":"string","enum":["list","create","edit","pause","resume","delete"]},
+        "include_archived":{"type":"boolean","description":"Only when listing workspaces and the owner asks for archived ones."},
         "workspace_id":string(30),"id":string(30),
         "revision":{"type":"integer","minimum":1,"maximum":9007199254740991_i64},
         "cursor":string(512),"team_cursor":string(512),
@@ -83,8 +84,19 @@ pub(in crate::services::assistant_workspaces) async fn tool(
         return Err(Error::Refused);
     }
     let Some(id) = args.get("workspace_id") else {
+        let choices = directory
+            .choices(state, args["include_archived"] == true)
+            .await?;
+        let rows = choices
+            .rows
+            .iter()
+            .map(|(m, state)| {
+                json!({"workspace_id":m.workspace_id,"workspace_name":m.workspace_name,
+                "member_id":m.member_id,"role":m.role,"state":state})
+            })
+            .collect::<Vec<_>>();
         check(state, chat, Some(&binding)).await?;
-        return public(json!({"workspaces":directory.memberships,"partial":directory.partial}));
+        return public(json!({"workspaces":rows,"partial":choices.partial}));
     };
     let ws: WorkspaceId = serde_json::from_value(id.clone()).map_err(|_| Error::Invalid)?;
     let Some(place) = directory

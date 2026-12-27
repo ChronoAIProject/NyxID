@@ -35,7 +35,7 @@ use crate::{
 
 use super::{
     READINESS,
-    directory::{Directory, Unavailable},
+    directory::{Directory, DirectoryError},
     limits,
 };
 
@@ -440,8 +440,73 @@ pub(crate) fn valid_description(text: &str) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
-fn changed() -> AppError {
-    AppError::Conflict("Workspace sharing changed. Check this workspace and try again.".into())
+fn settings_changed() -> AppError {
+    AppError::Conflict(
+        "The sharing settings changed. Reopen sharing and review the new settings before you save."
+            .into(),
+    )
+}
+
+fn choose_workspace() -> AppError {
+    AppError::Conflict(
+        "This agent is shared with several workspaces. Choose a workspace and press Stop sharing."
+            .into(),
+    )
+}
+
+fn permissions_changed() -> AppError {
+    AppError::Conflict("The agent’s sharing permissions changed. Reopen sharing and review the permissions before you save.".into())
+}
+
+fn connection_changed() -> AppError {
+    AppError::Conflict("The workspace connection changed. Reopen Agents in this workspace and check the agent before sharing again.".into())
+}
+
+fn access_unverified() -> AppError {
+    AppError::Conflict(
+        "NyxID couldn’t check workspace access. Reopen sharing and try again.".into(),
+    )
+}
+
+fn saving() -> AppError {
+    AppError::Conflict(
+        "Sharing is still updating. Wait for it to finish, then reopen sharing.".into(),
+    )
+}
+
+fn updating() -> AppError {
+    AppError::Conflict(
+        "This sharing option is temporarily unavailable. Reopen sharing after the update.".into(),
+    )
+}
+
+fn review_changed() -> AppError {
+    AppError::Conflict(
+        "The agent changed since the review. Ask NyxBot for a new sharing review.".into(),
+    )
+}
+
+// Only reads can be repeated. Never reload a consent version on the
+// caller's behalf or replay a publication or transaction here.
+async fn verify_read<T, F: Future<Output = Result<T, DirectoryError>> + Send>(
+    state: &AppState,
+    read: impl Fn(Directory) -> F + Send + Sync,
+) -> AppResult<T> {
+    // Reacquire the pooled directory so a 401 can refresh its credential.
+    let attempt = || async { read(Directory::connect(state).await?).await };
+    tokio::time::timeout(limits::DIRECTORY_TIMEOUT, async {
+        match attempt().await {
+            Ok(data) => return Ok(data),
+            Err(DirectoryError::Refused) => return Err(access_unverified()),
+            Err(DirectoryError::Retry(after)) if !after.is_zero() => {
+                tokio::time::sleep(after).await
+            }
+            Err(_) => {}
+        }
+        attempt().await.map_err(|_| access_unverified())
+    })
+    .await
+    .map_err(|_| access_unverified())?
 }
 
 pub(crate) async fn update(
@@ -470,9 +535,9 @@ pub(crate) async fn update(
         };
         let old = current(&state.db, &principal, id, choice.workspace_id.as_str())
             .await?
-            .ok_or_else(changed)?;
+            .ok_or_else(review_changed)?;
         if choice.generation != Some(old.generation) {
-            return Err(changed());
+            return Err(review_changed());
         }
         reconnect = Some(Box::pin(review(state, person, &draft.to_string(), &old, version)).await?);
     }
@@ -522,7 +587,7 @@ pub(crate) async fn share_for_setup(
     let organization = if let Some(version) = reviewed["organization"]["version"].as_str() {
         Some(governance::Publication {
             version: version.to_owned(),
-            mode: serde_json::from_value(reviewed["mode"].clone()).map_err(|_| changed())?,
+            mode: serde_json::from_value(reviewed["mode"].clone()).map_err(|_| review_changed())?,
             confirm_publication: true,
             confirm_restricted_chat: reviewed["organization"]["restricted_chat"] == true,
         })
@@ -538,7 +603,7 @@ pub(crate) async fn share_for_setup(
             workspace_id,
             reconnect_draft: None,
             tools: serde_json::from_value(reviewed["sharing"]["tools"].clone())
-                .map_err(|_| changed())?,
+                .map_err(|_| review_changed())?,
             access: access.or_else(|| organization.as_ref().map(|_| Assignment::Workspace)),
             generation: if organization.is_some() {
                 Some(previous.unwrap_or(0))
@@ -580,12 +645,12 @@ pub(crate) async fn grant_creation(
         _ => return Err(absent()),
     };
     let choice = Choice {
-        leadership: Some(share.remote_id.clone().ok_or_else(changed)?),
+        leadership: Some(share.remote_id.clone().ok_or_else(connection_changed)?),
         workspace_id: share
             .workspace_id
             .clone()
             .try_into()
-            .map_err(|_| changed())?,
+            .map_err(|_| connection_changed())?,
         generation: Some(share.generation),
         tools: Some(Tools::ReadAndCreate),
         access: Some(share.access),
@@ -656,14 +721,14 @@ async fn update_as(
         _ => match all(db, owner, id).await?.as_slice() {
             [] => return Ok(()),
             [row] => row.workspace_id.clone(),
-            _ => return Err(changed()),
+            _ => return Err(choose_workspace()),
         },
     };
     let previous = current(db, owner, id, &workspace).await?;
     if let Some((_, generation)) = withdrawal
         && previous.as_ref().map(|s| s.generation) != Some(generation)
     {
-        return Err(changed());
+        return Err(settings_changed());
     }
     let additional = choice.is_some()
         && previous.is_none()
@@ -678,11 +743,11 @@ async fn update_as(
                 .as_ref()
                 .is_some_and(|s| s.desired || s.may_be_live))
     {
-        return Err(changed());
+        return Err(review_changed());
     }
     if let Some(approval) = &organization {
         if choice.as_ref().is_some_and(|c| c.generation.is_none()) {
-            return Err(changed());
+            return Err(permissions_changed());
         }
         if choice.is_some() || !approval.admin {
             governance::verify(state, &actor.user_id, owner, &workspace).await?;
@@ -698,13 +763,13 @@ async fn update_as(
                 && (row.runtime_id != config.runtime_id
                     || row.workspace_id != choice.workspace_id.as_str())
         }) {
-            return Err(changed());
+            return Err(connection_changed());
         }
         if choice
             .generation
             .is_some_and(|g| g != previous.as_ref().map_or(0, |s| s.generation))
         {
-            return Err(changed());
+            return Err(settings_changed());
         }
         if choice
             .description
@@ -718,7 +783,7 @@ async fn update_as(
             || choice.show_model.is_some())
             && !capability_ready(db, super::CARD_READINESS).await?
         {
-            return Err(changed());
+            return Err(updating());
         }
         let tools = match agent.kind {
             AgentKind::Specialist => choice.tools.unwrap_or_default(),
@@ -732,15 +797,11 @@ async fn update_as(
         if additional && !multiple(db).await? {
             return Err(single_only());
         }
-        let binding = tokio::time::timeout(limits::DIRECTORY_TIMEOUT, async {
-            Directory::connect(state)
-                .await?
-                .binding(choice.workspace_id.clone(), owner, kind)
-                .await
+        let workspace = &choice.workspace_id;
+        let binding = verify_read(state, |directory| async move {
+            directory.binding(workspace.clone(), owner, kind).await
         })
-        .await
-        .unwrap_or(Err(Unavailable))
-        .map_err(|_| AppError::Conflict("NyxID could not verify workspace sharing.".into()))?
+        .await?
         .filter(|b| b.publish && !b.stopped)
         .ok_or_else(|| AppError::BadRequest("Sharing is unavailable in this workspace.".into()))?;
         if kind.is_person() && !enabled(db, owner).await? {
@@ -749,7 +810,7 @@ async fn update_as(
         let member: String = match binding.owner {
             AgentOwner::Member(id) if kind.is_person() => id.into(),
             AgentOwner::Workspace if !kind.is_person() => String::new(),
-            _ => return Err(changed()),
+            _ => return Err(connection_changed()),
         };
         // Only an edit of this exact consent can inherit omitted fields.
         let same = previous.as_ref().filter(|s| {
@@ -777,10 +838,12 @@ async fn update_as(
             )
         });
         if access == Assignment::Department && !super::requester::live(db).await?
-            || access != Assignment::Owner
-                && (choice.generation.is_none() && setup.is_none() || !assignment_ready(db).await?)
+            || access != Assignment::Owner && !assignment_ready(db).await?
         {
-            return Err(changed());
+            return Err(updating());
+        }
+        if access != Assignment::Owner && choice.generation.is_none() && setup.is_none() {
+            return Err(permissions_changed());
         }
         let narrower = if let Some(old) = same.filter(|_| kind.is_person()) {
             tokio::time::timeout(
@@ -788,7 +851,7 @@ async fn update_as(
                 Box::pin(personal::narrower(state, old, access)),
             )
             .await
-            .map_err(|_| changed())??
+            .map_err(|_| access_unverified())??
         } else {
             None
         };
@@ -883,7 +946,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             .is_some()
     {
         if change.legacy_delete {
-            return Err(changed());
+            return Err(choose_workspace());
         }
         if !change.additional || !multiple(db).await? {
             return Err(single_only());
@@ -899,7 +962,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         return Err(absent());
     }
     if old.as_ref().map(|r| r.generation) != change.previous {
-        return Err(changed());
+        return Err(settings_changed());
     }
     if let Some(t) = &change.target
         && let Some(remote) = &t.leadership
@@ -915,7 +978,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
                 && s.tools != Tools::ReadAndCreate
         })
     {
-        return Err(changed());
+        return Err(permissions_changed());
     }
     let consent = match &change.organization {
         Some(approval) => approval.confirm(db, tx, change, old.as_ref()).await?,
@@ -970,8 +1033,11 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
                 && change.setup.is_none()
                 && row.runtime_id == target.runtime_id
                 && row.workspace_id == target.workspace_id;
-            if row.lease_id.is_some() || (!rebind && (row.desired || row.may_be_live)) {
-                return Err(changed());
+            if row.lease_id.is_some() {
+                return Err(saving());
+            }
+            if !rebind && (row.desired || row.may_be_live) {
+                return Err(connection_changed());
             }
             if !rebind {
                 row.remote_id = None;

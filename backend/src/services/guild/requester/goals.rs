@@ -62,6 +62,7 @@ pub(crate) fn schema(name: &str) -> Value {
     }
     match name {
         LIST => {
+            properties["include_archived"] = json!({"type":"boolean","description":"Only when asked for archived workspaces. Active workspaces come first."});
             properties["cursor"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
         }
         CONTACTS => {}
@@ -129,7 +130,7 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Ask the workspace coordinator a question about the whole workspace. Requires workspace-wide read access. The answer returns here automatically."
         }
         LIST => {
-            "Look up workspaces first. In private, NyxBot reads all the person’s memberships. Follow next_cursor. Ask if ambiguous. Offer setup only on a complete empty lookup. Only start a goal if can_start_goal."
+            "Look up workspaces first. Default to active workspaces. In private use include_archived only on request. Follow next_cursor with the same options. Ask if ambiguous. Offer setup only on a complete empty lookup. Only start a goal if can_start_goal."
         }
         CREATE => {
             "Start one workspace goal for the owner. In chat omit agent_id. It goes to the appointed coordinator or NyxBot. During assigned work give a child to an eligible agent_id. Report the key and Map link or the pending receipt. Never poll or repeat a pending create."
@@ -173,7 +174,7 @@ pub(super) struct Scope {
     pub(super) destination: Option<Destination>,
     shares: Vec<Share>,
     unavailable: Vec<Share>,
-    incomplete: bool,
+    truncated: bool,
     message_card: Option<String>,
 }
 
@@ -331,7 +332,7 @@ async fn scope(
         message_card,
         prior,
         destination,
-        incomplete: shares.len() != count,
+        truncated: count > 25,
         unavailable,
         shares,
         thread: Box::new(thread),
@@ -421,11 +422,27 @@ async fn workspaces(
     args: &Value,
 ) -> AppResult<Value> {
     use crate::services::assistant_workspaces::setup;
+    let choices = match owner {
+        Some(reader) => Some(
+            Box::pin(reader.choices(args["include_archived"] == true))
+                .await
+                .map_err(|_| owner::failed())?,
+        ),
+        None => None,
+    };
+    let skip = |share: &Share| {
+        choices
+            .as_ref()
+            .is_some_and(|dir| dir.skip_shares.contains(share.workspace_id.as_str()))
+    };
     let mut rows = vec![];
-    let mut partial = s.incomplete;
-    let mut missing: Vec<_> = s.unavailable.iter().collect();
+    let mut missing: Vec<_> = s.unavailable.iter().filter(|s| !skip(s)).collect();
+    let mut partial = s.truncated || !missing.is_empty();
     let mut organizations = vec![];
     for share in &s.shares {
+        if skip(share) {
+            continue;
+        }
         let Ok(a) = Access::for_share(state, share).await else {
             partial = true;
             missing.push(share);
@@ -482,9 +499,9 @@ async fn workspaces(
         });
         partial |= !issues.is_empty();
     }
-    let mut rows = if let Some(reader) = owner {
-        partial |= reader.partial();
-        owner::choices(c, reader, rows)
+    let mut rows = if let Some(places) = choices {
+        partial |= places.partial;
+        owner::choices(c, places, rows)
     } else {
         rows.into_iter().map(|(_, row)| row).collect()
     };
@@ -858,7 +875,7 @@ impl Prepared {
                 .iter()
                 .zip(&self.scope.unavailable)
                 .any(|(x, y)| selector(chat_of(c), x) != selector(chat_of(c), y))
-            || current.incomplete != self.scope.incomplete
+            || current.truncated != self.scope.truncated
             || current.shares.iter().zip(&self.scope.shares).any(|(x, y)| {
                 selector(chat_of(c), x) != selector(chat_of(c), y) || x.tools != y.tools
             })
