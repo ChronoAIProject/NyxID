@@ -2434,7 +2434,7 @@ async fn load_callable_user_services(
     // Organization specialists are bound to their organization, so avoid
     // loading personal rows that the service scope will discard. For an
     // allow-list, filter before credential and node-route batches as well.
-    let personal_services: Vec<UserService> =
+    let mut personal_services: Vec<UserService> =
         if matches!(service_scope, ServiceScope::Organization { .. }) {
             Vec::new()
         } else {
@@ -2536,6 +2536,16 @@ async fn load_callable_user_services(
             .await?
     };
     let catalog_map: HashMap<_, _> = catalogs.into_iter().map(|c| (c.id.clone(), c)).collect();
+    let visible = |service: &UserService| {
+        let active = service
+            .catalog_service_id
+            .as_ref()
+            .and_then(|id| catalog_map.get(id))
+            .is_some_and(|catalog| catalog.is_active);
+        super::user_service_service::visible_in_inventory(service, active)
+    };
+    personal_services.retain(visible);
+    org_services.retain(|(service, _)| visible(service));
 
     // Batch-load active API keys
     all_api_key_ids.sort_unstable();

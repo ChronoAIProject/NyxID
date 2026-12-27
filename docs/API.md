@@ -4053,7 +4053,10 @@ User's proxy routing configuration (binds endpoint + key + auth config + optiona
 
 #### GET /api/v1/user-services
 
-List user's service bindings.
+List the user's personal and organization service bindings. This read omits
+automatic connections with a missing or inactive catalog service. It does not
+provision or delete connections. Explicit connections keep their existing
+visibility.
 
 **Auth:** Required
 
