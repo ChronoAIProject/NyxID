@@ -1736,6 +1736,7 @@
   "{{count}} threads_other": "{{count}} 個對話",
   "{{count}} unread": "{{count}} 則未讀",
   "{{count}} updates": "{{count}} 則更新",
+  "{{count}}+ unread": "{{count}}+ 則未讀",
   "{{department}} · Lead {{name}}": "{{department}} · 負責人 {{name}}",
   "{{greeting}}, {{name}}. ": "{{greeting}}，{{name}}。",
   "{{greeting}}. ": "{{greeting}}。",

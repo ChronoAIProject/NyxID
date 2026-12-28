@@ -119,7 +119,8 @@ export const notificationSummarySchema = z.object({
   by_kind: z
     .partialRecord(notificationKindSchema, z.number().int().nonnegative())
     .optional(),
-  /** Unseen rows that are still active (pending decisions included). */
+  /** Older activity can be omitted. The decision count remains exact. */
+  unread_count_truncated: z.boolean().optional(),
   unread_count: z.number().int().nonnegative().default(0),
   /** Unseen pending decisions; shown distinctly on the bell. */
   needs_decision_count: z.number().int().nonnegative().default(0),

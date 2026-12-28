@@ -469,7 +469,7 @@ export function NotificationsPanel({
             onClick={markAll}
             disabled={
               !asOf ||
-              (summary.data?.unread_count ?? 0) === 0 ||
+              ((summary.data?.unread_count ?? 0) === 0 && !summary.data?.unread_count_truncated) ||
               markRead.isPending
             }
           >

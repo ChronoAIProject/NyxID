@@ -441,6 +441,30 @@ test("Android filters expose the server summary counts with their labels", () =>
   x.h.unmount();
 });
 
+test("Android distinguishes partial activity from exact decisions", () => {
+  const x = setup({
+    platform: "android",
+    summary: { unread_count: 12, unread_count_truncated: true, needs_decision_count: 2,
+      by_kind: { automation_result: 10 } },
+  });
+  const filters = x.all().find((node) => node.type === "SegmentControl")!;
+  const [all, decisions, automations] = filters.props.segments;
+  assert.equal(all.accessibilityLabel, "All, 12+");
+  assert.equal(decisions.accessibilityLabel, "Needs you, 2");
+  assert.equal(automations.accessibilityLabel, "Automations, 10+");
+  x.h.unmount();
+});
+
+test("older activity can still be marked read when the sampled rows are hidden", () => {
+  const x = setup({
+    platform: "android",
+    pages: [{ items: [], as_of: AS_OF, next_cursor: null }],
+    summary: { unread_count: 0, unread_count_truncated: true, needs_decision_count: 0 },
+  });
+  assert.equal(x.optionsButton().props.disabled, false);
+  x.h.unmount();
+});
+
 test("Android notification options open only while mark-all is available", () => {
   const x = setup({
     platform: "android",

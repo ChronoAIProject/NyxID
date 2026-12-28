@@ -206,7 +206,8 @@ export function useNotificationIndicator(active: boolean) {
     live,
     unread,
     needsDecision,
-    badge: notificationBadge(unread),
+    truncated: summary.data?.unread_count_truncated,
+    badge: notificationBadge(unread, summary.data?.unread_count_truncated),
     markers,
   };
 }

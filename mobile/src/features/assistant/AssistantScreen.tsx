@@ -1069,6 +1069,7 @@ export function AssistantScreen({
             bell.enabled
               ? {
                   unread: bell.unread,
+                  truncated: bell.truncated,
                   needsDecision: bell.needsDecision,
                   disabled: headerDisabled,
                   onPress: () => selectOption("openNotifications"),
@@ -1127,6 +1128,7 @@ export function AssistantScreen({
     newChatDisabled,
     bell.enabled,
     bell.unread,
+    bell.truncated,
     bell.needsDecision,
     quickRail,
     focused,

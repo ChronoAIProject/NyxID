@@ -33,6 +33,7 @@ export function ChatHeaderActions({
   onSettings: () => void;
   notifications?: {
     unread: number;
+    truncated?: boolean;
     needsDecision: number;
     disabled?: boolean;
     onPress: () => void;
@@ -42,7 +43,7 @@ export function ChatHeaderActions({
   const { t } = useAppLanguage();
   const { colors } = useTheme();
   const notificationCount = notifications
-    ? notificationBadge(notifications.unread || notifications.needsDecision)
+    ? notificationBadge(notifications.unread || notifications.needsDecision, notifications.unread > 0 && notifications.truncated)
     : undefined;
   const options: ChatMenuOption[] = [
     { id: "details", label: t("Chat details"), Icon: Info, onPress: onDetails },
@@ -54,6 +55,7 @@ export function ChatHeaderActions({
             accessibilityLabel: notificationBellLabel(
               notifications.unread,
               notifications.needsDecision,
+              notifications.truncated,
             ),
             badge: notificationCount,
             badgeColor:

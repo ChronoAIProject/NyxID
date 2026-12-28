@@ -20,6 +20,7 @@ type Segment = {
   id?: string;
   label: string;
   count?: number;
+  countTruncated?: boolean;
   accessibilityLabel?: string;
   icon?: ReactNode;
 };
@@ -273,7 +274,7 @@ function segmentContent(
             numberOfLines={adaptive || measuring ? 1 : undefined}
             style={[styles.countText, active && styles.countTextActive]}
           >
-            {seg.count}
+            {seg.count}{seg.countTruncated ? "+" : null}
           </Text>
         </View>
       ) : null}

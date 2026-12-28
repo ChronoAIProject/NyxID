@@ -244,6 +244,7 @@ export function WorkspaceDrawer({
                 accessibilityLabel={notificationBellLabel(
                   notifications.unread,
                   notifications.needsDecision,
+                  notifications.truncated,
                 )}
                 accessibilityState={{
                   selected: currentRoute === "Notifications",
