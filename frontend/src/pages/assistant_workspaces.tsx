@@ -1,6 +1,7 @@
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
 import { useStartsMaximum } from "@/hooks/use-workspace-starts";
+import { WorkspaceCosts } from "@/components/assistant/workspace-costs";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
@@ -638,7 +639,7 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
 function QuickReassign({ board, item, picker }: { board: Board; item: Item; picker: Picker }) {
   const [open, setOpen] = useState(false);
   const agents = useWorkspacePages({ ...board, view: "agents", filters: { may_start_for: item.id } }, schema.agent, { enabled: open });
-  return <Change board={board} kind="assign" target={item.id} picker={{ ...picker, agents }}
+  return <Change board={board} kind="assign" item={item} target={item.id} picker={{ ...picker, agents }}
     current={item.assignee} onOpen={setOpen} />;
 }
 
@@ -797,9 +798,9 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       <WorkCost cost={item.cost} unit={picker.workspace.spend_unit} />
       {away && <OfflineWork label={away} />}
       {canPlan && <div className="mt-3 flex flex-wrap gap-2">
-        {canStart && <Change board={board} kind="start" target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
+        {canStart && <Change board={board} kind="start" item={item} target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
         {["queued", "backlog", "working"].includes(item.status) &&
-          <Change board={board} kind="assign" target={id} picker={picker} current={item.assignee} working={item.status === "working"} />}
+          <Change board={board} kind="assign" item={item} target={id} picker={picker} current={item.assignee} working={item.status === "working"} />}
       </div>}
       {writable && item.status === "waiting" && item.waiting_for?.type === "authorization" && item.resume_run &&
         <ResumeWork key={item.resume_run} board={board} item={id} run={item.resume_run} />}
@@ -918,14 +919,15 @@ function decisionLabel(choice: Decision) {
   return label(choice);
 }
 
-function Change({ board, kind, target = "", picker, choices = [], options = [], restart, current, working, initialOpen, question, onOpen }: {
-  initialOpen?: boolean; question?: string; onOpen?: (value: boolean) => void;
+function Change({ board, kind, item, target = "", picker, choices = [], options = [], restart, current, working, initialOpen, question, onOpen }: {
+  initialOpen?: boolean; question?: string; item?: Item; onOpen?: (value: boolean) => void;
   board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[];
   options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
 }) {
   const navigate = useNavigate();
   const [open, toggle] = useState(initialOpen ?? false);
   const setOpen = (value: boolean) => { toggle(value); onOpen?.(value); };
+  const [checks, setChecks] = useState(0);
   const submit = useWorkspaceChange(board);
   const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "" } });
   const requested = form.watch("choice");
@@ -950,7 +952,7 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
   const agent = startingAgent ? picker?.agents.rows.find((a) => a.id === current.id) : agents.find((a) => a.id === assignee);
   const selected = agent ?? department;
   const missing = pick && !!assignee && !selected;
-  const blocked = missing || (pick && kind !== "create" && !selected) || (kind === "decide" && !choice)
+  const blocked = checks > 0 || missing || (pick && kind !== "create" && !selected) || (kind === "decide" && !choice)
     || (startingAgent && !agent);
   const title = {
     start: restart ? translateUi("Start again") : translateUi("Start work"),
@@ -1036,7 +1038,6 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
             {(department || startingDepartment) && <div role="status" className="space-y-1 type-secondary text-text-secondary">
               {startingDepartment && <p>{picker.who(current)}</p>}
               {department && <DepartmentRouting routing={department.routing} />}
-              <p>{translateUi("The organization pays for its agents. Each personal agent’s owner pays for its work.")}</p>
             </div>}
           </>}
           {(pick || startingAgent) && picker && <>
@@ -1051,14 +1052,11 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
               <bdi>{picker.labels.lines.get(agent.id)}</bdi>
             </p>}
             {agent && <PublicDetails agent={agent} />}
-            {agent && <p role="status" className={secondary}>
-              {agent.owner.type === "workspace"
-                ? translateUi("The organization pays for this agent’s work.")
-                : agent.owner.id === picker.member
-                  ? translateUi("You pay for this agent’s work.")
-                  : translateUi("The agent’s owner pays for this work.")}
-            </p>}
           </>}
+          {open && picker && (pick || kind === "start") && <WorkspaceCosts board={board} checks={setChecks}
+            owner={agent?.owner} member={picker.member} item={item}
+            department={department ?? picker.departments.rows.find(d => d.id === item?.department_id)}
+            departmentId={department?.id ?? item?.department_id} />}
           {needsText && <Label className="block space-y-2"><span>{field}</span>
             {choices.length ? <NativeSelect required {...form.register("text")}>
               <option value="">{translateUi("Select an answer")}</option>

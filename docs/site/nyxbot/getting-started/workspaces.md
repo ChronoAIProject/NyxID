@@ -15,7 +15,10 @@ the first message in your private chat and send it when you're ready.
 Chatting can use credits. NyxBot proposes a team and shows how the agents
 work together. Change the plan in chat or on the card.
 
-Review each agent's access and choose **Create workspace** on the card.
+Review each agent's access and check [who pays](#costs-and-activity).
+**Start the goal now** starts off. Turn it on only if you want the agents
+to begin when setup finishes. Reopening the same review keeps your choice.
+Confirm the coordinator and choose **Create workspace**.
 
 To do it yourself, choose **Create it myself** or, if you already have a
 workspace, **Create workspace**. Enter a name and choose **Create workspace**.
@@ -165,8 +168,8 @@ Try “Every weekday at 9 am in London, have the workspace coordinator check
 our open issues.” Follow the review link and confirm once. Your workspace
 keeps the schedule even when you close the chat.
 
-Each agent's owner pays for its runs. The workspace owner pays for workspace
-agents. Agents on your computer need it to be on. Use the list to see the
+Check [who pays and the limits](#costs-and-activity) before switching on
+recurring work. Agents on your computer need it to be on. Use the list to see the
 next local start and open the last result. You can change, pause or delete
 your schedules. Deleting a schedule leaves the work it already started.
 
@@ -217,8 +220,15 @@ start. Actions they already took are not undone.
 
 ## Costs and activity
 
-The owner of an agent pays for its work. An organization pays for its own
-agents. If the credits of the one who pays run out, the work waits.
+You pay for your own agents. An organization pays for its agents. Eligible
+work uses free credits before paid credits. If you have no credits, open
+**Billing** from the review to check your account.
+
+By default, new work pauses at about 20 credits for one goal and its parts
+or 100 credits across the workspace in 24 hours. Costs can arrive after
+work finishes, so the total can be higher. Check the amounts in the review
+before starting. The number of starts is a separate limit.
+
 **Activity** shows what happened, what it cost and how much of the
 limits is left. Open an item to see its own cost and the cost of all
 its parts separately. Ask NyxBot for this month’s total, or for costs by

@@ -495,6 +495,13 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
         json!(crate::services::guild::requester::live(&state.db).await?);
     card["can_choose_access"] =
         json!(crate::services::guild::registration::assignment_ready(&state.db).await?);
+    // Creation sets only the start count and window. The receiver supplies
+    // its standard spend ceilings, just as for a manually created workspace.
+    let defaults = guild_client::contract::common::WorkspaceLimits::DEFAULTS.ceilings;
+    card["spend_limits"] = json!({
+        "goal": defaults.max_spend_micros_per_root.map(|n| n.to_string()),
+        "period": defaults.max_spend_micros_per_period.map(|n| n.to_string()),
+    });
     card["daily_starts"] = json!(
         payload["daily_starts"]
             .as_u64()

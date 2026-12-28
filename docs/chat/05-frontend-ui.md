@@ -872,6 +872,11 @@ and waits for another submission. An empty board points to sharing an agent
 and, where supported, connecting a computer. Explain that unassigned work
 waits until an agent can take it.
 
+Before creating, assigning or starting work, show who pays, how credits
+are used and the [spending limits](14-guild.md#assistant-workspaces).
+Wait for the initial reads before a start. Show unavailable information as
+such. A person with no available credits gets a link to **Billing**. Only
+check the person's own funding and organization funding they can manage.
 Translate known service failures and question instructions. Preserve the
 original work, answers, agent explanations and runner commands.
 
@@ -1053,8 +1058,10 @@ explains the effect on incoming work before saving. An unavailable agent
 shows its reason and prevents approval. Each agent confirmation and the
 final decision (including the coordinator) bind to the displayed version
 and digest. A conflict requires fresh review. Expired and refused proposals
-cannot be used. A create-ready version shows editable daily starts and a
-checked-by-default goal choice. Explain coordinator visibility before Create.
+cannot be used. A create-ready version shows editable daily starts, costs
+and **Start the goal now**, initially off. Reopening approval on that draft
+keeps the choice. A different draft starts with it off. Explain coordinator
+visibility before Create.
 Older approvals stay inert. Poll progress while creating. Show blocked steps
 with reasons, a link to the workspace and an owner-only retry on the card
 and workspace page. A [prefix conflict](14-guild.md#workspace-setup-in-chat)
@@ -1234,8 +1241,10 @@ The workspace board opens the [recurring work](14-guild.md#recurring-work)
 list on demand. Show the schedule in its configured zone and the next start
 in the viewer's local time. Presets cover exact intervals, hourly, daily,
 weekdays and weekly. Advanced accepts five cron fields. Default to the
-browser zone, the coordinator and skipping overlaps. Show who pays and
-when a computer must be on before saving. A private review link opens a
+browser zone, the coordinator and skipping overlaps. Show the same payer,
+funding and limits before creating, editing or switching on a schedule or
+GitHub rule, including linked reviews. Say when a computer must be on.
+A private review link opens a
 preview with one signed-in action. GitHub issue proposals allow edits before
 confirmation. Show the repository, label, author policy, target, work text
 and selected personal connection. Keep manual webhook setup secrets only

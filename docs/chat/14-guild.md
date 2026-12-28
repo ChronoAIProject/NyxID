@@ -86,6 +86,17 @@ The [first visit](05-frontend-ui.md#workspaces) offers private setup or
 name-only creation. A name suggests a prefix locally. Creating a personal
 workspace needs no agent and starts no work by itself.
 
+Before a start, show the receiver's existing spending limits. The defaults
+are about 20 credits per root goal including its parts and 100 per workspace
+in a rolling day. For existing workspaces use the current limits and
+period meters. Show a different rolling window separately from the daily
+ceiling and include tighter assignment limits when available. These checks
+pause starts. Costs reported after execution can take the total higher.
+The amounts describe usage across payers. They never reserve funds or
+authorize a charge. Each personal agent's owner pays for it and the
+workspace owner pays for workspace agents. Show eligible free credits,
+wallet availability and a way to open Billing only within existing access.
+
 The directory carries `partial: true` when any page may omit workspaces.
 Show the available entries with a warning. An omitted destination proves
 neither loss of membership nor a unique match by name. Apply the same rule
@@ -690,6 +701,10 @@ model tool can decide or apply. The decision, erasure fence and metadata-only
 audit commit together. Drafts expire seven days after the first draft.
 Create binds the reviewed version, explicit start choice and daily starts
 (default 200 over a rolling 24 hours, including questions to agents).
+The web choice starts off. Leaving it off skips the goal step. The server
+requires the choice even when false. The card reports the receiver contract's
+default spending limits for the new workspace. Older cards use the same
+defaults on the page.
 Both draft tools accept optional daily_starts. Omission preserves an existing
 draft's choice. The page uses the same default on creation. Owners and admins
 can change the start count in workspace settings at the current revision.

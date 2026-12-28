@@ -1,3 +1,4 @@
+import { WorkspaceCosts } from "./workspace-costs";
 import { useId, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { CalendarClock, ChevronDown } from "lucide-react";
@@ -64,13 +65,6 @@ function actionText(action: RecurringOp) {
   }
 }
 
-function Cost({ owner, member }: { owner?: Actor; member?: string | null }) {
-  return <p className={secondary}>{owner?.type === "member" && owner.id === member
-    ? t("You pay each time your agent runs. Other agents’ owners pay for their runs.")
-    : t("Each agent’s owner pays for its runs. The workspace owner pays for workspace agents.")}{" "}
-    {t("Agents on your computer can only work while it’s on.")}</p>;
-}
-
 function Details({ row }: { row: Pick<Recurring, "name" | "title" | "goal" | "cron" | "time_zone" | "overlap" | "missed"> }) {
   return <div className="space-y-2 [overflow-wrap:anywhere]">
     <p className="type-section-heading"><bdi>{row.name}</bdi></p>
@@ -94,6 +88,7 @@ function Explanation({ action }: { action: RecurringOp }) {
 export function RecurringReview({ board, proposal, children }: { board: Board; proposal: string; children: ReactNode }) {
   const review = useWorkspaceRead({ ...board, view: "recurring", filters: { proposal } }, recurringReview);
   const submit = useWorkspaceChange(board);
+  const [checks, setChecks] = useState(0);
   const pending = review.data && "change" in review.data ? review.data : undefined;
   const row = pending?.change;
   const back = <Link className="type-action-link text-violet-deep" to="/assistant/workspaces"
@@ -116,10 +111,13 @@ export function RecurringReview({ board, proposal, children }: { board: Board; p
     <p><Explanation action={row.action} /></p>
     <Details row={row} />
     {row.target_name && <p>{t("Assigned to")} · {row.department_name && <><bdi>{row.department_name}</bdi> · </>}<bdi>{row.target_name}</bdi></p>}
-    <Cost owner={row.agent_owner} member={row.member} />
+    {row.action !== "pause" && row.action !== "delete" && <>
+      <WorkspaceCosts board={board} checks={setChecks} owner={row.agent_owner} member={row.member} departmentId={row.department_id} />
+      <p className={secondary}>{t("Agents on your computer can only work while it’s on.")}</p>
+    </>}
     {submit.isError && <p role="alert">{problem(submit.error)}</p>}
     <div className="flex flex-wrap items-center gap-4">
-      <Button disabled={submit.isPending || submit.isError || review.isFetching}
+      <Button disabled={submit.isPending || submit.isError || review.isFetching || checks > 0}
         onClick={() => submit.mutate({ kind: "recurring", proposal, review: digest })}>{actionText(row.action)}</Button>
       {back}
     </div>
@@ -200,6 +198,7 @@ function Editor({ props, selection: { row, action }, close }: {
   const zonesId = useId();
   const { board, member, coordinator, who, agents, departments } = props;
   const submit = useWorkspaceChange(board);
+  const [checks, setChecks] = useState(0);
   const edit = action === "edit" || action === "create";
   const initial = row ? row.department_id ?? row.assignee?.id ?? "" : coordinator ?? "";
   const form = useAppForm({ defaultValues: {
@@ -236,7 +235,7 @@ function Editor({ props, selection: { row, action }, close }: {
   const offered = (showCoordinator && initial === coordinator) || choices.some(a => a.id === initial) ||
     leads.some(d => d.department.id === initial);
   const keeping = !!row && fields.assignee === initial;
-  const canSave = action === "delete" ? props.participant : props.writable &&
+  const canSave = action === "delete" ? props.participant : props.writable && checks === 0 &&
     (!edit || keeping || !!lead || choices.some(a => a.id === fields.assignee));
   const timeInput = fields.frequency !== "advanced" && fields.frequency !== "minutes";
   return <Dialog open onOpenChange={value => { if (!value && !submit.isPending) close(); }}>
@@ -329,7 +328,11 @@ function Editor({ props, selection: { row, action }, close }: {
             <Details row={row} />
             <p>{t("Assigned to")} · <bdi>{who(row.assignee)}</bdi></p>
           </>}
-          <Cost owner={target?.owner} member={member} />
+          {action !== "pause" && action !== "delete" && <>
+            <WorkspaceCosts board={board} checks={setChecks} owner={target?.owner} member={member}
+              department={departments.rows.find(d => d.id === fields.assignee)} />
+            <p className={secondary}>{t("Agents on your computer can only work while it’s on.")}</p>
+          </>}
           {submit.isError && <p role="alert">{problem(submit.error)}</p>}
         </DialogBody>
         <DialogFooter>

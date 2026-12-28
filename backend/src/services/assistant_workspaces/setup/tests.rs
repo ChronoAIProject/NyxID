@@ -95,6 +95,21 @@ pub(super) fn edit(card: &Value, plan: Value) -> Request {
 }
 
 #[test]
+fn workspace_setup_creation_requires_an_explicit_start_choice() {
+    let mut request = json!({"version":1,"digest":"reviewed","confirm_coordinator":true});
+    assert!(serde_json::from_value::<Create>(request.clone()).is_err());
+    for value in [false, true] {
+        request["start_goal"] = json!(value);
+        assert_eq!(
+            serde_json::from_value::<Create>(request.clone())
+                .unwrap()
+                .start_goal,
+            value
+        );
+    }
+}
+
+#[test]
 fn workspace_setup_closed_shape_tree_modes_and_bounds() {
     let valid = plan("own");
     let check = |p: Value, human| {

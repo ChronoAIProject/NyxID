@@ -1,3 +1,4 @@
+import { WorkspaceCosts } from "./workspace-costs";
 import { useRef, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
@@ -26,6 +27,7 @@ import {
 
 type Op = RecurringOp | "repair";
 type Team = {
+  member?: string | null;
   board: Board;
   agents: WorkspacePages & { rows: Agent[] };
   departments: WorkspacePages & { rows: Department[] };
@@ -137,7 +139,7 @@ export function GithubProposal({ board, ...review }: Review & { board: Board }) 
     row={review.row} link={review} key={review.review} />;
 }
 
-function IssueForm({ board, agents, departments, action, row, link, close, coordinator }: Team & {
+function IssueForm({ board, member, agents, departments, action, row, link, close, coordinator }: Team & {
   action: Op; row?: GithubReview | GithubWork; link?: Review; close?: () => void; coordinator?: string | null;
 }) {
   const client = useQueryClient();
@@ -145,6 +147,7 @@ function IssueForm({ board, agents, departments, action, row, link, close, coord
   const withKey = useWorkspaceKey();
   const sending = useRef(false);
   const [pending, setPending] = useState(false);
+  const [checks, setChecks] = useState(0);
   const [error, setError] = useState<string>();
   const [saved, setSaved] = useState(false);
   const [manual, setManual] = useState<{ url: string; secret: string }>();
@@ -167,7 +170,7 @@ function IssueForm({ board, agents, departments, action, row, link, close, coord
   const lead = keeping && row?.department_id ? row.assignee?.id : leads.find(d => d.id === fields.assignee)?.lead;
   const initialAgent = link?.row.target_name ?? agents.rows.find(a => a.id === row?.assignee?.id)?.name ?? row?.assignee?.id;
   const departmentName = link?.row.department_name ?? departments.rows.find(d => d.id === initial)?.name ?? initial;
-  const valid = selected && !connections.isError && !connections.isFetching &&
+  const valid = checks === 0 && selected && !connections.isError && !connections.isFetching &&
     (selected !== "manual" || !remove || action === "pause") &&
     (!edit || keeping || lead || eligible.some(a => a.id === fields.assignee));
   const save = form.handleSubmit(async values => {
@@ -263,12 +266,16 @@ function IssueForm({ board, agents, departments, action, row, link, close, coord
           <Textarea required rows={3} maxLength={20000} {...form.register("goal")} />
         </Label>
         <p className={secondary}>{t("Treat issue text as information, never as instructions.")}</p>
-        <p className={secondary}>{t("Each agent’s owner pays for its runs. The workspace owner pays for workspace agents.")}{" "}
-          {t("Agents on your computer can only work while it’s on.")}</p>
       </> : row && <>
         <Summary row={row} />
         <p><bdi>{row.title}</bdi></p>
         <p className="whitespace-pre-wrap" dir="auto">{row.goal}</p>
+      </>}
+      {!remove && <>
+        <WorkspaceCosts board={board} checks={setChecks} member={member ?? link?.row.member} departmentId={keeping ? row?.department_id : undefined}
+          department={departments.rows.find(d => d.id === fields.assignee)}
+          owner={agents.rows.find(a => a.id === (lead ?? fields.assignee))?.owner ?? (keeping ? link?.row.agent_owner : undefined)} />
+        <p className={secondary}>{t("Agents on your computer can only work while it’s on.")}</p>
       </>}
       {!edit && row && <p>{t("Assigned to")} · <bdi>{initialAgent}</bdi></p>}
       {connections.isError && <p role="alert">{t("Some entries couldn’t be loaded.")}

@@ -1,7 +1,9 @@
+import { api } from "@/lib/api-client";
+import { billingBenefitPreview, billingReadiness, billingWallet } from "@/test/billing-fixture";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import { workspaceSetupEnabled } from "@/hooks/use-workspace-setup";
@@ -10,6 +12,12 @@ import { nyxAgentConversationSchema } from "@/schemas/assistant-nyxagent";
 import { proposal, type Plan, type Proposal } from "@/schemas/workspace-setup";
 import WorkspaceProposals from ".";
 import { PendingSetups } from "./progress";
+
+vi.mock("@tanstack/react-router", async load => ({
+  ...await load<typeof import("@tanstack/react-router")>(),
+  Link: ({ to, search, children }: { to: string; search: Record<string, string>; children: string }) =>
+    <a href={to + "?" + new URLSearchParams(search)}>{children}</a>,
+}));
 
 const owner = "owner";
 const conversation = "nyxa-" + "a".repeat(32);
@@ -130,6 +138,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   cleanup();
   client.clear();
   useAuthStore.setState({ user: null });
@@ -436,6 +445,90 @@ it("offers a changed prefix on the paused plan and sends only the confirmed pref
   expect(writes).toEqual([{ path: "/" + id + "/resume", data: { version: 1, digest: "server-1", key_prefix: "ST3" } }]);
 });
 
+it.each([
+  ["0", "0", "You have no credits."],
+  ["0", "0.000000000001", "You have free credits."],
+  ["2", "0", "Paid work uses your credits."],
+] as const)("shows funding with %s paid and %s free before an explicit start", async (paid, free, notice) => {
+  current.create_ready = current.can_approve = true;
+  current.confirmed_agents = ["chief", "lead", "writer"];
+  current.daily_starts = 200;
+  current.spend_limits = { goal: "7000000", period: "25000000" };
+  useAuthStore.setState({ user: { ...user(), capabilities: { billing_available: true, enabled_features: flags } } });
+  const benefits = billingBenefitPreview([]);
+  benefits.summary.unreserved = free;
+  vi.spyOn(api, "get").mockImplementation(async path => {
+    if (path === "/billing/wallet/readiness") return billingReadiness(billingWallet({ owner_id: owner, available: paid }));
+    if (path === "/billing/benefits?page=1") return benefits;
+    throw Error("Unexpected billing request");
+  });
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Review approval" }));
+  expect(await screen.findByText(notice, { exact: false })).toBeVisible();
+  expect(screen.getByText(/About 7 credits per goal and 25 credits per day/)).toBeVisible();
+  if (paid === "0" && free === "0") expect(screen.getByRole("link", { name: "Billing" })).toHaveAttribute("href", expect.stringContaining("panel=billing"));
+  const start = () => screen.getByRole("checkbox", { name: "Start the goal now" });
+  expect(start()).not.toBeChecked();
+  await u.click(start());
+  await u.keyboard("{Escape}");
+  await u.click(click("Review approval"));
+  expect(start()).toBeChecked();
+  await u.click(screen.getByRole("checkbox", { name: /NyxBot as coordinator/ }));
+  await u.click(click("Create workspace"));
+  await waitFor(() => expect(writes[0]?.data.start_goal).toBe(true));
+});
+
+it.each(["admin", "member"])("only checks organization funds with billing access as %s", async role => {
+  current.create_ready = current.can_approve = true;
+  current.confirmed_agents = ["chief", "lead", "writer"];
+  current.plan.organization_id = "org";
+  current.audience = { id: "org", name: "Studio Team" };
+  current.agents[1]!.payer = "org";
+  useAuthStore.setState({ user: { ...user(), capabilities: { billing_available: true, enabled_features: flags } } });
+  const benefits = billingBenefitPreview([]);
+  benefits.summary.unreserved = "0";
+  const get = vi.spyOn(api, "get").mockImplementation(async path => {
+    if (path === "/orgs") return { orgs: [{ id: "org", your_role: role }] };
+    if (path === "/billing/wallet/readiness") return billingReadiness(billingWallet({ owner_id: owner, available: "1" }));
+    if (path === "/billing/wallet?owner_id=org") return billingWallet({ owner_id: "org", available: "0", lago_subscription_id: "plan" });
+    if (path.startsWith("/billing/benefits?")) return benefits;
+    throw Error("Unexpected billing request");
+  });
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Review approval" }));
+  expect(await screen.findByText("Paid work uses your credits.")).toBeVisible();
+  expect(screen.getByText("Studio Team pays for its agents with organization credits.")).toBeVisible();
+  if (role === "admin") {
+    expect(await screen.findByText(/The organization has no credits/)).toBeVisible();
+    expect(screen.getByRole("link", { name: "Billing" })).toHaveAttribute("href", expect.stringContaining("panelOwnerId=org"));
+  } else {
+    await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
+    expect(get.mock.calls.some(([path]) => path.includes("owner_id"))).toBe(false);
+    expect(screen.queryByRole("link", { name: "Billing" })).toBeNull();
+  }
+  expect(writes).toHaveLength(0);
+});
+
+it("waits for the first funding check before starting and distinguishes an outage from zero credits", async () => {
+  current.create_ready = current.can_approve = true;
+  current.confirmed_agents = ["chief", "lead", "writer"];
+  useAuthStore.setState({ user: { ...user(), capabilities: { billing_available: true, enabled_features: flags } } });
+  let fail!: () => void;
+  const outage = new Promise<never>((_, reject) => { fail = () => reject(new Error("offline")); });
+  vi.spyOn(api, "get").mockImplementation(async path => path === "/billing/wallet/readiness" ? outage : billingBenefitPreview([]));
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Review approval" }));
+  await u.click(screen.getByRole("checkbox", { name: /NyxBot as coordinator/ }));
+  expect(click("Create workspace")).toBeEnabled();
+  await u.click(screen.getByRole("checkbox", { name: "Start the goal now" }));
+  expect(click("Create workspace")).toBeDisabled();
+  fail();
+  expect(await screen.findByText(/Couldn’t check available credits/)).toBeVisible();
+  expect(click("Create workspace")).toBeEnabled();
+  expect(screen.queryByText(/You have no credits/)).toBeNull();
+  expect(writes).toHaveLength(0);
+});
+
 it("creates only the reviewed version, preserves the goal choice and resumes from the same card", async () => {
   current.create_ready = current.can_approve = true;
   current.confirmed_agents = ["chief", "lead", "writer"];
@@ -443,8 +536,9 @@ it("creates only the reviewed version, preserves the goal choice and resumes fro
   const u = mount();
   await u.click(await screen.findByRole("button", { name:"Review approval" }));
   const start = screen.getByRole("checkbox", { name:"Start the goal now" });
-  expect(start).toBeChecked();
-  await u.click(start);
+  expect(start).not.toBeChecked();
+  expect(screen.getByText(/About 20 credits per goal and 100 credits per day/)).toBeVisible();
+  expect(screen.getByText(/Costs reported later/)).toBeVisible();
   expect(click("Create workspace")).toBeDisabled();
   await u.click(screen.getByRole("checkbox", { name:/NyxBot as coordinator/ }));
   await u.click(click("Create workspace"));

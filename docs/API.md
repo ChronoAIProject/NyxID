@@ -10593,6 +10593,9 @@ Responses are private and uncached.
 An open draft prepared before creation became available has
 `refresh_required` while the capability is active. Save a new version and
 review it before creating. A reference with `creating` has a creation job.
+The card includes `spend_limits` for a new workspace. Its `goal` and `period`
+are decimal strings in millionths of a credit for one root goal and the
+rolling day, respectively. Older replicas can omit this display field.
 The card exposes `daily_starts`, `create_ready` and optional `progress` with
 status (running, paused, complete or stopped), start_goal, workspace_id
 and ordered steps (kind, index, status and safe reason). A prefix conflict

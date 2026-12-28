@@ -253,6 +253,8 @@ it("shows the last GitHub issue and creates a label rule for a department in one
   await user.selectOptions(dialog.getByLabelText("Who gets the work?"), department.id);
   await user.type(dialog.getByLabelText("Title"), "Review");
   await user.type(dialog.getByLabelText("Goal"), "Triage");
+  expect(await dialog.findByText(/About 20 credits per goal and 100 credits per day/)).toBeVisible();
+  expect(dialog.getByText(/organization pays/)).toBeVisible();
   await user.click(dialog.getByRole("checkbox", { name: "Collaborators" }));
   await user.click(dialog.getByRole("button", { name: "Set up GitHub issues" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "recurring", connection: "bound-personal",
@@ -275,6 +277,7 @@ it("edits a GitHub proposal and keeps a one-time manual secret out of the query 
   const user = userEvent.setup();
   show();
   expect(await screen.findByDisplayValue("octo/site")).toBeVisible();
+  expect(await screen.findByText(/About 20 credits per goal and 100 credits per day/)).toBeVisible();
   expect(actions).toHaveLength(0);
   await user.click(screen.getByRole("checkbox", { name: "Repository owner" }));
   await user.type(screen.getByLabelText("Goal"), " changes");
@@ -327,11 +330,30 @@ it("lists local starts and last results and schedules a department without rewri
   await user.type(dialog.getByLabelText("Goal"), "Check open issues");
   await user.selectOptions(dialog.getByLabelText("How often?"), "weekdays");
   expect(dialog.getByLabelText("Time zone")).toHaveValue(Intl.DateTimeFormat().resolvedOptions().timeZone);
-  expect(dialog.getByText(/workspace owner pays/)).toHaveTextContent(/computer/);
+  expect(dialog.getByText(/organization pays/)).toBeVisible();
+  expect(dialog.getByText(/About 20 credits per goal and 100 credits per day/)).toBeVisible();
+  expect(dialog.getByText(/your computer can only work/)).toBeVisible();
   await user.click(dialog.getByRole("button", { name: "Add recurring work" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "recurring", command: expect.objectContaining({
     action: "create", title: "Triage", goal: "Check open issues", assignee: department.id, expected_lead: lead.id, overlap: "skip", cron: "0 9 * * 1-5",
   }) }]));
+});
+
+it("reviews the lower daily cap before switching on a schedule from a private link", async () => {
+  location.recurring = "recurring-00000000-1234-4000-8000-000000000000";
+  mapResponses(view => {
+    if (view === "recurring") return { review: "bound", change: { ...schedule, action: "resume",
+      target_name: "Editor", member, owner_type: "organization", agent_owner: person,
+      workspace, workspace_name: place.name }, expires_at: "2030-01-01T00:00:00Z" };
+    if (view === "period_use") return { used_up: false, limits: [
+      { metric: "spend", daily: true, seconds: 86400, limit: "49000000", used_up: false },
+    ] };
+  });
+  show();
+  expect(await screen.findByText(/About 20 credits per goal and 49 credits per day/)).toBeVisible();
+  expect(screen.getByText("You pay for this agent’s work.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Switch on" })).toBeEnabled();
+  expect(actions).toEqual([]);
 });
 
 it("limits administrators to switching off and deleting another member’s recurring work", async () => {
@@ -1096,7 +1118,7 @@ it("shows both ways to add the first agent and explains unassigned work", async 
   expect(actions).toEqual([]);
 });
 
-it("uses the live daily cap in workspace settings", async () => {
+it("uses live daily caps and separate rolling limits before settings, a goal and recurring work", async () => {
   role = "owner";
   mapResponses(view => {
     if (view === "workspace") return { ...place, coordinator: agent.id, spend_unit: "credit",
@@ -1110,6 +1132,15 @@ it("uses the live daily cap in workspace settings", async () => {
   show();
   await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
   await waitFor(() => expect(screen.getByRole("spinbutton")).toHaveAttribute("max", "450"));
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: "Create work" }));
+  await user.selectOptions(screen.getByLabelText("Assign to"), agent.id);
+  expect(await screen.findByText(/About 5.5 credits per goal and 17 credits per day/)).toBeVisible();
+  expect(screen.getByText(/8.2 credits in any 7200 seconds/)).toBeVisible();
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: "Recurring work" }));
+  await user.click(await screen.findByRole("button", { name: "Add recurring work" }));
+  expect(await screen.findByText(/About 5.5 credits per goal and 17 credits per day/)).toBeVisible();
   expect(actions).toEqual([]);
 });
 

@@ -1181,6 +1181,10 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
     p["departments"] = json!([]);
     let initial = reviewed(&f, person, &p).await;
     assert_eq!(initial["daily_starts"], 200);
+    assert_eq!(
+        initial["spend_limits"],
+        json!({"goal":"20000000","period":"100000000"})
+    );
     let id = proposal_id(&initial);
     let limit = |daily_starts| {
         Request::Edit(Edit {

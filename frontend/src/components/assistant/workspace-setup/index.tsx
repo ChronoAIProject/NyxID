@@ -13,6 +13,7 @@ import { Blocked, Problem } from "./common";
 import { Changes, Diagram } from "./diagram";
 import { Editor } from "./edit";
 import { ComputerLinks, Progress } from "./progress";
+import { SetupCosts } from "../workspace-costs";
 import { Review } from "./review";
 import { ComputerDecision } from "../workspace-computer";
 import { LeaveDecision } from "../workspace-leave";
@@ -117,7 +118,8 @@ function Card({ card, scope, view, refresh }: {
   card: Proposal; scope: Scope; view: (version?: number) => void; refresh: () => void;
 }) {
   const [panel, show] = useState<Panel>();
-  const [start, setStart] = useState(true);
+  const [start, setStart] = useState(false);
+  const [checks, setChecks] = useState(0);
   const [coordinator, confirm] = useState(false);
   const opener = useRef<HTMLElement | null>(null);
   const lock = useRef(false);
@@ -143,7 +145,6 @@ function Card({ card, scope, view, refresh }: {
   function open(next: Panel) {
     opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     confirm(false);
-    setStart(true);
     show(next);
   }
   function submit(body: Change) {
@@ -228,7 +229,7 @@ function Card({ card, scope, view, refresh }: {
           <p className="mt-4 type-body">{plan.goal}</p>
           {card.create_ready ? <>
             <p className="my-4 type-body">{t("Create this workspace with the reviewed agents and access. The coordinator can read all work in it.")}</p>
-            <p className="mb-4 type-secondary">{t("{{count}} starts in 24 hours", { count: card.daily_starts })} · {Array.from(new Set(card.agents.map(a => payerName(card, scope.owner, a.payer)))).join(" · ")}</p>
+            <SetupCosts card={card} owner={scope.owner} checks={setChecks} />
             <Label className="mb-4 flex items-start gap-2"><input type="checkbox" className="mt-1 accent-violet-deep" checked={start} onChange={e => setStart(e.target.checked)} />
               {t("Start the goal now")}
             </Label>
@@ -238,7 +239,7 @@ function Card({ card, scope, view, refresh }: {
             {t("I confirm {{name}} as coordinator.", { name: chief.name })}
           </Label>
           {error}
-          <Button disabled={!coordinator || pending} onClick={() => submit(card.create_ready ? { confirm_coordinator:true, start_goal:start } : { confirm_coordinator:true })}>
+          <Button disabled={!coordinator || pending || (start && checks > 0)} onClick={() => submit(card.create_ready ? { confirm_coordinator:true, start_goal:start } : { confirm_coordinator:true })}>
             <ShieldCheck />{card.create_ready ? t("Create workspace") : t("Approve draft {{version}}", { version })}
           </Button>
         </>}
