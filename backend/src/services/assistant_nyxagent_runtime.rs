@@ -2857,6 +2857,10 @@ async fn execute_turn_inner(
     } else {
         crate::services::assistant_skill_authoring::GUIDANCE
     };
+    decisions.push_str(&super::trigger_schedule::reminder::time_note(
+        row,
+        settings.timezone.as_deref(),
+    ));
     decisions.push_str(&engine::call_time_note(
         row,
         settings.timezone.as_deref(),

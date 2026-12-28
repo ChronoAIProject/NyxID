@@ -361,6 +361,7 @@ pub fn virtual_service(chat: &acks::ChatAuthority) -> McpToolService {
             && e.name != super::assistant_skill_authoring::TOOL_NAME
             && e.name != "list_notifications"
             && (!chat.guest || e.name != "task_status")
+            && (e.name != "reminder" || super::trigger_schedule::reminder::eligible(chat))
     });
     if chat.collaboration_thread {
         service.endpoints.retain(|e| {

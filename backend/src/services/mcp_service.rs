@@ -3324,6 +3324,7 @@ pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde
         | "nyxid__guild_send_message"
         | "nyxid__guild_create_work" => (false, false, true),
         "nyxid__skillset_read" => (true, false, true),
+        "nyxid__reminder" => (false, false, true),
         "nyxid__set_agent_operations" => (false, false, false),
         "nyxid__get_settings"
         | "nyxid__get_agent_operations"
@@ -3395,6 +3396,7 @@ pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
         "nyxid__guild_ask_person" => "Ask the person who gave the goal",
         "nyxid__guild_ask_agent" => "Ask a workspace agent",
         "nyxid__guild_ask_coordinator" => "Ask the workspace coordinator",
+        "nyxid__reminder" => "Manage a reminder in this chat",
         "nyxid__task_status" => "Read task execution status",
         "nyxid__list_notifications" => "Read NyxBot notifications",
         "nyxid__list_schedules" => "List NyxBot schedules and automations",

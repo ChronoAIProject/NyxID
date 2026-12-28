@@ -10020,6 +10020,11 @@ Create returns `trigger`, the one-time inbound `secret` (webhook-source triggers
 - `POST /api/v1/triggers/{id}/run` admits an immediate test run and returns its run metadata.
 - `GET /api/v1/triggers/{id}/runs` and `POST /api/v1/triggers/{id}/runs/{run_id}/cancel`; see [Automation coordinator completion](#automation-coordinator-completion).
 
+[Same-chat reminders](NYXBOT_SCHEDULES.md#one-time-reminders-in-the-current-chat)
+use the assistant response fields for the sender and frozen message.
+They support pause, resume, deletion and run history. Manual runs and
+changes to the sender, message, destination or recurrence are refused.
+
 A [transferred automation](NYXBOT_SCHEDULES.md#transferred-automations)
 includes `transfer_setup` while paused. It contains `was_active`,
 `choose_delivery`, `rotate_webhook`, `connection_slug`, `connection_missing` and

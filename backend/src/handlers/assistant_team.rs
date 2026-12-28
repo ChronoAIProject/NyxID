@@ -1440,6 +1440,7 @@ pub(super) fn action_title(name: &str, decision: Option<&str>) -> &'static str {
         }
         "decide_permission" if decision.is_none() => "Review a specialist's permission request",
         "decide_permission" => "Deny a specialist's permission request",
+        "reminder" => "Manage a reminder in this chat",
         "create_schedule" => "Create a scheduled automation",
         "update_schedule" => "Change a scheduled automation",
         "delete_schedule" => "Delete a scheduled automation",
@@ -1775,6 +1776,16 @@ async fn execute_authorized_tool_impl(
         let operations = Box::pin(team::operations::prepare(
             &state.db, &state.node_ws_manager, &chat.user_id, name, &mut normalized,
         )).await?;
+        use crate::services::trigger_schedule::reminder;
+        let reminder = if reminder::requested(name, &normalized) {
+            let prepared = Box::pin(reminder::prepare(&state.db, chat, name, &mut normalized)).await?;
+            if let Some(channel) = prepared.channel() {
+                Box::pin(super::nyxbot::chats::validate_reminder(
+                    state, &chat.user_id, &chat.agent_id, channel,
+                )).await?;
+            }
+            Some(prepared)
+        } else { None };
         let args = &normalized;
         if name == "update_settings" {
             engine::require_enabled(&state.db, &chat.user_id).await?;
@@ -1831,7 +1842,9 @@ async fn execute_authorized_tool_impl(
         } else { None };
         let workspace_summary = goal.as_ref().and_then(|p|p.summary.clone());
         let workspace_target = goal.as_ref().and_then(|g|g.label.clone());
-        let describe = || workspace_summary.clone().unwrap_or_else(|| {
+        let describe = || workspace_summary.clone()
+            .or_else(|| reminder.as_ref().map(|r| r.summary.clone()))
+            .unwrap_or_else(|| {
             let mut summary = action_summary(name, args, model_label.as_deref());
             summary.push_str(&operations.summary);
             summary
@@ -1993,7 +2006,7 @@ async fn execute_authorized_tool_impl(
                     // Reaching here consumed the exact action confirmation.
                     approved_memory = args["acknowledgement_id"].is_string();
                 }
-            } else if matches!(name, "grant_subagent" | "spawn_subagent")
+            } else if (reminder.is_some() || matches!(name, "grant_subagent" | "spawn_subagent"))
                 && let Some(id) = args["acknowledgement_id"].as_str() {
                 // A retry can drop every restriction. Check the card even then.
                 auto_allowed = None;
@@ -2019,7 +2032,9 @@ async fn execute_authorized_tool_impl(
             }
         }
         let features = engine::require_enabled_features(&state.db, &chat.user_id).await?;
-        let mut outcome = if let Some(prepared)=goal {
+        let mut outcome = if let Some(prepared) = &reminder {
+            (Box::pin(reminder::execute(&state.db, chat, prepared)).await?, false)
+        } else if let Some(prepared)=goal {
             let (mut data, error) = Box::pin(prepared.execute(state,chat,name,args,approved_message)).await?;
             if name == "guild_list_workspaces" && !error && data["communication"].is_string() {
                 data["communication"] = json!("For messages about current work use nyxid__guild_list_contacts then nyxid__guild_send_message. Never share private chats, notes or credentials.");

@@ -820,3 +820,110 @@ async fn group_task_inline_proposal_requires_real_human_input_and_rejects_ambigu
     effects(&state, 0).await;
     server.abort();
 }
+
+#[tokio::test]
+async fn group_reminder_posts_once_as_the_specialist_without_dispatching_mentions() {
+    group_reminder(false).await;
+}
+
+#[tokio::test]
+async fn group_reminder_approval_keeps_the_original_owner_post() {
+    group_reminder(true).await;
+}
+
+async fn group_reminder(ask: bool) {
+    use crate::models::assistant_group::{GroupMessage, MESSAGES_COLLECTION_NAME as POSTS};
+    use crate::services::{
+        assistant_acknowledgement_service as acks, assistant_settings_service as settings,
+    };
+    let (state, mut calls, server, group, input) = fixture_with_assignees(1).await;
+    if ask {
+        settings::update(
+            &state.db,
+            OWNER,
+            settings::Update {
+                access_mode: Some(crate::models::assistant_settings::AccessMode::AskEveryTime),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let bearer = token(&state, OWNER).await;
+    let specialist = &input.assignee_agent_ids[0];
+    let (status, _) = http(
+        &state,
+        &bearer,
+        "POST",
+        &format!("/api/v1/assistant/nyxagent/groups/{}/messages", group.id),
+        json!({"text":"Remind me in ten minutes","recipient_agent_ids":[specialist]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let mut call = next_call(&state, &mut calls, "owner reminder").await;
+    let thread = call_thread(&state, &call).await;
+    let original = &thread
+        .active_turn
+        .as_ref()
+        .unwrap()
+        .group_task_source
+        .as_ref()
+        .unwrap()
+        .message_id;
+    let mut args = json!({"text":"@NyxBot remember the meeting","in_minutes":10});
+    let (mut result, mut error) =
+        mounted_call(&state, &thread, "nyxid__reminder", args.clone()).await;
+    if ask {
+        assert!(error);
+        let id = result["acknowledgement_id"].as_str().expect("confirmation");
+        assert!(
+            trigger_service::list_for_owner(&state.db, OWNER)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        call.reply("Please confirm.");
+        quiet(&state, &group.id).await;
+        let (status, _) = http(
+            &state,
+            &bearer,
+            "POST",
+            &format!("/api/v1/assistant/nyxagent/groups/{}/messages", group.id),
+            json!({"text":format!("yes {}", acks::confirm_code(id))}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        call = next_call(&state, &mut calls, "owner confirmation").await;
+        let resumed = call_thread(&state, &call).await;
+        args["acknowledgement_id"] = json!(id);
+        (result, error) = mounted_call(&state, &resumed, "nyxid__reminder", args).await;
+    }
+    assert!(!error, "{}", result["error"]);
+    call.reply("Reminder saved.");
+    quiet(&state, &group.id).await;
+    let trigger = trigger_service::get_for_actor(&state.db, OWNER, result["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    reminders::make_reminder_due(&state, &trigger).await;
+    tick(&state).await.unwrap();
+    let run = completed(&state, &trigger).await;
+    assert_eq!(run.outcome, RunOutcome::Completed);
+    let posts = state.db.collection::<GroupMessage>(POSTS);
+    assert!(
+        posts
+            .find_one(doc! {"_id":original,"reminder_id":&trigger.id})
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let message = posts
+        .find_one(doc! {"group_id":&group.id,"request_id":&run.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.agent_id.as_ref(), Some(specialist));
+    assert_eq!(message.text, "@NyxBot remember the meeting");
+    assert!(message.recipient_agent_ids.is_empty());
+    assert!(calls.try_recv().is_err());
+    server.abort();
+}

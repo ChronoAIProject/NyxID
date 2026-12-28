@@ -5,6 +5,7 @@ pub mod continuation;
 pub mod direct;
 pub mod group;
 pub mod notification_delivery;
+pub(crate) mod reminder;
 pub mod result_delivery;
 use super::api_key_mutation_service as transactions;
 use super::assistant_engine_policy as policy;
@@ -144,40 +145,48 @@ pub async fn indexes(db: &Database) -> mongodb::error::Result<()> {
     }
     continuation::indexes(db).await?;
     super::assistant_group_task::indexes(db).await?;
-    db.collection::<Document>(WORK)
-        .create_index(
-            IndexModel::builder()
-                .keys(doc! { GROUP_TASK_AT: 1, "_id": 1 })
-                .options(
-                    IndexOptions::builder()
-                        .name("trigger_group_task_due".to_owned())
-                        .partial_filter_expression(doc! { GROUP_TASK_AT: {"$type": "date"} })
-                        .build(),
-                )
-                .build(),
-        )
-        .await?;
+    for (due, name) in [
+        (GROUP_TASK_AT, "trigger_group_task_due"),
+        (reminder::DUE, "trigger_reminder_due"),
+    ] {
+        db.collection::<Document>(WORK)
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { due: 1, "_id": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .name(name.to_owned())
+                            .partial_filter_expression(doc! { due: {"$type": "date"} })
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+    }
     Ok(())
 }
 
 const SCHEDULE_BATCH: u32 = 100;
-const GROUP_TASK_BATCH: u32 = 32;
+const PRIVATE_BATCH: u32 = 32;
 
 pub(crate) fn due_pipeline(now: DateTime<Utc>) -> Vec<Document> {
     let cutoff = date(now);
-    vec![
+    let mut pipeline = vec![
         doc! { "$match": { "at": { "$lte": cutoff } } },
         doc! { "$sort": { "at": 1, "_id": 1 } },
         doc! { "$limit": SCHEDULE_BATCH },
         doc! { "$project": { "_id": 1, "at": 1 } },
-        // A separate due key keeps group tasks invisible to older workers.
-        doc! { "$unionWith": { "coll": WORK, "pipeline": [
-            { "$match": { GROUP_TASK_AT: { "$type": "date", "$lte": cutoff } } },
-            { "$sort": { GROUP_TASK_AT: 1, "_id": 1 } },
-            { "$limit": GROUP_TASK_BATCH },
-            { "$project": { "_id": 1, GROUP_TASK_AT: 1 } },
-        ] } },
-    ]
+    ];
+    // Separate indexed due keys keep work invisible to incompatible workers.
+    for due in [GROUP_TASK_AT, reminder::DUE] {
+        pipeline.push(doc! { "$unionWith": { "coll": WORK, "pipeline": [
+            { "$match": { due: { "$type": "date", "$lte": cutoff } } },
+            { "$sort": { due: 1, "_id": 1 } },
+            { "$limit": PRIVATE_BATCH },
+            { "$project": { "_id": 1, due: 1 } },
+        ] } });
+    }
+    pipeline
 }
 
 pub async fn due(db: &Database, now: DateTime<Utc>) -> AppResult<Vec<Document>> {
@@ -185,15 +194,17 @@ pub async fn due(db: &Database, now: DateTime<Utc>) -> AppResult<Vec<Document>> 
         .collection::<Document>(WORK)
         .aggregate(due_pipeline(now))
         .hint(mongodb::options::Hint::Name("trigger_work_due".into()))
-        // Leave room to exhaust the cursor even when both queues fill their batch.
-        .batch_size(SCHEDULE_BATCH + GROUP_TASK_BATCH + 1)
+        // Leave room to exhaust the cursor even when all queues fill their batch.
+        .batch_size(SCHEDULE_BATCH + 2 * PRIVATE_BATCH + 1)
         .await?
         .try_collect()
         .await?)
 }
 
-fn due_key(id: &str) -> &'static str {
-    if id.starts_with("group-task:") {
+pub(crate) fn due_key(job: &Document) -> &'static str {
+    if job.contains_key(reminder::DUE) {
+        reminder::DUE
+    } else if job.contains_key(GROUP_TASK_AT) {
         GROUP_TASK_AT
     } else {
         "at"
@@ -205,13 +216,30 @@ pub async fn claim(db: &Database, id: &str, now: DateTime<Utc>) -> AppResult<Opt
     claim_for_replica(db, id, now, "test").await
 }
 
+#[cfg(test)]
 pub async fn claim_for_replica(
     db: &Database,
     id: &str,
     now: DateTime<Utc>,
     generation: &str,
 ) -> AppResult<Option<Document>> {
-    let at = due_key(id);
+    let Some(job) = db
+        .collection::<Document>(WORK)
+        .find_one(doc! {"_id":id})
+        .await?
+    else {
+        return Ok(None);
+    };
+    claim_due(db, id, now, generation, due_key(&job)).await
+}
+
+pub(crate) async fn claim_due(
+    db: &Database,
+    id: &str,
+    now: DateTime<Utc>,
+    generation: &str,
+    at: &str,
+) -> AppResult<Option<Document>> {
     let mut claim = doc! {
         at: {"$cond": [{"$eq": ["$automation_v2", true]},
             date(now + Duration::seconds(continuation::ADMISSION_LEASE_SECONDS)),
@@ -258,7 +286,7 @@ pub fn retain_shutdown_release(
             "claim_generation": generation,
         },
         update: doc! {
-            "$set": {due_key(id): bson::DateTime::from_millis(0), "fence": ""},
+            "$set": {due_key(job): bson::DateTime::from_millis(0), "fence": ""},
             "$unset": {"claim_generation": "", "admission_lease_until": ""},
         },
     })
@@ -282,7 +310,7 @@ pub async fn reschedule(db: &Database, job: &Document, at: Option<DateTime<Utc>>
         db.collection::<Document>(WORK)
             .update_one(
                 filter,
-                doc! { "$set": {due_key(id):date(at)}, "$unset": {"claim_generation": ""} },
+                doc! { "$set": {due_key(job):date(at)}, "$unset": {"claim_generation": ""} },
             )
             .await?;
     } else {
@@ -297,6 +325,11 @@ pub async fn set_schedule_job(
     session: &mut ClientSession,
 ) -> AppResult<()> {
     let id = format!("schedule:{}", trigger.id);
+    let due = if trigger.reminder.is_some() {
+        reminder::DUE
+    } else {
+        "at"
+    };
     if trigger.source == TriggerSource::Schedule
         && trigger.status == TriggerStatus::Active
         && let Some(at) = trigger.schedule_state.next_due_at
@@ -310,7 +343,7 @@ pub async fn set_schedule_job(
                     "kind": "schedule",
                     "trigger_id": &trigger.id,
                     "user_id": &trigger.user_id,
-                    "at": date(at),
+                    due: date(at),
                     "fence": "",
                 },
             )
@@ -405,8 +438,9 @@ pub(crate) async fn insert_run(
             .session(&mut *session)
             .await?;
     }
-    let trigger: Trigger = bson::from_document(stored)
+    let mut trigger: Trigger = bson::from_document(stored)
         .map_err(|error| AppError::Internal(format!("Read trigger during admission: {error}")))?;
+    reminder::project(&mut trigger);
     let outstanding = doc! {
         "trigger_id": &run.trigger_id,
         "user_id": &run.user_id,
@@ -517,6 +551,11 @@ pub(crate) async fn insert_run(
             run.org_specialist_owner_id = Some(org);
         }
     }
+    let due = if trigger.reminder.is_some() {
+        reminder::DUE
+    } else {
+        "at"
+    };
     db.collection::<TriggerRun>(RUNS)
         .insert_one(&run)
         .session(&mut *session)
@@ -527,7 +566,7 @@ pub(crate) async fn insert_run(
             "kind": "run",
             "trigger_id": &run.trigger_id,
             "user_id": &run.user_id,
-            "at": date(run.dispatch_at.unwrap_or_else(Utc::now)),
+            due: date(run.dispatch_at.unwrap_or_else(Utc::now)),
             "fence": "",
         })
         .session(session)
@@ -594,7 +633,7 @@ pub async fn claim_occurrence(
                 let fence = doc! {
                     "_id": job.get_str("_id").unwrap_or_default(),
                     "fence": job.get_str("fence").unwrap_or_default(),
-                    "at": { "$gt": date(now) },
+                    due_key(&job): { "$gt": date(now) },
                 };
                 if db
                     .collection::<Document>(WORK)
@@ -626,6 +665,7 @@ pub async fn claim_occurrence(
                         .await?;
                     return Ok(None);
                 }
+                reminder::project(&mut trigger);
                 let spec = trigger
                     .schedule
                     .as_ref()
@@ -715,6 +755,11 @@ pub async fn claim_occurrence(
 }
 
 pub async fn enqueue_now(db: &Database, trigger: &Trigger) -> AppResult<TriggerRun> {
+    if trigger.reminder.is_some() {
+        return Err(AppError::ValidationError(
+            "One-time reminders cannot run manually".into(),
+        ));
+    }
     if trigger.status != TriggerStatus::Active {
         return Err(AppError::ValidationError(
             "Resume this trigger before running it".into(),
@@ -937,7 +982,7 @@ async fn finish_claimed_inner(
                         doc! {
                             "_id": &id,
                             "fence": job.get_str("fence").unwrap_or_default(),
-                            "at": { "$gt": date(Utc::now()) },
+                            due_key(&job): { "$gt": date(Utc::now()) },
                         },
                         doc! { "$inc": {"settlement_version":1} },
                     )
@@ -1282,7 +1327,7 @@ pub struct TurnClaim {
     pub continuation: bool,
 }
 
-/// Called ONLY for trigger turns, inside begin_turn's transaction. A committed
+/// Used inside begin_turn or a frozen reminder publication. A committed
 /// turn and its run barrier cannot be separated by a crash or a lease expiry.
 pub fn admit_turn<'a>(
     db: &'a Database,
@@ -1328,24 +1373,7 @@ async fn admit_turn_inner(
         .session(&mut *session)
         .await?
         .ok_or_else(|| AppError::Conflict("trigger_run_unavailable".into()))?;
-    if db
-        .collection::<Document>(WORK)
-        .update_one(
-            doc! { "_id": &run.id, "fence": &claim.fence, "at": {"$gt":date(now)} },
-            doc! {
-                "$set": {
-                    "at": date(now+Duration::seconds(super::assistant_nyxagent::ACTIVE_TURN_TTL_SECS)),
-                },
-            },
-        )
-        .session(&mut *session)
-        .await?
-        .matched_count
-        == 0
-    {
-        return Err(AppError::Conflict("trigger_lease_lost".into()));
-    }
-    let trigger = db
+    let mut trigger = db
         .collection::<Trigger>(TRIGGERS)
         .find_one_and_update(
             doc! {
@@ -1359,6 +1387,30 @@ async fn admit_turn_inner(
         .session(&mut *session)
         .await?
         .ok_or_else(|| AppError::Conflict("trigger_paused".into()))?;
+    if trigger.reminder.is_some() {
+        if turn != run.id || !reminder::valid_run(&trigger, &run) {
+            return Err(AppError::TriggerDeliveryUnsupported);
+        }
+        reminder::project(&mut trigger);
+    }
+    let (key, lease) = if trigger.reminder.is_some() {
+        (reminder::DUE, LEASE_SECONDS)
+    } else {
+        ("at", super::assistant_nyxagent::ACTIVE_TURN_TTL_SECS)
+    };
+    if db
+        .collection::<Document>(WORK)
+        .update_one(
+            doc! { "_id": &run.id, "fence": &claim.fence, key: {"$gt":date(now)} },
+            doc! { "$set": {key: date(now+Duration::seconds(lease))} },
+        )
+        .session(&mut *session)
+        .await?
+        .matched_count
+        == 0
+    {
+        return Err(AppError::Conflict("trigger_lease_lost".into()));
+    }
     if run.member_use != member_use || run.reason.as_deref() == Some("target_unavailable") {
         return Err(AppError::Forbidden("Specialist use access changed".into()));
     }

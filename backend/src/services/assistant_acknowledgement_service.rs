@@ -575,6 +575,9 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
     {
         return None;
     }
+    if super::trigger_schedule::reminder::requested(name, args) {
+        return Some(Change);
+    }
     let grants = |fields: &[&str]| {
         fields.iter().any(|field| match &args[*field] {
             Value::Array(items) => !items.is_empty(),

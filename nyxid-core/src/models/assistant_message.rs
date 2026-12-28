@@ -181,6 +181,9 @@ pub struct WorkspaceAgentLabel {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TurnMetadata {
+    /// Original addressed post for an action approved in a later group turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_source_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_labels: Vec<WorkspaceAgentLabel>,
     /// Issued by the server, independent of the bounded tool activity tail.
