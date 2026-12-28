@@ -579,7 +579,7 @@ pub fn schema(name: &str) -> Value {
         ),
         "remember" => (
             json!({"text": {"type": "string", "minLength": 1, "maxLength": 500,
-                "description": "A durable fact worth keeping; never secrets"},
+                "description": "A durable fact or the person's standing wish, in their own sense. Add no limits, prohibitions or permissions they did not state. Never secrets"},
             "replace_id": {"type": "string", "minLength": 1, "maxLength": 64,
                 "description": "Update this note instead of adding one"},
             "recovery": {"type": "object", "additionalProperties": false,
