@@ -10644,7 +10644,10 @@ body under that key returns 409 `conflict`. Each person can submit ten
 plans per rolling hour and have five waiting per app. Excess submissions
 return 429. Invalid requests return 400 with `problems`, an array of
 `{path, reason, fix, expected}` diagnostics. An unavailable or foreign
-connected key gives `unknown_agent`. Problems never echo the rejected value.
+connected key gives `unknown_agent`. For restricted services, use the
+[operation names or IDs](#workspace-setup-proposals) of that connection.
+An unresolved operation gives `invalid_selection` at the affected field.
+The app receives no private inventory suggestions or rejected values.
 
 `GET /api/v1/workspace-plans/{id}` returns the same identifying fields,
 `workspace_id`, `agents` with one `{ref, agent_id}` per submitted agent,
@@ -10665,7 +10668,9 @@ plan or a different person or client returns 404.
 
 All routes under `/api/v1/assistant/nyxagent/workspaces/proposals` require
 the [owner's live session and flags](chat/14-guild.md#workspace-setup-in-chat).
-Responses are private and uncached.
+Responses are private and uncached. The page inventory includes full
+operation IDs, names and routes. The chat tool provides a compact paged
+view of the same connections.
 
 | Method and suffix | Request and result |
 |---|---|
@@ -10705,9 +10710,15 @@ organization_id, optional goal, coordinator, agents and departments. An agent ha
 a unique local `ref`, a one-line job and a kind. Omitting `id` on `nyxbot`
 selects the person’s own NyxBot. Use `id` for
 `specialist`, `cma` or `connected` (parent key) and `name` for `new_specialist`. Optional additions are services (id and optional endpoint_ids),
-skill_ids, machine_ids, model and mode. Omitted endpoint_ids grants all
-operations. For a restricted addition use up to 256 distinct operation IDs
+skill_ids, machine_ids, model and mode. Only omission of `endpoint_ids`
+grants all operations. An explicit null or empty list is invalid, including
+on an owner edit. For a restricted addition use up to 256 distinct operation IDs
 from that service in the inventory, including mounted OpenAPI IDs.
+The [same selector](AGENT_OPERATION_SCOPES.md#compiled-contract) accepts
+exact unique operation names and matching stored row IDs on a connected app
+submission, a chat draft or revision, and a page edit. For example,
+`"endpoint_ids":["list_repo_issues","list_pull_requests"]` selects those two
+operations. The reviewed plan contains inventory IDs.
 For a missing or inaccessible service, the draft tools and HTTP edit return
 `unknown_service` at `agents[i].services[j]` with a `fix` explaining that
 the service is not connected. The response does not disclose other accounts.
@@ -10724,7 +10735,8 @@ Unknown fields fail.
 
 A connected app's card also supplies `prepared_by` and `confirm_team`.
 The signed-in owner opens the review through the standard list or card
-read. Only that first-party read resolves private permissions.
+read. Submission normalizes operation selectors without returning inventory
+details. Only that first-party read resolves the complete team's permissions.
 The card adds current_version, plan, agents with existing and added access,
 changes, audience, payer, confirmed_agents and can_approve to the reference.
 Reads preserve stale and approved snapshots. `needs_review` flags authority

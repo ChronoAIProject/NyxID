@@ -60,7 +60,11 @@ pub(crate) enum Error {
     RetryAfter(StatusCode, &'static str, Duration),
     Invalid,
     SpendCeiling(Option<u64>),
-    Plan { path: String, reason: &'static str },
+    Plan {
+        path: String,
+        reason: &'static str,
+        hint: Option<String>,
+    },
     Refused,
     Missing,
     Conflict,

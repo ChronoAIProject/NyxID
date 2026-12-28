@@ -11,6 +11,7 @@ pub(super) mod inventory;
 pub(super) mod leave;
 #[cfg(test)]
 mod living_tests;
+mod pages;
 pub(crate) mod plans;
 pub(crate) mod reconnect;
 pub(super) mod recurring;
@@ -483,8 +484,13 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
         .is_ok();
     if let Request::Edit(edit) = request {
         plan = edit.plan;
-        let source = inventory::Resolution::Draft(Some(&payload["resolved"]));
-        let next = Box::pin(inventory::resolve(state, actor, &plan, source)).await?;
+        let next = Box::pin(inventory::author(
+            state,
+            actor,
+            &mut plan,
+            Some(&payload["resolved"]),
+        ))
+        .await?;
         payload = revision(&plan, next, Some(&payload), actor, ready, edit.daily_starts)?;
         head = store::save(state, actor, &head, Write::Revision(&payload)).await?;
         row = head.clone();
@@ -725,11 +731,24 @@ fn revision(
     )
 }
 
-/// Use only a schema path and closed reasons. Neither a caller's ID nor
-/// untrusted OpenAPI text belongs in a validation error.
+/// Only authorized operation metadata can supplement the fixed diagnostics.
+pub(crate) fn plan_failure(name: &str, path: &str, reason: &str, hint: Option<String>) -> Value {
+    let mut reply = plan_issue(name, path, reason);
+    if let Some(hint) = hint {
+        reply["fix"] = json!(hint);
+    }
+    reply
+}
+
 pub(crate) fn plan_issue(name: &str, path: &str, reason: &str) -> Value {
     let mut reply = schema::diagnostic(name, path, reason);
     let fix = match reason {
+        "inventory_changed" => {
+            "Discard earlier pages and restart inspect_workspace_setup without cursor."
+        }
+        "entry_too_large" => {
+            "This inventory entry cannot fit. No complete inventory was returned. Open Workspaces to review it."
+        }
         "unknown_service" => {
             "This service is not connected. Connect it and refresh inspect_workspace_setup, or remove it from the plan."
         }
@@ -757,7 +776,9 @@ pub(crate) async fn tool(
 ) -> AppResult<(Value, bool)> {
     match Box::pin(propose(state, chat, name, args)).await {
         Ok(value) => Ok((value, false)),
-        Err(Error::Plan { path, reason }) => Ok((plan_issue(name, &path, reason), true)),
+        Err(Error::Plan { path, reason, hint }) => {
+            Ok((plan_failure(name, &path, reason, hint), true))
+        }
         Err(Error::Invalid) => Ok((invalid_shape(name, args), true)),
         Err(Error::SpendCeiling(maximum)) => Ok((
             json!({"error":"limit_spend_ceiling",
@@ -826,6 +847,13 @@ async fn propose(
         return Box::pin(store::draft_share(state, chat, args)).await;
     }
     if name == "inspect_workspace_setup" {
+        if ["team", "workspace_id", "proposal_id"]
+            .iter()
+            .any(|key| args.get(key).is_some())
+            && (args.get("service_id").is_some() || args.get("cursor").is_some())
+        {
+            return Err(Error::Invalid);
+        }
         if args.get("team").is_some() {
             return engineering_team();
         }
@@ -853,11 +881,28 @@ async fn propose(
             result["progress"] = card["progress"].clone();
             result
         } else {
-            let mut value =
-                inventory::inspect(state, actor, args["include_archived"] == true).await?;
-            let mut list = store::list(&state.db, &chat.user_id, &chat.conversation_id).await?;
-            value["proposals"] = list["proposals"].take();
-            value
+            let mut value = if let Some(id) = args["service_id"].as_str() {
+                Box::pin(inventory::detail(state, &chat.user_id, id)).await?
+            } else {
+                let mut value = Box::pin(inventory::inspect(
+                    state,
+                    actor,
+                    args["include_archived"] == true,
+                ))
+                .await?;
+                let mut list = store::list(&state.db, &chat.user_id, &chat.conversation_id).await?;
+                value["proposals"] = list["proposals"].take();
+                pages::compact(&mut value);
+                value
+            };
+            let binding = json!([
+                chat.user_id,
+                chat.conversation_id,
+                chat.api_key_id,
+                args["service_id"],
+                args["include_archived"] == true
+            ]);
+            pages::page(&mut value, &binding, args["cursor"].as_str())?
         };
         actor.check(state, true).await?;
         return Ok(result);
@@ -886,8 +931,8 @@ async fn propose(
         let (_, previous) = store::open(state, &head, head.generation).await?;
         (head, Some(previous))
     };
-    let source = inventory::Resolution::Draft(prior.as_ref().map(|p| &p["resolved"]));
-    let next = Box::pin(inventory::resolve(state, actor, &plan, source)).await?;
+    let previous = prior.as_ref().map(|p| &p["resolved"]);
+    let next = Box::pin(inventory::author(state, actor, &mut plan, previous)).await?;
     let ready = security_readiness_service::require_serving(&state.db, CREATE_READY)
         .await
         .is_ok();

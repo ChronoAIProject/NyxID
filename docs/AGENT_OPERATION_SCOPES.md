@@ -102,6 +102,16 @@ or ambiguous match cannot become an explicit rule. Only a service with no
 rows can use the mounted method and path as an explicit rule. A selection
 of specific operations must resolve in full.
 
+For workspace setup, specialist grants and prepared keys, each entry in
+`endpoint_ids` accepts the operation ID in that inventory, the stable row ID
+for the same published method and path, or the exact, case-sensitive operation
+name unique within that connection. IDs take precedence. A name never selects
+the first of several matches. An ambiguity lists IDs and paths. Spelling
+suggestions are for correction only. Resolve a selection to inventory IDs
+before review and persistence. Recheck saved IDs and contracts without
+interpreting them as new names. Never drop a failed selection or convert it
+to whole-service access.
+
 ### Decimal number limits
 
 `number` accepts finite JSON numbers, including integers, within inclusive
@@ -217,14 +227,24 @@ Specialists:
   permission flow with NyxBot as decider and are bound to the contract digest
   computed when the request is raised.
 
+On native `set_agent_operations` and `request_agent_operations`, new explicit
+selections also accept unique names and mounted IDs. Resolve them to durable
+IDs or explicit rules before the usual revision and widening checks. Remap
+input keys with their selections. The guest-only editor continues to require
+stored IDs. A confirmed retry uses the canonical selection on the card.
+New cards bind the specialist ID. The request and the owner's decision show
+the routes from the same compilation that supplies the contract digest.
+The write checks that digest even for automatic approval in Full access.
+
 After granting a service, read it with unfiltered `get_agent_operations` to
 completion. Copy the service's `expected_revision` (or `revision` on older
-replicas) to `selection.expected_revision`. Choose IDs from
-`operations[].endpoint_id`. When narrowing, omit `all_operations` and send
+replicas) to `selection.expected_revision`. Choose `operations[].endpoint_id`
+or the exact unique name. When narrowing, omit `all_operations` and send
 the saved `inputs` for each retained endpoint. Query rules accept `exact`,
 `one_of`, `max_integer` and `max_length`. Path rules accept literal strings
-through `exact` and `one_of`. A first grant starts at revision zero. A
-re-granted service can already have a saved revision and limits.
+through `exact` and `one_of`. A first unrestricted grant starts at revision
+zero. Installing a selection with a first grant sets revision one.
+Regranting can retain an earlier revision and limits.
 
 Native set and request errors retain the public `error` class. Validation
 and conflict responses carry a safe `message` and a stable `details.reason`.

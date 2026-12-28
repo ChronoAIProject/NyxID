@@ -24,14 +24,33 @@ async fn inventory(f: &fixtures::Fixture, person: Person, expected: &[&str]) {
     let page = human(&f.state, person, "", Request::Inventory)
         .await
         .unwrap();
-    assert_eq!(chat["services"], page["services"]);
+    assert_eq!(chat["complete"], true);
+    for (brief, full) in chat["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(page["services"].as_array().unwrap())
+    {
+        assert_eq!(brief["id"], full["id"]);
+        assert_eq!(
+            brief["operations"],
+            json!(
+                full["operations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|op| &op["name"])
+                    .collect::<Vec<_>>()
+            )
+        );
+    }
     let bot = chat["agents"]
         .as_array()
         .unwrap()
         .iter()
         .find(|a| a["kind"] == "nyxbot")
         .unwrap();
-    assert_eq!(bot["existing"]["services"], chat["services"]);
+    assert_eq!(bot["existing"]["all_services"], true);
     let ids: BTreeSet<_> = chat["services"]
         .as_array()
         .unwrap()

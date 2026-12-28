@@ -41,7 +41,9 @@ one key UUID in a secret-free assistant action receipt. A new key uses
 connections from the workspace grant catalog. Ask which services to include
 when unclear. Each connection requires all operations, a
 [read-only snapshot](AGENT_OPERATION_SCOPES.md#filter-or-save-read-only-operations)
-or selected published endpoint IDs. A connection can carry its service's
+or selected published operations. The [shared resolver](AGENT_OPERATION_SCOPES.md#compiled-contract)
+accepts exact unique names, mounted inventory IDs and matching stored IDs.
+Save the IDs shown by `list_my_services` for this key. A connection can carry its service's
 specification. Its operations then use the stored endpoint of the same method
 and path, and the connection's own marks can only narrow what counts as a read.
 For a service without stored endpoints, the limits are explicit rules for the
@@ -52,8 +54,9 @@ connection or allow-all-services grant.
 
 The existing action card or automatic receipt and the private page show the
 key name and access per connection. Both approval and issuance bind the
-resolved connection identities and compiled operation contracts. Recheck
-them before issuance and insert the key with its operation scopes in the
+resolved connection identities and compiled operation contracts. A request
+with an approval ID must consume that exact decision even after switching
+to Full access. Recheck the contracts before issuance and insert the key with its operation scopes in the
 same write. Rotation names one personal general key and its exact
 state version. It preserves the old policy and expiry and retires the
 predecessor when the owner issues its replacement. Managed chat keys and

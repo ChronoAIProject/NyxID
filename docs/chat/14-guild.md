@@ -794,8 +794,11 @@ Runtime access still requires live introspection.
 Store the sealed request and a single event in a new private chat titled
 with the workspace name. No turn, wake, credit charge or home change
 accompanies the submission. Treat every supplied field as untrusted data.
-Only the signed-in owner's first card read resolves the private inventory
-and fixes the first review. Once all replicas support app agent names,
+On submission resolve restricted service selectors to inventory IDs before
+sealing. An invalid selection gives the app a field path and a generic
+diagnostic. Keep private names, routes and suggestions out of the response.
+Only the signed-in owner's first card read resolves the full team and fixes
+the first review. Once all replicas support app agent names,
 use the connected agent's valid local ref as its display and registration
 name, falling back to the personal key label. Seal the original key label
 privately for change detection. Older reviews, personal key selections and
@@ -892,6 +895,19 @@ and genuine no-auth routes. A disabled connection cannot be replaced by its
 catalog entry. An old deletion marker without an endpoint is not a connection.
 Inspection never provisions accounts or refreshes credentials. Use the same
 check for the page, chat, plan validation, review and creation.
+
+The chat inventory shows operation names once per service and identifies
+NyxBot's inherited access by reference. When existing access differs from the
+setup catalog, `operations_in` points to paged `agent_services` rows. Match
+`agent_id` and `service_id` to read the exact existing operations. These rows
+do not add setup choices. Use `service_id` for full operations
+with IDs, methods and paths. Continue either view with `cursor=next_cursor`
+and the same filters until `complete`. An unfinished page sets `truncated`
+and includes a continuation within the MCP text budget. When a service
+spans pages, append its `operations` in order using `operations_offset` and
+`operations_total`. A slice always has `operations_complete: false`.
+Restart without a cursor after a changed snapshot. The Workspaces page
+retains full operation details.
 
 For a restricted service addition the plan and card retain the inventory
 IDs, including IDs from the connection's own OpenAPI document. Resolve

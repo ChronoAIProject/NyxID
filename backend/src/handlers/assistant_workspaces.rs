@@ -57,7 +57,7 @@ pub async fn post_plan(
     };
     match Box::pin(setup::plans::post(&state, &auth, key, body)).await {
         Ok(value) => private((StatusCode::CREATED, Json(value)).into_response()),
-        Err(Error::Plan { path, reason }) => problem(&path, reason),
+        Err(Error::Plan { path, reason, .. }) => problem(&path, reason),
         Err(Error::Invalid) => problem("plan", "invalid_value"),
         Err(e) => reply(Err(e)),
     }
@@ -321,11 +321,11 @@ fn reply(result: Result<Value, Error>) -> Response {
             );
         }
         Error::Reason(status, reason) | Error::RetryAfter(status, reason, _) => (status, reason),
-        Error::Plan { path, reason } => {
+        Error::Plan { path, reason, hint } => {
             return private(
                 (
                     StatusCode::BAD_REQUEST,
-                    Json(setup::plan_issue("edit", &path, reason)),
+                    Json(setup::plan_failure("edit", &path, reason, hint)),
                 )
                     .into_response(),
             );
@@ -469,6 +469,7 @@ mod tests {
             bad,
             Error::Plan {
                 path: "agents[0]".into(),
+                hint: None,
                 reason: "unknown_field"
             }
         );
@@ -481,6 +482,7 @@ mod tests {
             let response = reply(Err(Error::Plan {
                 path: path.into(),
                 reason,
+                hint: None,
             }));
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let bytes = axum::body::to_bytes(response.into_body(), 4096)

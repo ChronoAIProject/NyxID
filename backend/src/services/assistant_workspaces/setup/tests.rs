@@ -167,6 +167,16 @@ fn workspace_setup_closed_shape_tree_modes_and_bounds() {
         serde_json::from_value::<Plan>(p).is_ok_and(|p| p.validate(human).is_ok())
     };
     assert!(check(valid.clone(), false));
+    let mut edit = json!({"version":1,"digest":"a","plan":valid});
+    edit["plan"]["agents"][1]["services"] = json!([{"id":"reports"}]);
+    let parse = |v: &Value| Edit::parse(&serde_json::value::to_raw_value(v).unwrap());
+    let old = parse(&edit).unwrap();
+    assert_eq!(
+        json!(old.plan)["agents"][1]["services"],
+        json!([{"id":"reports"}])
+    );
+    edit["plan"]["agents"][1]["services"][0]["endpoint_ids"] = Value::Null;
+    assert!(parse(&edit).is_err());
     for (path, value) in [
         ("/agents/1/ref", json!("chief")),
         ("/agents/1/kind", json!("person")),
@@ -1012,7 +1022,7 @@ async fn workspace_setup_only_selected_live_operations_enter_a_grant() {
         db.collection::<service_endpoint::ServiceEndpoint>(service_endpoint::COLLECTION_NAME);
     endpoints.insert_many([&read, &write]).await.unwrap();
     let mut p = plan(&f.chat.agent_id);
-    p["agents"][1]["services"] = json!([{"id":service,"endpoint_ids":[read.id]}]);
+    p["agents"][1]["services"] = json!([{"id":service,"endpoint_ids":["list_posts"]}]);
     let record = propose(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
         .await
         .unwrap();
@@ -1020,6 +1030,10 @@ async fn workspace_setup_only_selected_live_operations_enter_a_grant() {
     let view = human(&f.state, person, id, Request::Read(None))
         .await
         .unwrap();
+    assert_eq!(
+        view["plan"]["agents"][1]["services"][0]["endpoint_ids"],
+        json!([read.id])
+    );
     let grant = &view["agents"][1]["added"]["services"][0];
     assert_eq!(grant["all_operations"], false);
     assert_eq!(grant["operations"].as_array().unwrap().len(), 1);
@@ -1035,12 +1049,15 @@ async fn workspace_setup_only_selected_live_operations_enter_a_grant() {
             .unwrap_err(),
         Error::Changed
     );
-    assert_eq!(
-        propose(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
-            .await
-            .unwrap_err(),
-        schema::issue("agents[1].services[0].endpoint_ids[0]", "unknown_operation")
-    );
+    p["agents"][1]["services"][0]["endpoint_ids"] = json!([read.id]);
+    let (error, failed) = tool(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
+        .await
+        .unwrap();
+    assert!(failed);
+    assert_eq!(error["path"], "agents[1].services[0].endpoint_ids[0]");
+    assert_eq!(error["reason"], "unknown_operation");
+    assert!(error["fix"].as_str().unwrap().contains("create_post"));
+    assert!(!error.to_string().contains(&read.id));
 }
 
 pub(super) async fn directory_fixture(f: &mut fixtures::Fixture) -> wiremock::MockServer {

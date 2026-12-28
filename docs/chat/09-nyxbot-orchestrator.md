@@ -190,6 +190,19 @@ the acting person. Read/wait accept the same ID and qualified-name selectors;
 they expose only that person's private thread. Existing organization execution
 enforcement is independent of the flag.
 
+For `grant_subagent` and `spawn_subagent`, a service can be a slug or ID as
+before, or `{"id":"<connection ID>","endpoint_ids":["list_repo_issues"]}`.
+A restricted entry sets the complete selection for that service, including
+on regrant. Keep any saved input limits on retained endpoints. Use the
+[operation selector](../AGENT_OPERATION_SCOPES.md#compiled-contract).
+An invalid restriction stops the request. The ordinary sensitive action card
+or automatic receipt names the selected operations and lists every requested
+service. In a mixed grant, also bind the connection ID behind each service
+slug. Bind the target, revision and compiled contracts before approval. An
+explicit card still requires an exact, unused decision after switching to
+Full access, even when a retry drops every restriction. Install the limits atomically with
+the grant on the specialist and each thread key, including the first key.
+
 Before creating a personal specialist, NyxBot uses the owner's stated model
 choice or asks once when alternatives are available. It offers NyxID's
 default (`nyxagent/chat`), available platform models by name and the owner's
