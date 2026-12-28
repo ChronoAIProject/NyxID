@@ -3328,6 +3328,30 @@ pub struct RequestOrigin {
     pub routing: Option<crate::models::assistant_acknowledgement::CardRouting>,
 }
 
+/// Returned only to the transaction owner. Aborted attempts must never
+/// publish either the activity binding or a creation milestone.
+pub(crate) struct CardCommit {
+    binding: Option<super::assistant_activity_decision::ActivityBinding>,
+    pending: bool,
+    created: bool,
+}
+
+impl CardCommit {
+    pub(crate) fn publish_after_commit(self) {
+        use crate::turn_trace::{Stage, current_milestone};
+        if self.pending {
+            current_milestone(if self.created {
+                Stage::AcknowledgementCreated
+            } else {
+                Stage::AcknowledgementReused
+            });
+        }
+        if let Some(binding) = self.binding {
+            binding.publish_after_commit();
+        }
+    }
+}
+
 /// Insert or reuse a card in a caller-owned transaction. The caller must
 /// commit its claim in this same transaction; this helper performs the usual
 /// authority fence, deduplication and voice-confirmation bookkeeping.
@@ -3340,10 +3364,7 @@ pub(crate) async fn request_in_session(
     origin: Option<&RequestOrigin>,
     approval: super::approval_service::ApprovalOptions,
     session: &mut ClientSession,
-) -> AppResult<(
-    AssistantAcknowledgement,
-    Option<super::assistant_activity_decision::ActivityBinding>,
-)> {
+) -> AppResult<(AssistantAcknowledgement, Option<CardCommit>)> {
     let confirmation = if super::assistant_workspaces::setup::signed_card_tool(request.tool) {
         let link = matches!(
             request.tool,
@@ -3374,9 +3395,17 @@ pub(crate) async fn request_in_session(
         None
     };
     let candidate = prepare_request_candidate(db, chat, request, None, confirmation, None).await?;
-    let (row, _, binding) =
+    let (row, created, binding) =
         request_candidate_in_session(db, chat, &candidate, origin, approval, session).await?;
-    Ok((row, binding))
+    let pending = row.status == "pending";
+    Ok((
+        row,
+        Some(CardCommit {
+            binding,
+            pending,
+            created,
+        }),
+    ))
 }
 
 async fn request_tracked_with_machine_context(
@@ -3452,9 +3481,12 @@ async fn request_tracked_with_origin(
         })
         .await
         .map_err(mutations::map_transaction_error)?;
-    if let Some(binding) = binding {
-        binding.publish_after_commit();
+    CardCommit {
+        binding,
+        pending: row.status == "pending",
+        created,
     }
+    .publish_after_commit();
     if created && row.kind != "action" {
         audit_access_requested(&audit_db, &audit_chat, &row).await;
     }

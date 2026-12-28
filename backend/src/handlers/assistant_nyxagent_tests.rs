@@ -7594,3 +7594,62 @@ async fn first_party_turn_persists_ui_language_without_forwarding_it_to_nyxagent
         server.abort();
     }
 }
+
+#[tokio::test]
+async fn first_text_is_scoped_to_original_post_and_absent_on_replay_or_no_text() {
+    use crate::turn_trace::capture;
+    let (state, calls, server) = setup(None, Duration::from_millis(400)).await;
+    let mut auth = test_auth_user(OWNER);
+    auth.auth_method = crate::mw::auth::AuthMethod::Session;
+    let post = turns(State(state.clone()), auth.clone(), turn_request(None))
+        .await
+        .unwrap();
+    let turn = post.headers()["x-nyxid-turn-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let conversation = post.headers()["x-nyxid-conversation-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let replay = resume_events(
+        State(state.clone()),
+        auth,
+        Path((conversation, turn.clone())),
+        Query(ResumeQuery { after_cursor: 0 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let ((live, live_trace), (replayed, replay_trace)) =
+        tokio::join!(capture(drain(post)), capture(drain(replay)));
+    assert!(live.contains("block.delta") && replayed.contains("block.delta"));
+    let events: Vec<_> = live_trace
+        .iter()
+        .filter(|r| r["stage"] == "first_text")
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["turn_id"], turn);
+    assert!(events[0]["duration_ms"].is_u64());
+    assert!(!replay_trace.iter().any(|r| r["stage"] == "first_text"));
+    assert_eq!(calls.lock().await.len(), 1);
+    server.abort();
+
+    let (sender, receiver) = broadcast::channel(8);
+    for event in [
+        "tool.output",
+        "reasoning.delta",
+        "block.delta",
+        "turn.completed",
+    ] {
+        sender.send(json!({"event":event,"text":if event=="block.delta" {" \n"} else {"private-canary"}})).unwrap();
+    }
+    let (_, trace) = capture(drain(subscribe_events(
+        receiver,
+        LiveReply::new(Default::default()),
+        Some(turn),
+        Instant::now(),
+    )))
+    .await;
+    assert!(trace.is_empty());
+}
