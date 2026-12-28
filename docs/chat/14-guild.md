@@ -2501,7 +2501,10 @@ It seals the request with the link, owner and generation, retains the same
 key across retries and clears the ciphertext after binding. The owner
 erasure fence serializes reservations. Count the immutable links themselves
 toward 20 direct children per parent and 100 descendants per root across
-rounds. Depth remains three. Explain an exhausted part allowance before
+rounds. A goal has at most six levels below it, enough for departments
+below departments and a part that a second department takes over. A new
+workspace gets the same limit; one made earlier keeps its own, narrower
+one. Explain an exhausted part allowance before
 asking for another part. The service can still enforce narrower limits on
 existing items. A repeat of the last reservation on the same turn can
 still retrieve its receipt. Require consistent ancestry and reject an

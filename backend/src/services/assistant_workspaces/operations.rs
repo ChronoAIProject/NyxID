@@ -2144,6 +2144,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                         max_runs_per_period: Some(
                             starts.unwrap_or(super::setup::DEFAULT_DAILY_STARTS),
                         ),
+                        max_depth: Some(crate::services::guild::MAX_DEPTH),
                         ..Default::default()
                     },
                 },

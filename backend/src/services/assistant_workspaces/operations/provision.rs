@@ -222,6 +222,7 @@ async fn create(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
     };
     input.limits.period_seconds = Some(86_400);
     input.limits.ceilings.max_runs_per_period = Some(id(&w.payload["daily_starts"])?);
+    input.limits.ceilings.max_depth = Some(crate::services::guild::MAX_DEPTH);
     input.extensions = id(&json!({(MARKER):s.key}))?;
     let mut req = call(w.state, "createWorkspace", None, None)?;
     req.request = req.request.json(&input);

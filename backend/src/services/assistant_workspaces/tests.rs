@@ -870,7 +870,7 @@ async fn workspace_creation_and_settings_use_the_person_and_revision() {
         if workspace.is_none() {
             assert_eq!(
                 body["limits"],
-                json!({"period_seconds":86400,"max_runs_per_period":200})
+                json!({"period_seconds":86400,"max_runs_per_period":200,"max_depth":6})
             );
         }
         if action.get("starts").is_some() {
