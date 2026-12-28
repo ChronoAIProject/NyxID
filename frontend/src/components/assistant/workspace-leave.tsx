@@ -1,3 +1,5 @@
+import { usePublicConfig } from "@/hooks/use-public-config";
+import { WorkspaceArchiveEffects } from "@/components/shared/workspace-archive-effects";
 import { useContext, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
@@ -19,6 +21,7 @@ const preview = z.object({
   conversation: z.string().optional(), button: z.boolean().optional(),
   workspace: workspaceId, name: z.string(), review: z.string().length(64),
   candidates: z.array(z.object({ id: memberId, name: z.string() })).optional(),
+  archive: z.boolean().optional(), alone: z.boolean().optional(),
   organization: z.boolean(), last_owner: z.boolean(), owners: z.array(z.object({ id: memberId, name: z.string() })),
 });
 type Props = {
@@ -37,7 +40,7 @@ function Review({ session, proposal, conversation, deny, disabled, close, left, 
   const client = useQueryClient();
   const query = useWorkspaceRead({ ...session, view: "leave", filters: { proposal } }, preview, { staleTime: Infinity });
   const submit = useWorkspaceChange(session, {
-    leave: query.data, onConfirmed: () => onResult?.(t("You left the workspace.")),
+    leave: query.data, onConfirmed: () => onResult?.(query.data?.archive && query.data.alone ? t("Workspace archived.") : t("You left the workspace.")),
   });
   const row = query.data;
   const busy = useContext(DecisionCardInteractionBlocked) || disabled || declining || submit.isPending || query.isFetching;
@@ -45,12 +48,15 @@ function Review({ session, proposal, conversation, deny, disabled, close, left, 
     decline(true);
     try { await deny(); } catch { fail(true); } finally { decline(false); }
   }}>{t("Deny")}</Button> : close && <Button variant="ghost" disabled={busy} onClick={close}>{t("Back")}</Button>;
-  if (submit.isSuccess) return <p role="status">{t("You left the workspace.")}</p>;
+  const archive = row?.alone && row.archive && row.last_owner;
+  if (submit.isSuccess) return <p role="status">{submit.variables?.kind === "leave" && submit.variables.archive
+    ? t("Workspace archived.") : t("You left the workspace.")}</p>;
   if (submit.isError) {
     const code = submit.error instanceof ApiError ? submit.error.errorResponse.error : "";
     const changed = submit.error instanceof ApiError && submit.error.status >= 400 && submit.error.status < 500 && submit.error.status !== 408;
     return <div className="space-y-2">
-      <p role="alert">{code === "owner_added_leave_unconfirmed" ? t("The new owner was added. We couldn’t confirm that you left. Check your workspaces before trying again.")
+      <p role="alert">{archive ? t("We couldn’t confirm the archive. Check your workspaces before trying again.")
+        : code === "owner_added_leave_unconfirmed" ? t("The new owner was added. We couldn’t confirm that you left. Check your workspaces before trying again.")
         : code === "last_owner" ? lastOwner
         : changed ? t("The workspace changed. Review it again before leaving.")
         : t("We couldn’t confirm that you left. Check your workspaces before trying again.")}</p>
@@ -71,6 +77,24 @@ function Review({ session, proposal, conversation, deny, disabled, close, left, 
     </div>;
   }
   if (!row) return <p role="status">{t("Loading…")}</p>;
+  const onSuccess = () => {
+    left?.();
+    if (row.conversation && deny) {
+      void client.invalidateQueries({ queryKey: nyxBotQueryKeys.history(session.user, row.conversation) });
+      void client.invalidateQueries({ queryKey: nyxBotQueryKeys.threads(session.user) });
+    }
+  };
+  if (archive) return <section className="space-y-3 type-body [overflow-wrap:anywhere]">
+    <h3 className="type-section-heading"><bdi>{row.name}</bdi></h3>
+    <p>{t("You’re the only person here. You can restore this workspace later.")}</p>
+    <WorkspaceArchiveEffects t={t} />
+    <div className="flex flex-wrap gap-2">
+      {cancel}
+      <Button variant="destructive" disabled={busy} onClick={() =>
+        submit.mutate({ kind: "leave", proposal, review: row.review, archive: true }, { onSuccess })
+      }>{t("Archive workspace")}</Button>
+    </div>
+  </section>;
   if (row.last_owner && !row.candidates?.length) return <div className="space-y-2"><p><bdi>{row.name}</bdi> · {lastOwner}</p>{cancel}</div>;
   const owners = row.last_owner ? row.candidates ?? [] : row.owners;
   const ownerNames = new Set(owners.map(owner => owner.name.trim()));
@@ -92,15 +116,7 @@ function Review({ session, proposal, conversation, deny, disabled, close, left, 
     <div className="flex flex-wrap gap-2">
       {cancel}
       <Button variant="destructive" disabled={busy || (!!owners.length && !successor)} onClick={() =>
-        submit.mutate({ kind: "leave", proposal, review: row.review, new_owner: successor }, {
-          onSuccess: () => {
-            left?.();
-            if (row.conversation && deny) {
-              void client.invalidateQueries({ queryKey: nyxBotQueryKeys.history(session.user, row.conversation) });
-              void client.invalidateQueries({ queryKey: nyxBotQueryKeys.threads(session.user) });
-            }
-          },
-        })
+        submit.mutate({ kind: "leave", proposal, review: row.review, new_owner: successor }, { onSuccess })
       }>{row.last_owner ? t("Hand over and leave") : t("Leave workspace")}</Button>
     </div>
   </section>;
@@ -116,15 +132,19 @@ export function LeaveDecision(props: Omit<Props, "session" | "left" | "close"> &
   </div>;
 }
 
-export function LeaveWorkspace({ board }: { board: Board }) {
+export function LeaveWorkspace({ board, solo }: { board: Board; solo: boolean }) {
   const { t } = useCardTranslation();
   const [open, show] = useState(false);
   const navigate = useNavigate();
+  const config = usePublicConfig({ enabled: solo });
+  const offerArchive = solo && config.data?.workspace_erasure_enabled === true;
+  const previewQuery = useWorkspaceRead({ ...board, view: "leave" }, preview, { enabled: offerArchive });
+  const label = offerArchive && previewQuery.data?.alone && previewQuery.data.archive ? t("Archive workspace") : t("Leave workspace");
   return <>
-    <Button variant="ghost" onClick={() => show(true)}>{t("Leave workspace")}</Button>
+    <Button variant="ghost" onClick={() => show(true)}>{label}</Button>
     <Dialog open={open} onOpenChange={show}>
       <DialogContent aria-describedby={undefined}>
-        <DialogHeader><DialogTitle>{t("Leave workspace")}</DialogTitle></DialogHeader>
+        <DialogHeader><DialogTitle>{label}</DialogTitle></DialogHeader>
         {open && <Review session={board} close={() => show(false)}
           left={() => void navigate({ to: "/assistant/workspaces", search: {}, replace: true })} />}
       </DialogContent>

@@ -304,6 +304,56 @@ effects accept `Delivered` or `NotFound`. Bulk domain retries rearm only effects
 explicitly classified `single_attempt: false`; single-attempt retries use the
 per-effect reconciliation disclosure.
 
+### Workspace erasure
+
+This section applies only with [workspace erasure enabled](../ENV.md#workspaces).
+Without it, the normal deletion transaction reads only the account for
+this step, ignores any stale workspace choices and adds no workspace fields.
+Older workers can read a receipt with workspace fields and preserve them
+when updating personal checkpoints. While disabled, pending workspace
+rows stay on the receipt and no workspace sweep runs. After reactivation,
+resume those rows and check receipts accepted without workspace review.
+
+The [review](../chat/14-guild.md#leaving-and-switching-agents) and the
+person's external actions precede the transaction. A failed acceptance
+does not reverse those actions. The separate administrator obligation
+survives account removal and completion of local domains.
+
+The unique personal erasure receipt owns one optional `workspace_cleanup`
+row. Reuse its subject ID and acceptance time. The deadline is 30 days
+after acceptance. Open it atomically on live evidence, on an incomplete
+or unavailable review (`check_needed`), or on local evidence. The account
+read in the transaction includes indexed existence checks for personal
+shares, runs, links, answers, setup proposals, GitHub hooks and CMA links
+in the same command. No standalone query or row for other people. The
+row stores only typed choices and IDs, confirmation flags, state,
+notice acknowledgments, version, times and outstanding request and
+operation IDs. No name, address, credential or review text.
+
+The administrator page lists open rows and counts unchecked receipts,
+including those written by older replicas. Show the age of the oldest
+and count missing subject IDs separately as impossible to check. A
+signed-in operator checks at most eight accounts per request, oldest
+first. Only a complete search marks a receipt checked. Open a row for
+any records found, with the original deadline. Each row has a shared
+in-app notice on opening and a second with seven days left. The oldest
+unchecked receipt has one seven-day notice too. Acknowledgments survive
+reloads and restarts. Reading the page never consumes a notice.
+
+Serialize changes with renewable leases and compare the row version.
+Before sending `createErasure`, store the stable request key and member
+ID because search can stop finding the subject as soon as erasure
+starts. Resume with that key or the returned erasure ID. Verify each
+operation through `getErasure` until done. Each request advances up to
+eight records. The open dialog continues with the same choices after a
+full batch only if the remaining records still match the review. Closing
+the dialog stops polling and leaves unfinished operations on the receipt.
+A row closes only after all
+operations finish and a complete `findPersonRecords` finds nothing.
+A bounded sweep alongside completed-job reconciliation removes the row
+90 days after closure. Retain the receipt and its checked marker. No
+worker calls the service as a platform administrator.
+
 ## Durable phases and completion
 
 The personal worker checks for preparations, accepted or pending jobs,

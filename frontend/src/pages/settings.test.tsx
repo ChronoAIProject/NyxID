@@ -35,8 +35,9 @@ vi.mock("@/hooks/use-auth", () => ({
   useMfaDisable: () => ({ mutateAsync: mockDisable }),
   useRevokeSession: () => ({ mutateAsync: vi.fn() }),
 }));
+const workspaceConfig = vi.hoisted(() => ({} as { workspace_erasure_enabled?: boolean }));
 vi.mock("@/hooks/use-public-config", () => ({
-  usePublicConfig: () => ({ data: { mcp_url: "https://nyxid.test/mcp", email_auth_enabled: false } }),
+  usePublicConfig: () => ({ data: { ...workspaceConfig, mcp_url: "https://nyxid.test/mcp", email_auth_enabled: false } }),
 }));
 vi.mock("@/components/auth/mfa-setup-dialog", () => ({
   MfaSetupDialog: ({ open }: { open: boolean }) => open ? <div data-testid="mfa-setup" /> : null,
@@ -46,6 +47,7 @@ const initialAuth = useAuthStore.getState();
 const transport = vi.fn<typeof fetch>();
 const unexpectedRequests: string[] = [];
 beforeEach(() => {
+  delete workspaceConfig.workspace_erasure_enabled;
   Object.assign(securityUser, { mfa_enabled: false, social_provider: null, has_password: true });
   mockDisable.mockReset().mockResolvedValue(undefined);
   toastSuccess.mockReset();
@@ -683,6 +685,81 @@ describe.each(["/settings", "/assistant"] as const)(
       expect(dialog).toHaveTextContent(/audit and financial records/i);
       expect(dialog).toHaveTextContent(/cleanup pending/i);
       expect(within(dialog).getByRole("button", { name: "Permanently Delete" })).toBeDisabled();
+    });
+
+    it("omits workspace choices and requests when an older or disabled server omits the setting", async () => {
+      const user = useAuthStore.getState().user!;
+      useAuthStore.setState({ user: { ...user, capabilities: { enabled_features: ["assistant:workspaces"] } } as User });
+      await open(route, "security/delete");
+      await userEvent.click(screen.getByRole("button", { name: "Delete My Account" }));
+      const dialog = within(screen.getByRole("dialog"));
+      await userEvent.type(dialog.getByLabelText("Email"), "reader@example.com");
+      await userEvent.click(dialog.getByRole("button", { name: "Permanently Delete" }));
+      expect(transport.mock.calls.some(([url]) => url === "/api/v1/users/me/workspaces")).toBe(false);
+      expect(transport.mock.calls.some(([, init]) => init?.method === "DELETE" && !init.body)).toBe(true);
+    });
+
+    it("loads only on review, resets choices on return and confirms the solo count once", async () => {
+      workspaceConfig.workspace_erasure_enabled = true;
+      const user = useAuthStore.getState().user!;
+      useAuthStore.setState({ user: { ...user, capabilities: { enabled_features: ["assistant:workspaces"] } } as User });
+      const original = transport.getMockImplementation()!;
+      const member = "mem_" + "0".repeat(26);
+      const candidate = { id: member.slice(0, -1) + "2", name: "Ana" };
+      const items = ["leave", "handover", "alone", "alone"].map((group, index) => ({
+        group, workspace: "wsp_" + "0".repeat(25) + index, member, review: String(index).repeat(64),
+        name: "Room " + index, archive: group === "handover", candidates: group === "handover" ? [candidate] : [],
+      }));
+      let reads = 0;
+      transport.mockImplementation(async (url, options) => {
+        if (url !== "/api/v1/users/me/workspaces") return original(url, options);
+        reads++;
+        return Response.json({ items, partial: false });
+      });
+      await open(route, "security/delete");
+      expect(reads).toBe(0);
+      for (let n = 1; n <= 2; n++) {
+        await userEvent.click(screen.getByRole("button", { name: "Delete My Account" }));
+        const dialog = within(screen.getByRole("dialog"));
+        const choices = await dialog.findByRole("combobox", { name: "Room 1" });
+        expect(reads).toBe(n);
+        expect(choices).toHaveValue("");
+        expect(dialog.getByText(/still takes effect/)).toBeVisible();
+        await userEvent.type(dialog.getByLabelText("Email"), "reader@example.com");
+        const confirm = dialog.getByRole("button", { name: "Permanently Delete" });
+        expect(confirm).toBeDisabled();
+        await userEvent.selectOptions(choices, n === 1 ? "archive" : candidate.id);
+        if (n === 1) expect(dialog.getByText(/Open invitations end/)).toBeVisible();
+        expect(confirm).toBeDisabled();
+        await userEvent.click(dialog.getByRole("checkbox", { name: /alone .*2/ }));
+        expect(confirm).toBeEnabled();
+        if (n === 1) {
+          await userEvent.keyboard("{Escape}");
+          await userEvent.click(await screen.findByRole("button", { name: "Discard" }));
+        } else await userEvent.click(confirm);
+      }
+      const sent = transport.mock.calls.find(([, init]) => init?.method === "DELETE")!;
+      const body = JSON.parse(String(sent[1]?.body));
+      expect(body.workspaces.choices.map((c: { choice: string }) => c.choice)).toEqual(["leave", "handover", "erase", "erase"]);
+      expect(body.workspaces.choices[1].new_owner).toBe(candidate.id);
+      expect(sent[1]?.body).not.toContain("Ana");
+    });
+
+    it("lets the person delete during a workspace outage", async () => {
+      workspaceConfig.workspace_erasure_enabled = true;
+      const user = useAuthStore.getState().user!;
+      useAuthStore.setState({ user: { ...user, capabilities: { enabled_features: ["assistant:workspaces"] } } as User });
+      const original = transport.getMockImplementation()!;
+      transport.mockImplementation(async (url, options) => url === "/api/v1/users/me/workspaces"
+        ? Response.json({}, { status: 503 }) : original(url, options));
+      await open(route, "security/delete");
+      await userEvent.click(screen.getByRole("button", { name: "Delete My Account" }));
+      const dialog = within(screen.getByRole("dialog"));
+      expect(await dialog.findByText(/couldn’t check every workspace/)).toBeVisible();
+      await userEvent.type(dialog.getByLabelText("Email"), "reader@example.com");
+      await userEvent.click(dialog.getByRole("button", { name: "Permanently Delete" }));
+      expect(transport.mock.calls.some(([, init]) => init?.method === "DELETE" &&
+        JSON.parse(String(init.body)).workspaces.partial)).toBe(true);
     });
 
     it("binds the displayed deletion policy only after the owner types the account email", async () => {

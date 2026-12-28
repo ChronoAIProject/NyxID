@@ -2,6 +2,7 @@ import { ModelPolicyEditor } from "@/components/assistant/model-policy-editor";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
+import { useAdminWorkspaceDeletion } from "@/components/shared/workspace-account-deletion";
 import { AccountErasureProgress } from "@/components/shared/account-erasure-progress";
 import {
   changedFields,
@@ -132,6 +133,7 @@ function AdminUserDetailPageEditor({ userId }: { readonly userId: string }) {
 
   const [editOpen, setEditOpen] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
+  const workspaceDeletion = useAdminWorkspaceDeletion(confirmAction === "delete", userId);
   /// Role pending confirmation for the role-change dialog. `null` means no
   /// change is queued; a non-null value names the role the admin picked
   /// in the role select but hasn't confirmed yet.
@@ -253,13 +255,14 @@ function AdminUserDetailPageEditor({ userId }: { readonly userId: string }) {
 
   async function handleDelete() {
     try {
-      await deleteMutation.mutateAsync(userId);
+      await deleteMutation.mutateAsync(workspaceDeletion.body ? { userId, body: workspaceDeletion.body } : userId);
       toast.success(translateUi("Account deletion accepted. Inspect erasure progress for verified completion."));
     } catch (err) {
       toast.error(
         translateErrorMessage(err instanceof ApiError ? err.message : "Failed to delete user"),
       );
     } finally {
+      workspaceDeletion.reset();
       setConfirmAction(null);
     }
   }
@@ -626,8 +629,10 @@ function AdminUserDetailPageEditor({ userId }: { readonly userId: string }) {
 
       <ConfirmDialog
         open={confirmAction === "delete"}
+        details={workspaceDeletion.content}
+        blocked={workspaceDeletion.blocked}
         onOpenChange={(open) => {
-          if (!open) setConfirmAction(null);
+          if (!open) { workspaceDeletion.reset(); setConfirmAction(null); }
         }}
         title={translateUi("Delete User")}
         description={translateUi("Are you sure you want to permanently delete {{value1}}? This cannot be undone. All sessions, tokens, connections, and API keys will be deleted.", { value1: user.email })}
@@ -893,6 +898,8 @@ function UserGroupsSection({ userId }: { readonly userId: string }) {
 }
 
 interface ConfirmDialogProps {
+  readonly details?: React.ReactNode;
+  readonly blocked?: boolean;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly title: string;
@@ -904,6 +911,7 @@ interface ConfirmDialogProps {
 }
 
 function ConfirmDialog({
+  details, blocked,
   open,
   onOpenChange,
   title,
@@ -921,9 +929,10 @@ function ConfirmDialog({
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
+        {details}
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>{translateUi("Cancel")}</Button>
-          <Button variant={variant} onClick={onConfirm} isLoading={isPending}>
+          <Button variant={variant} disabled={blocked} onClick={onConfirm} isLoading={isPending}>
             {confirmLabel}
           </Button>
         </DialogFooter>

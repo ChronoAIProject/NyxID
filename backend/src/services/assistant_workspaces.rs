@@ -43,6 +43,7 @@ pub struct Config {
     client_id: String,
     introspector: String,
     answer_client: Option<String>,
+    operator_role: Option<String>,
     http: reqwest::Client,
 }
 
@@ -61,7 +62,19 @@ impl Config {
                             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
                 })
         });
+        config.operator_role = Self::erasure_operator_role();
         Some(config)
+    }
+
+    pub(super) fn erasure_operator_role() -> Option<String> {
+        std::env::var("GUILD_ERASURE_OPERATOR_ROLE")
+            .ok()
+            .filter(|role| {
+                (1..=64).contains(&role.len())
+                    && role
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            })
     }
 
     #[cfg(test)]
@@ -91,6 +104,7 @@ impl Config {
             client_id,
             introspector,
             answer_client: None,
+            operator_role: None,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
@@ -121,6 +135,8 @@ pub(crate) struct Claims {
     jti: Uuid,
     pub token_type: String,
     purpose: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) roles: Option<[String; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) authorization_details: Option<[setup::answer::Details; 1]>,
 }
@@ -261,6 +277,7 @@ impl Person {
             jti: Uuid::new_v4(),
             token_type: "access".into(),
             purpose: PURPOSE.into(),
+            roles: None,
             authorization_details: None,
         };
         sign(state, &claims)
@@ -398,6 +415,18 @@ pub(crate) async fn introspect(
         || c.exp.saturating_sub(c.iat) > LIFETIME
     {
         return Ok(None);
+    }
+    if c.roles.is_some() {
+        if c.client_id != config.client_id
+            || c.authorization_details.is_some()
+            || !Box::pin(operations::erasure::introspect(state, &c, user)).await?
+        {
+            return Ok(None);
+        }
+        if state.shutdown.is_draining() {
+            return Err(AppError::OAuthAuthorityUnavailable);
+        }
+        return Ok((c.exp > Utc::now().timestamp()).then_some(c));
     }
     if c.purpose == setup::answer::PURPOSE {
         if config.answer_client.as_ref() != Some(&c.client_id)

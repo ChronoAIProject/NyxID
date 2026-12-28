@@ -5,15 +5,17 @@ use super::*;
 use guild_client::contract::org::RemoveMember;
 
 #[derive(Serialize)]
-struct Preview {
+pub(super) struct Preview {
     workspace: WorkspaceId,
-    name: String,
-    review: String,
-    last_owner: bool,
+    pub(super) name: String,
+    pub(super) review: String,
+    pub(super) last_owner: bool,
     organization: bool,
-    owners: Vec<Successor>,
-    candidates: Vec<Successor>,
-    alone: bool,
+    pub(super) owners: Vec<Successor>,
+    pub(super) candidates: Vec<Successor>,
+    pub(super) alone: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) archive: bool,
 }
 
 pub(super) async fn membership(
@@ -36,7 +38,7 @@ pub(super) async fn membership(
     Ok(member)
 }
 
-fn preview(roster: &Roster, person: Person, proposal: Option<&str>) -> Result<Preview> {
+pub(super) fn preview(roster: &Roster, person: Person, proposal: Option<&str>) -> Result<Preview> {
     let me = roster.member(&roster.me)?;
     let workspace = &roster.workspace;
     let mut owners: Vec<_> = roster
@@ -75,6 +77,10 @@ fn preview(roster: &Roster, person: Person, proposal: Option<&str>) -> Result<Pr
         owners,
         candidates,
         alone: roster.entries.len() == 1,
+        archive: last_owner
+            && workspace.state == Lifecycle::Active
+            && workspace.stopped.is_none()
+            && me.effective_role == Some(Role::Owner),
     })
 }
 
@@ -143,7 +149,7 @@ pub(super) async fn review(
     person: Person,
     workspace: Option<WorkspaceId>,
     proposal: Option<String>,
-    accept: Option<(String, Option<MemberId>)>,
+    accept: Option<(String, Option<MemberId>, Option<Uuid>)>,
 ) -> Result<Value> {
     let (ws, intent) = match (workspace, proposal) {
         (Some(ws), None) => (ws, None),
@@ -161,12 +167,13 @@ pub(super) async fn review(
         )
         .await
         .map_err(|_| Error::Unavailable)??;
-        let view = preview(
+        let mut view = preview(
             &roster,
             person,
             intent.as_ref().map(|i| i.row.digest.as_str()),
         )?;
-        let Some((digest, successor)) = &accept else {
+        view.archive &= erasure::enabled(state);
+        let Some((digest, successor, archive)) = &accept else {
             let mut result = value(view)?;
             if let Some(intent) = &intent {
                 result["conversation"] = json!(intent.row.conversation_id);
@@ -176,6 +183,23 @@ pub(super) async fn review(
         };
         if &view.review != digest {
             return Err(Error::Changed);
+        }
+        if let Some(key) = archive {
+            if !view.alone || !view.archive || successor.is_some() {
+                return Err(Error::Changed);
+            }
+            if let Some(intent) = &intent {
+                Box::pin(intent.consume(state, person)).await?;
+            }
+            return Box::pin(actions::lifecycle(
+                state,
+                person,
+                &ws,
+                roster.workspace.revision,
+                true,
+                *key,
+            ))
+            .await;
         }
         let choices = if view.last_owner {
             &view.candidates

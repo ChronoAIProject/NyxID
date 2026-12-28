@@ -135,6 +135,8 @@ pub struct PublicConfigResponse {
     pub email_auth_enabled: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub browser_sso_enabled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_erasure_enabled: bool,
     /// Global `mobile:new-domains` admin flag. Mobile builds that embed both
     /// production domain sets read it from both API hosts at launch.
     pub mobile_new_domains: bool,
@@ -237,6 +239,8 @@ pub async fn public_config(State(state): State<AppState>) -> AppResult<Json<Publ
         invite_code_required: flags.invite_code_required,
         email_auth_enabled: state.config.email_auth_enabled,
         browser_sso_enabled: state.config.browser_sso.upstream.is_some(),
+        workspace_erasure_enabled:
+            crate::services::assistant_workspaces::operations::erasure::enabled(&state),
         mobile_new_domains: flags.mobile_new_domains,
         crash_diagnostics_offered: crate::services::crash_report_service::public_config::offered(
             &state.db,
@@ -460,6 +464,7 @@ mod tests {
             invite_code_required: true,
             email_auth_enabled: true,
             browser_sso_enabled: false,
+            workspace_erasure_enabled: false,
             mobile_new_domains: true,
             crash_diagnostics_offered: false,
             web_pageviews_offered: false,
@@ -488,6 +493,7 @@ mod tests {
             invite_code_required: false,
             email_auth_enabled: false,
             browser_sso_enabled: false,
+            workspace_erasure_enabled: false,
             mobile_new_domains: false,
             crash_diagnostics_offered: false,
             web_pageviews_offered: false,
@@ -501,6 +507,7 @@ mod tests {
         assert!(json.get("telemetry_host").is_none());
         // telemetry_share_analytics false => skipped (Not::not)
         assert!(json.get("telemetry_share_analytics").is_none());
+        assert!(json.get("workspace_erasure_enabled").is_none());
         assert!(json.get("crash_diagnostics_offered").is_none());
         // Mobile launches must distinguish an explicit off from an older backend.
         assert_eq!(json["mobile_new_domains"], false);
@@ -517,6 +524,7 @@ mod tests {
             invite_code_required: false,
             email_auth_enabled: false,
             browser_sso_enabled: false,
+            workspace_erasure_enabled: false,
             mobile_new_domains: false,
             crash_diagnostics_offered: false,
             web_pageviews_offered: false,

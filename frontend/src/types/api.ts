@@ -789,6 +789,7 @@ export interface MfaVerifyRequest {
 
 export interface PublicConfig {
   readonly browser_sso_enabled?: boolean;
+  readonly workspace_erasure_enabled?: boolean;
   readonly mcp_url: string;
   readonly node_ws_url: string;
   readonly version: string;

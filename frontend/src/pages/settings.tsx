@@ -27,6 +27,7 @@ import { useUser, useLogout, useMfaDisable, useRevokeSession } from "@/hooks/use
 import { api, apiFetch, apiClient, ApiError } from "@/lib/api-client";
 import { validateAccountExport } from "@/lib/account-export";
 import { ACCOUNT_DELETION_POLICY_VERSION } from "@/lib/account-deletion-policy";
+import { useWorkspaceDeletion } from "@/components/shared/workspace-account-deletion";
 import { AccountDeletionDisclosure } from "@/components/shared/account-deletion-disclosure";
 import { disableTelemetry, isDntActive } from "@/lib/telemetry";
 import {
@@ -381,6 +382,7 @@ function SecurityTab({ section }: { readonly section: string }) {
   const [disableMfaPassword, setDisableMfaPassword] = useState("");
   const [disableMfaError, setDisableMfaError] = useState<string | null>(null);
   const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
+  const workspaceDeletion = useWorkspaceDeletion(deleteAccountOpen);
   const [deleteConfirmEmail, setDeleteConfirmEmail] = useState("");
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
 
@@ -467,7 +469,7 @@ function SecurityTab({ section }: { readonly section: string }) {
   }
 
   async function handleDeleteAccount() {
-    if (!user?.email) return;
+    if (workspaceDeletion.blocked || !user?.email) return;
     if (!deleteEmailMatches) {
       toast.error(translateErrorMessage("Please enter your email to confirm"));
       return;
@@ -477,6 +479,7 @@ function SecurityTab({ section }: { readonly section: string }) {
       const result = await withErasurePreparation(() =>
         apiClient<DeleteAccountResponse>("/users/me", {
           method: "DELETE",
+          body: workspaceDeletion.body,
           headers: {
             "X-NyxID-Account-Deletion-Policy": ACCOUNT_DELETION_POLICY_VERSION,
           },
@@ -508,6 +511,7 @@ function SecurityTab({ section }: { readonly section: string }) {
   function handleDeleteAccountDialog(open: boolean) {
     setDeleteAccountOpen(open);
     if (!open) {
+      workspaceDeletion.reset();
       setDeleteConfirmEmail("");
     }
   }
@@ -748,6 +752,7 @@ function SecurityTab({ section }: { readonly section: string }) {
           </DialogHeader>
 
           <AccountDeletionDisclosure />
+          {workspaceDeletion.content}
 
           <GroupedList
             footer={
@@ -774,7 +779,7 @@ function SecurityTab({ section }: { readonly section: string }) {
             <Button
               variant="destructive"
               isLoading={isDeletingAccount}
-              disabled={!deleteEmailMatches || isDeletingAccount}
+              disabled={!deleteEmailMatches || isDeletingAccount || workspaceDeletion.blocked}
               onClick={() => void handleDeleteAccount()}
             >{translateUi("Permanently Delete")}</Button>
           </DialogFooter>

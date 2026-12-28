@@ -1345,6 +1345,12 @@ Every member, including a viewer, can [leave the workspace](14-guild.md#leaving-
 from List. The same review appears on the private chat card or button.
 Only the signed-in click sends the request. Show consequences and any
 choice of successor first. A missing reply never implies success.
+Show the workspace deletion review and administrator queue only when
+`workspace_erasure_enabled` is true in [public config](../API.md#get-apiv1publicconfig).
+With that setting, when the owner is alone in an active workspace and can archive it, show
+**Archive workspace** in place of leaving. Explain restoration and the
+same effects as in workspace settings. The [account deletion review](14-guild.md#leaving-and-switching-agents)
+shows these effects when the person selects archive for everyone.
 Agent cards explain a switch and offer the next permitted action.
 After a change display the returned state, even when another reason
 keeps the agent off.

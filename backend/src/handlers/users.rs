@@ -1033,6 +1033,7 @@ pub async fn delete_me(
     tele: TelemetryContext,
     headers: HeaderMap,
     Query(query): Query<ErasureResponseQuery>,
+    body: axum::body::Body,
 ) -> AppResult<Json<DeleteAccountResponse>> {
     super::login_client_context::require_first_party_human(&auth_user)?;
     let deletion_policy = headers
@@ -1048,11 +1049,18 @@ pub async fn delete_me(
     )
     .await;
 
-    let job = crate::services::personal_erasure_service::accept(
-        &state.db,
-        &user_id,
-        &user_id,
-        Some(deletion_policy),
+    use crate::services::assistant_workspaces::Person;
+    let job = Box::pin(
+        crate::services::personal_erasure_service::accept_with_workspaces(
+            &state.db,
+            &user_id,
+            &user_id,
+            Some(deletion_policy),
+            Person::authenticated(&auth_user)
+                .ok()
+                .map(|person| (&state, person)),
+            super::assistant_workspaces::deletion_plan(&state, body, false).await,
+        ),
     )
     .await?;
     // Acceptance closes authority immediately. Remote/local work continues

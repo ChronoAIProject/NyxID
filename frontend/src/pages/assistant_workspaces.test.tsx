@@ -98,6 +98,10 @@ beforeAll(() => Promise.all([
   import("@/components/assistant/workspace-agent-settings"),
 ]), 30_000);
 
+vi.mock("@/hooks/use-public-config", () => ({
+  usePublicConfig: () => ({ data: { workspace_erasure_enabled: true } }),
+}));
+
 beforeEach(() => {
   location.workspace = workspace;
   delete location.item;
@@ -624,6 +628,26 @@ it("lets a person leave on the page after choosing a current owner", async () =>
   await user.selectOptions(prompt.getByRole("combobox"), "Jo");
   await user.click(send);
   await waitFor(() => expect(actions).toEqual([{ kind: "leave", review: leaving.review, new_owner: leaving.owners[1]!.id }]));
+});
+
+it.each([false, true])("offers a reversible archive when alone, chat %s", async chat => {
+  role = "owner";
+  mapResponses(view => view === "leave" ? { ...leaving, alone: true, archive: true, last_owner: true, owners: [],
+    ...chat && { conversation: "private", button: true } } : undefined);
+  if (chat) render(<QueryClientProvider client={client}>
+    <LeaveDecision proposal="request" conversation="private" />
+  </QueryClientProvider>);
+  else show();
+  const user = userEvent.setup();
+  if (!chat) await user.click(await screen.findByRole("button", { name: "Archive workspace" }));
+  expect(await screen.findByText(/restore this workspace later/)).toBeVisible();
+  expect(screen.getByText(/Open invitations end/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Leave workspace" })).toBeNull();
+  expect(actions).toEqual([]);
+  await user.click(screen.getByRole("button", { name: "Archive workspace" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "leave", archive: true, review: leaving.review,
+    ...chat && { proposal: "request" } }]));
+  if (chat) expect(await screen.findByText("Workspace archived.")).toBeVisible();
 });
 
 it("does not offer the last owner a departure that would fail", async () => {

@@ -379,6 +379,43 @@ It leaves organization shares and other workspaces alone. Rejoining
 requires a new sharing choice. The receiver archives the person's
 agents, ends their runs and disables their triggers.
 
+[Workspace erasure](../ENV.md#workspaces) enables the sole-owner shortcut
+and the account deletion review below. Without it, the original leave flow
+and archive action in workspace settings remain available.
+
+For an active workspace with only its owner, the page and the signed
+chat review offer **Archive workspace** when the archive action is
+available. Recheck the review and sole membership before sending that
+action with the current revision. Archiving preserves membership, allows
+restoration and can leave queued and running work in progress.
+
+**Deleting an account.** The enabled person's final account review
+reads current memberships and checks complete active rosters. Group
+ordinary departures separately from last owners with other active
+members and from workspaces without another active member. Show a sole
+existing successor for a personal transfer or ask which owner takes
+over. A last owner can name an eligible member, archive for everyone
+where allowed, or defer the choice. Confirm all solo deletions together
+by count. Keep a partial review visible if some workspaces are unavailable.
+
+After credential preparation, recheck the choices with the person's
+live authority. Spend at most ten seconds in total before the acceptance
+transaction. An outage never prevents deletion. A successful promotion,
+departure or archive stands even if a later step fails. Disabling an
+account leaves membership alone.
+
+The [administrator queue](../security/PERSONAL_ERASURE_INVENTORY.md#workspace-erasure)
+uses only the [signed-in operator profile](../OIDC.md#first-party-workspaces-token).
+An administrator deleting an account can enter a successor's NyxID
+account ID for `new_owner`. The service shows IDs only. It checks active
+membership and sign-in access on `createErasure`. It can refuse the
+choice. For `removal` a workspace owner must remove the person. The
+operator cannot force a transfer or erase a shared workspace. Archive
+keeps membership, so this rule still applies. Erasure of a member keeps
+the text of shared work. For `whole_workspace` require either the
+person's verified solo decision or a fresh administrator confirmation.
+An unverified nomination never supplies a default.
+
 Agent cards name the reason an agent is off. A member can stop new work
 for their own agent. Administrators can do so for others. Only the
 person who owns the agent can undo the owner switch. An administrator

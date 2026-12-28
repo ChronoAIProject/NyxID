@@ -230,6 +230,18 @@ client and people lists. Set `GUILD_INTROSPECTION_CLIENT_ID` to the receiver's
 separate confidential OAuth registration. The reserved identifier has no OAuth
 registration. The receiver lists the configured service account subject for both
 service and directory access. Use the same settings across replicas.
+
+To enable workspace review during account deletion and the administrator
+queue, set `GUILD_ERASURE_OPERATOR_ROLE` to the exact
+operator role slug configured at the receiver (1–64 ASCII letters,
+digits, underscores or hyphens). Assign it only to authorized administrators.
+An absent or invalid role leaves account deletion unchanged. It disables
+workspace reviews, actions, receipt additions, administrator endpoints
+and cleanup of completed workspace decisions. No operator credential
+goes in the configuration. Deploy all servers before enabling this role.
+Remove the setting before rollback. Older servers ignore the optional
+receipt fields and deletion choices. Check the backlog after reactivation.
+
 Point the runtime only at a receiver supporting the [pinned workspace
 contract](chat/14-guild.md#availability). Verify the deployed commit on
 each receiver before enabling publication. The draft number alone does

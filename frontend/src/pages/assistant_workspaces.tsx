@@ -510,7 +510,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           </WorkspaceForm>}
           {role === "owner" && workspace.state === "archived" && !workspace.stopped &&
             <WorkspaceLifecycle board={board} workspace={workspace} />}
-          {picker.member && <LeaveWorkspace board={board} />}
+          {picker.member && <LeaveWorkspace board={board} solo={role === "owner" && writable && members.isSuccess &&
+            !members.hasNextPage && members.rows.filter(m => m.active !== false).length === 1} />}
           {writable && <Change board={board} kind="create" picker={picker} />}
           </>}
         </div>
