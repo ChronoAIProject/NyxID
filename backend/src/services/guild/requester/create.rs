@@ -196,6 +196,59 @@ pub(super) async fn check_parts(
     Ok(())
 }
 
+// The grouping key is local. A retry or approval can have its own
+// delivery address while drawing from the same original message.
+fn roots(
+    thread: &AssistantConversation,
+    request_turn: Option<&str>,
+    follows: Option<&str>,
+) -> AppResult<(Document, u64, &'static str)> {
+    let current = &thread.active_turn.as_ref().ok_or_else(invalid)?.turn_id;
+    let mut filter = doc! {"user_id":&thread.user_id,"conversation_id":&thread.id,
+    "communication":null,"parent":null,"follows_id":follows};
+    if let Some(turn) = request_turn {
+        filter.insert(
+            "$or",
+            vec![doc! {"turn_id":turn}, doc! {"request_turn":turn}],
+        );
+    } else {
+        filter.insert("turn_id", current);
+    }
+    Ok(if follows.is_some() {
+        (
+            filter,
+            1,
+            "This update already has a follow-up. Wait for its result.",
+        )
+    } else {
+        (
+            filter,
+            limits::GOALS_PER_MESSAGE,
+            "You have reached the limit of 10 goals for this message. Ask the person to send the remaining tasks in a new message.",
+        )
+    })
+}
+
+// Avoid issuing a card that already cannot be used. Reservation repeats
+// the count under the owner fence after checking for a replay.
+pub(super) async fn check_roots(
+    db: &Database,
+    scope: &goals::Scope,
+    workspace: &str,
+    mut body: CreateWorkItem,
+) -> AppResult<()> {
+    let follows = scope.prior.as_ref().and_then(|r| r.item.as_deref());
+    let (mut filter, max, message) = roots(&scope.thread, scope.request_turn.as_deref(), follows)?;
+    if links(db).count_documents(filter.clone()).limit(max).await? >= max {
+        filter.insert("workspace_id", workspace);
+        filter.insert("digest", fingerprint(db, &mut body).await?);
+        if links(db).find_one(filter).await?.is_none() {
+            return Err(AppError::ValidationError(message.into()));
+        }
+    }
+    Ok(())
+}
+
 // Resolve the reviewed key to an immutable ID. Visibility alone does not
 // make another goal's result a valid input to this part.
 pub(super) async fn predecessor(
@@ -389,6 +442,7 @@ pub(super) async fn reserve_for(
         link.source_event = turn.origin == TurnOrigin::Event;
         let direct;
         let prior = if let Some((_, scope)) = selected {
+            link.request_turn.clone_from(&scope.request_turn);
             link.destination.clone_from(&scope.destination);
             scope.prior.as_deref()
         } else if access::cause(thread)?.is_some() {
@@ -468,27 +522,36 @@ async fn save(
     source_item: Option<&str>,
 ) -> AppResult<String> {
     access::fence(db, tx, row, thread).await?;
-    let mut identity =
-        doc! {"user_id":&row.user_id,"conversation_id":&row.conversation_id,"turn_id":&row.turn_id};
-    identity.insert("communication", bson::Bson::Null);
-    identity.insert(
-        "$or",
-        vec![
-            doc! {"operation":&row.operation},
-            doc! {"digest":&row.digest,"workspace_id":&row.workspace_id},
-        ],
-    );
-    // One root per turn across all workspaces, even if the destination
-    // changes. A held item can have several different children.
-    if row.parent.is_none() {
-        identity.remove("$or");
-    }
+    let budget = if row.parent.is_none() {
+        Some(roots(
+            thread,
+            row.request_turn.as_deref(),
+            row.follows_id.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let group = match &budget {
+        Some((filter, _, _)) => filter.clone(),
+        None => doc! {"user_id":&row.user_id,"conversation_id":&row.conversation_id,
+        "turn_id":&row.turn_id,"communication":null,"parent":{"$ne":null}},
+    };
+    let identity = doc! {"$and":[group, {"$or":[
+        {"operation":&row.operation},
+        {"digest":&row.digest,"workspace_id":&row.workspace_id},
+    ]}]};
     // An operation key from another workspace must fail even when a
     // separate request in this workspace has the same body.
     let mut matches = links(db).find(identity).limit(2).session(&mut *tx).await?;
     if let Some(old) = matches.next(&mut *tx).await.transpose()? {
         if old.workspace_id != row.workspace_id
             || old.remote_id != row.remote_id
+            || old.agent_id != row.agent_id
+            || old.credential_id != row.credential_id
+            || old.runtime_id != row.runtime_id
+            || old.member_id != row.member_id
+            || old.destination.as_ref().map(|d| &d.binding_hash)
+                != row.destination.as_ref().map(|d| &d.binding_hash)
             || old.follows_id != row.follows_id
             || old.digest != row.digest
             || old.generation != row.generation
@@ -497,6 +560,16 @@ async fn save(
             return Err(invalid());
         }
         return Ok(old.id);
+    }
+    if let Some((filter, max, message)) = budget
+        && links(db)
+            .count_documents(filter)
+            .limit(max)
+            .session(&mut *tx)
+            .await?
+            >= max
+    {
+        return Err(AppError::ValidationError(message.into()));
     }
     let filter = doc! {"_id":&row.conversation_id,"user_id":&row.user_id,"agent_id":&row.agent_id,
     "credential_api_key_id":&row.credential_id,"active_turn.turn_id":&row.turn_id,"active_turn.stop_requested":false};

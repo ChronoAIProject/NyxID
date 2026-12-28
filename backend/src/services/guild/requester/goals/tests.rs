@@ -26,6 +26,7 @@ mod guidance;
 mod owner;
 mod reconnect;
 mod retry;
+mod several;
 
 async fn scenario(f: impl AsyncFnOnce(&Case)) {
     scenario_with("Private request", async |c| f(c).await).await;
@@ -725,7 +726,7 @@ async fn workspace_goal_preserves_the_request_and_only_its_stated_limits() {
 }
 
 #[tokio::test]
-async fn same_owner_coordinator_or_nyxbot_one_root_and_exact_return() {
+async fn same_owner_coordinator_or_nyxbot_deduplicates_and_returns_the_exact_result() {
     for coordinator in [false, true] {
         scenario(async |c|{
             if coordinator {*c.remote.coordinator.lock().unwrap()=Some(other());}
@@ -749,8 +750,7 @@ async fn same_owner_coordinator_or_nyxbot_one_root_and_exact_return() {
                 assert!(body["originator_subject"].is_null() && body["parent_id"].is_null());
                 assert!(!body.to_string().contains(&c.chat.conversation_id));
             }
-            let mut changed=args.clone();changed["goal"]=json!("Another goal");
-            assert!(c.call(CREATE,&changed).await.1);
+            assert_eq!(c.ok(CREATE,&args).await["key"],reply["key"]);
             assert_eq!(c.remote.created.lock().unwrap().len(),1);
             c.settle().await;
             let mut item=c.remote.returned.lock().unwrap().clone().unwrap();

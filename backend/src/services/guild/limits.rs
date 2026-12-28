@@ -13,6 +13,7 @@ pub(super) const SYNC_SWEEP: std::time::Duration = std::time::Duration::from_sec
 pub(super) const SYNC_LEASE: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 pub(super) const SYNC_RETRY: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 pub(super) const MAX_DEPTH: u32 = 3;
+pub(super) const GOALS_PER_MESSAGE: u64 = 10;
 pub(super) const CHILDREN_PER_PARENT: u32 = 20;
 pub(super) const DESCENDANTS_PER_ROOT: u32 = 100;
 pub(super) const OPEN_CHILDREN_ATTEMPTS: u32 = 4;

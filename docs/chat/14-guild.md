@@ -2328,7 +2328,8 @@ one source item across all delivered inputs. Recheck the private channel
 binding on a chat app reply. Only the exact unused action approved before
 delivery keeps its original source, including its original `follows_id`
 when applicable. Check the current delivery too. Neither approval nor
-steering resets the counter or permits a second root in one turn.
+steering resets the owner's goal count. A workspace return can still
+request only one linked follow-up for its proven source.
 
 Retry keeps the failed turn's scope. Follow at most 32 failed owner
 turns in this chat. Each failed reply must name its successor in
@@ -2410,7 +2411,17 @@ and questions on this path.
 Keep output within 16 KiB and mark missing details. Never fetch a URL in
 workspace input or propagate credentials.
 
-One owner turn can create one root across all its workspace choices.
+Use one goal per independent task and keep the parts of a single task
+together. One private owner message can reserve up to ten goals across
+its workspace choices. Each goal needs its own exact approval in Ask
+every time. Retry and approval turns share the initiating message's
+allowance. Keep the actual creating turn for authority, Stop and delivery.
+Under the owner fence, reuse an identical request in the same workspace
+before enforcing the count. Refuse a reused operation with changed
+arguments, workspace or binding. Count pending reservations too. At the
+limit tell the person how many goals fit and ask for another message.
+Each goal has its own creator reference and result route. Each admitted
+run counts separately under the normal start limits.
 Recheck the selected share before reserving the goal. Withdrawing a share
 invalidates only its selection. Route the goal to the current coordinator.
 With no coordinator, NyxBot takes the root itself. A specialist can send a
@@ -2420,8 +2431,9 @@ worker may divide the goal into direct children for eligible agents in
 that workspace. Derive the parent and lease from the live execution. An
 approved child retains proof of card use across retries of the same
 reservation. A change of workspace, share generation or coordinator
-invalidates an old selection. Return the confirmed key, status and work
-Map link, or a pending receipt when creation is uncertain. Never recreate
+invalidates an old selection. Report each confirmed goal by title, key,
+status and its own Map link. Identify each unconfirmed goal by title and
+pending receipt. Never recreate
 or poll for pending work. When the service reports a wait, return `waiting_for_agent`
 so the requester can explain the wait. Check the target before the first
 send and record dispatch durably before making the call. A directory failure
@@ -2521,8 +2533,10 @@ attempt one literal delivery to that same verified route after commit.
 Do not resend on an uncertain external dispatch.
 An actionable wait can show its open
 questions, authorization or needed decision. Child and timer waits do not
-spend that allowance. Routine progress stays on the Map without adding
-idle chat notices. Signed outcomes and directed messages return to the
+spend that allowance. Routine progress stays on the Map. Consume a root's progress receipt
+without steering or writing a notice, even while the owner turn is live.
+The push still wakes the worker. Keep separate results on their own
+delivery boundaries when steering would mix sources. Signed outcomes and directed messages return to the
 creating chat. The agent never answers for the person.
 
 For another owner's agent, include the owner in the agent's name in
@@ -2541,8 +2555,8 @@ the opening event of a separate report and a notice without a model turn.
 Queue only references. Render the transcript text at authorized delivery.
 Identify the workspace agent or member and the work title. Include the
 workspace name for completed or failed work and coordinator questions.
-Render question and failure notices in the original private channel’s
-notice language. For a web chat, use the UI language last supplied on a
+Render work notices, including decisions, approvals, questions and
+terminal outcomes, in the original private channel’s notice language. For a web chat, use the UI language last supplied on a
 first-party owner turn in that conversation. Use English without a
 supported preference. Keep the same language for the speaker, choices
 label, reply instructions and any pause notice. Translate only NyxID’s

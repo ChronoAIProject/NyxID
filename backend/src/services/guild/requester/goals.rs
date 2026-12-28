@@ -184,7 +184,7 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Look up workspaces first. Default to active workspaces. In private use include_archived only on request. Follow next_cursor with the same options. Ask if ambiguous. Offer setup only on a complete empty lookup. Only start a goal if can_start_goal."
         }
         CREATE => {
-            "Start one workspace goal for the owner. In chat omit agent_id. It goes to the appointed coordinator or NyxBot. During assigned work give a child to an eligible agent_id. If review is required, set reviewer on the same work item. Requested changes go back to the writer. Do not create separate review and repair work. Report the key and Map link or the pending receipt. Never poll or repeat a pending create."
+            "Start one workspace goal per call. Use separate goals for independent tasks (up to 10 per message). Keep parts of one task in one goal. In chat omit agent_id. It goes to the appointed coordinator or NyxBot. During assigned work give a child to an eligible agent_id. If review is required, set reviewer on the same work item. Requested changes go back to the writer. Do not create separate review and repair work. List each goal by title with its own key and Map link or pending receipt. Never poll or repeat a pending create."
         }
         "guild_list_agents" => {
             "List agents, capabilities, expected_values support and load. In a private owner read, eligible is for the person. During assigned work it is for this agent. Read all departments first. Join continued guidance by ID. Use belongs_to to distinguish agents with the same name. Only say a computer is offline when the waiting note says so. Last seen is for display only. Use include_unavailable to explain exclusions. Follow next_cursor for more."
@@ -222,6 +222,7 @@ fn eligible(c: &ChatAuthority) -> bool {
 pub(super) struct Scope {
     pub(super) thread: Box<AssistantConversation>,
     pub(super) prior: Option<Box<Link>>,
+    pub(super) request_turn: Option<String>,
     pub(super) destination: Option<Destination>,
     shares: Vec<Share>,
     unavailable: Vec<Share>,
@@ -333,33 +334,34 @@ async fn scope(
         return Err(invalid());
     }
     let mut filter = doc! {"user_id":&c.user_id,"agent_id":&c.agent_id,"desired":true};
-    let (message_card, prior, destination) = if let Some(Authority::Worker(m)) = &c.guild {
-        if t.origin != TurnOrigin::Trigger || t.guild.as_deref() != Some(m) {
-            return Err(invalid());
-        }
-        let share = worker::execution_share(db, &thread, None).await?;
-        if organization.is_some() != share.organization.is_some() {
-            return Err(invalid());
-        }
-        if let Some(access) = organization {
-            access.check(&thread)?;
-        }
-        filter.extend(doc! {"_id":share.id,"workspace_id":share.workspace_id,
-        "runtime_id":share.runtime_id,"generation":m.share_generation});
-        (None, None, None)
-    } else {
-        filter.insert("organization", bson::Bson::Null);
-        let ctx = Box::pin(decision::resolve(db, c, &thread, action)).await?;
-        let prior = ctx.prior;
-        if let Some(row) = &prior {
-            filter.extend(access::share_filter(row));
-        }
-        let destination = match *ctx.origin {
-            crate::models::guild_turn::CardOrigin::Channel { destination } => Some(destination),
-            _ => prior.as_ref().and_then(|row| row.destination.clone()),
+    let (message_card, prior, destination, request_turn) =
+        if let Some(Authority::Worker(m)) = &c.guild {
+            if t.origin != TurnOrigin::Trigger || t.guild.as_deref() != Some(m) {
+                return Err(invalid());
+            }
+            let share = worker::execution_share(db, &thread, None).await?;
+            if organization.is_some() != share.organization.is_some() {
+                return Err(invalid());
+            }
+            if let Some(access) = organization {
+                access.check(&thread)?;
+            }
+            filter.extend(doc! {"_id":share.id,"workspace_id":share.workspace_id,
+            "runtime_id":share.runtime_id,"generation":m.share_generation});
+            (None, None, None, None)
+        } else {
+            filter.insert("organization", bson::Bson::Null);
+            let ctx = Box::pin(decision::resolve(db, c, &thread, action)).await?;
+            let prior = ctx.prior;
+            if let Some(row) = &prior {
+                filter.extend(access::share_filter(row));
+            }
+            let destination = match *ctx.origin {
+                crate::models::guild_turn::CardOrigin::Channel { destination } => Some(destination),
+                _ => prior.as_ref().and_then(|row| row.destination.clone()),
+            };
+            (ctx.message_card, prior, destination, ctx.previous_turn)
         };
-        (ctx.message_card, prior, destination)
-    };
     let mut shares: Vec<Share> = db
         .collection(guild_share::COLLECTION_NAME)
         .find(filter)
@@ -382,6 +384,7 @@ async fn scope(
     Ok(Scope {
         message_card,
         prior,
+        request_turn,
         destination,
         truncated: count > 25,
         unavailable,
@@ -473,9 +476,15 @@ pub(super) fn returned(row: &Link, a: &Access) -> String {
     selection([&row.user_id, &row.agent_id, &row.conversation_id], a)
 }
 
+fn choose_agent() -> AppError {
+    AppError::ValidationError(
+        "Choose another agent from nyxid__guild_list_agents in this workspace.".into(),
+    )
+}
+
 fn unavailable() -> AppError {
     AppError::ValidationError(
-        "The workspace, its access or the selected item is no longer available for this request. List workspaces again with nyxid__guild_list_workspaces. Do not switch to a different workspace."
+        "Check access and the current selection with nyxid__guild_list_workspaces. Use only the requested workspace."
             .into(),
     )
 }
@@ -575,12 +584,18 @@ async fn workspaces(
     };
     if let Some(cursor) = args.get("cursor") {
         if owner.is_none() {
-            return Err(unavailable());
+            return Err(AppError::ValidationError(
+                "List workspaces without a cursor in this chat.".into(),
+            ));
         }
         let at = rows
             .iter()
             .position(|row| row["workspace"] == *cursor)
-            .ok_or_else(unavailable)?;
+            .ok_or_else(|| {
+                AppError::ValidationError(
+                    "The workspace list changed. Start again without a cursor.".into(),
+                )
+            })?;
         rows.drain(..at);
     }
     let total = rows.len();
@@ -618,6 +633,7 @@ async fn workspaces(
             "nyxid__guild_create_work": {
                 "required":schema(CREATE)["required"],
                 "goal":schema(CREATE)["properties"]["goal"]["description"],
+                "tasks":"Separate goals for independent tasks, one goal for parts of the same task.",
                 "named_agent_in":"goal","external_reference_in":"goal",
                 "external_read_required":false,"omit":["agent_id","department_id","predecessor"]
             }
@@ -684,7 +700,9 @@ pub(crate) async fn prepare(
         || state.guild.is_none()
         || !state.encryption_keys.contextual_record_writes()
     {
-        return Err(unavailable());
+        return Err(AppError::ValidationError(
+            "Workspace tools are unavailable here. Try again later.".into(),
+        ));
     }
     let (tool, digest);
     let action = if writes(name)
@@ -708,7 +726,9 @@ pub(crate) async fn prepare(
     if let Some(id) = &scope.message_card
         && (name != SEND || args["acknowledgement_id"].as_str() != Some(id.as_str()))
     {
-        return Err(unavailable());
+        return Err(AppError::ValidationError(
+            "This confirmation only allows the exact message that was reviewed.".into(),
+        ));
     }
     let private_source = if state.workspaces.is_some() && personal_read(name) {
         Box::pin(delegated::source(&state.db, c)).await?
@@ -772,12 +792,17 @@ pub(crate) async fn prepare(
     {
         return Err(AppError::ValidationError(create::FINAL_ROUND.into()));
     }
+    if writes(name) && share.tools != Tools::ReadAndCreate {
+        return Err(AppError::ValidationError("This agent has read-only access. Check sharing with nyxid__guild_list_workspaces. Do not switch workspaces.".into()));
+    }
     if collaboration(name) {
-        if !live(&state.db).await?
-            || (writes(name) && share.tools != Tools::ReadAndCreate)
-            || (matches!(name, ASK | PERSON) && !matches!(&c.guild, Some(Authority::Worker(_))))
-        {
-            return Err(unavailable());
+        if !live(&state.db).await? {
+            return Err(AppError::ValidationError(
+                "Workspace messaging is not ready. Try again later.".into(),
+            ));
+        }
+        if matches!(name, ASK | PERSON) && !matches!(&c.guild, Some(Authority::Worker(_))) {
+            return Err(AppError::ValidationError("Only an agent doing assigned work can ask this question. In chat, use nyxid__guild_list_contacts to find a message recipient.".into()));
         }
         if matches!(name, SEND | ASK | PERSON | COORDINATOR) {
             outgoing::message_text(args)?;
@@ -788,18 +813,23 @@ pub(crate) async fn prepare(
                 .ok_or_else(invalid)?;
             if !registration::capability_ready(&state.db, super::super::PERSON_QUESTION_READINESS)
                 .await?
-                || !a
-                    .info
-                    .coordinator
-                    .as_ref()
-                    .map_or_else(|| c.is_orchestrator(), |id| id == &a.creator)
             {
-                return Err(unavailable());
+                return Err(AppError::ValidationError(
+                    "Questions to the person are not ready. Try again later.".into(),
+                ));
+            }
+            if !a
+                .info
+                .coordinator
+                .as_ref()
+                .map_or_else(|| c.is_orchestrator(), |id| id == &a.creator)
+            {
+                return Err(AppError::ValidationError("Only the coordinator holding the goal can ask the person. Tell the requester what is missing.".into()));
             }
             prepared.person = Some(
                 Box::pin(worker::question::originator(&a.directory, &run))
                     .await?
-                    .ok_or_else(unavailable)?,
+                    .ok_or_else(|| AppError::ValidationError("The person who gave the goal could not be verified. Tell the requester what is missing.".into()))?,
             );
             prepared.summary = Some(format!(
                 "Ask the person who gave the goal in {}. People with access can read the question. Work will wait for their answer.",
@@ -811,17 +841,17 @@ pub(crate) async fn prepare(
                 AgentId::try_from(
                     args["agent_id"]
                         .as_str()
-                        .ok_or_else(unavailable)?
+                        .ok_or_else(choose_agent)?
                         .to_owned(),
                 )
-                .map_err(|_| unavailable())?
+                .map_err(|_| choose_agent())?
             } else {
                 a.info.coordinator.clone().ok_or_else(|| {
                     AppError::ValidationError("This workspace has no coordinator.".into())
                 })?
             };
             if id == a.creator {
-                return Err(unavailable());
+                return Err(AppError::ValidationError("You cannot ask yourself. Use nyxid__guild_list_contacts to find the requester or another agent.".into()));
             }
             let work = if name == COORDINATOR {
                 guild_client::contract::runtime::StartFor::New
@@ -848,13 +878,14 @@ pub(crate) async fn prepare(
         }
     }
     if name == CREATE {
-        if share.tools != Tools::ReadAndCreate {
-            return Err(unavailable());
-        }
-        let target = match (&c.guild,args["agent_id"].as_str()) {
-            (None|Some(Authority::Report),None) if c.is_orchestrator() || a.info.coordinator.is_some() => a.info.coordinator.as_ref().unwrap_or(&a.creator).clone(),
-            (Some(Authority::Worker(_)),Some(id)) if id!=a.creator.as_str() => AgentId::try_from(id.to_owned()).map_err(|_|unavailable())?,
-            _ => return Err(AppError::ValidationError("Omit the agent in chat. Only assigned work can give a part to another workspace agent.".into())),
+        let target = match (&c.guild, args["agent_id"].as_str()) {
+            (Some(Authority::Worker(_)), Some(id)) if id != a.creator.as_str() => {
+                AgentId::try_from(id.to_owned()).map_err(|_| choose_agent())?
+            }
+            (Some(Authority::Worker(_)), _) => return Err(choose_agent()),
+            (_, Some(_)) => return Err(AppError::ValidationError("Omit the agent in chat. Only assigned work can give a part to another workspace agent.".into())),
+            (_, None) if c.is_orchestrator() || a.info.coordinator.is_some() => a.info.coordinator.as_ref().unwrap_or(&a.creator).clone(),
+            _ => return Err(AppError::ValidationError("This workspace has no coordinator. Ask NyxBot to start the goal here.".into())),
         };
         let expected_values = args
             .get("expected_values")
@@ -902,7 +933,12 @@ pub(crate) async fn prepare(
             let key = crate::services::assistant_workspaces::operations::Search::normalized(
                 value.as_str().ok_or_else(invalid)?,
             );
-            let run = held.as_ref().ok_or_else(invalid)?;
+            let run = held.as_ref().ok_or_else(|| {
+                AppError::ValidationError(
+                    "Omit the predecessor in chat. Only a part can depend on a completed sibling."
+                        .into(),
+                )
+            })?;
             Some(Box::pin(create::predecessor(&a, run, &key)).await?)
         } else {
             None
@@ -932,6 +968,18 @@ pub(crate) async fn prepare(
         })?;
         if let Some(run) = held {
             create::check_parts(&state.db, &run, body).await?;
+        } else {
+            if let Some(previous) = prepared.scope.request_turn.take() {
+                prepared.scope.request_turn =
+                    Some(Box::pin(decision::request_turn(&state.db, c, previous)).await?);
+            }
+            Box::pin(create::check_roots(
+                &state.db,
+                &prepared.scope,
+                &share.workspace_id,
+                body,
+            ))
+            .await?;
         }
         let work = Box::pin(a.start_for(&state.db, share, c.guild.as_ref())).await?;
         let agent = Box::pin(a.eligible_target(&request.target, work.clone()))
@@ -1099,7 +1147,7 @@ impl Prepared {
             }
         }
         if data.to_string().len() > MAX_BYTES {
-            return Err(unavailable());
+            return Err(AppError::ValidationError("The workspace result is too large. Ask for a smaller selection or one item by key.".into()));
         }
         Ok((data, false))
     }
@@ -1114,6 +1162,7 @@ async fn start(
 ) -> AppResult<(Value, bool)> {
     let db = transaction_service::durable_database(&state.db);
     let thread = &scope.thread;
+    let title = facts::text(&super::super::one_line(&request.title), 200);
     let (id, first) = Box::pin(create::reserve_for(
         state,
         thread,
@@ -1176,15 +1225,15 @@ async fn start(
             w.id
         );
         return Ok((
-            json!({"created":true,"id":w.id,"key":w.key,"status":w.status,"map_url":url,
+            json!({"created":true,"id":w.id,"key":w.key,"title":title,"status":w.status,"map_url":url,
             "waiting_for_agent":waiting.is_some(),"availability":waiting,
-            "instructions":if waiting.is_some() {"Give the key and Map link. Explain why the work is waiting."}
-                else {"Give the key and Map link. Results and requests for a decision return automatically."}}),
+            "instructions":if waiting.is_some() {"List each goal by title with its key and Map link. Explain why this one is waiting."}
+                else {"List each goal by title with its key and Map link. Results and requests for a decision return automatically."}}),
             false,
         ));
     }
     Ok((
-        json!({"pending":true,"receipt":id,"instructions":"Creation is unconfirmed. Do not recreate or poll. Wait for the workspace update."}),
+        json!({"pending":true,"title":title,"receipt":id,"instructions":"Name this goal and its receipt. Creation is unconfirmed. Do not recreate or poll. Wait for the workspace update."}),
         false,
     ))
 }
