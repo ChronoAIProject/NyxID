@@ -1866,6 +1866,9 @@ the recipient and full question, including whether work waits for a reply.
 Keep request bodies separate from the summary and the message continuation
 marker. The original private channel gets the title where applicable, the
 first 300 characters of the goal or question and a link to the exact card.
+The phone app can decline work, messages and questions. To approve one,
+open the full card in NyxID on the web. See the
+[decision rule](08-nyxagent-engine.md#acknowledgements).
 Check the reviewer separately from the assignee. Guild decides
 access and independence on creation. A request for changes continues the
 same work item with the same assignee. At the effective revision limit

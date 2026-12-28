@@ -10798,6 +10798,9 @@ card. `Accept-Language` selects the wording. The display label can take
 up to 60 seconds to reflect a name or membership change.
 A private workspace message card can include `confirmation.workspace_message.text`
 for the owner's [exact review](chat/08-nyxagent-engine.md#acknowledgements).
+Pending workspace work, messages and questions require a web session for
+`allow`. With a bearer token, history directs the person to NyxID in a
+browser, `tool_name` is null and `allow` returns 403 without deciding. The owner can still deny.
 For a [workspace authorization](chat/14-guild.md#permission-modes-and-waiting-for-a-person),
 only the signed-in owner can load the exact review link. The response contains
 the requested card alone, with no messages, active turn or other decisions.
