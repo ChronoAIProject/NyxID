@@ -460,7 +460,7 @@ pub(super) async fn append_notice(
         .session(&mut *tx)
         .await?
         .ok_or_else(deferred)?;
-    access::fence(db, tx, row, &thread).await?;
+    access::fence_for(db, tx, row, &thread, access::Usage::delivery(row)).await?;
     let mut message = doc! {
         "_id":Uuid::new_v4().to_string(),"user_id":&row.user_id,"conversation_id":&thread.id,
         "turn_id":&row.turn_id,"seq":thread.message_count+1,"role":"event","text":text,"status":"completed",
@@ -602,9 +602,9 @@ pub(super) async fn process(
     engine: &dyn worker::Engine,
 ) -> AppResult<Option<Duration>> {
     let thread = access::thread(db, row).await?;
-    access::local(db, row, &thread).await?;
+    access::local_for(db, row, &thread, access::Usage::delivery(row)).await?;
     if let Some(id) = row.ack.first() {
-        render::acknowledge(&Access::load(state, row).await?, row, id).await?;
+        render::acknowledge(&Access::delivery(state, row, false).await?, row, id).await?;
         links(db)
             .update_one(owned(row), doc! {"$pull":{"ack":id}})
             .await?;
@@ -632,7 +632,7 @@ pub(super) async fn process(
         && row.parent.is_none()
         && row.communication.is_none()
         && answer::enabled(state)
-        && waiting_questions(db, row, d, &Access::load(state, row).await?).await?
+        && waiting_questions(db, row, d, &Access::delivery(state, row, false).await?).await?
     {
         return Ok(Some(Duration::ZERO));
     }
@@ -642,7 +642,7 @@ pub(super) async fn process(
             && row.communication.is_none()
             && answer::enabled(state))
     {
-        let a = Access::read_link(state, row, true).await?;
+        let a = Access::delivery(state, row, true).await?;
         let language = notice_language(db, row, &thread).await?;
         let Some((mut text, ask, url)) =
             Box::pin(render::owner_question(state, &a, row, d, language)).await?
@@ -698,7 +698,7 @@ pub(super) async fn process(
     if target.is_none() && active.is_some() && !(child && d.kind == "terminal") {
         return Ok(Some(limits::RETURN_RETRY));
     }
-    let a = Access::read_link(state, row, true).await?;
+    let a = Access::delivery(state, row, true).await?;
     if d.kind == "answer" && d.revision != Some(row.revision) {
         finish(db, row, d, false).await?;
         return Ok(None);
@@ -718,6 +718,11 @@ pub(super) async fn process(
         Default::default()
     };
     let follow_up = row.communication.is_none() && !child && live(db).await?;
+    if a.notice_only {
+        let text = Box::pin(update.display(&a, row, false, language)).await;
+        notice(db, row, d, &text, None).await?;
+        return Ok(None);
+    }
     if let Some(turn) = target {
         let admission = Admission {
             input: input(row, d),
@@ -771,6 +776,14 @@ pub(super) async fn process(
         epoch: row.epoch,
         notice: Box::pin(update.display(&a, row, false, language)).await,
     };
+    // W19. Fetching results, labels and queueing can take time. A switch
+    // since the first check leaves a notice and consumes the queued receipt.
+    if !a.creator_active().await? {
+        let mut queued = d.clone();
+        queued.queued = true;
+        notice(db, row, &queued, &admission.notice, None).await?;
+        return Ok(None);
+    }
     match Box::pin(engine.deliver(state, row, admission, update.attributed(&a, row, follow_up)))
         .await
     {

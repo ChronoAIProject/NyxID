@@ -174,8 +174,19 @@ have no separate linearizability guarantee. Repeat the check every 24
 seconds independently of upstream renewal and fail closed on an error.
 Guild checks workspace membership
 on its stream. Close on loss or drain. Reopen upstream with a fresh token
-after 270 seconds or on EOF, retaining the position and capacity subscription.
+after 270 seconds, after 45 seconds without a byte or on EOF, retaining the
+position and capacity subscription. Resume immediately after a
+live stream, at most once per second. Only failed handshakes increase the
+delay from one second to 30 seconds. Observe a longer `Retry-After` even
+when a renewal fails after the browser has received the initial response.
 A new connection or an interrupted handshake during drain returns 503.
+Read each page through its cursor, including short and empty pages.
+If a successful list response crosses the 2 MiB reader bound, repeat
+only that GET with a smaller page at the same cursor, within the same
+timeout. Neither a failed response nor a write is repeated this way.
+Event history uses `more` and `through`. Preserve the next position for
+the caller or mark a bounded partial view as incomplete. A single page
+cannot disprove involvement while another page is available.
 Reads start with the board snapshot position. The browser reconnects after
 503 or disconnection and resumes after the last sequence. A jump,
 undecodable frame or expired cursor triggers a fresh read.
@@ -1056,7 +1067,8 @@ the usual lease and deadline. It leaves the start queue while switched
 off and resumes on the same claim without repeating parts or charging
 another start when its agent can work again.
 Only an answer already underway may survive an `agent_stopped` escalation
-to a member. Recheck the share, agent identity and access, the open ask
+to a member. Sync recording the same generation as disabled does not
+discard that answer. Recheck the share, agent identity and access, the open ask
 and the original recipient. Send that answer with the original revision
 in `If-Match`, never the member's revision. No new generation or pass
 follows the escalation. A human answer or cancellation ends the job.
@@ -1232,13 +1244,19 @@ Only the service's `offline` obstacle says the agent's computer is offline.
 It can still receive assignments. An unclaimed offer can return to a department
 or the coordinator, or require a person to decide. Never promise that a
 particular agent will pick it up. The default wait is about one hour.
+The service skips an offline lead or coordinator when routing or
+reviewing. A `disconnected` pass can also mean that the agent lacked
+a working connection. A directly named reviewer or recipient of a
+question keeps its own deadline.
 The last contact time gives no deadline. Without a lead or coordinator,
 the person who started the work decides.
 The service determines this after at least three minutes of failed contact.
 A quiet push runtime can have an old `last_seen_at` while still available.
 Use that timestamp for display only. Read both fields with the team and
 agent lists on page open and on existing refreshes. Never poll for presence.
-An unknown obstacle cannot authorize an assignment. Explain exclusions on request. Never infer
+For an unfamiliar obstacle use `may_start.allowed` and warn of a possible
+wait when allowed. An unfamiliar agent state cannot take new work.
+Explain exclusions on request. Never infer
 permission from an incomplete list, ownership or runtime. The assignment
 itself decides.
 Never forward a private conversation, note, permission or connection.
@@ -2240,15 +2258,16 @@ includes instructions, escaped JSON, every part and up to four blocking
 answers. Share the space among outcomes, redistributing unused space from
 short results. Mark shortened entries, keep each part's key and status
 and use the existing result pages to read a full summary. A definitive
-`open_children` refusal preserves the lease. List direct children once per
+`open_children` refusal preserves the lease. Read all pages of the direct children once per
 refusal for up to four reconciliation attempts and wait for their terminal
 receipts. Re-evaluate submission under a fresh key only after closure. Never change the key on an uncertain reply.
 Child results return to their held parent. The root result and
 [questions for the originator](#answering-workspace-asks) return to the original
 chat. Recheck the person, agent, membership, share generation, item access,
 thread binding and saved destination at delivery. Suppress unauthorized
-content without redirecting it. A pending, retrying or disabled publication
-of the same authorized share and generation delays the return. Keep the
+content without redirecting it. A pending or retrying publication of the same authorized share and
+generation delays the return. A disabled publication requires a fresh
+agent check. Wait for sync if the agent is already back on. Keep the
 link and recheck access before delivery. Deduplicate by receipt. A distinct wait
 can continue that chat once, up to two waits. Neither child completion nor
 a blocking answer in the held run spends a chat wait. Each later actionable wait
@@ -2258,7 +2277,13 @@ cancellation or rejection gets one terminal answer.
 
 W19 permits a continuation only in that conversation, once per event ID,
 on a move to `completed`, `failed`, `canceled`, `rejected` or `waiting`, or
-on `guidance.sent` to that agent. Bound starts between human messages.
+on `guidance.sent` to that agent. A comment never starts a turn, even
+when it names an agent. Read the creating agent again immediately before
+starting an idle reply. For a paused or switched-off chat agent, deliver
+only a notice while the person, destination, sharing generation, runtime
+and right to read the item still match. An archive or withdrawal ends
+access. A held parent keeps its pending results until it can resume.
+Bound starts between human messages.
 Under `assistant:workspace-live-v1` count 30 starts per conversation
 between verified owner messages in the admission transaction. A chat
 continuation takes a slot in the same owner-configured team pool as a

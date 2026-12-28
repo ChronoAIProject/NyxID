@@ -2364,6 +2364,35 @@ async fn workspace_stop_exposes_only_time_and_reason_and_classifies_a_racing_wri
 }
 
 #[tokio::test]
+async fn oversized_success_shrinks_only_the_page_and_keeps_the_cursor() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for limit in ["30", "15"] {
+        let response = if limit == "30" {
+            ResponseTemplate::new(200).set_body_bytes(vec![b' '; (2 << 20) + 1])
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({"items":[],"next_cursor":"next"}))
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/workspaces/{WS}/work-items")))
+            .and(query_param("order", "newest"))
+            .and(query_param("cursor", "a+b/="))
+            .and(query_param("limit", limit))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let read =
+        serde_json::from_value(json!({"view":"work","workspace":WS,"cursor":"a+b/="})).unwrap();
+    let page = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(page["next_cursor"], "next");
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn board_search_forwards_the_key_and_cursor_only_for_work() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;

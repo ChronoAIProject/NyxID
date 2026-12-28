@@ -225,8 +225,9 @@ pub(super) struct Session {
 }
 pub(in crate::services::guild) fn ends(error: &guild_client::Error) -> bool {
     error.ends_run()
-        || matches!(error,guild_client::Error::Status{status,..} if matches!(status.as_u16(),403|404))
-        || matches!(error,guild_client::Error::Refused(r) if matches!(r.problem.status,403|404))
+        || error
+            .status()
+            .is_some_and(|status| matches!(status.as_u16(), 403 | 404))
 }
 
 const AGENT_STOPPED: &str = "agent_stopped";
@@ -825,7 +826,53 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
 }
 
 /// A definitive refusal may reveal a child created outside this runtime.
-/// List once per refusal. Subsequent wakes use the local signed receipt index.
+/// Reconcile once per refusal. Save only a complete scan for subsequent wakes.
+/// An empty page with a cursor proves nothing.
+async fn open_parts(
+    session: &Session,
+    parent: &WorkItemId,
+    root: &str,
+) -> AppResult<Option<Vec<String>>> {
+    let mut query = WorkItemQuery {
+        parent_id: Some(parent.clone()),
+        limit: Some(200),
+        ..Default::default()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut open = Vec::new();
+    let mut positions = std::collections::HashSet::new();
+    loop {
+        let page = session
+            .client
+            .list_work_items(&session.held.workspace_id, &query)
+            .await
+            .map_err(|e| {
+                session.directory.rejected(&e);
+                AppError::Internal("Workspace reconciliation deferred".into())
+            })?;
+        for item in page.items {
+            if item.workspace_id != session.held.workspace_id
+                || item.parent_id.as_ref() != Some(parent)
+                || item.root_id.as_str() != root
+                || !seen.insert(item.id.clone())
+                || seen.len() > 200
+            {
+                return Ok(None);
+            }
+            if !item.is_over() && !item.status.is_terminal() {
+                open.push(item.id.to_string());
+            }
+        }
+        let Some(next) = page.next_cursor else {
+            return Ok((!seen.is_empty()).then_some(open));
+        };
+        if next.is_empty() || next.len() > 512 || !positions.insert(next.clone()) {
+            return Ok(None);
+        }
+        query.cursor = Some(next);
+    }
+}
+
 pub(super) async fn children_closed(
     db: &Database,
     row: &Run,
@@ -839,36 +886,16 @@ pub(super) async fn children_closed(
         ids.clone()
     } else {
         let parent = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
-        let query = WorkItemQuery {
-            parent_id: Some(parent.clone()),
-            limit: Some(200),
-            ..Default::default()
-        };
-        let page = session
-            .client
-            .list_work_items(&session.held.workspace_id, &query)
-            .await
-            .map_err(|e| {
-                session.directory.rejected(&e);
-                AppError::Internal("Workspace reconciliation deferred".into())
-            })?;
-        if page.next_cursor.is_some()
-            || page.items.is_empty()
-            || page.items.iter().any(|w| {
-                w.workspace_id != session.held.workspace_id
-                    || w.parent_id.as_ref() != Some(&parent)
-                    || w.root_id.as_str() != row.root
-            })
-        {
+        let Some(ids) = tokio::time::timeout(
+            limits::DIRECTORY_TIMEOUT,
+            open_parts(session, &parent, &row.root),
+        )
+        .await
+        .map_err(|_| AppError::Internal("Workspace reconciliation deferred".into()))??
+        else {
             turn::latch(db, row, "child_unavailable").await?;
             return Ok(false);
-        }
-        let ids: Vec<_> = page
-            .items
-            .into_iter()
-            .filter(|w| !w.status.is_terminal())
-            .map(|w| w.id.to_string())
-            .collect();
+        };
         change(db, row, doc! {"open_children":&ids}).await?;
         ids
     };

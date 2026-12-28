@@ -22,6 +22,7 @@ use crate::services::sse_parser::BoundedEventDecoder;
 const PER_PERSON: usize = 4;
 const PER_REPLICA: usize = 256;
 pub(super) const RECHECK: Duration = Duration::from_secs(24);
+const SILENCE: Duration = Duration::from_secs(45);
 pub(super) const RENEW: Duration = Duration::from_secs(270);
 static OPEN: LazyLock<Mutex<HashMap<Uuid, usize>>> = LazyLock::new(Mutex::default);
 
@@ -72,7 +73,7 @@ pub(crate) enum Notice {
     Capacity,
     Gap(Option<Sequence>),
     Refused,
-    Retry,
+    Retry(Option<Duration>),
 }
 
 impl Query {
@@ -137,7 +138,20 @@ impl Query {
             return Ok(None);
         }
         if response.status().as_u16() != call.success {
-            return Err(Error::status(response.status()));
+            let status = response.status();
+            if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                && let Some(delay) = crate::services::pool_failover::parse_retry_after(
+                    response.headers(),
+                    chrono::Utc::now(),
+                )
+            {
+                return Err(if status == StatusCode::TOO_MANY_REQUESTS {
+                    Error::RetryAfter(status, "busy", delay)
+                } else {
+                    Error::RetryAfter(StatusCode::SERVICE_UNAVAILABLE, "unavailable", delay)
+                });
+            }
+            return Err(Error::status(status));
         }
         if !response
             .headers()
@@ -170,6 +184,7 @@ async fn start(
     let slot = Slot::claim(person.user)?;
     let mut capacity = state.guild.as_ref().map(|c| c.capacity.subscribe());
     let first_check = Instant::now() + check;
+    let mut requested = Instant::now();
     let first = tokio::select! {
         biased;
         () = state.shutdown.intake_stopped() => return Err(Error::Unavailable),
@@ -182,6 +197,7 @@ async fn start(
         let _subscription = subscription;
         let run = async {
             let mut current = first;
+            let mut reconnect = guild_client::Reconnect::default();
             while !sender.is_closed() {
                 if let Some(mut response) = current {
                     sender
@@ -189,10 +205,11 @@ async fn start(
                         .map_err(|_| Error::Unavailable)?;
                     let mut decoder = BoundedEventDecoder::with_max_bytes(4 << 20);
                     let renewal = Instant::now() + renew;
+                    let mut silent_at = Instant::now() + SILENCE;
                     loop {
                         tokio::select! {
                             biased;
-                            () = sleep_until(renewal) => break,
+                            () = sleep_until(renewal.min(silent_at)) => break,
                             hint = async {
                                 match &mut capacity {
                                     Some(rx)=>rx.recv().await,
@@ -208,6 +225,8 @@ async fn start(
                             }
                             chunk = response.chunk() => {
                                 let Ok(Some(bytes)) = chunk else { break };
+                                if bytes.is_empty() { continue; }
+                                silent_at = Instant::now() + SILENCE;
                                 if let Some(change) = query.chunk(&mut decoder, &bytes) {
                                     // Bound backpressure from a slow tab, even across chunks.
                                     timeout(check, sender.send(change)).await
@@ -217,15 +236,20 @@ async fn start(
                             }
                         }
                     }
-                    // Never overlap two subscriptions. Throttle short-lived streams.
                     drop(response);
-                    sleep(Duration::from_secs(1)).await;
                 } else {
                     query.after = None;
                     sender
                         .try_send(Notice::Gap(None))
                         .map_err(|_| Error::Unavailable)?;
                 }
+                // A normal EOF is not a failed handshake. Count time from the
+                // previous request, including when recovering a lost position.
+                let delay = reconnect.ended(requested.elapsed());
+                if !delay.is_zero() {
+                    sleep(delay).await;
+                }
+                requested = Instant::now();
                 current = query.connect(&state, person).await?;
             }
             Ok::<(), Error>(())
@@ -248,7 +272,8 @@ async fn start(
         };
         let notice = match result {
             Err(Error::Refused | Error::Missing) => Notice::Refused,
-            _ => Notice::Retry,
+            Err(Error::RetryAfter(_, _, after)) => Notice::Retry(Some(after)),
+            _ => Notice::Retry(None),
         };
         let _ = sender.try_send(notice);
     });
@@ -384,6 +409,36 @@ mod tests {
             Some(Notice::Refused)
         );
         assert_eq!(rx.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn handshake_and_live_renewal_respect_retry_after() {
+        let server = MockServer::start().await;
+        let (state, auth) = fixture(&server.uri()).await;
+        let person = Person::authenticated(&auth).unwrap();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("", "text/event-stream"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "42"))
+            .mount(&server)
+            .await;
+        let mut rx = subscribe(state.clone(), person, query()).await.unwrap();
+        assert_eq!(rx.recv().await, Some(Notice::Live));
+        assert_eq!(
+            rx.recv().await,
+            Some(Notice::Retry(Some(Duration::from_secs(42))))
+        );
+        let response = crate::handlers::assistant_workspaces::events(
+            axum::extract::State(state),
+            auth,
+            Ok(axum::extract::Query(query())),
+        )
+        .await;
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["retry-after"], "42");
     }
 
     #[tokio::test]

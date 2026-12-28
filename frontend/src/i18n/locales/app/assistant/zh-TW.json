@@ -1338,7 +1338,7 @@
   "The agent is unavailable.": "此代理程式無法使用。",
   "The agent or person is no longer available.": "該智慧體或人員已不再可用。",
   "The agent ran out of time.": "代理程式未能及時回答。",
-  "The agent’s connection could not take work.": "該智慧體的連線無法接收工作。",
+  "The agent was offline or had no working workspace connection.": "該智慧體已離線，或與工作區的連線無法使用。",
   "The agent’s owner pays for this work.": "這個代理的工作費用由其擁有者支付。",
   "The apps NyxBot": "NyxBot 使用的",
   "The assigned department": "負責的部門",

@@ -734,6 +734,15 @@ async fn switching_off_during_generation_keeps_only_the_original_conditional_ans
         let switch = async {
             hold.0.notified().await;
             c.stub.switch_off_now.store(true, SeqCst);
+            c.state
+                .db
+                .collection::<Share>(guild_share::COLLECTION_NAME)
+                .update_one(
+                    doc! {"user_id":&c.owner},
+                    doc! {"$set":{"status":"disabled"}},
+                )
+                .await
+                .unwrap();
             let mut event = c.event.clone();
             event["revision"] = json!(2);
             event["to"] = json!({"type":"member","id":c.stub.owner_member()});

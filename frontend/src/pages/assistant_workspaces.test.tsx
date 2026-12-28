@@ -1029,6 +1029,46 @@ it("closes a silent stream after 15 seconds and resumes without timing out an id
   }
 });
 
+it("opens the next stream at once and backs off only consecutive failures", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let tries = 0;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.endpoint.includes("/events?") && [2, 3].includes(++tries)) {
+      return Response.json({ error: "unavailable" }, { status: 503 });
+    }
+    return request(args);
+  };
+  vi.useFakeTimers();
+  try {
+    const view = show();
+    const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await tick(2000);
+    expect(tries).toBe(1);
+    await act(async () => { stream.close(); });
+    await tick(10);
+    expect(tries).toBe(2);
+    await tick(1000);
+    expect(tries).toBe(3);
+    await tick(1500);
+    expect(tries).toBe(3);
+    await tick(500);
+    expect(tries).toBe(4);
+    await act(async () => { stream.close(); });
+    await tick(500);
+    expect(tries).toBe(4);
+    await tick(500);
+    expect(tries).toBe(5);
+    await act(async () => { event("retry", "42000"); });
+    await tick(41000);
+    expect(tries).toBe(5);
+    await tick(1000);
+    expect(tries).toBe(6);
+    view.unmount();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("reconnects after a draining server returns 503 and keeps the snapshot cursor", async () => {
   const request = globalThis.__nyxidAssistantHttpMock!;
   const attempts: string[] = [];
@@ -2464,6 +2504,7 @@ it("uses the service decision for new work and shows the payer and waits", async
       {...agent, id:agent.id.slice(0,-1)+"4", access:"workspace", name:"Reviewer", may_start:{allowed:false,obstacles:["reviewer"]}},
       {...agent, id:agent.id.slice(0,-1)+"5", access:"department", name:"Research", may_start:{allowed:true,obstacles:["disconnected"]}},
       {...agent, id:agent.id.slice(0,-1)+"6", access:"department", name:"Writer", may_start:{allowed:true,obstacles:["future"]}},
+      {...agent, id:agent.id.slice(0,-1)+"8", state:"future", name:"Unfamiliar"},
       {...agent, id:agent.id.slice(0,-1)+"7", last_seen_at:old, name:"Editor", may_start:{allowed:true,obstacles:["offline"]}},
     ]});
   };
@@ -2472,10 +2513,10 @@ it("uses the service decision for new work and shows the payer and waits", async
   await user.click(await screen.findByRole("button", {name:"Create work"}));
   const dialog = within(screen.getByRole("dialog"));
   expect(await dialog.findByRole("option", {name:/My NyxBot.*NyxID/})).toBeVisible();
-  expect(dialog.queryByRole("option", {name:/Private|Reviewer/})).toBeNull();
+  expect(dialog.queryByRole("option", {name:/Private|Reviewer|Unfamiliar/})).toBeNull();
   expect(dialog.getByRole("option", {name:/Artist.*Paused/})).toBeVisible();
   expect(dialog.getByRole("option", {name:/Research.*Waiting for a workspace connection/})).toBeVisible();
-  expect(dialog.queryByRole("option", {name:/Writer/})).toBeNull();
+  expect(dialog.getByRole("option", {name:/Writer.*Work may have to wait/})).toBeEnabled();
   expect(dialog.getByRole("option", {name:/Editor.*Offline.*Last seen 3 hours ago/})).toBeEnabled();
   expect(dialog.queryByRole("option", {name:/My NyxBot.*Offline/})).toBeNull();
   expect(dialog.getByRole("option", {name:/Translator.*Other product/})).toBeVisible();
@@ -3466,7 +3507,7 @@ it("explains each workspace move without guessing whether a computer is online",
   expect(passReason("no_answer_in_time")).toBe("No answer arrived in time.");
   expect(passReason("gone")).toBe("The agent or person is no longer available.");
   expect(passReason("no_access")).toBe("The agent did not have access.");
-  expect(passReason("disconnected")).toBe("The agent’s connection could not take work.");
+  expect(passReason("disconnected")).toBe("The agent was offline or had no working workspace connection.");
   expect(passReason("not_independent")).toBe("Someone who did not work on the result must review it.");
   expect(passReason("not_coordinator")).toBe("The agent is no longer the coordinator.");
   expect(passReason("future_reason")).toBe("The question moved.");
@@ -4002,4 +4043,37 @@ it("loads the current revision for the selected archived workspace only", async 
   expect(reads).toBe(1);
   await u.click(submit);
   await waitFor(() => expect(actions).toEqual([{ kind: "restore", revision: 27 }]));
+});
+
+it("keeps empty detail pages open until the last cursor", async () => {
+  location.item = item;
+  const sections = [
+    ["comments", "Comments", "No comments yet."],
+    ["runs", "Runs", "No runs yet."],
+    ["questions", "Questions and reviews", "No questions yet."],
+    ["parts", "Plan parts", "No plan parts yet."],
+  ] as const;
+  mapResponses((view, params) => {
+    if (!sections.some(([kind]) => kind === view)) return;
+    return params.has("cursor") ? { items: [] } : { items: [], next_cursor: "next" };
+  });
+  show();
+  for (const [, name, empty] of sections) {
+    const section = within((await screen.findByRole("heading", { name })).closest("section")!);
+    const more = await section.findByRole("button", { name: "Load more" });
+    expect(section.queryByText(empty)).toBeNull();
+    await userEvent.click(more);
+    expect(await section.findByText(empty)).toBeVisible();
+  }
+});
+
+it("reads a workspace total beyond an empty usage page", async () => {
+  activityPage((v, params) => {
+    if (v !== "usage" || params.get("by") !== "workspace") return;
+    const more = params.get("cursor") !== "total";
+    return Response.json({ items: more ? [] : [{ id: workspace, name: place.name, spend_micros: "37", runs: "1", runs_of_unknown_cost: "0" }],
+      counted_since: "2020-01-01T00:00:00Z", next_cursor: more ? "total" : null });
+  });
+  await userEvent.click(await screen.findByRole("button", { name: "Load more · Workspace spend" }));
+  expect(await screen.findByText("0.000037 credits")).toBeVisible();
 });

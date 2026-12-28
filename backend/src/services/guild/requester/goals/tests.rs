@@ -936,6 +936,25 @@ async fn pending_receipt_survives_lost_reply_without_a_second_intent() {
 }
 
 #[tokio::test]
+async fn history_requires_the_exact_revision_even_after_an_empty_page() {
+    scenario(async |c| {
+        c.team();
+        let args = c.goal().await;
+        let mut w = work();
+        w["assignee"] = Value::Null;
+        c.set("work-items/T-1", w.clone());
+        let query = json!({"workspace":args["workspace"],"item":"T-1"});
+        c.set("work-items/involved", json!({"items":[w]}));
+        let detail = c.ok("guild_get_work", &query).await;
+        assert_eq!(detail["items"][0]["goal"], w["goal"]);
+        w["revision"] = json!(99);
+        c.set("work-items/involved", json!({"items":[w]}));
+        assert!(c.call("guild_get_work", &query).await.1);
+    })
+    .await
+}
+
+#[tokio::test]
 async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
     scenario(async |c|{
         c.team();

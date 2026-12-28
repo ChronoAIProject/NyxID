@@ -269,6 +269,19 @@ fn reply(result: Result<Value, Error>) -> Response {
         Err(error) => error,
     };
     let (status, key) = match error {
+        Error::RetryAfter(status, reason, delay) if !delay.is_zero() => {
+            let seconds = delay
+                .as_secs()
+                .saturating_add(u64::from(delay.subsec_nanos() > 0));
+            return private(
+                (
+                    status,
+                    [(header::RETRY_AFTER, seconds.to_string())],
+                    Json(json!({"error":reason})),
+                )
+                    .into_response(),
+            );
+        }
         Error::Reason(status, reason) | Error::RetryAfter(status, reason, _) => (status, reason),
         Error::Plan { path, reason } => {
             return private(
@@ -353,7 +366,12 @@ fn frame(
         Notice::Changed(seq) => ("changed", Some(seq)),
         Notice::Gap(seq) => ("gap", seq),
         Notice::Refused => ("refused", None),
-        Notice::Retry => ("retry", None),
+        Notice::Retry(Some(delay)) => {
+            return axum::response::sse::Event::default()
+                .event("retry")
+                .data(delay.as_millis().to_string());
+        }
+        Notice::Retry(None) => ("retry", None),
     };
     axum::response::sse::Event::default()
         .event(name)
@@ -443,7 +461,8 @@ mod tests {
             Notice::Gap(Sequence::new(8)),
             Notice::Gap(None),
             Notice::Refused,
-            Notice::Retry,
+            Notice::Retry(None),
+            Notice::Retry(Some(std::time::Duration::from_secs(7))),
         ];
         let frames =
             futures::stream::iter(notices.map(|n| Ok::<_, std::convert::Infallible>(frame(n))));
@@ -457,7 +476,8 @@ mod tests {
              event: gap\ndata: 0000000000000000008\n\n\
              event: gap\ndata: none\n\n\
              event: refused\ndata: none\n\n\
-             event: retry\ndata: none\n\n"
+             event: retry\ndata: none\n\n\
+             event: retry\ndata: 7000\n\n"
         );
     }
 }

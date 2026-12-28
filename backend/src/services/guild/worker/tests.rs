@@ -65,6 +65,8 @@ pub(in crate::services::guild) struct Remote {
     expected: Mutex<Vec<Value>>,
     invalid_result: std::sync::atomic::AtomicBool,
     pub switch_off_now: std::sync::atomic::AtomicBool,
+    pub switch_after_read: std::sync::atomic::AtomicBool,
+    pub paused_creator: std::sync::atomic::AtomicBool,
     pub move_ask_on_read: AtomicUsize,
     pub closed_guidance: std::sync::atomic::AtomicBool,
     pub paused_question: std::sync::atomic::AtomicBool,
@@ -209,6 +211,9 @@ impl Remote {
             assert!(req.uri().query().is_some_and(
                 |q| q.contains(&format!("id={}", id("agt"))) && q.contains("by=agent")
             ));
+            if !req.uri().query().is_some_and(|q| q.contains("cursor=cost")) {
+                return Json(json!({"items":[],"next_cursor":"cost","counted_since":Utc::now().to_rfc3339()})).into_response();
+            }
             return Json(json!({"items":[{"id":id("agt"),"name":"atlas","runs":3,"runs_of_unknown_cost":1,
               "input_tokens":2,"output_tokens":3,"spend_micros":77}],"counted_since":Utc::now().to_rfc3339()})).into_response();
         }
@@ -353,9 +358,13 @@ impl Remote {
             let enabled =
                 !(self.switch_off_now.load(SeqCst) || external && self.stopped_target.load(SeqCst));
             let archived = !external && self.archived_agent.load(SeqCst);
+            if !external && self.switch_after_read.swap(false, SeqCst) {
+                self.switch_off_now.store(true, SeqCst);
+            }
+            let paused = !external && self.paused_creator.load(SeqCst);
             return Json(json!({"id":if path.ends_with(&other){other}else{id("agt")},"runtime_id":runtime,"revision":1,
                 "external_id":self.agent.lock().unwrap().clone(),"name":"agent","description":"",
-                "owner":owner,"access":if open {"workspace"}else{"owner"},"state":if archived {"archived"}else{"active"},"enabled":enabled,
+                "owner":owner,"access":if open {"workspace"}else{"owner"},"state":if archived {"archived"}else if paused {"paused"}else{"active"},"enabled":enabled,
                 "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})).into_response();
         }
         if path.ends_with("/resume") {
@@ -467,6 +476,21 @@ impl Remote {
             let query = req.uri().query().unwrap();
             if !query.contains("parent_id=") {
                 self.work_queries.lock().unwrap().push(query.into());
+                if query.contains("q=T-1")
+                    && query.contains("involves_id=")
+                    && let Some(later) = self
+                        .ask_data
+                        .lock()
+                        .unwrap()
+                        .get(&format!("{path}/involved"))
+                {
+                    return Json(if query.contains("cursor=proof") {
+                        later.clone()
+                    } else {
+                        json!({"items":[],"next_cursor":"proof"})
+                    })
+                    .into_response();
+                }
                 let status = url::form_urlencoded::parse(query.as_bytes())
                     .find(|(name, _)| name == "status")
                     .map(|(_, s)| s)
@@ -481,7 +505,9 @@ impl Remote {
                 )
                 .into_response();
             }
-            assert!(query.contains("parent_id="));
+            if !query.contains("cursor=parts") {
+                return Json(json!({"items":[],"next_cursor":"parts"})).into_response();
+            }
             let mut child = work();
             child["id"] = json!(format!("wrk_{:026}", 2));
             child["parent_id"] = json!(id("wrk"));
@@ -2128,7 +2154,7 @@ async fn open_children_reconciles_once_and_advances_key_after_signed_closure() {
             .await;
             assert!(remote::children_closed(db, &row, &current).await.unwrap());
             remote::settle(&state, db, &row, None).await.unwrap();
-            assert_eq!(stub.lists.load(SeqCst), 1);
+            assert_eq!(stub.lists.load(SeqCst), 2);
             assert_eq!(driver.starts.load(SeqCst), 1);
             {
                 let finishes = stub.finishes.lock().unwrap();

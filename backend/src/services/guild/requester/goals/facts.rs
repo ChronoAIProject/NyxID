@@ -220,21 +220,28 @@ async fn involved(
     {
         return Ok(true);
     }
-    let query = WorkItemQuery {
-        q: Some(w.key.clone()),
-        involves_id: Some(a.creator.to_string()),
-        limit: Some(25),
-        ..Default::default()
-    };
-    let page = a
-        .client
-        .list_work_items(&a.workspace, &query)
-        .await
-        .map_err(|e| a.error(e))?;
-    Ok(page
-        .items
-        .iter()
-        .any(|v| v.workspace_id == a.workspace && v.id == w.id && v.revision == w.revision))
+    let mut scan = operations::Search::new(&w.key, 25, None, Some(a.creator.to_string()))
+        .map_err(|_| unavailable())?;
+    loop {
+        let page = a
+            .client
+            .list_work_items(&a.workspace, scan.query())
+            .await
+            .map_err(|e| a.error(e))?;
+        if page
+            .items
+            .iter()
+            .any(|v| v.workspace_id == a.workspace && v.id == w.id && v.revision == w.revision)
+        {
+            return Ok(true);
+        }
+        if !scan
+            .advance(page.items.len(), page.next_cursor)
+            .map_err(|_| unavailable())?
+        {
+            return Ok(false);
+        }
+    }
 }
 
 // The holder can read a direct blocker even without workspace-wide read
@@ -861,19 +868,25 @@ async fn describe(
     let mut data = json!({"items":rows,"visibility":view.visibility()});
     if inbox {
         let mut pending = Vec::new();
-        // A full first page may contain only other people's questions.
-        let extra;
+        // Even an empty page may have a continuation. Keep the same
+        // bounded inbox and flag incomplete details if there is more.
+        let mut extra = Vec::new();
         let candidates = if asks.next_cursor.is_some()
             && let View::Member(m, _) = view
         {
-            extra = m
-                .asks(&AskQuery {
-                    to_id: Some(view.member().to_owned()),
-                    ..query
-                })
-                .await
-                .map_err(|_| unavailable())?;
-            &extra.items
+            let mut targeted = AskQuery {
+                to_id: Some(view.member().to_owned()),
+                ..query
+            };
+            for _ in 0..FINISHED_PAGES {
+                let page = m.asks(&targeted).await.map_err(|_| unavailable())?;
+                extra.extend(page.items);
+                targeted.cursor = page.next_cursor;
+                if targeted.cursor.is_none() || extra.len() >= 10 {
+                    break;
+                }
+            }
+            &extra
         } else {
             &asks.items
         };

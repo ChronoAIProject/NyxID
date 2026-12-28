@@ -967,7 +967,10 @@ A [restart pause](14-guild.md#assistant-workspaces) offers **Resume work**
 with a warning that earlier actions can repeat. A new pause requires a new
 confirmation. The receiver enforces each action. A refusal explains the reason and refreshes
 the view. Before assigning an agent the
-form identifies the payer. The organization pays for its own agents, and an
+form identifies the payer. Keep an allowed agent with an unfamiliar
+obstacle in the picker and flag a possible wait. A passed question can
+cite an offline agent or a missing connection without guessing which.
+The organization pays for its own agents, and an
 agent's personal owner pays for theirs. The page never displays platform
 administrator controls. Text is plain, including results and comments. Each
 account and login has its own queries. A single stream invalidates views
@@ -976,6 +979,10 @@ by those events waits until the last directory snapshot is ten seconds old.
 A gap requests both immediately. Each connection has 15 seconds to receive
 its first live notice. A silent stream closes and shows Reconnecting while
 the browser retries from the last position. A live stream can stay idle.
+After it ends, reopen at once, at most once a second. Only failed
+handshakes back off, doubling from one second to 30 seconds. Respect a
+longer retry delay from the response or a renewal signal. A live signal
+resets this delay.
 At the [live update limit](14-guild.md#assistant-workspaces) the page
 explains automatic retries. Increase the delay with jitter while refused.
 Pause those retries in a hidden tab, retry immediately on return and load

@@ -151,6 +151,7 @@ export function Costs(ctx: Context) {
       <span className="type-secondary text-muted-foreground">{t("Workspace spend")}</span>
       <strong className="type-section-heading"><Amount row={total} unit={ctx.workspace.spend_unit} /></strong>
     </div>}
+    <More query={summary} label={t("Load more · {{group}}", { group: t("Workspace spend") })} />
     {available && <p className="type-secondary text-warning">
       {t("Incomplete · counting began {{time}}.", { time: localTime(available) })}
     </p>}

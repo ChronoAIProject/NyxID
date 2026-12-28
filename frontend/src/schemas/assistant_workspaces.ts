@@ -154,6 +154,9 @@ export function page<T>(row: z.ZodType<T>) {
 export type Actor = z.infer<typeof actor>;
 export type Membership = z.infer<typeof membership>;
 export type Agent = z.infer<typeof agent>;
+export function mayReceiveWork(a: Agent) {
+  return (a.state === "active" || a.state === "paused") && a.may_start?.allowed === true;
+}
 export type Item = z.infer<typeof workItem>;
 export type Question = z.infer<typeof question>;
 const scheduleFields = {

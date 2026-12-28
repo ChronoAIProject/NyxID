@@ -661,7 +661,7 @@ function Section({ title, query, empty, children, recent }: {
     <h2 className="type-section-heading">{title}</h2>
     {recent}
     <Feedback query={query} />
-    {!query.isPending && !query.isError && (children.length ? children : !recent?.length && <p className={secondary}>{empty}</p>)}
+    {!query.isPending && !query.isError && (children.length ? children : !recent?.length && !query.hasNextPage && <p className={secondary}>{empty}</p>)}
     <More query={query} />
   </section>;
 }
@@ -910,8 +910,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked }: 
 
 type Command = "start" | "assign" | "route" | "decide" | "create" | "cancel" | "answer" | "accept" | "revise";
 function agentChoices(picker: Picker, current?: Actor | null) {
-  return picker.agents.rows.filter((a) => a.may_start?.allowed && current?.id !== a.id
-    && a.may_start.obstacles.every((reason) => ["paused", "offline", "disconnected"].includes(reason)))
+  return picker.agents.rows.filter((a) => schema.mayReceiveWork(a) && current?.id !== a.id)
     .sort((a, b) => Number(!!a.may_start?.obstacles.length) - Number(!!b.may_start?.obstacles.length));
 }
 

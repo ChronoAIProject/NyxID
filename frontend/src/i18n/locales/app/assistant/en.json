@@ -1338,7 +1338,7 @@
   "The agent is unavailable.": "The agent is unavailable.",
   "The agent or person is no longer available.": "The agent or person is no longer available.",
   "The agent ran out of time.": "The agent ran out of time.",
-  "The agent’s connection could not take work.": "The agent’s connection could not take work.",
+  "The agent was offline or had no working workspace connection.": "The agent was offline or had no working workspace connection.",
   "The agent’s owner pays for this work.": "The agent’s owner pays for this work.",
   "The apps NyxBot": "The apps NyxBot",
   "The assigned department": "The assigned department",

@@ -377,7 +377,7 @@ async fn reply_notices_label_the_actual_agent_and_explain_a_pass_or_cancellation
             ("open", "no_answer_in_time", "was passed on. Workspace agent “agent” did not answer in time."),
             ("open", "gone", "was passed on. Workspace agent “agent” was no longer available."),
             ("open", "no_access", "was passed on. Workspace agent “agent” did not have permission to answer."),
-            ("open", "disconnected", "was passed on. Workspace agent “agent” had no workspace connection that could take work."),
+            ("open", "disconnected", "was passed on. Workspace agent “agent” was offline or had no working workspace connection."),
             ("open", "not_independent", "was passed on. Workspace agent “agent” worked on the result and could not review it."),
             ("open", "not_coordinator", "was passed on. Workspace agent “agent” was no longer the coordinator."),
             ("open", "future_reason", "was passed on."),
@@ -1362,4 +1362,42 @@ async fn workspace_refresh_delays_the_same_return_until_reactivation() {
             }),
         )
         .await
+}
+
+#[tokio::test]
+async fn stopped_chat_creator_only_gets_a_notice_even_when_switched_after_the_result_read() {
+    registration::TEST_READY.scope((), Box::pin(async {
+        for when in ["before_sync", "after_sync", "before_admission", "paused", "archived"] {
+            let c = Case::open().await;
+            c.step().await;
+            c.settle().await;
+            c.moved(3, "completed").await;
+            match when {
+                "before_sync" => c.remote.switch_off_now.store(true,SeqCst),
+                "after_sync" => {
+                    c.remote.switch_off_now.store(true,SeqCst);
+                    c.state.db.collection::<Share>(guild_share::COLLECTION_NAME)
+                        .update_one(doc!{},doc!{"$set":{"status":"disabled"}}).await.unwrap();
+                }
+                "before_admission" => c.remote.switch_after_read.store(true,SeqCst),
+                "paused" => c.remote.paused_creator.store(true,SeqCst),
+                _ => c.remote.archived_agent.store(true,SeqCst),
+            }
+            c.step().await;
+            assert_eq!(c.driver.starts.load(SeqCst),0, "{when}");
+            assert!(c.driver.reports.lock().unwrap().is_empty());
+            let thread=c.current().await;
+            assert!(thread.pending_events.is_empty() && thread.active_turn.is_none());
+            assert!(thread.guild_continuation.is_none());
+            assert_eq!(c.state.db.collection::<Document>(assistant_message::COLLECTION_NAME)
+                .count_documents(doc!{"conversation_id":&c.initial.id,"text":{"$regex":"Verified result"},"role":"event"}).await.unwrap(),
+                u64::from(when!="archived"), "{when}");
+            if when == "archived" {
+                assert_eq!(c.row().await.reason.as_deref(), Some("access_lost"));
+            } else {
+                assert!(c.row().await.terminal);
+            }
+            c.close().await;
+        }
+    })).await
 }

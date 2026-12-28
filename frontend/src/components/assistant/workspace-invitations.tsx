@@ -113,7 +113,7 @@ function Links({ board, owner, stopped }: { board: Board; owner: boolean; stoppe
     {query.isPending && <p className={caption}>{t("Loading…")}</p>}
     {query.isError && <div role="alert" className={caption}>{message(query.error)}
       <Button variant="ghost" onClick={() => void query.refetch()}>{t("Retry")}</Button></div>}
-    {query.isSuccess && !query.rows.length && <p className={caption}>{t("No open invitations.")}</p>}
+    {query.isSuccess && !query.hasNextPage && !query.rows.length && <p className={caption}>{t("No open invitations.")}</p>}
     {query.rows.map((entry) => <div className="flex items-center justify-between gap-3 border-t border-hairline pt-3" key={entry.id}>
       <div><p className="type-secondary-emphasis">{roleName(entry.role)} · {entry.id.slice(-6)}</p>
         <p className={caption}>{expiry(entry.expires_at)}</p></div>
