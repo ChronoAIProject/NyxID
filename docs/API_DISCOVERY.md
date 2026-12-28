@@ -29,6 +29,11 @@ connect links, LLM status, nodes, triggers and channel management, generators ca
   `api_key` (ordinary Agent Key), `service_account` and `anonymous`.
   This list describes possible callers. Resource and scope checks still apply.
   Delegated and relay tokens have separate policies.
+- `x-nyxid-idempotency` identifies the four operations that support
+  [creation retries](API.md#creation-retries). `windowSeconds` bounds the retry
+  window. `conflictDetails` references the tagged variants of `details` for
+  these HTTP 409 responses. Preserve other conflicts and unknown reasons.
+  A header parameter alone does not imply this contract.
 - `x-nyxid-conditions` records additional checks. `oauth_management_rollout`
   means the client needs designation when enforcement is enabled.
   `api_key_write` requires write or admin. `api_key_all_services` requires
@@ -49,7 +54,8 @@ connect links, LLM status, nodes, triggers and channel management, generators ca
   property is always present. An optional non-null property may be absent.
 - An ordinary account GET on `/keys` may provision new connections. Agent Key
   inventory reads skip provisioning. The two list representations overlap for
-  empty lists. Only custom HTTP link creation uses `Idempotency-Key`.
+  empty lists. On `POST /connect-links`, only the custom HTTP branch uses
+  `Idempotency-Key`. Repeating a catalog request can create a second link.
 
 For [nodes](NODE_PROXY_ARCHITECTURE.md), registration accepts an Agent Key
 with write or admin scope and unrestricted node access (`api_key_all_nodes`).

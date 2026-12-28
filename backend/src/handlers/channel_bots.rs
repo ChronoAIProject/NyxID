@@ -1318,6 +1318,7 @@ fn bot_to_item(bot: &crate::models::channel_bot::ChannelBot) -> ChannelBotItem {
 #[utoipa::path(
     post, path = "/api/v1/channel-bots",
     operation_id = "create_channel_bot",
+    description = "Registration uses platform-specific identity checks. Reuse returns 200. No Idempotency-Key replay or recovery of a lost webhook secret. Check the bot list before retrying.",
     request_body = CreateChannelBotRequest,
     responses((status = 200, body = CreateChannelBotResponse), (status = 201, description = "Created. Reused bots return 200.", body = CreateChannelBotResponse)),
     tag = "Channel bots"

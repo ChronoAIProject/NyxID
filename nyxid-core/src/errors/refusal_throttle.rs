@@ -77,6 +77,7 @@ impl AppError {
             | Self::AssistantMissingAccess(_)
             | Self::AssistantActionRefusal(_)
             | Self::Conflict(_)
+            | Self::CreationConflict(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)

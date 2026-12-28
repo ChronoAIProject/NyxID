@@ -43,6 +43,13 @@ uses the owner erasure admission fence and local inventory cleanup, and is exclu
 from account exports as transient coordination. Its provider dispatch receipts
 remain in the existing provisioner. Financial evidence keeps its retention policy.
 
+`api_creation_receipts` coordinates [creation retries](../API.md#creation-retries).
+It stores a hashed scope, a keyed request fingerprint and minimal outcome
+metadata for 24 hours. Account exports exclude this transient coordination.
+The unique owner/actor/scope index and separate actor index support bounded
+local erasure by either person. Organization deletion removes owned receipts.
+Admission fences both parties and completion only updates an existing receipt.
+
 `saved_login_create_receipts` is transient coordination. Bounded personal erasure
 removes receipts by either `user_id` or `actor_user_id` after closing admission.
 The unique `saved_login_create_scope` index starts with `user_id` and continues
@@ -315,14 +322,14 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 13 and includes personal group tasks,
+The base local inventory revision is 14 and includes `api_creation_receipts`, personal group tasks,
 Browser SSO stores, crash reports, `billing_wallet_setups`,
 `billing_country_tax_states`, `billing_lago_customer_claims` and
 `saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
 acting person's `user_id` using the owner-first unique index. Account exports
-exclude these private provider signatures as secret material. The effective revision is 16. It includes personal
+exclude these private provider signatures as secret material. The effective revision is 17. It includes personal
 `zoho_lark_transfers` receipts, `workspace_cma_links`, `workspace_proposals`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
-revision 16 receive combined local inventory repair under their surviving
+revision 17 receive combined local inventory repair under their surviving
 admission barrier. Removing a Lark transfer receipt leaves the external Drive
 file with its owner.
 
@@ -621,6 +628,7 @@ tracing and an explicit classification.
 ```text
 nyxid-core/src/models/agent_key_login_request.rs: COLLECTION_NAME=agent_key_login_requests | approved_user_id, denied_by_user_id
 nyxid-core/src/models/agent_service_binding.rs: COLLECTION_NAME=agent_service_bindings | user_id
+nyxid-core/src/models/api_creation_receipt.rs: COLLECTION_NAME=api_creation_receipts | user_id, actor_user_id
 nyxid-core/src/models/api_key.rs: COLLECTION_NAME=api_keys | assistant_agent_owner_id, user_id
 nyxid-core/src/models/api_key_credential.rs: COLLECTION_NAME=api_key_credentials | user_id
 nyxid-core/src/models/approval_grant.rs: COLLECTION_NAME=approval_grants | user_id

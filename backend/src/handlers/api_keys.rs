@@ -11,6 +11,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
+use crate::handlers::creation::Creation;
 use crate::models::agent_service_binding::{
     AgentServiceBinding, COLLECTION_NAME as AGENT_SERVICE_BINDINGS,
 };
@@ -28,6 +29,7 @@ use crate::models::user_endpoint::{COLLECTION_NAME as USER_ENDPOINTS, UserEndpoi
 use crate::models::user_service::{COLLECTION_NAME as USER_SERVICES, UserService};
 use crate::mw::auth::AuthUser;
 use crate::services::api_key_validation::{parse_expires_at, resolve_create_allow_all};
+use crate::services::idempotency_service;
 use crate::services::{
     api_key_scope_service, audit_service, durable_operation_grant_service, key_service, org_service,
 };
@@ -94,7 +96,7 @@ async fn resolve_api_key_read_owner(
     Ok(key.user_id)
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, ToSchema, Serialize)]
 pub struct CreateApiKeyRequest {
     pub name: String,
     pub scopes: Option<String>,
@@ -196,7 +198,8 @@ pub struct ApiKeyScopePlanRequest {
     pub key_expires_at: Option<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+crate::errors::redacted_debug!(CreateApiKeyResponse);
+#[derive(Serialize, ToSchema)]
 pub struct CreateApiKeyResponse {
     pub id: String,
     pub name: String,
@@ -1443,8 +1446,10 @@ pub async fn plan_key_scope(
 
 #[utoipa::path(
     post, operation_id = "create_api_key",
+    description = "With Idempotency-Key a completed retry returns 409 with the original Agent Key ID. The full key is shown once. If lost, explicitly rotate or replace it.",
     path = "/api/v1/api-keys",
     request_body = CreateApiKeyRequest,
+    params(("Idempotency-Key" = Option<String>, Header, description = "One unique key per creation. Retry the same request for 24 hours. See HTTP 409.")),
     responses(
         (status = 200, description = "Created NyxID API key (full key shown once)", body = CreateApiKeyResponse),
         (status = 400, description = "Validation error", body = crate::errors::ErrorResponse),
@@ -1457,7 +1462,7 @@ pub async fn create_key(
     State(state): State<AppState>,
     auth_user: AuthUser,
     tele: TelemetryContext,
-    Json(body): Json<CreateApiKeyRequest>,
+    Creation(body, attempt): Creation<CreateApiKeyRequest>,
 ) -> AppResult<Json<CreateApiKeyResponse>> {
     auth_user.ensure_write_scope()?;
 
@@ -1514,6 +1519,14 @@ pub async fn create_key(
     )
     .await?;
 
+    let claim = Box::pin(idempotency_service::begin(
+        &state.db,
+        "api-keys",
+        &auth_user,
+        &user_id_str,
+        attempt,
+    ))
+    .await?;
     let (created, durable_grants) = if scheduled {
         if allow_all_services
             || allow_all_nodes
@@ -1581,6 +1594,10 @@ pub async fn create_key(
         .await?;
         (created, Vec::new())
     };
+
+    if let Some(claim) = claim {
+        claim.complete(&created.id, true).await;
+    }
 
     // Telemetry: api_key.created. `scope_mode` collapses the two
     // allow-all flags into a single enum: "all" when both are unrestricted,
@@ -1741,6 +1758,7 @@ pub async fn delete_key(
 #[utoipa::path(
     post,
     path = "/api/v1/api-keys/{key_id}/rotate",
+    description = "The new full key is shown once. Idempotency-Key cannot replay it. Check the key list after a lost answer before explicitly rotating or replacing the credential.",
     params(
         ("key_id" = String, Path, description = "API key ID")
     ),

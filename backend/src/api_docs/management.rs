@@ -315,6 +315,22 @@ fn specific_errors(op: &mut Operation, path: &str, method: &str) {
             keys[err.error_key()] = json!(err.error_code());
         }
     };
+    if method == "post"
+        && matches!(
+            path,
+            "api-keys" | "keys" | "triggers" | "nodes/register-token"
+        )
+    {
+        add(Conflict(String::new()));
+        add(ValidationError(String::new()));
+        op.extensions.get_or_insert_default().insert(
+            "x-nyxid-idempotency".into(),
+            json!({
+                "windowSeconds": crate::services::idempotency_service::WINDOW_SECONDS,
+                "conflictDetails": {"$ref": "#/components/schemas/CreationConflict"}
+            }),
+        );
+    }
     match (path, method) {
         ("nodes/register-token", _) => {
             add(ApiKeyScopeForbidden(String::new()));

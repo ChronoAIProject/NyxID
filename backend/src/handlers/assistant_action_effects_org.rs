@@ -3425,7 +3425,7 @@ async fn connect_openclaw_action(
         State(state.clone()),
         auth_user,
         TelemetryContext::default(),
-        Json(keys::CreateKeyRequest {
+        crate::handlers::creation::Creation::unkeyed(keys::CreateKeyRequest {
             service_slug: Some("llm-openclaw".to_string()),
             use_platform_key: false,
             credential: Some(credential),
@@ -4136,7 +4136,7 @@ mod wave4_effect_tests {
             State(state.clone()),
             crate::test_utils::test_auth_user(&actor_id),
             TelemetryContext::default(),
-            Json(keys::CreateKeyRequest {
+            crate::handlers::creation::Creation::unkeyed(keys::CreateKeyRequest {
                 service_slug: Some("llm-openclaw".to_string()),
                 use_platform_key: false,
                 credential: Some(body.credential.clone()),

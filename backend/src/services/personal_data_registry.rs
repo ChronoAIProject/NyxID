@@ -370,6 +370,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "anonymous_endpoint_usage is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
     },
     Entry {
+        collection: "api_creation_receipts",
+        owner: OwnerSelector::Fields(&["user_id", "actor_user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "api_creation_receipts coordinates retries for an owner and acting caller. Records expire after 24 hours and bounded erasure removes either party's receipts.",
+    },
+    Entry {
         collection: "api_key_credentials",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,

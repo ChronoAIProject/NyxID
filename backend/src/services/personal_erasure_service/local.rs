@@ -10,7 +10,7 @@ const PAGE: i64 = 32;
 
 /// Bump only when the local inventory gains coverage. `INVENTORY_VERSION` is
 /// the durable domain shape and intentionally remains unchanged for old jobs.
-pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 13;
+pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 14;
 
 pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     use crate::models as m;
@@ -230,6 +230,14 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         ),
         (m::generated_artifact::DELIVERIES, doc! {"user_id":owner}),
         (m::generated_artifact::SERIES, doc! {"user_id":owner}),
+        (
+            m::api_creation_receipt::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
+            m::api_creation_receipt::COLLECTION_NAME,
+            doc! {"actor_user_id":owner},
+        ),
         (m::saved_login::COLLECTION_NAME, doc! {"user_id":owner}),
         (
             m::saved_login_create_receipt::COLLECTION_NAME,

@@ -102,6 +102,50 @@ For existing read-only agent discovery, use `GET /api/v1/channel-relay/conversat
 
 ---
 
+## Creation retries
+
+For these four POST operations a caller can supply one `Idempotency-Key`
+header. Use a fresh random UUID for each intended creation. The header accepts
+1–128 visible ASCII characters without spaces. Multiple values or an invalid
+value return HTTP 400. A request without this header follows the original
+creation path. Configured private API origins can send the header from a page.
+
+| POST under `/api/v1` | What `resource_id` identifies | Material that only the initial response can return |
+| --- | --- | --- |
+| `/api-keys` | Agent Key | Full key |
+| `/keys` | User service | None |
+| `/triggers` | Trigger | Ingress or delivery signing secret, when issued |
+| `/nodes/register-token` | Registration token | Raw token |
+
+Keep the same operation, authenticated actor, calling app or Agent Key,
+effective owner, key and request for retries. A change of caller or owner
+starts a separate attempt. The server checks authorization on every request.
+It compares the typed JSON after applying defaults, ignoring object member
+order and fields the operation ignores. A fresh access token for the same
+identity works. Preserve the original request through a timeout.
+
+For 24 hours from admission the server runs a creation at most once for
+that scope. The first response uses the operation's usual status and body.
+A retry can return HTTP 409 (`conflict`, code `1004`). Inspect `details.reason`.
+
+| Reason | Meaning and recovery |
+| --- | --- |
+| `idempotency_completed` | The original resource ID is in `details.resource_id`. Inspect the resource. `details.secret_unavailable` is true if the original response included one-time material. |
+| `idempotency_unsettled` | The first request is still running or left no confirmed outcome, including errors after admission. Retry with the same key or check the inventory. |
+| `idempotency_mismatch` | The key was claimed for different inputs or the server can no longer match the fingerprint. Check the original request. |
+
+A receipt records a creation, even if the resource later changes or disappears.
+The server never caches or reissues the original secret. If it was lost,
+explicitly rotate it or replace the credential. A lost registration token
+requires a new, explicit token request. Never automatically switch keys after
+an uncertain outcome. Stop retrying before 24 hours. Once the receipt expires,
+a retry can create another resource.
+
+Deploy support on every serving replica before enabling retries in clients.
+Older replicas ignore the header. Custom hosted connect links and relay sends
+retain their separate retry contracts. Bot registration uses existing platform
+identity and reuse checks. It does not accept this header as a replay guarantee.
+
 ## Error Format
 
 All errors are returned as JSON with the following structure:

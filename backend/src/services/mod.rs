@@ -368,6 +368,7 @@ pub mod ws_frame_injector;
 
 pub mod catalog_skill_service;
 pub mod curation_grant_service;
+pub(crate) mod idempotency_service;
 pub mod inference_service;
 pub mod inference_voice;
 #[cfg(test)]

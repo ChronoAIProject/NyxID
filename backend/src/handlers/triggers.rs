@@ -8,14 +8,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
+use crate::handlers::creation::Creation;
 use crate::models::trigger::{Trigger, TriggerDelivery, TriggerStatus, TriggerVerification};
 use crate::models::trigger_delivery::{TriggerDeliveryRecord, TriggerDeliveryRecordStatus};
 use crate::models::trigger_schedule::{OverlapPolicy, TriggerSource};
 use crate::mw::auth::AuthUser;
+use crate::services::idempotency_service;
 use crate::services::trigger_schedule as schedules;
 use crate::services::{audit_service, org_service, trigger_service};
 
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Deserialize, utoipa::ToSchema, Serialize)]
 pub struct CreateTriggerRequest {
     pub watch_id: Option<String>,
     #[serde(default)]
@@ -193,13 +195,15 @@ pub struct DeleteTriggerResponse {
 #[utoipa::path(
     post, path = "/api/v1/triggers",
     request_body = CreateTriggerRequest,
+    description = "With Idempotency-Key a completed retry returns 409 with the original trigger ID. The response never repeats verification or signing secrets. Rotate any lost secret explicitly.",
+    params(("Idempotency-Key" = Option<String>, Header, description = "One unique key per creation. Retry the same request for 24 hours. See HTTP 409.")),
     responses((status = 200, body = CreateTriggerResponse)),
     tag = "Triggers"
 )]
 pub async fn create_trigger(
     State(state): State<AppState>,
     auth_user: AuthUser,
-    Json(body): Json<CreateTriggerRequest>,
+    Creation(body, attempt): Creation<CreateTriggerRequest>,
 ) -> AppResult<Json<CreateTriggerResponse>> {
     let actor = auth_user.user_id.to_string();
     if body.source == TriggerSource::Schedule
@@ -214,6 +218,10 @@ pub async fn create_trigger(
         super::trigger_scheduler::validate_delivery(&state, &actor, &body.delivery).await?;
     }
     let owner = resolve_target_owner(&state, &actor, body.target_org_id.as_deref(), true).await?;
+    let claim = Box::pin(idempotency_service::begin(
+        &state.db, "triggers", &auth_user, &owner, attempt,
+    ))
+    .await?;
     let created = trigger_service::create(
         &state.db,
         &state.encryption_keys,
@@ -230,6 +238,14 @@ pub async fn create_trigger(
         },
     )
     .await?;
+    if let Some(claim) = claim {
+        claim
+            .complete(
+                &created.trigger.id,
+                !created.raw_secret.is_empty() || created.delivery_signing_secret.is_some(),
+            )
+            .await;
+    }
     audit_service::log_for_user(
         state.db.clone(),
         &auth_user,
@@ -429,6 +445,7 @@ pub async fn delete_trigger(
 
 #[utoipa::path(
     post, path = "/api/v1/triggers/{id}/rotate-secret",
+    description = "Idempotency-Key cannot replay the new ingress secret. A second rotation replaces it again.",
     params(("id" = String, Path)),
     responses((status = 200, body = RotateTriggerSecretResponse)),
     tag = "Triggers"
@@ -466,6 +483,7 @@ pub async fn rotate_trigger_secret(
 
 #[utoipa::path(
     post, path = "/api/v1/triggers/{id}/rotate-delivery-secret",
+    description = "Idempotency-Key cannot replay the new delivery signing secret. A second rotation replaces it again.",
     params(("id" = String, Path)),
     responses((status = 200, body = RotateTriggerDeliverySecretResponse)),
     tag = "Triggers"

@@ -2905,9 +2905,13 @@ async fn automation_routes_require_first_party_owner_credentials() {
         let results = [
             (
                 "create",
-                routes::create_trigger(State(state.clone()), auth.clone(), Json(create))
-                    .await
-                    .map(|_| ()),
+                routes::create_trigger(
+                    State(state.clone()),
+                    auth.clone(),
+                    crate::handlers::creation::Creation::unkeyed(create),
+                )
+                .await
+                .map(|_| ()),
             ),
             (
                 "get",

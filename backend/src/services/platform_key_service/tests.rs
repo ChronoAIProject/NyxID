@@ -2070,7 +2070,7 @@ async fn byok_create_response_reports_available_platform_key_for_both_create_pat
             State(state.clone()),
             crate::test_utils::test_auth_user(&user),
             Default::default(),
-            Json(body),
+            crate::handlers::creation::Creation::unkeyed(body),
             reserved.as_deref(),
         )
         .await

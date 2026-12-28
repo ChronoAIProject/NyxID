@@ -712,6 +712,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
         .await?;
 
     Box::pin(schema::ensure_agent_keys_indexes(db)).await?;
+    crate::services::idempotency_service::ensure_indexes(db).await?;
 
     // ── assistant_action_receipts ──
     // A user/action/request identity admits exactly one durable reservation.

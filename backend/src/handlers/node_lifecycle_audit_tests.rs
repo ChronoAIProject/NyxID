@@ -682,10 +682,12 @@ async fn human_node_admin_death_replay_and_parity() {
             node_admin::create_registration_token(
                 State(f.state.clone()),
                 auth.clone(),
-                Json(node_admin::CreateRegistrationTokenRequest {
-                    name: "edge-node".into(),
-                    owner_user_id: target_owner,
-                }),
+                crate::handlers::creation::Creation::unkeyed(
+                    node_admin::CreateRegistrationTokenRequest {
+                        name: "edge-node".into(),
+                        owner_user_id: target_owner,
+                    },
+                ),
             ),
         )
         .await;
@@ -2028,10 +2030,12 @@ async fn rejected_intent_rolls_back_every_node_lifecycle_mutation() {
             Site::HumanRegToken => node_admin::create_registration_token(
                 State(f.state.clone()),
                 auth,
-                Json(node_admin::CreateRegistrationTokenRequest {
-                    name: "rb-tok".into(),
-                    owner_user_id: None,
-                }),
+                crate::handlers::creation::Creation::unkeyed(
+                    node_admin::CreateRegistrationTokenRequest {
+                        name: "rb-tok".into(),
+                        owner_user_id: None,
+                    },
+                ),
             )
             .await
             .unwrap_err(),
@@ -3019,10 +3023,12 @@ async fn transaction_command_counts_and_read_hot_paths() {
                 node_admin::create_registration_token(
                     State(f.state.clone()),
                     f.auth(&f.owner),
-                    Json(node_admin::CreateRegistrationTokenRequest {
-                        name: "cmd-reg".into(),
-                        owner_user_id: None,
-                    }),
+                    crate::handlers::creation::Creation::unkeyed(
+                        node_admin::CreateRegistrationTokenRequest {
+                            name: "cmd-reg".into(),
+                            owner_user_id: None,
+                        },
+                    ),
                 ),
             )
             .await

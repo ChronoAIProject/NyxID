@@ -432,7 +432,7 @@ async fn request_as(f: &Fixture, auth: AuthUser) -> Response {
         super::api_keys::create_key(
             state,
             auth,
-            Default::default(),Json(serde_json::from_value(f.create_body.clone()).unwrap())
+            Default::default(),crate::handlers::creation::Creation::unkeyed(serde_json::from_value(f.create_body.clone()).unwrap())
         ).await.into_response()
     },
         Case::Grant => {
