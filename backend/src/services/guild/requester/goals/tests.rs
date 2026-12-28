@@ -321,8 +321,15 @@ async fn two_workspaces_route_only_to_the_selection_and_withdraw_independently()
             second
         );
         goal["workspace"] = first.clone();
-        assert!(c.call(CREATE, &goal).await.1);
-        assert_eq!(c.remote.created.lock().unwrap().len(), 1);
+        let other = c.ok(CREATE, &goal).await;
+        assert_ne!(other["id"], reply["id"]);
+        assert!(
+            other["map_url"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("workspace={}&", id("wsp")))
+        );
+        assert_eq!(c.remote.created.lock().unwrap().len(), 2);
 
         let original = registration::current(&c.state.db, user, agent, &id("wsp"))
             .await

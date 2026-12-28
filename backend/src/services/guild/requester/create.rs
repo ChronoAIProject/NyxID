@@ -531,11 +531,14 @@ async fn save(
     } else {
         None
     };
-    let group = match &budget {
+    let mut group = match &budget {
         Some((filter, _, _)) => filter.clone(),
         None => doc! {"user_id":&row.user_id,"conversation_id":&row.conversation_id,
         "turn_id":&row.turn_id,"communication":null,"parent":{"$ne":null}},
     };
+    // Steering can change the source mid-turn. Check replays across sources
+    // before applying the separate allowance for a linked follow-up.
+    group.remove("follows_id");
     let identity = doc! {"$and":[group, {"$or":[
         {"operation":&row.operation},
         {"digest":&row.digest,"workspace_id":&row.workspace_id},
