@@ -1,0 +1,592 @@
+use super::*;
+use crate::{
+    crypto::jwt,
+    models::{assistant_message, oauth_client, user::UserType},
+    mw::auth::{AuthMethod, AuthUser},
+    services::{consent_service, oauth_client_service},
+    test_utils::{test_auth_user, test_user},
+};
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request as Http, StatusCode},
+};
+use serde_json::value::RawValue;
+use tower::ServiceExt;
+
+async fn app(f: &fixtures::Fixture) -> AuthUser {
+    let (client, _) = oauth_client_service::create_client(
+        &f.state.db,
+        "Team planner",
+        &["https://client.example/callback".into()],
+        "public",
+        &f.owner,
+        "",
+        "openid proxy",
+        oauth_client::ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    let mut auth = test_auth_user(&f.owner);
+    auth.auth_method = AuthMethod::AccessToken;
+    auth.oauth_client_id = Some(client.id);
+    auth.scope = "openid proxy".into();
+    auth.session_id = None;
+    auth
+}
+
+fn body() -> Value {
+    json!({"plan":{"name":"新工作室","key_prefix":"WS","coordinator":"boss",
+        "agents":[{"ref":"boss","kind":"nyxbot","job":"Coordinate"}],"departments":[]},"daily_starts":39})
+}
+async fn send(f: &fixtures::Fixture, auth: &AuthUser, key: &str, body: &Value) -> Result<Value> {
+    let raw = RawValue::from_string(body.to_string()).unwrap();
+    Box::pin(plans::post(&f.state, auth, Some(key), Some(&raw))).await
+}
+fn click(card: &Value, start: bool) -> Request {
+    let Request::Create(mut c) = creation(card, start) else {
+        unreachable!()
+    };
+    c.confirm_team = true;
+    Request::Create(c)
+}
+async fn signed(f: &fixtures::Fixture, person: Person, id: &str, req: Request) -> Result<Value> {
+    Box::pin(human(&f.state, person, id, req)).await
+}
+
+#[tokio::test]
+async fn workspace_plan_oauth_proxy_can_prepare_and_track_but_cannot_decide() {
+    let (f, person) = fixture().await;
+    let auth = app(&f).await;
+    let client = auth.oauth_client_id.as_deref().unwrap();
+    let consent = consent_service::grant_consent(&f.state.db, &f.owner, client, &auth.scope)
+        .await
+        .unwrap();
+    let reference = consent_service::ensure_issuance_reference(&f.state.db, &consent)
+        .await
+        .unwrap();
+    let token = jwt::generate_oauth_access_token_with_consent(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &auth.user_id,
+        &auth.scope,
+        None,
+        None,
+        None,
+        None,
+        None,
+        client,
+        Some(&reference),
+    )
+    .unwrap();
+    let (public, private) = crate::routes::build_router_with_state(f.state.clone());
+    let router = public.merge(private).with_state(f.state.clone());
+    let request = |method: &str, path: &str, key: &str, data: Value| {
+        let req = Http::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("idempotency-key", key)
+            .header("content-type", "application/json")
+            .body(Body::from(data.to_string()))
+            .unwrap();
+        let call = router.clone().oneshot(req);
+        async move {
+            let response = call.await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 100_000).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    let path = "/api/v1/workspace-plans";
+    let (status, response) = request("POST", path, "create", body()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(response["status"], "waiting");
+    let id = response["id"].as_str().unwrap();
+    let (status, info) = request("GET", &format!("{path}/{id}"), "", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(info["agents"], json!([{"ref":"boss","agent_id":null}]));
+    let review = format!("/api/v1/assistant/nyxagent/workspaces/proposals/{id}");
+    let (status, _) = request("GET", &review, "", Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let (status, _) = request(
+        "POST",
+        &format!("{review}/create"),
+        "press",
+        json!({
+            "version":card["version"],"digest":card["digest"],"confirm_coordinator":true,
+            "start_goal":false,"confirm_team":true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mut invalid = body();
+    invalid["plan"]["agents"][0]["kind"] = json!("connected");
+    invalid["plan"]["agents"][0]["id"] = json!(f.chat.api_key_id);
+    let (status, problem) = request("POST", path, "wrong", invalid).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(problem["problems"][0]["reason"], "unknown_agent");
+    assert_eq!(problem["problems"][0]["path"], "agents[0].id");
+    assert!(
+        problem["problems"][0]["fix"].is_string() && problem["problems"][0]["expected"].is_object()
+    );
+    assert!(!problem.to_string().contains(&f.chat.api_key_id));
+    let (status, conflict) = request("POST", path, "create", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"], "conflict");
+    let mut first = test_auth_user(&f.owner);
+    first.auth_method = AuthMethod::AccessToken;
+    first.scope = "proxy".to_owned();
+    first.session_id = Some(person.sid);
+    let own = send(&f, &first, "create", &body()).await.unwrap();
+    assert_ne!(own["id"], response["id"]);
+    assert_eq!(plans::get(&f.state, &first, id).await, Err(Error::Missing));
+}
+
+#[tokio::test]
+async fn workspace_plan_one_press_registers_new_keys_shares_bot_and_sets_department_instructions() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    guild::ensure_indexes(&f.state.db).await.unwrap();
+    let auth = app(&f).await;
+    let keys = [
+        fixtures::ordinary_key(&f).await,
+        fixtures::ordinary_key(&f).await,
+    ];
+    let db = &f.state.db;
+    db.collection::<Document>(api_key::COLLECTION_NAME)
+        .update_one(doc! {"_id":&keys[1]}, doc! {"$set":{"name":"Writer"}})
+        .await
+        .unwrap();
+    let mut request = body();
+    let text = "Check the work.\n逐行检查 <b>text</b>";
+    request["plan"]["agents"].as_array_mut().unwrap().extend([
+        json!({"kind":"connected","ref":"writer","job":"Write","id":keys[1]}),
+        json!({"kind":"connected","ref":"review","job":"Review","id":keys[0],"access":"workspace"}),
+    ]);
+    request["plan"]["departments"] = json!([
+        {"name":"Review","description":"Check changes","instructions":text,"lead":"review","agents":[]},
+        {"name":"Writing","instructions":"Write it down.","lead":"writer","agents":[]}
+    ]);
+    let (a, b) = tokio::join!(
+        send(&f, &auth, "same", &request),
+        send(&f, &auth, "same", &request)
+    );
+    let response = a.unwrap();
+    assert_eq!(response, b.unwrap());
+    let id = response["id"].as_str().unwrap();
+    let pending = plans::get(&f.state, &auth, id).await.unwrap();
+    assert_eq!(
+        pending["departments"][0],
+        json!({"name":"Review","department_id":null})
+    );
+    assert!(pending["workspace_id"].is_null());
+    let url = response["url"].as_str().unwrap();
+    let conversation = url
+        .strip_prefix(&format!(
+            "{}/assistant?c=",
+            f.state.config.frontend_url.trim_end_matches('/')
+        ))
+        .unwrap();
+    assert_ne!(conversation, f.chat.conversation_id);
+    let threads = db.collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME);
+    let find = || threads.find_one(doc! {"_id":conversation,"user_id":&f.owner});
+    let (thread, messages, has_card) =
+        assistant_nyxagent::history_with_cards(db, &f.owner, conversation, 10, None, true)
+            .await
+            .unwrap();
+    assert!(has_card);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(thread.title, "新工作室");
+    assert_eq!(thread.message_count, 1);
+    assert!(thread.pending_events.is_empty() && thread.active_turn.is_none());
+    let line = db
+        .collection::<Document>(assistant_message::COLLECTION_NAME)
+        .find_one(doc! {"conversation_id":conversation,"role":"event"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        line.get_str("text").unwrap(),
+        "Team planner prepared this team."
+    );
+    let list = signed(&f, person, "", Request::List(conversation.into()))
+        .await
+        .unwrap();
+    assert_eq!(list["proposals"][0]["proposal_id"], id);
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(card["confirm_team"], true);
+    assert_eq!(card["prepared_by"], "Team planner");
+    assert_eq!(card["daily_starts"], 39);
+    assert_eq!(card["plan"]["agents"][0]["id"], f.chat.agent_id);
+    assert_eq!(card["plan"]["goal"], "");
+    assert_eq!(
+        signed(&f, person, id, click(&card, true))
+            .await
+            .unwrap_err(),
+        Error::Invalid
+    );
+    assert!(records.lock().unwrap().writes.is_empty());
+    signed(&f, person, id, click(&card, false)).await.unwrap();
+    signed(&f, person, id, click(&card, false)).await.unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let state = plans::get(&f.state, &auth, id).await.unwrap();
+            if state["status"] != "creating" {
+                break state;
+            }
+            guild::publish_one(&f.state).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done["status"], "created", "{}", done["reason"]);
+    assert_eq!(done["workspace_id"], WS);
+    assert!(
+        done["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["agent_id"].as_str().unwrap().starts_with("agt_"))
+    );
+    assert_eq!(
+        done["departments"][1],
+        json!({"name":"Writing","department_id":"dep_00000000000000000000000002"})
+    );
+    for private in [&keys[0], &keys[1], &f.chat.agent_id, &f.owner] {
+        assert!(!done.to_string().contains(private));
+    }
+    assert!(find().await.unwrap().unwrap().pending_events.is_empty());
+    db.collection::<Document>(COLLECTION_NAME)
+        .delete_many(doc! {"proposal_id":id})
+        .await
+        .unwrap();
+    assert_eq!(plans::get(&f.state, &auth, id).await.unwrap(), done);
+    let again = send(&f, &auth, "same", &request).await.unwrap();
+    assert_eq!(again["id"], id);
+    assert_eq!(again["status"], "created");
+    let remote = records.lock().unwrap();
+    assert_eq!(remote.agents.len(), 3);
+    assert_eq!(remote.departments[0]["instructions"], text);
+    assert_eq!(remote.departments[0]["description"], "Check changes");
+    assert_eq!(remote.goals.len(), 0);
+    assert_eq!(
+        remote
+            .writes
+            .iter()
+            .filter(|path| path.as_str() == "/v1/workspaces")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn workspace_plan_limits_replay_expiry_and_person_client_isolation() {
+    let (f, _) = fixture().await;
+    let auth = app(&f).await;
+    let another = app(&f).await;
+    let other = Uuid::new_v4().to_string();
+    let mut stranger = auth.clone();
+    stranger.user_id = other.parse().unwrap();
+    f.state
+        .db
+        .collection::<user::User>(user::COLLECTION_NAME)
+        .insert_one(test_user(&other, UserType::Person))
+        .await
+        .unwrap();
+    for key in [
+        flags::ASSISTANT_GUILD_FLAG_KEY,
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+    ] {
+        flags::set_platform_override(
+            &f.state.db,
+            key,
+            &flags::FlagTarget::User(other.clone()),
+            true,
+            &f.owner,
+        )
+        .await
+        .unwrap();
+    }
+    let request = body();
+    let first = send(&f, &auth, "1", &request).await.unwrap();
+    let id = first["id"].as_str().unwrap();
+    for caller in [&another, &stranger] {
+        assert_eq!(plans::get(&f.state, caller, id).await, Err(Error::Missing));
+    }
+    for method in [
+        AuthMethod::ApiKey,
+        AuthMethod::ServiceAccount,
+        AuthMethod::Relay,
+        AuthMethod::Delegated,
+        AuthMethod::Session,
+    ] {
+        let mut invalid = auth.clone();
+        invalid.auth_method = method;
+        assert_eq!(send(&f, &invalid, "1", &request).await, Err(Error::Refused));
+    }
+    let mut invalid = auth.clone();
+    invalid.scope = "openid".into();
+    assert_eq!(
+        plans::get(&f.state, &invalid, id).await,
+        Err(Error::Refused)
+    );
+    for i in 2..=5 {
+        send(&f, &auth, &i.to_string(), &request).await.unwrap();
+    }
+    assert_eq!(send(&f, &auth, "6", &request).await, Err(Error::Busy));
+    let rows = f.state.db.collection::<Document>(COLLECTION_NAME);
+    let filter = doc! {"proposal_id":format!("receipt-{id}")};
+    let mut receipt = f
+        .state
+        .db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .find_one(filter.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let public = store::open_intent(&f.state, &receipt).await.unwrap();
+    receipt.draft_expires_at = Some(later(-5).to_chrono());
+    store::bind_intent(&mut receipt, &public);
+    rows.update_one(
+        filter,
+        doc! {"$set":{"draft_expires_at":bson::DateTime::from_chrono(receipt.draft_expires_at.unwrap()),"digest":receipt.digest}},
+    )
+    .await
+    .unwrap();
+    rows.delete_one(doc! {"_id":id}).await.unwrap();
+    let again = send(&f, &auth, "1", &request).await.unwrap();
+    assert_eq!(again["id"], id);
+    assert_eq!(again["status"], "expired");
+    assert_eq!(
+        plans::get(&f.state, &auth, id).await.unwrap()["status"],
+        "expired"
+    );
+    send(&f, &auth, "6", &request).await.unwrap();
+    for i in 1..=4 {
+        send(&f, &another, &i.to_string(), &request).await.unwrap();
+    }
+    assert_eq!(send(&f, &another, "5", &request).await, Err(Error::Busy));
+    assert_eq!(send(&f, &auth, "1", &request).await.unwrap(), again);
+    super::super::super::tests::flag(&f, flags::ASSISTANT_GUILD_FLAG_KEY, false).await;
+    assert_eq!(send(&f, &auth, "1", &request).await, Err(Error::Missing));
+    assert_eq!(plans::get(&f.state, &auth, id).await, Err(Error::Missing));
+}
+
+#[tokio::test]
+async fn workspace_plan_mixed_team_needs_individual_review_and_edits_detach_the_app() {
+    let (f, person) = fixture().await;
+    let auth = app(&f).await;
+    let request = json!({"plan":plan(&f.chat.agent_id)});
+    let created = send(&f, &auth, "mixed", &request).await.unwrap();
+    let id = created["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(card["confirm_team"], false);
+    assert_eq!(
+        signed(&f, person, id, click(&card, false))
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    let mut edited = card["plan"].clone();
+    edited["name"] = json!("Private edit");
+    let next = signed(
+        &f,
+        person,
+        id,
+        Request::Edit(Edit {
+            version: 1,
+            digest: card["digest"].as_str().unwrap().into(),
+            plan: serde_json::from_value(edited).unwrap(),
+            daily_starts: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(next.get("confirm_team").is_none());
+    let info = plans::get(&f.state, &auth, id).await.unwrap();
+    assert_eq!(info["status"], "stopped");
+    assert!(info["reason"].is_string());
+    assert_eq!(info["can_retry"], false);
+    assert!(!info.to_string().contains("Private edit"));
+    assert_eq!(send(&f, &auth, "mixed", &request).await.unwrap()["id"], id);
+}
+
+#[tokio::test]
+async fn workspace_plan_stale_keys_and_stopped_or_failed_setups_never_restart_on_replay() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let auth = app(&f).await;
+    let mut request = body();
+    let key = fixtures::ordinary_key(&f).await;
+    request["plan"]["agents"][0] =
+        json!({"ref":"boss","job":"Coordinate","kind":"connected","id":key});
+    let first = send(&f, &auth, "stale", &request).await.unwrap();
+    let id = first["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let keys = f.state.db.collection::<Document>(api_key::COLLECTION_NAME);
+    keys.update_one(doc! {"_id":&key}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert_eq!(
+        signed(&f, person, id, click(&card, false)).await,
+        Err(Error::Changed)
+    );
+    assert_eq!(send(&f, &auth, "stale", &request).await.unwrap(), first);
+    assert_eq!(
+        send(&f, &auth, "new", &request).await,
+        Err(schema::issue("agents[0].id", "unknown_agent"))
+    );
+    keys.update_one(doc! {"_id":&key}, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+    keys.update_one(doc! {"_id":&key}, doc! {"$set":{"scopes":"read"}})
+        .await
+        .unwrap();
+    assert_eq!(
+        signed(&f, person, id, click(&card, false)).await,
+        Err(Error::Changed)
+    );
+    keys.update_one(doc! {"_id":&key}, doc! {"$set":{"scopes":"proxy"}})
+        .await
+        .unwrap();
+    records.lock().unwrap().refusal = Some("person_required");
+    signed(&f, person, id, click(&card, false)).await.unwrap();
+    let failure = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let result = plans::get(&f.state, &auth, id).await.unwrap();
+            if result["status"] != "creating" {
+                break result;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(failure["status"], "failed");
+    assert!(failure["reason"].is_string());
+    assert_eq!(failure["can_retry"], true);
+    assert_eq!(
+        send(&f, &auth, "stale", &request).await.unwrap()["status"],
+        "failed"
+    );
+    signed(&f, person, id, Request::Stop(decision(&card)))
+        .await
+        .unwrap();
+    let stopped = send(&f, &auth, "stale", &request).await.unwrap();
+    assert_eq!(stopped["status"], "stopped");
+    assert_eq!(stopped["can_retry"], false);
+    assert!(stopped["reason"].is_string());
+    assert_eq!(records.lock().unwrap().writes.len(), 1);
+}
+
+#[tokio::test]
+async fn workspace_plan_tool_and_app_share_text_limits_and_wait_for_all_readers() {
+    let (f, person) = fixture().await;
+    let auth = app(&f).await;
+    let mut input = body();
+    input["plan"]["agents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"new_specialist","name":"Lead","ref":"lead","job":"Review"}));
+    input["plan"]["departments"] = json!([{"name":"Design","lead":"lead","agents":[],"description":"a".repeat(2000),"instructions":"b".repeat(20000)}]);
+    let draft = Box::pin(propose(&f.state, &f.chat, "draft_workspace", &input))
+        .await
+        .unwrap();
+    let card = signed(&f, person, proposal_id(&draft), Request::Read(None))
+        .await
+        .unwrap();
+    assert_eq!(card["plan"]["agents"][0]["id"], f.chat.agent_id);
+    assert_eq!(card["plan"]["goal"], "");
+    assert_eq!(card["plan"]["departments"], input["plan"]["departments"]);
+    assert!(card.get("confirm_team").is_none());
+    for (field, max) in [("description", 2000), ("instructions", 20000)] {
+        let mut invalid = input.clone();
+        invalid["plan"]["departments"][0][field] = json!("x".repeat(max + 1));
+        assert_eq!(
+            send(&f, &auth, "long", &invalid).await,
+            Err(schema::issue(
+                format!("departments[0].{field}"),
+                "invalid_value"
+            ))
+        );
+    }
+    let replica = security_readiness_service::overlapping_test_replica(&f.state.db).await;
+    security_readiness_service::remove_test_replica_capability(&f.state.db, &replica, plans::READY)
+        .await;
+    assert_eq!(
+        send(&f, &auth, "blocked", &input).await,
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        Box::pin(propose(&f.state, &f.chat, "draft_workspace", &input)).await,
+        Err(Error::Unavailable)
+    );
+    Box::pin(propose(
+        &f.state,
+        &f.chat,
+        "draft_workspace",
+        &json!({"plan":plan(&f.chat.agent_id)}),
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn workspace_plan_unavailable_selection_before_first_read_recovers_in_the_same_chat() {
+    let (f, person) = fixture().await;
+    let auth = app(&f).await;
+    let mut request = body();
+    let key = fixtures::ordinary_key(&f).await;
+    request["plan"]["agents"][0] =
+        json!({"ref":"boss","job":"Coordinate","kind":"connected","id":key});
+    let keys = f.state.db.collection::<Document>(api_key::COLLECTION_NAME);
+    for change in [
+        doc! {"user_id":Uuid::new_v4().to_string()},
+        doc! {"user_id":&f.owner,"scopes":"read"},
+    ] {
+        keys.update_one(doc! {"_id":&key}, doc! {"$set":change})
+            .await
+            .unwrap();
+        assert_eq!(
+            send(&f, &auth, "prepare", &request).await,
+            Err(schema::issue("agents[0].id", "unknown_agent"))
+        );
+    }
+    keys.update_one(doc! {"_id":&key}, doc! {"$set":{"scopes":"proxy"}})
+        .await
+        .unwrap();
+    let first = send(&f, &auth, "prepare", &request).await.unwrap();
+    let id = first["id"].as_str().unwrap();
+    let conversation = first["url"].as_str().unwrap().split_once("?c=").unwrap().1;
+    keys.update_one(doc! {"_id":&key}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    let list = signed(&f, person, "", Request::List(conversation.into()))
+        .await
+        .unwrap();
+    assert_eq!(list["plan_unavailable"], true);
+    assert_eq!(list["proposals"], json!([]));
+    let failed = plans::get(&f.state, &auth, id).await.unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert!(failed["reason"].is_string());
+    assert_eq!(failed["can_retry"], true);
+    assert!(!failed.to_string().contains(&key));
+    keys.update_one(doc! {"_id":&key}, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        signed(&f, person, id, Request::Read(None)),
+        signed(&f, person, id, Request::Read(None))
+    );
+    assert_eq!(a.unwrap()["digest"], b.unwrap()["digest"]);
+    assert_eq!(send(&f, &auth, "prepare", &request).await.unwrap(), first);
+}

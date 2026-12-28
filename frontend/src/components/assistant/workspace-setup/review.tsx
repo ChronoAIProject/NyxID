@@ -80,6 +80,35 @@ function Grants({ access }: { access: ResolvedAgent["added"] }) {
   </>;
 }
 
+// On a prepared team the card itself is the review. Keep action and cost
+// disclosures visible. Long lists of existing grants can be opened in place.
+export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
+  return <div className="divide-y divide-line border-y border-line">
+    {card.agents.map(agent => <section className="space-y-2 py-3" key={agent.ref}>
+      <h3 className="type-body-strong text-foreground"><bdi>{agent.name}</bdi> · {kindName(agent.kind)}</h3>
+      <p className="type-body text-foreground">{agent.job}</p>
+      <p>{t("Workspace members will see this description. The model and skill names stay private.")}</p>
+      {agent.kind === "connected" ? <>
+        <p>{t("Agent key ID")} · <bdi>{agent.id}</bdi></p>
+        <p>{t("Starts when its runner is connected")} {t("Agents on this computer can also give work to this workspace.")}</p>
+      </> : <p>{t("NyxBot can use your account and give work to other agents.")}</p>}
+      <WorkspaceAssignment nyxbot={agent.kind === "nyxbot"} value={agent.access ?? "owner"} />
+      <p>{t("Who pays")} · {payerName(card, owner, agent.payer)}</p>
+      {agent.mode && <p>{t("Permission mode")} · {ACCESS_MODE_LABEL[agent.mode]}</p>}
+      {agent.mode === "autopilot" && <p className="text-ask">
+        {t("For incoming workspace work, this agent can use its permissions and spend credits without asking you first, even when another agent assigns the work. Protected connections can still require approval.")}
+      </p>}
+      {agent.model && <p>{t("Model")} · {agent.model}</p>}
+      <details open={agent.existing.all_services || agent.existing.all_nodes}>
+        <summary className="cursor-pointer type-secondary-emphasis text-foreground">{t("Existing access")}</summary>
+        <Grants access={agent.existing} />
+      </details>
+      {(agent.added.services.length > 0 || agent.added.skills.length > 0 || agent.added.machines.length > 0) &&
+        <div className="text-foreground"><h4 className="type-secondary-emphasis">{t("Requested access")}</h4><Grants access={agent.added} /></div>}
+    </section>)}
+  </div>;
+}
+
 export function Review({ owner, card, agent, submit, edit, pending, error }: {
   owner: string; card: Proposal; agent: ResolvedAgent; pending: boolean; error?: ReactNode;
   submit?: (change: Change) => void; edit: () => void;

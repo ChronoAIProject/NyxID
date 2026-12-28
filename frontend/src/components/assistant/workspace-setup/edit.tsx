@@ -118,8 +118,8 @@ function validReporting(plan: Plan) {
 }
 
 function validate(plan: Plan) {
-  if (!plan.name.trim() || !plan.goal.trim() || plan.agents.some(a => !a.job.trim()))
-    return t("Enter a name, goal and a job for each agent.");
+  if (!plan.name.trim() || plan.agents.some(a => !a.job.trim()))
+    return t("Enter a workspace name and a job for each agent.");
   if (plan.agents.some(a => a.kind === "connected" && !a.id && !a.name?.trim())) return t("Enter an agent name.");
   const handles = plan.agents.filter(a => !a.id && a.kind !== "connected").map(a => a.name?.toLowerCase() ?? "");
   if (handles.some(name => !ASSISTANT_AGENT_NAME.test(name)) || new Set(handles).size !== handles.length)
@@ -299,6 +299,15 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           <Label className="block">{t("Department name")}<Input className={field} value={d.name} maxLength={100}
             onChange={e => changeDepartment(i, { name: e.target.value })} /></Label>
           {hint("departments["+i+"].name")}
+          {(d.description !== undefined || d.instructions !== undefined) && <details>
+            <summary className="cursor-pointer type-secondary-emphasis">{t("Department details")}</summary>
+            <Label className="block">{t("Description")}<Textarea className={field} value={d.description ?? ""}
+              onChange={e => changeDepartment(i, { description: e.target.value })} /></Label>
+            {hint("departments["+i+"].description")}
+            <Label className="block">{t("Instructions")}<Textarea className={field} value={d.instructions ?? ""}
+              onChange={e => changeDepartment(i, { instructions: e.target.value })} /></Label>
+            {hint("departments["+i+"].instructions")}
+          </details>}
           <Label className="block">{t("Lead")}
             <NativeSelect className={field} value={d.lead} onChange={e => {
               const lead = e.target.value;

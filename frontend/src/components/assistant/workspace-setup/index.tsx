@@ -15,7 +15,7 @@ import { Changes, Diagram } from "./diagram";
 import { Editor } from "./edit";
 import { ComputerLinks, Progress } from "./progress";
 import { SetupCosts } from "../workspace-costs";
-import { Review } from "./review";
+import { Review, TeamAccess } from "./review";
 import { ComputerDecision } from "../workspace-computer";
 import { RoleDecision } from "../workspace-roles";
 import { LeaveDecision } from "../workspace-leave";
@@ -43,6 +43,10 @@ export default function WorkspaceProposals({ replyTurn, messageKey, available = 
   const current = rows.find(row => row.proposal_id === selected) ?? rows[0];
   return <>
     {list.error && <Problem error={list.error} retry={() => void list.refetch()} />}
+    {list.data?.plan_unavailable && <div role="alert" className="space-y-2 p-3 type-secondary text-ask">
+      <p>{t("A selection in the app’s plan is unavailable. Check access and reload, or ask the app for a new plan.")}</p>
+      <Button variant="quiet" onClick={() => void list.refetch()}>{t("Reload")}</Button>
+    </div>}
     {current && <div className="shrink-0 space-y-2 [overflow-wrap:anywhere]">
       {rows.length > 1 && <NativeSelect aria-label={t("Workspace proposals")} className="rounded-xl border-line bg-box"
         value={current.proposal_id} onChange={e => select(e.target.value)}>
@@ -144,6 +148,7 @@ function Card({ card, scope, view, refresh }: {
   const blocked = card.agents.filter(a => !a.ready);
   const next = card.agents.find(a => a.ready && !card.confirmed_agents.includes(a.ref));
   const editable = !older && !approved;
+  const team = editable && card.confirm_team;
   const canApprove = !card.refresh_required && !next && !blocked.length && card.can_approve && editable;
   const pending = change.isPending;
   function open(next: Panel) {
@@ -168,6 +173,10 @@ function Card({ card, scope, view, refresh }: {
     change.reset();
   }} />;
   const error = change.error && <Problem error={change.error} />;
+  const startGoal = plan.goal && <Label className="mb-4 flex items-start gap-2">
+    <input type="checkbox" className="mt-1 accent-violet-deep" checked={start} onChange={e => setStart(e.target.checked)} />
+    {t("Start the goal now")}
+  </Label>;
   return <article aria-label={t("Workspace proposal")} className="overflow-hidden rounded-[20px] border border-line bg-box shadow-box">
     <header className="px-3.5 py-3 sm:px-5 sm:py-4">
       <div className="flex flex-wrap items-center gap-2 type-secondary">
@@ -179,7 +188,9 @@ function Card({ card, scope, view, refresh }: {
         <h2 className="type-section-heading">{plan.name}</h2>
         <span className="type-secondary text-text-tertiary">{t("Key prefix")} · {plan.key_prefix}</span>
       </div>
-      <p className="type-body text-muted-foreground">{plan.goal}</p>
+      {card.prepared_by && <p className="type-secondary text-muted-foreground">{t("Prepared by")} · <bdi>{card.prepared_by}</bdi></p>}
+      {card.prepared_by && editable && <p className="type-secondary text-muted-foreground">{t("The app can see setup progress and the IDs of the workspace, agents and departments created here.")}</p>}
+      {plan.goal && <p className="type-body text-muted-foreground">{plan.goal}</p>}
       {version > 1 && <Changes card={card} scope={scope} view={() => view(version - 1)} />}
       {older && <div className="mt-2 flex flex-wrap items-center justify-between gap-2 type-secondary">
         {t("Older drafts are read-only.")}<Button variant="quiet" onClick={() => view()}>{t("Latest draft")}</Button>
@@ -190,12 +201,21 @@ function Card({ card, scope, view, refresh }: {
       <p className="flex items-center gap-2"><Users className="size-4 shrink-0" /><span>{t("People with access")} · {plan.organization_id
         ? card.audience.name : t("Only you")}</span></p>
       <p className="flex items-center gap-2"><Coins className="size-4 shrink-0" />{t("Who pays")} · {Array.from(new Set(card.agents.map(a => payerName(card, scope.owner, a.payer)))).join(" · ")}</p>
-      {card.daily_starts && <p>{t("Daily limit")} · {t("{{count}} starts in 24 hours", { count: card.daily_starts })}</p>}
+      {plan.departments.filter(d => d.instructions || d.description).map(d => <details key={d.name} className="space-y-2">
+        <summary className="cursor-pointer type-secondary-emphasis text-foreground">{t("Department details")} · <bdi>{d.name}</bdi></summary>
+        {d.description && <p dir="auto" className="whitespace-pre-wrap type-body">{d.description}</p>}
+        {d.instructions && <>
+          <h3 className="type-secondary-emphasis">{t("Instructions")}</h3>
+          <p dir="auto" className="max-h-72 overflow-y-auto whitespace-pre-wrap type-body">{d.instructions}</p>
+        </>}
+      </details>)}
+      {team && <TeamAccess card={card} owner={scope.owner} />}
+      {!team && card.daily_starts && <p>{t("Daily limit")} · {t("{{count}} starts in 24 hours", { count: card.daily_starts })}</p>}
       {card.needs_review && <div className="space-y-2 text-ask" role="alert">
         <p>{t("Review changes to access or settings for these agents.")} {card.agents.filter(a => card.changed_agents?.includes(a.ref)).map(a => a.name).join(", ")}</p>
         {editable && <Button variant="quiet" disabled={pending} onClick={() => submit({ plan })}>{t("Refresh review")}</Button>}
       </div>}
-      {card.agents.filter(a => a.kind === "connected" && a.ready).map(a => <p key={a.ref}>{a.name} · {t("Starts when its runner is connected")}</p>)}
+      {!team && card.agents.filter(a => a.kind === "connected" && a.ready).map(a => <p key={a.ref}>{a.name} · {t("Starts when its runner is connected")}</p>)}
       {blocked.map(a => <div className="flex flex-wrap items-center gap-3" key={a.ref}>
         <Blocked agent={a} />
         {editable && <Button variant="quiet" onClick={() => open({ type: "edit", ref: a.ref })}>{t("Replace agent")}</Button>}
@@ -207,7 +227,15 @@ function Card({ card, scope, view, refresh }: {
         <CheckCircle2 className="size-5 shrink-0 text-done" />
         {t("Approval recorded. Nothing has been created and no work has started.")}
       </p>}
-      {editable && !card.needs_review && !card.refresh_required && <div className="flex flex-wrap items-center justify-between gap-2">
+      {team && <>
+        <SetupCosts card={card} owner={scope.owner} checks={setChecks} />
+        <p className="type-body text-foreground">{t("{{name}} will coordinate the team and can read all work in this workspace.", { name: chief.name })}</p>
+        {startGoal}
+        <Button disabled={pending || (start && checks > 0)} onClick={() => submit({ confirm_team: true, confirm_coordinator: true, start_goal: start })}>
+          <ShieldCheck />{t("Create workspace")}
+        </Button>
+      </>}
+      {!team && editable && !card.needs_review && !card.refresh_required && <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="min-w-36 flex-1">{t("Nothing created yet.")} {version > 1 && t("Older drafts are read-only.")}</span>
         {canApprove ? <Button onClick={() => open({ type: "approve" })}>{t("Review approval")}<ArrowRight /></Button>
           : <Button disabled={!next} onClick={() => next && open({ type: "review", ref: next.ref })}>
@@ -227,16 +255,14 @@ function Card({ card, scope, view, refresh }: {
         {panel?.type === "edit" && editable &&
           <Editor card={card} scope={scope} initial={panel.ref} issue={change.error} save={(plan, daily_starts) => submit({ plan, daily_starts })} pending={pending} error={error} />}
         {agent && <Review key={agent.ref} agent={agent} owner={scope.owner} card={card} pending={pending} error={error}
-          submit={editable && !card.needs_review ? submit : undefined} edit={() => show({ type: "edit", ref: agent.ref })} />}
+          submit={editable && !team && !card.needs_review ? submit : undefined} edit={() => show({ type: "edit", ref: agent.ref })} />}
         {panel?.type === "approve" && canApprove && <>
           <SheetTitle>{t("Review approval")}</SheetTitle>
           <p className="mt-4 type-body">{plan.goal}</p>
           {card.create_ready ? <>
             <p className="my-4 type-body">{t("Create this workspace with the reviewed agents and access. The coordinator can read all work in it.")}</p>
             <SetupCosts card={card} owner={scope.owner} checks={setChecks} />
-            <Label className="mb-4 flex items-start gap-2"><input type="checkbox" className="mt-1 accent-violet-deep" checked={start} onChange={e => setStart(e.target.checked)} />
-              {t("Start the goal now")}
-            </Label>
+            {startGoal}
           </> : <p className="my-4 type-body">{t("This records your decision for draft {{version}} only. It will not create anything or start work.", { version })}</p>}
           <Label className="mb-5 flex items-start gap-2">
             <input type="checkbox" className="mt-1 accent-violet-deep" checked={coordinator} onChange={e => confirm(e.target.checked)} />

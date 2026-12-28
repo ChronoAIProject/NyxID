@@ -20,9 +20,9 @@ const agent = z.strictObject({
   skill_ids: z.array(id).default([]), machine_ids: z.array(id).default([]),
 });
 const plan = z.strictObject({
-  name: id, key_prefix: id, organization_id: id.nullish(), goal: id, coordinator: ref,
+  name: id, key_prefix: id, organization_id: id.nullish(), goal: z.string(), coordinator: ref,
   agents: z.array(agent).min(1).max(32),
-  departments: z.array(z.strictObject({ name: id, lead: ref, agents: z.array(ref) })).max(12),
+  departments: z.array(z.strictObject({ name: id, lead: ref, agents: z.array(ref), description: z.string().optional(), instructions: z.string().optional() })).max(12),
 });
 
 const resources = z.object({
@@ -89,8 +89,9 @@ const proposedAnswer = z.object({
   expires_at: z.string().datetime({ offset: true }), confirmed: z.boolean(),
 });
 export type ProposedAnswer = z.infer<typeof proposedAnswer>;
-export const proposalList = z.object({ answers: z.array(proposedAnswer).max(8).optional(), proposals: z.array(reference), sharing: sharing.optional(), cma_button: z.string().max(64).optional(), computer_button: z.string().max(64).optional(), role_button: z.string().max(64).optional(), action_button: z.string().max(64).optional(), settings_button: z.string().max(64).optional(), leave_button: z.string().max(64).optional() });
+export const proposalList = z.object({ plan_unavailable: z.boolean().optional(), answers: z.array(proposedAnswer).max(8).optional(), proposals: z.array(reference), sharing: sharing.optional(), cma_button: z.string().max(64).optional(), computer_button: z.string().max(64).optional(), role_button: z.string().max(64).optional(), action_button: z.string().max(64).optional(), settings_button: z.string().max(64).optional(), leave_button: z.string().max(64).optional() });
 export const proposal = reference.extend({
+  prepared_by: id.optional(), confirm_team: z.boolean().optional(),
   spend_limits: z.object({ goal: counter.nullish(), period: counter.nullish() }).optional(),
   can_choose_department: z.boolean().optional(), can_choose_access: z.boolean().optional(), needs_review: z.boolean().optional(), changed_agents: z.array(ref).optional(),
   refresh_required: z.boolean().optional(), create_ready: z.boolean().optional(), daily_starts: z.number().int().positive().optional(),
@@ -98,6 +99,8 @@ export const proposal = reference.extend({
   audience: named, payer: id, confirmed_agents: z.array(ref), can_approve: z.boolean(),
 }).refine(card => {
   const refs = new Set(card.agents.map(a => a.ref));
+  if (card.confirm_team && (!card.prepared_by || !card.create_ready || card.needs_review ||
+    !card.agents.every(a => a.ready && a.id && (a.kind === "nyxbot" || a.kind === "connected")))) return false;
   return card.version <= card.current_version && refs.size === card.agents.length &&
     refs.size === card.plan.agents.length && refs.has(card.plan.coordinator) &&
     card.plan.departments.every(d => refs.has(d.lead) && d.agents.every(r => refs.has(r))) &&

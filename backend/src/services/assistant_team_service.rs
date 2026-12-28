@@ -873,10 +873,39 @@ pub(crate) async fn create_thread_for_with_access(
     .await
 }
 
-struct GalleryThread<'a> {
-    id: &'a str,
-    launch: Option<GallerySkillLaunch>,
-    skillset: Option<crate::models::assistant_conversation::GallerySkillsetLaunch>,
+enum PreparedThread<'a> {
+    Plan(&'a str),
+    Skill(&'a str, GallerySkillLaunch),
+    Skillset(
+        &'a str,
+        crate::models::assistant_conversation::GallerySkillsetLaunch,
+    ),
+}
+
+/// An app can prepare a card, never a turn or a new default home.
+pub(crate) async fn create_plan_thread(
+    db: &Database,
+    keys: &EncryptionKeys,
+    agent: &AssistantAgent,
+    id: &str,
+    title: &str,
+    session: &mut ClientSession,
+) -> AppResult<()> {
+    Box::pin(create_thread_with_kind(
+        db,
+        keys,
+        &agent.user_id,
+        agent,
+        title,
+        false,
+        session,
+        None,
+        None,
+        None,
+        Some(PreparedThread::Plan(id)),
+    ))
+    .await?;
+    Ok(())
 }
 
 /// Create a private template thread and its single durable opening event.
@@ -900,11 +929,7 @@ pub(crate) async fn create_gallery_thread(
         None,
         None,
         None,
-        Some(GalleryThread {
-            id,
-            launch: Some(launch),
-            skillset: None,
-        }),
+        Some(PreparedThread::Skill(id, launch)),
     ))
     .await
 }
@@ -929,11 +954,7 @@ pub(crate) async fn create_gallery_skillset_thread(
         None,
         None,
         None,
-        Some(GalleryThread {
-            id,
-            launch: None,
-            skillset: Some(launch),
-        }),
+        Some(PreparedThread::Skillset(id, launch)),
     ))
     .await
 }
@@ -1019,18 +1040,24 @@ async fn create_thread_with_kind(
     snapshot: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
     learning_epoch: Option<i64>,
     collaboration: Option<crate::models::assistant_group_collaboration::ExecutionBinding>,
-    gallery: Option<GalleryThread<'_>>,
+    prepared: Option<PreparedThread<'_>>,
 ) -> AppResult<AssistantConversation> {
     super::erasure_admission::fence_in_session(db, actor, session).await?;
     let now = Utc::now();
+    let plan = matches!(prepared, Some(PreparedThread::Plan(_)));
+    let (prepared_id, gallery_skill, gallery_skillset) = match prepared {
+        Some(PreparedThread::Plan(id)) => (Some(id), None, None),
+        Some(PreparedThread::Skill(id, skill)) => (Some(id), Some(skill), None),
+        Some(PreparedThread::Skillset(id, set)) => (Some(id), None, Some(set)),
+        None => (None, None, None),
+    };
+    let launch = gallery_skill.is_some() || gallery_skillset.is_some();
     let mut row = AssistantConversation {
         policy_reason: None,
         policy_notice_turn: None,
         policy_notice_at: None,
-        gallery_skill: gallery.as_ref().and_then(|gallery| gallery.launch.clone()),
-        gallery_skillset: gallery
-            .as_ref()
-            .and_then(|gallery| gallery.skillset.clone()),
+        gallery_skill,
+        gallery_skillset,
         meta_grant: None,
         title_language: None,
         workspace_notice_language: None,
@@ -1056,13 +1083,17 @@ async fn create_thread_with_kind(
         machine_previews: false,
         platform_cleanup_pending: false,
         platform_cleanup_id: None,
-        id: gallery.as_ref().map_or_else(
+        id: prepared_id.map_or_else(
             || format!("nyxa-{}", Uuid::new_v4().simple()),
-            |gallery| gallery.id.to_owned(),
+            str::to_owned,
         ),
         user_id: actor.to_owned(),
-        title: super::assistant_title_service::provisional(title),
-        title_source: if automation_thread || gallery.is_some() {
+        title: if plan {
+            title.to_owned()
+        } else {
+            super::assistant_title_service::provisional(title)
+        },
+        title_source: if automation_thread || prepared_id.is_some() {
             crate::models::assistant_conversation::TitleSource::User
         } else {
             crate::models::assistant_conversation::TitleSource::Provisional
@@ -1073,7 +1104,7 @@ async fn create_thread_with_kind(
         nyxagent_instruction_binding: None,
         nyxagent_last_response_id: None,
         credential_api_key_id: String::new(),
-        message_count: 0,
+        message_count: i64::from(plan),
         active_turn: None,
         context_reset_at: None,
         context_reset_reason: None,
@@ -1095,9 +1126,8 @@ async fn create_thread_with_kind(
         agent_owner_id: (actor != agent.user_id).then(|| agent.user_id.clone()),
         learning_epoch,
         report_to: None,
-        pending_events: gallery
-            .as_ref()
-            .map(|_| {
+        pending_events: launch
+            .then(|| {
                 use super::assistant_skill_templates as templates;
                 event(templates::EVENT, templates::NOTICE.into(), None).bound_to(None)
             })
@@ -1149,7 +1179,7 @@ async fn create_thread_with_kind(
         .session(&mut *session)
         .await?;
     if row.collaboration.is_none()
-        && gallery.is_none()
+        && prepared_id.is_none()
         && !automation_thread
         && row.platform_thread.is_none()
         && actor == agent.user_id

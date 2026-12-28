@@ -1057,6 +1057,18 @@ Only an unbound draft offers a destination picker. The owner reviews the
 same sharing dialog as the board and explicitly saves it. Chat text cannot open
 this dialog or change sharing by itself.
 
+A connected app's proposal identifies the app and explains which setup
+results it can read. Show the selected key IDs and expand broad service or
+machine grants. Keep department text in folded details. If a selection
+becomes unavailable before review, offer a reload alongside any other cards. Render the registration name, jobs, descriptions and
+instructions literally. When the server offers `confirm_team` for a ready
+team of NyxBot and keyed connected agents, show access, costs, payer,
+assignment rules, coordinator visibility and the daily limit inline.
+**Create workspace** is the single decision for that team. Any specialist
+or linked agent requiring separate consent keeps the existing reviews.
+Hide **Start the goal now** when no goal was supplied. After creation,
+show **Open workspace** without a computer connection step for the app's agents.
+
 In chat, only an approved proposal with complete setup folds into a summary
 with its name, **Workspace created**, **Open workspace** and any applicable
 computer settings. **View setup** opens the full card in a dialog. Keep its

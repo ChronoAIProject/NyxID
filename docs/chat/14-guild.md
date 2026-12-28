@@ -705,7 +705,41 @@ session for the owner can confirm or approve. A record-only approval never start
 Creation requires the separate serving capability `assistant:workspace-create-v1`
 and a version prepared with it active. Use the same personal flag.
 
+A [connected app](../API.md#workspace-plans-from-a-connected-app) can prepare
+a team with the person's `proxy` access token. Require both Guild and the
+private setup features. An app token has no review, chat or creation
+authority. Check connected key IDs against the owner's live personal key
+inventory. Require a general personal key with `proxy` and no assistant
+operation restrictions. Register and bind it during setup even on first use.
+Runtime access still requires live introspection.
+Store the sealed request and a single event in a new private chat titled
+with the workspace name. No turn, wake, credit charge or home change
+accompanies the submission. Treat every supplied field as untrusted data.
+Only the signed-in owner's first card read resolves the private inventory
+and fixes the first review. If a selection is no longer available, report
+a retryable failure without exposing inventory details. Keep the pending
+request against the waiting limit until it recovers or expires. Check the
+review again when the owner clicks.
+
+Serialize submissions under the owner's erasure fence. The app and owner
+scope both lookup and replay. Enforce ten new plans per rolling hour per
+person and five waiting per person and app. Keep a separate receipt in
+`workspace_proposals` until account erasure so retries after card cleanup
+still return the same plan. Retain only source and time metadata, digests,
+sealed agent refs and department names, status and assigned workspace
+service IDs. Keep instructions, review details and credentials out of this
+receipt. The receipt grants no authority. A private edit ends the app's
+tracking before any replacement can run. A prefix-only recovery keeps the
+same reviewed team. The card reports progress without waking a model.
+
 The [proposal routes](../API.md#workspace-setup-proposals) use a closed plan.
+An omitted NyxBot ID selects the owner's NyxBot. Omit `goal` to set up a
+team without starting work. Never start an empty goal. A department can
+have a description of up to 2,000 characters and instructions of up to
+20,000 characters. Preserve them in the review, creation request and
+readback. The 64 KiB whole-plan bound still applies. Require fleet support
+for `assistant:workspace-plans-v1` before writing these versions or accepting
+app plans.
 NyxBot keeps `goal` in the owner's words and language, with at most light
 editing. It never invents dates, budgets or rules. Timelines and first tasks
 the owner supplies go in the coordinator agent's `job` on the card. Starting
@@ -795,7 +829,12 @@ do not invalidate a decision. A draft without per-resource fingerprints
 requires a fresh review. Stale and approved versions remain readable.
 Only a current review can be confirmed or approved.
 Require each ready agent's access confirmation and
-explicit coordinator confirmation. Approval closes editing. No message or
+explicit coordinator confirmation. For a submitted app plan with only
+the owner's NyxBot and keyed connected agents, a single signed-in
+**Create workspace** decision can confirm all ready agents and the
+coordinator at the displayed version and digest. Commit all confirmations
+and the job together. Mixed teams keep individual confirmations.
+Approval closes editing. No message or
 model tool can decide or apply. The decision, erasure fence and metadata-only
 audit commit together. Drafts expire seven days after the first draft.
 Create binds the reviewed version, explicit start choice and daily starts
@@ -850,7 +889,7 @@ stable. After a definitive refusal of a keyed write, the next attempt uses a
 new key. Read failures never rotate a write key. For uncertain outcomes and
 the [repeat exceptions](#planning-and-invitations), keep the same request
 identity and payload for up to seven days. After that require positive readback for
-an uncertain write and stop if the outcome cannot be proved. Queue a result
+an uncertain write and stop if the outcome cannot be proved. For chat-tool drafts, queue a result
 in the originating private chat when setup needs attention. A resumed job
 reports its result separately, even with the earlier notice still pending. An administrator stop leaves the approved job
 for lease recovery with the same receipts, session checks and retry window.

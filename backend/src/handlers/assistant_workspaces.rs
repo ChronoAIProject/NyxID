@@ -33,6 +33,44 @@ pub struct Version {
     version: Option<i64>,
 }
 
+pub async fn post_plan(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: axum::http::HeaderMap,
+    payload: Result<Json<Box<serde_json::value::RawValue>>, JsonRejection>,
+) -> Response {
+    let values = headers.get_all("idempotency-key");
+    let mut keys = values.iter();
+    let key = keys
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .filter(|_| keys.next().is_none());
+    let body = payload.as_ref().ok().map(|Json(raw)| raw.as_ref());
+    let problem = |path: &str, reason: &str| {
+        private(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(setup::plans::diagnostic(path, reason)),
+            )
+                .into_response(),
+        )
+    };
+    match Box::pin(setup::plans::post(&state, &auth, key, body)).await {
+        Ok(value) => private((StatusCode::CREATED, Json(value)).into_response()),
+        Err(Error::Plan { path, reason }) => problem(&path, reason),
+        Err(Error::Invalid) => problem("plan", "invalid_value"),
+        Err(e) => reply(Err(e)),
+    }
+}
+
+pub async fn get_plan(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    reply(Box::pin(setup::plans::get(&state, &auth, &id)).await)
+}
+
 async fn proposal(
     state: AppState,
     auth: AuthUser,

@@ -335,6 +335,8 @@ function describeWorkspaceNotice(detail: string, t: typeof translateUi): EventNo
  */
 export function describeEventNotice(text: string, t = translateUi): EventNotice {
   const notice = text.trim();
+  const prepared = /^(.{1,100}) prepared this team\.$/u.exec(notice);
+  if (prepared) return { kind: "notice", tone: "neutral", summary: t("{{app}} prepared this team.", { app: prepared[1] }) };
   const expired = /^(This code expired, so open the question in Workspaces|This code is no longer available, so open Workspaces) at https?:\/\/[^\s/?#]+(\/\S+)$/.exec(notice);
   if (expired?.[2] && workspaceQuestionPath.test(expired[2])) {
     return {

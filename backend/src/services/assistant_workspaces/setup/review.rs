@@ -100,6 +100,11 @@ pub(super) fn changed(before: &Value, after: &Value, i: usize) -> bool {
     }
     let old = &before["revisions"][i];
     let new = &after["revisions"][i];
+    // A live key can lose agent scope without changing its service list.
+    // Reviews from before this projection have no such fact to compare.
+    if old["agent_key"] == true && new["agent_key"] != true {
+        return true;
+    }
     for key in [
         "share",
         "cma_deployment",

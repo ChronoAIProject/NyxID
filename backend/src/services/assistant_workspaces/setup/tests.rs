@@ -731,7 +731,7 @@ async fn workspace_setup_personal_key_ready_cma_and_missing_keys_block() {
         .unwrap();
     assert!(error);
     assert_eq!(reply["path"], "agents[1].name");
-    assert!(reply["fix"].as_str().unwrap().contains("Heca"));
+    assert!(reply["fix"].as_str().unwrap().contains("a connected app"));
     // Older unbound records must never acquire a new kind of consent.
     let legacy: Plan = serde_json::from_value(p).unwrap();
     legacy.validate(true).unwrap();

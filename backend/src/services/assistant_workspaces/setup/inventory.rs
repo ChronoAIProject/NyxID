@@ -116,6 +116,8 @@ pub(in crate::services::assistant_workspaces) struct PersonalKey {
     #[serde(rename = "_id")]
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    scopes: String,
     #[serde(default = "allow_all")]
     allow_all_nodes: bool,
     #[serde(default = "allow_all")]
@@ -132,6 +134,17 @@ pub(in crate::services::assistant_workspaces) struct PersonalKey {
     assistant_operation_scopes: crate::models::agent_operation_scope::OperationScopes,
 }
 
+impl PersonalKey {
+    // Local requirements for an agent key. Runtime audience and service
+    // access are still enforced by introspection when the agent connects.
+    pub(super) fn agent_key(&self) -> bool {
+        self.scopes
+            .split_whitespace()
+            .any(|s| s == crate::mw::auth::PROXY_SCOPE)
+            && self.assistant_operation_scopes.is_empty()
+    }
+}
+
 fn allow_all() -> bool {
     true
 }
@@ -145,7 +158,7 @@ pub(in crate::services::assistant_workspaces) async fn connected(
             "assistant_group_id":null,"assistant_agent_owner_id":null,"permission_policy_id":null,
             "$nor":[{"platform":crate::services::assistant_agent_credential_service::ASSISTANT_PLATFORM,"allow_auto_connected_services":true}],
             "$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::now()}}]})
-        .projection(doc!{"name":1,"allow_all_nodes":1,"allow_all_services":1,"allow_auto_connected_services":1,
+        .projection(doc!{"name":1,"scopes":1,"allow_all_nodes":1,"allow_all_services":1,"allow_auto_connected_services":1,
             "allowed_node_ids":1,"allowed_service_ids":1,"allowed_platform_service_ids":1,"assistant_operation_scopes":1})
         .await?.try_collect().await?;
     let reserved: Vec<_> = db
@@ -635,7 +648,7 @@ async fn resolve_agent(
         );
         return Ok((
             row,
-            json!({"scopes":scope_digests(&key.assistant_operation_scopes)}),
+            json!({"scopes":scope_digests(&key.assistant_operation_scopes),"agent_key":key.agent_key()}),
         ));
     }
     let new = a.kind == Kind::NewSpecialist;

@@ -446,9 +446,10 @@ fn department_input(w: &Work<'_>, s: &Step) -> Result<CreateDepartment> {
                 .collect::<Result<_>>()?,
         ),
         routing: Some(Routing::Leader),
-        description: None,
+        description: Some(d.description.clone()),
     };
     let mut input = fields.create()?;
+    input.instructions = d.instructions.clone();
     input.extensions = id(&json!({(MARKER):s.key}))?;
     Ok(input)
 }
@@ -462,6 +463,8 @@ fn department_id(v: &Value, input: &CreateDepartment, s: &Step) -> Result<Depart
             && v["state"] == "active"
             && v["leader"] == json!(input.leader)
             && v["name"] == input.name
+            && v["description"].as_str().unwrap_or_default() == input.description
+            && v["instructions"].as_str().unwrap_or_default() == input.instructions
             && v["routing"] == json!(input.routing)
             && actual.len() == members.len()
             && members.iter().all(|m| actual.contains(m)),

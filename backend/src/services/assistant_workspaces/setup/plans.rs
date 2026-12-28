@@ -1,0 +1,365 @@
+//! A connected app can submit a sealed draft. Only the private card can
+//! resolve a person's inventory or authorize an effect.
+use super::{schema::Kind, *};
+use crate::{
+    models::{
+        assistant_agent::AssistantAgent,
+        assistant_message, oauth_client,
+        workspace_proposal::{COLLECTION_NAME, Creation, Proposal},
+    },
+    mw::auth::{AuthMethod, AuthUser, PROXY_SCOPE},
+    services::{
+        assistant_continuation::canonical_digest, assistant_team_service as team,
+        assistant_team_tools::matches_spec, erasure_admission, transaction_service,
+    },
+};
+use mongodb::ClientSession;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+mod receipt;
+pub(super) use receipt::{decided, finished};
+
+pub(crate) const READY: &str = "assistant:workspace-plans-v1";
+
+struct Caller {
+    owner: String,
+    client: String,
+    name: String,
+}
+
+// AuthUser has already checked the token, registration and live consent.
+// Do not promote app credentials to a workspace Person.
+async fn caller(state: &AppState, auth: &AuthUser) -> Result<Caller> {
+    if !matches!(auth.auth_method, AuthMethod::AccessToken)
+        || auth.acting_client_id.is_some()
+        || auth.api_key_id.is_some()
+        || !auth.has_scope(PROXY_SCOPE)
+    {
+        return Err(Error::Refused);
+    }
+    let owner = auth.user_id.to_string();
+    let db = &state.db;
+    let features = flags::personal_feature_snapshot(db, &owner).await?.enabled;
+    if state.workspaces.is_none()
+        || !features_enabled(&features)
+        || !features
+            .iter()
+            .any(|f| f == flags::ASSISTANT_GUILD_FLAG_KEY)
+    {
+        return Err(Error::Missing);
+    }
+    if !db
+        .collection::<user::User>(user::COLLECTION_NAME)
+        .find_one(doc! {"_id":&owner,"is_active":true,"platform_personal_deleting":{"$ne":true}})
+        .await?
+        .is_some_and(|u| u.user_type.is_person())
+    {
+        return Err(Error::Refused);
+    }
+    let name = if let Some(id) = &auth.oauth_client_id {
+        let client = db
+            .collection::<Document>(oauth_client::COLLECTION_NAME)
+            .find_one(doc! {"_id":id,"is_active":true})
+            .projection(doc! {"client_name":1})
+            .await?
+            .ok_or(Error::Refused)?;
+        client
+            .get_str("client_name")
+            .ok()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.chars().count() <= 100
+                    && guild_client::contract::common::name_problem(s).is_none()
+                    && !team::looks_secret(s)
+            })
+            .unwrap_or("A connected app")
+            .to_owned()
+    } else {
+        "NyxID".to_owned()
+    };
+    Ok(Caller {
+        owner,
+        name,
+        client: canonical_digest(&json!(auth.oauth_client_id)),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submission {
+    plan: Plan,
+    daily_starts: Option<u32>,
+}
+
+fn parse(raw: &RawValue, value: &Value) -> Result<Submission> {
+    let spec = tool_schema("draft_workspace");
+    let invalid = || {
+        let (path, reason) = schema::shape_error(value, &spec);
+        schema::issue(path, reason)
+    };
+    let submission: Submission = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+    if !matches_spec(value, &spec) {
+        return Err(invalid());
+    }
+    Ok(submission)
+}
+
+pub(crate) fn diagnostic(path: &str, reason: &str) -> Value {
+    let mut problem = schema::diagnostic("draft_workspace", path, reason);
+    problem.as_object_mut().unwrap().remove("error");
+    if reason == "unknown_agent" {
+        problem["fix"] = json!(
+            "Use the ID of a connected agent key owned by this person, or omit id for their NyxBot."
+        );
+    }
+    if path == "idempotency_key" {
+        problem["fix"] = json!("Send one Idempotency-Key header with a nonempty visible value.");
+    }
+    json!({"error":"invalid","problems":[problem]})
+}
+
+pub(crate) async fn get(state: &AppState, auth: &AuthUser, id: &str) -> Result<Value> {
+    let app = caller(state, auth).await?;
+    let filter =
+        doc! {"user_id":&app.owner,"plan_client":&app.client,"proposal_id":format!("receipt-{id}")};
+    let row = state
+        .db
+        .collection::<Document>(COLLECTION_NAME)
+        .find_one(filter)
+        .await?
+        .ok_or(Error::Missing)?;
+    receipt::response(state, row, None).await
+}
+
+pub(crate) async fn post(
+    state: &AppState,
+    auth: &AuthUser,
+    key: Option<&str>,
+    raw: Option<&RawValue>,
+) -> Result<Value> {
+    let app = caller(state, auth).await?;
+    let key = key
+        .filter(|s| !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(|| schema::issue("idempotency_key", "missing_or_invalid"))?;
+    let lookup = doc! {"user_id":&app.owner,"plan_client":&app.client,"plan_key":canonical_digest(&json!(key))};
+    let db = &state.db;
+    // A replay survives revocation of a key, expiration of the review, and
+    // changes in inventory. It never opens another chat or retries a job.
+    let existing = db
+        .collection::<Document>(COLLECTION_NAME)
+        .find_one(lookup.clone())
+        .await?;
+    let Some(raw) = raw else {
+        return Err(if existing.is_some() {
+            Error::Conflict
+        } else {
+            schema::issue("plan", "invalid_value")
+        });
+    };
+    let value: Value = serde_json::from_str(raw.get()).map_err(|_| Error::Invalid)?;
+    let body = canonical_digest(&value);
+    if let Some(row) = existing {
+        if serde_json::from_str::<Submission>(raw.get()).is_err() {
+            return Err(Error::Conflict);
+        }
+        return receipt::response(state, row, Some(&body)).await;
+    }
+    let Submission {
+        mut plan,
+        daily_starts,
+    } = parse(raw, &value)?;
+    security_readiness_service::require_serving(db, READY).await?;
+    security_readiness_service::require_serving(db, CREATE_READY).await?;
+    let bot = team::ensure_nyxbot(db, &app.owner).await?;
+    plan.default_nyxbot(&bot.id);
+    let keys = inventory::connected(db, &app.owner).await?;
+    for (i, a) in plan.agents.iter().enumerate() {
+        match a.kind {
+            Kind::Nyxbot if a.id.as_deref() != Some(bot.id.as_str()) => {
+                return Err(schema::issue(format!("agents[{i}].id"), "unknown_agent"));
+            }
+            Kind::Connected
+                if !a
+                    .id
+                    .as_ref()
+                    .and_then(|id| keys.get(id))
+                    .is_some_and(inventory::PersonalKey::agent_key) =>
+            {
+                return Err(schema::issue(format!("agents[{i}].id"), "unknown_agent"));
+            }
+            Kind::Connected
+                if a.access == Some(crate::models::guild_share::Assignment::Department) =>
+            {
+                return Err(schema::issue(
+                    format!("agents[{i}].access"),
+                    "computer_access",
+                ));
+            }
+            _ => {}
+        }
+    }
+    plan.validate(false)?;
+    if team::looks_secret(&json!(plan).to_string()) {
+        return Err(schema::issue("plan", "invalid_value"));
+    }
+    let conversation = format!("nyxa-{}", Uuid::new_v4().simple());
+    let mut draft = store::initial_for(&app.owner, &conversation, &Uuid::new_v4().to_string())?;
+    draft.proposal_id = format!("incoming-{}", draft.id);
+    draft.phase = "proposal".into();
+    draft.generation = 1;
+    draft.app_plan = Some(Uuid::new_v4().to_string());
+    let payload = json!({"plan":plan,"prepared_by":app.name,"daily_starts":daily_starts,"receipt":draft.app_plan});
+    store::bind_intent(&mut draft, &payload);
+    store::seal(state, &mut draft, &payload).await?;
+    let receipt = receipt::new(state, &draft, &plan, &lookup, &body).await?;
+    let input = (
+        state, &lookup, &receipt, &draft, &bot, &plan.name, &app.name,
+    );
+    let row = transaction_service::run_db_only(
+        db,
+        &input,
+        |tx, &(state, lookup, receipt, draft, bot, title, name)| {
+            Box::pin(async move {
+                let db = &state.db;
+                let owner = &draft.user_id;
+                // The owner fence serializes both limits and replay across replicas.
+                erasure_admission::fence_in_session(db, owner, tx).await?;
+                let rows = db.collection::<Document>(COLLECTION_NAME);
+                if let Some(saved) = rows.find_one(lookup.clone()).session(&mut *tx).await? {
+                    return Ok(Some(saved));
+                }
+                if !receipt::room(db, tx, lookup).await? {
+                    return Ok(None);
+                }
+                Box::pin(chat(state, tx, draft, bot, title, name)).await?;
+                rows.insert_one(receipt).session(&mut *tx).await?;
+                db.collection::<Proposal>(COLLECTION_NAME)
+                    .insert_one(draft)
+                    .session(&mut *tx)
+                    .await?;
+                store::audit_plan(tx, db, None, draft, "workspace_plan_received").await?;
+                Ok(Some(receipt.clone()))
+            })
+        },
+    )
+    .await?
+    .ok_or(Error::Busy)?;
+    receipt::response(state, row, Some(&body)).await
+}
+
+async fn chat(
+    state: &AppState,
+    tx: &mut ClientSession,
+    draft: &Proposal,
+    bot: &AssistantAgent,
+    title: &str,
+    name: &str,
+) -> AppResult<()> {
+    Box::pin(team::create_plan_thread(
+        &state.db,
+        &state.encryption_keys,
+        bot,
+        &draft.conversation_id,
+        title,
+        tx,
+    ))
+    .await?;
+    let event = doc! {
+        "_id":Uuid::new_v4().to_string(),"user_id":&draft.user_id,"conversation_id":&draft.conversation_id,
+        "turn_id":&draft.turn_id,"seq":1_i64,"role":"event","status":"completed","origin":"event",
+        "text":format!("{name} prepared this team."),"created_at":bson::DateTime::now(),
+        "activities":[],"attachments":[],"activity_total":0_i64
+    };
+    state
+        .db
+        .collection::<Document>(assistant_message::COLLECTION_NAME)
+        .insert_one(event)
+        .session(tx)
+        .await?;
+    Ok(())
+}
+
+// No app request (including GET) can reach inventory resolution. Only a
+// signed-in read converts the sealed intent into an immutable review.
+pub(super) async fn review(state: &AppState, person: Person, mut filter: Document) -> Result<()> {
+    let actor = Actor::Human(person);
+    filter.extend(
+        doc! {"user_id":actor.owner(),"phase":"proposal","app_plan":{"$exists":true},
+        "expires_at":{"$gt":bson::DateTime::now()},"generation":1_i64},
+    );
+    let Some(mut draft) = state
+        .db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .find_one(filter)
+        .await?
+    else {
+        return Ok(());
+    };
+    let request = store::open_intent(state, &draft).await?;
+    if request["receipt"] != json!(draft.app_plan) {
+        return Err(Error::Changed);
+    }
+    let plan: Plan =
+        serde_json::from_value(request["plan"].clone()).map_err(|_| Error::Unavailable)?;
+    let selected = Box::pin(inventory::resolve(state, actor, &plan))
+        .await
+        .and_then(|live| {
+            for (i, agent) in plan.agents.iter().enumerate() {
+                if agent.kind == Kind::Connected && live["revisions"][i]["agent_key"] != true {
+                    return Err(schema::issue(format!("agents[{i}].id"), "unknown_agent"));
+                }
+            }
+            Ok(live)
+        });
+    let resolved = match selected {
+        Ok(resolved) => resolved,
+        Err(e @ (Error::Invalid | Error::Plan { .. } | Error::Missing | Error::Conflict)) => {
+            // A selection may have disappeared between submission and opening.
+            // Record no inventory detail. A successful review replaces this
+            // pending row, even if another tab was already resolving it.
+            let marked = state
+                .db
+                .collection::<Document>(COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&draft.id,"user_id":&draft.user_id,
+                    "phase":"proposal","app_plan":&draft.app_plan,"digest":&draft.digest},
+                    doc! {"$set":{"review_unavailable":true}},
+                )
+                .await?;
+            if marked.matched_count == 0 {
+                return store::current(&state.db, &draft.user_id, &draft.id)
+                    .await
+                    .map(|_| ());
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    let daily =
+        serde_json::from_value(request["daily_starts"].clone()).map_err(|_| Error::Unavailable)?;
+    let mut payload = revision(&plan, resolved, None, actor, true, daily)?;
+    payload["prepared_by"] = request["prepared_by"].clone();
+    payload["receipt"] = request["receipt"].clone();
+    draft.proposal_id = draft.id.clone();
+    draft.phase = "head".into();
+    draft.generation = 0;
+    draft.sealed = None;
+    if let Err(error) = store::save(state, actor, &draft, Write::Revision(&payload)).await {
+        // Another tab may have created the review first.
+        store::current(&state.db, &draft.user_id, &draft.id)
+            .await
+            .map_err(|_| error)?;
+    }
+    Ok(())
+}
+
+pub(super) fn one_click(head: &Proposal, plan: &Plan, agents: &[Value]) -> bool {
+    head.app_plan.is_some()
+        && plan.agents.len() == agents.len()
+        && plan
+            .agents
+            .iter()
+            .all(|a| matches!(a.kind, Kind::Nyxbot | Kind::Connected) && a.id.is_some())
+        && agents.iter().all(|a| a["ready"] == true)
+}

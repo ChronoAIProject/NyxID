@@ -10587,6 +10587,69 @@ conversation cursors for ordinary history discovery and uses a guest ID with
 `nyxid nyxbot history <id>` to read the guest transcript. A server without
 guest discovery continues to serve ordinary conversations.
 
+## Workspace plans from a connected app
+
+A connected app uses a person's registered OAuth bearer access token with
+the `proxy` scope. A first-party bearer access token with that scope also
+works. The API rejects agent keys, service accounts, relay tokens, delegated
+tokens and cookie-only requests. Responses are private and uncached.
+If Workspaces, Guild or [setup](chat/14-guild.md#workspace-setup-in-chat)
+is unavailable for this person, both routes return 404. An app can only read plans it submitted for this person.
+
+`POST /api/v1/workspace-plans` requires one `Idempotency-Key` header with
+1–256 visible ASCII characters. Send the [setup plan](#workspace-setup-proposals)
+as JSON. This example leaves work unstarted.
+
+```json
+{
+  "plan": {
+    "name": "Studio",
+    "key_prefix": "ST",
+    "coordinator": "chief",
+    "agents": [
+      {"ref": "chief", "kind": "nyxbot", "job": "Coordinate the team"},
+      {"ref": "review", "kind": "connected", "id": "00000000-0000-4000-8000-000000000001", "job": "Review changes"}
+    ],
+    "departments": [
+      {"name": "Review", "lead": "review", "agents": [], "description": "Quality checks", "instructions": "Check the evidence for each change."}
+    ]
+  },
+  "daily_starts": 200
+}
+```
+
+Replace the example ID with the person's existing NyxID agent key ID.
+Every `connected` entry here requires an active personal agent key ID
+with `proxy` scope. Never send a key value. The workspace service need
+not have seen the key. `daily_starts` is optional
+and accepts 1–100000. The default is 200. The server returns 201 with
+`id`, `url`, `status` (initially `waiting`) and `expires_at`, the original
+seven-day decision deadline. The URL opens a new private NyxBot chat on
+the configured frontend at `/assistant?c=<conversation_id>`.
+
+Retry with the same key and JSON body to retrieve the same plan and
+current status, including after creation, a stop or expiry. A different
+body under that key returns 409 `conflict`. Each person can submit ten
+plans per rolling hour and have five waiting per app. Excess submissions
+return 429. Invalid requests return 400 with `problems`, an array of
+`{path, reason, fix, expected}` diagnostics. An unavailable or foreign
+connected key gives `unknown_agent`. Problems never echo the rejected value.
+
+`GET /api/v1/workspace-plans/{id}` returns the same identifying fields,
+`workspace_id`, `agents` with one `{ref, agent_id}` per submitted agent,
+`departments` with one `{name, department_id}` per submitted department,
+and `problems`. Workspace service IDs are null until assigned. An unknown
+plan or a different person or client returns 404.
+
+| Status | Meaning |
+|---|---|
+| `waiting` | The owner can review the plan. |
+| `creating` | The owner authorized setup. Some steps may still be pending. |
+| `created` | All requested steps completed. |
+| `failed` | A selection was unavailable at review or setup paused. Read `reason` and `can_retry`. Only the owner can continue. |
+| `stopped` | The owner stopped setup or edited the submitted plan. The response includes `reason` and `can_retry: false`. Private edits and their results stay private. |
+| `expired` | The decision deadline passed without creation. |
+
 ## Workspace setup proposals
 
 All routes under `/api/v1/assistant/nyxagent/workspaces/proposals` require
@@ -10601,7 +10664,7 @@ Responses are private and uncached.
 | POST `/{id}/edit` | Supply version, digest, complete plan and optional daily_starts (1–100000, initially 200). Returns the revised card. |
 | POST `/{id}/confirm` | Supply version, digest and agent_ref. For an organization specialist also supply the reviewed organization.version as publication_version. Echo the reviewed agent’s `access` when set. An omitted choice can only confirm `owner`. |
 | POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
-| POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. |
+| POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. When the card offers `confirm_team`, sending `confirm_team: true` confirms the displayed team in this same request. An empty goal requires `start_goal: false`. |
 | POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. Only a paused workspace step with `prefix_taken` requires and accepts a different `key_prefix`. It returns the next approved version with only this change. |
 | POST `/{id}/stop` | Supply version and digest. The same owner permanently stops a running or paused setup. Returns the stopped card. |
 | GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
@@ -10627,10 +10690,10 @@ that exact description. A version with no such choice keeps the fixed
 description. Connected rows can omit id when waiting for a key request. A live selected key has a runner note.
 
 The plan is at most 64 KiB and contains name, key_prefix, optional
-organization_id, goal, coordinator, agents and departments. An agent has
-a unique local `ref`, a one-line job and a kind. Use `id` for `nyxbot`,
-`specialist` or `connected` (parent key) and `name` for `new_specialist`
-or `cma`. Optional additions are services (id and optional endpoint_ids),
+organization_id, optional goal, coordinator, agents and departments. An agent has
+a unique local `ref`, a one-line job and a kind. Omitting `id` on `nyxbot`
+selects the person’s own NyxBot. Use `id` for
+`specialist`, `cma` or `connected` (parent key) and `name` for `new_specialist`. Optional additions are services (id and optional endpoint_ids),
 skill_ids, machine_ids, model and mode. Omitted endpoint_ids grants all
 operations. For a restricted addition use up to 256 distinct operation IDs
 from that service in the inventory, including mounted OpenAPI IDs.
@@ -10642,11 +10705,15 @@ tools identify the item with a path such as
 `agents[1].services[0].endpoint_ids[2]`, a reason and a `fix`.
 Only the person may set `autopilot`. Model proposals can request
 `nyxmode` or `ask_every_time` for new specialists. Departments have a name,
-lead and agents. All positions use local agent refs. The lead belongs
+lead and agents. Optional `description` and `instructions` accept up to
+2,000 and 20,000 characters respectively. All positions use local agent refs. The lead belongs
 automatically. An agent can be in multiple departments, once per department.
 The coordinator belongs to none. Connected and CMA agents take no settings.
 Unknown fields fail.
 
+A connected app's card also supplies `prepared_by` and `confirm_team`.
+The signed-in owner opens the review through the standard list or card
+read. Only that first-party read resolves private permissions.
 The card adds current_version, plan, agents with existing and added access,
 changes, audience, payer, confirmed_agents and can_approve to the reference.
 Reads preserve stale and approved snapshots. `needs_review` flags authority
