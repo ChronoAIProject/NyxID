@@ -732,3 +732,68 @@ async fn workspace_plan_unavailable_selection_before_first_read_recovers_in_the_
     assert_eq!(a.unwrap()["digest"], b.unwrap()["digest"]);
     assert_eq!(send(&f, &auth, "prepare", &request).await.unwrap(), first);
 }
+
+#[tokio::test]
+async fn connected_plan_seals_inventory_ids_and_replay_keeps_the_original_body() {
+    let _guard = crate::services::api_docs_service::SpecCacheTestGuard::acquire();
+    let (f, person) = fixture().await;
+    let auth = app(&f).await;
+    let (service, stored) = mounted::catalog(&f).await;
+    mounted::publish(
+        &f,
+        json!({"/reports/{id}":{"get":{"operationId":"read_report"}}}),
+    );
+    let mut request = json!({"plan":plan(&f.chat.agent_id)});
+    request["plan"]["agents"][1]["services"] =
+        json!([{"id":service,"endpoint_ids":["read_report"]}]);
+    let key = fixtures::ordinary_key(&f).await;
+    request["plan"]["agents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"connected","ref":"Felix","job":"Check copy","id":key}));
+    let receipt = send(&f, &auth, "named", &request).await.unwrap();
+    let id = receipt["id"].as_str().unwrap();
+    let head = f
+        .state
+        .db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .find_one(doc! {"_id":id})
+        .await
+        .unwrap()
+        .unwrap();
+    let sealed = store::open_intent(&f.state, &head).await.unwrap();
+    let ids = &sealed["plan"]["agents"][1]["services"][0]["endpoint_ids"];
+    assert!(ids[0].as_str().unwrap().starts_with("op_"));
+    assert!(!receipt.to_string().contains("read_report"));
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(
+        &card["plan"]["agents"][1]["services"][0]["endpoint_ids"],
+        ids
+    );
+    assert_eq!(card["agents"][2]["name"], "Felix");
+    assert_eq!(send(&f, &auth, "named", &request).await.unwrap()["id"], id);
+    request["plan"]["agents"][1]["services"][0]["endpoint_ids"] = json!([stored]);
+    assert_eq!(
+        send(&f, &auth, "named", &request).await,
+        Err(Error::Conflict)
+    );
+    let edited = signed(&f, person, id, edit(&card, request["plan"].clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        &edited["plan"]["agents"][1]["services"][0]["endpoint_ids"],
+        ids
+    );
+    assert_eq!(edited["agents"][2]["name"], "Felix");
+    request["plan"]["agents"][1]["services"][0]["endpoint_ids"] = json!(["read_reports"]);
+    let wrong = send(&f, &auth, "wrong", &request).await;
+    assert_eq!(
+        wrong,
+        Err(schema::issue(
+            "agents[1].services[0].endpoint_ids[0]",
+            "invalid_selection"
+        ))
+    );
+    request["plan"]["agents"][1]["services"][0]["id"] = json!(Uuid::new_v4());
+    assert_eq!(send(&f, &auth, "absent", &request).await, wrong);
+}

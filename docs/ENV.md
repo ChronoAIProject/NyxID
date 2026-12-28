@@ -64,6 +64,7 @@ See [KMS_MIGRATION_GUIDE.md](KMS_MIGRATION_GUIDE.md) and [KMS_OPERATIONS_GUIDE.m
 | `FRONTEND_URL` | `http://localhost:3000` | Canonical frontend origin for CORS and consented web pageview URL construction. A non-origin value suppresses pageview export. |
 | `FRONTEND_URL_ALIASES` | *(empty)* | Comma-separated HTTPS frontend origins additionally trusted by CORS and non-isolated browser flows. Isolated browser sessions, CSRF, approvals and voice trust only `FRONTEND_URL`; isolated social `return_to` accepts that origin and accepted API origins. Does not add JWT issuers/audiences. |
 | `COOKIE_DOMAIN` | *(unset)* | Domain for first-party auth cookies; unset means host-only cookies. |
+| `BROWSER_COOKIE_NAMESPACE` | *(unset)* | Optional prefix for this deployment's browser authentication and transaction cookies. Use 1–32 lowercase ASCII letters, digits or hyphens, starting with a letter. An empty or invalid setting stops startup. For example, `staging` selects `staging_nyx_session` or `__Host-staging_nyx_session` in isolated mode. Leave production unset to keep existing names and connector behavior. Setting a namespace also enables [web connection recovery](API.md#get-apiv1providerscallback). See [rollout and migration](SECURITY.md#cookie-security). |
 | `COOKIE_DOMAIN_ALIASES` | *(empty)* | Comma-separated DNS cookie domains (optional leading dot). On first-party auth responses, the longest matching configured alias replaces `COOKIE_DOMAIN`. Uses Host, or a single `X-Forwarded-Host` only from a peer in `TRUSTED_PROXY_IPS`. Never derives a cookie domain from an arbitrary host. |
 | `ENVIRONMENT` | `development` | `development`, `staging`, `production` |
 
@@ -229,6 +230,18 @@ client and people lists. Set `GUILD_INTROSPECTION_CLIENT_ID` to the receiver's
 separate confidential OAuth registration. The reserved identifier has no OAuth
 registration. The receiver lists the configured service account subject for both
 service and directory access. Use the same settings across replicas.
+
+To enable workspace review during account deletion and the administrator
+queue, set `GUILD_ERASURE_OPERATOR_ROLE` to the exact
+operator role slug configured at the receiver (1–64 ASCII letters,
+digits, underscores or hyphens). Assign it only to authorized administrators.
+An absent or invalid role leaves account deletion unchanged. It disables
+workspace reviews, actions, receipt additions, administrator endpoints
+and cleanup of completed workspace decisions. No operator credential
+goes in the configuration. Deploy all servers before enabling this role.
+Remove the setting before rollback. Older servers ignore the optional
+receipt fields and deletion choices. Check the backlog after reactivation.
+
 Point the runtime only at a receiver supporting the [pinned workspace
 contract](chat/14-guild.md#availability). Verify the deployed commit on
 each receiver before enabling publication. The draft number alone does

@@ -3826,15 +3826,15 @@ async fn prepare_request_candidate(
         candidate.operation_selection.as_ref(),
         candidate.service_id.as_deref(),
     ) {
-        let digest = Box::pin(
-            super::agent_operation_scope_service::preview_request_digest(
-                db,
-                &chat.agent_id,
-                service,
-                selection,
-            ),
-        )
+        let (digest, summary) = Box::pin(super::agent_operation_scope_service::selection_review(
+            db,
+            &chat.user_id,
+            &chat.agent_id,
+            service,
+            selection.into(),
+        ))
         .await?;
+        candidate.summary = summary;
         candidate.operation_contract_digest = Some(digest);
     }
     Ok(candidate)

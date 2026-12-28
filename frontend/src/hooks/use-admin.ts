@@ -265,7 +265,10 @@ export function useDeleteUser() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: async (userId: string): Promise<AccountErasure> => {
+    mutationFn: async (input: string | { userId: string; body: unknown }): Promise<AccountErasure> => {
+      if (typeof input !== "string") return accountErasureSchema.parse(await withErasurePreparation(() =>
+        apiClient<unknown>(`/admin/users/${input.userId}`, { method: "DELETE", body: input.body })));
+      const userId = input;
       return accountErasureSchema.parse(await withErasurePreparation(() => api.delete<unknown>(`/admin/users/${userId}`)));
     },
     onSuccess: () => {

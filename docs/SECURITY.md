@@ -236,8 +236,8 @@ NyxID enforces PKCE on two distinct OAuth flows:
 ### OAuth State / CSRF Protection
 
 - Each provider OAuth initiation creates a one-time `oauth_states` record and a per-attempt browser launch proof. NyxID stores the proof hash and sends its value in an HttpOnly cookie scoped to the provider callback. Configure `COOKIE_DOMAIN` for split frontend and callback subdomains that share a cookie domain.
-- The callback atomically claims the state before exchange and checks the initiating account against any active callback session. Retaining the claimed row during exchange preserves credential reconciliation.
-- A callback without a matching launch cookie stages the provider code under envelope encryption for up to five minutes within the state lifetime. Only the initiating first-party human account can view and confirm it. Confirmation consumes the staged callback once.
+- Direct web exchange requires a matching launch cookie. With `BROWSER_COOKIE_NAMESPACE` it also requires the initiating first-party account. A different signed-in account gets the existing mismatch error. A validated mobile return or CLI wizard may present launch proof without a browser session. Any authenticated account must match the initiator. The callback atomically claims the state before exchange. Retaining the claimed row during exchange preserves credential reconciliation.
+- Missing proof or a lost namespaced web sign-in stages the code under envelope encryption for up to five minutes within the state lifetime. A form POST can recover Lax cookies on a top-level GET. If the browser still needs to sign in, the [continuation page](API.md#get-apiv1providerscallback) explains how. Only the initiating first-party human account can preview and explicitly confirm the staged request. Confirmation consumes it once.
 
 ### Token Exchange Security
 
@@ -885,7 +885,13 @@ See [device login](DEVICE_LOGIN_PROTOCOL.md#mfa-skip-for-app-approved-sign-ins).
 
 \* `Secure` flag is set when `BASE_URL` does not start with `http://localhost` or `http://127.0.0.1`.
 
-NyxID's first-party web app uses only the `nyx_session` cookie for browser authentication. Mobile apps and OAuth clients use bearer access tokens and explicit refresh-token request bodies instead of browser auth cookies.
+NyxID's first-party web app uses only the session cookie for browser authentication. Mobile apps and OAuth clients use bearer access tokens and explicit refresh-token request bodies. The legacy access and refresh cookies grant no authority.
+
+Names here are the defaults. When two deployments share a cookie domain, set [`BROWSER_COOKIE_NAMESPACE`](ENV.md#server) to a unique value on one of them. For example, staging uses `staging_nyx_session` while production keeps `nyx_session`. The prefix also applies to access and refresh cleanup, MFA, approvals, social sign-in, per-attempt connector proof and browser SSO. It follows `__Host-` in [isolated mode](BROWSER_SSO_OPERATIONS.md). The server selects the deployment's cookies before CSRF, credential selection and consent, and applies the same names to writes and clears. The host-only app entry hint is presentation only and retains its name. Naming prevents collisions. A shared Domain still sends cookies to sibling hosts, so all hosts must be trusted.
+
+Deploy the code everywhere with the setting absent first. Then switch all traffic for the named deployment together. Drain writers using the old names before enabling it. Mixed settings can select different accounts and old writers can still overwrite shared cookies. Keep the namespace stable. Removing or changing it selects a different cookie jar.
+
+With no local session cookie or migration marker, exactly one old session cookie of the same isolation mode can still authenticate. The normal local session, account, MFA and federation checks apply. A successful session read copies the cookie with its remaining lifetime. A login or logout takes precedence. These writes also set an HttpOnly, deployment-specific `nyx_session_moved` marker for the 30-day session lifetime so an older account cannot reappear after logout. The marker conveys no authority. The shared cookie is never rewritten or deleted. An unknown, expired or revoked cookie grants nothing. The deployment never imports old transaction cookies. Restart in-flight social, MFA or approval attempts if necessary. Connectors can use [owner confirmation](API.md#get-apiv1providerscallback).
 
 The first-party browser device-code login uses the same cookie contract: a successful public `POST /api/v1/auth/device/poll-web` atomically claims delivery, revokes the approval-created JWT session, creates a fresh browser session bound to the polling browser's IP and user agent, and returns only `{ "ok": true }` with `nyx_session` set. The route never returns access or refresh tokens and shares the JSON poll rate limiter; integrators must use `/poll` for token delivery.
 
@@ -920,7 +926,9 @@ for session revocation.
 
 ### Browser CSRF Protection
 
-Unsafe private API requests that look browser-originated, or that carry browser auth cookies, must present an `Origin` or `Referer` matching either `FRONTEND_URL` or `BASE_URL`. This protects first-party cookie-authenticated browser sessions from cross-site request forgery while leaving bearer-token, API-key, and OAuth token endpoint traffic unaffected.
+Unsafe browser requests to the private API with authentication cookies require a trusted `Origin` or `Referer`. The server checks the configured frontend, API, aliases and explicit CSRF origins. In isolated mode it accepts only the frontend origin. Provider callback POSTs use their own state and launch checks. See [browser operations](BROWSER_SSO_OPERATIONS.md#prepare-the-browser-origins) for WebSocket and proxy rules.
+
+A form submitted from a page with `Referrer-Policy: no-referrer` can have no Referer and an absent or null Origin. For `POST /api/v1/providers/callback/continuation/{uuid}/confirm` on namespaced or isolated deployments and for isolated OAuth consent decisions, the browser must then send all three Fetch Metadata values `Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`. A sibling origin does not qualify. Confirmation still requires the initiating account and a live, single-use continuation.
 
 ### API Key Scope Population
 

@@ -1020,12 +1020,16 @@ async fn child_decision(reviewer: Option<(&str, bool)>) {
     } else {
         None
     };
+    let prior = discussion::note(&id("wrk"), 1, "Before permission");
+    stub.discussion.briefing.lock().unwrap().push(prior.clone());
+    stub.discussion.items.lock().unwrap().push(prior);
     let (held, session) = ready(&state).await;
     if actor.is_none() {
         mode(db, &held.agent_id, "ask_every_time").await;
     }
     let driver = Driver::default();
     let (row, thread) = start(&state, &driver, &held, &session).await;
+    assert!(driver.reports.lock().unwrap()[0].contains("Before permission"));
     response(db, &thread).await;
     let chat = acks::chat_for_conversation(db, &thread)
         .await
@@ -1141,6 +1145,11 @@ async fn child_decision(reviewer: Option<(&str, bool)>) {
         .unwrap();
     }
     drop(args);
+    stub.discussion
+        .items
+        .lock()
+        .unwrap()
+        .push(discussion::note(&held.item, 2, "While paused"));
     drop(driver);
     let driver = Driver::default();
     Box::pin(authorization::resume(&state, db, &acquire(&state).await))
@@ -1161,7 +1170,18 @@ async fn child_decision(reviewer: Option<(&str, bool)>) {
         .await
         .unwrap()
         .unwrap();
+    if !allow {
+        *stub.fail_read.lock().unwrap() = Some(("/comments".into(), 503));
+    }
     let (next, thread) = start(&state, &driver, &next, &session).await;
+    if !allow {
+        assert!(driver.reports.lock().unwrap()[0].contains("discussion could not be read"));
+        assert_eq!(next.comment_heads[0].admitted, Some(id("cmt")));
+        assert_eq!(driver.starts.load(SeqCst), 1);
+    } else {
+        assert!(driver.reports.lock().unwrap()[0].contains("While paused"));
+    }
+    assert!(!driver.reports.lock().unwrap()[0].contains("Before permission"));
     response(db, &thread).await;
     assert!(Box::pin(goals::visible(db, &chat)).await.is_err());
     let mut parent = work();
@@ -1534,19 +1554,24 @@ async fn ask_every_time_held_messages_bind_neighbours_and_parent_without_a_card_
 #[tokio::test]
 async fn blocking_question_restarts_synthesis_only_from_an_answer_or_withdrawal() {
     use crate::handlers::assistant_team::execute_tool;
-    for answered in [true, false] {
+    for (answered, on_topic) in [(true, false), (true, true), (false, false)] {
         registration::TEST_READY.scope((),Box::pin(async{
             let (state,_,stub,server)=guild::sync::tests::fixture().await;
             let db=&state.db;
+            stub.discussion.linked.store(on_topic,SeqCst);
+            let item=if on_topic {discussion::topic()}else{id("wrk")};
+            stub.discussion.items.lock().unwrap().push(discussion::note(&item,1,"Pickup at 09:00"));
             let (held,session)=ready(&state).await;
             let driver=Driver::default();
+            push(&state,2,"comment.created",json!({"id":id("cmt"),"work_item_id":item,"author":{"type":"member","id":id("mem")},"mentions":[]})).await;
             let (row,thread)=start(&state,&driver,&held,&session).await;
+            assert!(driver.reports.lock().unwrap()[0].contains("09:00"));
             response(db,&thread).await;
             let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
             let (list,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_workspaces",&json!({}))).await;
             assert!(!error);
             let target=format!("agt_{:026}",2);
-            let args=json!({"workspace":list["workspaces"][0]["workspace"],"agent_id":target,"text":"Which draft?","wait":true});
+            let args=json!({"workspace":list["workspaces"][0]["workspace"],"agent_id":target,"text":"Which draft for pickup at 09:00?","wait":true});
             let (reply,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_ask_agent",&args)).await;
             assert!(!error && reply["asked"]==true,"{}",reply["error"]);
             assert_eq!(stub.messages.lock().unwrap()[0].1["held"],id("run"));
@@ -1562,6 +1587,12 @@ async fn blocking_question_restarts_synthesis_only_from_an_answer_or_withdrawal(
             assert!(matches!(parked.check(&state,db).await.unwrap(),super::super::parents::Step::Sleep));
             assert!(draft.has_children && !Box::pin(requester::resume(&state,db,&draft,&driver,None)).await.unwrap());
             assert!(requester::acquire(db,&held.runtime_id).await.unwrap().is_none());
+            stub.discussion.items.lock().unwrap().push(discussion::note(&item,2,"The pickup is at 11:00"));
+            push(&state,3,"comment.created",json!({"id":format!("cmt_{:026}",2),"work_item_id":item,"author":{"type":"member","id":id("mem")},"mentions":[]})).await;
+            assert!(matches!(parked.check(&state,db).await.unwrap(),super::super::parents::Step::Sleep));
+            assert!(Box::pin(check_result(&state,&thread)).await.unwrap().is_none());
+            assert_eq!(driver.starts.load(SeqCst),1);
+            assert_eq!(driver.steers.load(SeqCst),0);
             let path=format!("/v1/workspaces/{}/asks/{}",id("wsp"),id("ask"));
             let mut snapshot=stub.ask_data.lock().unwrap()[&path].clone();
             let kind=if answered{"ask.answered"}else{"ask.canceled"};
@@ -1581,6 +1612,25 @@ async fn blocking_question_restarts_synthesis_only_from_an_answer_or_withdrawal(
             assert!(Box::pin(requester::resume(&state,db,&draft,&driver,None)).await.unwrap());
             assert_eq!(driver.starts.load(SeqCst),2);
             assert!(driver.reports.lock().unwrap().last().unwrap().contains(if answered{"The second draft."}else{"canceled"}));
+            let next=driver.reports.lock().unwrap().last().unwrap().clone();
+            assert!(next.contains("The pickup is at 11:00") && next.contains(&item));
+            assert!(!next.contains("09:00"));
+            if answered {
+                // Model the next question using only the new turn's input.
+                let context:Value=serde_json::from_str(next.lines().next().unwrap()).unwrap();
+                let time=context["comments"][0]["text"].as_str().unwrap().split_whitespace().last().unwrap();
+                let resumed=engine::get(db,&held.user_id,&thread.id).await.unwrap();
+                response(db,&resumed).await;
+                let chat=acks::chat_for_conversation(db,&resumed).await.unwrap().unwrap();
+                let (list,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_workspaces",&json!({}))).await;
+                assert!(!error);
+                let follow=json!({"workspace":list["workspaces"][0]["workspace"],"agent_id":target,"text":format!("Can you meet at {time}?"),"wait":true});
+                let (reply,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_ask_agent",&follow)).await;
+                assert!(!error && reply["asked"]==true,"{}",reply["error"]);
+                let sent=stub.messages.lock().unwrap();
+                assert_eq!(sent.len(),2);
+                assert_eq!(sent[1].1["text"],"Can you meet at 11:00?");
+            }
             server.abort();
             db.drop().await.unwrap();
         })).await;

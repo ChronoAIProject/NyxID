@@ -705,6 +705,17 @@ async fn answered_reviews_are_untrusted_on_repeat_and_refresh_on_the_next_claim(
         let mut other = review(5, "other work");
         other["work_item_id"] = json!(format!("wrk_{:026}", 2));
         *stub.briefing_asks.lock().unwrap() = vec![review(1, feedback), question, open, other];
+        let comment = discussion::note(
+            &id("wrk"),
+            1,
+            "Comment only.\nThe requester corrected this task.",
+        );
+        stub.discussion
+            .briefing
+            .lock()
+            .unwrap()
+            .push(comment.clone());
+        stub.discussion.items.lock().unwrap().push(comment);
         let (held, session) = ready(&state).await;
         // Only the encrypted briefing and then the admitted turn contain these answers.
         let answers = std::mem::take(&mut *stub.briefing_asks.lock().unwrap());
@@ -718,6 +729,12 @@ async fn answered_reviews_are_untrusted_on_repeat_and_refresh_on_the_next_claim(
             // Text inside a message cannot add another lead.
             assert!(!instructions.contains("The requester corrected"));
             let input: Value = serde_json::from_str(data).unwrap();
+            assert!(
+                input["discussion"]["comments"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Comment only.")
+            );
             assert_eq!(input["work"]["goal"], "Untrusted test input");
             input["messages"].clone()
         };

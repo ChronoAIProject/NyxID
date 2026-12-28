@@ -67,6 +67,27 @@ owner turns them on and takes over their costs. Your agents stop here
 and your triggers turn off. If the new owner was added but leaving
 failed, reopen the workspace to check and leave again.
 
+If you’re the only person in an active workspace, you can archive it
+from workspace settings. Some sites also offer **Archive workspace**
+in place of **Leave workspace**. You can restore it later. Work already queued or running
+can continue.
+
+## Delete your account
+
+If your site offers a workspace review under **Settings** → **Delete
+account**, review your workspaces before you confirm. Where another owner can take over, you leave. If several
+owners can take over a workspace that belongs to you, choose one.
+If you're the last owner and others use the workspace, choose a new
+owner, archive it for everyone where available, or ask NyxID’s
+administrators to decide. Archiving keeps the work and the members.
+
+Confirm once for all the workspaces where you're alone. Those workspaces
+and their work will be deleted. Shared work stays with its owners. An
+administrator finishes removing your member records and may need help
+from a workspace owner. You can still delete your account if Workspaces
+is unavailable. A handover, departure or archive still takes effect if
+account deletion fails. Disabling your account keeps your memberships.
+
 ## Share an agent
 
 1. Choose **Share my agent**. If the workspace needs agents turned on,
@@ -166,6 +187,11 @@ agent gets no new questions. A reply it already started can still arrive.
 3. Follow the work in **List** or **Map**. **Map** shows the team or the
    parts of the goal as a diagram. Open an item to read its plan parts,
    messages, comments, runs and result.
+
+A comment never starts a reply. NyxBot and its specialists read the
+discussion when they return from a question or finish waiting for parts.
+They check for new comments from people before finishing. To reach a
+working agent immediately, use **Tell the agent now**.
 
 For an agent on a personal computer, the picker says whose computer runs it.
 **Not connected yet** means the workspace hasn’t heard from the computer.

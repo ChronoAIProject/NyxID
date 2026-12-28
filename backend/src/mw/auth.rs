@@ -1932,6 +1932,7 @@ impl AuthUser {
                                         crate::services::browser_sso_rp::FederatedBrowserSession,
                                     );
                                 }
+                                super::browser_cookies::namespace::authenticated(&parts.extensions, &sess);
                                 // Session-based auth uses an empty scope string.
                                 // RBAC-scoped claims (roles, groups) are only
                                 // included in OAuth tokens that explicitly request

@@ -263,6 +263,7 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
         "spawn_subagent",
         &json!({"org":f.org,"name":"blocked-tool","description":"Help the team"}),
         false,
+        &Default::default(),
     ))
     .await
     .unwrap();
@@ -350,6 +351,7 @@ async fn organization_limits_write_defaults_audit_creation_independence_and_dele
         "spawn_subagent",
         &json!({"name":"blocked-personal-tool","description":"Help me"}),
         false,
+        &Default::default(),
     ))
     .await
     .unwrap();

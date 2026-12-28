@@ -560,20 +560,22 @@ const ALLOWLIST: &[Verifier] = &[
         "introspect",
         "decoding_key",
         1,
-        "first-party Workspaces person or delegated token (nyxid-workspaces+jwt)",
+        "first-party Workspaces person, erasure operator or delegated token (nyxid-workspaces+jwt)",
         "RS256 by kid, issuer, audience, purpose and reserved client pinned, zero leeway, \
-         Only the configured active confidential receiver may introspect. Live active \
-         person and personal flag on each use. Person requires exact authenticated session, \
-         expiry, revocation and MFA (300s maximum). Only recurring and workspace facts reads have the delegated \
-         marker, no session and a 20s maximum. Authority failures give 503. No OAuth grant \
-         or protected consent. No roles in the answer. Ordinary tokens require scope.",
+         Only the configured active confidential receiver may introspect. A person needs \
+         the exact authenticated session, expiry, revocation and MFA checks (300s maximum) \
+         and the personal flag. The separate erasure profile (20s maximum) requires that \
+         session and live platform admin and operator membership instead of the flag. Only \
+         it carries the configured role. Delegated reads last up to 20s and a confirmed \
+         answer up to 60s, without a session. Authority failures give 503. No OAuth grant \
+         or protected consent. Ordinary tokens require scope.",
     ),
     v(
         "services/assistant_workspaces.rs",
         "introspect",
         "jsonwebtoken::decode",
         1,
-        "first-party Workspaces person or delegated token",
+        "first-party Workspaces person, erasure operator or delegated token",
         "see assistant_workspaces introspect decoding_key entry",
     ),
     v(

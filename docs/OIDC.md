@@ -571,10 +571,23 @@ Only the configured active confidential client can introspect it. Each mint
 and introspection checks an active person, the exact authenticated, unexpired
 and unrevoked session for that person, configuration and the personal flag.
 The active response contains only `active`, `sub`, `client_id`, `token_type`,
-`iat` and `exp`. Neither the token nor the response carries roles, permissions
+`iat`, `exp` and the optional display `name`. Neither the token nor the response carries roles, permissions
 or groups, including for platform administrators. A refusal returns only
 `{"active":false}`. A valid profile presented to a draining replica returns
 503, as does an unavailable authority. Neither response grants access.
+
+With [workspace erasure enabled](ENV.md#workspaces), only the server
+calls `findPersonRecords`, `createErasure` and
+`getErasure` with a separate `purpose=workspace_erasure` profile.
+It uses the same signature, client, audience, session and introspector,
+a fresh ID and a lifetime of at most 20 seconds. It omits the name,
+delegation and authorization details. Only this profile and its active
+response carry `roles`, a single configured operator role. Mint and
+introspection both require an active personal session satisfying MFA,
+live platform administrator authority, and membership in the configured
+role. Administrator cleanup is independent of personal Workspaces
+enrollment. Older replicas reject the unknown profile. No bearer is
+returned to a browser, recorded on a receipt or available to a worker.
 
 Private owner turns use a delegated profile for [recurring work](chat/14-guild.md#recurring-work)
 (`purpose=workspace_recurring`) and [workspace reports](chat/14-guild.md#work-and-return-routing)

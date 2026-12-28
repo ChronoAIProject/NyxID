@@ -3801,6 +3801,7 @@ pub async fn introspect(
                 active: true,
                 sub: Some(person.sub),
                 name: person.name,
+                roles: person.roles.map(Vec::from),
                 client_id: Some(person.client_id),
                 token_type: Some(person.token_type),
                 exp: Some(person.exp),

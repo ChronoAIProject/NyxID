@@ -4104,6 +4104,16 @@ async fn agent_model_and_access_mode_override_round_trip_through_patch() {
 }
 
 #[test]
+fn mixed_grant_summary_lists_every_whole_service() {
+    let mut services: Vec<_> = (1..team::MAX_GRANT_TARGETS)
+        .map(|i| json!(format!("reports-{i}")))
+        .collect();
+    services.push(json!({"id":"tasks","endpoint_ids":["list"]}));
+    let summary = action_summary("grant_subagent", &json!({"services":services}), None);
+    assert!(summary.contains("reports-31"));
+}
+
+#[test]
 fn action_summary_labels_the_default_model_on_spawn_and_update() {
     let spawn = json!({"name": "digest", "model": "nyxagent/chat"});
     assert_eq!(

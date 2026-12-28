@@ -12,7 +12,9 @@ pub(super) const TOKEN_MARGIN_SECONDS: i64 = 60;
 pub(super) const SYNC_SWEEP: std::time::Duration = std::time::Duration::from_secs(15);
 pub(super) const SYNC_LEASE: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 pub(super) const SYNC_RETRY: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
-pub(super) const MAX_DEPTH: u32 = 3;
+/// Levels below a goal. A department, one below it and a joint part of a
+/// second department still leave room for the person who does the work.
+pub(crate) const MAX_DEPTH: u32 = 6;
 pub(super) const GOALS_PER_MESSAGE: u64 = 10;
 pub(super) const CHILDREN_PER_PARENT: u32 = 20;
 pub(super) const DESCENDANTS_PER_ROOT: u32 = 100;

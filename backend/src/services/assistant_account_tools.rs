@@ -134,7 +134,7 @@ pub fn schema(name: &str) -> Value {
                     "type":"array","minItems":1,"maxItems":super::assistant_key_request::MAX_SERVICES,
                     "items":{"type":"object","required":["id"],"additionalProperties":false,
                         "properties":{"id":string,"all_operations":{"type":"boolean","const":true},"read_only":{"type":"boolean","const":true},
-                        "endpoint_ids":{"type":"array","minItems":1,"maxItems":256,"items":string}}}
+                        "endpoint_ids":{"type":"array","minItems":1,"maxItems":256,"items":{"type":"string","minLength":1,"maxLength":256}}}}
                 }),
                 false,
             );
@@ -239,7 +239,7 @@ fn description(name: &str) -> String {
             "List the owner's active agent keys without secrets. Excludes managed chat keys. Use the returned IDs for key settings and bindings."
         }
         "create_key_request" => {
-            "Prepare a personal 90-day proxy key without nodes. Ask which services if unclear. Use list_my_services with for_key:true. Pass services with 1–8 entries, each with id and exactly one of read_only:true, endpoint_ids or all_operations:true. Never broaden read-only access. Give the owner the private link to issue and see the key once."
+            "Prepare a personal 90-day proxy key without nodes. Ask which services if unclear. Use list_my_services with for_key:true. Pass services with 1–8 entries, each with id and exactly one of read_only:true, endpoint_ids or all_operations:true. In endpoint_ids use exact unique operation names, inventory IDs or matching stored IDs. Never broaden read-only access. Give the owner the private link to issue and see the key once."
         }
         "request_key_rotation" => {
             "Prepare a replacement in private NyxBot chat using the exact ID and state_version from get_agent_key. Only when the owner issues it at the returned link does it replace the old key. Access and expiry stay unchanged."
@@ -1029,12 +1029,27 @@ impl AccountTools<'_> {
                 });
             }
         }
+        let mut automatic = gate.auto_allowed();
+        if request.is_some()
+            && automatic.is_some()
+            && let Some(id) = args["acknowledgement_id"].as_str()
+        {
+            // Explicit approval stays exact across a switch to Full access.
+            if !Box::pin(acks::consume_action(self.db, chat, id, tool_name, args)).await? {
+                return Ok(ToolResult {
+                    permission_request: None,
+                    value: json!({"error":"acknowledgement_invalid","message":"No usable confirmation exists for this exact key request."}),
+                    is_error: true,
+                });
+            }
+            automatic = None;
+        }
         let value = if let Some(plan) = &request {
             Box::pin(plan.reserve(self.db, chat, &self.config.frontend_url)).await?
         } else {
             self.dispatch(chat, auth, name, args).await?
         };
-        if let Some(auto) = gate.auto_allowed() {
+        if let Some(auto) = automatic {
             acks::record_auto_allowed(
                 self.db,
                 chat,

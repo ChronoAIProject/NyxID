@@ -641,7 +641,8 @@ def assess_tree_and_jobs(
 
 def _run_jobs(api: Callable[[str], Any], run_id: int, attempt: int | None = None) -> list[Mapping[str, Any]]:
     suffix = f"/attempts/{attempt}" if attempt is not None else ""
-    pages = api(f"repos/{{repo}}/actions/runs/{run_id}{suffix}/jobs?per_page=100")
+    # GitHub answers a full page of 100 with 502 once parts of the run were repeated.
+    pages = api(f"repos/{{repo}}/actions/runs/{run_id}{suffix}/jobs?per_page=30")
     if isinstance(pages, Mapping):
         return list(pages.get("jobs") or [])
     return [job for page in pages for job in (page.get("jobs") or [])]
@@ -936,7 +937,14 @@ class GitHubApi:
     def __call__(self, path: str) -> Any:
         path = path.replace("{repo}", self.repository)
         command = ["gh", "api", "--paginate", "--slurp", path]
-        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
+        for wait in (2, 5, None):
+            try:
+                result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
+                break
+            except subprocess.CalledProcessError as exc:
+                if wait is None or not re.search(r"HTTP 5\d\d", exc.stderr or ""):
+                    raise
+                time.sleep(wait)
         pages = json.loads(result.stdout)
         if not isinstance(pages, list) or len(pages) == 1:
             return pages[0] if isinstance(pages, list) and pages else pages

@@ -510,7 +510,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           </WorkspaceForm>}
           {role === "owner" && workspace.state === "archived" && !workspace.stopped &&
             <WorkspaceLifecycle board={board} workspace={workspace} />}
-          {picker.member && <LeaveWorkspace board={board} />}
+          {picker.member && <LeaveWorkspace board={board} solo={role === "owner" && writable && members.isSuccess &&
+            !members.hasNextPage && members.rows.filter(m => m.active !== false).length === 1} />}
           {writable && <Change board={board} kind="create" picker={picker} />}
           </>}
         </div>
@@ -614,7 +615,8 @@ function approver(item: Item, picker: Picker) {
   if (wait?.type !== "authorization" || wait.reason !== "Waiting for you") return undefined;
   // Work for a department names no agent. The server tells only the owner of the agent that waits.
   if (item.approval_agent && picker.member) return { type: "member", id: picker.member };
-  const agent = picker.agents.rows.find((a) => a.id === item.assignee?.id);
+  const worker = item.approval_agent ?? item.service_wait?.agent ?? item.assignee?.id;
+  const agent = picker.agents.rows.find((a) => a.id === worker);
   return agent && agent.runtime_id === picker.runtime && agent.owner.type === "member" && agent.owner.id ? agent.owner : null;
 }
 

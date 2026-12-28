@@ -6,6 +6,7 @@ pub const CALLBACK_PATH: &str = "/api/v1/auth/browser-sso/callback";
 
 #[derive(Clone, Default)]
 pub struct BrowserSso {
+    pub cookie_namespace: Option<String>,
     pub isolated_cookies: bool,
     pub cutover_at: Option<bson::DateTime>,
     pub cleanup_domains: Vec<String>,
@@ -36,6 +37,24 @@ pub fn https_url(value: &str) -> Option<Url> {
 
 pub fn https_origin(value: &str) -> Option<Url> {
     https_url(value).filter(|url| url.path() == "/")
+}
+
+fn cookie_namespace(value: Result<String, env::VarError>) -> Option<String> {
+    match value {
+        Err(env::VarError::NotPresent) => None,
+        Ok(value)
+            if (1..=32).contains(&value.len())
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                && value.starts_with(|c: char| c.is_ascii_lowercase()) =>
+        {
+            Some(value)
+        }
+        _ => panic!(
+            "BROWSER_COOKIE_NAMESPACE must start with a lowercase letter and contain 1-32 lowercase ASCII letters, digits or hyphens"
+        ),
+    }
 }
 
 impl BrowserSso {
@@ -119,6 +138,7 @@ impl BrowserSso {
             _ => panic!("BROWSER_COOKIE_ISOLATION must be true or false"),
         };
         Self {
+            cookie_namespace: cookie_namespace(env::var("BROWSER_COOKIE_NAMESPACE")),
             isolated_cookies,
             cutover_at: None,
             cleanup_domains: super::domain_aliases::parse_cookie_domains(
@@ -169,6 +189,36 @@ impl BrowserSso {
                 browser.host_str(),
                 "The upstream browser and relying party require different cookie hosts"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namespace_is_optional_and_unambiguous() {
+        assert_eq!(cookie_namespace(Err(env::VarError::NotPresent)), None);
+        assert_eq!(
+            cookie_namespace(Ok("test-2".into())).as_deref(),
+            Some("test-2")
+        );
+        for invalid in [
+            "",
+            " ",
+            " staging",
+            "A",
+            "-a",
+            "a_b",
+            "__Host-x",
+            "a=b",
+            "a; Secure",
+            "a\\x",
+            "部署",
+            &"a".repeat(33),
+        ] {
+            assert!(std::panic::catch_unwind(|| cookie_namespace(Ok(invalid.into()))).is_err());
         }
     }
 }

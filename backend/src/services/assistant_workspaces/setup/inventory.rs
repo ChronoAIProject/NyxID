@@ -29,7 +29,7 @@ struct Inventory {
     keys: BTreeMap<String, PersonalKey>,
     machines: BTreeMap<String, Value>,
     skills: BTreeMap<String, SkillReference>,
-    services: BTreeMap<String, mcp_service::McpToolService>,
+    services: Services,
     models: BTreeMap<String, Value>,
     partial: bool,
     organizations: Vec<Value>,
@@ -242,6 +242,86 @@ async fn organization_entry(
     Ok(Some((agent, json!(policy), existing)))
 }
 
+type Services = BTreeMap<String, mcp_service::McpToolService>;
+
+async fn services(state: &AppState, owner: &str) -> Result<Services> {
+    Ok(Box::pin(team::grant_catalog(
+        &state.db,
+        &state.node_ws_manager,
+        owner,
+        mcp_service::ServiceScope::WorkspaceSetup,
+        &[],
+    ))
+    .await?
+    .into_iter()
+    .filter(|s| s.executable)
+    .map(|s| (s.service_id.clone(), s))
+    .collect())
+}
+
+/// Resolve only incoming selections. A saved ID which disappears can never
+/// be reinterpreted as a new operation with that name.
+async fn normalize(db: &Database, plan: &mut Plan, services: &Services) -> Result<()> {
+    let ids: HashSet<_> = plan
+        .agents
+        .iter()
+        .flat_map(|a| &a.services)
+        .filter(|s| s.endpoint_ids.is_some())
+        .map(|s| s.id.as_str())
+        .collect();
+    let rows = scopes::published::stored_operations(
+        db,
+        ids.iter().filter_map(|id| services.get(*id)).collect(),
+    )
+    .await?;
+    drop(ids);
+    for (i, agent) in plan.agents.iter_mut().enumerate() {
+        for (j, grant) in agent.services.iter_mut().enumerate() {
+            let Some(chosen) = &mut grant.endpoint_ids else {
+                continue;
+            };
+            let field = format!("agents[{i}].services[{j}]");
+            if chosen.len() > 256 {
+                return Err(schema::issue(
+                    format!("{field}.endpoint_ids"),
+                    "operation_limit",
+                ));
+            }
+            let service = services
+                .get(&grant.id)
+                .ok_or_else(|| schema::issue(&field, "unknown_service"))?;
+            let stored = scopes::published::rows_for(service, &rows);
+            *chosen =
+                scopes::published::inventory_ids(service, &stored, chosen, false).map_err(|e| {
+                    Error::Plan {
+                        path: format!("{field}.endpoint_ids[{}]", e.index),
+                        reason: e.reason,
+                        hint: Some(e.hint),
+                    }
+                })?;
+        }
+    }
+    // Expansion of short names into mounted IDs can increase the plan size.
+    plan.validate(true)
+}
+
+pub(super) async fn normalize_submission(
+    state: &AppState,
+    owner: &str,
+    plan: &mut Plan,
+) -> Result<()> {
+    if plan
+        .agents
+        .iter()
+        .flat_map(|a| &a.services)
+        .any(|s| s.endpoint_ids.is_some())
+    {
+        let services = services(state, owner).await?;
+        normalize(&state.db, plan, &services).await?;
+    }
+    Ok(())
+}
+
 async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inventory> {
     let db = &state.db;
     let owner = &actor.owner();
@@ -295,18 +375,7 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
         }
     }
     skills.retain(|id, _| !ambiguous.contains(id));
-    let services = Box::pin(team::grant_catalog(
-        db,
-        &state.node_ws_manager,
-        owner,
-        mcp_service::ServiceScope::WorkspaceSetup,
-        &[],
-    ))
-    .await?
-    .into_iter()
-    .filter(|s| s.executable)
-    .map(|s| (s.service_id.clone(), s))
-    .collect();
+    let services = services(state, owner).await?;
     let nodes: Vec<_> = db.collection::<node::Node>(node::COLLECTION_NAME)
         .find(doc!{"user_id":{"$in":machine_service::usable_owners(db,owner).await?},"is_active":true,
             "metadata.provisioning_source":{"$nin":crate::services::node_service::HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice()},
@@ -439,6 +508,14 @@ impl Inventory {
         json!({"services":services,"machines":machines,"skills":skills,
             "account_read":a.is_nyxbot()||a.grants.account_read,"model":self.model(a),"mode":a.access_mode_override.unwrap_or(self.mode)})
     }
+}
+
+pub(super) async fn detail(state: &AppState, owner: &str, id: &str) -> Result<Value> {
+    let catalog = services(state, owner).await?;
+    let item = catalog
+        .get(id)
+        .ok_or_else(|| schema::issue("service_id", "unknown_service"))?;
+    Ok(json!({"services":[service(item, None, None)]}))
 }
 
 pub(super) async fn inspect(
@@ -748,7 +825,7 @@ async fn resolve_agent(
                 .await
                 .map_err(|_| bad(&field, "scopes_disabled"))?;
             let operation = |i: usize, reason| bad(&format!("{field}.endpoint_ids[{i}]"), reason);
-            let preview = Box::pin(scopes::published::preview_addition(db, s, ids))
+            let preview = Box::pin(scopes::published::preview_addition(db, s, ids, None))
                 .await
                 .map_err(|issue| match issue {
                     Issue::Unknown(i) => operation(i, "unknown_operation"),
@@ -905,6 +982,18 @@ fn scope_digests(scopes: &crate::models::agent_operation_scope::OperationScopes)
     )
 }
 
+pub(super) async fn author(
+    state: &AppState,
+    actor: Actor<'_>,
+    plan: &mut Plan,
+    previous: Option<&Value>,
+) -> Result<Value> {
+    plan.validate(true)?;
+    let inv = Box::pin(load(state, actor, plan.organization_id.is_some())).await?;
+    normalize(&state.db, plan, &inv.services).await?;
+    resolve_inner(state, actor, plan, &inv, Resolution::Draft(previous)).await
+}
+
 pub(super) async fn resolve(
     state: &AppState,
     actor: Actor<'_>,
@@ -912,8 +1001,18 @@ pub(super) async fn resolve(
     source: Resolution<'_>,
 ) -> Result<Value> {
     plan.validate(true)?;
-    let owner = actor.owner();
     let inv = Box::pin(load(state, actor, plan.organization_id.is_some())).await?;
+    resolve_inner(state, actor, plan, &inv, source).await
+}
+
+async fn resolve_inner(
+    state: &AppState,
+    actor: Actor<'_>,
+    plan: &Plan,
+    inv: &Inventory,
+    source: Resolution<'_>,
+) -> Result<Value> {
+    let owner = actor.owner();
     let audience = match &plan.organization_id {
         Some(id) => inv
             .organizations
@@ -972,7 +1071,7 @@ pub(super) async fn resolve(
         };
         let (mut resolved, mut revision) = match Box::pin(resolve_agent(
             &state.db,
-            &inv,
+            inv,
             &owner,
             plan,
             index,

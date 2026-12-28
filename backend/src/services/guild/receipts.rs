@@ -77,6 +77,7 @@ pub(super) async fn store(db: &Database, events: Vec<(Identity, Effect)>) -> App
                     identity,
                     ask_id: effect.ask.as_ref().map(|ask| ask.id.to_string()),
                     route: effect.route.take(),
+                    comment_item: effect.comment_item.take(),
                     received_at: now,
                     expires_at: now + RECEIPT_TTL,
                 },

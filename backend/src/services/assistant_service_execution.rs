@@ -56,7 +56,7 @@ pub(crate) async fn observe_legacy_model_refusal_for_test(
 #[cfg(test)]
 pub(crate) use card_binding::publish as publish_card_binding;
 mod authority;
-pub(crate) use authority::watch_binding;
+pub(crate) use authority::{checkpoint_binding_matches, watch_binding};
 pub use authority::{connection_binding, org_card_binding};
 mod availability;
 pub(crate) mod guest_model;

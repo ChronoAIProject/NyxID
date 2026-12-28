@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from ci_gate_reuse import (
     CI_GATE_PREFIX,
+    GitHubApi,
     WorkflowIdentityError,
     WorkflowSchemaError,
     analyze_workflow,
@@ -597,7 +598,7 @@ class GateReuseTests(unittest.TestCase):
 
         def lookup(path):
             calls.append(path)
-            if path.endswith("/runs/7/attempts/1/jobs?per_page=100"):
+            if path.endswith("/runs/7/attempts/1/jobs?per_page=30"):
                 return {"jobs": decision_jobs()}
             return api(path)
 
@@ -615,7 +616,7 @@ class GateReuseTests(unittest.TestCase):
                 self.assertTrue(result.reuse, result.reason)
                 self.assertIn("backend-test", result.jobs)
                 self.assertEqual(calls.count("repos/o/r/commits/main/pulls"), 2)
-                self.assertTrue(calls[-1].endswith("/runs/7/attempts/1/jobs?per_page=100"))
+                self.assertTrue(calls[-1].endswith("/runs/7/attempts/1/jobs?per_page=30"))
                 self.assertIn("Started waiting", summary.read_text())
                 self.assertIn("Finished waiting for run 7, reuse eligible jobs (tree_match)", summary.read_text())
 
@@ -735,7 +736,7 @@ class GateReuseTests(unittest.TestCase):
                     f"repos/{repo}/commits/{published}/pulls": [pr],
                     f"repos/{repo}/actions/workflows/ci.yml/runs?event=pull_request"
                     f"&head_sha={run['head_sha']}&per_page=100&branch=dev": {"workflow_runs": [listed]},
-                    "repos/{repo}/actions/runs/44281976093/jobs?per_page=100": {"jobs": decision_jobs()},
+                    "repos/{repo}/actions/runs/44281976093/jobs?per_page=30": {"jobs": decision_jobs()},
                 }
                 if need_attempt:
                     del listed["referenced_workflows"]
@@ -769,7 +770,7 @@ class GateReuseTests(unittest.TestCase):
                     "repos/o/r/commits/main/pulls": [pr],
                     "repos/o/r/actions/workflows/ci.yml/runs?event=pull_request"
                     "&head_sha=head&per_page=100&branch=release%2F2026-11-19": {"workflow_runs": [run]},
-                    "repos/{repo}/actions/runs/7/jobs?per_page=100": {"jobs": decision_jobs()},
+                    "repos/{repo}/actions/runs/7/jobs?per_page=30": {"jobs": decision_jobs()},
                 }
                 decision = self._decide(responses.__getitem__, tree={"main": "tree", merge: merge_tree}.__getitem__)
                 self.assertEqual(decision.reason, reason)
@@ -973,7 +974,7 @@ class GateReuseTests(unittest.TestCase):
         def api(path):
             if "publish-images.yml" in path and "/runs?" in path:
                 return {"workflow_runs": [run]}
-            if path.endswith("/jobs?per_page=100"):
+            if path.endswith("/jobs?per_page=30"):
                 return {"jobs": tag_jobs}
             raise AssertionError(path)
 
@@ -1137,6 +1138,23 @@ class GateReuseTests(unittest.TestCase):
             jobs=[job("Backend Release Image")], source="pull_request", run={"id": 7})
         self.assertFalse(decision.reuse)
         self.assertEqual(decision.candidates, ())
+
+    def test_a_server_error_is_asked_again_and_a_refusal_is_not(self):
+        failed = subprocess.CalledProcessError(1, ["gh"], stderr="gh: Server Error (HTTP 502)")
+        refused = subprocess.CalledProcessError(1, ["gh"], stderr="gh: Not Found (HTTP 404)")
+        page = subprocess.CompletedProcess(["gh"], 0, stdout='[{"jobs": [1]}, {"jobs": [2]}]')
+        for answers, asked, result in (
+            ([failed, failed, page], 3, {"jobs": [1, 2]}),
+            ([failed, failed, failed], 3, None),
+            ([refused, page], 1, None),
+        ):
+            with patch("ci_gate_reuse.subprocess.run", side_effect=answers) as run, patch("ci_gate_reuse.time.sleep"):
+                if result is None:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        GitHubApi("o/r")("repos/{repo}/jobs")
+                else:
+                    self.assertEqual(GitHubApi("o/r")("repos/{repo}/jobs"), result)
+                self.assertEqual(run.call_count, asked)
 
     def test_reuse_failure_cannot_skip_the_publish_gate(self):
         publish = Path(".github/workflows/publish-images.yml").read_text()

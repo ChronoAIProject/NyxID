@@ -264,6 +264,63 @@ async fn workspace_child_reads_ancestors_as_runtime_and_still_rejects_cycles() {
 }
 
 #[tokio::test]
+async fn workspace_child_creation_reaches_departments_below_departments() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                for (depth, allowed) in [
+                    (3, true),
+                    (limits::MAX_DEPTH - 1, true),
+                    (limits::MAX_DEPTH, false),
+                ] {
+                    let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                    let db = &state.db;
+                    let (mut held, session) = ready(&state).await;
+                    let root = format!("wrk_{:026}", 9);
+                    held.root = root.clone();
+                    jobs(db)
+                        .update_one(store::local(&held), doc! {"$set":{"root":&root}})
+                        .await
+                        .unwrap();
+                    let (_, thread) = start(&state, &Driver::default(), &held, &session).await;
+                    stub.foreign_target.store(true, SeqCst);
+                    stub.open_target.store(true, SeqCst);
+                    let mut part = work();
+                    part["root_id"] = json!(root);
+                    part["parent_id"] = json!(format!("wrk_{:026}", 3));
+                    part["depth"] = json!(depth);
+                    *stub.returned.lock().unwrap() = Some(part);
+                    *stub.ancestor.lock().unwrap() = Some(Value::Null);
+                    let made = Box::pin(requester::create::reserve(
+                        &state,
+                        &thread,
+                        requester::create::Request {
+                            department: None,
+                            predecessor: None,
+                            reviewer: None,
+                            max_revisions: None,
+                            expected_values: vec![],
+                            workspace: None,
+                            operation: Uuid::new_v4(),
+                            target: format!("agt_{:026}", 2).try_into().unwrap(),
+                            title: "Research".into(),
+                            goal: "Compare options".into(),
+                            criteria: vec![],
+                            coordination: false,
+                        },
+                    ))
+                    .await;
+                    assert_eq!(made.is_ok(), allowed, "depth {depth}: {made:?}");
+                    server.abort();
+                    db.drop().await.unwrap();
+                }
+            }),
+        )
+        .await
+}
+
+#[tokio::test]
 async fn workspace_access_loss_after_delegation_pauses_without_canceling_parts() {
     registration::TEST_READY
         .scope(

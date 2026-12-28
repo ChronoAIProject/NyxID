@@ -619,6 +619,7 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
     let data = records.lock().unwrap();
     assert_eq!(data.place["limits"]["period_seconds"], 86_400);
     assert_eq!(data.place["limits"]["max_runs_per_period"], 200);
+    assert_eq!(data.place["limits"]["max_depth"], 6);
     assert_eq!(data.connections.len(), 2);
     let private = data
         .connections
