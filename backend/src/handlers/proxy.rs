@@ -4303,6 +4303,9 @@ fn execute_resolved_proxy<'a>(
             None
         };
         if let Some(model_request) = &model_request {
+            if !model_request.is_setup() {
+                crate::turn_trace::current_milestone(Stage::Model);
+            }
             request.extensions_mut().insert(model_request.clone());
         }
         let result = crate::services::assistant_model_observer::CURRENT_MODEL
@@ -18981,13 +18984,26 @@ pub(crate) mod nyxbot_readiness_tests {
             "prompt_cache_key":"thread-1","text":{"verbosity":"medium"}
         })
         .to_string();
-        let response = model_call(&f.state, &auth, body)
+        let context =
+            crate::turn_trace::TurnContext::for_turn(&row.active_turn.as_ref().unwrap().turn_id);
+        let (bytes, trace) = crate::turn_trace::capture(async {
+            let response = crate::turn_trace::response(
+                context,
+                crate::turn_trace::Stage::Proxy,
+                model_call(&f.state, &auth, body),
+            )
             .await
             .expect("conversation-key model call must reach the upstream");
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+        })
+        .await;
+        let markers: Vec<_> = trace.iter().filter(|r| r["stage"] == "model").collect();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0]["span_id"], trace[0]["span_id"]);
+        assert_eq!(trace.last().unwrap()["phase"], "end");
         let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response["id"], "resp_1");
         assert_eq!(

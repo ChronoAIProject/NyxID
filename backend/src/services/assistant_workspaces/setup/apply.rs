@@ -320,6 +320,7 @@ pub(super) async fn stop(
                     s.reason = Some("unknown".into());
                 }
             }
+            plans::finished(db, tx, &current, &run).await?;
             let expiry = expire_version(db, tx, &current).await?;
             if !run.notified {
                 notify(db, tx, &current, &run, false, None).await?;
@@ -429,6 +430,7 @@ async fn change_prefix(
     next.creation = None;
     let mut version = next.clone();
     version.phase = "proposal".into();
+    version.app_plan = None;
     version.id = Uuid::new_v4().to_string();
     version.created_at = bson::DateTime::now().to_chrono();
     store::seal(state, &mut version, &payload).await?;
@@ -854,6 +856,10 @@ async fn notify(
     complete: bool,
     suggestion: Option<(&str, &str)>,
 ) -> AppResult<()> {
+    // An app-created chat has no model turn to continue. The card shows progress.
+    if head.app_plan.is_some() {
+        return Ok(());
+    }
     let source = doc! {
         "_id":&head.conversation_id,"user_id":&head.user_id,"role":"orchestrator",
         "guest_turn":{"$ne":true},"shared_agent_thread":{"$ne":true},"group_id":null,
@@ -1004,6 +1010,7 @@ async fn finish_in_session(
         set.insert("creation.notified", true);
     }
     if complete {
+        plans::finished(db, tx, head, run).await?;
         set.insert("expires_at", expire_version(db, tx, head).await?);
     }
     if rows
@@ -1029,7 +1036,8 @@ async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
     let (_, payload) = store::open(state, head, head.generation).await?;
     let plan: Plan = serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
     plan.validate(true)?;
-    if payload["create_ready"] != true
+    if json!(head.app_plan) != payload["receipt"]
+        || payload["create_ready"] != true
         || !complete(
             payload["resolved"]["agents"]
                 .as_array()

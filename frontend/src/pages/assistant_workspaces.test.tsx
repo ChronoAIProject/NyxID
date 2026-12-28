@@ -1029,6 +1029,46 @@ it("closes a silent stream after 15 seconds and resumes without timing out an id
   }
 });
 
+it("opens the next stream at once and backs off only consecutive failures", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let tries = 0;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.endpoint.includes("/events?") && [2, 3].includes(++tries)) {
+      return Response.json({ error: "unavailable" }, { status: 503 });
+    }
+    return request(args);
+  };
+  vi.useFakeTimers();
+  try {
+    const view = show();
+    const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await tick(2000);
+    expect(tries).toBe(1);
+    await act(async () => { stream.close(); });
+    await tick(10);
+    expect(tries).toBe(2);
+    await tick(1000);
+    expect(tries).toBe(3);
+    await tick(1500);
+    expect(tries).toBe(3);
+    await tick(500);
+    expect(tries).toBe(4);
+    await act(async () => { stream.close(); });
+    await tick(500);
+    expect(tries).toBe(4);
+    await tick(500);
+    expect(tries).toBe(5);
+    await act(async () => { event("retry", "42000"); });
+    await tick(41000);
+    expect(tries).toBe(5);
+    await tick(1000);
+    expect(tries).toBe(6);
+    view.unmount();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("reconnects after a draining server returns 503 and keeps the snapshot cursor", async () => {
   const request = globalThis.__nyxidAssistantHttpMock!;
   const attempts: string[] = [];
@@ -1128,6 +1168,7 @@ it("offers a fresh prefix after invalid and taken values without submitting it a
   const starts = dialog.getByRole("spinbutton");
   expect(starts).toHaveValue(200);
   expect(starts).toHaveAttribute("max", "5000");
+  expect(starts).toHaveAccessibleDescription("Enter a whole number from 1 to 5,000.");
   await user.clear(starts);
   await user.type(starts, "5001");
   expect(starts).toBeInvalid();
@@ -1188,6 +1229,7 @@ it("uses live daily caps and separate rolling limits before settings, a goal and
   show();
   await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
   await waitFor(() => expect(screen.getByRole("spinbutton")).toHaveAttribute("max", "450"));
+  expect(screen.getByRole("spinbutton")).toHaveAccessibleDescription("Enter a whole number from 1 to 450.");
   await user.keyboard("{Escape}");
   await user.click(screen.getByRole("button", { name: "Create work" }));
   await user.selectOptions(screen.getByLabelText("Assign to"), agent.id);
@@ -1200,20 +1242,58 @@ it("uses live daily caps and separate rolling limits before settings, a goal and
   expect(actions).toEqual([]);
 });
 
-it.each([["en", "This work reached its time limit."], ["zh-CN", "这项工作已达到时间上限。"], ["zh-TW", "這項工作已達到時間上限。"]])(
-  "translates the server's time limit in %s", async (language, reason) => {
-    location.item = item;
-    status = "failed";
-    planning = { failure: { code: "timeout", message: "This work reached its time limit." } };
+it.each([
+  ["zh-CN", "工作区设置", "请输入 1 到 1,200 之间的整数。"],
+  ["zh-TW", "工作區設定", "請輸入 1 到 1,200 之間的整數。"],
+])("shows the scaled Guild ceiling before saving in %s", async (language, settings, hint) => {
+  role = "owner";
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, limits: { period_seconds: 172800, max_runs_per_period: 30 } };
+    if (view === "period_use") return { used_up: false, limits: [
+      { metric: "runs", daily: true, seconds: 86400, limit: "600", used_up: false },
+    ] };
+  });
+  const user = userEvent.setup();
+  await appI18n.changeLanguage(language);
+  try {
+    show();
+    await user.click(await screen.findByRole("button", { name: settings }));
+    expect(await screen.findByText(hint!)).toBeVisible();
+    const field = screen.getByRole("spinbutton");
+    expect(field).toHaveAccessibleDescription(hint);
+    expect(field).toHaveAttribute("max", "1200");
+    await user.clear(field);
+    await user.type(field, "1201");
+    expect(field).toBeInvalid();
+    await user.keyboard("{Enter}");
+    expect(actions).toEqual([]);
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
+});
+
+it.each([
+  ["This work reached its time limit.", "Check the progress", "请检查进度", "請檢查進度"],
+  ["The agent could not provide the requested result fields.", "Check the required fields", "请检查字段要求", "請檢查欄位要求"],
+  ["This work needed confirmation. The action was not taken.", "Review the work details", "请查看工作详情", "請查看工作詳情"],
+  ["This work could not be completed safely.", "Check the instructions", "请检查工作要求", "請檢查工作要求"],
+] as const)("explains what to do after %s in each language", async (message, en, cn, tw) => {
+  location.item = item;
+  status = "failed";
+  planning = { failure: { message } };
+  for (const [language, next] of [["en", en], ["zh-CN", cn], ["zh-TW", tw]] as const) {
     await appI18n.changeLanguage(language);
     try {
       show();
-      expect(await screen.findByText(reason!)).toBeVisible();
+      expect(await screen.findByText(new RegExp(next))).toBeVisible();
+      if (language !== "en") expect(document.body.textContent).not.toContain(message);
     } finally {
       cleanup();
       await appI18n.changeLanguage("en");
     }
-  });
+  }
+});
 
 it("explains a reused prefix and rotates keys only after final refusals", async () => {
   delete location.workspace;
@@ -2424,6 +2504,7 @@ it("uses the service decision for new work and shows the payer and waits", async
       {...agent, id:agent.id.slice(0,-1)+"4", access:"workspace", name:"Reviewer", may_start:{allowed:false,obstacles:["reviewer"]}},
       {...agent, id:agent.id.slice(0,-1)+"5", access:"department", name:"Research", may_start:{allowed:true,obstacles:["disconnected"]}},
       {...agent, id:agent.id.slice(0,-1)+"6", access:"department", name:"Writer", may_start:{allowed:true,obstacles:["future"]}},
+      {...agent, id:agent.id.slice(0,-1)+"8", state:"future", name:"Unfamiliar"},
       {...agent, id:agent.id.slice(0,-1)+"7", last_seen_at:old, name:"Editor", may_start:{allowed:true,obstacles:["offline"]}},
     ]});
   };
@@ -2432,10 +2513,10 @@ it("uses the service decision for new work and shows the payer and waits", async
   await user.click(await screen.findByRole("button", {name:"Create work"}));
   const dialog = within(screen.getByRole("dialog"));
   expect(await dialog.findByRole("option", {name:/My NyxBot.*NyxID/})).toBeVisible();
-  expect(dialog.queryByRole("option", {name:/Private|Reviewer/})).toBeNull();
+  expect(dialog.queryByRole("option", {name:/Private|Reviewer|Unfamiliar/})).toBeNull();
   expect(dialog.getByRole("option", {name:/Artist.*Paused/})).toBeVisible();
   expect(dialog.getByRole("option", {name:/Research.*Waiting for a workspace connection/})).toBeVisible();
-  expect(dialog.queryByRole("option", {name:/Writer/})).toBeNull();
+  expect(dialog.getByRole("option", {name:/Writer.*Work may have to wait/})).toBeEnabled();
   expect(dialog.getByRole("option", {name:/Editor.*Offline.*Last seen 3 hours ago/})).toBeEnabled();
   expect(dialog.queryByRole("option", {name:/My NyxBot.*Offline/})).toBeNull();
   expect(dialog.getByRole("option", {name:/Translator.*Other product/})).toBeVisible();
@@ -3189,6 +3270,67 @@ it("keeps all three filters across an empty history page and resets its cursor o
   expect(screen.queryByText(/Asked you for a response/)).toBeNull();
 });
 
+it("keeps a mixed goal and all credit totals neutral and labels only the individual agents", async () => {
+  const row = { name: "Example", spend_micros: "257000", runs: "5", runs_of_unknown_cost: "4" };
+  const items = {
+    workspace: [{ ...row, id: workspace }],
+    root: [{ ...row, id: item }],
+    department: [{ ...row, id: department.id }],
+    agent: [
+      { ...row, id: agent.id, runs: "2", spend_micros: "0", runs_of_unknown_cost: "2", credit_source: "own_plan", tokens: "1200000" },
+      { ...row, id: pixel.id, runs: "3", runs_of_unknown_cost: "2", credit_source: "pending" },
+    ],
+  };
+  activityPage((view, params) => view === "usage" ? Response.json({
+    counted_since: "2026-01-01T00:00:00Z", items: items[params.get("by") as keyof typeof items],
+  }) : undefined);
+  expect(await screen.findByText("Own AI plan · 2 runs · 1.2M tokens")).toHaveClass("text-muted-foreground");
+  expect(screen.getAllByText("0.257 credits")).toHaveLength(4);
+  expect(screen.getAllByText("4 runs used no NyxID credits")).toHaveLength(3);
+  expect(screen.getByText("2 runs not charged yet").parentElement).toHaveTextContent("0.257 credits");
+  expect(screen.getByText("Agents that run on their own AI plan use no credits. A charge that NyxID still has to count appears here a little later.")).toBeVisible();
+  expect(screen.getAllByText("Who pays today").length).toBeGreaterThan(0);
+  expect(screen.queryByText(/Incomplete · cost missing/)).toBeNull();
+});
+
+it.each([
+  ["en", "Own AI plan · 1 run", "1 run not charged yet", "2 runs used no NyxID credits"],
+  ["zh-CN", "自有 AI 套餐 · 1 次运行", "1 次运行尚未扣费", "2 次运行未使用 NyxID 额度"],
+  ["zh-TW", "自有 AI 方案 · 1 次執行", "1 次執行尚未扣款", "2 次執行未使用 NyxID 額度"],
+])("shows a neutral credit note with an older reader and exact agent notes in %s", async (language, own, pending, neutral) => {
+  await appI18n.changeLanguage(language);
+  try {
+    const row = { name: "Example", spend_micros: "0", runs: "2", runs_of_unknown_cost: "1" };
+    activityPage((view, params) => {
+      if (view !== "usage") return;
+      const by = params.get("by");
+      return Response.json({ counted_since: new Date().toISOString(), items: by === "root"
+        ? [{ ...row, id: item, runs_of_unknown_cost: "2" }] : by === "agent"
+        ? [{ ...row, id: agent.id, credit_source: "own_plan" }, { ...row, id: pixel.id, credit_source: "pending" }] : [] });
+    });
+    expect(await screen.findByText(own!)).toBeVisible();
+    expect(screen.getByText(pending!)).toBeVisible();
+    expect(screen.getByText(neutral!)).toHaveClass("text-muted-foreground");
+    expect(document.getElementById("cost-heading")!.closest("section")!.querySelector(".text-warning")).toBeNull();
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
+});
+
+it("keeps the unknown amount and warning for dollar costs", async () => {
+  activityPage((view, params) => {
+    if (view === "workspace") return Response.json({ ...place, spend_unit: "USD" });
+    if (view === "usage" && params.get("by") === "workspace") return Response.json({
+      counted_since: "2026-01-01T00:00:00Z",
+      items: [{ id: workspace, name: "Example", spend_micros: "0", runs: "2", runs_of_unknown_cost: "2" }],
+    });
+  });
+  expect(await screen.findByText("Incomplete · cost missing for 2 runs")).toHaveClass("text-warning");
+  expect(screen.getByText("Unknown", { selector: ".tabular-nums" })).toBeVisible();
+  expect(screen.queryByText(/Agents that run on their own/)).toBeNull();
+});
+
 it("renders private, incomplete, unknown and exact spend independently of rolling room", async () => {
   const u = userEvent.setup();
   const row = { runs: "2", runs_of_unknown_cost: "0", name: "Example" };
@@ -3211,9 +3353,9 @@ it("renders private, incomplete, unknown and exact spend independently of rollin
   });
   expect(await screen.findByText("10,000,000,000,000.000001 credits")).toBeVisible();
   expect(screen.getAllByText(/Not visible to you/)).toHaveLength(2);
-  expect(screen.getAllByText("0 credits")).toHaveLength(1);
-  expect(screen.getByText("Unknown", { selector: '[class="tabular-nums"]' })).toBeVisible();
-  expect(screen.getByText("Incomplete · cost missing for one run")).toBeVisible();
+  expect(screen.getAllByText("0 credits")).toHaveLength(2);
+  expect(screen.getByText("2 runs used no NyxID credits")).toBeVisible();
+  expect(screen.getByText("1 run used no NyxID credits")).toBeVisible();
   expect(screen.getByText("<img src=x>")).toBeVisible();
   expect(document.querySelector('img[src="x"]')).toBeNull();
   expect(screen.getAllByText("North").length).toBeGreaterThan(0);
@@ -3426,7 +3568,7 @@ it("explains each workspace move without guessing whether a computer is online",
   expect(passReason("no_answer_in_time")).toBe("No answer arrived in time.");
   expect(passReason("gone")).toBe("The agent or person is no longer available.");
   expect(passReason("no_access")).toBe("The agent did not have access.");
-  expect(passReason("disconnected")).toBe("The agent’s connection could not take work.");
+  expect(passReason("disconnected")).toBe("The agent was offline or had no working workspace connection.");
   expect(passReason("not_independent")).toBe("Someone who did not work on the result must review it.");
   expect(passReason("not_coordinator")).toBe("The agent is no longer the coordinator.");
   expect(passReason("future_reason")).toBe("The question moved.");
@@ -3850,6 +3992,54 @@ it("labels an offline computer on the list and offers reassignment beside its qu
   expect(actions).toEqual([]);
 });
 
+it.each(["detail", "map"])("qualifies the item and parts separately in the %s", async view => {
+  location.item = item;
+  planning = { cost: {
+    item: { status: "unknown", spend_micros: "0", runs_of_unknown_cost: "2" },
+    parts: { status: "incomplete", spend_micros: "257000" },
+  } };
+  if (view === "map") {
+    location.map = "work";
+    mapResponses(v => v === "work_tree" ? { as_of: position, partial: false, left_out: 0, root_id: item,
+      agents: [], outside: [], items: [{ ...entry, asks: [], handoffs: 0 }] } : undefined);
+  }
+  show();
+  const own = await screen.findByText("2 runs used no NyxID credits");
+  expect(own.parentElement).toHaveTextContent("This item · 0 credits");
+  const parts = screen.getByText("Some runs may not be counted");
+  expect(parts.parentElement).toHaveTextContent("All parts · 0.257 credits");
+  expect(own).toHaveClass("text-muted-foreground");
+  expect(parts).toHaveClass("text-muted-foreground");
+  expect(screen.getByText(/Agents that run on their own AI plan/)).toBeVisible();
+  expect(screen.queryByText(/total may be higher/)).toBeNull();
+});
+
+it("keeps a partial credit amount from an older replica qualified and hides private parts", async () => {
+  location.item = item;
+  planning = { cost: { item: { status: "incomplete", spend_micros: "257000" },
+    parts: { status: "hidden", runs_of_unknown_cost: "3" } } };
+  show();
+  expect((await screen.findByText("Some runs may not be counted")).parentElement).toHaveTextContent("This item · 0.257 credits");
+  expect(screen.getByText("All parts · Not visible to you")).toBeVisible();
+  expect(screen.queryByText("3 runs used no NyxID credits")).toBeNull();
+});
+
+it("retries the selected item cost when the Map tree succeeded", async () => {
+  location.item = item;
+  location.map = "work";
+  let reads = 0;
+  mapResponses(v => {
+    if (v === "work_tree") return { as_of: position, partial: false, left_out: 0, root_id: item,
+      agents: [], outside: [], items: [{ ...entry, asks: [], handoffs: 0 }] };
+    if (v === "item") return ++reads === 1 ? Response.json({ detail: "private" }, { status: 500 })
+      : { ...entry, cost: { item: { status: "incomplete", spend_micros: "257000", runs_of_unknown_cost: "1" } } };
+  });
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("1 run used no NyxID credits")).toBeVisible();
+  expect(reads).toBe(2);
+});
+
 it("separates the cost of the item from incomplete parts without displaying a false zero", async () => {
   location.item = item;
   planning = { cost: { item: { status: "reported", spend_micros: "1" }, parts: { status: "unknown" } } };
@@ -3962,4 +4152,37 @@ it("loads the current revision for the selected archived workspace only", async 
   expect(reads).toBe(1);
   await u.click(submit);
   await waitFor(() => expect(actions).toEqual([{ kind: "restore", revision: 27 }]));
+});
+
+it("keeps empty detail pages open until the last cursor", async () => {
+  location.item = item;
+  const sections = [
+    ["comments", "Comments", "No comments yet."],
+    ["runs", "Runs", "No runs yet."],
+    ["questions", "Questions and reviews", "No questions yet."],
+    ["parts", "Plan parts", "No plan parts yet."],
+  ] as const;
+  mapResponses((view, params) => {
+    if (!sections.some(([kind]) => kind === view)) return;
+    return params.has("cursor") ? { items: [] } : { items: [], next_cursor: "next" };
+  });
+  show();
+  for (const [, name, empty] of sections) {
+    const section = within((await screen.findByRole("heading", { name })).closest("section")!);
+    const more = await section.findByRole("button", { name: "Load more" });
+    expect(section.queryByText(empty)).toBeNull();
+    await userEvent.click(more);
+    expect(await section.findByText(empty)).toBeVisible();
+  }
+});
+
+it("reads a workspace total beyond an empty usage page", async () => {
+  activityPage((v, params) => {
+    if (v !== "usage" || params.get("by") !== "workspace") return;
+    const more = params.get("cursor") !== "total";
+    return Response.json({ items: more ? [] : [{ id: workspace, name: place.name, spend_micros: "37", runs: "1", runs_of_unknown_cost: "0" }],
+      counted_since: "2020-01-01T00:00:00Z", next_cursor: more ? "total" : null });
+  });
+  await userEvent.click(await screen.findByRole("button", { name: "Load more · Workspace spend" }));
+  expect(await screen.findByText("0.000037 credits")).toBeVisible();
 });

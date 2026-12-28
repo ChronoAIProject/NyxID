@@ -892,6 +892,8 @@ pub enum NodeScope<'a> {
 #[derive(Clone, Copy)]
 pub enum ServiceScope<'a> {
     Unrestricted,
+    /// The person's grant catalog, limited to connected workspace choices.
+    WorkspaceSetup,
     Allowed(&'a [String]),
     /// All reachable connections, with these exact identities preferred when
     /// a slug collision is resolved.
@@ -906,7 +908,7 @@ pub enum ServiceScope<'a> {
 impl ServiceScope<'_> {
     pub(crate) fn permits(&self, service: &McpToolService) -> bool {
         match self {
-            ServiceScope::Unrestricted => true,
+            ServiceScope::Unrestricted | ServiceScope::WorkspaceSetup => true,
             ServiceScope::Allowed(ids) => {
                 service.source.is_user_service() && ids.iter().any(|id| id == &service.service_id)
             }
@@ -929,7 +931,9 @@ impl ServiceScope<'_> {
 
     fn allows_user_service(&self, service: &UserService) -> bool {
         match self {
-            ServiceScope::Unrestricted | ServiceScope::Preferring(_) => true,
+            ServiceScope::Unrestricted
+            | ServiceScope::WorkspaceSetup
+            | ServiceScope::Preferring(_) => true,
             ServiceScope::Allowed(ids) => ids.iter().any(|id| id == &service.id),
             ServiceScope::Organization { access } => {
                 access.allows_service(service)
@@ -1509,10 +1513,10 @@ async fn load_user_tools_with_grants(
         let mut executable = true;
         if svc.requires_user_credential {
             if let Some(conn) = conn_map.get(svc.id.as_str()) {
-                if conn.credential_encrypted.is_none() && !node_route_set.contains(svc.id.as_str())
-                {
-                    executable = false;
-                }
+                let stored = conn.credential_encrypted.as_ref().is_some_and(|bytes| {
+                    !matches!(service_scope, ServiceScope::WorkspaceSetup) || !bytes.is_empty()
+                });
+                executable = stored || node_route_set.contains(svc.id.as_str());
             } else {
                 continue;
             }
@@ -1546,11 +1550,7 @@ async fn load_user_tools_with_grants(
     // Phase 2: Load UserService tools (personal + org-shared)
     // -----------------------------------------------------------------------
 
-    let CallableUserServices {
-        selected: all_user_services,
-        shadowed_connections,
-        catalogs,
-    } = load_callable_user_services(
+    let mut connections = load_callable_user_services(
         db,
         node_ws_manager,
         user_id,
@@ -1560,6 +1560,24 @@ async fn load_user_tools_with_grants(
         options,
     )
     .await?;
+
+    if matches!(service_scope, ServiceScope::WorkspaceSetup) {
+        Box::pin(workspace::connected(
+            db,
+            user_id,
+            grants,
+            options.providers,
+            &node_route_set,
+            &mut valid_platform_services,
+            &mut connections,
+        ))
+        .await?;
+    }
+    let CallableUserServices {
+        selected: all_user_services,
+        shadowed_connections,
+        catalogs,
+    } = connections;
 
     // Executable discovery deduplicates executable rows. Authorization retains
     // an offline connection's identity too; a platform copy must not silently
@@ -2560,10 +2578,15 @@ async fn load_callable_user_services(
             .await?
     };
     // Map key ID -> credential_type for distinguishing node_managed from real keys
-    let active_key_map: HashMap<&str, &str> = active_api_keys
-        .iter()
-        .map(|k| (k.id.as_str(), k.credential_type.as_str()))
-        .collect();
+    let mut active_key_map = HashMap::new();
+    for key in &active_api_keys {
+        if matches!(service_scope, ServiceScope::WorkspaceSetup)
+            && !Box::pin(proxy_service::credential_is_materializable(db, key)).await?
+        {
+            continue;
+        }
+        active_key_map.insert(key.id.as_str(), key.credential_type.as_str());
+    }
 
     // Precompute "is any routing candidate dispatchable?" per node-routed
     // service so `classify_credential` can report a tool as executable
@@ -4293,6 +4316,7 @@ type ServiceApprovalWait = Box<
 
 pub(crate) mod github;
 mod published;
+mod workspace;
 pub(crate) use published::available_without_chat;
 pub use published::prepare_chat_proxy_tool_call;
 

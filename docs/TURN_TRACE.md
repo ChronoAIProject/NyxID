@@ -63,7 +63,7 @@ The closed schema contains:
 | `span_id`, `parent_span_id` | Nonzero lowercase 16hex ID; parent is optional. |
 | `request_id` | Server-issued UUID v4 for this operation; arbitrary upstream request IDs are excluded. |
 | `phase` | `start`, `end`, `link`, `milestone`. |
-| `stage` | `ingress`, `admission`, `execution`, `capacity_wait`, `skill_preload`, `engine`, `runtime_prepare`, `runtime_start`, `model`, `first_output`, `tool`, `mcp`, `proxy`, `proxy_headers`, `proxy_body`, `node_headers`, `channel`, `channel_part`, `replay`, `gateway`, `platform`. The reader also accepts counterpart service stages: NyxAgent runtime preparation/start, model and tool operations, and CMA platform delivery. |
+| `stage` | `ingress`, `admission`, `execution`, `capacity_wait`, `skill_preload`, `engine`, `runtime_prepare`, `runtime_start`, `model`, `first_output`, `first_text`, `acknowledgement_created`, `acknowledgement_reused`, `tool`, `mcp`, `proxy`, `proxy_headers`, `proxy_body`, `node_headers`, `channel`, `channel_part`, `replay`, `gateway`, `platform`. The reader also accepts counterpart service stages: NyxAgent runtime preparation/start, model and tool operations, and CMA platform delivery. |
 | `outcome` | `completed`, `failed`, `cancelled`, `unknown`, `streamed`, `silent`, `confirmed`, `rejected`. Optional on nonterminal records. |
 | `duration_ms`, `http_status`, `error_code`, `part_index` | Optional bounded unsigned numbers. Duration is omitted when unmeasured. |
 | `ingress_request_id`, `related_turn_id` | Optional server-issued UUID links; no source capability/platform ID. |
@@ -113,6 +113,44 @@ platform confirmation. Native replay/snapshot handling retains its current owner
 barriers and legacy wire shapes; its future negotiated correlation contract is
 a counterpart rollout dependency. Execution and delivery outcomes stay separate.
 
+### Model and tool calls before first text
+
+The original POST subscription emits one `first_text` milestone immediately
+before yielding its first nonblank `block.delta`. Its `duration_ms` uses the
+[same handler clock as the phase histogram](SERVICE_MONITORING.md#listener-and-metric-contract).
+Reasoning, tool events, whitespace, resumed SSE and engine `first_output` do
+not qualify. Disconnects and turns without text can lack this milestone.
+The root `execution` settlement remains independent of client delivery.
+
+A NyxID `model` milestone marks the current `proxy` span after the live
+assistant model observer identifies a request on the service proxy or LLM
+gateway. Use its enclosing span for start and end. This counts observed model
+callbacks, including ones that fail after identification. It cannot establish
+provider inference, see calls bypassing NyxID, or recover unmarked callbacks.
+NyxAgent `model` and `tool` spans describe engine-side operations separately.
+Do not sum across producers or add nested/overlapping durations. A later call
+after a failure is a follow-up of unknown purpose unless the engine provides
+explicit retry evidence. No argument comparison or model strategy is inferred.
+
+NyxID `mcp` end records carry fixed classifications from dispatch, trusted
+decision metadata and [service outcomes](chat/08-nyxagent-engine.md#service-tool-outcomes).
+
+| Field | Values |
+| --- | --- |
+| `tool_family` | `tool_search`, `service_discovery`, `service_execution`, `workspace`, `other`. Direct and wrapped Workspace tools use the same native registries. |
+| `tool_outcome` | `success`, `waiting`, `rejected`, `failed`, `unknown`. Waiting and rejected decisions use the existing top-level `rejected` outcome. HTTP 200 alone establishes neither success nor consent. |
+| `failure_kind` | Optional `denied`, `invalid_acknowledgement`, `permission_mode`, `connection_unavailable`, `provider_resolution`, `invalid_arguments`, `downstream`, `transport`, `policy`, `stopped` or `unknown`. Success and waiting omit it. |
+
+A committed pending request emits `acknowledgement_created` or
+`acknowledgement_reused` on the current span. Reuse preserves the original
+card creation time. Neither milestone proves display, user action or execution.
+Aborted transaction attempts emit neither. Admission, card and first-text
+records include `process_ms`, a monotonic millisecond sample relative to a
+process-local origin. Compare it only within one `instance_id`. The reader
+reports admission observation to first new card and first new card to first
+text. Missing samples, reversed intervals and cross-process intervals are
+`null`. Correlation still uses exact turn and span identities across replicas.
+
 ## Admin reader
 
 Export the selected NDJSON records from service stdout, retaining their original
@@ -122,6 +160,27 @@ JSON fields. No network/database/credentials are needed by the reader:
 python3 scripts/turn-trace.py --trace-id 11111111-1111-4111-8111-111111111111 --input nyxid.ndjson nyxagent.ndjson cma.ndjson
 python3 scripts/turn-trace.py --trace-id 11111111111141118111111111111111 --input nyxid.ndjson --json
 ```
+
+To compare ordinary questions, confirmation flows, failed tools and Workspace
+assignments, retain the deployment version and task category alongside the
+export. Select the same task and version cohort before comparing counts.
+
+```sh
+python3 scripts/turn-trace.py --trace-id "$TURN" --input nyxid*.ndjson nyxagent*.ndjson --json |
+  jq '{coverage, iterations, calls: [.steps[] | select(.model_call_index or .tool_call_index) |
+      {service, span_id, parent_span_id, start, end, model_call_index, tool_call_index,
+       tool_family, tool_outcome, failure_kind}], milestones, execution}'
+```
+
+`iterations.calls` separates NyxID and NyxAgent. For each producer, the reader
+numbers distinct spans in observed start order from one. An end-only span sorts
+by its end and stays incomplete. Counts distinguish observed spans from starts
+and ends strictly before first text. Missing text or a missing producer leaves
+the corresponding counts unknown. Timestamps give observed order only. Check
+clock skew before interpreting close cross-replica events. Neither sequence
+numbers nor any correlation IDs are Prometheus labels. Older exports may lack
+model markers, tool classifications and milestones. Zero observed calls cannot
+prove that no calls occurred.
 
 The reader accepts out-of-order records, deduplicates exports, pairs spans,
 links bounded ingress records, and lists the longest observed operations. It

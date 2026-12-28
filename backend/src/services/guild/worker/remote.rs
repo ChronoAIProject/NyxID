@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::assistant_team_service::workspace_credential;
 use guild_client::contract::runtime::{Agent, AgentState};
 use tokio::time::Instant;
 
@@ -225,8 +226,9 @@ pub(super) struct Session {
 }
 pub(in crate::services::guild) fn ends(error: &guild_client::Error) -> bool {
     error.ends_run()
-        || matches!(error,guild_client::Error::Status{status,..} if matches!(status.as_u16(),403|404))
-        || matches!(error,guild_client::Error::Refused(r) if matches!(r.problem.status,403|404))
+        || error
+            .status()
+            .is_some_and(|status| matches!(status.as_u16(), 403 | 404))
 }
 
 const AGENT_STOPPED: &str = "agent_stopped";
@@ -454,16 +456,87 @@ enum Finish {
     Pause(Pause),
 }
 
-fn failure(code: &str, usage: Option<Usage>, retryable: bool) -> Finish {
-    let message = match code {
-        "cannot_complete" => "The agent could not provide the requested result fields.",
-        "confirmation_required" => "This work needed confirmation. The action was not taken.",
-        "timeout" => "This work reached its time limit.",
-        "delivery_timeout" => {
-            "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again."
+const FIELDS: &str = "The agent could not provide the requested result fields.";
+const CONFIRM: &str = "This work needed confirmation. The action was not taken.";
+const TIMEOUT: &str = "This work reached its time limit.";
+const DELIVERY: &str = "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.";
+const TOO_LONG: &str = "The result was longer than 20,000 characters, also after a second try.";
+const CREDENTIAL: &str =
+    "The result contained something that looks like a password or key, so it was not passed on.";
+const MODEL: &str = "The model could not finish its response.";
+const STOPPED: &str = "The agent was stopped before it finished the work.";
+const DISCONNECTED: &str = "The connection was lost before the agent finished responding.";
+const EMPTY: &str = "The agent returned an empty result.";
+const INPUT: &str = "The agent could not read the workspace input.";
+const CHILD: &str = "The agent could not read the results of the delegated work.";
+const UNSAFE: &str = "This work could not be completed safely.";
+
+// Only translate the fixed worker copy. An agent can also supply its own reason.
+pub(in crate::services::guild) fn failure_text(
+    message: &str,
+    language: crate::models::nyxbot_channel::NoticeLanguage,
+) -> &str {
+    use crate::models::nyxbot_channel::NoticeLanguage::*;
+    match (message, language) {
+        (FIELDS, Simplified) => "智能体未能提供所需的结果字段。请检查字段要求后再试。",
+        (FIELDS, Traditional) => "代理程式未能提供所需的結果欄位。請檢查欄位要求後再試。",
+        (CONFIRM, Simplified) => "这项工作需要确认，操作未执行。请查看工作详情后重新开始。",
+        (CONFIRM, Traditional) => "這項工作需要確認，操作未執行。請查看工作詳情後重新開始。",
+        (TIMEOUT, Simplified) => "这项工作已达到时间上限。请检查进度后再试。",
+        (TIMEOUT, Traditional) => "這項工作已達到時間上限。請檢查進度後再試。",
+        (DELIVERY, Simplified) => {
+            "组织智能体未能在 24 小时内提交结果。请检查智能体设置，然后重新启动工作。"
         }
-        _ => "This work could not be completed safely.",
-    };
+        (DELIVERY, Traditional) => {
+            "組織代理程式未能在 24 小時內提交結果。請檢查代理程式設定，然後重新啟動工作。"
+        }
+        (TOO_LONG, Simplified) => "第二次尝试后，结果仍超过 20,000 个字符。",
+        (TOO_LONG, Traditional) => "第二次嘗試後，結果仍超過 20,000 個字元。",
+        (CREDENTIAL, Simplified) => "结果中含有疑似密码或密钥的内容，因此未转交。",
+        (CREDENTIAL, Traditional) => "結果中含有疑似密碼或金鑰的內容，因此未轉交。",
+        (MODEL, Simplified) => "模型未能完成回复。",
+        (MODEL, Traditional) => "模型未能完成回覆。",
+        (STOPPED, Simplified) => "智能体在完成工作前被停止。",
+        (STOPPED, Traditional) => "代理程式在完成工作前被停止。",
+        (DISCONNECTED, Simplified) => "智能体尚未完成回复，连接就中断了。",
+        (DISCONNECTED, Traditional) => "代理程式尚未完成回覆，連線就中斷了。",
+        (EMPTY, Simplified) => "智能体返回了空结果。",
+        (EMPTY, Traditional) => "代理程式傳回了空白結果。",
+        (INPUT, Simplified) => "智能体未能读取工作区输入。",
+        (INPUT, Traditional) => "代理程式未能讀取工作區輸入。",
+        (CHILD, Simplified) => "智能体未能读取委派工作的结果。",
+        (CHILD, Traditional) => "代理程式未能讀取委派工作的結果。",
+        (UNSAFE, Simplified) => "无法安全完成这项工作。请检查工作要求和智能体权限后再试。",
+        (UNSAFE, Traditional) => "無法安全完成這項工作。請檢查工作要求和代理程式權限後再試。",
+        _ => message,
+    }
+}
+
+fn turn_failure(reply: Option<&engine::PostTurnReply>) -> &'static str {
+    let Some(reply) = reply else { return UNSAFE };
+    match reply.status.as_str() {
+        "completed" => return EMPTY,
+        "cancelled" => return STOPPED,
+        _ => {}
+    }
+    match reply.error_code.as_deref() {
+        Some("cancelled") => STOPPED,
+        Some("turn_lost" | "invalid_stream" | "model_interrupted" | "connection_lost") => {
+            DISCONNECTED
+        }
+        Some("first_byte_timeout" | "idle_timeout" | "turn_timeout" | "queue_timeout") => TIMEOUT,
+        Some(
+            "assistant_unavailable"
+            | "model_unavailable"
+            | "model_not_configured"
+            | "turn_failed"
+            | "upstream_error",
+        ) => MODEL,
+        _ => UNSAFE,
+    }
+}
+
+fn failure(code: &str, message: &str, usage: Option<Usage>, retryable: bool) -> Finish {
     Finish::Fail(Fail {
         failure: Failure {
             code: code.into(),
@@ -494,12 +567,41 @@ fn blocked(text: &str) -> Option<String> {
             if result.nyxid_work == "blocked"
                 && !result.reason.trim().is_empty()
                 && result.reason.chars().count() <= 500
-                && !crate::services::assistant_team_service::looks_secret(&result.reason) =>
+                && workspace_credential(&result.reason).is_none() =>
         {
             result.reason
         }
-        _ => "This work could not be completed safely.".into(),
+        _ => UNSAFE.into(),
     })
+}
+
+fn completed(
+    text: String,
+    row: &Run,
+    usage: Option<Usage>,
+) -> Result<Finish, values::Problem<'static>> {
+    if let Some(kind) = values::credential(&text) {
+        return Err(values::Problem::Credential(kind));
+    }
+    if let Some(reason) = blocked(&text) {
+        return Ok(failure("cannot_complete", &reason, usage, false));
+    }
+    let result = if row.expects_values {
+        values::submission(&text)?
+    } else {
+        values::check_length(&text)?;
+        Submission {
+            summary: text,
+            output: None,
+        }
+    };
+    Ok(Finish::Submit(Submit {
+        result,
+        artifacts: vec![],
+        model: None,
+        usage,
+        continuation: None,
+    }))
 }
 
 pub(super) async fn settle(
@@ -578,7 +680,19 @@ pub(super) async fn settle(
                 })
             }
             Some(authorization::WAIT) => Finish::Pause(authorization::pause(state, row, usage)?),
-            Some(code) => failure(code, usage, false),
+            Some(code) => {
+                let message = match code {
+                    "cannot_complete" => FIELDS,
+                    "turn_failed" => MODEL,
+                    "confirmation_required" => CONFIRM,
+                    "timeout" => TIMEOUT,
+                    "delivery_timeout" => DELIVERY,
+                    "input_unavailable" => INPUT,
+                    "child_unavailable" => CHILD,
+                    _ => UNSAFE,
+                };
+                failure(code, message, usage, false)
+            }
             None => {
                 let result = engine::post_turn_reply(
                     db,
@@ -587,47 +701,29 @@ pub(super) async fn settle(
                     row.turn_id.as_deref().ok_or_else(invalid)?,
                 )
                 .await?;
-                let interrupted = result
-                    .as_ref()
-                    .is_none_or(|r| r.status != "completed" || r.text.trim().is_empty());
-                if let Some(reply) = result.filter(|r| {
-                    r.status == "completed"
-                        && !r.text.trim().is_empty()
-                        && (row.expects_values
-                            || r.text.chars().count() <= limits::MAX_SUMMARY_CHARS)
-                        && !crate::services::assistant_team_service::looks_secret(&r.text)
-                }) {
-                    if let Some(reason) = blocked(&reply.text) {
-                        Finish::Fail(Fail {
-                            failure: Failure {
-                                code: "cannot_complete".into(),
-                                message: reason,
-                            },
-                            retryable: false,
-                            usage,
-                        })
-                    } else {
-                        let result = if !row.expects_values {
-                            Submission {
-                                summary: reply.text,
-                                output: None,
+                match result {
+                    Some(reply) if reply.status == "completed" && !reply.text.trim().is_empty() => {
+                        let limit = values::correction_limit(row);
+                        match completed(reply.text, row, usage) {
+                            Ok(finish) => finish,
+                            Err(values::Problem::TooLong(_)) if row.value_attempt >= limit => {
+                                failure("cannot_complete", TOO_LONG, usage, false)
                             }
-                        } else if let Some(result) = values::submission(&reply.text) {
-                            result
-                        } else {
-                            return values::correct(state, db, row, &[]).await;
-                        };
-                        Finish::Submit(Submit {
-                            result,
-                            artifacts: vec![],
-                            model: None,
-                            usage,
-                            continuation: None,
-                        })
+                            Err(values::Problem::Credential(_)) if row.value_attempt >= limit => {
+                                failure("cannot_complete", CREDENTIAL, usage, false)
+                            }
+                            Err(problem) => return values::correct(state, db, row, problem).await,
+                        }
                     }
-                } else {
-                    let retryable = interrupted && recovery::guarded(db, row).await?.is_none();
-                    failure("turn_failed", usage, retryable)
+                    other => {
+                        let retryable = recovery::guarded(db, row).await?.is_none();
+                        failure(
+                            "turn_failed",
+                            turn_failure(other.as_ref()),
+                            usage,
+                            retryable,
+                        )
+                    }
                 }
             }
         }
@@ -773,7 +869,13 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
                         .iter()
                         .any(|e| e.field.starts_with("/result/output/values")))
             {
-                return values::correct(state, db, row, &problem.problem.errors).await;
+                return values::correct(
+                    state,
+                    db,
+                    row,
+                    values::Problem::Fields(&problem.problem.errors),
+                )
+                .await;
             }
             if matches!(action, Finish::Submit(_))
                 && e.code() == Some(guild_client::contract::error::ErrorCode::OpenChildren)
@@ -796,7 +898,53 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
 }
 
 /// A definitive refusal may reveal a child created outside this runtime.
-/// List once per refusal. Subsequent wakes use the local signed receipt index.
+/// Reconcile once per refusal. Save only a complete scan for subsequent wakes.
+/// An empty page with a cursor proves nothing.
+async fn open_parts(
+    session: &Session,
+    parent: &WorkItemId,
+    root: &str,
+) -> AppResult<Option<Vec<String>>> {
+    let mut query = WorkItemQuery {
+        parent_id: Some(parent.clone()),
+        limit: Some(200),
+        ..Default::default()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut open = Vec::new();
+    let mut positions = std::collections::HashSet::new();
+    loop {
+        let page = session
+            .client
+            .list_work_items(&session.held.workspace_id, &query)
+            .await
+            .map_err(|e| {
+                session.directory.rejected(&e);
+                AppError::Internal("Workspace reconciliation deferred".into())
+            })?;
+        for item in page.items {
+            if item.workspace_id != session.held.workspace_id
+                || item.parent_id.as_ref() != Some(parent)
+                || item.root_id.as_str() != root
+                || !seen.insert(item.id.clone())
+                || seen.len() > 200
+            {
+                return Ok(None);
+            }
+            if !item.is_over() && !item.status.is_terminal() {
+                open.push(item.id.to_string());
+            }
+        }
+        let Some(next) = page.next_cursor else {
+            return Ok((!seen.is_empty()).then_some(open));
+        };
+        if next.is_empty() || next.len() > 512 || !positions.insert(next.clone()) {
+            return Ok(None);
+        }
+        query.cursor = Some(next);
+    }
+}
+
 pub(super) async fn children_closed(
     db: &Database,
     row: &Run,
@@ -810,36 +958,16 @@ pub(super) async fn children_closed(
         ids.clone()
     } else {
         let parent = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
-        let query = WorkItemQuery {
-            parent_id: Some(parent.clone()),
-            limit: Some(200),
-            ..Default::default()
-        };
-        let page = session
-            .client
-            .list_work_items(&session.held.workspace_id, &query)
-            .await
-            .map_err(|e| {
-                session.directory.rejected(&e);
-                AppError::Internal("Workspace reconciliation deferred".into())
-            })?;
-        if page.next_cursor.is_some()
-            || page.items.is_empty()
-            || page.items.iter().any(|w| {
-                w.workspace_id != session.held.workspace_id
-                    || w.parent_id.as_ref() != Some(&parent)
-                    || w.root_id.as_str() != row.root
-            })
-        {
+        let Some(ids) = tokio::time::timeout(
+            limits::DIRECTORY_TIMEOUT,
+            open_parts(session, &parent, &row.root),
+        )
+        .await
+        .map_err(|_| AppError::Internal("Workspace reconciliation deferred".into()))??
+        else {
             turn::latch(db, row, "child_unavailable").await?;
             return Ok(false);
-        }
-        let ids: Vec<_> = page
-            .items
-            .into_iter()
-            .filter(|w| !w.status.is_terminal())
-            .map(|w| w.id.to_string())
-            .collect();
+        };
         change(db, row, doc! {"open_children":&ids}).await?;
         ids
     };

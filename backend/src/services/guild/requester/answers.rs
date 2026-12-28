@@ -57,7 +57,7 @@ pub(super) fn reason(reason: PassReason) -> Option<&'static str> {
         NoAnswerInTime => "did not answer in time",
         Gone => "was no longer available",
         NoAccess => "did not have permission to answer",
-        Disconnected => "had no workspace connection that could take work",
+        Disconnected => "was offline or had no working workspace connection",
         NotIndependent => "worked on the result and could not review it",
         NotCoordinator => "was no longer the coordinator",
         Unknown => return None,
@@ -105,7 +105,8 @@ pub(super) async fn result(a: &Access, row: &Link) -> AppResult<Reply> {
     Ok(Reply {
         data,
         notice_text: answer.filter(|text| {
-            text.chars().count() <= limits::MAX_SUMMARY_CHARS && !team::looks_secret(text)
+            text.chars().count() <= limits::MAX_SUMMARY_CHARS
+                && team::workspace_credential(text).is_none()
         }),
         by: if ask.state == AskState::Answered {
             ask.answered_by
@@ -121,18 +122,19 @@ pub(super) async fn refresh(
     row: &Link,
 ) -> AppResult<Option<Duration>> {
     let thread = access::thread(db, row).await?;
-    access::local(db, row, &thread).await?;
-    let a = Access::load(state, row).await?;
+    access::local_for(db, row, &thread, access::Usage::delivery(row)).await?;
+    let a = Access::delivery(state, row, false).await?;
     if a.info.stopped.is_some() {
         return Err(deferred());
     }
     let ask = read(&a, row).await?;
     let revision = i64::try_from(ask.revision.0).map_err(|_| invalid())?;
-    let final_answer = matches!(ask.state, AskState::Answered | AskState::Canceled);
+    let final_answer = ask.state != AskState::Open;
     let edge = row.communication.as_ref().ok_or_else(invalid)?;
     let mut update =
         doc! {"$set":{"check_answer":false,"revision":revision,"terminal":final_answer}};
-    let notify = revision > row.revision
+    let notify = ask.state != AskState::Unknown
+        && revision > row.revision
         && (final_answer || ask.escalated_from.is_some())
         && !edge.waiting();
     if notify {

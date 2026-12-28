@@ -1142,6 +1142,7 @@ pub const MAX_ALSO_DELIVER: usize = 4;
 pub(crate) struct PostTurnReply {
     pub text: String,
     pub status: String,
+    pub error_code: Option<String>,
     #[serde(default)]
     pub post_turn_deliver_also: Vec<ChannelOrigin>,
 }
@@ -1160,7 +1161,7 @@ pub(crate) async fn post_turn_reply(
             conversation_id,
             turn_id,
         ))
-        .projection(doc! {"text": 1, "status": 1, "post_turn_deliver_also": 1})
+        .projection(doc! {"text": 1, "status": 1, "error_code": 1, "post_turn_deliver_also": 1})
         .await?)
 }
 
@@ -3393,6 +3394,7 @@ async fn begin_owner_turn_with_handoff(
             gallery_skillset: None,
             meta_grant: None,
             title_language: None,
+            workspace_notice_language: None,
             automation_v2: false,
             artifact_head: None,
             collaboration: None,
@@ -3502,6 +3504,14 @@ async fn begin_owner_turn_with_handoff(
         return Err(AppError::Forbidden(
             "Visitor setup only accepts its system event".into(),
         ));
+    }
+    if start.origin == TurnOrigin::User
+        && start.owner_instruction_source == Some(OwnerInstructionSource::FirstPartyOwner)
+        && !start.guest
+        && start.channel.is_none()
+        && let Some(tag) = start.title_language.as_deref()
+    {
+        row.workspace_notice_language = Some(super::channel_notices::ui_language(tag));
     }
     if row.message_count == 0
         && super::assistant_title_service::eligible(&row)

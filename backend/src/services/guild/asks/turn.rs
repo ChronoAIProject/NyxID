@@ -23,7 +23,7 @@ enum Choice {
 fn safe(text: &str) -> bool {
     !text.trim().is_empty()
         && text.chars().count() <= 6000
-        && !assistant_team_service::looks_secret(text)
+        && assistant_team_service::workspace_credential(text).is_none()
 }
 
 pub(super) fn parse(input: &context::Input, text: &str) -> Result<Answer, Reason> {

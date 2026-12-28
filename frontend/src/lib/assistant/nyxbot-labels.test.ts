@@ -464,3 +464,12 @@ it("keeps the agent and workspace names on grouped confirmation notices", async 
     expect(notice.summary).toContain("atlas (Test)\nscout (Studio)");
   }
 });
+
+it.each([
+  ["en", "Team [A] prepared this team."],
+  ["zh-CN", "Team [A] 准备了这个团队方案。"],
+  ["zh-TW", "Team [A] 準備了這個團隊方案。"],
+])("keeps the registered app name literal in %s", async (language, expected) => {
+  await appI18n.changeLanguage(language);
+  expect(describeEventNotice("Team [A] prepared this team.").summary).toBe(expected);
+});

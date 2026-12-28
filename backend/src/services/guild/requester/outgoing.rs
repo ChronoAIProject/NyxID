@@ -31,7 +31,11 @@ pub(super) async fn paused_target(a: &Access, row: &Link) -> String {
 pub(super) fn message_text(args: &Value) -> AppResult<&str> {
     args["text"]
         .as_str()
-        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 8000 && !team::looks_secret(s))
+        .filter(|s| {
+            !s.trim().is_empty()
+                && s.chars().count() <= 8000
+                && team::workspace_credential(s).is_none()
+        })
         .ok_or_else(|| AppError::ValidationError("Use a short message without credentials.".into()))
 }
 

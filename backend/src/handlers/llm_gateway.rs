@@ -346,6 +346,9 @@ pub async fn llm_proxy_request(
         .scope(
             model,
             trace.response(crate::turn_trace::Stage::Proxy, async move {
+                if crate::services::assistant_model_observer::current().is_some() {
+                    crate::turn_trace::current_milestone(crate::turn_trace::Stage::Model);
+                }
                 let diagnostic =
                     super::invocation_diagnostics::HttpInvocation::start(&state, &mut request);
                 if diagnostic.is_none() {
@@ -1113,6 +1116,9 @@ pub fn gateway_request(
             .scope(
                 model,
                 trace.response(crate::turn_trace::Stage::Proxy, async move {
+                    if crate::services::assistant_model_observer::current().is_some() {
+                        crate::turn_trace::current_milestone(crate::turn_trace::Stage::Model);
+                    }
                     let diagnostic = super::invocation_diagnostics::HttpInvocation::start(
                         &state.0,
                         &mut request,

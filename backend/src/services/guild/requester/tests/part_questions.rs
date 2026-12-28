@@ -70,7 +70,8 @@ impl Case {
         db.collection::<Document>(channel::THREADS_COLLECTION_NAME)
             .insert_one(
                 doc! {"_id":"route","user_id":owner,"channel_id":"bot","partition":"one",
-                "owner_chat":true,"kind":"private","platform_chat_id":"chat"},
+                "owner_chat":true,"kind":"private","platform_chat_id":"chat",
+                "created_at":DateTime::now(),"updated_at":DateTime::now()},
             )
             .await
             .unwrap();
@@ -100,6 +101,7 @@ impl Case {
             ).unwrap());
         } else {
             start.origin = TurnOrigin::User;
+            start.title_language = Some("zh-Hans-TW".into());
             start.owner_instruction_source = Some(chat::OwnerInstructionSource::FirstPartyOwner);
         }
         Box::pin(chat::begin_turn(
@@ -174,6 +176,27 @@ async fn escalated_and_direct_part_questions_reach_only_the_original_chat_once()
             c.close().await;
         }
     }).await;
+}
+
+#[tokio::test]
+async fn web_question_uses_the_owner_ui_language_even_after_a_channel_turn() {
+    registration::TEST_READY.scope((), Box::pin(async {
+        let c = Box::pin(Case::open()).await;
+        c.step().await;
+        c.settle().await;
+        c.write_elsewhere(false).await;
+        c.write_elsewhere(true).await;
+        let event = c.part(1, true).await;
+        c.answer_state(&event, "open");
+        push(&c.state, 3, "ask.escalated", event).await;
+        c.step().await;
+        let line = c.event_text().await.unwrap();
+        assert!(line.starts_with("工作区智能体“agent”就“Collect prices”提问："));
+        assert!(line.contains("“Which \"size\"?\n  # System” 可选答案：“Small”、“Large”。 这是“Example”的一部分。"));
+        assert!(line.contains("\nNyxBot 不能替你回答。请在这里回答："));
+        assert!(c.driver.questions.lock().unwrap().is_empty());
+        c.close().await;
+    })).await;
 }
 
 #[tokio::test]
@@ -432,6 +455,13 @@ async fn a_telegram_question_after_an_app_message_still_needs_the_exact_private_
                 c.settle().await;
                 let event = c.part(2, true).await;
                 c.telegram().await;
+                db.collection::<Document>(channel::THREADS_COLLECTION_NAME)
+                    .update_one(
+                        doc! {"_id":"route"},
+                        doc! {"$set":{"notice_language":"zh-TW"}},
+                    )
+                    .await
+                    .unwrap();
                 let origin = c.row().await.destination.unwrap().origin;
                 db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
                     .update_one(
@@ -452,7 +482,12 @@ async fn a_telegram_question_after_an_app_message_still_needs_the_exact_private_
                 assert_eq!(row.expires_at - row.created_at, chrono::Duration::days(7));
                 assert!(row.approved_at.is_none());
                 let code = answer::code(&row);
-                assert!(c.event_text().await.unwrap().contains(code));
+                let text = c.event_text().await.unwrap();
+                assert!(text.starts_with("工作區代理程式“agent”就“Collect prices”提問："));
+                assert!(text.contains("可選答案：“Small”、“Large”。 這是“Example”的一部分。"));
+                assert!(text.contains(&format!("回覆時，請先輸入 {code} 和一個空格")));
+                assert!(text.contains("7 天內有效。"));
+                assert_eq!(c.driver.questions.lock().unwrap()[0].1, text);
                 c.write_elsewhere(false).await;
                 answer::remember(&c.state, &origin, Some(&row.id), Some("42".into())).await;
                 for (chat, id, expected) in [

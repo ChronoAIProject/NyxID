@@ -3541,8 +3541,11 @@ suggestion prompt so NyxBot can guide setup.
 
 First-party turn requests may send `Accept-Language`, a bounded language tag.
 Web reads the active UI locale from the shared i18next instance, including live
-language switches; native sends its device locale. Only the first owner input
-captures it as the optional
+language switches; native sends its device locale. A first-party owner message also
+updates the optional `workspace_notice_language` in the same transaction for
+[workspace question and failure notices](14-guild.md#answers-from-a-private-chat).
+This display preference never enters agent instructions. Only the first owner input
+captures the title hint as the optional
 `AssistantConversation.title_language`, in the turn-admission transaction. It is
 not forwarded to NyxAgent or included in executable instructions. The isolated,
 tool-free utility title request has a separate `ui_language` fallback hint.

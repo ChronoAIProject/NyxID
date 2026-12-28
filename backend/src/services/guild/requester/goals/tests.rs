@@ -430,6 +430,9 @@ fn question_reviews_keep_exact_text_separate_from_messages() {
 async fn workspace_goal_sets_an_independent_reviewer_and_revision_limit() {
     scenario(async |c| {
         let mut args = c.goal().await;
+        args["department_id"] = json!(id("dep"));
+        assert!(c.call(CREATE, &args).await.1);
+        args.as_object_mut().unwrap().remove("department_id");
         args["reviewer"] = json!(id("agt"));
         args["max_revisions"] = json!(2);
         assert!(c.call(CREATE, &args).await.1);
@@ -682,7 +685,13 @@ async fn workspace_goal_preserves_the_request_and_only_its_stated_limits() {
         .as_str()
         .unwrap();
     assert!(advice.contains("stated limits") && advice.contains("workspace instructions"));
+    assert!(advice.contains("verbatim once") && advice.contains("Add no conditions"));
+    assert!(advice.contains("Never infer a project from a workspace or department"));
+    assert!(advice.contains("the repository you work in"));
     for goal in [
+        "In Cedar ask Documentation to change the export command. No review. Do not push.",
+        "Fix the export in Example/Maps. No pull request.",
+        "Fix the export in the repository you work in. Do not push.",
         "Give nyxid-coder issue 3889 of ChronoAIProject/NyxID.",
         "Let nyxid-coder write a haiku.",
         "Let nyxid-coder fix this and open a pull request.\nDo not merge.",
@@ -931,6 +940,25 @@ async fn pending_receipt_survives_lost_reply_without_a_second_intent() {
         let calls = c.remote.created.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0], calls[1]);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn history_requires_the_exact_revision_even_after_an_empty_page() {
+    scenario(async |c| {
+        c.team();
+        let args = c.goal().await;
+        let mut w = work();
+        w["assignee"] = Value::Null;
+        c.set("work-items/T-1", w.clone());
+        let query = json!({"workspace":args["workspace"],"item":"T-1"});
+        c.set("work-items/involved", json!({"items":[w]}));
+        let detail = c.ok("guild_get_work", &query).await;
+        assert_eq!(detail["items"][0]["goal"], w["goal"]);
+        w["revision"] = json!(99);
+        c.set("work-items/involved", json!({"items":[w]}));
+        assert!(c.call("guild_get_work", &query).await.1);
     })
     .await
 }
@@ -1825,7 +1853,9 @@ async fn roster_redacts_capabilities_and_a_guessed_unrelated_key_fails_closed() 
         unseen["assignee"]["id"]=json!(other());
         c.set("work-items/T-1",unseen);
         assert!(c.call("guild_get_work",&json!({"workspace":args["workspace"],"item":"T-1"})).await.1);
-        assert_eq!(facts::text("Bearer nyxid_ag_example",3),"[withheld]");
+        let token = format!("Bearer nyxid_ag_{}", Uuid::new_v4().simple());
+        assert_eq!(facts::text(&token,3),"[withheld]");
+        assert_eq!(facts::text("Bearer nyxid_ag_example",3),"Bea…");
     }).await
 }
 

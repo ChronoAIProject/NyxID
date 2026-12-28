@@ -131,9 +131,19 @@ impl Access {
         row: &Job,
         finishing: bool,
     ) -> AppResult<Option<(guild_client::contract::runtime::Agent, String)>> {
+        let mut filter = store::share(row);
+        if finishing && !row.turns.is_empty() {
+            // Sync can record the switch before the original reply is sent.
+            // Only an answer that was already underway may still count.
+            filter.insert(
+                "status",
+                doc! {"$in":["active","pending","retrying","disabled"]},
+            );
+            filter.insert("ended_generation", doc! {"$ne":row.generation});
+        }
         let Some(share) = db
             .collection::<Share>(guild_share::COLLECTION_NAME)
-            .find_one(store::share(row))
+            .find_one(filter)
             .await?
         else {
             if !row.owner_kind.is_person()

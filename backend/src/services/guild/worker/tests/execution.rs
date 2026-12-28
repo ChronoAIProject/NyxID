@@ -1368,6 +1368,7 @@ async fn late_result(
         state,
         thread,
         requester::create::Request {
+            department: None,
             reviewer: None,
             max_revisions: None,
             expected_values: vec![],

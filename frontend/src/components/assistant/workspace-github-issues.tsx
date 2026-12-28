@@ -21,7 +21,7 @@ import { ApiError } from "@/lib/api-error";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import {
-  agent, department, githubConnections, githubWork,
+  agent, department, githubConnections, githubWork, mayReceiveWork,
   type Actor, type Agent, type Department, type GithubReview, type GithubWork, type RecurringOp,
 } from "@/schemas/assistant_workspaces";
 
@@ -165,7 +165,7 @@ function IssueForm({ board, member, agents, departments, action, row, link, clos
     connections.isSuccess && !choices.length ? "manual" : "");
   const leads = departments.rows.flatMap(d => d.state === "active" && d.leader?.type === "agent"
     ? [{ id: d.id, name: d.name, lead: d.leader.id }] : []);
-  const eligible = agents.rows.filter(a => a.may_start?.allowed);
+  const eligible = agents.rows.filter(mayReceiveWork);
   const keeping = !!row && fields.assignee === initial;
   const lead = keeping && row?.department_id ? row.assignee?.id : leads.find(d => d.id === fields.assignee)?.lead;
   const initialAgent = link?.row.target_name ?? agents.rows.find(a => a.id === row?.assignee?.id)?.name ?? row?.assignee?.id;

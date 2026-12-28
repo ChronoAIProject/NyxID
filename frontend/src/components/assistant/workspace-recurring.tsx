@@ -17,7 +17,7 @@ import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { GithubIssues, GithubProposal } from "./workspace-github-issues";
 import { ApiError } from "@/lib/api-error";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
-import { recurring, recurringReview, type Actor, type Agent, type Department, type Recurring, type RecurringOp } from "@/schemas/assistant_workspaces";
+import { mayReceiveWork, recurring, recurringReview, type Actor, type Agent, type Department, type Recurring, type RecurringOp } from "@/schemas/assistant_workspaces";
 import { dayName, describeSchedule, expression, frequencyLabel, intervals, localStart, timing } from "./workspace-recurrence";
 
 const secondary = "type-secondary text-text-secondary";
@@ -222,7 +222,7 @@ function Editor({ props, selection: { row, action }, close }: {
     };
     submit.mutate({ kind: "recurring", command }, { onSuccess: close });
   });
-  const choices = agents.rows.filter(a => a.may_start?.allowed);
+  const choices = agents.rows.filter(mayReceiveWork);
   const leads = departments.rows.flatMap(d =>
     d.state === "active" && d.leader?.type === "agent" ? [{ department: d, lead: d.leader.id }] : []);
   const lead = leads.find(d => d.department.id === fields.assignee)?.lead;

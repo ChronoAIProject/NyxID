@@ -3693,6 +3693,7 @@ async fn turns_inner(
     let mut response = subscribe_events(
         receiver,
         LiveReply::new(state.jobs.assistant.clone()),
+        row.active_turn.as_ref().map(|turn| turn.turn_id.clone()),
         started,
     );
     if first_party
@@ -4051,7 +4052,12 @@ pub(super) async fn restart_metadata(
 
 #[cfg(test)]
 pub(crate) fn subscribe_events_for_test(receiver: broadcast::Receiver<Value>) -> Response {
-    subscribe_events(receiver, LiveReply::new(Default::default()), Instant::now())
+    subscribe_events(
+        receiver,
+        LiveReply::new(Default::default()),
+        None,
+        Instant::now(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -4109,6 +4115,7 @@ pub async fn resume_events(
 fn subscribe_events(
     mut receiver: broadcast::Receiver<Value>,
     mut timing: LiveReply,
+    turn: Option<String>,
     started: Instant,
 ) -> Response {
     let stream = async_stream::stream! {
@@ -4118,7 +4125,10 @@ fn subscribe_events(
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
-            timing.event(&event, started.elapsed());
+            let elapsed = started.elapsed();
+            if timing.event(&event, elapsed) && let Some(turn) = &turn {
+                crate::turn_trace::milestone(turn, crate::turn_trace::Stage::FirstText, Some(elapsed.as_millis() as u64), None);
+            }
             let terminal = event["event"] == "turn.completed";
             yield Ok::<_, Infallible>(
                 Event::default()

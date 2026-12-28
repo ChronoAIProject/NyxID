@@ -471,6 +471,11 @@ Labels carry no model, user, turn or content. Check scrape coverage per replica.
 | `model_output`, `model_text` | Model response headers to receipt of the chunk completing the first semantic output (including supported reasoning or tool deltas) and first nonblank text delta, respectively. Includes local acceptance work and waits before reading the chunk. |
 | `model_output_write`, `model_text_relay` | Time awaiting the first semantic output write, and time from receipt of the first text chunk through successful enqueue to the relay. These overlap when the same chunk triggers both. |
 
+For individual turns, use the [turn trace reader](TURN_TRACE.md#model-and-tool-calls-before-first-text)
+to separate model callbacks and MCP calls before first text from whole-turn
+counts, and to distinguish card creation, reuse, waiting and failures. The
+phase histogram has no per-call identifiers or ordinals.
+
 The original POST excludes replay, network transit to the client and rendering.
 Disconnected or failed turns contribute only milestones reached. Engine execution
 can continue after disconnect and covers other origins too. Proxy measurements

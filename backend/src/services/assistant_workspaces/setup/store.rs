@@ -40,6 +40,23 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
         .create_indexes([
             index(doc! {"user_id":1,"_id":1}),
             IndexModel::builder()
+                .keys(doc! {"user_id":1,"plan_client":1,"plan_key":1})
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(doc! {"plan_key":{"$exists":true}})
+                        .build(),
+                )
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"user_id":1,"created_at":-1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(doc! {"plan_client":{"$exists":true}})
+                        .build(),
+                )
+                .build(),
+            IndexModel::builder()
                 .keys(doc! {"reconnect.due_at":1})
                 .options(IndexOptions::builder().sparse(true).build())
                 .build(),
@@ -211,6 +228,7 @@ pub(super) fn initial_for(owner: &str, conversation: &str, turn: &str) -> Result
         creation: None,
         write_attempts: Default::default(),
         reconnect: None,
+        app_plan: None,
         approved_at: None,
         created_at: now,
         expires_at: now + chrono::Duration::days(7),
@@ -222,6 +240,7 @@ pub(super) enum Write<'a> {
     Confirm(i32),
     Approve,
     Create(crate::models::workspace_proposal::Creation),
+    CreateTeam(crate::models::workspace_proposal::Creation, usize),
 }
 
 pub(super) async fn save(
@@ -232,10 +251,28 @@ pub(super) async fn save(
 ) -> Result<Proposal> {
     let mut next = old.clone();
     let mut version = None;
+    if let Write::CreateTeam(_, size) = &write {
+        next.confirmed = (0..*size as i32).collect();
+    }
     let event = match write {
         Write::Revision(payload) => {
             if next.generation >= MAX_VERSIONS {
                 return Err(schema::issue("version", "version_limit"));
+            }
+            if payload["plan"]["departments"]
+                .as_array()
+                .is_some_and(|rows| {
+                    rows.iter()
+                        .any(|d| d.get("instructions").is_some() || d.get("description").is_some())
+                })
+                || payload["plan"]["goal"] == ""
+                || old.app_plan.is_some()
+            {
+                security_readiness_service::require_serving(&state.db, plans::READY).await?;
+            }
+            if old.generation > 0 {
+                // A private edit is a new plan. Never send its results to the app.
+                next.app_plan = None;
             }
             next.generation += 1;
             next.confirmed.clear();
@@ -243,6 +280,7 @@ pub(super) async fn save(
             let mut row = next.clone();
             row.id = Uuid::new_v4().to_string();
             row.phase = "proposal".into();
+            row.app_plan = None;
             row.created_at = bson::DateTime::now().to_chrono();
             seal(state, &mut row, payload).await?;
             version = Some(row);
@@ -258,7 +296,7 @@ pub(super) async fn save(
             }
             "workspace_access_confirmed"
         }
-        Write::Create(run) => {
+        Write::Create(run) | Write::CreateTeam(run, _) => {
             security_readiness_service::require_serving(&state.db, CREATE_READY).await?;
             next.approved_at = Some(bson::DateTime::now().to_chrono());
             next.draft_expires_at = Some(next.expires_at);
@@ -381,7 +419,17 @@ async fn persist(
         if open >= MAX_OPEN {
             return Err(AppError::Conflict("Too many open proposals".into()));
         }
-        rows.insert_one(next).session(&mut *tx).await?;
+        if old.app_plan.is_some() {
+            // Replace the unreviewed sealed request with the first real snapshot.
+            let saved = rows.replace_one(doc!{"_id":&old.id,"user_id":owner,"phase":"proposal",
+                "app_plan":&old.app_plan,"digest":&old.digest,"expires_at":{"$gt":bson::DateTime::now()}},next)
+                .session(&mut *tx).await?;
+            if saved.matched_count != 1 {
+                return Err(AppError::Conflict("Review changed".into()));
+            }
+        } else {
+            rows.insert_one(next).session(&mut *tx).await?;
+        }
     } else {
         // Compare confirmations too, so a concurrent confirmation cannot
         // be silently dropped by another decision for the same digest.
@@ -398,6 +446,9 @@ async fn persist(
         if saved.matched_count != 1 {
             return Err(AppError::Conflict("Workspace proposal changed".into()));
         }
+    }
+    if old.app_plan.is_some() && (next.creation.is_some() || next.app_plan.is_none()) {
+        plans::decided(db, tx, old, next.app_plan.is_none()).await?;
     }
     if next.creation.is_some() {
         let kept=rows.update_one(doc!{"proposal_id":&old.id,"phase":"proposal","user_id":owner,
@@ -421,15 +472,26 @@ pub(super) async fn audit(
     next: &Proposal,
     event: &str,
 ) -> AppResult<()> {
+    let key_id = match actor {
+        Actor::Chat(chat) => Some(chat.api_key_id.clone()),
+        _ => None,
+    };
+    audit_plan(tx, db, key_id, next, event).await
+}
+
+pub(super) async fn audit_plan(
+    tx: &mut ClientSession,
+    db: &Database,
+    key_id: Option<String>,
+    next: &Proposal,
+    event: &str,
+) -> AppResult<()> {
     let owner = &next.user_id;
     let audit = audit_service::AuditActor {
         user_id: owner.clone(),
         ip_address: None,
         user_agent: None,
-        api_key_id: match actor {
-            Actor::Chat(chat) => Some(chat.api_key_id.clone()),
-            _ => None,
-        },
+        api_key_id: key_id,
         api_key_name: None,
     };
     let key = audit_service::audit_chain_hmac_key().ok_or_else(super::super::refused)?;

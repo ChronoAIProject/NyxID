@@ -877,7 +877,8 @@ are used and the [spending limits](14-guild.md#assistant-workspaces).
 Wait for the initial reads before a start. Show unavailable information as
 such. A person with no available credits gets a link to **Billing**. Only
 check the person's own funding and organization funding they can manage.
-Translate known service failures and question instructions. Preserve the
+Translate known service failures and question instructions. Explain what
+to check before retrying a failed run. Preserve the
 original work, answers, agent explanations and runner commands.
 
 An unresolved **Create work** request keeps its [request key](14-guild.md#planning-and-invitations)
@@ -933,7 +934,9 @@ promotion succeeds, say so and require a fresh review before another try.
 Workspace settings let an administrator or owner edit starts for the
 existing rolling window. Use the deployment's daily start limit from the
 period meters, scaled for windows longer than one day. The default before
-creation or without a meter is 5,000 per day. Show the cost implication and the old and new
+creation or without a meter is 5,000 per day. Show the allowed range
+beside the input before submission, including in manual creation and
+the chat setup editor. Show the cost implication and the old and new
 values on the single signed-in chat action. For work held by a limit,
 show the full meters and their reset times in Activity and work details.
 Offer settings only to people who can change the workspace start limit.
@@ -964,7 +967,10 @@ A [restart pause](14-guild.md#assistant-workspaces) offers **Resume work**
 with a warning that earlier actions can repeat. A new pause requires a new
 confirmation. The receiver enforces each action. A refusal explains the reason and refreshes
 the view. Before assigning an agent the
-form identifies the payer. The organization pays for its own agents, and an
+form identifies the payer. Keep an allowed agent with an unfamiliar
+obstacle in the picker and flag a possible wait. A passed question can
+cite an offline agent or a missing connection without guessing which.
+The organization pays for its own agents, and an
 agent's personal owner pays for theirs. The page never displays platform
 administrator controls. Text is plain, including results and comments. Each
 account and login has its own queries. A single stream invalidates views
@@ -973,6 +979,10 @@ by those events waits until the last directory snapshot is ten seconds old.
 A gap requests both immediately. Each connection has 15 seconds to receive
 its first live notice. A silent stream closes and shows Reconnecting while
 the browser retries from the last position. A live stream can stay idle.
+After it ends, reopen at once, at most once a second. Only failed
+handshakes back off, doubling from one second to 30 seconds. Respect a
+longer retry delay from the response or a renewal signal. A live signal
+resets this delay.
 At the [live update limit](14-guild.md#assistant-workspaces) the page
 explains automatic retries. Increase the delay with jitter while refused.
 Pause those retries in a hidden tab, retry immediately on return and load
@@ -1047,6 +1057,20 @@ Only an unbound draft offers a destination picker. The owner reviews the
 same sharing dialog as the board and explicitly saves it. Chat text cannot open
 this dialog or change sharing by itself.
 
+A connected app's proposal identifies the app and explains which setup
+results it can read. Show the selected key IDs, also in the review of one
+agent. Name the own AI plan as payer of a connected agent and leave it out
+of credit checks. Expand broad service or
+machine grants. Keep department text in folded details. If a selection
+becomes unavailable before review, offer a reload alongside any other cards. Render the registration name, jobs, descriptions and
+instructions literally. When the server offers `confirm_team` for a ready
+team of NyxBot and keyed connected agents, show access, costs, payer,
+assignment rules, coordinator visibility and the daily limit inline.
+**Create workspace** is the single decision for that team. Any specialist
+or linked agent requiring separate consent keeps the existing reviews.
+Hide **Start the goal now** when no goal was supplied. After creation,
+show **Open workspace** without a computer connection step for the app's agents.
+
 In chat, only an approved proposal with complete setup folds into a summary
 with its name, **Workspace created**, **Open workspace** and any applicable
 computer settings. **View setup** opens the full card in a dialog. Keep its
@@ -1070,6 +1094,11 @@ the work. A grouped notice keeps the agent and workspace names and tells
 administrators without access who can confirm.
 
 A change in chat or in the editor creates a version and clears confirmations.
+If a proposed service is missing from the setup inventory, explain that
+it is not connected and let the person remove the selection.
+When the server refuses a selected operation, show the error beside that
+operation on the affected agent. Removing the last selected operation
+removes the proposed service addition.
 Earlier versions are read-only. Review shows each agent's existing and added
 access, assigners, payer and effective mode. New specialists default to Auto.
 Existing agents retain their mode unless the person changes it. Full access
@@ -1130,9 +1159,10 @@ a page with no matching entries. Work links open the ordinary detail page.
 Costs separate dated spending from live rolling limits. Changing the date
 range leaves current room and event history alone. Department meters load
 on request. Show an unfamiliar meter as **Unknown** alongside the known
-limits, without guessing its unit. A hidden amount says **Not visible to you**. A missing report
-is unknown and a partial report identifies incomplete costs. The page
-identifies who pays by agent ownership. Group rows describe the rule
+limits, without guessing its unit. A hidden amount says **Not visible to you**.
+Apply the [workspace cost notes](14-guild.md#activity-and-costs) to the
+Costs page, selected work on the Map and item detail. Show the current
+payment rule by agent ownership. Group rows describe the rule
 without inferring a payer split. Goal ceilings and shared limits do not
 imply an individual balance or a reset date.
 

@@ -9,6 +9,8 @@ use crate::{
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
+mod app_plans;
+
 const WS: &str = "wsp_00000000000000000000000000";
 const MEMBER: &str = "mem_00000000000000000000000000";
 const PRIVATE: &str = "rtm_00000000000000000000000002";
@@ -335,6 +337,7 @@ fn creation(card: &Value, start_goal: bool) -> Request {
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
         confirm_coordinator: true,
+        confirm_team: false,
         start_goal,
     })
 }
@@ -1546,3 +1549,5 @@ async fn creation_idle_sweep_skips_readiness_and_worker_waits_for_share_without_
 
 mod computer;
 mod leadership;
+
+mod mounted;

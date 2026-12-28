@@ -80,6 +80,35 @@ function Grants({ access }: { access: ResolvedAgent["added"] }) {
   </>;
 }
 
+// On a prepared team the card itself is the review. Keep action and cost
+// disclosures visible. Long lists of existing grants can be opened in place.
+export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
+  return <div className="divide-y divide-line border-y border-line">
+    {card.agents.map(agent => <section className="space-y-2 py-3" key={agent.ref}>
+      <h3 className="type-body-strong text-foreground"><bdi>{agent.name}</bdi> · {kindName(agent.kind)}</h3>
+      <p className="type-body text-foreground">{agent.job}</p>
+      <p>{t("Workspace members will see this description. The model and skill names stay private.")}</p>
+      {agent.kind === "connected" ? <>
+        <p>{t("Agent key ID")} · <bdi>{agent.id}</bdi></p>
+        <p>{t("Starts when its runner is connected")} {t("Agents on this computer can also give work to this workspace.")}</p>
+      </> : <p>{t("NyxBot can use your account and give work to other agents.")}</p>}
+      <WorkspaceAssignment nyxbot={agent.kind === "nyxbot"} value={agent.access ?? "owner"} />
+      <p>{t("Who pays")} · {payerName(card, owner, agent)}</p>
+      {agent.mode && <p>{t("Permission mode")} · {ACCESS_MODE_LABEL[agent.mode]}</p>}
+      {agent.mode === "autopilot" && <p className="text-ask">
+        {t("For incoming workspace work, this agent can use its permissions and spend credits without asking you first, even when another agent assigns the work. Protected connections can still require approval.")}
+      </p>}
+      {agent.model && <p>{t("Model")} · {agent.model}</p>}
+      <details open={agent.existing.all_services || agent.existing.all_nodes}>
+        <summary className="cursor-pointer type-secondary-emphasis text-foreground">{t("Existing access")}</summary>
+        <Grants access={agent.existing} />
+      </details>
+      {(agent.added.services.length > 0 || agent.added.skills.length > 0 || agent.added.machines.length > 0) &&
+        <div className="text-foreground"><h4 className="type-secondary-emphasis">{t("Requested access")}</h4><Grants access={agent.added} /></div>}
+    </section>)}
+  </div>;
+}
+
 export function Review({ owner, card, agent, submit, edit, pending, error }: {
   owner: string; card: Proposal; agent: ResolvedAgent; pending: boolean; error?: ReactNode;
   submit?: (change: Change) => void; edit: () => void;
@@ -105,6 +134,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
       {t("Skills unavailable in workspaces")} · {agent.organization?.unavailable_skills.join(", ")}
     </p>}
     {agent.sharing && <p className="type-secondary text-muted-foreground">{t("Workspace members will see this description. The model and skill names stay private.")}</p>}
+    {agent.kind === "connected" && agent.id && <p className="type-secondary [overflow-wrap:anywhere]">{t("Agent key ID")} · <bdi>{agent.id}</bdi></p>}
     {agent.kind === "connected" && agent.ready && <p className="type-secondary">{t("Starts when its runner is connected")} {t("Agents on this computer can also give work to this workspace.")}</p>}
     {!agent.ready && <Blocked agent={agent} />}
     {agent.kind === "cma" ? <div className="space-y-3 type-body">
@@ -130,7 +160,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
       ? <WorkspaceAssignment department={card.can_choose_department} organization={!!agent.organization} nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
       : <Fact icon={Users} label={t("Who can assign work")}>{[t("You"), ...assigners].join(" · ")}</Fact>}
     </>}
-    <Fact icon={Coins} label={t("Who pays")}>{payerName(card, owner, agent.payer)}</Fact>
+    <Fact icon={Coins} label={t("Who pays")}>{payerName(card, owner, agent)}</Fact>
     {mode && <Modes value={mode} choose={submit && !pending ? value => form.setValue("mode", value) : undefined} />}
     {error}
     {submit && <div className="mt-auto space-y-3 pt-6">

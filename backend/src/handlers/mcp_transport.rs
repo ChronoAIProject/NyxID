@@ -2484,15 +2484,7 @@ async fn handle_public_rpc(
     }
 
     })).await;
-    operation.finish(
-        if tool_succeeded(&response) {
-            crate::turn_trace::Outcome::Completed
-        } else {
-            crate::turn_trace::Outcome::Failed
-        },
-        Some(response.status().as_u16()),
-        None,
-    );
+    tool_trace::finish(&mut operation, request, &response);
     response
 }
 
@@ -3459,6 +3451,9 @@ async fn present_voice_tool_response(
     Response::from_parts(parts, axum::body::Body::from(body))
 }
 
+#[path = "mcp_tool_trace.rs"]
+mod tool_trace;
+
 async fn handle_tools_call(
     state: &AppState,
     auth: &McpAuthContext,
@@ -3516,15 +3511,7 @@ async fn handle_tools_call(
     } else {
         response
     };
-    operation.finish(
-        if tool_succeeded(&response) {
-            crate::turn_trace::Outcome::Completed
-        } else {
-            crate::turn_trace::Outcome::Failed
-        },
-        Some(response.status().as_u16()),
-        None,
-    );
+    tool_trace::finish(&mut operation, request, &response);
     response
 }
 async fn handle_tools_call_inner(
@@ -4039,13 +4026,12 @@ async fn dispatch_tools_call(
         };
         match Box::pin(gate).await {
             Ok(Some(refusal)) => {
-                return tool_result(
+                return tool_trace::native_result(
                     request.id.clone(),
                     &crate::services::assistant_access_policy::with_frontend(
                         refusal,
                         &state.config.frontend_url,
-                    )
-                    .to_string(),
+                    ),
                     true,
                 );
             }
@@ -6319,7 +6305,7 @@ fn native_team_tool_result(
         }
         // Card outcomes carry their own state, review instructions and retry arguments.
         if refusal["acknowledgement_id"].is_string() {
-            return tool_result(request_id, &refusal.to_string(), true);
+            return tool_trace::native_result(request_id, &refusal, true);
         }
         refusal["details"]["reason"] = serde_json::json!(reason);
         let mut response = tool_result(request_id, &refusal.to_string(), true);
@@ -6332,7 +6318,7 @@ fn native_team_tool_result(
             });
         return response;
     }
-    let mut response = tool_result(request_id, &value.to_string(), is_error);
+    let mut response = tool_trace::native_result(request_id, value, is_error);
     if name == "nyxid__remember" && value["details"]["failed_activity_id"].is_string() {
         // The reference identifies this activity, so identical rejections
         // still count as the same result for continuation progress.
@@ -6501,7 +6487,7 @@ async fn handle_account_tool(
                 &state.config.frontend_url,
             )
         });
-        return tool_result(request_id, &result.value.to_string(), result.is_error);
+        return tool_trace::native_result(request_id, &result.value, result.is_error);
     }
     if crate::services::assistant_team_tools::is_team_tool(name) {
         let Some(chat) = auth.chat.as_ref() else {
@@ -6530,7 +6516,7 @@ async fn handle_account_tool(
     if let (Some(chat), Some(request)) = (auth.chat.as_ref(), result.permission_request.as_ref()) {
         super::assistant_team::permission_requested(state, chat, request).await;
     }
-    tool_result(request_id, &result.value.to_string(), result.is_error)
+    tool_trace::native_result(request_id, &result.value, result.is_error)
 }
 
 async fn handle_archive_zoho(
@@ -6621,7 +6607,7 @@ async fn handle_artifact_delivery(
             )
             .await
             {
-                Ok(Some(refusal)) => return tool_result(id, &refusal.to_string(), true),
+                Ok(Some(refusal)) => return tool_trace::native_result(id, &refusal, true),
                 Ok(None) => None,
                 Err(_) => return tool_result(id, "Confirmation could not be checked", true),
             }

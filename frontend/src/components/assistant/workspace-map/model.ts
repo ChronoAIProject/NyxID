@@ -27,7 +27,7 @@ export function passReason(code?: string | null) {
     case "no_answer_in_time": return t("No answer arrived in time.");
     case "gone": return t("The agent or person is no longer available.");
     case "no_access": return t("The agent did not have access.");
-    case "disconnected": return t("The agent’s connection could not take work.");
+    case "disconnected": return t("The agent was offline or had no working workspace connection.");
     case "not_independent": return t("Someone who did not work on the result must review it.");
     case "not_coordinator": return t("The agent is no longer the coordinator.");
     case "other": return t("The agent could not answer.");

@@ -1955,6 +1955,94 @@ async fn activity_filters_newest_and_only_links_visible_items() {
 }
 
 #[tokio::test]
+async fn credit_costs_only_identify_agent_rows_and_never_join_totals() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let (mut state, auth) = fixture(&server.uri()).await;
+    let config = crate::services::guild::configured();
+    let local = config.runtime_id.clone();
+    state.guild = Some(std::sync::Arc::new(config));
+    let person = Person::authenticated(&auth).unwrap();
+    let second = "agt_00000000000000000000000001";
+    let remote = "rtm_00000000000000000000000000";
+    let base = format!("/v1/workspaces/{WS}");
+    let row = |id: &str, n: u64, spend: u64| {
+        json!({"id":id,"name":"Same name","runs":n+u64::from(spend>0),
+        "runs_of_unknown_cost":n,"spend_micros":spend,"input_tokens":1100000,"output_tokens":100000})
+    };
+    let query = |by: &str| {
+        serde_json::from_value(json!({"view":"usage","workspace":WS,"by":by,
+            "from":"2026-12-01","to":"2026-12-20"}))
+        .unwrap()
+    };
+    for (by, id) in [("root", ITEM), ("department", DEP), ("workspace", WS)] {
+        Mock::given(path(format!("{base}/usage")))
+            .and(query_param("by", by))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items":[row(id,3,257000)],"counted_since":"2026-11-01T00:00:00Z"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let page = operations::read(&state, person, query(by)).await.unwrap();
+        let total = &page["items"][0];
+        assert_eq!(total["spend_micros"], "257000");
+        assert_eq!(total["runs_of_unknown_cost"], "3");
+        assert!(total.get("credit_source").is_none() && total.get("tokens").is_none());
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.path() == base || r.url.path().ends_with("/agents"))
+    );
+
+    Mock::given(path(format!("{base}/usage")))
+        .and(query_param("by", "agent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items":[row(AGENT,2,0),row(second,1,257000)],"counted_since":"2026-11-01T00:00:00Z"
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
+    for unit in ["credit", "USD"] {
+        let _place = Mock::given(path(base.clone())).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":WS,"name":"Example","owner":{"type":"person","id":"user"},"state":"active","revision":1,"spend_unit":unit
+        }))).mount_as_scoped(&server).await;
+        if unit == "credit" {
+            let page = operations::read(&state, person, query("agent"))
+                .await
+                .unwrap();
+            assert_eq!(page["items"][0]["runs_of_unknown_cost"], "2");
+            assert!(page["items"][0].get("credit_source").is_none());
+        }
+        let _agents = Mock::given(path(format!("{base}/agents")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
+                {"id":AGENT,"runtime_id":remote,"name":"NyxID"},
+                {"id":second,"runtime_id":local,"name":"Own AI plan"}
+            ]})))
+            .expect(u64::from(unit == "credit"))
+            .mount_as_scoped(&server)
+            .await;
+        let page = operations::read(&state, person, query("agent"))
+            .await
+            .unwrap();
+        let rows = &page["items"];
+        assert_eq!(rows[1]["spend_micros"], "257000");
+        if unit == "credit" {
+            assert_eq!(rows[0]["credit_source"], "own_plan");
+            assert_eq!(rows[0]["tokens"], "1200000");
+            assert_eq!(rows[1]["credit_source"], "pending");
+            assert!(rows[1].get("tokens").is_none());
+        } else {
+            assert!(rows[0].get("credit_source").is_none() && rows[0].get("tokens").is_none());
+        }
+        assert!(!page.to_string().contains("rtm_"));
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn activity_keeps_hidden_spend_absent_and_uses_current_room_only() {
     use wiremock::matchers::query_param;
     let server = MockServer::start().await;
@@ -2360,6 +2448,35 @@ async fn workspace_stop_exposes_only_time_and_reason_and_classifies_a_racing_wri
             "workspace_stopped"
         ))
     );
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn oversized_success_shrinks_only_the_page_and_keeps_the_cursor() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for limit in ["30", "15"] {
+        let response = if limit == "30" {
+            ResponseTemplate::new(200).set_body_bytes(vec![b' '; (2 << 20) + 1])
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({"items":[],"next_cursor":"next"}))
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/workspaces/{WS}/work-items")))
+            .and(query_param("order", "newest"))
+            .and(query_param("cursor", "a+b/="))
+            .and(query_param("limit", limit))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let read =
+        serde_json::from_value(json!({"view":"work","workspace":WS,"cursor":"a+b/="})).unwrap();
+    let page = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(page["next_cursor"], "next");
     state.db.drop().await.unwrap();
 }
 

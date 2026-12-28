@@ -1,5 +1,8 @@
 //! The configured service account authenticates the runtime. Only the
 //! workspace directory can establish membership for the consenting person.
+#[cfg(test)]
+mod kit;
+
 use guild_client::{
     Client, Credential,
     contract::{
@@ -55,14 +58,6 @@ pub(super) fn stopped_conflict(error: &guild_client::Error) -> bool {
     matches!(error, guild_client::Error::Refused(r)
         if r.problem.status == 409 && r.problem.code == guild_client::contract::error::ErrorCode::InvalidState
             && super::stopped(r.problem.conflict.as_ref(),r.problem.current.as_ref()))
-}
-
-fn unauthorized(error: &guild_client::Error) -> bool {
-    match error {
-        guild_client::Error::Refused(r) => r.problem.status == 401,
-        guild_client::Error::Status { status, .. } => status.as_u16() == 401,
-        _ => false,
-    }
 }
 
 #[derive(Clone)]
@@ -275,7 +270,7 @@ impl Directory {
     /// can resolve a 401. An unreadable success may already have committed.
     /// The caller adds backoff and keeps the original idempotency key.
     pub(super) fn retry_after(&self, error: &guild_client::Error) -> Option<std::time::Duration> {
-        if unauthorized(error) {
+        if error.signed_out() {
             self.invalid.store(true, Ordering::Release);
             return Some(std::time::Duration::ZERO);
         }
@@ -767,18 +762,30 @@ pub(crate) async fn agent_spend(
             {
                 return None;
             }
-            let exact = guild_client::contract::usage::UsageQuery {
+            let mut exact = guild_client::contract::usage::UsageQuery {
                 id: Some(remote.clone()),
                 cursor: None,
                 limit: Some(1),
                 ..query.clone()
             };
-            let page = directory.client.get_usage(workspace, &exact).await.ok()?;
-            let [one] = page.items.as_slice() else {
-                return None;
-            };
-            if page.next_cursor.is_some()
-                || one.id != *remote
+            let mut result = None;
+            let mut positions = std::collections::HashSet::new();
+            loop {
+                let mut page = directory.client.get_usage(workspace, &exact).await.ok()?;
+                if !page.items.is_empty() {
+                    if result.is_some() || page.items.len() != 1 {
+                        return None;
+                    }
+                    result = page.items.pop();
+                }
+                let Some(next) = page.next_cursor else { break };
+                if next.is_empty() || next.len() > 512 || !positions.insert(next.clone()) {
+                    return None;
+                }
+                exact.cursor = Some(next);
+            }
+            let one = result?;
+            if one.id != *remote
                 || row["runs"].as_str()?.parse().ok() != Some(one.runs)
                 || row["runs_of_unknown_cost"].as_str()?.parse().ok()
                     != Some(one.runs_of_unknown_cost)

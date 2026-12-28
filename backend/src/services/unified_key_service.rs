@@ -354,7 +354,7 @@ fn identity_config_from_downstream_service(
     crate::services::catalog_identity_service::effective_identity_config(service)
 }
 
-fn is_legacy_auto_provisionable(
+pub(super) fn is_legacy_auto_provisionable(
     service: &DownstreamService,
     has_any_provider_requirement: bool,
     has_required_provider_requirement: bool,
@@ -373,7 +373,7 @@ fn is_legacy_auto_provisionable(
         || (!has_any_provider_requirement && platform_key_service::legacy_public_master(service))
 }
 
-fn auto_provision_auth_snapshot(service: &DownstreamService) -> (&str, &str) {
+pub(super) fn auto_provision_auth_snapshot(service: &DownstreamService) -> (&str, &str) {
     if platform_key_service::legacy_public_master(service) {
         (service.auth_method.as_str(), service.auth_key_name.as_str())
     } else {

@@ -15,7 +15,7 @@ import { ApiError } from "@/lib/api-error";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
-import { agent, department, member, memberId, workItem, workspace, workspaceId, type Action, type Item } from "@/schemas/assistant_workspaces";
+import { agent, department, mayReceiveWork, member, memberId, workItem, workspace, workspaceId, type Action, type Item } from "@/schemas/assistant_workspaces";
 import { useAuthStore } from "@/stores/auth-store";
 import { useCardTranslation } from "./card-language";
 import { DecisionCardInteractionBlocked } from "./decision-card-presentation";
@@ -68,7 +68,7 @@ function WorkReview({ board, me, item, busy, send, cancel, restart }: Review & {
   const members = useWorkspacePages({ ...board, view: "members" }, member);
   const departments = useWorkspacePages({ ...board, view: "departments" }, department);
   const { names, people } = workspaceLabels(agents.rows, members.rows, me);
-  const choices = agents.rows.filter(a => a.id !== item.reviewer?.id && a.may_start?.allowed &&
+  const choices = agents.rows.filter(a => a.id !== item.reviewer?.id && mayReceiveWork(a) &&
     !(!a.supports_expected_values && item.expected_values?.some(v => v.required)))
     .sort((a,b) => Number(!!a.may_start?.obstacles.length) - Number(!!b.may_start?.obstacles.length));
   const teams = departments.rows.filter(d => d.state === "active" && d.routing !== "unknown");
@@ -105,7 +105,8 @@ function WorkReview({ board, me, item, busy, send, cancel, restart }: Review & {
           <option value="">{t("Choose a worker")}</option>
           {choices.map(a => <option key={a.id} value={a.id}>{names.get(a.id)}{a.may_start?.obstacles.includes("offline")
             ? " · " + offlineLabel(a.last_seen_at) : a.may_start?.obstacles.includes("paused") ? " · " + t("Paused")
-            : a.may_start?.obstacles.includes("disconnected") ? " · " + t("Waiting for a workspace connection") : ""}</option>)}
+            : a.may_start?.obstacles.includes("disconnected") ? " · " + t("Waiting for a workspace connection")
+              : a.may_start?.obstacles.length ? " · " + t("Work may have to wait") : ""}</option>)}
           {teams.map(d => <option key={d.id} value={d.id}>{t("Department · {{name}}", {name: d.name})}</option>)}
         </NativeSelect>
       </Label>

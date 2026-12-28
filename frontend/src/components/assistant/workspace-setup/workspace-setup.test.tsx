@@ -555,17 +555,37 @@ it("creates only the reviewed version, preserves the goal choice and resumes fro
   ]);
 });
 
+it("marks the rejected operation using its selection index and keeps all operations off", async () => {
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name:"Edit" }));
+  await u.type(await screen.findByLabelText("Goal"), " now");
+  detail = {path:"agents[2].services[0].endpoint_ids[0]", reason:"unsupported_operation"};
+  await u.click(click("Save new draft"));
+  const error = await screen.findByText(/This operation can't be limited/);
+  const check = screen.getByLabelText(/Read · GET/);
+  expect(error.closest("label")).toContainElement(check);
+  expect(check).toBeChecked();
+  expect(screen.getByLabelText("All operations")).not.toBeChecked();
+  await u.click(check);
+  expect(error).not.toBeInTheDocument();
+  detail = undefined;
+  await u.click(click("Save new draft"));
+  await screen.findByText("Draft 2");
+  expect((writes[1]!.data.plan as Plan).agents[2]!.services).toEqual([]);
+});
+
 it("shows a safe service error on the affected agent, keeps edits and sends the daily limit", async () => {
   current.daily_starts = 30;
   const u = mount();
   await u.click(await screen.findByRole("button", { name:"Edit" }));
   const daily = await screen.findByLabelText("Starts in 24 hours");
   expect(daily).toHaveAttribute("max", "5000");
+  expect(daily).toHaveAccessibleDescription("Enter a whole number from 1 to 5,000.");
   await u.clear(daily);
   await u.type(daily,"12");
   detail = {path:"agents[2].services[0]",reason:"unknown_service"};
   await u.click(click("Save new draft"));
-  const error = await screen.findByText("This service is unavailable. Choose another service.");
+  const error = await screen.findByText("This service is not connected. Connect it or remove it from the plan.");
   expect(error.closest("details")).toHaveAttribute("open");
   expect(screen.getByLabelText("Agent handle")).toHaveValue("Writer");
   expect(daily).toHaveValue(12);
@@ -1050,4 +1070,107 @@ it("waits for an eligible history and keeps quiet on a resumed stream, including
     resetNyxAgentLiveForTests();
     vi.useRealTimers();
   }
+});
+
+function fromApp(goal = "") {
+  const team = structuredClone(plan);
+  team.goal = goal;
+  team.agents[1] = { ...team.agents[1]!, kind: "connected", access: "workspace" };
+  team.agents[2] = { ...team.agents[2]!, kind: "connected", id: "installed", services: [], skill_ids: [], machine_ids: [] };
+  team.departments[0]!.description = "Research <b>ideas</b>";
+  team.departments[0]!.instructions = "Read the notes.\n[Details](https://example.org/)";
+  current = fixture(1, team);
+  current.prepared_by = "<em>Planner</em>";
+  current.agents[1]!.mode = null;
+  current.agents[1]!.existing = { ...access, all_services: true };
+  current.agents[2]!.added = empty;
+  current.create_ready = current.confirm_team = true;
+  current.daily_starts = 37;
+}
+
+it("does not ask for credits when every agent of a team runs on its own AI plan", async () => {
+  const team = structuredClone(plan);
+  team.coordinator = "solo";
+  team.agents = [{ ref: "solo", kind: "connected", id: "key-solo", job: "Lead", services: [], skill_ids: [], machine_ids: [] }];
+  team.departments = [];
+  current = fixture(1, team);
+  current.prepared_by = "Planner";
+  current.agents[0]!.mode = null;
+  current.create_ready = current.confirm_team = true;
+  current.daily_starts = 37;
+  mount();
+  await screen.findByText("Connected agents run on their own AI plan and use no NyxID credits for it.");
+  expect(screen.getByText("37 starts in 24 hours")).toBeVisible();
+  expect(screen.queryByText("You pay for your agents’ work.")).toBeNull();
+  expect(screen.queryByText(/Personal credits/)).toBeNull();
+});
+
+it("reviews a connected app’s team inline and creates it with one click and no goal", async () => {
+  fromApp();
+  const u = mount();
+  await screen.findByText("<em>Planner</em>");
+  expect(screen.getByText("37 starts in 24 hours")).toBeVisible();
+  expect(screen.getByText("NyxBot will coordinate the team and can read all work in this workspace.")).toBeVisible();
+  expect(screen.getAllByText("Who can assign work")).toHaveLength(3);
+  expect(screen.getByText(/Work from others can use this agent’s connected services/)).toBeVisible();
+  expect(screen.getByText("You pay for your agents’ work.")).toBeVisible();
+  expect(screen.getAllByText("Who pays · Own AI plan")).toHaveLength(2);
+  expect(screen.getByText("Who pays · You · Personal credits")).toBeVisible();
+  expect(screen.getByText("Connected agents run on their own AI plan and use no NyxID credits for it.")).toBeVisible();
+  expect(screen.getByText("Research <b>ideas</b>")).not.toBeVisible();
+  await u.click(screen.getByText(/Department details/));
+  expect(screen.getByText("Research <b>ideas</b>")).toBeVisible();
+  expect(screen.getByText(/Read the notes/)).toHaveTextContent("[Details](https://example.org/)");
+  expect(screen.queryByRole("link", { name: "Details" })).toBeNull();
+  expect(screen.getByText(/The app can see setup progress/)).toBeVisible();
+  expect(screen.getAllByText(/Agent key ID/)).toHaveLength(2);
+  expect(screen.getByText("All services")).toBeVisible();
+  expect(screen.queryByRole("checkbox", { name: "Start the goal now" })).toBeNull();
+  expect(screen.queryByText("Review access")).toBeNull();
+  expect(writes).toHaveLength(0);
+  await u.click(click("Create workspace"));
+  await waitFor(() => expect(writes).toEqual([{
+    path: "/" + id + "/create",
+    data: { version: 1, digest: "server-1", confirm_coordinator: true, confirm_team: true, start_goal: false },
+  }]));
+});
+
+it("keeps the first goal opt-in on a prepared team", async () => {
+  fromApp("Release the checklist");
+  const u = mount();
+  const start = await screen.findByRole("checkbox", { name: "Start the goal now" });
+  expect(start).not.toBeChecked();
+  await u.click(start);
+  await u.click(click("Create workspace"));
+  await waitFor(() => expect(writes[0]?.data.start_goal).toBe(true));
+});
+
+it("keeps the existing reviews for mixed teams and refuses an inconsistent one-click response", async () => {
+  current.prepared_by = "Planner";
+  current.create_ready = true;
+  expect(proposal.safeParse({ ...current, confirm_team: true }).success).toBe(false);
+  mount();
+  expect(await screen.findByText("Review access")).toBeVisible();
+  expect(screen.queryByText("Create workspace")).toBeNull();
+});
+
+it("lets the person reload an unavailable app plan without losing other cards", async () => {
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint }) =>
+    Response.json(endpoint.startsWith(base + "?") ? { proposals: [current], plan_unavailable: true } : current);
+  mount();
+  expect(await screen.findByText(/A selection in the app’s plan is unavailable/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Reload" })).toBeVisible();
+  expect(await screen.findByText("Review access")).toBeVisible();
+});
+
+it("opens the finished app workspace without asking for a second connection", async () => {
+  fromApp();
+  current.status = "approved";
+  current.create_ready = current.confirm_team = false;
+  current.progress = { status: "complete", workspace_id: "wsp_00000000000000000000000000", start_goal: false,
+    steps: [{ kind: "register", index: 1, status: "done", computer_agent: "agt_00000000000000000000000001" }] };
+  mount();
+  expect(await screen.findByText("Workspace created")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Open workspace" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Connect your computer/ })).toBeNull();
 });

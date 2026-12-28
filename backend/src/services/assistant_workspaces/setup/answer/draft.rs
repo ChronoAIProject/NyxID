@@ -1,6 +1,7 @@
 //! Build the text for the person from the same typed answer we serialize.
 //! The model never supplies a summary or a confirmation code.
 use super::*;
+use crate::models::nyxbot_channel::NoticeLanguage as Language;
 use guild_client::contract::{
     ask::StopReason,
     common::{Actor as Sender, Assignee, Used},
@@ -69,25 +70,86 @@ fn readable(s: &str) -> bool {
             || (c.is_control() && c != '\n')
     })
 }
-fn reported_cost(usage: Option<Used>, unit: &str) -> String {
+fn continuation(usage: Option<Used>, unit: &str, language: Language) -> String {
+    use Language::*;
+    let mut text = match language {
+        English => "Continue past this stop once for this work. ",
+        Simplified => "允许这项工作本次超出限制，继续执行。",
+        Traditional => "允許這項工作這次超出限制，繼續執行。",
+    }
+    .to_owned();
     let Some(Used {
         spend_micros: Some(amount),
         runs_of_unknown_cost,
         ..
     }) = usage
     else {
-        return "The cost so far is unavailable.".into();
+        text.push_str(match language {
+            English => "The cost so far is unavailable.",
+            Simplified => "目前无法查看这项工作的费用。",
+            Traditional => "目前無法查看這項工作的費用。",
+        });
+        return text;
     };
-    let mut cost = format!(
-        "Reported cost on this item so far is {}.{:06} {}.",
-        amount / 1_000_000,
-        amount % 1_000_000,
-        quote(unit)
-    );
-    if runs_of_unknown_cost != Some(0) {
-        cost.push_str(" Some runs may have unreported costs.");
+    let value = format!("{}.{:06}", amount / 1_000_000, amount % 1_000_000);
+    if unit != "credit" {
+        text.push_str(&format!(
+            "Reported cost on this item so far is {value} {}.",
+            quote(unit)
+        ));
+        if runs_of_unknown_cost != Some(0) {
+            text.push_str(" Some runs may have unreported costs.");
+        }
+        return text;
     }
-    cost
+    text.push_str(&match language {
+        English => format!("Reported cost on this item so far is {value} credits."),
+        Simplified => format!("这项工作目前已计入的费用为 {value} 额度。"),
+        Traditional => format!("這項工作目前已計入的費用為 {value} 額度。"),
+    });
+    match runs_of_unknown_cost {
+        Some(0) => {}
+        None => text.push_str(match language {
+            English => " Some runs may not be counted.",
+            Simplified => "部分运行可能尚未计入。",
+            Traditional => "部分執行可能尚未計入。",
+        }),
+        Some(n) => text.push_str(&match language {
+            English if n == 1 => " 1 run used no NyxID credits.".into(),
+            English => format!(" {n} runs used no NyxID credits."),
+            Simplified => format!("有 {n} 次运行未使用 NyxID 额度。"),
+            Traditional => format!("有 {n} 次執行未使用 NyxID 額度。"),
+        }),
+    }
+    text
+}
+
+fn decision_reason(reason: StopReason, language: Language) -> Result<&'static str> {
+    if language == Language::English {
+        return stop(reason);
+    }
+    use StopReason::*;
+    let (cn, tw) = match reason {
+        Attempts => ("已达尝试次数上限。", "已達嘗試次數上限。"),
+        Returns => ("已达退回次数上限。", "已達退回次數上限。"),
+        Revisions => ("已达修改次数上限。", "已達修改次數上限。"),
+        Handoffs => ("已达转交次数上限。", "已達轉交次數上限。"),
+        Unclaimed => ("无人接手这项工作。", "沒有人接手這項工作。"),
+        SpendPerRoot => ("已达这项目标的费用上限。", "已達這項目標的費用上限。"),
+        SpendPerPeriod => ("已达本周期的费用上限。", "已達本週期的費用上限。"),
+        RunsPerPeriod => ("已达本周期的运行次数上限。", "已達本週期的執行次數上限。"),
+        SpendPerDay => ("已达每日费用上限。", "已達每日費用上限。"),
+        RunsPerDay => ("已达每日运行次数上限。", "已達每日執行次數上限。"),
+        BlockerFailed => ("依赖的工作未能完成。", "相依的工作未能完成。"),
+        Declined => ("负责人拒绝了这项工作。", "負責人拒絕了這項工作。"),
+        NoReviewer => ("没有可独立审核的人选。", "沒有可獨立審核的人選。"),
+        _ => return Err(Error::Invalid),
+    };
+    Ok(if language == Language::Simplified {
+        cn
+    } else {
+        tw
+    })
 }
 
 fn stop(reason: StopReason) -> Result<&'static str> {
@@ -101,7 +163,13 @@ fn stop(reason: StopReason) -> Result<&'static str> {
     })
 }
 
-async fn display(f: &delegated::WorkspaceFacts<'_>, ask: &Ask, answer: &Answer) -> Result<String> {
+async fn display(
+    f: &delegated::WorkspaceFacts<'_>,
+    ask: &Ask,
+    answer: &Answer,
+    language: Language,
+) -> Result<String> {
+    use Language::*;
     let recipient = match answer {
         Answer::Routing { assignee, .. }
         | Answer::Decision {
@@ -131,17 +199,31 @@ async fn display(f: &delegated::WorkspaceFacts<'_>, ask: &Ask, answer: &Answer) 
                 .ok_or(Error::Changed)?
                 .1,
         ),
-        Sender::System => "The workspace".into(),
+        Sender::System => match language {
+            English => "The workspace",
+            Simplified => "工作区",
+            Traditional => "工作區",
+        }
+        .into(),
         _ => return Err(Error::Refused),
     };
-    let mut card = format!("Workspace {}. From {who}.", quote(&f.info().name));
+    let workspace = quote(&f.info().name);
+    let mut card = match language {
+        English => format!("Workspace {workspace}. From {who}."),
+        Simplified => format!("工作区{workspace}。来自{who}。"),
+        Traditional => format!("工作區{workspace}。來自{who}。"),
+    };
     let mut usage = None;
     if let Some(id) = &ask.work_item_id {
         let item = f.item(id.as_str()).await?;
         if item.id != *id || item.workspace_id != f.info().id {
             return Err(Error::Changed);
         }
-        card.push_str(&format!("\nWork {} ({})", quote(&item.title), item.key));
+        let label = match language {
+            English => "Work ",
+            Simplified | Traditional => "工作",
+        };
+        card.push_str(&format!("\n{label}{} ({})", quote(&item.title), item.key));
         usage = Some(item.usage);
     }
     let question = match &ask.body {
@@ -174,11 +256,15 @@ async fn display(f: &delegated::WorkspaceFacts<'_>, ask: &Ask, answer: &Answer) 
             },
             declined_reason.as_deref().map(quote).unwrap_or_default()
         ),
-        AskBody::Decision { reason, detail, .. } => format!(
-            "{} What should happen next? {}",
-            stop(*reason)?,
-            detail.as_deref().map(quote).unwrap_or_default()
-        ),
+        AskBody::Decision { reason, detail, .. } => {
+            let reason = decision_reason(*reason, language)?;
+            let detail = detail.as_deref().map(quote).unwrap_or_default();
+            match language {
+                English => format!("{reason} What should happen next? {detail}"),
+                Simplified => format!("{reason}接下来怎么做？{detail}"),
+                Traditional => format!("{reason}接下來怎麼做？{detail}"),
+            }
+        }
         _ => return Err(Error::Invalid),
     };
     let mut response = match answer {
@@ -195,10 +281,7 @@ async fn display(f: &delegated::WorkspaceFacts<'_>, ask: &Ask, answer: &Answer) 
         Answer::Routing { note, .. } => format!("Assign this work. {}", quote(note)),
         Answer::Decision { choice, note, .. } => {
             let meaning = match choice {
-                Choice::Continue => format!(
-                    "Continue past this stop once for this work. {}",
-                    reported_cost(usage, &f.info().spend_unit)
-                ),
+                Choice::Continue => continuation(usage, &f.info().spend_unit, language),
                 Choice::Cancel => "Cancel and end this work.".into(),
                 Choice::Accept => "Complete this work with the last submitted result.".into(),
                 Choice::Reassign => "Reassign this work and continue.".into(),
@@ -211,7 +294,12 @@ async fn display(f: &delegated::WorkspaceFacts<'_>, ask: &Ask, answer: &Answer) 
     if let Some(Assignee::Agent(id)) = recipient {
         response.push_str(&format!("\nAssign to {}", name(id)?))
     }
-    card.push_str(&format!("\n{question}\nYour proposed answer\n{response}"));
+    let label = match language {
+        English => "Your proposed answer",
+        Simplified => "你准备发送的答复",
+        Traditional => "你準備傳送的答覆",
+    };
+    card.push_str(&format!("\n{question}\n{label}\n{response}"));
     Ok(card)
 }
 
@@ -250,7 +338,31 @@ pub(crate) async fn prepare(
         return Err(Error::Changed);
     }
     let answer = req.answer(&ask.body)?;
-    let display = display(&f, &ask, &answer).await?;
+    let language = if matches!(
+        answer,
+        Answer::Decision {
+            choice: Choice::Continue,
+            ..
+        }
+    ) && f.info().spend_unit == "credit"
+    {
+        let thread =
+            assistant_nyxagent::get(&state.db, &chat.user_id, &chat.conversation_id).await?;
+        if let Some(origin) = thread.active_turn.and_then(|t| t.asked_from) {
+            crate::services::channel_notices::chat_language(
+                &state.db,
+                &origin.nyxbot_channel_id,
+                &origin.partition,
+            )
+            .await?
+            .unwrap_or_default()
+        } else {
+            thread.workspace_notice_language.unwrap_or_default()
+        }
+    } else {
+        Language::English
+    };
+    let display = Box::pin(display(&f, &ask, &answer, language)).await?;
     if !readable(&display) || display.encode_utf16().count() > 3000 {
         return Ok((fallback, None));
     }
@@ -291,10 +403,19 @@ pub(crate) async fn prepare(
     offer.seal(state, &mut row).await?;
     insert(state, &row).await?;
     let delivery = if let Some(dest) = &offer.channel {
+        let code = code(&row);
+        let confirm = match language {
+            Language::English => {
+                format!("To send exactly this answer, reply yes {code} within 10 minutes.")
+            }
+            Language::Simplified => format!("要原样发送这条答复，请在 10 分钟内回复 yes {code}。"),
+            Language::Traditional => {
+                format!("若要原樣傳送這則答覆，請在 10 分鐘內回覆 yes {code}。")
+            }
+        };
         let text = format!(
-            "{}\nTo send exactly this answer, reply yes {} within 10 minutes.",
-            offer.draft.as_deref().ok_or(Error::Changed)?,
-            code(&row)
+            "{}\n{confirm}",
+            offer.draft.as_deref().ok_or(Error::Changed)?
         );
         Some(Box::new((thread, dest.origin.clone(), text, row.id)))
     } else {
@@ -317,17 +438,41 @@ mod tests {
             "The attempt limit was reached."
         );
         assert!(stop(StopReason::Unknown).is_err());
+        use Language::*;
         let mut usage = Used::default();
-        assert!(reported_cost(Some(usage), "credit").contains("unavailable"));
+        assert!(continuation(Some(usage), "credit", English).contains("unavailable"));
+        assert_eq!(
+            continuation(None, "credit", Simplified),
+            "允许这项工作本次超出限制，继续执行。目前无法查看这项工作的费用。"
+        );
         usage.spend_micros = Some(0);
-        assert!(reported_cost(Some(usage), "credit").contains("unreported"));
+        assert!(
+            continuation(Some(usage), "credit", English).contains("Some runs may not be counted")
+        );
         usage.runs_of_unknown_cost = Some(1);
-        assert!(reported_cost(Some(usage), "credit").contains("unreported"));
+        assert!(
+            continuation(Some(usage), "credit", English).contains("1 run used no NyxID credits.")
+        );
+        assert_eq!(
+            continuation(Some(usage), "USD", English),
+            "Continue past this stop once for this work. Reported cost on this item so far is 0.000000 “USD”. Some runs may have unreported costs."
+        );
+        usage.spend_micros = Some(257000);
+        usage.runs_of_unknown_cost = Some(2);
+        assert_eq!(
+            continuation(Some(usage), "credit", English),
+            "Continue past this stop once for this work. Reported cost on this item so far is 0.257000 credits. 2 runs used no NyxID credits."
+        );
+        assert_eq!(
+            continuation(Some(usage), "credit", Simplified),
+            "允许这项工作本次超出限制，继续执行。这项工作目前已计入的费用为 0.257000 额度。有 2 次运行未使用 NyxID 额度。"
+        );
+        assert_eq!(
+            continuation(Some(usage), "credit", Traditional),
+            "允許這項工作這次超出限制，繼續執行。這項工作目前已計入的費用為 0.257000 額度。有 2 次執行未使用 NyxID 額度。"
+        );
         usage.runs_of_unknown_cost = Some(0);
         usage.spend_micros = Some(2_000_001);
-        assert_eq!(
-            reported_cost(Some(usage), "credit"),
-            "Reported cost on this item so far is 2.000001 “credit”."
-        );
+        assert!(continuation(Some(usage), "credit", English).ends_with("2.000001 credits."));
     }
 }

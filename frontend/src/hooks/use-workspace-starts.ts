@@ -1,3 +1,5 @@
+import { translateUi } from "@/i18n/use-ui-translation";
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useWorkspaceRead, type Session } from "@/hooks/use-assistant-workspaces";
 import type { workspace } from "@/schemas/assistant_workspaces";
 import { period } from "@/schemas/workspace-activity";
@@ -6,6 +8,10 @@ type Workspace = ReturnType<typeof workspace.parse>;
 const day = 86_400;
 // Guild's default runs_per_day before a workspace exists.
 export const dailyStarts = 5_000;
+
+export function startsRange(maximum: number) {
+  return translateUi("Enter a whole number from 1 to {{maximum}}.", { maximum: maximum.toLocaleString(getFormattingLocale()) });
+}
 
 export function useStartsMaximum(session: Session, place: Workspace | undefined, open: boolean) {
   const usage = useWorkspaceRead({ ...session, workspace: place?.id, view: "period_use" }, period,

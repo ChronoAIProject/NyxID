@@ -3,14 +3,33 @@ use super::*;
 use crate::models::guild_link::Communication;
 use crate::services::guild::owners;
 
+use Language::{English, Simplified, Traditional};
+
+pub(super) fn withheld(language: Language) -> &'static str {
+    match language {
+        English => WITHHELD,
+        Simplified => "无法安全显示这条工作区更新。",
+        Traditional => "無法安全顯示這則工作區更新。",
+    }
+}
+
 const PAUSED: &str =
     "This chat reached its limit for automatic workspace replies. Send a message here to continue.";
 
 // Web and mobile render plain text. Only the server starts an unindented
 // line or closes a quoted value. Keep links, filenames and code copyable.
 fn quoted(raw: &str) -> String {
+    quote(raw, English)
+}
+
+fn quote(raw: &str, language: Language) -> String {
     if !safe(raw) {
-        return "“withheld”".into();
+        return match language {
+            English => "“withheld”",
+            Simplified => "“已隐藏”",
+            Traditional => "“已隱藏”",
+        }
+        .into();
     }
     let mut text = String::from("“");
     let mut chars = raw.chars().peekable();
@@ -43,14 +62,26 @@ fn sentence(raw: &str) -> String {
     text
 }
 
-fn agent(name: Option<&str>) -> String {
+fn agent(name: Option<&str>, language: Language) -> String {
     match name.filter(|s| !s.trim().is_empty() && !team::looks_secret(s)) {
-        Some("Workspace agent" | "[withheld]") | None => "A workspace agent".into(),
-        Some(name) => format!("Workspace agent {}", quoted(name)),
+        Some("Workspace agent" | "[withheld]") | None => match language {
+            English => "A workspace agent",
+            Simplified => "一位工作区智能体",
+            Traditional => "一位工作區代理程式",
+        }
+        .into(),
+        Some(name) => {
+            let prefix = match language {
+                English => "Workspace agent ",
+                Simplified => "工作区智能体",
+                Traditional => "工作區代理程式",
+            };
+            format!("{prefix}{}", quote(name, language))
+        }
     }
 }
 
-async fn sender(a: &Access, actor: &Value) -> String {
+async fn sender(a: &Access, actor: &Value, language: Language) -> String {
     match (actor["type"].as_str(), actor["id"].as_str()) {
         (Some("agent"), Some(id)) => agent(
             contacts::agent_label(a, id)
@@ -58,10 +89,21 @@ async fn sender(a: &Access, actor: &Value) -> String {
                 .ok()
                 .as_ref()
                 .map(|p| p.name.as_str()),
+            language,
         ),
-        (Some("member"), _) => "A workspace member".into(),
-        (Some("department"), _) => "The assigned department".into(),
-        _ => "The workspace".into(),
+        (Some("member"), _) => owners::member_role(language).into(),
+        (Some("department"), _) => match language {
+            English => "The assigned department",
+            Simplified => "负责的部门",
+            Traditional => "負責的部門",
+        }
+        .into(),
+        _ => match language {
+            English => "The workspace",
+            Simplified => "工作区",
+            Traditional => "工作區",
+        }
+        .into(),
     }
 }
 
@@ -79,12 +121,27 @@ impl Notice {
         })
     }
 
+    pub(in crate::services::guild::requester) fn reply_instructions(
+        &mut self,
+        language: Language,
+        code: Option<&str>,
+        url: &str,
+    ) {
+        self.text.push_str(&match (language, code) {
+            (English, Some(code)) => format!("\nTo answer, start with {code} and a space. Your exact words go to the workspace. This code works for 7 days.\nAnswer here: {url}"),
+            (Simplified, Some(code)) => format!("\n回复时，请先输入 {code} 和一个空格，再写下答案。工作区会收到你的原话。此代码 7 天内有效。\n也可以在这里回答：{url}"),
+            (Traditional, Some(code)) => format!("\n回覆時，請先輸入 {code} 和一個空格，再寫下答案。工作區會收到你的原話。此代碼 7 天內有效。\n也可以在這裡回答：{url}"),
+            (English, None) => format!("\nNyxBot can’t answer for you. Answer here: {url}"),
+            (Simplified, None) => format!("\nNyxBot 不能替你回答。请在这里回答：{url}"),
+            (Traditional, None) => format!("\nNyxBot 不能替你回答。請在這裡回答：{url}"),
+        });
+    }
+
     // Capture the exact range as the server adds a sender. Never search
     // the title or the body for somebody's name when rendering history.
     fn speaker(&mut self, a: &Access, who: &str, id: Option<&str>) {
-        if let Some(name) = who
-            .strip_prefix("Workspace agent “")
-            .and_then(|s| s.strip_suffix('”'))
+        if let Some((prefix, name)) = who.split_once('“')
+            && let Some(name) = name.strip_suffix('”')
             && let Some(id) = id
             && let Some(owner) = a
                 .profiles
@@ -92,7 +149,7 @@ impl Notice {
                 .unwrap()
                 .get(id)
                 .and_then(|p| p.owner.clone())
-            && let Some(label) = a.label(&owner, &format!("{}Workspace agent “", self.text), name)
+            && let Some(label) = a.label(&owner, &format!("{}{prefix}“", self.text), name)
         {
             self.labels.push(label);
         }
@@ -109,57 +166,75 @@ impl From<String> for Notice {
     }
 }
 
-async fn question(a: &Access, title: &str, data: &Value) -> Notice {
-    let who = sender(a, &data["sender"]).await;
-    let text = quoted(data["question"].as_str().unwrap_or_default());
+async fn question(a: &Access, title: &str, data: &Value, language: Language) -> Notice {
+    let who = sender(a, &data["sender"], language).await;
+    let text = quote(data["question"].as_str().unwrap_or_default(), language);
     let mut line = Notice::default();
     if data["sender"]["type"] == "member"
         && let Some(id) = data["sender"]["id"].as_str()
     {
-        line.text.push_str(owners::MEMBER_SPEAKER);
+        line.text.push_str(&who);
         line.labels.push(owners::member_speaker(&a.workspace, id));
     } else {
         line.speaker(a, &who, data["sender"]["id"].as_str());
     }
-    line.text.push_str(&format!(" asks about {title}. {text}"));
+    line.text.push_str(&match language {
+        English => format!(" asks about {title}. {text}"),
+        Simplified => format!("就{title}提问：{text}"),
+        Traditional => format!("就{title}提問：{text}"),
+    });
     let choices: Vec<_> = data["choices"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(quoted)
+        .map(|s| quote(s, language))
         .collect();
     if !choices.is_empty() {
-        line.text
-            .push_str(&format!(" The choices are {}.", choices.join(", ")));
+        line.text.push_str(&match language {
+            English => format!(" The choices are {}.", choices.join(", ")),
+            Simplified => format!(" 可选答案：{}。", choices.join("、")),
+            Traditional => format!(" 可選答案：{}。", choices.join("、")),
+        });
     }
     line
 }
 
-pub(super) async fn part_question(a: &Access, part: &str, goal: &str, data: &Value) -> Notice {
-    let mut line = question(a, &quoted(part), data).await;
-
-    line.text
-        .push_str(&format!(" This is part of {}.", quoted(goal)));
+pub(super) async fn part_question(
+    a: &Access,
+    part: &str,
+    goal: &str,
+    data: &Value,
+    language: Language,
+) -> Notice {
+    let part = quote(part, language);
+    let goal = quote(goal, language);
+    let context = match language {
+        English => format!(" This is part of {goal}."),
+        Simplified => format!(" 这是{goal}的一部分。"),
+        Traditional => format!(" 這是{goal}的一部分。"),
+    };
+    let mut line = question(a, &part, data, language).await;
+    line.text.push_str(&context);
     if !safe(&line.text) {
         line = question(
             a,
-            &quoted(part),
-            &json!({"sender":data["sender"], "question":WITHHELD}),
+            &part,
+            &json!({"sender":data["sender"], "question":withheld(language)}),
+            language,
         )
         .await;
-        line.text
-            .push_str(&format!(" This is part of {}.", quoted(goal)));
+        line.text.push_str(&context);
         if !safe(&line.text) {
-            return WITHHELD.to_owned().into();
+            return withheld(language).to_owned().into();
         }
     }
     line
 }
 
-async fn work(a: &Access, title: &str, data: &Value) -> Notice {
+async fn work(a: &Access, title: &str, data: &Value, language: Language) -> Notice {
     let mut notice = Notice::default();
-    let title = quoted(title);
+    let title = quote(title, language);
     if let Some(text) = data["message"].as_str() {
         let id = data["sender"]["id"].as_str();
         if data["sender"]["type"] == "member" {
@@ -168,7 +243,7 @@ async fn work(a: &Access, title: &str, data: &Value) -> Notice {
                 notice.labels.push(owners::member_speaker(&a.workspace, id));
             }
         } else {
-            notice.speaker(a, &agent(data["name"].as_str()), id);
+            notice.speaker(a, &agent(data["name"].as_str(), English), id);
         }
         notice
             .text
@@ -176,12 +251,12 @@ async fn work(a: &Access, title: &str, data: &Value) -> Notice {
         return notice;
     }
     if data["question"].is_string() {
-        return question(a, &title, data).await;
+        return question(a, &title, data, language).await;
     }
     if let Some(questions) = data["questions"].as_array() {
         let mut lines = Vec::new();
         for batch in questions.chunks(4) {
-            let reads = batch.iter().map(|q| question(a, &title, q));
+            let reads = batch.iter().map(|q| question(a, &title, q, language));
             lines.extend(futures::future::join_all(reads).await);
         }
         for mut line in lines {
@@ -199,7 +274,7 @@ async fn work(a: &Access, title: &str, data: &Value) -> Notice {
         return notice;
     }
     if let Some(reason) = data["authorization_needed"].as_str() {
-        let who = sender(a, &data["assignee"]).await;
+        let who = sender(a, &data["assignee"], language).await;
         notice.speaker(a, &who, data["assignee"]["id"].as_str());
         notice.text.push_str(&format!(
             " needs approval to continue {title}. {}",
@@ -211,6 +286,23 @@ async fn work(a: &Access, title: &str, data: &Value) -> Notice {
         return format!("{title} is waiting for a decision.").into();
     }
     match data["status"].as_str() {
+        Some("failed") if language != English => {
+            let workspace = quote(&a.info.name, language);
+            notice.text = match language {
+                Simplified => format!("工作区{workspace}中的{title}未能完成。"),
+                Traditional => format!("工作區{workspace}中的{title}未能完成。"),
+                English => unreachable!(),
+            };
+            if let Some(reason) = data["failure"].as_str() {
+                let who = sender(a, &data["assignee"], language).await;
+                notice.speaker(a, &who, data["assignee"]["id"].as_str());
+                let reason = worker::failure_text(reason, language);
+                notice
+                    .text
+                    .push_str(&format!("：{}", quote(reason, language)));
+            }
+            notice
+        }
         Some("completed" | "failed") => {
             let done = data["status"] == "completed";
             let status = if done {
@@ -222,7 +314,7 @@ async fn work(a: &Access, title: &str, data: &Value) -> Notice {
             };
             notice.text = format!("{title} {status} in {}.", quoted(&a.info.name));
             if let Some(text) = data[if done { "result" } else { "failure" }].as_str() {
-                let who = sender(a, &data["assignee"]).await;
+                let who = sender(a, &data["assignee"], language).await;
                 notice.text.push(' ');
                 notice.speaker(a, &who, data["assignee"]["id"].as_str());
                 notice
@@ -271,7 +363,7 @@ async fn answer(a: &Access, reply: &answers::Reply, topic: &str) -> Notice {
         .or_else(|| data["answer"].as_str())
     {
         let who = match &reply.by {
-            Some(Party::Agent(_)) => agent(data["from"].as_str()),
+            Some(Party::Agent(_)) => agent(data["from"].as_str(), English),
             Some(Party::Member(_)) => "A workspace member".into(),
             None => "Someone in the workspace".into(),
         };
@@ -289,7 +381,7 @@ async fn answer(a: &Access, reply: &answers::Reply, topic: &str) -> Notice {
     if reply.by.is_some()
         && let Some(why) = data["previous_recipient"].as_str()
     {
-        let who = sender(a, &json!(reply.by)).await;
+        let who = sender(a, &json!(reply.by), English).await;
         notice.text.push(' ');
         notice.speaker(a, &who, id);
         notice.text.push_str(&format!(" {why}."));
@@ -298,6 +390,11 @@ async fn answer(a: &Access, reply: &answers::Reply, topic: &str) -> Notice {
 }
 
 impl Update {
+    pub(in crate::services::guild::requester) fn localized(&self) -> bool {
+        matches!(self, Self::Work { data, .. } if data["question"].is_string()
+            || data["questions"].is_array() || data["status"] == "failed")
+    }
+
     #[cfg(test)]
     pub(in crate::services::guild::requester) async fn notice(
         &self,
@@ -305,7 +402,7 @@ impl Update {
         row: &Link,
         paused: bool,
     ) -> String {
-        self.display(a, row, paused).await.text
+        self.display(a, row, paused, English).await.text
     }
 
     pub(in crate::services::guild::requester) async fn display(
@@ -313,14 +410,15 @@ impl Update {
         a: &Access,
         row: &Link,
         paused: bool,
+        language: Language,
     ) -> Notice {
         let mut notice = if self.data().is_some_and(|data| !safe(&data.to_string()))
             || matches!(self, Self::Work {title, ..} if !safe(title))
         {
-            WITHHELD.to_owned().into()
+            withheld(language).to_owned().into()
         } else {
             match self {
-                Self::Work { title, data } => work(a, title, data).await,
+                Self::Work { title, data } => work(a, title, data, language).await,
                 Self::Answer(reply) => answer(a, reply, &topic(a, row).await).await,
                 Self::Paused(message) => message.clone().into(),
                 Self::RunEnded =>
@@ -344,7 +442,12 @@ impl Update {
             }
         };
         let suffix = if paused {
-            format!("\n{PAUSED}")
+            let pause = match language {
+                English => PAUSED,
+                Simplified => "此聊天的工作区自动回复次数已达上限。请在这里发一条消息以继续。",
+                Traditional => "此聊天的工作區自動回覆次數已達上限。請在這裡傳送一則訊息以繼續。",
+            };
+            format!("\n{pause}")
         } else {
             String::new()
         };
@@ -352,7 +455,7 @@ impl Update {
         if safe(&notice.text) {
             notice
         } else {
-            format!("{WITHHELD}{suffix}").into()
+            format!("{}{suffix}", withheld(language)).into()
         }
     }
 }

@@ -4,7 +4,13 @@ use super::*;
 use chrono::{Months, NaiveDate};
 use guild_client::contract::usage::{Date, UsageBy, UsageQuery};
 
-pub(super) const NOTE: &str = "spend_micros is in millionths of spend_unit. Say when a cost is hidden, unknown, or incomplete (some runs have no reported cost). Never infer zero or add overlapping groups.";
+pub(super) fn note(unit: &str) -> &'static str {
+    if unit == "credit" {
+        "spend_micros is reported millionths of a credit. Keep hidden amounts private. For runs_of_unknown_cost use neutral wording: '2 runs used no NyxID credits'. Only on agent rows, credit_source own_plan means 'Own AI plan · 2 runs' (include tokens if given), pending means '2 runs not charged yet'. Explain once: agents on their own AI plan use no credits and pending NyxID charges can appear later. For incomplete without a count say 'Some runs may not be counted'. Never guess a missing amount, split totals or add overlapping groups."
+    } else {
+        "spend_micros is in millionths of spend_unit. Say when a cost is hidden, unknown, or incomplete (some runs have no reported cost). Never infer zero or add overlapping groups."
+    }
+}
 
 fn dates(month: &str) -> AppResult<(Date, Date, i64)> {
     let first =
@@ -30,7 +36,6 @@ fn dates(month: &str) -> AppResult<(Date, Date, i64)> {
 }
 
 pub(super) async fn read(
-    state: &AppState,
     c: &ChatAuthority,
     m: &delegated::WorkspaceFacts<'_>,
     month: &str,
@@ -53,28 +58,17 @@ pub(super) async fn read(
         id: None,
         cursor,
     };
-    let mut page = m.usage(&query).await.map_err(|_| unavailable())?;
+    let mut page = m
+        .usage(&c.user_id, &query)
+        .await
+        .map_err(|_| unavailable())?;
     let since: guild_client::contract::common::Timestamp =
         serde_json::from_value(page["counted_since"].take()).map_err(|_| unavailable())?;
     let next = page["next_cursor"].as_str().map(str::to_owned);
     let rows = page["items"].as_array_mut().ok_or_else(unavailable)?;
-    if rows.len() > query.limit.unwrap_or_default() as usize {
-        return Err(unavailable());
-    }
-    if by == UsageBy::Agent {
-        Box::pin(crate::services::guild::agent_spend(
-            state,
-            &c.user_id,
-            &m.info().id,
-            &query,
-            rows,
-        ))
-        .await?;
-    }
     let mut incomplete = false;
     for row in rows.iter_mut() {
-        let parse = |key: &str| row[key].as_str().and_then(|v| v.parse().ok());
-        let cost = operations::cost::amount(parse("spend_micros"), parse("runs_of_unknown_cost"));
+        let cost = operations::cost::monthly(row, &m.info().spend_unit);
         let name = label(
             row["name"].as_str().unwrap_or_default(),
             80,
@@ -85,7 +79,7 @@ pub(super) async fn read(
     }
     let late = since.0.as_millisecond() > start.max(m.info().created_at.0.as_millisecond());
     let mut data = json!({"by":by,"from":from,"to":to,"items":rows,"utc":true,"details_incomplete":incomplete||late,
-        "spend_unit":text(&m.info().spend_unit,32),"cost_note":NOTE});
+        "spend_unit":text(&m.info().spend_unit,32),"cost_note":note(&m.info().spend_unit)});
     if late {
         data["counting_started_late"] = json!(since);
     }

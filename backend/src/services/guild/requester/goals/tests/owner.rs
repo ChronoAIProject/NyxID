@@ -492,6 +492,13 @@ async fn owner_costs_separate_the_item_from_its_parts_and_keep_unknown_months_pr
         assert_eq!(cost["item"]["spend_micros"], "9000000");
         assert_eq!(cost["parts"]["spend_micros"], "1200000");
         assert_eq!(cost["parts"]["status"], "incomplete");
+        assert_eq!(cost["parts"]["runs_of_unknown_cost"], "1");
+        assert!(
+            item["cost_note"]
+                .as_str()
+                .unwrap()
+                .contains("Some runs may not be counted")
+        );
         for by in ["workspace", "root", "agent"] {
             let page = c
                 .ok(
@@ -504,7 +511,20 @@ async fn owner_costs_separate_the_item_from_its_parts_and_keep_unknown_months_pr
                 page["items"][0]["cost"]["status"],
                 if by == "agent" { "hidden" } else { "unknown" }
             );
-            assert!(page["items"][0]["cost"]["spend_micros"].is_null());
+            let cost = &page["items"][0]["cost"];
+            if by == "agent" {
+                assert_eq!(*cost, json!({"status":"hidden"}));
+            } else {
+                assert_eq!(cost["spend_micros"], "0");
+                assert_eq!(cost["runs_of_unknown_cost"], "1");
+                assert!(cost.get("credit_source").is_none());
+            }
+            assert!(
+                page["cost_note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("used no NyxID credits")
+            );
         }
     })
     .await

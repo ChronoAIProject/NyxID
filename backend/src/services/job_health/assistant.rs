@@ -74,7 +74,8 @@ impl LiveReply {
         }
     }
 
-    pub(crate) fn event(&mut self, event: &serde_json::Value, elapsed: Duration) {
+    /// True exactly when this event contributes the first-text sample.
+    pub(crate) fn event(&mut self, event: &serde_json::Value, elapsed: Duration) -> bool {
         if self.first {
             self.first = false;
             self.metrics.first_event.observe(elapsed);
@@ -95,6 +96,7 @@ impl LiveReply {
                         .accepted_to_text
                         .observe(elapsed.saturating_sub(at));
                 }
+                return true;
             }
             Some("turn.completed") if event["status"] == "completed" => {
                 if let Some(at) = self.text {
@@ -105,5 +107,6 @@ impl LiveReply {
             }
             _ => {}
         }
+        false
     }
 }

@@ -122,16 +122,16 @@ pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Va
             };
             let mut request = call(state, "getUsage", Some(&ws), None)?;
             request.request = request.request.query(&query);
-            let mut page = usage(&ws, &query, parse(&request.send(state, person).await?)?)?;
+            let usage = parse(&request.send(state, person).await?)?;
+            let page = Box::pin(super::cost::Reader::Page(state, person).report(
+                state,
+                &person.user.to_string(),
+                &ws,
+                &query,
+                &usage,
+            ))
+            .await?;
             if by == UsageBy::Agent {
-                Box::pin(crate::services::guild::agent_spend(
-                    state,
-                    &person.user.to_string(),
-                    &ws,
-                    &query,
-                    page["items"].as_array_mut().ok_or(Error::Unavailable)?,
-                ))
-                .await?;
                 person.check(state).await?;
             }
             Ok(page)
@@ -151,14 +151,20 @@ pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Va
     }
 }
 
-pub(super) fn usage(ws: &WorkspaceId, query: &UsageQuery, page: UsageReport) -> Result<Value> {
+pub(super) fn usage(ws: &WorkspaceId, query: &UsageQuery, page: &UsageReport) -> Result<Value> {
+    if query
+        .limit
+        .is_some_and(|limit| page.items.len() > limit as usize)
+    {
+        return Err(Error::Unavailable);
+    }
     check_page(
         page.items.len(),
         page.next_cursor.as_deref(),
         query.cursor.as_deref(),
     )?;
     let mut rows = Vec::new();
-    for row in page.items {
+    for row in &page.items {
         let valid = match query.by {
             UsageBy::Workspace => row.id == ws.as_str() && rows.is_empty(),
             UsageBy::Department => DepartmentId::try_from(row.id.clone()).is_ok(),

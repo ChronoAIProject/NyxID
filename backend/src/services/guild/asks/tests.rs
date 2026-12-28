@@ -734,6 +734,15 @@ async fn switching_off_during_generation_keeps_only_the_original_conditional_ans
         let switch = async {
             hold.0.notified().await;
             c.stub.switch_off_now.store(true, SeqCst);
+            c.state
+                .db
+                .collection::<Share>(guild_share::COLLECTION_NAME)
+                .update_one(
+                    doc! {"user_id":&c.owner},
+                    doc! {"$set":{"status":"disabled"}},
+                )
+                .await
+                .unwrap();
             let mut event = c.event.clone();
             event["revision"] = json!(2);
             event["to"] = json!({"type":"member","id":c.stub.owner_member()});
@@ -917,6 +926,33 @@ async fn eight_items_route_and_review_without_using_work_starts() {
         assert_eq!(store::jobs(db).count_documents(doc!{"root":id("wrk"),"phase":"ended"}).await.unwrap(),16);
         c.close().await;
     }).await;
+}
+
+#[test]
+fn answers_and_reviews_allow_code_examples_but_refuse_tokens() {
+    let key = format!("nyxid_ag_{}", uuid::Uuid::new_v4().simple());
+    for (text, allowed) in [
+        ("Check nyxid_ag_ and password: first.", true),
+        (key.as_str(), false),
+    ] {
+        for (kind, answer) in [
+            (
+                context::Kind::Question,
+                json!({"kind":"question","text":text}),
+            ),
+            (
+                context::Kind::Review,
+                json!({"kind":"review","verdict":"request_changes","feedback":text}),
+            ),
+        ] {
+            let input = context::Input {
+                kind,
+                root: None,
+                payload: Value::Null,
+            };
+            assert_eq!(turn::parse(&input, &answer.to_string()).is_ok(), allowed);
+        }
+    }
 }
 
 #[test]

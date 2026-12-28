@@ -93,6 +93,15 @@ The **contract digest** (`contract_digest`) is a SHA-256 over the compiled
 catalog identity and operations, excluding the revision. A selection that
 carries `contract_digest` fails with a conflict if it now compiles differently.
 
+[Workspace plans](chat/14-guild.md#workspace-setup-in-chat) and prepared
+Agent Keys resolve operations from a connection's mounted specification
+the same way. A published stored row with the same method and path supplies
+the stable ID. A matching name may break a tie between rows for that route.
+If either the instance or its catalog has rows, even inactive ones, a missing
+or ambiguous match cannot become an explicit rule. Only a service with no
+rows can use the mounted method and path as an explicit rule. A selection
+of specific operations must resolve in full.
+
 ### Decimal number limits
 
 `number` accepts finite JSON numbers, including integers, within inclusive

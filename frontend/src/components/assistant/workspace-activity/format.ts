@@ -15,6 +15,27 @@ export function spend(raw: string, unit?: string | null) {
   return digits + " " + (unit || t("units"));
 }
 
+export function creditHelp() {
+  return t("Agents that run on their own AI plan use no credits. A charge that NyxID still has to count appears here a little later.");
+}
+
+export function creditNote(runs?: string, source?: Usage["credit_source"], tokens?: string) {
+  if (!runs || runs === "0") return;
+  const total = number(runs);
+  if (source === "pending") {
+    return runs === "1" ? t("1 run not charged yet") : t("{{total}} runs not charged yet", { total });
+  }
+  if (source !== "own_plan") {
+    return runs === "1" ? t("1 run used no NyxID credits") : t("{{total}} runs used no NyxID credits", { total });
+  }
+  if (!tokens || tokens === "0") {
+    return runs === "1" ? t("Own AI plan · 1 run") : t("Own AI plan · {{total}} runs", { total });
+  }
+  const count = BigInt(tokens).toLocaleString(getFormattingLocale(), { notation: "compact", maximumFractionDigits: 1 });
+  return runs === "1" ? t("Own AI plan · 1 run · {{tokens}} tokens", { tokens: count })
+    : t("Own AI plan · {{total}} runs · {{tokens}} tokens", { total, tokens: count });
+}
+
 export function reported(row: Usage, unit?: string | null) {
   if (row.spend_micros == null) return t("Not visible to you");
   if (row.runs_of_unknown_cost !== "0" && row.spend_micros === "0") return t("Unknown");

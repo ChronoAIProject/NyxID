@@ -99,11 +99,13 @@ function Limits({ place, meters, department, item, setup }: {
 
 export function SetupCosts({ card, owner, checks }: { card: Proposal; owner: string; checks: Checks }) {
   const billing = useAuthStore(s => isBillingAvailable(s.user));
-  const payers = new Set(card.agents.map(a => a.payer));
+  const connected = card.agents.some(a => a.kind === "connected");
+  const payers = new Set(card.agents.filter(a => a.kind !== "connected").map(a => a.payer));
   const org = card.plan.organization_id;
   return <div className="mb-4 space-y-1 type-secondary text-text-secondary" role="status">
     <p>{t("{{count}} starts in 24 hours", { count: card.daily_starts })}</p>
     <Limits setup={card.spend_limits} />
+    {connected && <p>{t("Connected agents run on their own AI plan and use no NyxID credits for it.")}</p>}
     {payers.has(owner) && <>
       <p>{t("You pay for your agents’ work.")}</p>
       {billing && <Funding checks={checks} />}

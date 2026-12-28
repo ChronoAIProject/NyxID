@@ -19,12 +19,13 @@ import { DepartmentDialog } from "../workspace-departments";
 import { focus } from "./canvas";
 import { teamModel } from "./model";
 import { WorkspaceStop } from "../workspace-stop";
+import { WorkCost } from "../workspace-work";
 import { TeamDiagram } from "./team";
 import { WorkDiagram } from "./work";
 
 type Props = {
   board: Board;
-  workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped">;
+  workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped" | "spend_unit">;
   work: ReturnType<typeof useWorkspacePages<schema.Item>>;
   role?: string;
   organization?: string;
@@ -60,6 +61,8 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam, { staleTime: 0 });
   const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, schema.page(wait), isTeam);
   const plans = useWorkspaceSnapshot({ ...board, view: "work_tree", item }, workTree, !isTeam && !!item);
+  const showCost = !isTeam && !!item && workspace.spend_unit === "credit";
+  const detail = useWorkspaceRead({ ...board, view: "item", item }, schema.workItem, { enabled: showCost });
   const departments = useWorkspaceSnapshot({ ...board, view: "departments" }, schema.page(schema.department), !isTeam && !!item);
   // The board list starts before these reads. Replay from that position so
   // changes while the lazy chunk or a snapshot loads also invalidate it.
@@ -68,7 +71,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const queries = [
     work, members, directory, ...(isTeam ? [groups, waits] : item ? [plans, departments] : []),
   ];
-  const errors = [...queries, identity].filter(q => q.isError);
+  const errors = [...queries, identity, ...(showCost ? [detail] : [])].filter(q => q.isError);
   const denied = errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
   if (denied) return <>{back}<p role="alert">{problem(denied.error)}</p></>;
   const more = queries.filter(q => q.hasNextPage);
@@ -169,6 +172,10 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     </div>
     <WorkspaceStop stopped={workspace.stopped} />
     <header className="flex flex-wrap items-center justify-between gap-3">{header}</header>
+    {showCost && plans.isSuccess && detail.isSuccess && detail.data.id === item && detail.data.cost && <div>
+      <span className="type-secondary-emphasis">{detail.data.key}</span>
+      <WorkCost cost={detail.data.cost} unit={workspace.spend_unit} />
+    </div>}
     {!!errors.length && <div role="alert" className="flex items-center gap-2 type-secondary">
       {problem(errors[0]!.error)}
       <Button variant="quiet" onClick={retry}>{t("Retry")}</Button>

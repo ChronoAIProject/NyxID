@@ -4,6 +4,7 @@ use crate::models::guild_link::{self, Link};
 
 pub(super) fn part(n: usize) -> requester::create::Request {
     requester::create::Request {
+        department: None,
         workspace: None,
         reviewer: None,
         max_revisions: None,
@@ -15,6 +16,280 @@ pub(super) fn part(n: usize) -> requester::create::Request {
         criteria: vec![],
         coordination: false,
     }
+}
+
+async fn coordinator_chat(state: &AppState) -> (Run, acks::ChatAuthority, Value) {
+    let db = &state.db;
+    let (held, session) = ready(state).await;
+    modes::mode(db, &held.agent_id, "autopilot").await;
+    let (_, thread) = start(state, &Driver::default(), &held, &session).await;
+    response(db, &thread).await;
+    let chat = acks::chat_for_conversation(db, &thread)
+        .await
+        .unwrap()
+        .unwrap();
+    let (list, error) = Box::pin(execute_tool(
+        state,
+        &chat,
+        "nyxid__guild_list_workspaces",
+        &json!({}),
+    ))
+    .await;
+    assert!(!error);
+    (held, chat, list["workspaces"][0]["workspace"].clone())
+}
+
+fn roster_agent(held: &Run, agent: &str, description: &str) -> Value {
+    let now = Utc::now().to_rfc3339();
+    json!({"id":agent,"revision":1,"runtime_id":held.runtime_id,"external_id":"private",
+         "owner":{"type":"member","id":id("mem")},"access":"owner","name":"Writer","description":description,
+         "state":"active","enabled":true,"max_concurrent_runs":1,"active_runs":0,"may_start":{"allowed":true,"obstacles":[]},
+         "capabilities":[],"skills":[],"created_at":now,"updated_at":now,
+         "resources":[{"kind":"git_repository","name":"Private/Notes","uri":"https://example.org/hidden"}]})
+}
+
+fn roster_response(stub: &Remote, path: &str, body: Value) {
+    stub.ask_data
+        .lock()
+        .unwrap()
+        .insert(format!("/v1/workspaces/{}/{path}", id("wsp")), body);
+}
+
+#[tokio::test]
+async fn workspace_engineering_departments_keep_their_products_across_availability_changes() {
+    registration::TEST_READY
+        .scope((), Box::pin(product_roster()))
+        .await;
+}
+
+async fn product_roster() {
+    let (state, _, stub, server) = guild::sync::tests::fixture().await;
+    let (held, chat, workspace) = Box::pin(coordinator_chat(&state)).await;
+    let a = format!("agt_{:026}", 2);
+    let b = format!("agt_{:026}", 3);
+    let mut first = roster_agent(&held, &a, "Charts maintainer");
+    let second = roster_agent(&held, &b, "Atlas maintainer");
+    let now = Utc::now().to_rfc3339();
+    let department = |n: usize, agent: &str, description: &str, instructions: &str| {
+        json!({"id":format!("dep_{n:026}"),"revision":1,"name":format!("Engineering {n}"),
+            "description":description,"instructions":instructions,"leader":{"type":"agent","id":agent},
+            "members":[],"state":"active","routing":"leader","limits":{},
+            "max_concurrent_runs":1,"created_at":now,"updated_at":now})
+    };
+    let charts = department(1, &a, "Maintain Example/Charts", "Check chart labels.");
+    let atlas = department(2, &b, "Maintain Example/Atlas", "Check map labels.");
+    roster_response(&stub, "departments", json!({"items":[charts,atlas]}));
+    roster_response(&stub, "agents", json!({"items":[first,second]}));
+    const LIST: &str = "nyxid__guild_list_agents";
+    let args = json!({"workspace":workspace,"limit":1});
+    let (page, error) = Box::pin(execute_tool(&state, &chat, LIST, &args)).await;
+    assert!(!error && page["next_cursor"].is_string());
+    assert_eq!(page["agents"][0]["id"], a);
+    assert_eq!(page["agents"][0]["connected"], true);
+    let departments = page["departments"].as_array().unwrap();
+    assert_eq!(departments.len(), 2);
+    for (product, expected, agent, profile) in [
+        ("Example/Charts", &charts, &a, &first),
+        ("Example/Atlas", &atlas, &b, &second),
+    ] {
+        let description = format!("Maintain {product}");
+        let d = departments
+            .iter()
+            .find(|d| d["description"] == description)
+            .unwrap();
+        assert_eq!(d["id"], expected["id"]);
+        assert_eq!(d["instructions"], expected["instructions"]);
+        assert_eq!(d["eligible_agents"], json!([agent]));
+        let id = expected["id"].as_str().unwrap();
+        roster_response(&stub, &format!("agents/{agent}"), profile.clone());
+        roster_response(&stub, &format!("departments/{id}"), expected.clone());
+        let assignment = json!({"workspace":workspace,"title":"Check labels","goal":format!("Check labels in {product}."),
+            "agent_id":d["eligible_agents"][0],"department_id":d["id"]});
+        let card = Box::pin(requester::goals::prepare(
+            &state,
+            &chat,
+            "guild_create_work",
+            &assignment,
+        ))
+        .await
+        .unwrap();
+        assert!(
+            card.summary
+                .unwrap()
+                .contains(expected["name"].as_str().unwrap())
+        );
+    }
+
+    // Sorting by availability would now repeat the first agent and miss the second.
+    first["may_start"]["obstacles"] = json!(["disconnected"]);
+    roster_response(&stub, "agents", json!({"items":[first,second]}));
+    let next = json!({"workspace":workspace,"limit":1,"cursor":page["next_cursor"]});
+    let (page, error) = Box::pin(execute_tool(&state, &chat, LIST, &next)).await;
+    assert!(!error && page["next_cursor"].is_null());
+    assert_eq!(page["agents"][0]["id"], b);
+    assert_eq!(page["agents"][0]["description"], "Atlas maintainer");
+    let (fresh, error) = Box::pin(execute_tool(&state, &chat, LIST, &args)).await;
+    assert!(!error);
+    assert_eq!(fresh["agents"][0]["id"], a);
+    assert_eq!(fresh["agents"][0]["connected"], false);
+    assert!(fresh["agents"][0]["waiting"].is_string());
+
+    // A departure before the cursor must not shift the remaining row past it.
+    roster_response(&stub, "agents", json!({"items":[second]}));
+    let (page, error) = Box::pin(execute_tool(&state, &chat, LIST, &next)).await;
+    assert!(!error && page["next_cursor"].is_null());
+    assert_eq!(page["agents"][0]["id"], b);
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_coordinator_routes_a_part_from_the_public_roster() {
+    registration::TEST_READY
+        .scope((), Box::pin(route_part()))
+        .await;
+}
+
+async fn route_part() {
+    let (state, _, stub, server) = guild::sync::tests::fixture().await;
+    let db = &state.db;
+    let (held, chat, workspace) = Box::pin(coordinator_chat(&state)).await;
+    let agent = format!("agt_{:026}", 2);
+    let dep = id("dep");
+    let now = Utc::now().to_rfc3339();
+    let set = |path: &str, body: Value| roster_response(&stub, path, body);
+    let description = format!("{} Example/Atlas", "Tools ".repeat(50));
+    set(
+        "agents",
+        json!({"items":[roster_agent(&held,&agent,&description)]}),
+    );
+    let instructions = format!("{}Use the existing branch.", "例".repeat(1500));
+    let mut engineering = json!({"id":dep,"revision":1,"name":"Engineering","description":"Change code",
+             "instructions":instructions,"leader":{"type":"agent","id":agent},
+             "members":[party(),{"type":"member","id":id("mem")}],"state":"active","routing":"leader","limits":{},
+             "max_concurrent_runs":1,"created_at":now,"updated_at":now});
+    let mut archived = engineering.clone();
+    archived["id"] = json!(format!("dep_{:026}", 2));
+    archived["state"] = json!("archived");
+    archived["name"] = json!("Old department");
+    set("departments", json!({"items":[archived,engineering]}));
+    let mut args = json!({"workspace":workspace});
+    let mut guidance = String::new();
+    for page in 0..2 {
+        let (data, error) = Box::pin(execute_tool(
+            &state,
+            &chat,
+            "nyxid__guild_list_agents",
+            &args,
+        ))
+        .await;
+        assert!(!error, "{}", data["error"]);
+        assert!(data.to_string().len() <= 16 * 1024);
+        for private in ["Private/Notes", "hidden", "Old department", "mem_"] {
+            assert!(!data.to_string().contains(private));
+        }
+        if page == 0 {
+            assert_eq!(data["agents"][0]["description"], description);
+            assert!(data["next_cursor"].is_string());
+        } else {
+            assert!(data["next_cursor"].is_null());
+        }
+        let d = &data["departments"][0];
+        assert_eq!(d["id"], dep);
+        assert_eq!(d["eligible_agents"], json!([agent]));
+        assert_eq!(d["continued"], page == 0);
+        guidance.push_str(d["instructions"].as_str().unwrap());
+        args["cursor"] = data["next_cursor"].clone();
+        if page == 0 {
+            let mut changed = engineering.clone();
+            changed["revision"] = json!(2);
+            set("departments", json!({"items":[archived,changed]}));
+            assert!(
+                Box::pin(execute_tool(
+                    &state,
+                    &chat,
+                    "nyxid__guild_list_agents",
+                    &args
+                ))
+                .await
+                .1
+            );
+            set("departments", json!({"items":[archived,engineering]}));
+        }
+    }
+    assert_eq!(guidance, instructions);
+    let goal = "Update Example/Atlas on branch docs/export from T-2. Do not push. No review.";
+    let mut args = json!({"workspace":workspace,"title":"Update the changelog","goal":goal,
+            "agent_id":agent,"department_id":dep,"reviewer":agent});
+    const CREATE: &str = "nyxid__guild_create_work";
+    let detail = format!("departments/{dep}");
+    set(&detail, engineering.clone());
+    assert!(Box::pin(execute_tool(&state, &chat, CREATE, &args)).await.1);
+    args.as_object_mut().unwrap().remove("reviewer");
+    engineering["leader"] = party();
+    set(&detail, engineering.clone());
+    assert!(Box::pin(execute_tool(&state, &chat, CREATE, &args)).await.1);
+    assert!(stub.created.lock().unwrap().is_empty());
+    engineering["members"] = json!([{"type":"agent","id":agent}]);
+    set(&detail, engineering.clone());
+    let prepared = Box::pin(requester::goals::prepare(
+        &state,
+        &chat,
+        "guild_create_work",
+        &args,
+    ))
+    .await
+    .unwrap();
+    assert!(prepared.summary.as_deref().unwrap().contains("Engineering"));
+    // A change between the card and the first send stops the reservation.
+    engineering["state"] = json!("archived");
+    set(&detail, engineering.clone());
+    let (_, error) = Box::pin(prepared.execute(&state, &chat, "guild_create_work", &args, false))
+        .await
+        .unwrap();
+    assert!(error && stub.created.lock().unwrap().is_empty());
+
+    // A committed send with a lost receipt keeps the exact department on retry.
+    engineering["state"] = json!("active");
+    set(&detail, engineering.clone());
+    args["title"] = json!("Record the release");
+    stub.create_status.store(201, SeqCst);
+    let (result, error) = Box::pin(execute_tool(&state, &chat, CREATE, &args)).await;
+    assert!(!error && result["pending"] == true, "{result}");
+    engineering["state"] = json!("archived");
+    set(&detail, engineering);
+    let links = db.collection::<Link>(guild_link::COLLECTION_NAME);
+    links
+        .update_one(
+            doc! {"phase":"creating","dispatched":true},
+            doc! {"$currentDate":{"due_at":true}},
+        )
+        .await
+        .unwrap();
+    let job = requester::acquire(db, &held.runtime_id)
+        .await
+        .unwrap()
+        .unwrap();
+    Box::pin(requester::drive(&state, db, job, &Driver::default())).await;
+    assert_eq!(
+        links
+            .count_documents(doc! {"phase":"linked"})
+            .await
+            .unwrap(),
+        1
+    );
+    {
+        let writes = stub.created.lock().unwrap();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0], writes[1]);
+        let body = &writes[0].1;
+        assert_eq!(body["department_id"], dep);
+        assert_eq!(body["assignee"]["id"], agent);
+        assert_eq!(body["goal"], goal);
+        assert_eq!(body["review"]["type"], "none");
+    }
+    server.abort();
+    db.drop().await.unwrap();
 }
 
 async fn refused(state: &AppState, thread: &AssistantConversation, retry_last: bool) {
@@ -184,7 +459,8 @@ async fn successive_parts(count: usize, switch_off: bool) {
             .find(|w| w["creator_ref"] == child.creator_ref)
             .unwrap()
             .clone();
-        let summary = format!("Result of step {n}");
+        let summary = format!("Result of step {n} on branch docs/export");
+        w["title"] = json!(format!("Step {n}"));
         w["revision"] = json!(3);
         w["status"] = json!("completed");
         w["result"] = json!({"summary":summary});
@@ -270,6 +546,12 @@ async fn successive_parts(count: usize, switch_off: bool) {
                 .unwrap()
                 .contains(&summary)
         );
+        {
+            let reports = driver.reports.lock().unwrap();
+            let note = reports.last().unwrap();
+            assert!(note.contains("prior part key, task and actual branch or pull request"));
+            assert!(note.contains(&format!("Step {n}")) && note.contains("T-1"));
+        }
         row = store::owned(db, &draft).await.unwrap();
         thread = engine::get(db, &row.user_id, &thread.id).await.unwrap();
         assert_eq!(row.round, n as i32);

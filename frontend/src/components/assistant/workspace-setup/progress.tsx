@@ -60,7 +60,7 @@ function PrefixChoice({ card, pending, resume }: { card: Proposal; pending: bool
 }
 
 export function ComputerLinks({ card, scope, compact }: { card: Proposal; scope: Scope; compact?: boolean }) {
-  if (card.progress?.status !== "complete" || !card.progress.workspace_id) return null;
+  if (card.prepared_by || card.progress?.status !== "complete" || !card.progress.workspace_id) return null;
   const { workspace_id: workspace, steps } = card.progress;
   return <>
     {steps.some(step =>
@@ -109,9 +109,9 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
     </> : <StepList card={card} />}
     {status === "paused" && workspace && permissions.map(step => step.index !== null &&
       <CmaSetupDecision key={step.index} card={card} scope={scope} index={step.index} />)}
-    {!stopped && card.agents.some(a => a.kind === "connected") && <p>{t("Keep Heca open for Heca agents. For command-line agents, sign in with NyxID on your computer.")}</p>}
+    {!stopped && !card.prepared_by && card.agents.some(a => a.kind === "connected") && <p>{t("Keep the connected app open for its agents. For command-line agents, sign in with NyxID on your computer.")}</p>}
     <ComputerLinks card={card} scope={scope} />
-    {!card.progress.start_goal && <p>{t("The goal will not start automatically.")}</p>}
+    {card.plan.goal && !card.progress.start_goal && <p>{t("The goal will not start automatically.")}</p>}
     {status === "paused" && needsReview && <p>{t("Stop setup to finish the remaining steps yourself or with NyxBot.")}</p>}
     {replacePrefix && !card.progress.suggested_prefix && <p>{t("This draft has 32 versions. Ask NyxBot for a new proposal.")}</p>}
     {replacePrefix && card.progress.suggested_prefix && <PrefixChoice key={card.version} card={card} pending={change.isPending}

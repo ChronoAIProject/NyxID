@@ -30,7 +30,7 @@ fn choice() -> registration::Choice {
     serde_json::from_value(json!({"workspace_id":workspace()})).unwrap()
 }
 
-async fn setup() -> (AppState, String, AssistantAgent) {
+pub(in crate::services::guild) async fn setup() -> (AppState, String, AssistantAgent) {
     let db = connect_transaction_test_database("guild_registration").await;
     guild::ensure_indexes(&db).await.unwrap();
     let owner = Uuid::new_v4().to_string();
@@ -42,7 +42,7 @@ async fn setup() -> (AppState, String, AssistantAgent) {
     (test_app_state(db), owner, agent)
 }
 
-async fn flags_on(db: &Database) {
+pub(in crate::services::guild) async fn flags_on(db: &Database) {
     for key in [
         flags::NYXAGENT_ENGINE_FLAG_KEY,
         flags::ASSISTANT_GUILD_FLAG_KEY,

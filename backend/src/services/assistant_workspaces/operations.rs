@@ -965,28 +965,78 @@ impl Call {
         bearer: header::HeaderValue,
         invalid: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<u8>> {
-        let mut response = self
+        let (client, request) = self
             .request
             .header(header::AUTHORIZATION, bearer.clone())
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|_| Error::Unavailable)?;
+            .build_split();
+        let mut request = request.map_err(|_| Error::Unavailable)?;
+        // Guild stops *after* the record that crosses its byte target. A
+        // valid page may exceed our response bound, even with a cursor.
+        // Only a list GET can shrink. Keep its position, filters, authority
+        // and the original time budget over all attempts.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let retry = (request.method() == reqwest::Method::GET)
+                    .then(|| request.try_clone())
+                    .flatten();
+                let response = client
+                    .execute(request)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                if let Some(bytes) = Self::bounded(response, self.success, &bearer, invalid).await?
+                {
+                    return Ok(bytes);
+                }
+                request = retry.ok_or(Error::Unavailable)?;
+                let mut query: Vec<_> = request.url().query_pairs().into_owned().collect();
+                let (_, value) = query
+                    .iter_mut()
+                    .find(|(name, _)| name == "limit")
+                    .ok_or(Error::Unavailable)?;
+                let n = value.parse::<u32>().map_err(|_| Error::Unavailable)?;
+                if n < 2 {
+                    return Err(Error::Unavailable);
+                }
+                *value = (n / 2).to_string();
+                request
+                    .url_mut()
+                    .query_pairs_mut()
+                    .clear()
+                    .extend_pairs(query);
+            }
+        })
+        .await
+        .map_err(|_| Error::Unavailable)?
+    }
+
+    async fn bounded(
+        mut response: reqwest::Response,
+        success: u16,
+        bearer: &header::HeaderValue,
+        invalid: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<Vec<u8>>> {
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED
             && let Some(invalid) = invalid
         {
             invalid.store(true, std::sync::atomic::Ordering::Release);
         }
-        let failure = status.as_u16() != self.success;
+        let failure = status.as_u16() != success;
         let limit = if failure { 64 * 1024 } else { MAX_REPLY };
+        let oversized = || {
+            if failure {
+                Err(Error::Unavailable)
+            } else {
+                Ok(None)
+            }
+        };
         if response.content_length().is_some_and(|n| n > limit as u64) {
-            return Err(Error::Unavailable);
+            return oversized();
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unavailable)? {
             if bytes.len() + chunk.len() > limit {
-                return Err(Error::Unavailable);
+                return oversized();
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -1020,7 +1070,7 @@ impl Call {
         if bytes.windows(token.len()).any(|part| part == token) {
             return Err(Error::Unavailable);
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 }
 
@@ -2117,6 +2167,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 text: text(message, 20000)?,
                 reply_to: None,
                 mentions: vec![],
+                mentioned_agents: vec![],
             })?,
         ),
         Action::Resume { item, run } => {

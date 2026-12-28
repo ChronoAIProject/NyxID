@@ -382,7 +382,10 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
     async function connect() {
       if (signal.aborted || (limited && document.hidden)) return;
       limited = false;
+      const requested = performance.now();
       let live = false;
+      let retryAfter = 0;
+      let renewalFailed = false;
       const params = new URLSearchParams({ workspace });
       if (after) params.set("after", after);
       // Limit only the handshake. An established workspace may be quiet indefinitely.
@@ -406,7 +409,11 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
             authorityGuard();
             for (const frame of frames.push(decoder.decode(chunk.value, { stream: true }))) {
               if (frame.event === "refused") { setState("refused"); return; }
-              if (frame.event === "retry") throw new Error();
+              if (frame.event === "retry") {
+                renewalFailed = true;
+                retryAfter = Number(frame.data) || 0;
+                throw new Error();
+              }
               if (frame.event === "live") {
                 window.clearTimeout(deadline);
                 setState("live");
@@ -446,15 +453,19 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
           if (!document.hidden) retry = window.setTimeout(() => void connect(), wait);
           return;
         }
-        if (error instanceof ApiError && error.retryAfter) delay = Math.max(delay, error.retryAfter * 1000);
+        if (error instanceof ApiError && error.retryAfter) retryAfter = error.retryAfter * 1000;
       } finally {
         window.clearTimeout(deadline);
       }
       if (!signal.aborted) {
         missedCapacity ||= live;
         setState("reconnecting");
-        retry = window.setTimeout(() => void connect(), delay);
-        delay = Math.min(30000, delay * 2);
+        // Only consecutive failed handshakes increase the delay. A live
+        // stream can end normally as often as the upstream token expires.
+        const ended = live && !renewalFailed;
+        const wait = ended ? Math.max(0, 1000 - (performance.now() - requested)) : Math.max(delay, retryAfter);
+        if (!ended) delay = Math.min(30000, delay * 2);
+        retry = window.setTimeout(() => void connect(), wait);
       }
     }
     void connect();

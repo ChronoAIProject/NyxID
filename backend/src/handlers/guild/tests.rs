@@ -252,6 +252,34 @@ async fn source_limit_ignores_untrusted_forwarding_and_precedes_body_read() {
 }
 
 #[tokio::test]
+async fn a_comment_naming_an_agent_has_no_work_or_turn_route() {
+    let (db, app) = setup().await;
+    let mut comment = event(1);
+    comment["type"] = json!("comment.created");
+    comment["dataschema"] = json!(format!("{SCHEMA_BASE}/comment.created.json"));
+    comment["data"] = json!({
+        "id":format!("cmt_{:026}",1), "work_item_id":comment["subject"],
+        "author":{"type":"member","id":format!("mem_{:026}",1)},
+        "mentions":[], "mentioned_agents":[format!("agt_{:026}",1)]
+    });
+    check(&app, batch(&[comment]), StatusCode::ACCEPTED).await;
+    let rows = db.collection::<Document>(COLLECTION_NAME);
+    assert_eq!(
+        rows.count_documents(doc! {"event_type":"comment.created","route":null})
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.collection::<Document>(crate::models::guild_run::COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn coordinator_asks_use_the_ask_subject_without_routing_to_work() {
     let (db, app) = setup().await;
     let mut events = vec![event(1)];

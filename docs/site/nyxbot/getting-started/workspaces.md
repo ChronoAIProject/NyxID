@@ -150,6 +150,11 @@ else after about an hour by default. If neither can, the person who
 started the work decides. If you can change the assignment, choose
 **Reassign work** beside the queued item.
 
+If the lead or coordinator is offline, the workspace asks another
+reviewer or a person to decide. A question or review you send directly
+to an offline agent keeps its usual deadline. A paused or switched-off
+agent gets no new questions. A reply it already started can still arrive.
+
 ## Give a goal
 
 1. Choose **Create work**. Enter a title, and describe under **Goal** what
@@ -169,6 +174,9 @@ After it connects, check **Last seen** under **Agents** for its latest contact.
 You can also give the goal to NyxBot, or to an agent you chose as
 coordinator, and ask it for the status later. NyxBot passes along the goal
 and any limits you or the workspace instructions give it.
+If you switch off the agent that gave the work, you can still see
+the result in the original chat while you have access. The agent
+doesn’t start a reply.
 
 To add an instruction, go back to the private chat where you started the
 work. For example, say “Tell the editor working on the release notes to
