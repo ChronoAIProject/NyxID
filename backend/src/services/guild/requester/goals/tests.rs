@@ -185,7 +185,7 @@ fn workspace_tool_contract_is_closed_and_records_communication_writes() {
     for name in TOOLS {
         let full = format!("nyxid__{name}");
         assert!(tools::is_team_tool(&full) && tools::is_agent_tool(name));
-        let read = !matches!(*name, CREATE | SEND | ASK | COORDINATOR);
+        let read = !matches!(*name, CREATE | SEND | ASK | PERSON | COORDINATOR);
         assert_eq!(
             acks::known_action_class(&full, &json!({})),
             Some(if read { Read } else { Change })
@@ -204,6 +204,13 @@ fn workspace_tool_contract_is_closed_and_records_communication_writes() {
     }
     let base = json!({"workspace":"a".repeat(64),"title":"One","goal":"A goal"});
     tools::validate(CREATE, &base).unwrap();
+    let mut ask = json!({"workspace":base["workspace"],"text":"Which branch?"});
+    tools::validate(PERSON, &ask).unwrap();
+    for key in ["to", "agent_id", "member_id", "item", "run_id", "wait"] {
+        ask[key] = json!("outside");
+        assert!(tools::validate(PERSON, &ask).is_err());
+        ask.as_object_mut().unwrap().remove(key);
+    }
     for key in [
         "workspace_id",
         "creator_ref",
@@ -410,7 +417,7 @@ async fn work_approval_displays_the_sent_title_full_goal_and_review_terms() {
 #[test]
 fn question_reviews_keep_exact_text_separate_from_messages() {
     let text = "Which report?\nKeep  both.";
-    for name in [ASK, COORDINATOR] {
+    for name in [ASK, PERSON, COORDINATOR] {
         let tool = format!("nyxid__{name}");
         let review = request_review(&tool, &json!({"text":text}))
             .unwrap()
@@ -433,6 +440,9 @@ async fn workspace_goal_sets_an_independent_reviewer_and_revision_limit() {
         args["department_id"] = json!(id("dep"));
         assert!(c.call(CREATE, &args).await.1);
         args.as_object_mut().unwrap().remove("department_id");
+        args["predecessor"] = json!("T-1");
+        assert!(c.call(CREATE, &args).await.1);
+        args.as_object_mut().unwrap().remove("predecessor");
         args["reviewer"] = json!(id("agt"));
         args["max_revisions"] = json!(2);
         assert!(c.call(CREATE, &args).await.1);
@@ -1144,7 +1154,7 @@ async fn discovery_and_calls_reject_revocation_foreign_assignment_and_other_thre
         for name in TOOLS {
             assert_eq!(
                 inventory.endpoints.iter().any(|e| e.name == *name),
-                *name != ASK
+                !matches!(*name, ASK | PERSON)
             );
         }
         for i in 0..9 {
@@ -2551,6 +2561,7 @@ fn workspace_return_only_accepts_exact_workspace_operations() {
         "nyxid__guild_list_workspaces",
         "nyxid__guild_ask_coordinator",
         "nyxid__guild_ask_agent",
+        "nyxid__guild_ask_person",
         "nyxid__guild_list_contacts",
         "nyxid__machine_command",
         "nyxid__guild_unlisted",

@@ -670,7 +670,7 @@ async fn continuing(db: &Database, tx: &mut mongodb::ClientSession, row: &Run) -
         .sort(doc! {"fence":-1})
         .projection(
             doc! {"user_id":1,"runtime_id":1,"remote_id":1,"generation":1,"agent_id":1,
-            "root":1,"sequence":1,"reason":1,"answered":1,"credit_wait":1,"owner_kind":1,"revoked":1},
+            "root":1,"sequence":1,"reason":1,"answered":1,"question_id":1,"credit_wait":1,"owner_kind":1,"revoked":1},
         )
         .session(tx)
         .await?;
@@ -684,7 +684,7 @@ async fn continuing(db: &Database, tx: &mut mongodb::ClientSession, row: &Run) -
             && p.get_i64("sequence").is_ok_and(|s| s < row.sequence)
             && match p.get_str("reason").ok() {
                 Some(authorization::WAIT) => {
-                    p.get_bool("answered").ok() == Some(true)
+                    (p.get_bool("answered").ok() == Some(true) || p.get_str("question_id").is_ok())
                         && p.get_bool("revoked").ok() != Some(true)
                 }
                 Some(

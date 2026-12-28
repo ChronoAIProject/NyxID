@@ -68,6 +68,7 @@ async fn same_agent_and_remote_ids_route_answers_and_authority_to_the_offering_w
                         assert!(execution_share(db, &thread, Some(&wrong)).await.is_err());
                         let child = requester::create::Request {
                             department: None,
+                            predecessor: None,
                             reviewer: None,
                             max_revisions: None,
                             expected_values: vec![],

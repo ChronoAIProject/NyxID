@@ -122,6 +122,15 @@ pub struct Run {
     pub taken: Vec<String>,
     #[serde(default)]
     pub creator_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub originator_hash: Option<String>,
+    /// The encrypted question occupies sealed until the pause is sealed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub question_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_question: Option<String>,
     #[serde(default)]
     pub parent_hash: Option<String>,
     #[serde(default)]

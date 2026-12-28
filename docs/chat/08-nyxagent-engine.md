@@ -919,7 +919,7 @@ non-pending decisions return 409. Each successful decision audits
 `assistant_acknowledgement_decided` with conversation, kind, service/tool and decision;
 arguments, summaries, secrets and ciphertext are excluded from audit data.
 
-For pending workspace work, messages and questions to an agent or coordinator,
+For pending workspace work, messages and questions to an agent, coordinator or person,
 Allow requires the web session. Installed phone clients omit the full preview.
 Token-authenticated history points the person to a browser in the localized summary
 and hides the tool name. Allow returns 403 and leaves the card pending, even

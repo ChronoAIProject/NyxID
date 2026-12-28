@@ -4,6 +4,7 @@ mod modes;
 pub(in crate::services::guild) mod organization;
 mod own_jobs;
 mod parents;
+mod questions;
 mod refresh;
 mod results;
 mod rounds;
@@ -72,6 +73,8 @@ pub(in crate::services::guild) struct Remote {
     pub move_ask_on_read: AtomicUsize,
     pub closed_guidance: std::sync::atomic::AtomicBool,
     pub paused_question: std::sync::atomic::AtomicBool,
+    early_answer: std::sync::atomic::AtomicBool,
+    goal_originator: Mutex<Option<String>>,
     pub paused_target: std::sync::atomic::AtomicBool,
     pub team_throttled: std::sync::atomic::AtomicBool,
     pub open_target: std::sync::atomic::AtomicBool,
@@ -233,7 +236,13 @@ impl Remote {
         }
         let work = || {
             let mut w = work();
-            w["originator"] = json!(self.owner_member());
+            w["originator"] = json!(
+                self.goal_originator
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| self.owner_member())
+            );
             w["created_by"]["id"] = w["originator"].clone();
             if let Some(ws) = path.split('/').find(|s| s.starts_with("wsp_")) {
                 w["workspace_id"] = json!(ws);
@@ -493,8 +502,12 @@ impl Remote {
                 )
                     .into_response();
             }
+            let to = body
+                .get("to")
+                .cloned()
+                .unwrap_or_else(|| json!({"type":"agent","id":format!("agt_{:026}",2)}));
             let question = json!({"id":id("ask"),"revision":1,"work_item_id":item,"from":party(),
-                "to":{"type":"agent","id":format!("agt_{:026}",2)},"state":"open","body":{"kind":"question","text":body["text"],"choices":[]},"created_at":Utc::now().to_rfc3339()});
+                "to":to,"state":"open","body":{"kind":"question","text":body["text"],"choices":[]},"created_at":Utc::now().to_rfc3339()});
             self.ask_data.lock().unwrap().insert(
                 format!("/v1/workspaces/{}/asks/{}", id("wsp"), id("ask")),
                 question.clone(),
@@ -809,6 +822,11 @@ impl Remote {
         if path.ends_with("/pause") {
             item["status"] = json!("waiting");
             item["waiting_for"] = request["until"].clone();
+            if self.early_answer.load(SeqCst) {
+                questions::answer(self);
+                item["status"] = json!("queued");
+                item.as_object_mut().unwrap().remove("waiting_for");
+            }
         }
         if self.wrong_finish_item.swap(false, SeqCst) {
             item["id"] = json!(format!("wrk_{:026}", 2));
@@ -1744,6 +1762,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             stub.disconnected_target.store(true, SeqCst);
             let request = || requester::create::Request {
                 department: None,
+                predecessor: None,
                 reviewer: Some(id("agt").try_into().unwrap()),
                 max_revisions: Some(4),
                 expected_values: vec![],
@@ -2217,6 +2236,7 @@ async fn ask_every_time_overrides_child_consent_before_dispatch() {
                 .unwrap();
             let child = requester::create::Request {
                 department: None,
+                predecessor: None,
                 reviewer: None,
                 max_revisions: None,
                 expected_values: vec![],

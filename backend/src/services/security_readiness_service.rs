@@ -186,6 +186,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_workspaces::setup::cma::planning::READY,
     super::assistant_workspaces::setup::reconnect::READY,
     super::guild::REQUESTER_READINESS,
+    super::guild::PERSON_QUESTION_READINESS,
     super::guild::RECOVERY_READINESS,
     super::guild::MODES_READINESS,
     super::guild::ARGUMENTS_READINESS,

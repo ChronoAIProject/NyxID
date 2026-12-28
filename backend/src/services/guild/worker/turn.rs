@@ -20,7 +20,7 @@ pub(crate) async fn admit(
     if let Some(prior) = &claim.checkpoint {
         filter.extend(
             doc! {"phase":"held","turn_id":null,"conversation_id":thread,"checkpoint":prior,
-            "round":m.round,"$or":[{"resumed_card":{"$type":"string"}},{"credit_resume":true}]},
+            "round":m.round,"$or":[{"resumed_card":{"$type":"string"}},{"credit_resume":true},{"resumed_question":{"$type":"string"}}]},
         );
         let next = jobs(db)
             .find_one(filter.clone())

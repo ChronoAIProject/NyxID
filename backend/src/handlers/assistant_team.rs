@@ -1424,6 +1424,7 @@ pub(super) fn action_title(name: &str, decision: Option<&str>) -> &'static str {
         "guild_create_work" => "Start workspace work",
         "guild_list_contacts" => "List workspace contacts",
         "guild_send_message" => "Send a workspace message",
+        "guild_ask_person" => "Ask the person who gave the goal",
         "guild_ask_agent" => "Ask a workspace agent",
         "guild_ask_coordinator" => "Ask the workspace coordinator",
         "spawn_subagent" => "Create a specialist",

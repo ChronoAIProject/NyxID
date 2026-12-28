@@ -3,6 +3,7 @@
 pub(crate) mod authorization;
 mod input;
 mod parents;
+pub(super) mod question;
 mod recovery;
 mod remote;
 pub(crate) mod service_jobs;

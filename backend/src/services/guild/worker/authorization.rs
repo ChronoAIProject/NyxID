@@ -35,12 +35,13 @@ pub(in crate::services::guild) async fn invalidate(
 
 pub(super) async fn claim_refused(db: &Database, row: &Run) -> AppResult<()> {
     // An old, delayed offer must not invalidate a newer authorization.
+    // Guild owns question waits. A refused offer is not an answer or cancellation.
     jobs(db)
         .update_many(
             doc! {
                 "workspace_id":&row.workspace_id,"runtime_id":&row.runtime_id,"item":&row.item,
                 "remote_id":&row.remote_id,"reason":WAIT,"sequence":{"$lt":row.sequence},
-                "phase":{"$in":["waiting","ended"]}
+                "phase":{"$in":["waiting","ended"]},"question_id":null
             },
             doc! {"$set":{"revoked":true,"pending_arguments":null,"phase":"waiting"},"$currentDate":{"due_at":true}},
         )
@@ -250,7 +251,8 @@ pub(super) async fn resume_lost(state: &AppState, db: &Database, row: &Run) -> A
 }
 
 pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
-    if row.resume_sent
+    if row.question_id.is_some()
+        || row.resume_sent
         || (!row.answered && !row.credit_wait)
         || (!row.credit_wait && row.arguments_until.is_some_and(|d| d <= DateTime::now()))
         || store::revoked(db, row).await?
@@ -367,7 +369,16 @@ pub(super) async fn prepare(db: &Database, row: &Run, prior: &Run) -> AppResult<
         && prior.card.is_none()
         && !prior.answered
         && !prior.owner_kind.is_person();
-    let valid = (prior.answered || credit)
+    let question = prior.question_id.is_some()
+        && prior.phase == "waiting"
+        && !prior.credit_wait
+        && !prior.answered
+        && prior.card.is_none()
+        && row.item == row.root
+        && row.parent_hash.is_none()
+        && row.originator_hash.is_some()
+        && row.originator_hash == prior.originator_hash;
+    let valid = (question || ((prior.answered || credit) && prior.question_id.is_none()))
         && prior.owner_kind == row.owner_kind
         && !prior.revoked
         && prior.reason.as_deref() == Some(WAIT)
@@ -385,6 +396,12 @@ pub(super) async fn prepare(db: &Database, row: &Run, prior: &Run) -> AppResult<
     }
     let mut fields = doc! {"conversation_id":&prior.conversation_id,"round":prior.round,
     "resumed_card":&prior.card,"credit_resume":credit};
+    if question {
+        fields.insert(
+            "resumed_question",
+            prior.question_id.as_deref().ok_or_else(invalid)?,
+        );
+    }
     if credit && let Some(attempt) = prior.provider_attempt {
         fields.insert("provider_attempt", attempt);
     }
@@ -411,6 +428,14 @@ pub(super) async fn context(
     } else {
         ""
     };
+    if row.resumed_question.is_some() {
+        return Ok((
+            format!(
+                "Continue this goal with the person's answer. No new permission was granted. Never repeat completed actions.{warning}"
+            ),
+            None,
+        ));
+    }
     if row.credit_resume {
         let mut sealed = None;
         let mut note = "The organization agent is available again. Continue this task from the last confirmed step. No new permission was granted. Never repeat completed actions.".to_owned();
@@ -500,7 +525,13 @@ pub(super) async fn admit(
         "generation":row.generation,"workspace_id":&row.workspace_id,"item":&row.item,"runtime_id":&row.runtime_id,
         "remote_id":&row.remote_id,"agent_id":&row.agent_id,"conversation_id":thread,"fence":{"$lt":row.fence}
     };
-    if credit {
+    if let Some(id) = &row.resumed_question {
+        filter.extend(
+            doc! {"phase":"waiting","question_id":id,"originator_hash":&row.originator_hash,
+            "answered":{"$ne":true},"credit_wait":{"$ne":true},"root":&row.root,
+            "approved_call":null},
+        );
+    } else if credit {
         filter.extend(doc!{"credit_wait":true,"owner_kind":"organization","answered":{"$ne":true},"root":&row.root});
     } else {
         filter.extend(doc! {"answered":true,"credit_wait":{"$ne":true}});
@@ -512,7 +543,9 @@ pub(super) async fn admit(
     let mut sealed = None;
     let mut reconfirm = prior.reconfirm_calls.clone();
     let mut receipt = None;
-    let (refused, pending) = if credit {
+    let (refused, pending) = if row.resumed_question.is_some() {
+        (prior.refused_calls, None)
+    } else if credit {
         // A funding wake carries only an unused human decision. It
         // neither extends the deadline nor creates a refusal.
         let mut pending = None;

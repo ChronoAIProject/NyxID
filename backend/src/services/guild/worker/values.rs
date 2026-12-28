@@ -81,7 +81,7 @@ pub(super) fn submission(text: &str) -> Result<Submission, Problem<'static>> {
 }
 
 pub(super) fn pending(row: &Run) -> bool {
-    row.phase == "settled" && row.value_attempt > 0 && row.sealed.is_some()
+    row.phase == "settled" && row.value_attempt > 0 && row.sealed.is_some() && !row.question_pending
 }
 
 // A refusal is definitive. An uncertain POST remains sealed as a finish,
