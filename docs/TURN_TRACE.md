@@ -124,8 +124,10 @@ The root `execution` settlement remains independent of client delivery.
 
 A NyxID `model` milestone marks the current `proxy` span after the live
 assistant model observer identifies a request on the service proxy or LLM
-gateway. Use its enclosing span for start and end. This counts observed model
-callbacks, including ones that fail after identification. It cannot establish
+gateway. For a `pool:` alias, only the outer gateway span carries the marker,
+including when the proxy tries another member. Use the marked span for start
+and end. The count includes callbacks that fail after identification.
+It cannot establish
 provider inference, see calls bypassing NyxID, or recover unmarked callbacks.
 NyxAgent `model` and `tool` spans describe engine-side operations separately.
 Do not sum across producers or add nested/overlapping durations. A later call
@@ -140,6 +142,10 @@ decision metadata and [service outcomes](chat/08-nyxagent-engine.md#service-tool
 | `tool_family` | `tool_search`, `service_discovery`, `service_execution`, `workspace`, `other`. Direct and wrapped Workspace tools use the same native registries. |
 | `tool_outcome` | `success`, `waiting`, `rejected`, `failed`, `unknown`. Waiting and rejected decisions use the existing top-level `rejected` outcome. HTTP 200 alone establishes neither success nor consent. |
 | `failure_kind` | Optional `denied`, `invalid_acknowledgement`, `permission_mode`, `connection_unavailable`, `provider_resolution`, `invalid_arguments`, `downstream`, `transport`, `policy`, `stopped` or `unknown`. Success and waiting omit it. |
+
+An allowlisted native refusal without a more specific classification, such as
+`orchestrator_only`, records `rejected` with failure kind `policy`. Provider
+response text cannot supply a native policy decision.
 
 A committed pending request emits `acknowledgement_created` or
 `acknowledgement_reused` on the current span. Reuse preserves the original

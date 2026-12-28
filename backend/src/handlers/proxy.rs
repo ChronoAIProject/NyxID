@@ -4303,7 +4303,11 @@ fn execute_resolved_proxy<'a>(
             None
         };
         if let Some(model_request) = &model_request {
-            if !model_request.is_setup() {
+            // The gateway already marks its outer span for a pool callback.
+            // Keep observing each member attempt without counting it again.
+            if !model_request.is_setup()
+                && request.extensions().get::<PoolGatewayIngress>().is_none()
+            {
                 crate::turn_trace::current_milestone(Stage::Model);
             }
             request.extensions_mut().insert(model_request.clone());
