@@ -57,6 +57,7 @@ pub(crate) struct Request {
     pub workspace: Option<WorkspaceId>,
     pub operation: Uuid,
     pub target: AgentId,
+    pub department: Option<guild_client::contract::ids::DepartmentId>,
     pub title: String,
     pub goal: String,
     pub reviewer: Option<AgentId>,
@@ -146,7 +147,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         },
         priority: Default::default(),
         labels: vec![],
-        department_id: None,
+        department_id: request.department.clone(),
         project_id: None,
         parent_id: None,
         blocked_by: vec![],
@@ -290,6 +291,7 @@ pub(super) async fn reserve_for(
         || turn.automation_work.is_some()
         || turn.report_to.is_some()
         || !turn.also_deliver.is_empty()
+        || (request.department.is_some() && turn.guild.is_none())
         || request.coordination != (remote == request.target.as_str())
     {
         return Err(invalid());
@@ -633,6 +635,17 @@ async fn attempt(
         .decrypt_record(&row.sealed.as_ref().ok_or_else(invalid)?.bytes, &context)
         .await?;
     let body: CreateWorkItem = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    // Replay an uncertain send exactly, even if membership has changed.
+    if let (Some(target), Some(id)) = (&target, &body.department_id) {
+        match access.department(id, &target.agent.id).await {
+            Ok(_) => {}
+            Err(access::TargetError::Retry(after)) => return Ok((Some(after), None)),
+            Err(access::TargetError::Refused(_)) => {
+                store::refuse(db, row, "target_unavailable", inline).await?;
+                return Ok((None, None));
+            }
+        }
+    }
     if !body.expected_values.is_empty() {
         if !registration::capability_ready(db, super::super::VALUES_READINESS).await? {
             return Ok((Some(retry(row, Duration::ZERO)), None));

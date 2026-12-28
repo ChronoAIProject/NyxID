@@ -323,6 +323,17 @@ pub(super) struct Access {
     mode: Option<crate::models::assistant_settings::AccessMode>,
     pub info: guild_client::contract::org::Workspace,
 }
+pub(super) fn department_member(
+    d: &guild_client::contract::org::Department,
+    agent: &AgentId,
+) -> bool {
+    d.state == guild_client::contract::org::Lifecycle::Active
+        && (d.leader.as_ref().and_then(|l| l.agent()) == Some(agent)
+            || d.members
+                .iter()
+                .any(|p| matches!(p, Party::Agent(id) if id == agent)))
+}
+
 impl Access {
     pub async fn load(state: &AppState, row: &Link) -> AppResult<Self> {
         Self::read_link(state, row, false, Usage::Act).await
@@ -490,24 +501,49 @@ impl Access {
         }
         assignment::check(target)
     }
+
+    fn target_error(&self, e: guild_client::Error) -> TargetError {
+        if let Some(delay) = self.directory.retry_after(&e) {
+            TargetError::Retry(delay)
+        } else if matches!(&e, guild_client::Error::Refused(r) if matches!(r.problem.status, 403 | 404))
+        {
+            // Only a definite refusal from the service settles the target.
+            TargetError::Refused(Refusal::Unavailable)
+        } else {
+            TargetError::Retry(Duration::ZERO)
+        }
+    }
+
+    pub async fn department(
+        &self,
+        id: &guild_client::contract::ids::DepartmentId,
+        agent: &AgentId,
+    ) -> Result<String, TargetError> {
+        let d = self
+            .client
+            .get_department(&self.workspace, id)
+            .await
+            .map_err(|e| self.target_error(e))?;
+        if d.id != *id || !department_member(&d, agent) {
+            return Err(TargetError::Refused(Refusal::Unavailable));
+        }
+        Ok(goals::facts::text(&d.name, 100))
+    }
+
     pub async fn eligible_target(
         &self,
         target: &AgentId,
         work: StartFor,
     ) -> Result<Target, TargetError> {
-        let agent = Box::pin(assignment::target(&self.client, &self.workspace, work, target))
-            .await
-            .map_err(|e| {
-                if let Some(delay) = self.directory.retry_after(&e) {
-                    TargetError::Retry(delay)
-                } else if matches!(&e, guild_client::Error::Refused(r) if matches!(r.problem.status, 403 | 404)) {
-                    // Only a definite refusal from the service settles the target.
-                    TargetError::Refused(Refusal::Unavailable)
-                } else {
-                    TargetError::Retry(Duration::ZERO)
-                }
-            })?
-            .ok_or(TargetError::Retry(Duration::ZERO))?;
+        let agent = Box::pin(assignment::target(
+            &self.client,
+            &self.workspace,
+            work,
+            target,
+        ))
+        .await
+        .map_err(|e| self.target_error(e))?
+        .ok_or(TargetError::Retry(Duration::ZERO))?;
         self.allowed(&agent).map_err(TargetError::Refused)?;
         Ok(Target {
             wait: assignment::wait(&agent),

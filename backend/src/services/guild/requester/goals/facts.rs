@@ -147,6 +147,101 @@ struct Position {
     // An older cursor belongs to the open list.
     #[serde(default)]
     finished: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_agent: Option<String>,
+    #[serde(default)]
+    departments: Departments,
+}
+
+// Only held work reads department guidance. Page it alongside the eligible
+// roster so a long instruction cannot crowd out an agent's description.
+#[derive(Default, Serialize, Deserialize)]
+struct Departments {
+    done: bool,
+    skip: usize,
+    // A changed page cannot supply the suffix of a prior instruction.
+    #[serde(default)]
+    fragment: Option<(String, u64, usize)>,
+}
+
+fn routing_text(value: &str, limit: usize) -> String {
+    text(&value.replace(['\n', '\r', '\t'], " "), limit)
+}
+
+async fn routing(
+    a: &Access,
+    agents: &[Agent],
+    pos: &mut Position,
+    budget: &mut usize,
+) -> AppResult<Vec<Value>> {
+    use guild_client::contract::{common::ExternalIdQuery, org::Lifecycle};
+    let mut rows = Vec::new();
+    let at = &mut pos.departments;
+    if at.done {
+        return Ok(rows);
+    }
+    let query = ExternalIdQuery {
+        limit: Some(10),
+        cursor: pos.cursor.clone(),
+        ..Default::default()
+    };
+    let page = a
+        .client
+        .list_departments(&a.workspace, &query)
+        .await
+        .map_err(|e| a.error(e))?;
+    let mut offset = 0;
+    if let Some((id, revision, start)) = at.fragment.take() {
+        let d = page.items.get(at.skip).ok_or_else(unavailable)?;
+        if d.id.as_str() != id || d.revision.0 != revision || d.state != Lifecycle::Active {
+            return Err(unavailable());
+        }
+        offset = start;
+    }
+    for d in page.items.iter().skip(at.skip) {
+        if d.state != Lifecycle::Active {
+            at.skip += 1;
+            continue;
+        }
+        let members: Vec<_> = agents
+            .iter()
+            .filter(|v| {
+                v.id != a.creator && a.allowed(v).is_ok() && access::department_member(d, &v.id)
+            })
+            .map(|v| &v.id)
+            .collect();
+        // Redact each field in full before splitting it across pages.
+        // Leave room even for the largest roster and four-byte characters.
+        const CHUNK: usize = 1400;
+        let description = routing_text(&d.description, 2000);
+        let instructions = routing_text(&d.instructions, 20000);
+        let boundary = description.chars().count();
+        let continued = boundary + instructions.chars().count() > offset + CHUNK;
+        let description_chars = boundary.saturating_sub(offset).min(CHUNK);
+        let row = json!({"id":d.id,"name":text(&d.name,100),"eligible_agents":members,
+            "description":description.chars().skip(offset).take(CHUNK).collect::<String>(),
+            "instructions":instructions.chars().skip(offset.saturating_sub(boundary))
+                .take(CHUNK - description_chars).collect::<String>(),
+            "offset":offset,"continued":continued});
+        let Some(remaining) = budget.checked_sub(row.to_string().len() + 1) else {
+            if rows.is_empty() {
+                return Err(unavailable());
+            }
+            return Ok(rows);
+        };
+        *budget = remaining;
+        rows.push(row);
+        if continued {
+            at.fragment = Some((d.id.to_string(), d.revision.0, offset + CHUNK));
+            return Ok(rows);
+        }
+        offset = 0;
+        at.skip += 1;
+    }
+    pos.cursor = page.next_cursor;
+    at.skip = 0;
+    at.done = pos.cursor.is_none();
+    Ok(rows)
 }
 
 /// Read a bounded part of the history from its new end and return what finished
@@ -341,6 +436,12 @@ pub(super) async fn read(
         return Err(invalid());
     }
     let mut fields = vec![profile, name, binding];
+    if name == "guild_list_agents" && matches!(c.guild, Some(Authority::Worker(_))) {
+        fields.push("routing");
+        if args["include_unavailable"] == true {
+            fields.push("include_unavailable");
+        }
+    }
     if let Some(q) = search {
         fields.extend(["q", q]);
     }
@@ -413,7 +514,23 @@ pub(super) async fn read(
                 page.items
             }
         };
-        agents.sort_by_key(|v| (!assignment::connected(v), assignment::wait(v).is_some()));
+        let mut budget = MAX_BYTES - 2048;
+        let departments = match view {
+            View::Agent(a) if matches!(c.guild, Some(Authority::Worker(_))) => {
+                // A change in availability must not move a worker across the cursor.
+                agents.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+                let rows = Box::pin(routing(a, &agents, &mut pos, &mut budget)).await?;
+                if let Some(after) = pos.after_agent.as_deref() {
+                    agents.retain(|v| v.id.as_str() > after);
+                }
+                Some(rows)
+            }
+            _ => {
+                agents.sort_by_key(|v| (!assignment::connected(v), assignment::wait(v).is_some()));
+                None
+            }
+        };
+        let description_limit = if departments.is_some() { 2000 } else { 200 };
         let mut candidates = agents
             .iter()
             .filter_map(|v| {
@@ -429,11 +546,18 @@ pub(super) async fn read(
             })
             .skip(pos.state);
         let mut incomplete = false;
-        let rows:Vec<_>=candidates.by_ref().take(limit as usize).map(|(v,reason)|{
-            incomplete |= v.may_start.is_none() || v.description.chars().count() > 200
+        let mut rows = Vec::new();
+        for (v, reason) in candidates.by_ref().take(limit as usize) {
+            incomplete |= v.may_start.is_none()
+                || v.description.chars().count() > description_limit
                 || v.capabilities.len() > 12
                 || v.capabilities.iter().any(|v| v.chars().count() > 48);
-            let mut row=json!({"id":v.id,"name":text(&v.name,80),"description":text(&v.description,200),
+            let description = if departments.is_some() {
+                routing_text(&v.description, description_limit)
+            } else {
+                text(&v.description, description_limit)
+            };
+            let mut row = json!({"id":v.id,"name":text(&v.name,80),"description":description,
                 "capabilities":v.capabilities.iter().take(12).map(|s|text(s,48)).collect::<Vec<_>>(),
                 "supports_expected_values":v.returns_values(),
                 "capabilities_incomplete":v.capabilities.len()>12,
@@ -441,19 +565,38 @@ pub(super) async fn read(
                 "last_seen_at":v.last_seen_at,
                 "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason,
                 "paused_for_questions":assignment::paused(v)});
-            view.attach(&mut row,&v.owner);
-            row
-        }).collect();
+            view.attach(&mut row, &v.owner);
+            if let Some(departments) = &departments {
+                let Some(remaining) = budget.checked_sub(row.to_string().len() + 1) else {
+                    // A department fragment can fill the page. Otherwise a
+                    // cursor with no progress would repeat the same agent.
+                    if rows.is_empty() && departments.is_empty() {
+                        return Err(unavailable());
+                    }
+                    more = true;
+                    break;
+                };
+                budget = remaining;
+                pos.after_agent = Some(v.id.to_string());
+            }
+            rows.push(row);
+        }
         match view {
             View::Agent(_) => {
-                pos.state += rows.len();
-                more = candidates.next().is_some();
+                more |= candidates.next().is_some();
+                if departments.is_none() {
+                    pos.state += rows.len();
+                }
             }
             View::Member(..) => {
                 more = pos.cursor.is_some();
             }
         }
         let mut data = json!({"agents":rows,"coordinator":view.info().coordinator,"details_incomplete":incomplete});
+        if let Some(departments) = departments {
+            data["departments"] = json!(departments);
+            more |= !pos.departments.done;
+        }
         if matches!(view, View::Member(..)) {
             use crate::services::guild::capacity::{Surface, annotate};
             Box::pin(annotate(

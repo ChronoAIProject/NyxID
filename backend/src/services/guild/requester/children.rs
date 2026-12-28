@@ -202,6 +202,7 @@ pub(in crate::services::guild) async fn resume(
             return Err(invalid());
         }
         let mut outcome = render::outcome(&a, &w).await?;
+        outcome["title"] = json!(goals::facts::text(&w.title, 200));
         let mut messages = vec![];
         let mut batch = Batch {
             link: child.id.clone(),

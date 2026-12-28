@@ -430,6 +430,9 @@ fn question_reviews_keep_exact_text_separate_from_messages() {
 async fn workspace_goal_sets_an_independent_reviewer_and_revision_limit() {
     scenario(async |c| {
         let mut args = c.goal().await;
+        args["department_id"] = json!(id("dep"));
+        assert!(c.call(CREATE, &args).await.1);
+        args.as_object_mut().unwrap().remove("department_id");
         args["reviewer"] = json!(id("agt"));
         args["max_revisions"] = json!(2);
         assert!(c.call(CREATE, &args).await.1);
@@ -682,7 +685,13 @@ async fn workspace_goal_preserves_the_request_and_only_its_stated_limits() {
         .as_str()
         .unwrap();
     assert!(advice.contains("stated limits") && advice.contains("workspace instructions"));
+    assert!(advice.contains("verbatim once") && advice.contains("Add no conditions"));
+    assert!(advice.contains("Never infer a project from a workspace or department"));
+    assert!(advice.contains("the repository you work in"));
     for goal in [
+        "In Cedar ask Documentation to change the export command. No review. Do not push.",
+        "Fix the export in Example/Maps. No pull request.",
+        "Fix the export in the repository you work in. Do not push.",
         "Give nyxid-coder issue 3889 of ChronoAIProject/NyxID.",
         "Let nyxid-coder write a haiku.",
         "Let nyxid-coder fix this and open a pull request.\nDo not merge.",
