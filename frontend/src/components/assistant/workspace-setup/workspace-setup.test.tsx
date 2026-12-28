@@ -584,7 +584,7 @@ it("shows a safe service error on the affected agent, keeps edits and sends the 
   await u.click(await screen.findByRole("button", { name:"Edit" }));
   const daily = await screen.findByLabelText("Starts in 24 hours");
   expect(daily).toHaveAttribute("max", "100000");
-  expect(daily).toHaveAccessibleDescription("Enter a whole number from 1 to 100,000. 100,000 means no limit.");
+  expect(daily).toHaveAccessibleDescription("Enter a whole number from 1 to 100,000.");
   await u.clear(daily);
   await u.type(daily,"12");
   detail = {path:"agents[2].services[0]",reason:"unknown_service"};
@@ -595,8 +595,11 @@ it("shows a safe service error on the affected agent, keeps edits and sends the 
   expect(daily).toHaveValue(12);
   expect(writes[0]?.data.daily_starts).toBe(12);
   detail = {path:"version", reason:"version_limit"};
+  await u.click(screen.getByRole("checkbox", { name:"No limit" }));
+  expect(screen.queryByRole("spinbutton", { name:"Starts in 24 hours" })).not.toBeInTheDocument();
   await u.click(click("Save new draft"));
   expect(await screen.findByText(/This draft has 32 versions/)).toBeVisible();
+  expect(writes[1]?.data.daily_starts).toBe(4294967295);
   detail = {path:"plan", reason:"draft_limit"};
   await u.click(click("Save new draft"));
   expect(await screen.findByText(/This chat already has eight open drafts/)).toBeVisible();

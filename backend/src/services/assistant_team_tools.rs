@@ -843,7 +843,7 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Prepare changing a member’s role by exact display name. Use workspace_id from inspect_workspace_setup. Ask if ambiguous. Only the signed-in person can confirm. Never claim success before that click."
         }
         "workspace_settings" => {
-            "Prepare changing this workspace's start limit. 100000 means no limit. Use the workspace_id from inspect_workspace_setup. The owner or administrator must click in chat to apply it. Never claim success before the click."
+            "Prepare changing this workspace's start limit. Use starts \"unlimited\" for no limit, which reads back as 4294967295. Use the workspace_id from inspect_workspace_setup. The owner or administrator must click in chat to apply it. Never claim success before the click."
         }
         "workspace_leave" => {
             "Prepare the signed-in owner's Leave workspace action in this private chat, even when stopped. Match the workspace with inspect_workspace_setup first. Never send the owner to a page. Explain in one line that clicking stops their agents, runs and triggers here. The owner picks any successor at that step. Do not claim departure until confirmed."

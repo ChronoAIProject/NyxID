@@ -130,6 +130,19 @@ fn workspace_setup_engineering_team_is_a_plan_that_a_chat_can_draft() {
     assert!(team.to_string().chars().count() < 9_500);
     let args = json!({"plan":team["plan"],"daily_starts":team["daily_starts"]});
     crate::services::assistant_team_tools::validate("draft_workspace", &args).unwrap();
+    assert_eq!(
+        schema::starts(&args["daily_starts"]),
+        Some(schema::NO_LIMIT)
+    );
+    for wrong in [
+        json!(0),
+        json!(100_001),
+        json!("none"),
+        json!(1.5),
+        json!(null),
+    ] {
+        assert_eq!(schema::starts(&wrong), None, "{wrong}");
+    }
     let mut plan: Plan = serde_json::from_value(args["plan"].clone()).unwrap();
     plan.default_nyxbot(&uuid::Uuid::new_v4().to_string());
     plan.validate(false).unwrap();

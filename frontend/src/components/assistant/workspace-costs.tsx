@@ -4,7 +4,7 @@ import { useBillingWallet } from "@/hooks/use-billing";
 import { useBillingBenefits } from "@/hooks/use-billing-benefits";
 import { useOrgs } from "@/hooks/use-orgs";
 import { useWorkspaceRead, type Board } from "@/hooks/use-assistant-workspaces";
-import { dailyStarts } from "@/hooks/use-workspace-starts";
+import { unlimitedStarts } from "@/hooks/use-workspace-starts";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { exactCredits, parseCredits } from "@/lib/credits";
 import { workspace, type Actor, type Department, type Item } from "@/schemas/assistant_workspaces";
@@ -104,7 +104,7 @@ export function SetupCosts({ card, owner, checks }: { card: Proposal; owner: str
   const payers = new Set(card.agents.filter(a => a.kind !== "connected").map(a => a.payer));
   const org = card.plan.organization_id;
   return <div className="mb-4 space-y-1 type-secondary text-text-secondary" role="status">
-    <p>{card.daily_starts && card.daily_starts >= dailyStarts ? `${t("Daily limit")} · ${t("No limit")}` : t("{{count}} starts in 24 hours", { count: card.daily_starts })}</p>
+    <p>{card.daily_starts && card.daily_starts >= unlimitedStarts ? `${t("Daily limit")} · ${t("No limit")}` : t("{{count}} starts in 24 hours", { count: card.daily_starts })}</p>
     <Limits setup={card.spend_limits} />
     {connected && <p>{t("Connected agents run on their own AI plan and use no NyxID credits for it.")}</p>}
     {payers.has(owner) && <>

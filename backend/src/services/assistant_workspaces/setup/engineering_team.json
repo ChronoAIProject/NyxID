@@ -3,7 +3,7 @@
     "Adapt this plan to the owner's project. Leave out roles they do not need. Then call draft_workspace with plan and daily_starts, or for an existing workspace create the missing departments there and add the agents.",
     "Who fills a role: first an agent the owner already has that fits, as specialist or as connected with its key id. Otherwise connected with name on the owner's computer, as written here. A role that writes or runs code needs a computer or a CMA agent with the repository. A new_specialist can lead, plan, investigate or review what it can read through its services.",
     "Models: the strongest for architect and bug-fixer, a fast one for verifier. The reviewer and the author of a change use different model families. If the owner has a list of models for these roles, use it. You choose the model only for a new_specialist, from inventory models. The app that shares a connected agent sets its model.",
-    "100000 daily_starts means no limit. Use fewer if the owner wants a limit."
+    "daily_starts \"unlimited\" sets no limit on runs. Use a number if the owner wants one."
   ],
   "coordinating": [
     "The coordinator decides who does each piece of work and checks what comes back. It writes no code.",
@@ -13,7 +13,7 @@
     "Read the change, not only the report. Send back work that grew past the request. After two failed tries make it smaller or give it to an agent with another model.",
     "Ask the owner only for a decision nobody else can make: access, money, deleting data, releases, or a choice of taste."
   ],
-  "daily_starts": 100000,
+  "daily_starts": "unlimited",
   "plan": {
     "name": "Development",
     "key_prefix": "DEV",

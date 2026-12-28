@@ -2058,7 +2058,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             organization,
             access,
         } => {
-            if starts.is_some_and(|count| !(1..=100_000).contains(&count))
+            if starts.is_some_and(|count| !super::setup::schema::valid_starts(count))
                 || !(2..=10).contains(&key_prefix.len())
                 || !key_prefix.as_bytes()[0].is_ascii_uppercase()
                 || !key_prefix

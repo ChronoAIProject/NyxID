@@ -871,10 +871,10 @@ The web choice starts off. Leaving it off skips the goal step. The server
 requires the choice even when false. The card reports the receiver contract's
 default spending limits for the new workspace. Older cards use the same
 defaults on the page.
-Both draft tools accept optional daily_starts. Omission preserves an existing
-draft's choice. The page uses the same default on creation. Owners and admins
-can change the start count in workspace settings at the current revision.
-This leaves the shared spending window and every other ceiling alone.
+Both draft tools accept optional daily_starts, a number up to 100,000 or
+`unlimited`. Omission preserves an existing draft's choice. The page uses the
+same default on creation. Owners and admins can change the start count in
+workspace settings at the current revision. This leaves the shared spending window and every other ceiling alone.
 
 In private chat `nyxid__workspace_settings` reads as the owner and prepares
 a sealed ten-minute review of an entered workspace. The signed-in owner
@@ -1912,8 +1912,9 @@ per person in the preceding hour and 20,000 in the preceding 24 hours. For
 an organization allow 8,000 and 80,000 respectively. Of those, at most
 1,000 may be for the same workspace root in 24 hours. These numbers only
 stop a fault that starts work without end. The limit that people see and
-set is the start limit of the workspace, where 100,000 means no limit. A start leaves a window
-exactly one or 24 hours after admission. Receipt retention does not extend
+set is the start limit of the workspace. No limit is stored as 4294967295,
+the highest number that Guild takes, and needs a deployment that allows it.
+A start leaves a window exactly one or 24 hours after admission. Receipt retention does not extend
 these windows. An exhausted root leaves other roots eligible under the
 owner’s limits.
 A pending claim reserves room until admission or release. A refused claim
