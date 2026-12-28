@@ -1,5 +1,7 @@
 //! Only public labels and visible work. Never forward a directory or work DTO.
 use super::*;
+use crate::services::assistant_workspaces::operations;
+mod monthly;
 use crate::crypto::aes::RecordContext;
 use crate::services::guild::owners::Names;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -323,7 +325,21 @@ pub(super) async fn read(
         View::Agent(_) => "workspace_tool_page",
         View::Member(..) => "workspace_member_page",
     };
-    let fields = [profile, name, binding];
+    let search = args["q"].as_str().map(str::trim);
+    let month = args["month"].as_str();
+    if (search.is_some() && month.is_some())
+        || ((search.is_some() || month.is_some()) && args["finished"] == true)
+        || (month.is_none() && args.get("by").is_some())
+    {
+        return Err(invalid());
+    }
+    let mut fields = vec![profile, name, binding];
+    if let Some(q) = search {
+        fields.extend(["q", q]);
+    }
+    if let Some(month) = month {
+        fields.extend(["month", month, args["by"].as_str().unwrap_or("workspace")]);
+    }
     let ctx = RecordContext::new(
         assistant_conversation::COLLECTION_NAME,
         &c.conversation_id,
@@ -349,7 +365,24 @@ pub(super) async fn read(
     pos.finished = closed;
     let mut more = false;
     let mut left_out = false;
-    let mut data = if name == "guild_list_agents" {
+    let mut data = if let Some(month) = month {
+        let View::Member(m, _) = &view else {
+            return Err(unavailable());
+        };
+        let (data, cursor) = Box::pin(monthly::read(
+            state,
+            c,
+            m,
+            month,
+            args["by"].as_str().unwrap_or("workspace"),
+            limit,
+            pos.cursor.take(),
+        ))
+        .await?;
+        pos.cursor = cursor;
+        more = pos.cursor.is_some();
+        data
+    } else if name == "guild_list_agents" {
         use crate::services::guild::assignment;
         let mut agents = match view {
             View::Agent(a) => {
@@ -429,7 +462,9 @@ pub(super) async fn read(
     } else {
         let detail = name == "guild_get_work";
         let items = if detail {
-            let key = args["item"].as_str().ok_or_else(invalid)?;
+            let normalized =
+                operations::Search::normalized(args["item"].as_str().ok_or_else(invalid)?);
+            let key = normalized.as_str();
             if let Some(value) = args.get("result_offset") {
                 let offset = value
                     .as_u64()
@@ -467,6 +502,26 @@ pub(super) async fn read(
                 }
             };
             vec![w]
+        } else if let Some(q) = search {
+            let mut scan = operations::Search::new(q, limit, pos.cursor.take(), view.involves())
+                .map_err(|_| invalid())?;
+            let mut rows = Vec::new();
+            loop {
+                let page = view.work(scan.query()).await?;
+                if page.items.iter().any(|w| w.workspace_id != view.info().id) {
+                    return Err(unavailable());
+                }
+                let again = scan
+                    .advance(page.items.len(), page.next_cursor)
+                    .map_err(|_| unavailable())?;
+                rows.extend(page.items);
+                if !again {
+                    break;
+                }
+            }
+            pos.cursor = scan.cursor();
+            more = pos.cursor.is_some();
+            rows
         } else if closed {
             let (all, older) = Box::pin(finished(&view)).await?;
             left_out = older;
@@ -517,11 +572,21 @@ pub(super) async fn read(
             &view,
             &items,
             detail,
-            closed,
+            closed || search.is_some(),
             &state.config.frontend_url,
         ))
         .await?;
         use crate::services::guild::capacity::{Surface, annotate};
+        if search.is_some() {
+            page["searched"] = json!(
+                "All states, title words or exact key only. Goals and results were not searched."
+            );
+        }
+        if detail && let View::Member(m, _) = &view {
+            page["items"][0]["cost"] = Box::pin(m.cost(&items[0])).await;
+            page["spend_unit"] = json!(text(&view.info().spend_unit, 32));
+            page["cost_note"] = json!(monthly::NOTE);
+        }
         // A worker can submit its answer to everyone in the workspace.
         let viewer = c.guild.is_none().then_some(c.user_id.as_str());
         Box::pin(annotate(
@@ -685,6 +750,7 @@ async fn describe(
         ..Default::default()
     };
     let page = AgentQuery {
+        may_start_for: matches!(view, View::Member(..)).then_some(StartFor::New),
         limit: Some(200),
         ..Default::default()
     };
@@ -754,14 +820,14 @@ async fn describe(
         if matches!(view, View::Member(..)) {
             incomplete |= page.next_cursor.is_some();
         }
-        let owners: std::collections::HashMap<_, _> = page
+        let roster: std::collections::HashMap<_, _> = page
             .items
             .iter()
-            .map(|agent| (agent.id.as_str(), &agent.owner))
+            .map(|agent| (agent.id.as_str(), agent))
             .collect();
         let qualify = |actor: &mut Value| {
-            if let Some(owner) = actor["agent"].as_str().and_then(|id| owners.get(id)) {
-                view.attach(actor, owner);
+            if let Some(agent) = actor["agent"].as_str().and_then(|id| roster.get(id)) {
+                view.attach(actor, &agent.owner);
             }
         };
         for row in &mut rows {
@@ -772,6 +838,19 @@ async fn describe(
                 qualify(reviewer);
             }
             qualify(&mut row["assigned_to"]);
+            if row["status"] == "queued"
+                && let Some(agent) = row["assigned_to"]["agent"]
+                    .as_str()
+                    .and_then(|id| roster.get(id))
+                && agent.may_start.as_ref().is_some_and(|d| {
+                    d.obstacles
+                        .contains(&guild_client::contract::runtime::StartObstacle::Offline)
+                })
+            {
+                row["assigned_to"]["offline"] = json!(true);
+                row["assigned_to"]["last_seen_at"] = json!(agent.last_seen_at);
+                row["availability"] = json!(crate::services::guild::assignment::OFFLINE);
+            }
             for ask in row["asks"].as_array_mut().into_iter().flatten() {
                 qualify(&mut ask["waiting_for"]);
             }

@@ -827,7 +827,7 @@
   "The @handle used in groups and by NyxBot.": "The @handle used in groups and by NyxBot.",
   "The @handle: lowercase letters, digits and hyphens.": "The @handle: lowercase letters, digits and hyphens.",
   "The agent changed since the review. Ask NyxBot for a new sharing review.": "The agent changed since the review. Ask NyxBot for a new sharing review.",
-  "The agent is offline. Work will wait.": "The agent is offline. Work will wait.",
+  "The agent is offline. Unclaimed work may be reassigned or need a decision.": "The agent is offline. Unclaimed work may be reassigned or need a decision.",
   "The agent or its permission changed. Refresh and check again.": "The agent or its permission changed. Refresh and check again.",
   "The agent will stop taking work there. The workspace keeps its work history.": "The agent will stop taking work there. The workspace keeps its work history.",
   "The agent, its memory and every thread with it are deleted. This cannot be undone.": "The agent, its memory and every thread with it are deleted. This cannot be undone.",

@@ -88,7 +88,12 @@ const expectedValue = z.object({
   choices: z.array(z.string()).optional(), description: z.string().optional(),
 });
 const failure = z.object({ code: z.string().optional(), message: z.string() }).nullish();
+const cost = z.object({
+  status: z.enum(["hidden", "unknown", "reported", "incomplete"]),
+  spend_micros: counter.nullish(),
+});
 export const workItem = z.object({
+  cost: z.object({ item: cost, parts: cost.nullish() }).optional(),
   local_wait: localWait,
   limits,
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),

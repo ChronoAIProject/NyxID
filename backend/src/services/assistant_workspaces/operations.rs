@@ -32,6 +32,7 @@ mod activity;
 pub(crate) mod cma;
 mod computer;
 mod connection;
+pub(crate) mod cost;
 pub(crate) mod delegated;
 mod guidance;
 mod invitations;
@@ -40,8 +41,10 @@ mod leave;
 mod map;
 pub(super) mod provision;
 pub(crate) mod recurring;
+mod search;
 pub(super) mod starts;
 mod switches;
+pub(crate) use search::Search;
 
 const PAGE_SIZE: usize = 30;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
@@ -174,6 +177,7 @@ enum View {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
+    q: Option<String>,
     ask: Option<AskId>,
     proposal: Option<String>,
     view: View,
@@ -567,6 +571,8 @@ struct Connection {
 
 #[derive(Deserialize, Serialize)]
 struct Item {
+    #[serde(skip_serializing)]
+    usage: Option<guild_client::contract::common::Used>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limits: Option<activity::Ceilings>,
     id: WorkItemId,
@@ -1178,6 +1184,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     {
         return Err(Error::Invalid);
     }
+    if query.q.is_some() && (!matches!(query.view, View::Work) || query.item.is_some()) {
+        return Err(Error::Invalid);
+    }
     if query.ask.is_some() && !matches!(query.view, View::Questions) {
         return Err(Error::Invalid);
     }
@@ -1196,6 +1205,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Box::pin(activity::read(state, person, query)).await;
     }
     let Read {
+        q,
         ask,
         proposal,
         view,
@@ -1239,6 +1249,16 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             return Err(Error::Unavailable);
         }
         return Ok(json!({"items":[result.question]}));
+    }
+    if let Some(q) = q {
+        return Box::pin(search::board(
+            state,
+            person,
+            workspace.as_ref().ok_or(Error::Invalid)?,
+            &q,
+            cursor,
+        ))
+        .await;
     }
     let name = match view {
         View::GithubConnections => {
@@ -1501,7 +1521,18 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 .await
                 .ok();
             }
-            value(detail)
+            let mut row = value(&detail)?;
+            if let (Some(usage), Some(root)) = (detail.usage, detail.root_id.as_ref()) {
+                row["cost"] = Box::pin(cost::Reader::Page(state, person).detail(
+                    workspace.as_ref().ok_or(Error::Invalid)?,
+                    root,
+                    &detail.id,
+                    usage,
+                ))
+                .await;
+                person.check(state).await?;
+            }
+            Ok(row)
         }
         View::Runs => page::<Run>(&bytes),
         View::Comments => page::<Comment>(&bytes),

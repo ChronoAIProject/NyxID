@@ -226,6 +226,7 @@ async fn verify_runtime(state: &AppState, person: Person, id: &RuntimeId) -> Res
 
 pub(super) async fn read(state: &AppState, person: Person, query: Read) -> Result<Value> {
     let Read {
+        q: None,
         view,
         ask: None,
         workspace,

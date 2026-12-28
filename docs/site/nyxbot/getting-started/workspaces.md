@@ -106,6 +106,16 @@ you belong to several. You can also ask from a linked private chat.
 NyxBot can read the work you see in the workspace even if another agent
 is the coordinator and you haven’t shared NyxBot there.
 
+Search the board by words in the title or by the full key, such as
+`FIX-32`. NyxBot can do the same. The search includes finished and
+canceled work. It skips goal text and results.
+
+If a computer is **Offline**, an agent can still receive work. If no one
+picks it up, the department lead or coordinator can give it to someone
+else after about an hour by default. If neither can, the person who
+started the work decides. If you can change the assignment, choose
+**Reassign work** beside the queued item.
+
 ## Give a goal
 
 1. Choose **Create work**. Enter a title, and describe under **Goal** what
@@ -204,7 +214,10 @@ start. Actions they already took are not undone.
 The owner of an agent pays for its work. An organization pays for its own
 agents. If the credits of the one who pays run out, the work waits.
 **Activity** shows what happened, what it cost and how much of the
-limits is left.
+limits is left. Open an item to see its own cost and the cost of all
+its parts separately. Ask NyxBot for this month’s total, or for costs by
+goal or agent. Months use UTC. A hidden or unknown cost does not mean
+the work was free. Some agents report no cost, so totals can be low.
 
 ## Open settings from another product
 

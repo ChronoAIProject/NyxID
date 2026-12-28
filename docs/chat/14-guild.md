@@ -452,6 +452,17 @@ failure or missing figure leaves the amount hidden. Never infer totals.
   breakdown is independent. A missing amount is private. Runs of unknown
   cost qualify the reported spend, and so does a start of counting that is
   later than both the first date and the workspace's creation.
+- Item detail reports lifetime spend for the item alone and separately for
+  all its descendants. Follow creation order within the root and verify each
+  parent before including a part. Never add a sibling. Hide the combined
+  amount if any included spend is private. Missing run counts or unpriced
+  runs make positive spend incomplete and zero unknown. A missing page,
+  invalid tree or read beyond 16 pages or four seconds leaves parts unknown.
+  Omit the parts figure for a verified leaf.
+- In a private chat, `guild_list_open_work` with `month` (YYYY-MM UTC)
+  reads the workspace total or one breakdown (`by=root` or `by=agent`)
+  through today. Apply the same visibility and counting warnings. A held
+  agent has no monthly or item cost view through these tools.
 - `period_use` calls `getPeriodUse` for the workspace and deployment,
   optionally including one `department`. Current rolling run and spend
   meters include their duration, ceiling, visible use and remaining room,
@@ -1123,7 +1134,11 @@ try later and retry an existing reservation with the same key. Return a
 waiting note for `paused`, `disconnected` or `offline` and show agents
 without waits first. A connection describes permission to perform work.
 Only the service's `offline` obstacle says the agent's computer is offline.
-It can still receive assignments. Work waits for the computer to come back.
+It can still receive assignments. An unclaimed offer can return to a department
+or the coordinator, or require a person to decide. Never promise that a
+particular agent will pick it up. The default wait is about one hour.
+The last contact time gives no deadline. Without a lead or coordinator,
+the person who started the work decides.
 The service determines this after at least three minutes of failed contact.
 A quiet push runtime can have an old `last_seen_at` while still available.
 Use that timestamp for display only. Read both fields with the team and
@@ -2030,8 +2045,8 @@ overrides. Do not publish different agent names to the workspace.
 | --- | --- |
 | `nyxid__guild_list_workspaces` | Show up to 25 desired shares with audience, coordinator and a selection tied to the chat, agent, generation and destination. For personal reads include other active memberships with a read-only selection. Include archived memberships after active ones only with `include_archived: true`. Report state and exclude archived memberships from reconnection suggestions. Follow `next_cursor` for more. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. Never return private resources or key references. |
-| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. A cursor belongs to one of the two lists. |
-| `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure. Missing and inaccessible work look alike. During a held run use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
+| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. With `q`, search all states by title words or exact key and state what was searched. Normalize keys to uppercase. Both board and chat fill a page across up to five service reads, keeping the cursor even on empty pages. With `month`, read [monthly costs](#activity-and-costs). Keep the same filters for every cursor. |
+| `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure, and separate item and parts costs in private. Missing and inaccessible work look alike. During a held run use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
 | `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
 | `nyxid__guild_send_message` | Send text to one listed contact. During held work this needs no card in any mode. In private chat and a W19 return this is a Change. Auto and Full access send directly. Ask every time shows the recipient, workspace and exact message on one owner card. A message cannot restart work or change access. |

@@ -2,6 +2,7 @@ import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
 import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
+import { WorkCost, WorkSearch } from "@/components/assistant/workspace-work";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
 import { offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
@@ -384,11 +385,15 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   // Keep the full directory for names and sharing. Only assignment options
   // use the service's decision for this person and the exact work item.
   const agents = useWorkspacePages({ ...board, view: "agents",
-    filters: writable && !activity ? { may_start_for: item ?? "new" } : undefined }, schema.agent, { staleTime: 0 });
+    filters: !activity ? { may_start_for: item ?? "new" } : undefined }, schema.agent, { staleTime: 0 });
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const departments = useWorkspacePages({ ...board, view: "departments" }, schema.department);
   const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection);
   const connect = useWorkspaceChange(board);
+  const [q, search] = useState("");
+  const matches = useWorkspacePages({ ...board, view: "work", filters: { q } }, schema.workItem,
+    { enabled: !!q && !item && !activity });
+  const visible = q ? matches : work;
   const noAgents = agents.isSuccess && !agents.hasNextPage && !agents.rows.length;
   const empty = noAgents && !work.rows.length && !work.hasNextPage;
   const [shareFrom, setShareFrom] = useState<HTMLButtonElement | null>(null);
@@ -461,22 +466,25 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
         <div className="min-w-0 space-y-6">
           <RecurringWork board={board} initialOpen={recurring} agents={agents} departments={departments} who={who} label={label}
             coordinator={workspace.coordinator} member={picker.member} manage={manage} participant={participant} writable={writable} />
-          {work.rows.length === 0 && <p className={secondary}>{translateUi("No work items yet.")}</p>}
+          <WorkSearch value={q} search={search} />
+          {q && <Feedback query={matches} />}
+          {!visible.rows.length && !visible.hasNextPage && (!q || matches.isSuccess) &&
+            <p role="status" className={secondary}>{q ? translateUi("No matching work items.") : translateUi("No work items yet.")}</p>}
           {empty && setup(false)}
           {noAgents && !workspace.sharing_issues?.length && !workspace.stopped && role === "viewer" && workspace.state === "active" && <p className={secondary}>
             {translateUi("Ask a workspace administrator about adding agents.")}
           </p>}
-          {sections(work.rows.map((w) => w.status)).map((status) => {
-            const rows = work.rows.filter((w) => w.status === status);
+          {sections(visible.rows.map((w) => w.status)).map((status) => {
+            const rows = visible.rows.filter((w) => w.status === status);
             const Icon = status === "completed" ? CheckCircle2 : status === "working" ? CircleDot : status === "waiting" ? Clock3 : status === "queued" ? CircleDashed : Circle;
             return <section key={status}>
               <h2 className="flex items-center gap-2 type-section-heading">
                 <Icon className="size-4 text-primary-text" />{label(status)}<span className={secondary}>{rows.length}</span>
               </h2>
-              {rows.map((entry) => <ItemLink key={entry.id} item={entry} board={board} picker={picker} />)}
+              {rows.map((entry) => <ItemLink key={entry.id} item={entry} writable={writable} board={board} picker={picker} />)}
             </section>;
           })}
-          <More query={work} />
+          <More query={visible} />
         </div>
         <aside className="min-w-0 lg:border-l lg:border-hairline lg:pl-6">
           <Departments board={board} editable={writable && manage} departments={departments}
@@ -504,8 +512,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
                   a.owner.type === "member" && picker.member && a.owner.id === picker.member &&
                   <AgentKeys board={board} agent={a.id} name={a.name} />}
                 <PublicDetails agent={a} />
-                <p className={secondary}>{a.enabled || a.state !== "active" ? label(a.state) : translateUi("Disabled")} · {picker.computers.has(a.runtime_id)
-                  ? <ComputerStatus key={a.last_seen_at} seen={a.last_seen_at} /> : connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</p>
+                <p className={secondary}>{offline(a) ?? <>{a.enabled || a.state !== "active" ? label(a.state) : translateUi("Disabled")} · {picker.computers.has(a.runtime_id)
+                  ? <ComputerStatus key={a.last_seen_at} seen={a.last_seen_at} /> : connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</>}</p>
                 {(coordinates || led) && <CreationRepair board={board} agent={a} department={coordinates ? undefined : led?.id}
                   writable={writable} problem={problem} />}
               </div>
@@ -543,14 +551,51 @@ function waitFor(item: Item, picker: Picker) {
   return [wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until), ...item.holds.map(label)].filter(Boolean).join(" · ");
 }
 
-function ItemLink({ board, item, picker }: { board: Board; item: Item; picker: Picker }) {
-  return <Link to={route} search={{ workspace: board.workspace, item: item.id }} className={`${row} hover:bg-overlay`}>
-    <div className="min-w-0 flex-1">
-      <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
-      <p className={`mt-1 ${secondary}`}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
-      <Capacity wait={item.local_wait} />
-    </div><ChevronRight className="size-4 shrink-0 text-text-tertiary" />
-  </Link>;
+function offline(a?: Agent) {
+  if (a?.state === "active" && a.enabled && a.may_start?.obstacles.includes("offline")
+    && !a.may_start.obstacles.includes("disconnected")) return offlineLabel(a.last_seen_at);
+}
+
+function offlineAssignee(item: Item, picker: Picker) {
+  if (item.status === "queued" && item.assignee?.type === "agent") {
+    return offline(picker.agents.rows.find(a => a.id === item.assignee?.id));
+  }
+}
+
+function OfflineWork({ label }: { label: string }) {
+  // Replace the estimate here when the service supplies unclaimed_until.
+  return <div className={secondary}>
+    <p>{label}</p>
+    <p>{translateUi("By default, the department lead or coordinator may give this to someone else after about an hour. If neither can, the person who started the work decides.")}</p>
+  </div>;
+}
+
+function planner(item: Item, picker: Picker) {
+  const { member, manage } = picker;
+  const lead = item.leader ?? picker.departments.rows.find(d => d.state === "active" && d.id === item.department_id)?.leader;
+  return manage || (!!member && (member === item.originator || (lead?.type === "member" && lead.id === member)));
+}
+
+function ItemLink({ board, item, picker, writable }: { board: Board; item: Item; picker: Picker; writable: boolean }) {
+  const away = offlineAssignee(item, picker);
+  return <div className="flex min-w-0 flex-wrap items-center gap-x-2 border-b border-hairline">
+    <Link to={route} search={{ workspace: board.workspace, item: item.id }} className="flex min-w-0 flex-1 items-center gap-3 py-3.5 hover:bg-overlay">
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
+        <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
+        {away && <OfflineWork label={away} />}
+        <Capacity wait={item.local_wait} />
+      </div><ChevronRight className="size-4 shrink-0 text-text-tertiary" />
+    </Link>
+    {away && writable && planner(item, picker) && <QuickReassign board={board} item={item} picker={picker} />}
+  </div>;
+}
+
+function QuickReassign({ board, item, picker }: { board: Board; item: Item; picker: Picker }) {
+  const [open, setOpen] = useState(false);
+  const agents = useWorkspacePages({ ...board, view: "agents", filters: { may_start_for: item.id } }, schema.agent, { enabled: open });
+  return <Change board={board} kind="assign" target={item.id} picker={{ ...picker, agents }}
+    current={item.assignee} onOpen={setOpen} />;
 }
 
 function Section({ title, query, empty, children, recent }: {
@@ -678,8 +723,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const last = reviews.filter(q => q.state === "answered" && q.answer?.verdict)
     .sort((a, b) => b.body.round! - a.body.round!)[0];
   const reviewer = current?.to ?? item.reviewer ?? last?.to;
-  const canPlan = writable && (picker.manage || (!!member && (member === item.originator ||
-    (item.leader?.type === "member" && item.leader.id === member))));
+  const canPlan = writable && planner(item, picker);
+  const away = offlineAssignee(item, picker);
   const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
   const open = !finished.includes(item.status);
   const round = current?.body.round ?? (open && item.waiting_for?.type !== "decision" && item.revisions_requested != null
@@ -704,6 +749,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
           { number: last.body.round, verdict: label(last.answer.verdict) }),
       ].filter(Boolean).join(" · ")}</p>}
       <Capacity wait={item.local_wait} />
+      <WorkCost cost={item.cost} unit={picker.workspace.spend_unit} />
+      {away && <OfflineWork label={away} />}
       {canPlan && <div className="mt-3 flex flex-wrap gap-2">
         {canStart && <Change board={board} kind="start" target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
         {["queued", "backlog", "working"].includes(item.status) &&
@@ -748,7 +795,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       </div>
       <div className="min-w-0 space-y-6">
         <Section title={translateUi("Plan parts")} query={parts} empty={translateUi("No plan parts yet.")}>
-          {parts.rows.map((part) => <ItemLink key={part.id} item={part} board={board} picker={picker} />)}
+          {parts.rows.map((part) => <ItemLink key={part.id} item={part} writable={writable} board={board} picker={picker} />)}
         </Section>
         <Section title={translateUi("Runs")} query={runs} empty={translateUi("No runs yet.")}>
           {runs.rows.map((run) => <div key={run.id} className="space-y-1">
@@ -828,13 +875,14 @@ function decisionLabel(choice: Decision) {
   return label(choice);
 }
 
-function Change({ board, kind, target = "", picker, choices = [], options = [], restart, current, working, initialOpen, question }: {
-  initialOpen?: boolean; question?: string;
+function Change({ board, kind, target = "", picker, choices = [], options = [], restart, current, working, initialOpen, question, onOpen }: {
+  initialOpen?: boolean; question?: string; onOpen?: (value: boolean) => void;
   board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[];
   options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
 }) {
   const navigate = useNavigate();
-  const [open, setOpen] = useState(initialOpen ?? false);
+  const [open, toggle] = useState(initialOpen ?? false);
+  const setOpen = (value: boolean) => { toggle(value); onOpen?.(value); };
   const submit = useWorkspaceChange(board);
   const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "" } });
   const requested = form.watch("choice");

@@ -2361,3 +2361,91 @@ async fn workspace_stop_exposes_only_time_and_reason_and_classifies_a_racing_wri
     );
     state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn board_search_forwards_the_key_and_cursor_only_for_work() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/workspaces/{WS}/work-items")))
+        .and(wiremock::matchers::query_param("q", "FIX-32"))
+        .and(wiremock::matchers::query_param("cursor", "more"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let query =
+        serde_json::from_value(json!({"view":"work","workspace":WS,"q":"fix-32","cursor":"more"}))
+            .unwrap();
+    operations::read(&state, person, query).await.unwrap();
+    for args in [
+        json!({"view":"item","workspace":WS,"item":ITEM,"q":"FIX-32"}),
+        json!({"view":"work","workspace":WS,"q":"a".repeat(201)}),
+    ] {
+        assert!(matches!(
+            operations::read(&state, person, serde_json::from_value(args).unwrap()).await,
+            Err(operations::Error::Invalid)
+        ));
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn board_costs_exclude_siblings_and_do_not_total_a_hidden_part() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let root = "wrk_00000000000000000000000001";
+    let item = json!({"id":ITEM,"workspace_id":WS,"root_id":root,"parent_id":root,"key":"EX-4","title":"Work","goal":"Goal","status":"completed",
+        "originator":MEMBER,"holds":[],"blocked_by":[],"acceptance_criteria":[],"usage":{"spend_micros":1,"runs_of_unknown_cost":0}});
+    Mock::given(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(item.clone()))
+        .mount(&server)
+        .await;
+    let path_items = format!("/v1/workspaces/{WS}/work-items");
+    let row = |n, parent: Option<&str>, usage: Value| json!({"workspace_id":WS,"id":format!("wrk_{n:026}"),"root_id":root,"parent_id":parent,"usage":usage});
+    let spend = json!({"spend_micros":14,"runs_of_unknown_cost":0});
+    let child = row(2, Some(ITEM), spend.clone());
+    let first = json!({"items":[row(1,None,spend.clone()),item,row(3,Some(root),spend.clone()),child],"next_cursor":"next"});
+    for hidden in [true, false] {
+        let last = if hidden {
+            json!({"runs_of_unknown_cost":0})
+        } else {
+            spend.clone()
+        };
+        let next = json!({"items":[row(4,child["id"].as_str(),last)]});
+        let data = first.clone();
+        let guard = Mock::given(path(path_items.clone()))
+            .and(wiremock::matchers::query_param("root_id", root))
+            .respond_with(move |request: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(
+                    if request
+                        .url
+                        .query_pairs()
+                        .any(|(k, v)| k == "cursor" && v == "next")
+                    {
+                        &next
+                    } else {
+                        &data
+                    },
+                )
+            })
+            .expect(2)
+            .mount_as_scoped(&server)
+            .await;
+        let query =
+            serde_json::from_value(json!({"view":"item","workspace":WS,"item":ITEM})).unwrap();
+        let detail = operations::read(&state, person, query).await.unwrap();
+        let cost = &detail["cost"];
+        assert_eq!(cost["item"]["spend_micros"], "1");
+        if hidden {
+            assert_eq!(cost["parts"]["status"], "hidden");
+            assert!(cost["parts"]["spend_micros"].is_null());
+        } else {
+            assert_eq!(cost["parts"]["spend_micros"], "28");
+        }
+        drop(guard);
+    }
+    state.db.drop().await.unwrap();
+}

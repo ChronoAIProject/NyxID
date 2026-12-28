@@ -85,17 +85,21 @@ pub(super) fn connected(agent: &Agent) -> bool {
         .is_some_and(|s| !s.obstacles.contains(&StartObstacle::Disconnected))
 }
 
+pub(super) const OFFLINE: &str = "The agent's computer is offline. Unclaimed work may be reassigned after about an hour by default. The department lead or coordinator chooses another agent. If neither can, the person who started the work decides.";
+
 pub(super) fn wait(agent: &Agent) -> Option<&'static str> {
     let s = agent.may_start.as_ref()?;
     if check(agent).is_err() {
         return None;
     }
     if s.obstacles.contains(&StartObstacle::Paused) {
-        Some("This agent is paused. Work waits until it resumes.")
+        Some("This agent is paused. Unclaimed work may be reassigned or need a person to decide.")
     } else if s.obstacles.contains(&StartObstacle::Offline) {
-        Some("The agent's computer is offline. Work waits for it to come back.")
+        Some(OFFLINE)
     } else if !connected(agent) {
-        Some("Work waits for a workspace connection that can run this agent.")
+        Some(
+            "This agent needs a workspace connection. Unclaimed work may be reassigned or need a person to decide.",
+        )
     } else if !s.obstacles.is_empty() {
         Some("This agent can take the work, but it may have to wait.")
     } else {

@@ -1149,7 +1149,16 @@ the selected item or new work. Agents ready to start appear first on each
 page. A paused or offline agent or one waiting for a workspace connection
 is still selectable when allowed. Show Offline only on an explicit service
 mark and include the last seen time when available. The team and picker
-refresh with existing reads, without a presence timer. The picker shows the payer and loads additional pages
+refresh with existing reads, without a presence timer. Show the same
+offline label in Agents and beside queued assignments. Planners can
+open **Reassign work** there. Load current choices for that item on open.
+
+Board search matches title words or an exact key across all states,
+newest first within each section. Clearing it restores the board.
+Detail separates lifetime cost for this item and all its parts. Identify
+hidden, unknown and incomplete amounts as in [Activity](14-guild.md#activity-and-costs).
+
+The picker shows the payer and loads additional pages
 on request. Agent settings use the same directory as the page for personal
 sharing. An empty board and an empty assignment picker offer the next
 step. An administrator or owner can [turn on agents](14-guild.md#turning-on-agents)

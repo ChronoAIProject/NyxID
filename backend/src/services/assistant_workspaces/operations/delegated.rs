@@ -191,6 +191,7 @@ fn allowed(operation: &str) -> bool {
         "getMe"
             | "getWorkspace"
             | "getPeriodUse"
+            | "getUsage"
             | "getAsk"
             | "listMembers"
             | "listAgents"
@@ -333,6 +334,20 @@ impl WorkspaceFacts<'_> {
     pub(crate) async fn work(&self, q: &WorkItemQuery) -> Result<Page<WorkItem>> {
         self.page("listWorkItems", q).await
     }
+    pub(super) async fn cost_page(&self, q: &WorkItemQuery) -> Result<Page<cost::Node>> {
+        self.page("listWorkItems", q).await
+    }
+    pub(crate) async fn cost(&self, w: &WorkItem) -> Value {
+        cost::Reader::Chat(self)
+            .detail(&self.info.id, &w.root_id, &w.id, w.usage)
+            .await
+    }
+    pub(crate) async fn usage(
+        &self,
+        q: &guild_client::contract::usage::UsageQuery,
+    ) -> Result<Value> {
+        activity::usage(&self.info.id, q, self.page("getUsage", q).await?)
+    }
     pub(crate) async fn item(&self, key: &str) -> Result<WorkItem> {
         Facts::get(
             self.state,
@@ -430,6 +445,7 @@ mod tests {
         let header = workspaces::secret_header(token).unwrap();
         assert!(allowed("listWorkItems"));
         assert!(allowed("getPeriodUse"));
+        assert!(allowed("getUsage"));
         for name in [
             "createWorkItem",
             "answerAsk",

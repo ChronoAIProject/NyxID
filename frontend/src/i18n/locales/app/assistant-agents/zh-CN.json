@@ -827,7 +827,7 @@
   "The @handle used in groups and by NyxBot.": "在群组中以及 NyxBot 使用的 @handle。",
   "The @handle: lowercase letters, digits and hyphens.": "@用户名：小写字母、数字和连字符。",
   "The agent changed since the review. Ask NyxBot for a new sharing review.": "审核后智能体已更改。请让 NyxBot 重新准备共享审核。",
-  "The agent is offline. Work will wait.": "智能体已离线，工作将等待它重新上线。",
+  "The agent is offline. Unclaimed work may be reassigned or need a decision.": "智能体已离线。无人领取的工作可能会重新分配，或需要有人决定如何处理。",
   "The agent or its permission changed. Refresh and check again.": "智能体或其授权已更改。请刷新后重新确认。",
   "The agent will stop taking work there. The workspace keeps its work history.": "此智能体将不再接收该工作区的任务。工作区仍会保留工作记录。",
   "The agent, its memory and every thread with it are deleted. This cannot be undone.": "该智能体、其记忆以及与它的每个对话都将被删除。此操作无法撤销。",

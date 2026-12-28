@@ -3542,3 +3542,51 @@ it.each(["add", "deny", "heca"])("confirms a private computer proposal in chat w
   expect(actions).toEqual([{ kind: "add_computer", proposal: "request",
     ...(choice === "heca" ? { heca_key: "12345678-1234-4321-8765-123456789abc" } : {}) }]);
 });
+
+it("searches every state by title words or key and resets the cursor when cleared", async () => {
+  const u = userEvent.setup();
+  const calls: string[][] = [];
+  mapResponses((view, params) => {
+    if (view !== "work" || !params.has("q")) return;
+    calls.push([params.get("q")!, params.get("cursor") ?? ""]);
+    return params.has("cursor") ? { items: [{ ...entry, key: "FIX-32", title: "Old issue", status: "canceled" }] }
+      : { items: [], next_cursor: "older" };
+  });
+  show();
+  const input = await screen.findByRole("searchbox", { name: "Search by title or key" });
+  await u.type(input, "  FIX-32{Enter}");
+  await u.click(await screen.findByRole("button", { name: "Load more" }));
+  expect(await screen.findByText("Old issue")).toBeVisible();
+  expect(screen.getByRole("heading", { name: /Canceled/ })).toBeVisible();
+  await u.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(await screen.findByText("Prepare notes")).toBeVisible();
+  expect(calls).toEqual([["FIX-32", ""], ["FIX-32", "older"]]);
+});
+
+it("labels an offline computer on the list and offers reassignment beside its queued work", async () => {
+  role = "owner";
+  computerPage();
+  mapResponses(view => {
+    if (view === "agents") return { items: [
+      { ...agent, owner: person, last_seen_at: new Date(Date.now() - 86400000).toISOString(), may_start: { allowed: true, obstacles: ["offline"] } },
+      pixel,
+    ] };
+    if (view === "work") return { items: [{ ...entry, assignee: editor }] };
+  });
+  show();
+  await waitFor(() => expect(screen.getAllByText(/Offline · Last seen 1 day ago/)).toHaveLength(2));
+  expect(screen.queryByText(/Active · Last seen/)).toBeNull();
+  expect(screen.getByText(/after about an hour/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Reassign work" }));
+  expect(await screen.findByRole("dialog", { name: "Reassign work" })).toBeVisible();
+  expect(actions).toEqual([]);
+});
+
+it("separates the cost of the item from incomplete parts without displaying a false zero", async () => {
+  location.item = item;
+  planning = { cost: { item: { status: "reported", spend_micros: "1" }, parts: { status: "unknown" } } };
+  show();
+  expect(await screen.findByText(/0\.000001 credits/)).toBeVisible();
+  expect(screen.getByText(/All parts · Unknown/)).toBeVisible();
+  expect(screen.queryByText(/All parts · 0 credits/)).toBeNull();
+});
