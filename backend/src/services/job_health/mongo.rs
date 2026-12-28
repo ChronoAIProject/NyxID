@@ -176,6 +176,10 @@ impl Metrics {
         self.checkout[failed as usize].observe(&MS, duration);
     }
 
+    pub(crate) fn connections_in_use(&self) -> usize {
+        self.in_use.load(Relaxed)
+    }
+
     pub(crate) fn set_in_use(&self, value: usize) {
         self.in_use.store(value, Relaxed);
     }

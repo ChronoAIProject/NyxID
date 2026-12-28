@@ -752,6 +752,10 @@ five seconds. Requeued events yield to older due events as time advances.
 Each attempt rereads the event's application summaries, so larger events
 increase database reads. [Investigating held settlement](CMA_BILLING.md#investigating-held-settlement)
 
+The [automatic verification worker](ENV.md#automatic-verification) checks
+the ledger and its anchor once per run, including when it walks multiple
+audit chunks. Each chunk publishes its own cursor and status.
+
 Automatic and manual chain verification discard losing `Ok` scans, always log a local
 `Broken` at error level and retry its publication up to three times (on conflict,
 keeping the stored break at an earlier or equal sequence, or returning an error on

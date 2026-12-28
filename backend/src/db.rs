@@ -1,3 +1,4 @@
+pub(crate) mod background_indexes;
 mod pool_monitor;
 pub(crate) use pool_monitor::{Monitor, RESTART_DRAIN, restart_exit_code};
 mod schema;

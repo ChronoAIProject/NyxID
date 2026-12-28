@@ -35,7 +35,7 @@ async fn build_index(db: &mongodb::Database) {
     let shutdown = crate::services::shutdown::Runtime::default();
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        allowance_index::start(db.clone(), &shutdown),
+        allowance_index::INDEX.start(db.clone(), &shutdown),
     )
     .await
     .unwrap()

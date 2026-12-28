@@ -53,6 +53,41 @@ fn bootstrap_increment(at: DateTime<Utc>, partitions: usize) -> UsageRollupHourl
 }
 
 #[tokio::test]
+async fn claim_and_watermark_read_the_pending_index() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = seen.clone();
+    let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        "rollup_pending_scans",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Started(event) = event
+                && event.command.get_str("find") == Ok(METERS)
+            {
+                observed.lock().unwrap().push(event.command);
+            }
+        }),
+    )
+    .await;
+    ensure_indexes(&db).await.unwrap();
+    let now = hour(Utc::now());
+    let mut folded = row(now - chrono::Duration::hours(1));
+    folded.insert("rollup_pending", false);
+    db.collection::<Document>(METERS)
+        .insert_one(folded)
+        .await
+        .unwrap();
+    assert_eq!(fold_once(&db, now).await.unwrap(), 0);
+    {
+        let scans = seen.lock().unwrap();
+        assert_eq!(scans.len(), 2);
+        for scan in scans.iter() {
+            assert_eq!(scan.get_str("hint").unwrap(), PENDING_INDEX);
+        }
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn exact_connections_remain_distinct_through_rollup_and_legacy_stays_unknown() {
     let db = connect_test_database("rollup_exact_connection")
         .await
