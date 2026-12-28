@@ -1167,15 +1167,15 @@ it("offers a fresh prefix after invalid and taken values without submitting it a
   await user.click(dialog.getByRole("button", { name: "More settings" }));
   const starts = dialog.getByRole("spinbutton");
   expect(starts).toHaveValue(200);
-  expect(starts).toHaveAttribute("max", "5000");
-  expect(starts).toHaveAccessibleDescription("Enter a whole number from 1 to 5,000.");
+  expect(starts).toHaveAttribute("max", "100000");
+  expect(starts).toHaveAccessibleDescription("Enter a whole number from 1 to 100,000. 100,000 means no limit.");
   await user.clear(starts);
-  await user.type(starts, "5001");
+  await user.type(starts, "100001");
   expect(starts).toBeInvalid();
   await user.click(dialog.getByRole("button", { name: "Create workspace" }));
   expect(actions).toEqual([]);
   await user.clear(starts);
-  await user.type(starts, "5000");
+  await user.type(starts, "100000");
   expect(starts).toBeValid();
   const prefix = dialog.getByLabelText("Work item prefix");
   expect(prefix).toHaveValue("OCEAN");
@@ -1191,7 +1191,7 @@ it("offers a fresh prefix after invalid and taken values without submitting it a
   await user.click(create);
   await waitFor(() => expect(prefix).toHaveValue("OCEAN2"));
   expect(actions).toHaveLength(1);
-  expect(actions[0]).toMatchObject({ starts: 5000 });
+  expect(actions[0]).toMatchObject({ starts: 100000 });
   await user.click(create);
   await waitFor(() => expect(prefix).toHaveValue("OCEAN3"));
   expect(actions).toHaveLength(2);

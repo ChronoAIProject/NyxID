@@ -772,6 +772,12 @@ pub(crate) async fn tool(
     }
 }
 
+/// Departments, roles and rules of a development team that NyxBot adapts.
+fn engineering_team() -> Result<Value> {
+    serde_json::from_str(include_str!("setup/engineering_team.json"))
+        .map_err(|_| Error::Unavailable)
+}
+
 async fn propose(
     state: &AppState,
     chat: &ChatAuthority,
@@ -812,6 +818,9 @@ async fn propose(
         return Box::pin(store::draft_share(state, chat, args)).await;
     }
     if name == "inspect_workspace_setup" {
+        if args.get("team").is_some() {
+            return engineering_team();
+        }
         let result = if let Some(ws) = args["workspace_id"].as_str() {
             if args.get("proposal_id").is_some() {
                 return Err(Error::Invalid);

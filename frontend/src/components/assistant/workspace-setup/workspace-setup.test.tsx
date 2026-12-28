@@ -583,8 +583,8 @@ it("shows a safe service error on the affected agent, keeps edits and sends the 
   const u = mount();
   await u.click(await screen.findByRole("button", { name:"Edit" }));
   const daily = await screen.findByLabelText("Starts in 24 hours");
-  expect(daily).toHaveAttribute("max", "5000");
-  expect(daily).toHaveAccessibleDescription("Enter a whole number from 1 to 5,000.");
+  expect(daily).toHaveAttribute("max", "100000");
+  expect(daily).toHaveAccessibleDescription("Enter a whole number from 1 to 100,000. 100,000 means no limit.");
   await u.clear(daily);
   await u.type(daily,"12");
   detail = {path:"agents[2].services[0]",reason:"unknown_service"};

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { Button } from "@/components/ui/button";
 import { useWorkspaceRead, useWorkspaceChange, type Session } from "@/hooks/use-assistant-workspaces";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { dailyStarts } from "@/hooks/use-workspace-starts";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { workspaceId } from "@/schemas/assistant_workspaces";
 import { useAuthStore } from "@/stores/auth-store";
@@ -36,7 +37,7 @@ function Review({ session, proposal, conversation, deny, disabled, onResult }: P
   }
   return <section className="space-y-2">
     <p className="type-body-strong"><bdi>{row.name}</bdi></p>
-    <p>{row.seconds === 86400 ? t("Starts in 24 hours") : t("Starts in {{seconds}} seconds", { seconds: row.seconds })} · {row.previous} → {row.starts}</p>
+    <p>{row.seconds === 86400 ? t("Starts in 24 hours") : t("Starts in {{seconds}} seconds", { seconds: row.seconds })} · {row.previous} → {row.starts < dailyStarts ? row.starts : t("No limit")}</p>
     <p>{t("Each run and each question to an agent counts as one start. Raising this limit can increase costs.")}</p>
     {failed && <p role="alert">{t("Try again")}</p>}
     <div className="flex flex-wrap gap-2">

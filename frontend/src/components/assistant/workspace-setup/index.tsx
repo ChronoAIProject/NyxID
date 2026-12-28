@@ -6,6 +6,7 @@ import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useProposal, useProposalChange, useProposals, type Change, type Scope } from "@/hooks/use-workspace-setup";
+import { dailyStarts } from "@/hooks/use-workspace-starts";
 import { translateUi as t, useUiTranslation } from "@/i18n/use-ui-translation";
 import type { Proposal, Reference } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
@@ -210,7 +211,7 @@ function Card({ card, scope, view, refresh }: {
         </>}
       </details>)}
       {team && <TeamAccess card={card} owner={scope.owner} />}
-      {!team && card.daily_starts && <p>{t("Daily limit")} · {t("{{count}} starts in 24 hours", { count: card.daily_starts })}</p>}
+      {!team && card.daily_starts && <p>{t("Daily limit")} · {card.daily_starts < dailyStarts ? t("{{count}} starts in 24 hours", { count: card.daily_starts }) : t("No limit")}</p>}
       {card.needs_review && <div className="space-y-2 text-ask" role="alert">
         <p>{t("Review changes to access or settings for these agents.")} {card.agents.filter(a => card.changed_agents?.includes(a.ref)).map(a => a.name).join(", ")}</p>
         {editable && <Button variant="quiet" disabled={pending} onClick={() => submit({ plan })}>{t("Refresh review")}</Button>}
