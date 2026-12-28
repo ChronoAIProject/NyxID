@@ -66,6 +66,7 @@ pub(in crate::services::guild) struct Remote {
     invalid_result: std::sync::atomic::AtomicBool,
     pub switch_off_now: std::sync::atomic::AtomicBool,
     pub move_ask_on_read: AtomicUsize,
+    pub closed_guidance: std::sync::atomic::AtomicBool,
     pub paused_question: std::sync::atomic::AtomicBool,
     pub paused_target: std::sync::atomic::AtomicBool,
     pub team_throttled: std::sync::atomic::AtomicBool,
@@ -419,6 +420,11 @@ impl Remote {
                 .lock()
                 .unwrap()
                 .push((key.unwrap(), body.clone()));
+            if path.ends_with("/guidance") && self.closed_guidance.swap(false, SeqCst) {
+                return (StatusCode::CONFLICT, Json(json!({
+                    "type":"about:blank","title":"Closed","status":409,"detail":"","code":"invalid_state",
+                    "conflict":{"status":"completed"},"request_id":"test","run_ended":false}))).into_response();
+            }
             if self.paused_question.swap(false, SeqCst) {
                 return (StatusCode::CONFLICT, Json(json!({
                     "type":"about:blank","title":"Paused","status":409,"detail":"","code":"invalid_state",

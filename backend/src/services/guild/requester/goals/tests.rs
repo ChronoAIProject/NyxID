@@ -22,6 +22,7 @@ struct Case {
     server: tokio::task::JoinHandle<()>,
 }
 
+mod guidance;
 mod owner;
 mod reconnect;
 mod retry;
@@ -662,6 +663,36 @@ async fn external_coordinator_requires_access_and_never_receives_private_chat_or
                 !body.contains(&c.chat.conversation_id)
                     && !body.contains("Private request")
                     && !body.contains(&c.chat.user_id)
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn workspace_goal_preserves_the_request_and_only_its_stated_limits() {
+    let schema = tools::schema(CREATE);
+    let advice = schema["properties"]["goal"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(advice.contains("stated limits") && advice.contains("workspace instructions"));
+    for goal in [
+        "Give nyxid-coder issue 3889 of ChronoAIProject/NyxID.",
+        "Let nyxid-coder write a haiku.",
+        "Let nyxid-coder fix this and open a pull request.\nDo not merge.",
+    ] {
+        scenario_with(goal, async |c| {
+            let mut args = c.goal().await;
+            args["goal"] = json!(goal);
+            args.as_object_mut().unwrap().remove("criteria");
+            c.ok(CREATE, &args).await;
+            let calls = c.remote.created.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].1["goal"] == goal);
+            assert!(
+                calls[0].1["acceptance_criteria"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
             );
         })
         .await;

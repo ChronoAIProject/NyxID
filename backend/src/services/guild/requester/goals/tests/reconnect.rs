@@ -637,6 +637,10 @@ async fn owner_can_hand_off_an_external_reference_from_the_live_workspace_list()
             );
         }
         let create = &tools["nyxid__guild_create_work"];
+        assert_eq!(
+            create["goal"],
+            schema(CREATE)["properties"]["goal"]["description"]
+        );
         assert_eq!(create["named_agent_in"], "goal");
         assert_eq!(create["external_reference_in"], "goal");
         assert_eq!(create["external_read_required"], false);
