@@ -21,7 +21,15 @@ MAX_RECORDS = 20_000
 MAX_LINES = 1_000_000
 MAX_BYTES = 128 * 1024 * 1024
 SERVICES = {"nyxid", "nyxagent", "cma"}
-STAGES = {"ingress", "admission", "execution", "engine", "first_output", "mcp", "proxy", "proxy_headers", "proxy_body", "node_headers", "capacity_wait", "skill_preload", "runtime_prepare", "runtime_start", "channel", "channel_part", "replay", "gateway", "model", "tool", "platform"}
+MILESTONES = {"first_text", "acknowledgement_created", "acknowledgement_reused"}
+TOOL_FIELDS = {
+    "tool_family": {"tool_search", "service_discovery", "service_execution", "workspace", "other"},
+    "tool_outcome": {"success", "waiting", "rejected", "failed", "unknown"},
+    "failure_kind": {"denied", "invalid_acknowledgement", "permission_mode", "connection_unavailable",
+                     "provider_resolution", "invalid_arguments", "downstream", "transport", "policy",
+                     "stopped", "unknown"},
+}
+STAGES = MILESTONES | {"ingress", "admission", "execution", "engine", "first_output", "mcp", "proxy", "proxy_headers", "proxy_body", "node_headers", "capacity_wait", "skill_preload", "runtime_prepare", "runtime_start", "channel", "channel_part", "replay", "gateway", "model", "tool", "platform"}
 OUTCOMES = {"completed", "failed", "cancelled", "unknown", "streamed", "silent", "confirmed", "rejected", "partial"}
 PHASES = {"start", "end", "link", "milestone"}
 GUEST_SERVICE_FAILURES = {"approval_required", "approval_denied", "guest_operation_denied",
@@ -48,6 +56,8 @@ def clean_record(raw: object) -> dict | None:
     if not isinstance(raw, dict) or raw.get("target") != TARGET or (type(raw.get("schema_version")) is not int or raw["schema_version"] != 1):
         return None
     if any(not isinstance(raw.get(key), str) or raw[key] not in allowed for key, allowed in (("service", SERVICES), ("stage", STAGES), ("phase", PHASES))):
+        return None
+    if raw["stage"] in MILESTONES and (raw["service"], raw["phase"]) != ("nyxid", "milestone"):
         return None
     turn = identifier(raw.get("turn_id"))
     if (turn is None and (raw["stage"] != "ingress" or raw.get("turn_id") is not None or raw.get("trace_id") is not None)) or identifier(raw.get("trace_id")) != turn:
@@ -85,7 +95,14 @@ def clean_record(raw: object) -> dict | None:
         if not parent:
             return None
         result["parent_span_id"] = parent
-    for key, maximum in (("duration_ms", 2**64 - 1), ("http_status", 599), ("error_code", 2**32 - 1), ("part_index", 2**32 - 1)):
+    if raw["service"] == "nyxid" and raw["stage"] == "mcp" and raw["phase"] == "end":
+        for key, allowed in TOOL_FIELDS.items():
+            if raw.get(key) is not None:
+                value = raw[key]
+                if not isinstance(value, str) or value not in allowed:
+                    return None
+                result[key] = value
+    for key, maximum in (("process_ms", 2**64 - 1), ("duration_ms", 2**64 - 1), ("http_status", 599), ("error_code", 2**32 - 1), ("part_index", 2**32 - 1)):
         if raw.get(key) is not None:
             value = raw[key]
             if type(value) is not int or not 0 <= value <= maximum:
@@ -184,6 +201,60 @@ def read_records(streams, turn: str):
     return records, invalid, truncated
 
 
+def elapsed(start, end):
+    """Only compare process-relative samples from a single writer."""
+    if (start and end and start["instance_id"] == end["instance_id"]
+            and "process_ms" in start and "process_ms" in end):
+        delta = end["process_ms"] - start["process_ms"]
+        if delta >= 0:
+            return delta
+    return None
+
+
+def iterations(records, steps, milestones):
+    # Exact identity only. A proxy without a server model marker could be a
+    # service call, a skill preload, or a request from an older replica.
+    markers = {(r["instance_id"], r["span_id"]) for r in milestones
+               if r["service"] == "nyxid" and r["stage"] == "model"}
+    admission = next((r for r in records if r["service"] == "nyxid"
+                      and r["stage"] == "admission" and r["phase"] == "start"), None)
+    text = next((r for r in milestones if r["stage"] == "first_text"), None)
+    created = next((r for r in milestones if r["stage"] == "acknowledgement_created"), None)
+    # Keep each producer separate. An engine operation and its callback
+    # frequently overlap and must never be added together.
+    counts = {}
+    for source in ("nyxid", "nyxagent"):
+        for kind in ("model", "tool"):
+            calls = []
+            for item in steps:
+                if item["service"] != source:
+                    continue
+                if source == "nyxagent":
+                    matches = item["stage"] == kind
+                elif kind == "tool":
+                    matches = item["stage"] == "mcp"
+                else:
+                    matches = (item["stage"] == "proxy"
+                               and (item["instances"][0], item["span_id"]) in markers)
+                if matches:
+                    calls.append(item)
+            for index, call in enumerate(calls, 1):
+                call[kind + "_call_index"] = index
+            observed = any(r["service"] == source for r in records)
+            counts[source + "_" + kind] = {
+                "observed": len(calls) if observed else None,
+                "started_before_text": sum(bool(c["start"] and c["start"] < text["timestamp"])
+                                           for c in calls) if text and observed else None,
+                "ended_before_text": sum(bool(c["end"] and c["end"] < text["timestamp"])
+                                         for c in calls) if text and observed else None,
+            }
+    return {"calls": counts, "first_text": text and text["timestamp"],
+            "post_to_first_text_ms": text and text.get("duration_ms"),
+            "acknowledgement_created": created and created["timestamp"],
+            "admission_to_card_ms": elapsed(admission, created),
+            "card_to_first_text_ms": elapsed(created, text)}
+
+
 def report(turn: str, records: list[dict], invalid: int = 0, truncated: bool = False) -> dict:
     groups, milestones, links = {}, [], []
     for record in records:
@@ -205,7 +276,7 @@ def report(turn: str, records: list[dict], invalid: int = 0, truncated: bool = F
         if record["phase"] == "end" or (root and record["phase"] == "milestone"):
             if item["end"] is None or record["timestamp"] >= item["end"]:
                 item["end"] = record["timestamp"]
-                for field in ("duration_ms", "outcome", "http_status", "error_code"):
+                for field in ("duration_ms", "outcome", "http_status", "error_code", *TOOL_FIELDS):
                     if field in record:
                         item[field] = record[field]
     steps = list(groups.values())
@@ -213,6 +284,8 @@ def report(turn: str, records: list[dict], invalid: int = 0, truncated: bool = F
         item["instances"] = sorted(item["instances"])
         item["incomplete"] = not (item["start"] and item["end"]) or item["outcome"] == "unknown"
     steps.sort(key=lambda item: (item["start"] or item["end"] or "", item["service"], item["span_id"]))
+    milestones.sort(key=lambda r: r["timestamp"])
+    timeline = iterations(records, steps, milestones)
     services = sorted({record["service"] for record in records})
     expected = {"nyxid"}
     if any(record["stage"] == "engine" for record in records):
@@ -231,7 +304,7 @@ def report(turn: str, records: list[dict], invalid: int = 0, truncated: bool = F
                          "services_missing": missing, "ingress_requests_missing": missing_ingress, "incomplete_spans": incomplete,
                          "invalid_or_unrecognized_lines": invalid, "truncated": truncated,
                          "note": "Collected records only; absence is not proof of success. Retention and collection are deployment-owned."},
-            "execution": root, "steps": steps, "milestones": sorted(milestones, key=lambda r: r["timestamp"]),
+            "execution": root, "steps": steps, "milestones": milestones, "iterations": timeline,
             "links": sorted(links, key=lambda r: r["timestamp"]),
             "delivery": [item for item in steps if item["stage"] in ("channel", "channel_part", "replay", "platform")] + [item for item in milestones if item["stage"] in ("channel", "platform")],
             "longest_observed": sorted((item for item in steps if item["duration_ms"] is not None and not item["root"]),
@@ -257,8 +330,21 @@ def render_text(result: dict) -> str:
             parent = by_span[parent]['parent_span_id']
         duration = 'unknown' if item['duration_ms'] is None else str(item['duration_ms']) + ' ms'
         suffix = ' (incomplete)' if item['incomplete'] else ''
+        for kind in ("model", "tool"):
+            if kind + "_call_index" in item:
+                suffix += f' {kind} #{item[kind + "_call_index"]}'
+        for key in TOOL_FIELDS:
+            if key in item:
+                suffix += " " + item[key]
         part = f" part {item['part_index']}" if item.get('part_index') is not None else ''
         lines.append(f'{"  " * depth}{item["service"]}/{item["stage"]}{part}: {item["outcome"]}, {duration}{suffix}')
+    summary = result["iterations"]
+    for key, value in summary.items():
+        if key != "calls":
+            lines.append(f"{key}: {value if value is not None else 'missing'}")
+    for source, counts in summary["calls"].items():
+        lines.append(source + ": " + ", ".join(
+            f"{key}={value if value is not None else 'missing'}" for key, value in counts.items()))
     for item in result['milestones']:
         detail = item.get('outcome', 'observed')
         if 'guest_service_failure' in item:
