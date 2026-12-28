@@ -17,6 +17,7 @@ import { ComputerLinks, Progress } from "./progress";
 import { SetupCosts } from "../workspace-costs";
 import { Review } from "./review";
 import { ComputerDecision } from "../workspace-computer";
+import { RoleDecision } from "../workspace-roles";
 import { LeaveDecision } from "../workspace-leave";
 import { CmaDecision } from "./cma-decision";
 import { AnswerCard } from "./answer";
@@ -38,7 +39,7 @@ export default function WorkspaceProposals({ replyTurn, messageKey, available = 
   ]);
   const pending = (id: string) => !receipts.some(item => item.id === id);
   const { proposals: rows = [], sharing, cma_button: cma, leave_button: leave, computer_button: computer,
-    settings_button: settings, action_button: action, answers } = list.error ? {} : list.data ?? {};
+    role_button: role, settings_button: settings, action_button: action, answers } = list.error ? {} : list.data ?? {};
   const current = rows.find(row => row.proposal_id === selected) ?? rows[0];
   return <>
     {list.error && <Problem error={list.error} retry={() => void list.refetch()} />}
@@ -56,6 +57,7 @@ export default function WorkspaceProposals({ replyTurn, messageKey, available = 
     {computer && <ComputerDecision key={computer} proposal={computer} conversation={scope.conversation} replyTurn={replyTurn} />}
     {answers?.map(answer => pending(answer.code) &&
       <AnswerCard key={answer.code} answer={answer} scope={scope} onResult={result(answer.code)} />)}
+    {role && pending(role) && <RoleDecision key={role} proposal={role} conversation={scope.conversation} onResult={result(role)} />}
     {action && pending(action) && <WorkspaceDecision key={action} proposal={action} conversation={scope.conversation} onResult={result(action)} />}
     {settings && pending(settings) && <StartLimitDecision key={settings} proposal={settings} conversation={scope.conversation} onResult={result(settings)} />}
     {leave && pending(leave) && <LeaveDecision key={leave} proposal={leave} conversation={scope.conversation} onResult={result(leave)} />}

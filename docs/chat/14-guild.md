@@ -295,6 +295,26 @@ cleanup or repair a missing hook from Recurring work. Reads never repair.
 
 ### Leaving and switching agents
 
+**People with access** shows active people and the roles each can receive.
+Workspace administrators can switch people between member and viewer.
+Owners can also grant and remove admin and owner. An administrator of
+the owning organization with workspace admin access can change admins
+too. Only organization administrators can be promoted above member in
+an organization workspace. The last owner keeps their role. When the
+person the workspace belongs to steps down, name another active owner
+and explain the transfer of costs.
+
+In private owner chat, `nyxid__workspace_role` resolves a unique active
+display name with the delegated read profile. Auto and Full access show
+a button. Ask every time shows a card. Only the signed-in person confirms
+the exact proposal once. A regular approval or a chat reply cannot send
+it. Recheck membership, workspace, revisions, names and role choices
+against the complete active roster. Use its subject and display name
+for `putMember`. Serialize membership writes per deployment and workspace
+across NyxID replicas. The receiver has no conditional member write.
+A direct change outside NyxID can race the final check, including a
+removal before a PUT that can reactivate a person.
+
 A signed-in person leaves only for themselves. The page opens a review.
 In a private owner chat, `nyxid__workspace_leave` prepares the same action
 for an entered workspace. Auto and Ask every time show one destructive
@@ -305,13 +325,19 @@ proposal cannot send a second request.
 
 The review checks active membership, workspace ownership and, for owners,
 the complete owner list. It explains the effect on personal agents, their
-runs and triggers. The last owner must make someone else an owner first.
+runs and triggers. A last owner can promote another active member or
+administrator and leave in one click. Exclude viewers, including people
+limited to viewer access. Require an explicit choice among multiple
+candidates. Confirm the promotion before removing the caller. Keep a
+successful promotion if departure fails and show the partial result.
+A fresh review can then leave without promoting anyone again.
 When the workspace belongs to the departing person,
 the review shows the sole successor or asks them to choose one of the
 other active owners. The workspace's own agents stop until the new owner
 accepts their costs by turning them on. Before sending, the server checks
-the membership revision, destination, owner and choices again. This
-works while the workspace is stopped.
+the membership revision, destination, owner and choices again. An
+organization keeps the workspace, so omit the successor on removal.
+Leaving works during a stop, but a promotion needs an active workspace.
 
 Only a confirmed removal or a complete read back showing absence can
 report a departure. An uncertain write is never automatically repeated.

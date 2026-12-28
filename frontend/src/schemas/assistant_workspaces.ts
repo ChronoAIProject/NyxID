@@ -217,6 +217,7 @@ export type Action =
   | { kind: "add_computer"; proposal: string }
   | { kind: "add_computer"; heca_key: string; proposal?: string }
   | { kind: "confirm_answer"; conversation: string; code: string }
+  | { kind: "change_role"; proposal?: string; member: string; role: "owner" | "admin" | "member" | "viewer"; review: string; new_owner?: string }
   | { kind: "start_limit"; proposal: string }
   | { kind: "leave"; proposal?: string; review: string; new_owner?: string }
   | { kind: "new_workspace"; starts?: number; name: string; key_prefix: string; organization?: string; access?: Access }

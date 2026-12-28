@@ -923,6 +923,13 @@ Show the recipient, workspace and any reviewer and revision limit. A long
 request opens in full before Allow becomes available. Preserve line
 breaks and spacing. Older cards without a preview retain their summary.
 
+Under **People with access**, show the stored role and only the changes
+offered by the [role review](14-guild.md#leaving-and-switching-agents).
+Explain the proposed role before confirmation. The page and private chat
+both let the last owner choose **Hand over and leave**. Show a single
+successor by name and leave multiple choices unselected. If only the
+promotion succeeds, say so and require a fresh review before another try.
+
 Workspace settings let an administrator or owner edit starts for the
 existing rolling window. Use the deployment's daily start limit from the
 period meters, scaled for windows longer than one day. The default before

@@ -42,6 +42,7 @@ mod leave;
 mod map;
 pub(super) mod provision;
 pub(crate) mod recurring;
+pub(super) mod roles;
 mod search;
 pub(super) mod starts;
 mod switches;
@@ -150,6 +151,7 @@ enum View {
     Recurring,
     GithubIssues,
     GithubConnections,
+    Roles,
     StartLimit,
     WorkspaceAction,
     Leave,
@@ -256,6 +258,7 @@ enum Action {
     Restore {
         revision: Revision,
     },
+    ChangeRole(roles::ChangeRole),
     StartLimit {
         proposal: String,
     },
@@ -896,7 +899,10 @@ pub(super) fn call(
         (Method::Post, Repeat::Key) => config.http.post(url),
         (Method::Post, Repeat::Natural) if name == "findWorkspaces" => config.http.post(url),
         (Method::Put, Repeat::Natural)
-            if matches!(name, "putConnection" | "putAgent" | "putAgentKey") =>
+            if matches!(
+                name,
+                "putMember" | "putConnection" | "putAgent" | "putAgentKey"
+            ) =>
         {
             config.http.put(url)
         }
@@ -1243,7 +1249,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     if query.proposal.is_some()
         && !matches!(
             query.view,
-            View::Leave | View::Recurring | View::StartLimit | View::WorkspaceAction
+            View::Leave | View::Recurring | View::StartLimit | View::WorkspaceAction | View::Roles
         )
     {
         return Err(Error::Invalid);
@@ -1355,6 +1361,12 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             ))
             .await;
         }
+        View::Roles => {
+            if item.is_some() || cursor.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(roles::review(state, person, workspace, proposal, None)).await;
+        }
         View::Leave => {
             if item.is_some() || cursor.is_some() {
                 return Err(Error::Invalid);
@@ -1456,6 +1468,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         | View::GithubConnections
         | View::StartLimit
         | View::WorkspaceAction
+        | View::Roles
         | View::Leave => Err(Error::Invalid),
         View::Identity => {
             let me: Me = parse(&bytes)?;
@@ -1697,6 +1710,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     if !matches!(
         action,
         Action::Leave { .. }
+            | Action::ChangeRole(_)
             | Action::AddComputer { .. }
             | Action::StartLimit { .. }
             | Action::ReviewProposal { .. }
@@ -1810,6 +1824,9 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 key,
             ))
             .await;
+        }
+        Action::ChangeRole(change) => {
+            return Box::pin(roles::review(state, person, workspace, None, Some(change))).await;
         }
         Action::StartLimit { proposal } => {
             if ws.is_some() {

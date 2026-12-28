@@ -427,6 +427,14 @@ impl WorkspaceFacts<'_> {
         }
         Err(Error::Unavailable)
     }
+
+    pub(super) async fn roster(
+        &self,
+        q: &guild_client::contract::common::PageQuery,
+    ) -> Result<Page<super::roles::Entry>> {
+        self.page("listMembers", q).await
+    }
+
     pub(crate) async fn labels(&self) -> Result<Vec<(MemberId, String)>> {
         let mut cursor = None;
         let mut labels = vec![];

@@ -557,6 +557,12 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             json!(["workspace_id", "operation"]),
         );
     }
+    if name == "workspace_role" {
+        return object(
+            json!({"workspace_id":string(30),"person":string(100),"role":{"type":"string","enum":["owner","admin","member","viewer"]}}),
+            json!(["workspace_id", "person", "role"]),
+        );
+    }
     if name == "workspace_settings" {
         return object(
             json!({"workspace_id":string(30),"starts":{"type":"integer","minimum":1,"maximum":100000}}),
