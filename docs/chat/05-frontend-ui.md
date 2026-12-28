@@ -1197,9 +1197,21 @@ The workspace opens in **List**. **Map** opens Team (`map=team`).
 selected `item`. The [Map reads](14-guild.md#map-reads) refresh through the
 board stream. The Map is read-only. Item links open the usual details.
 
-Team shows the appointed coordinator above departments, then leads and
-agents. A shared agent appears in each department with the other departments
-identified. Historical person leads have a neutral label. People with access
+Team places the appointed coordinator above one column per top-level
+department. Columns wrap on narrow screens. The graph, phone tree and
+department list nest a department under the first other department where
+its lead is a member. Sharing a lead alone does not imply a parent.
+Departments in a cycle and those without a visible lead stay at the top.
+Show a nested lead in the department they lead and identify additional
+memberships outside the parent. Other shared agents appear in each department.
+Shorten a nested heading by removing its parent's full name when a nonempty
+suffix remains. Preserve the full name for hover and assistive technology.
+Folding a department hides its entire branch. Counts cover distinct agents
+shown in the branch, including folded descendants.
+
+Show the first sentence of the agent description below its name, omitting
+a leading name and comma. A clipped role is readable on hover and focus.
+Historical person leads have a neutral label. People with access
 stay in settings. **Chat** opens the signed-in owner's NyxBot or specialist
 in the [workspace panel](#workspaces). Other agents show when chat is unavailable here.
 An open ask addressed to the signed-in person says **Waiting for you**.

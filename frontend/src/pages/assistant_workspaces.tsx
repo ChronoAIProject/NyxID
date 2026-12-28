@@ -392,7 +392,7 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
   const { map, tree, activity } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
-  const work = useWorkspacePages({ ...board, view: "work" }, schema.workItem);
+  const work = useWorkspacePages({ ...board, view: "work", cacheScope: map === "team" ? "team" : undefined }, schema.workItem);
   if (!info.isSuccess || (!work.isSuccess && !((map || activity) && work.isFetchNextPageError))) return <>
     <Back>{translateUi("Workspaces")}</Back><Feedback query={info} /><Feedback query={work} />
   </>;

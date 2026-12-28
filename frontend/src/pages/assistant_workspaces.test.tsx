@@ -3201,6 +3201,140 @@ it("shows the service offline mark only and reads the team once on opening", asy
   expect(seen.filter(u => u.includes("view=team"))).toHaveLength(1);
 });
 
+const product = { id: department.id, name: "North", leader: chief.id, person: false };
+const engineering = { id: second.id, name: "North Engineering", leader: pixel.id, person: false };
+const testing = { id: archived.id, name: "North Engineering QA", leader: agent.id, person: false };
+const builder = { ...mapLead, name: "Felix", department_ids: [product.id, engineering.id] };
+const tester = { ...mapAgent, name: "Iris", department_ids: [engineering.id, testing.id] };
+
+it("nests three levels across pages, folds the branch and labels names and roles", async () => {
+  location.map = "team";
+  location.tree = true;
+  const first = { ...chief, department_ids: [product.id], department_count: 1 };
+  const long = "checks every part of a release and verifies all the changes with the team";
+  mapResponses((view, params) => {
+    const more = params.has("cursor");
+    if (view === "team") return { ...mapTeam, coordinator: null,
+      departments: more ? [] : [product, testing, engineering], agents: more ? [builder, tester] : [first],
+      next_cursor: more ? null : "team2" };
+    if (view === "agents") return more ? { items: [
+      { ...builder, description: "Felix, builder at North. Writes tests." },
+      { ...tester, description: long + "。下一句。" },
+    ] } : { items: [first], next_cursor: "agents2" };
+    if (["members", "waits", "work"].includes(view)) return { items: [], as_of: position, next_cursor: more ? null : view };
+  });
+  show();
+  const role = await screen.findByText("builder at North");
+  expect(role.closest("article")).toHaveTextContent("Felix");
+  expect(screen.getAllByText("Felix")).toHaveLength(1);
+  expect(screen.getAllByText("Iris")).toHaveLength(1);
+  expect(screen.queryByText(/Also in|Writes tests|下一句|map is incomplete|Load more/)).toBeNull();
+  expect(screen.getByTitle(engineering.name)).toHaveTextContent("Engineering");
+  expect(screen.getByTitle(testing.name)).toHaveTextContent("QA");
+  expect(screen.getByText(long)).toHaveAttribute("tabindex", "0");
+  expect(seen.filter(u => u.includes("cursor="))).toHaveLength(5);
+  const toggle = screen.getByRole("button", { name: /North Engineering(?! QA)/ });
+  await userEvent.click(toggle);
+  expect(screen.queryByText("Iris")).toBeNull();
+  expect(screen.queryByTitle(testing.name)).toBeNull();
+  await userEvent.click(toggle);
+  await userEvent.click(screen.getByRole("button", { name: /^North\s*\d/ }));
+  expect(screen.queryByText("Felix")).toBeNull();
+  expect(screen.queryByTitle(engineering.name)).toBeNull();
+});
+
+it("chooses the first parent and keeps only the extra membership on the lead", async () => {
+  location.map = "team";
+  location.tree = true;
+  const other = { ...testing, name: "Other", leader: null };
+  mapResponses(v => v === "team" ? { ...mapTeam, coordinator: null, departments: [product, other, engineering],
+    agents: [chief, { ...builder, department_count: 3, department_ids: [other.id, product.id, engineering.id] }] } : undefined);
+  show();
+  expect(await screen.findByText("Also in Other")).toBeVisible();
+  expect(screen.queryByText("Also in North")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: /Other/ }));
+  expect(screen.getAllByText("Felix")).toHaveLength(1);
+  await userEvent.click(screen.getByRole("button", { name: /^North\s*\d/ }));
+  expect(screen.queryByText("Felix")).toBeNull();
+});
+
+it("keeps every cyclic department and a missing lead at the top level", async () => {
+  location.map = "team";
+  location.tree = true;
+  mapResponses(v => v === "team" ? { ...mapTeam, coordinator: null, departments: [product, engineering, testing],
+    agents: [builder, { ...chief, department_ids: builder.department_ids, department_count: 2 }] } : undefined);
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: /^North\s*\d/ }));
+  expect(screen.getByText(engineering.name)).toBeVisible();
+  expect(screen.getByText(testing.name)).toBeVisible();
+  expect(screen.getByText(/map is incomplete/)).toBeVisible();
+});
+
+it("nests the department list without changing the editable roster", async () => {
+  role = "owner";
+  departments = [{ ...department, name: product.name }, { ...second, name: engineering.name, leader: editor, members: [editor] }];
+  show();
+  const parent = (await screen.findByTitle(product.name)).closest("details")!;
+  await userEvent.click(within(parent).getByText(product.name));
+  expect(within(parent).getByTitle(engineering.name)).toHaveTextContent("Engineering");
+  expect(within(parent).getAllByRole("list")[0]).not.toHaveTextContent("Editor");
+  await userEvent.click(within(parent).getAllByRole("button", { name: "Edit" })[0]!);
+  expect(within(screen.getByRole("dialog")).getByRole("checkbox", { name: /Editor/ })).toBeChecked();
+});
+
+it("reads only three of 40 work pages on the team map and on each live refresh", async () => {
+  location.map = "team";
+  const cursors: number[] = [];
+  mapResponses((view, params) => {
+    if (view === "team") return { ...mapTeam, coordinator: chief.id, agents: [chief], departments: [] };
+    if (view !== "work") return;
+    const page = Number(params.get("cursor"));
+    cursors.push(page);
+    return { as_of: position, next_cursor: page < 39 ? String(page + 1) : null,
+      items: Array.from({ length: 30 }, (_, i) => ({
+        ...entry, id: "wrk_" + String(page * 30 + i).padStart(26, "0"), status: "completed",
+      })) };
+  });
+  show();
+  expect(await screen.findByText("Atlas", {}, { timeout: 5000 })).toBeVisible();
+  expect(cursors).toEqual([0, 1, 2]);
+  expect(screen.queryByText(/map is incomplete|Load more/)).toBeNull();
+  act(() => event("changed", next));
+  await waitFor(() => expect(cursors).toHaveLength(6));
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  expect(cursors).toEqual([0, 1, 2, 0, 1, 2]);
+  expect(screen.queryByText(/map is incomplete|Load more/)).toBeNull();
+});
+
+it("caps waits at three pages and marks outstanding open questions as incomplete", async () => {
+  location.map = "team";
+  mapResponses((view, params) => {
+    if (view === "team") return mapTeam;
+    if (view === "waits") return { items: [], next_cursor: String(Number(params.get("cursor")) + 1) };
+  });
+  show();
+  expect(await screen.findByText("Atlas")).toBeVisible();
+  expect(seen.filter(u => u.includes("view=waits"))).toHaveLength(3);
+  expect(screen.getByText(/map is incomplete/)).toBeVisible();
+});
+
+it("stops at 200 agents even when the last page crosses the limit", async () => {
+  location.map = "team";
+  const rows = Array.from({ length: 211 }, (_, i) => ({ ...chief, id: "agt_" + String(i).padStart(26, "0"), name: "Worker " + i }));
+  mapResponses((view, params) => {
+    const start = Number(params.get("cursor"));
+    const page = { next_cursor: String(start + 30), items: rows.slice(start, start + 30) };
+    if (view === "team") return { ...mapTeam, coordinator: null, departments: [], agents: page.items, next_cursor: page.next_cursor };
+    if (view === "agents") return page;
+  });
+  show();
+  expect(await screen.findByText("Worker 199", {}, { timeout: 5000 })).toBeVisible();
+  expect(screen.queryByText("Worker 200")).toBeNull();
+  expect(screen.getByText(/map is incomplete/)).toBeVisible();
+  expect(seen.filter(u => u.includes("view=team"))).toHaveLength(7);
+  expect(screen.queryByText("Load more")).toBeNull();
+});
+
 it("marks missing team pages, keeps the cursor after a failure and handles a live update without another stream", async () => {
   location.map = "team";
   let fail = true;
@@ -3213,12 +3347,10 @@ it("marks missing team pages, keeps the cursor after a failure and handles a liv
     }
   });
   show();
-  expect(await screen.findByText(/map is incomplete/)).toBeVisible();
-  await userEvent.click(screen.getByRole("button", { name: "Load more" }));
   expect(await screen.findByRole("alert")).toBeVisible();
   expect(screen.getByText(/map is incomplete/)).toBeVisible();
   fail = false;
-  await userEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
   expect((await screen.findAllByText(mapAgent.name))[0]).toBeVisible();
   expect(screen.queryByText(/map is incomplete/)).toBeNull();
   expect(screen.queryByText("Chat")).toBeNull();
@@ -3354,9 +3486,8 @@ it("does not infer a lead from a department member and marks a repeated page cur
   show();
   expect(await screen.findByText("No leader")).toBeVisible();
   expect(screen.queryByText("Taylor")).toBeNull();
-  await userEvent.click(screen.getByRole("button", { name: "Load more" }));
-  await waitFor(() => expect(screen.queryByRole("button", { name: "Load more" })).toBeNull());
-  expect(screen.getByText(/map is incomplete/)).toBeVisible();
+  expect(await screen.findByText(/map is incomplete/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
   expect(seen.filter(u => u.includes("view=team"))).toHaveLength(2);
 });
 
@@ -3369,8 +3500,6 @@ it("retries the missing board page in place and drops the whole map on a refused
       : { items: [entry], as_of: position, next_cursor: "again" };
   });
   show();
-  expect(await screen.findByText("Atlas")).toBeVisible();
-  await userEvent.click(screen.getByRole("button", { name: "Load more" }));
   expect(await screen.findByRole("alert")).toBeVisible();
   expect(screen.getByText("Atlas")).toBeVisible();
   error = 403;

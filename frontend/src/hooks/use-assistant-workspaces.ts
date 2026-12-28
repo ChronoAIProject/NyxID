@@ -16,7 +16,7 @@ const path = "/assistant/nyxagent/workspaces";
 type View = "roles" | "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
-type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
+type Request = Session & { workspace?: string; item?: string; view: View; cacheScope?: "team"; filters?: Partial<
   Record<"q" | "ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
 > };
 
@@ -93,7 +93,9 @@ export function useWorkspaceSnapshot<T extends { next_cursor?: string | null }>(
     enabled,
     ...options,
     ...config,
-    queryKey: key(request),
+    // A refresh replays every cached page. Keep Team's bounded work history
+    // separate from pages the person opened in List or on the Work map.
+    queryKey: request.cacheScope ? [...key(request), request.cacheScope] : key(request),
     initialPageParam: undefined as string | undefined,
     queryFn: ({ signal, pageParam }) => read(request, schema, signal, pageParam),
     getNextPageParam: (last, _pages, _current, previous) =>

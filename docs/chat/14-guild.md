@@ -633,6 +633,16 @@ ones. The parts of one item keep their order of creation.
 
 The Map uses the same person token and bounded response reader. The
 `team` view calls `getTeam` once per page. Departments precede agents.
+The Team map follows continuations automatically with at most three
+concurrent next-page requests. It displays up to 200 agents and bounds
+team, agent and member reads at 200 pages each, including empty pages.
+Read at most three pages each of newest work and open waits, including
+on live refresh. A separate cache keeps List and Work history out of
+these refreshes. Older work can all be finished, so a work cursor alone
+does not mark Team incomplete. Mark failures, repeated cursors, inconsistent
+or partial snapshots, outstanding waits and truncated team or directory
+reads as incomplete. A retry resumes the failed page. The [Team hierarchy](05-frontend-ui.md#map)
+is for display only and never changes membership, routing or permissions.
 The appointed coordinator and leads are agent IDs. Active work and
 open ask counts can be absent. A `waits` page summarizes open item asks
 from `listAsks` by recipient, kind, item and any confirmed reason for passing

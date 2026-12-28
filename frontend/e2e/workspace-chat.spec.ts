@@ -30,7 +30,7 @@ async function enableWorkspace(page: Page, { approval = false, setup = false } =
     const agents = ["NyxBot", "Research"].map((name, index) => ({
       id: "agt_0000000000000000000000000" + index, name, enabled: true, connected: true, state: "active",
       runtime_id: "rtm_00000000000000000000000000", owner: { type: "member", id: member },
-      department_ids: index ? [department] : [], department_count: index, capabilities: index ? ["Release checks"] : [],
+      department_ids: index ? [department] : [], department_count: index, capabilities: [], description: index ? "Release checks" : "",
       active_runs: 0, chat: { agent: "00000000-0000-4000-8000-00000000000" + (index + 1), kind: index ? "specialist" : "nyxbot" },
     }));
     let stream: ReadableStreamDefaultController<Uint8Array>;
@@ -38,7 +38,7 @@ async function enableWorkspace(page: Page, { approval = false, setup = false } =
     const stats = window.workspaceChatTest = {
       streams: 0, live: 0, reads: 0, turns: 0,
       update() {
-        agents[1]!.capabilities = ["Review ready"];
+        agents[1]!.description = "Review ready";
         stream.enqueue(encode("capacity"));
       },
     };
