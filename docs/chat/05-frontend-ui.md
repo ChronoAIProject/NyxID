@@ -1197,7 +1197,9 @@ imply an individual balance or a reset date.
 right **To do**, **In progress**, **Waiting**, **Needs you**, **In review**
 and **Done**. An item is in one column only. It is in **Needs you** while
 someone asked this person about it, or while it needs an approval that only
-this person can give. Failed, canceled and rejected work is in **Done** with
+this person can give. For work of a department only the owner of the waiting
+agent gets `approval_agent` with the item, so only their Board shows it in
+**Needs you**. Failed, canceled and rejected work is in **Done** with
 its own mark.
 
 A card names the agent that has claimed the work, also when the work was
@@ -1213,7 +1215,8 @@ more** continues the relevant lists. When two lists contain the same item,
 the higher revision wins. A part whose parent is outside the loaded pages
 still shows as a part. Its goal filter names a visible part until the goal
 itself loads. A job running in NyxID counts as in progress even while the
-workspace waits for its result. Only its owner sees the service details.
+workspace waits for its result, so the count and pages of **In progress**
+include waiting items. Only its owner sees the service details.
 
 The stream refreshes the Board after the first 200 ms. During continuous
 changes, start at most one refresh every three seconds and include the

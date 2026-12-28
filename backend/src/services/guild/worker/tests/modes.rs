@@ -336,7 +336,9 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
         .unwrap();
         assert_eq!(list.0.len(), 1);
         mode(db, &row.agent_id, "nyxmode").await;
+        department_approval(&state, &row, true).await;
         decide().await.unwrap();
+        department_approval(&state, &row, false).await;
     }
     assert!(decide().await.is_err());
     let cards = db.collection::<AssistantAcknowledgement>(ACKS);
@@ -614,6 +616,35 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
     );
     server.abort();
     db.drop().await.unwrap();
+}
+
+/// Work for a department names no agent. Only the owner learns whose approval it needs.
+async fn department_approval(state: &AppState, row: &Run, open: bool) {
+    use guild::capacity::{Surface, annotate};
+    let mut item = work();
+    item["status"] = json!("waiting");
+    item["waiting_for"] = json!({"type":"authorization","reason":"Waiting for you"});
+    let assigned = item.clone();
+    item["assignee"] = json!({"type":"department","id":id("dep")});
+    for (page, department) in [(item, true), (assigned, false)] {
+        for viewer in [Some(row.user_id.as_str()), Some("other"), None] {
+            let mut one = page.clone();
+            let mut list = json!({"items":[page.clone()]});
+            annotate(state, &row.workspace_id, viewer, Surface::Item, &mut one)
+                .await
+                .unwrap();
+            annotate(state, &row.workspace_id, viewer, Surface::Items, &mut list)
+                .await
+                .unwrap();
+            let expected = if open && department && viewer == Some(row.user_id.as_str()) {
+                json!(row.remote_id)
+            } else {
+                Value::Null
+            };
+            assert_eq!(one["approval_agent"], expected);
+            assert_eq!(list["items"][0]["approval_agent"], expected);
+        }
+    }
 }
 
 #[tokio::test]
