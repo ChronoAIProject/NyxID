@@ -696,7 +696,7 @@
   "Live": "Live",
   "Live context: ": "Live context: ",
   "Live machine desktop": "Live machine desktop",
-  "Live update limit reached. Refreshing every 30 seconds.": "Live update limit reached. Refreshing every 30 seconds.",
+  "Live update limit reached. Retrying automatically.": "Live update limit reached. Retrying automatically.",
   "Load more": "Load more",
   "Load more agents": "Load more agents",
   "Load more agents to check who pays before starting.": "Load more agents to check who pays before starting.",

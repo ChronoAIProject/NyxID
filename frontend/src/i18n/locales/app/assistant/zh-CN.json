@@ -696,7 +696,7 @@
   "Live": "实时",
   "Live context: ": "实时上下文： ",
   "Live machine desktop": "机器实时桌面",
-  "Live update limit reached. Refreshing every 30 seconds.": "实时更新连接数已达上限。每 30 秒刷新一次。",
+  "Live update limit reached. Retrying automatically.": "实时更新连接数已达上限。将自动重试。",
   "Load more": "加载更多",
   "Load more agents": "加载更多智能体",
   "Load more agents to check who pays before starting.": "加载更多智能体，在开始前确认由谁付费。",

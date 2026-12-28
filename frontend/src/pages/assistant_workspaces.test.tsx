@@ -828,33 +828,74 @@ it("separates unfinished work by account and exact request and expires old keys"
   }
 });
 
-it("explains the live stream limit and refreshes on a timer until a slot opens", async () => {
+it("renews a positioned board without rereading it and still handles changes and missing positions", async () => {
+  vi.useFakeTimers();
+  try {
+    const view = show();
+    const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    await tick();
+    const initial = [...seen];
+    for (let i = 0; i < 13; i++) {
+      event("live");
+      await tick();
+    }
+    expect(seen).toEqual(initial);
+    event("changed", next);
+    await tick();
+    expect(seen.filter(url => url.includes("view=work&"))).toHaveLength(2);
+    event("gap");
+    event("live");
+    await tick();
+    expect(seen.filter(url => url.includes("view=work&"))).toHaveLength(3);
+    expect(seen.filter(url => url.includes("view=mine"))).toHaveLength(2);
+    view.unmount();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("backs off after stream limits, pauses hidden retries and refreshes only on recovery", async () => {
   const request = globalThis.__nyxidAssistantHttpMock!;
   let attempts = 0;
   globalThis.__nyxidAssistantHttpMock = args => {
-    if (args.endpoint.includes("/events?") && ++attempts <= 2) {
+    if (args.endpoint.includes("/events?") && ++attempts <= 3) {
       return Response.json({ error: "stream_limit" }, { status: 429 });
     }
     return request(args);
   };
   vi.useFakeTimers();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
   try {
     const view = show();
     const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
     await tick(500);
     expect(screen.getByText(/Live update limit reached/)).toBeVisible();
-    expect(screen.queryByText("Reconnecting")).toBeNull();
     await tick(30_000);
+    expect(attempts).toBe(1);
+    await tick(4_000);
     expect(attempts).toBe(2);
+    await tick(65_000);
+    expect(attempts).toBe(2);
+    await tick(3_000);
+    expect(attempts).toBe(3);
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await tick(600_000);
+    expect(attempts).toBe(3);
+    expect(seen.filter(url => url.includes("view=work&"))).toHaveLength(1);
+    expect(seen.filter(url => url.includes("view=mine"))).toHaveLength(1);
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await tick(500);
+    expect(screen.getByText("Live")).toBeVisible();
+    expect(attempts).toBe(4);
     expect(seen.filter(url => url.includes("view=work&"))).toHaveLength(2);
     expect(seen.filter(url => url.includes("view=mine"))).toHaveLength(2);
-    await tick(30_000);
-    expect(screen.getByText("Live")).toBeVisible();
-    await tick(60_000);
-    expect(attempts).toBe(3);
-    expect(seen.filter(url => url.includes("view=work&"))).toHaveLength(3);
     view.unmount();
   } finally {
+    hidden.mockRestore();
+    random.mockRestore();
     vi.useRealTimers();
   }
 });

@@ -938,7 +938,10 @@ A gap requests both immediately. Each connection has 15 seconds to receive
 its first live notice. A silent stream closes and shows Reconnecting while
 the browser retries from the last position. A live stream can stay idle.
 At the [live update limit](14-guild.md#assistant-workspaces) the page
-explains the 30-second refresh interval until it reconnects.
+explains automatic retries. Increase the delay with jitter while refused.
+Pause those retries in a hidden tab, retry immediately on return and load
+the board and directory once the stream is back. An upstream renewal with
+a cursor retains the local capacity stream and needs no reload.
 Changes follow the [request key rules](14-guild.md#planning-and-invitations)
 and refresh the board on success or a stale revision.
 

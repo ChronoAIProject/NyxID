@@ -123,12 +123,14 @@ Reads start with the board snapshot position. The browser reconnects after
 undecodable frame or expired cursor triggers a fresh read.
 Each chunk advances to its last position in one notice, preserving any gap.
 The page receives no upstream event bodies. At the per-person or replica
-limit the stream returns 429 `stream_limit`. The page explains the limit
-and refreshes the board and directory every 30 seconds while retrying the
-stream. A live page does no periodic list reads.
+limit the stream returns 429 `stream_limit`. The page explains the limit and
+backs off with jitter. Suspend retries in hidden tabs and reconnect when visible.
+Refresh the board and directory when the stream recovers. A live page does no
+periodic list reads.
 A local capacity change sends a workspace-scoped `capacity` hint without
 a position. Refresh the board without moving the cursor or rereading the
-directory. Refresh again on reconnection to recover missed local hints.
+directory. Refresh again after a browser disconnect to recover missed local
+hints. An upstream renewal with a known position needs no reload.
 
 ### Messages to a working agent
 

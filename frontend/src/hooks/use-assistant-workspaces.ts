@@ -338,7 +338,9 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
     let retry: number | undefined;
     let refresh: number | undefined;
     let after = start;
-    let connected = false;
+    let missedCapacity = false;
+    let limited = false;
+    let limitDelay = 0;
     let delay = 1000;
     // A work event can also signal a membership change. Coalesce those
     // directory checks separately, since each uses a service credential.
@@ -367,7 +369,16 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
         });
       }, 200);
     };
+    function visibilityChanged() {
+      if (!limited || signal.aborted) return;
+      window.clearTimeout(retry);
+      if (!document.hidden) void connect();
+    }
+    document.addEventListener("visibilitychange", visibilityChanged);
     async function connect() {
+      if (signal.aborted || (limited && document.hidden)) return;
+      limited = false;
+      let live = false;
       const params = new URLSearchParams({ workspace });
       if (after) params.set("after", after);
       // Limit only the handshake. An established workspace may be quiet indefinitely.
@@ -396,9 +407,13 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
                 window.clearTimeout(deadline);
                 setState("live");
                 delay = 1000;
-                if (connected || !after) refreshBoard();
-                connected = true;
-                if (!after) refreshDirectory(true);
+                // In-place renewals keep both the cursor and the capacity
+                // subscription. A browser disconnect loses local hints.
+                if (!after || missedCapacity || limitDelay > 0) refreshBoard();
+                if (!after || limitDelay > 0) refreshDirectory(true);
+                missedCapacity = false;
+                limitDelay = 0;
+                live = true;
               } else if (frame.event === "capacity") {
                 // Local waits have no position in the workspace history.
                 refreshBoard();
@@ -421,11 +436,10 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
         }
         if (error instanceof ApiError && error.status === 429 && error.errorResponse.error === "stream_limit") {
           setState("limited");
-          retry = window.setTimeout(() => {
-            refreshBoard();
-            refreshDirectory(true);
-            void connect();
-          }, 30_000);
+          limited = true;
+          limitDelay = Math.min(300_000, limitDelay ? limitDelay * 2 : 30_000);
+          const wait = Math.max((error.retryAfter ?? 0) * 1000, limitDelay * (1 + Math.random() / 4));
+          if (!document.hidden) retry = window.setTimeout(() => void connect(), wait);
           return;
         }
         if (error instanceof ApiError && error.retryAfter) delay = Math.max(delay, error.retryAfter * 1000);
@@ -433,6 +447,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
         window.clearTimeout(deadline);
       }
       if (!signal.aborted) {
+        missedCapacity ||= live;
         setState("reconnecting");
         retry = window.setTimeout(() => void connect(), delay);
         delay = Math.min(30000, delay * 2);
@@ -440,6 +455,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
     }
     void connect();
     return () => {
+      document.removeEventListener("visibilitychange", visibilityChanged);
       controller.abort();
       window.clearTimeout(retry);
       window.clearTimeout(refresh);

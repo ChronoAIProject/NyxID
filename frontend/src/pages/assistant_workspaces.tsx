@@ -424,7 +424,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
       {item ? <Back workspace={board.workspace}>{name}</Back> : <Back>{translateUi("Workspaces")}</Back>}
       <span role="status" className={`flex items-center gap-2 ${secondary}`}>
         <span className={`size-1.5 rounded-full ${live === "live" ? "bg-success" : "bg-warning"}`} />
-        {live === "limited" ? translateUi("Live update limit reached. Refreshing every 30 seconds.") :
+        {live === "limited" ? translateUi("Live update limit reached. Retrying automatically.") :
           live === "live" ? translateUi("Live") : live === "connecting" ? translateUi("Connecting…") : translateUi("Reconnecting")}
       </span>
     </div>
