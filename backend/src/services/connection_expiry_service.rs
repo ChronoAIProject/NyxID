@@ -326,7 +326,7 @@ fn connection_webhook_data(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::services::credential_record_service::fixtures;
     use std::sync::Arc;
 
@@ -527,16 +527,16 @@ mod tests {
         }
     }
 
-    async fn insert_legacy_refresh_fixture(
+    pub(crate) async fn insert_legacy_refresh_fixture(
         db: &Database,
         token_url: &str,
+        user_id: String,
     ) -> (
         crate::crypto::aes::EncryptionKeys,
         UserApiKey,
         UserProviderToken,
     ) {
         let encryption_keys = test_encryption_keys();
-        let user_id = Uuid::new_v4().to_string();
         let provider_id = Uuid::new_v4().to_string();
         let client_id_encrypted =
             fixtures::provider(&provider_id, "client_id_encrypted", b"test-client-id").await;
@@ -779,7 +779,8 @@ mod tests {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let token_url = format!("http://{address}/token");
-        let (encryption_keys, key, token) = insert_legacy_refresh_fixture(&db, &token_url).await;
+        let (encryption_keys, key, token) =
+            insert_legacy_refresh_fixture(&db, &token_url, Uuid::new_v4().to_string()).await;
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let notifier =
@@ -831,7 +832,8 @@ mod tests {
             axum::http::StatusCode::BAD_REQUEST,
         )
         .await;
-        let (encryption_keys, key, token) = insert_legacy_refresh_fixture(&db, &token_url).await;
+        let (encryption_keys, key, token) =
+            insert_legacy_refresh_fixture(&db, &token_url, Uuid::new_v4().to_string()).await;
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let notifier =

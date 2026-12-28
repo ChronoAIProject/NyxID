@@ -262,8 +262,18 @@ mod gateway_replay;
 async fn llm_echo_as(
     f: &Fixture,
     gateway: bool,
-    mut auth: crate::mw::auth::AuthUser,
+    auth: crate::mw::auth::AuthUser,
 ) -> serde_json::Value {
+    let response = llm_request_as(f, gateway, auth).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+}
+
+async fn llm_request_as(
+    f: &Fixture,
+    gateway: bool,
+    mut auth: crate::mw::auth::AuthUser,
+) -> crate::errors::AppResult<axum::response::Response> {
     let mut request = Request::builder()
         .method("POST")
         .uri("/api/v1/llm/openai/v1/chat/completions")
@@ -280,7 +290,7 @@ async fn llm_echo_as(
             BillingIngress::LlmProvider
         }));
     auth.scope = "proxy:*".into();
-    let response = if gateway {
+    if gateway {
         Box::pin(crate::handlers::llm_gateway::gateway_request(
             State(f.state.clone()),
             auth,
@@ -297,9 +307,51 @@ async fn llm_echo_as(
         ))
         .await
     }
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn required_provider_connection_names_the_missing_dependency_on_both_llm_routes() {
+    let f = fixture().await;
+    let db = &f.state.db;
+    // Select the legacy model route with its own token. Its additional
+    // required provider has a different display name and no connection.
+    db.collection::<UserService>(USER_SERVICES)
+        .delete_one(doc! {"_id": &f.connection.id})
+        .await
+        .unwrap();
+    insert_provider_token(
+        db,
+        &f.owner,
+        f.catalog.provider_config_id.as_deref().unwrap(),
+    )
+    .await;
+    db.collection::<ServiceProviderRequirement>(REQUIREMENTS)
+        .update_one(
+            doc! {"service_id": &f.catalog.id},
+            doc! {"$set":{"required":true}},
+        )
+        .await
+        .unwrap();
+    db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
+        .update_one(
+            doc! {"_id": &f.provider_id},
+            doc! {"$set":{"name":"  GitHub  "}},
+        )
+        .await
+        .unwrap();
+    for gateway in [false, true] {
+        let err = llm_request_as(&f, gateway, test_auth_user(&f.owner))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.error_key(), "bad_request");
+        assert_eq!(err.error_code(), 1000);
+        assert_eq!(
+            err.public_message(),
+            "Provider 'GitHub' is not connected. Connect it before trying again."
+        );
+    }
+    assert_eq!(f.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

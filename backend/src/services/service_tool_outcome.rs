@@ -376,6 +376,27 @@ pub fn classify_app_error(error: &AppError) -> (ServiceToolStage, &'static str) 
             (ServiceToolStage::TurnStopped, "authority_changed")
         }
 
+        AppError::ProviderConnection { reason, .. } => {
+            use crate::errors::ProviderConnectionFailure::*;
+            match reason {
+                Missing => (
+                    ServiceToolStage::ConnectionUnavailable,
+                    "provider_connection_required",
+                ),
+                Ended => (
+                    ServiceToolStage::ConnectionUnavailable,
+                    "provider_connection_ended",
+                ),
+                Temporary => (
+                    ServiceToolStage::TransportUnreachable,
+                    "provider_temporarily_unavailable",
+                ),
+                Unknown => (
+                    ServiceToolStage::TransportUnreachable,
+                    "provider_connection_check_failed",
+                ),
+            }
+        }
         AppError::CredentialUnavailable(_) => (
             ServiceToolStage::ConnectionUnavailable,
             "credential_unavailable",

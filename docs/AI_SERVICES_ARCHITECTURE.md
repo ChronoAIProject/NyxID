@@ -629,6 +629,31 @@ Refresh, reauthorization and provider API key replacement preserve each key's
 original `source` and `source_id`, including missing IDs. They skip revoked,
 failed, node-managed and independent multi-connection keys.
 
+For a required delegated provider, REST proxy, MCP and both LLM gateway routes
+preserve the [reason a connection check failed](chat/08-nyxagent-engine.md#service-tool-outcomes).
+The public message names the required provider using `ProviderConfig.name`
+with control characters removed, whitespace trimmed and at most 80 Unicode
+characters. A missing or blank name leaves the message generic. A managed APEX
+credential that requires a new sign-in counts as an ended connection.
+
+Required OAuth refresh classifies a refusal by status and the closed OAuth
+error codes. It never interprets provider prose.
+
+- HTTP 408, 429 and server errors are temporary even if the body says
+  `invalid_grant`. Transport failures and the OAuth codes
+  `temporarily_unavailable` and `server_error` are temporary too.
+- On other 4xx responses, `invalid_grant` ends the connection. HTTP 400, 401
+  and 403 also end it when the body is a JSON object without an OAuth error
+  code. A terminal transition marks the grant and its eligible linked keys
+  `refresh_failed` and triggers the existing expiry notification once.
+- Client and request errors, unfamiliar codes, HTML, empty bodies, malformed
+  JSON and non-object JSON leave the reason unknown on other client refusals.
+  Temporary and unknown failures keep the grant available for retry. A
+  temporary failure during proactive refresh can still use a live access
+  token. An expired token cannot substitute for a failed refresh.
+
+Optional providers and node injection keep their existing fallback behavior.
+
 An explicit provider-token copy reuses only the destination owner's
 `user_created` key under the live source and owner fences. The unique
 `(source, source_id)` index covers all owners and statuses for string IDs.
