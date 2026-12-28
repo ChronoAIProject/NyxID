@@ -214,6 +214,13 @@ for the complete limits, failure behavior and deployment contract.
 
 ### Workspaces
 
+Private chat answers are off by default. Set `GUILD_ANSWER_CLIENT_ID` to
+a distinct reserved `nyxid-workspaces-` client only after all replicas
+support confirmed answers and Guild has the confirmation check. Add that
+client to Guild’s NyxID clients and confirming clients. Keep it out of the
+people clients. Both sides use the existing confidential introspector.
+Removing the setting stops issuing and accepting these tokens.
+
 The [Workspaces page](chat/14-guild.md#assistant-workspaces) uses the HTTPS
 base URL in `GUILD_CONFIG_PATH`. Set `GUILD_WORKSPACES_CLIENT_ID` to a dedicated
 identifier in the reserved `nyxid-workspaces-` namespace (1–64 ASCII letters,

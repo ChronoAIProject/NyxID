@@ -77,6 +77,7 @@ fn bearer(state: &AppState, chat: &ChatAuthority, purpose: &str) -> Result<heade
         name: None,
         sid: None,
         delegated: Some(true),
+        authorization_details: None,
         client_id: config.client_id.clone(),
         iat,
         exp: iat + TTL,
@@ -190,6 +191,7 @@ fn allowed(operation: &str) -> bool {
         "getMe"
             | "getWorkspace"
             | "getPeriodUse"
+            | "getAsk"
             | "listMembers"
             | "listAgents"
             | "getTeam"
@@ -233,7 +235,7 @@ impl<'a> Facts<'a> {
             return Err(Error::Refused);
         }
         let mut request = call(state, op, ws, resource)?;
-        if !matches!(op, "getMe" | "getWorkspace" | "getWorkItem") {
+        if !matches!(op, "getMe" | "getWorkspace" | "getWorkItem" | "getAsk") {
             request.request = request.request.query(query);
         }
         parse(&request.send_with(token.clone()).await?)
@@ -342,6 +344,17 @@ impl WorkspaceFacts<'_> {
         )
         .await
     }
+    pub(crate) async fn ask(&self, id: &AskId) -> Result<Ask> {
+        Facts::get(
+            self.state,
+            self.token,
+            "getAsk",
+            Some(&self.info.id),
+            Some(Resource::Ask(id)),
+            &(),
+        )
+        .await
+    }
     pub(crate) async fn team(&self) -> Result<Team> {
         self.page("getTeam", &[("limit", 200)]).await
     }
@@ -399,6 +412,7 @@ mod tests {
             name: None,
             sid: None,
             delegated: Some(true),
+            authorization_details: None,
             iat: now,
             exp: now + TTL,
             jti: Uuid::new_v4(),

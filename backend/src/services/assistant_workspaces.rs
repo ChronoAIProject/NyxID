@@ -42,21 +42,37 @@ pub struct Config {
     base: String,
     client_id: String,
     introspector: String,
+    answer_client: Option<String>,
     http: reqwest::Client,
 }
 
 impl Config {
     pub fn from_env(worker: Option<&super::guild::Config>) -> Option<Self> {
-        Self::new(
+        let mut config = Self::new(
             worker?.url.as_str(),
             std::env::var("GUILD_WORKSPACES_CLIENT_ID").ok()?,
             std::env::var("GUILD_INTROSPECTION_CLIENT_ID").ok()?,
-        )
+        )?;
+        config.answer_client = std::env::var("GUILD_ANSWER_CLIENT_ID").ok().filter(|id| {
+            id != &config.client_id
+                && id.strip_prefix(PREFIX).is_some_and(|s| {
+                    (1..=64).contains(&s.len())
+                        && s.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                })
+        });
+        Some(config)
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(base: &str) -> Self {
         Self::new(base, "nyxid-workspaces-web".into(), "receiver".into()).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_answers(mut self) -> Self {
+        self.answer_client = Some("nyxid-workspaces-answers".into());
+        self
     }
 
     fn new(base: &str, client_id: String, introspector: String) -> Option<Self> {
@@ -74,6 +90,7 @@ impl Config {
             base: base.trim_end_matches('/').to_owned(),
             client_id,
             introspector,
+            answer_client: None,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
@@ -104,6 +121,8 @@ pub(crate) struct Claims {
     jti: Uuid,
     pub token_type: String,
     purpose: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) authorization_details: Option<[setup::answer::Details; 1]>,
 }
 
 #[derive(Clone, Copy)]
@@ -217,6 +236,7 @@ impl Person {
             jti: Uuid::new_v4(),
             token_type: "access".into(),
             purpose: PURPOSE.into(),
+            authorization_details: None,
         };
         sign(state, &claims)
     }
@@ -347,12 +367,29 @@ pub(crate) async fn introspect(
     };
     let now = Utc::now().timestamp();
     if data.header.typ.as_deref() != Some(TOKEN_TYPE)
-        || c.client_id != config.client_id
         || c.token_type != "access"
         || c.iat > now
         || c.exp <= now
         || c.exp.saturating_sub(c.iat) > LIFETIME
     {
+        return Ok(None);
+    }
+    if c.purpose == setup::answer::PURPOSE {
+        if config.answer_client.as_ref() != Some(&c.client_id)
+            || c.delegated != Some(true)
+            || c.sid.is_some()
+            || c.name.is_some()
+            || c.exp.saturating_sub(c.iat) > 60
+            || !Box::pin(setup::answer::confirmed(state, &c)).await?
+        {
+            return Ok(None);
+        }
+        if state.shutdown.is_draining() {
+            return Err(AppError::OAuthAuthorityUnavailable);
+        }
+        return Ok((c.exp > Utc::now().timestamp()).then_some(c));
+    }
+    if c.client_id != config.client_id || c.authorization_details.is_some() {
         return Ok(None);
     }
     // A delegated read has no human session. Never accept either profile

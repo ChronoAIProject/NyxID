@@ -1,6 +1,34 @@
 //! The signed push supplies references, never an address or authority.
 //! One leased link owns creation, steering and idle admission across replicas.
 mod access;
+
+pub(crate) async fn answer_chat(
+    db: &Database,
+    thread: &AssistantConversation,
+    channel: Option<&Destination>,
+) -> AppResult<bool> {
+    let Some(agent) = thread.agent_id.as_deref() else {
+        return Ok(false);
+    };
+    if !access::private(thread, false)
+        || chat::is_phone_call_conversation(thread)
+        || !registration::agent(db, &thread.user_id, agent)
+            .await?
+            .is_some_and(|a| a.kind == crate::models::assistant_agent::AgentKind::Nyxbot)
+    {
+        return Ok(false);
+    }
+    // The home thread follows the last writer. Only the actual incoming
+    // route and the saved binding identify the original private chat.
+    let Some(d) = channel else {
+        return Ok(true);
+    };
+    match access::destination(db, &thread.user_id, &d.origin).await {
+        Ok(now) => Ok(now.binding_hash == d.binding_hash),
+        Err(AppError::AssistantTurnRequired) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 pub(super) mod answers;
 mod children;
 mod contacts;
@@ -54,6 +82,7 @@ pub(crate) use access::report_only;
 pub(crate) use children::Batch;
 pub(super) use children::{actionable, consume, resume};
 pub(crate) use delivery::{Admission, admit, before_publish, check_turn, settled, steering};
+pub(crate) use render::answer_url;
 pub(super) use render::directed;
 pub(super) use store::{acquire, ensure_indexes, signal};
 

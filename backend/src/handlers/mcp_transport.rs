@@ -2895,6 +2895,25 @@ pub(crate) async fn chat_tool_service(
     service
 }
 
+pub(crate) async fn personal_catalog(
+    state: &AppState,
+    chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
+) -> mcp_service::McpToolService {
+    use crate::services::{assistant_team_tools, assistant_workspaces::setup};
+    let mut service = chat_tool_service(&state.db, chat, setup::runner_client(state).is_ok()).await;
+    if setup::answer::enabled(state)
+        && service
+            .endpoints
+            .iter()
+            .any(|e| e.name == "workspace_recurring")
+    {
+        service
+            .endpoints
+            .extend(assistant_team_tools::endpoints_for(&["workspace_answer"]));
+    }
+    service
+}
+
 async fn handle_tools_list(
     state: &AppState,
     auth: &McpAuthContext,
@@ -2990,14 +3009,7 @@ async fn handle_tools_list(
             return app_error_to_rpc(request.id.clone(), &error);
         }
     } else if let Some(chat) = auth.chat.as_ref() {
-        services.push(
-            chat_tool_service(
-                &state.db,
-                chat,
-                crate::services::assistant_workspaces::setup::runner_client(state).is_ok(),
-            )
-            .await,
-        );
+        services.push(personal_catalog(state, chat).await);
     }
     // Session-backed clients get meta-tools + activated service tools only.
     // Stateless (API-key) clients with no session get the full tool list up front.
@@ -8046,14 +8058,7 @@ async fn load_all_services_for_meta_tools(
             .await?;
             return Ok(services);
         }
-        services.push(
-            chat_tool_service(
-                &state.db,
-                chat,
-                crate::services::assistant_workspaces::setup::runner_client(state).is_ok(),
-            )
-            .await,
-        );
+        services.push(personal_catalog(state, chat).await);
         Ok(services)
     } else {
         Ok(filter_services_by_scope(services, auth))

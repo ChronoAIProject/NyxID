@@ -172,7 +172,7 @@ impl Case {
         self.set("team",json!({"coordinator":self.remote.coordinator.lock().unwrap().clone(),"agents":[agent],"departments":[],
             "as_of":"0000000000000000001","partial":false}));
         self.set("asks",json!({"items":[{"id":id("ask"),"work_item_id":id("wrk"),"revision":1,"state":"open","from":party(),
-            "to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":Utc::now().to_rfc3339()}]}));
+            "to":{"type":"member","id":id("mem")},"pass_reason":"not_independent","body":{"kind":"question","text":"Which option?","choices":[]},"created_at":Utc::now().to_rfc3339()}]}));
     }
 }
 
@@ -964,6 +964,8 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         assert!(c.remote.start_queries.lock().unwrap().is_empty());
         assert_eq!(item["asks"][0]["waiting_for"],"you");
         assert_eq!(item["asks"][0]["question"],"Which option?");
+        assert_eq!(item["asks"][0]["pass_reason"],"not_independent");
+        assert_eq!(item["asks"][0]["previous_recipient"],"worked on the result and could not review it");
         assert_eq!(first["partial"],true);
         assert_eq!(first["visibility"],"only this agent's visible work");
         for key in ["creator_ref","private.invalid","run_id","external_id","fence"]{assert!(!first.to_string().contains(key));}
@@ -2497,7 +2499,7 @@ async fn coordinator_questions_use_the_agent_and_answer_by_signed_push_after_res
         assert_eq!(driver.starts.load(SeqCst),0);
         let notices=db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME);
         for text in [
-            "Your question about the workspace “Test” was passed on. Workspace agent “agent” did not answer.",
+            "Your question about the workspace “Test” was passed on.",
             "A workspace member answered your question about the workspace “Test”. “One review remains.\n  - Read prices_1.md\n  - Reply here.”",
         ]{
             assert_eq!(notices.count_documents(doc!{"conversation_id":&c.thread.id,"text":text,"role":"event"}).await.unwrap(),1);

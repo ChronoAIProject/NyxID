@@ -588,8 +588,18 @@ The signed marker excludes person authority at the receiver. Introspection
 does not see the requested operation. NyxID confines the bearer to the
 first-party GET reader for that purpose. The facts reader allows only
 `getMe`, `getWorkspace`, `getPeriodUse`, `listMembers`, `listAgents`, `getTeam`,
-`listWorkItems`, `getWorkItem` and `listAsks`. Neither reader gives the
+`listWorkItems`, `getWorkItem`, `getAsk` and `listAsks`. Neither reader gives the
 credential to an agent or accepts a destination from chat.
+
+A [private chat answer](chat/14-guild.md#answers-from-a-private-chat) uses
+a separate reserved client, purpose `guild_answer`, delegated true and a
+60-second maximum. It has no session, name or scope. Its sole RFC 9396
+`authorization_details` entry has type `guild_answer`, `workspace_id`,
+`ask_id`, `ask_revision`, `body_sha256` (lowercase SHA-256 of the exact
+request bytes), `confirmed_by` equal to `private_chat` and an opaque
+`confirmation_id`. Only this profile carries details. Verify the live
+owner, private chat and sealed user decision on every introspection.
+Return the identical entry to Guild. The token is only for answerAsk.
 
 ## Token Revocation
 

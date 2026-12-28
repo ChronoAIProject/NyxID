@@ -77,7 +77,9 @@ function EventRow({
   const head = (
     <>
       {icon ?? <NoticeIcon notice={notice} />}
-      <span className="min-w-0 flex-1 truncate text-muted-foreground">{notice.summary}</span>
+      {notice.answerHref && !notice.detail
+        ? <a className="min-w-0 flex-1 type-action-link text-violet-deep" href={notice.answerHref}>{notice.summary}</a>
+        : <span className="min-w-0 flex-1 truncate text-muted-foreground">{notice.summary}</span>}
     </>
   );
   return (
@@ -156,7 +158,7 @@ export function NyxBotEventNotice({ message }: { readonly message: ChatMessage }
       className={cn(ACCORDION_MAX_W, BANNER_FRAME, BANNER_NEUTRAL, "divide-y divide-hairline")}
     >
       {notices.map((notice, index) => (
-        <EventRow key={index} notice={notice} action={notice.answerHref &&
+        <EventRow key={index} notice={notice} action={notice.detail && notice.answerHref &&
           <a className="type-action-link text-violet-deep" href={notice.answerHref}>{translateUi("Answer")}</a>} />
       ))}
       {message.images?.length ? (

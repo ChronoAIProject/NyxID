@@ -475,6 +475,13 @@ last holder, open ask recipients, handoff counts, named agents and visible
 outside blockers. Project the newest 20 open questions per item in descending
 ask ID order and count older questions in `asks_left_out`. Show the reason
 for passing on a question only when the tree page includes `pass_reason`. Never infer it from earlier receipts.
+On the page and in chat explain when nobody answered in time, the previous
+recipient became unavailable, lacked access, lost a connection that could
+take work, participated in the result under review or ceased to coordinate.
+A connection without the right scope also counts as disconnected. This
+says nothing about the computer being online. For an unfamiliar reason
+report only the move or cancellation. Keep free-form pass notes out of
+notices and model projections.
 An outside ID alone conveys no right to open its details.
 Pages carry the initial position, continuation cursor, partial flag and
 any omitted item count. A short or empty page can have a continuation.
@@ -839,6 +846,41 @@ root goal when it has the same person, member, workspace and runtime.
 Use the part’s own link as before if there is no matching root chat.
 Keep the signed item and ask IDs. Different events about the same ask
 on that part share one receipt in the destination chat.
+
+## Answers from a private chat
+
+Only the owner in the original private NyxBot chat can answer. A human
+reply to the exact question notice or a new message starting with its
+code supplies the question answer verbatim. The server handles it before
+model admission. No mode or approval is involved. Exclude guest, group,
+forwarded, automated, truncated and media input. A code binds one notice
+to its chat and, for a channel, its live private destination. Verify the
+message origin and the original binding. The last place the owner wrote
+in the shared home thread does not change where a code works.
+
+A question notice carries a Q code for seven days. It holds no decision.
+Accept a space, newline, colon or comma immediately after the code and
+keep everything after that separator verbatim. On expiry link back to the
+question, or to Workspaces if the record has gone.
+
+For a proposed answer to a question, review, routing or decision ask,
+`nyxid__workspace_answer` reads the open ask for the member and prepares
+a private review. Show who asked, the whole question and the exact proposed
+answer. For a decision show the consequences, including the limit and
+reported cost for continuing. Distinguish hidden spend from zero and flag
+potentially incomplete totals when Guild cannot account for the cost of
+every run. If it cannot fit, use the workspace page.
+Draft codes (D) last ten minutes. Only the dedicated button or a new
+owner message of the form `yes CODE` can confirm. Ignore case in both
+kinds of code and in `yes`, and allow trailing spaces on confirmations.
+An ordinary yes or a permission mode never decides this card.
+Seal the decision in workspace_proposals with the exact bytes and a
+deadline no later than ten minutes from the first answer or the original
+expiry, whichever comes first. A repeat cannot extend the deadline.
+A changed revision requires fresh review. The server alone sends the
+[one-answer token](../OIDC.md) and the stored bytes, with the confirmation
+ID as the request key. Retry an unknown result only with those bytes and
+key and a fresh token. Report success only on a matching Guild receipt.
 
 ## Answering workspace asks
 
@@ -2103,8 +2145,12 @@ the opening event of a separate report and a notice without a model turn.
 Queue only references. Render the transcript text at authorized delivery.
 Identify the workspace agent or member and the work title. Include the
 workspace name for completed or failed work and coordinator questions.
-Name the part, goal and asker in a part question. State that NyxBot cannot
-answer for the person. Link to the exact workspace, part and ask.
+Name the part, goal and asker in a part question. Include a private reply
+code when enabled and the complete question fits. Otherwise explain that
+NyxBot cannot answer for the person. Link to the exact workspace, part and ask.
+With private answers on, a waiting update and a question about the root
+use the same per-ask receipt. A wait on another agent does not consume
+the receipt for a later escalation to the owner.
 Quote messages, results, reasons and choices as literal text. Preserve
 links, punctuation and line breaks.
 Indent each continuation line of an external value by two spaces. Replace

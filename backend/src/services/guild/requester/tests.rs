@@ -335,13 +335,18 @@ async fn reply_notices_label_the_actual_agent_and_explain_a_pass_or_cancellation
                 "no_credit",
                 "was canceled. Workspace agent “agent” had no credit available.",
             ),
-            (
-                "canceled",
-                "unknown",
-                "was canceled. Workspace agent “agent” could not answer.",
-            ),
+            ("open", "agent_stopped", "was passed on. Workspace agent “agent” was unavailable for work."),
+            ("open", "no_answer_in_time", "was passed on. Workspace agent “agent” did not answer in time."),
+            ("open", "gone", "was passed on. Workspace agent “agent” was no longer available."),
+            ("open", "no_access", "was passed on. Workspace agent “agent” did not have permission to answer."),
+            ("open", "disconnected", "was passed on. Workspace agent “agent” had no workspace connection that could take work."),
+            ("open", "not_independent", "was passed on. Workspace agent “agent” worked on the result and could not review it."),
+            ("open", "not_coordinator", "was passed on. Workspace agent “agent” was no longer the coordinator."),
+            ("open", "future_reason", "was passed on."),
+            ("canceled", "unknown", "was canceled."),
         ] {
-            let change = reply(json!({"state":state,"reason":reason}));
+            let code = serde_json::from_value(json!(reason)).unwrap();
+            let change = reply(json!({"state":state,"previous_recipient":answers::reason(code)}));
             assert_eq!(
                 change.notice(a, &row, false).await,
                 format!("Your question about the workspace “Test” {expected}")

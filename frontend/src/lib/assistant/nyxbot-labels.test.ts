@@ -117,6 +117,28 @@ describe("workspace event notices", () => {
     const question = "Workspace agent “Coder” asks about “Part”. “Where?”";
     const notice = describeEventNotice(question + " This is part of “Goal”.\nNyxBot can’t answer for you. Answer here: https://app.test" + path);
     expect(notice).toMatchObject({ tone: "warning", answerHref: path, detail: question + " " + goal + "\n" + help });
+    const coded = describeEventNotice(question + "\nTo answer, start with Q0123456789 and a space. Your exact words go to the workspace. This code works for 7 days.\nAnswer here: https://app.test" + path);
+    expect(coded).toMatchObject({ tone: "warning", answerHref: path });
+    expect(coded.detail).toContain("Q0123456789");
+    expect(coded.detail).not.toContain("https://");
+    expect(coded.detail).toContain(language === "en" ? "This code works for 7 days." : language === "zh-CN" ? "7 天内有效" : "7 天內有效");
+    expect(describeEventNotice("Your answer was sent to the workspace.").tone).toBe("success");
+  });
+
+  it.each([
+    ["en", "This code expired, so open the question in Workspaces.", "This code is no longer available, so open Workspaces."],
+    ["zh-CN", "代码已过期，请在工作区打开这个问题。", "此代码已失效，请打开工作区。"],
+    ["zh-TW", "代碼已過期，請在工作區開啟這個問題。", "此代碼已失效，請開啟工作區。"],
+  ])("links an expired code only to its local destination in %s", async (language, expired, gone) => {
+    await appI18n.changeLanguage(language);
+    const path = "/assistant/workspaces?workspace=wsp_00000000000000000000000001&item=wrk_00000000000000000000000001&ask=ask_00000000000000000000000001";
+    const prefix = "This code expired, so open the question in Workspaces at https://app.test";
+    expect(describeEventNotice(prefix + path)).toMatchObject({ summary: expired, answerHref: path, tone: "warning" });
+    expect(describeEventNotice("This code is no longer available, so open Workspaces at https://app.test/assistant/workspaces"))
+      .toMatchObject({ summary: gone, answerHref: "/assistant/workspaces" });
+    for (const suffix of [path + "&redirect=https://evil.test", "//evil.test", "/assistant/workspaces?ask=unknown"]) {
+      expect(describeEventNotice(prefix + suffix).answerHref).toBeUndefined();
+    }
   });
 
   it("keeps a batch of questions together and falls back to plain text for an unknown sentence", () => {

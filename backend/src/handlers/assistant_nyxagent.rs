@@ -3558,6 +3558,34 @@ async fn turns_inner(
     } else {
         None
     };
+    if let Some((id, reply)) =
+        crate::services::assistant_workspaces::setup::answer::parse(&input.text)
+    {
+        use crate::services::assistant_workspaces::{Person, setup::answer};
+        let person = Person::authenticated(&auth)?;
+        let Some(conversation) = input.conversation_id.as_deref().filter(|_| {
+            org_access.is_none()
+                && input.attachment_ids.is_empty()
+                && input.retry_of.is_none()
+                && input.acknowledgement_id.is_none()
+        }) else {
+            return Err(AppError::BadRequest(
+                "Use the original private chat to answer.".into(),
+            ));
+        };
+        let turn = Box::pin(answer::web(&state, person, conversation, id, reply)).await?;
+        let frames = [
+            json!({"event":"turn.status","cursor":1,"conversation_id":conversation,"turn_id":turn,"status":"running"}),
+            json!({"event":"turn.completed","cursor":2,"turn_id":turn,"status":"completed","error":null}),
+        ];
+        return Ok(sse_response(futures::stream::iter(frames.into_iter().map(
+            |event| {
+                Ok(Event::default()
+                    .event(event["event"].as_str().unwrap_or("error"))
+                    .data(event.to_string()))
+            },
+        ))));
+    }
     // A full set of running replies queues the turn rather than refusing it.
     let permit = state.direct_chat_limiter.admit(&user_id).await?;
     let policy = parts.extensions.get::<BillingRoutePolicy>().copied();

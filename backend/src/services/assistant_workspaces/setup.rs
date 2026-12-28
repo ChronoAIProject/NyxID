@@ -1,4 +1,5 @@
 //! Private workspace review and owner-authorized creation.
+pub(crate) mod answer;
 pub(crate) mod apply;
 pub(crate) mod cma;
 pub(crate) use apply::spawn;
@@ -78,6 +79,7 @@ pub(crate) fn signed_card_tool(name: Option<&str>) -> bool {
 }
 pub(crate) const TOOLS: &[&str] = &[
     "workspace_recurring",
+    "workspace_answer",
     "workspace_settings",
     "workspace_leave",
     "workspace_computer",
@@ -330,6 +332,10 @@ pub(crate) async fn human(
         Request::List(conversation) => {
             let owner = actor.owner();
             let mut list = store::list(&state.db, &owner, &conversation).await?;
+            if answer::enabled(state) {
+                list["answers"] =
+                    json!(Box::pin(answer::cards(state, &owner, &conversation)).await?);
+            }
             if runner_client(state).is_ok()
                 && let Some(button) =
                     intent::button(&state.db, &owner, &conversation, intent::Kind::Computer).await?
@@ -646,6 +652,9 @@ async fn propose(
         return Err(Error::Invalid);
     }
     crate::services::assistant_team_tools::validate(name, args).map_err(|_| Error::Invalid)?;
+    if name == "workspace_answer" {
+        return Err(Error::Refused);
+    }
     if name == "workspace_recurring" {
         return Box::pin(super::operations::recurring::tool(state, chat, args)).await;
     }

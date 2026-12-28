@@ -759,3 +759,34 @@ it("applies the chat start limit with one signed action and no editable argument
   expect(writes).toHaveLength(1);
   expect(writes[0]!.data.action).toEqual({ kind: "start_limit", proposal: proposalId });
 });
+
+it("shows the literal proposed answer and sends only the decision code in this conversation", async () => {
+  const code = "D123456789a";
+  const text = "Which branch?\n  [dev](https://example.com)";
+  globalThis.__nyxidAssistantHttpMock = ({ init }) => {
+    if (init.method === "POST") {
+      writes.push({ path: base, data: JSON.parse(String(init.body)) });
+      return Response.json({ outcome: "sent" });
+    }
+    return Response.json({ proposals: [], answers: [{ code, text, confirmed: false, expires_at: new Date(Date.now() + 600000).toISOString() }] });
+  };
+  const actor = mount();
+  expect(await screen.findByText(/Which branch/)).toHaveTextContent("[dev](https://example.com)");
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(writes).toHaveLength(0);
+  await actor.click(click("Send this answer"));
+  expect(await screen.findByText("Your answer was sent to the workspace.")).toBeVisible();
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.data.action).toEqual({ kind: "confirm_answer", conversation, code });
+});
+
+it("links an expired answer draft back to its question without offering to send it", async () => {
+  const path = "/assistant/workspaces?workspace=wsp_00000000000000000000000001&item=wrk_00000000000000000000000001&ask=ask_00000000000000000000000001";
+  globalThis.__nyxidAssistantHttpMock = () => Response.json({ proposals: [], answers: [{
+    code: "D0123456789", text: "Use dev", question_path: path, confirmed: false, expires_at: new Date(0).toISOString(),
+  }] });
+  mount();
+  expect(await screen.findByRole("link", { name: "This code expired, so open the question in Workspaces." })).toHaveAttribute("href", path);
+  expect(screen.queryByRole("button", { name: "Send this answer" })).toBeNull();
+  expect(writes).toHaveLength(0);
+});

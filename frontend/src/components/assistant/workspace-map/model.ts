@@ -24,7 +24,14 @@ export function passReason(code?: string | null) {
     case "took_too_long": return t("The agent ran out of time.");
     case "cannot_judge": return t("The agent could not decide from the available information.");
     case "needs_person": return t("A person needs to decide.");
-    default: return t("The agent could not answer.");
+    case "no_answer_in_time": return t("No answer arrived in time.");
+    case "gone": return t("The agent or person is no longer available.");
+    case "no_access": return t("The agent did not have access.");
+    case "disconnected": return t("The agent’s connection could not take work.");
+    case "not_independent": return t("Someone who did not work on the result must review it.");
+    case "not_coordinator": return t("The agent is no longer the coordinator.");
+    case "other": return t("The agent could not answer.");
+    default: return t("The question moved.");
   }
 }
 

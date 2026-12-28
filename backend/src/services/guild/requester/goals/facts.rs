@@ -645,7 +645,16 @@ fn question(team: &Team, owner: Option<&str>, ask: &Ask, partial: &mut bool) -> 
         AskBody::Decision { .. } => "decision",
         AskBody::Unknown => "unknown",
     };
-    let mut result = json!({"kind":kind,"waiting_for":to,"pass_reason":ask.pass_reason});
+    let mut result = json!({"kind":kind,"waiting_for":to});
+    if ask.escalated_from.is_some() || ask.pass_reason.is_some() {
+        result["passed_on"] = json!(true);
+        if let Some(reason) = ask.pass_reason
+            && let Some(why) = answers::reason(reason)
+        {
+            result["pass_reason"] = json!(reason);
+            result["previous_recipient"] = json!(why);
+        }
+    }
     if let AskBody::Review { round, .. } = &ask.body {
         result["round"] = json!(round);
     }
@@ -800,6 +809,11 @@ async fn describe(
         incomplete |= mine.len() > 10;
         for ask in mine.into_iter().take(10) {
             let mut entry = question(&team, Some(view.member()), ask, &mut incomplete);
+            entry["ask_id"] = json!(ask.id);
+            entry["workspace_id"] = json!(view.info().id);
+            if let AskBody::Decision { options, .. } = &ask.body {
+                entry["options"] = json!(options);
+            }
             entry["item"] = json!(ask.work_item_id);
             if let Some(item) = &ask.work_item_id
                 && matches!(ask.body, AskBody::Question { .. })

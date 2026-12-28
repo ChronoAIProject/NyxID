@@ -2126,6 +2126,25 @@ fn dispatch<'a>(
     delegation_approved: bool,
 ) -> futures::future::BoxFuture<'a, AppResult<(Value, bool)>> {
     match name {
+        "workspace_answer" => Box::pin(async move {
+            use crate::services::assistant_workspaces::setup::answer;
+            match Box::pin(answer::prepare(state, chat, args)).await {
+                Ok((result, delivery)) => {
+                    if let Some(delivery) = delivery {
+                        let (thread, origin, text, id) = *delivery;
+                        Box::pin(super::nyxbot::workspace_question(
+                            state, &thread, &origin, &text, &id,
+                        ))
+                        .await;
+                    }
+                    Ok((result, false))
+                }
+                Err(_) => Ok((
+                    json!({"error":"No answer was sent. Check the current question in Workspaces."}),
+                    true,
+                )),
+            }
+        }),
         name if crate::services::assistant_workspaces::setup::TOOLS.contains(&name) => Box::pin(
             crate::services::assistant_workspaces::setup::tool(state, chat, name, args),
         ),

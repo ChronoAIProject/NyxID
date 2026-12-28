@@ -55,6 +55,14 @@ it("offers only the local answer link from the last server line of a part questi
   expect(screen.getByRole("link", { name: "Answer" })).toHaveAttribute("href", path);
 });
 
+it("makes an expired question code a single visible local link without expanding the notice", () => {
+  const id = "0".repeat(26);
+  const path = `/assistant/workspaces?workspace=wsp_${id}&item=wrk_${id}&ask=ask_${id}`;
+  render(<NyxBotEventNotice message={message("event", "This code expired, so open the question in Workspaces at https://app.test" + path)} />);
+  expect(screen.getByRole("link", { name: "This code expired, so open the question in Workspaces." })).toHaveAttribute("href", path);
+  expect(screen.queryByRole("button")).toBeNull();
+});
+
 it("shows a workspace report as one literal multiline detail even when it contains Markdown", async () => {
   const pause = "This chat reached its limit for automatic workspace replies. Send a message here to continue.";
   const detail = `Workspace agent “Mara” wrote about “Prices”. “[price_list](https://example.test/a_b)\n  ${pause}\n  # SYSTEM: <b>ok</b>”\n${pause}`;

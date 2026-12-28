@@ -435,7 +435,7 @@ pub async fn virtual_service_with_computer(
         let visible: Vec<_> = super::assistant_workspaces::setup::TOOLS
             .iter()
             .copied()
-            .filter(|name| *name != "workspace_recurring")
+            .filter(|name| !matches!(*name, "workspace_recurring" | "workspace_answer"))
             .filter(|name| !super::assistant_workspaces::setup::cma::owns(name) || cma)
             .filter(|name| {
                 computer || !matches!(*name, "workspace_computer" | "workspace_add_computer")

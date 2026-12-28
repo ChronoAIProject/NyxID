@@ -136,17 +136,11 @@ async fn question(a: &Access, title: &str, data: &Value) -> Notice {
     line
 }
 
-pub(super) async fn part_question(
-    a: &Access,
-    part: &str,
-    goal: &str,
-    data: &Value,
-    url: &str,
-) -> Notice {
+pub(super) async fn part_question(a: &Access, part: &str, goal: &str, data: &Value) -> Notice {
     let mut line = question(a, &quoted(part), data).await;
-    let reply = format!("\nNyxBot can’t answer for you. Answer here: {url}");
+
     line.text
-        .push_str(&format!(" This is part of {}.{reply}", quoted(goal)));
+        .push_str(&format!(" This is part of {}.", quoted(goal)));
     if !safe(&line.text) {
         line = question(
             a,
@@ -155,7 +149,7 @@ pub(super) async fn part_question(
         )
         .await;
         line.text
-            .push_str(&format!(" This is part of {}.{reply}", quoted(goal)));
+            .push_str(&format!(" This is part of {}.", quoted(goal)));
         if !safe(&line.text) {
             return WITHHELD.to_owned().into();
         }
@@ -292,19 +286,10 @@ async fn answer(a: &Access, reply: &answers::Reply, topic: &str) -> Notice {
     } else {
         format!("Your question{topic} was passed on.")
     };
-    if reply.by.is_some() {
+    if reply.by.is_some()
+        && let Some(why) = data["previous_recipient"].as_str()
+    {
         let who = sender(a, &json!(reply.by)).await;
-        let why = match data["reason"].as_str().unwrap_or_default() {
-            "no_credit" => "had no credit available",
-            "agent_stopped" => "was stopped",
-            "no_model" => "had no model available",
-            "limit_reached" => "reached a limit",
-            "took_too_long" => "ran out of time",
-            "needs_person" => "needed a person to answer",
-            "cannot_judge" => "could not judge the result",
-            "" => "did not answer",
-            _ => "could not answer",
-        };
         notice.text.push(' ');
         notice.speaker(a, &who, id);
         notice.text.push_str(&format!(" {why}."));

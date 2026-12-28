@@ -977,6 +977,15 @@ is distinct from an outstanding permission. Retry only checks registration.
 
 ### Proposals in private NyxBot chat
 
+A [workspace answer](14-guild.md#answers-from-a-private-chat) shows its
+whole proposed text as plain text. Only **Send this answer** or the
+owner’s exact confirmation with the draft code sends it. A question
+notice with a reply code explains how to send the owner’s own text and
+keeps its link to the question. Show the code and its seven-day lifetime
+in all three languages. An expired code or draft links to the question
+when available and otherwise to Workspaces.
+Render only the server’s confirmed outcome as success.
+
 With the personal `assistant:workspace-setup`, Workspaces and NyxAgent
 features enabled, a private NyxBot thread shows its server proposals below
 the transcript. The most recent proposal opens first. Conversation changes
