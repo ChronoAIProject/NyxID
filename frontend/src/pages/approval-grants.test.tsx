@@ -241,18 +241,12 @@ describe("ApprovalGrantsPage", () => {
 
     render(<ApprovalGrantsPage />);
 
-    // Opening the dialog: the desktop revoke button has a Trash icon, no name.
-    // Both mobile and desktop render one; clicking either opens the dialog.
-    const revokeButtons = screen.getAllByRole("button");
-    // The dialog is not open until a revoke trigger fires.
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-
-    // Trigger via the desktop table trash button (icon-only ghost button).
-    const trashTriggers = revokeButtons.filter(
-      (b) => b.querySelector("svg.lucide-trash2") !== null,
-    );
-    expect(trashTriggers.length).toBeGreaterThan(0);
-    await user.click(trashTriggers[0]!);
+    const revokeButtons = screen.getAllByRole("button", {
+      name: "Revoke grant for OpenAI",
+    });
+    expect(revokeButtons).toHaveLength(2);
+    await user.click(revokeButtons[0]!);
 
     const dialog = await screen.findByRole("dialog");
     // Confirmation copy names the targeted service.
@@ -318,10 +312,10 @@ describe("ApprovalGrantsPage", () => {
 
     render(<ApprovalGrantsPage />);
 
-    const trashTriggers = screen
-      .getAllByRole("button")
-      .filter((b) => b.querySelector("svg.lucide-trash2") !== null);
-    await user.click(trashTriggers[0]!);
+    const revokeButtons = screen.getAllByRole("button", {
+      name: "Revoke grant for OpenAI",
+    });
+    await user.click(revokeButtons[0]!);
     const dialog = await screen.findByRole("dialog");
     await user.click(
       within(dialog).getByRole("button", { name: "Revoke Grant" }),

@@ -4,12 +4,13 @@ import { translateErrorMessage } from "@/lib/error-messages";
 import { useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
-import { ArrowRight, Cable, Github, KeyRound, ShieldCheck, User } from "lucide-react";
+import { ArrowRight, Cable, KeyRound, ShieldCheck, User } from "lucide-react";
 import { useAuthStore } from "@/stores/auth-store";
 import { useCompleteOnboarding } from "@/hooks/use-onboarding";
 import { PrivilegedMfaEnrollmentBanner } from "@/components/auth/privileged-mfa-enrollment-banner";
 import { AddKeyDialog } from "@/components/dashboard/add-key-dialog";
 import { Button, ButtonIcon } from "@/components/ui/button";
+import { GithubGlyph } from "@/components/service-icons/_shared";
 import { NyxidLogo } from "@/components/brand/nyxid-logo";
 import {
   DropdownMenu,
@@ -100,7 +101,7 @@ export function OnboardingTakeover() {
             className="flex h-8 w-8 items-center justify-center rounded-lg border border-hairline text-text-tertiary transition-colors duration-300 hover:border-hairline-strong hover:text-muted-foreground"
             aria-label={translateUi("GitHub")}
           >
-            <Github className="h-[14px] w-[14px]" />
+            <GithubGlyph className="h-[14px] w-[14px]" />
           </a>
         </div>
       </div>
