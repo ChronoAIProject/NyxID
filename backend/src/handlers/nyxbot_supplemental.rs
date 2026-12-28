@@ -313,8 +313,9 @@ pub(super) async fn send_local(
                 },
                 platform,
             )?;
+            let single = parts.len() == 1;
             for part in parts {
-                direct_reply_with_metadata(
+                let sent = direct_reply_with_metadata(
                     state,
                     channel,
                     id,
@@ -323,10 +324,27 @@ pub(super) async fn send_local(
                     Some(json!({"entities":[]})),
                 )
                 .await?;
+                if single {
+                    crate::services::assistant_workspaces::setup::answer::remember(
+                        state,
+                        origin,
+                        decision.question_receipt.as_deref(),
+                        sent,
+                    )
+                    .await;
+                }
             }
             return Ok(());
         }
-        return direct_reply_with_metadata(state, channel, id, text, None, None).await;
+        let sent = direct_reply_with_metadata(state, channel, id, text, None, None).await?;
+        crate::services::assistant_workspaces::setup::answer::remember(
+            state,
+            origin,
+            decision.question_receipt.as_deref(),
+            sent,
+        )
+        .await;
+        return Ok(());
     }
     let send = direct_reply(state, channel, id, text, None);
     if let Some(occurrence) = &decision.supervisor_occurrence {

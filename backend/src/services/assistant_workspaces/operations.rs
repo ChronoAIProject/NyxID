@@ -217,6 +217,10 @@ enum Action {
         proposal: Option<String>,
     },
     Recurring(recurring::ChangeRequest),
+    ConfirmAnswer {
+        conversation: String,
+        code: String,
+    },
     StartLimit {
         proposal: String,
     },
@@ -878,7 +882,7 @@ impl Call {
         self.send_with(bearer).await
     }
 
-    async fn send_with(self, bearer: header::HeaderValue) -> Result<Vec<u8>> {
+    pub(super) async fn send_with(self, bearer: header::HeaderValue) -> Result<Vec<u8>> {
         let mut response = self
             .request
             .header(header::AUTHORIZATION, bearer.clone())
@@ -1541,7 +1545,10 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     let new_workspace = matches!(action, Action::NewWorkspace { .. });
     if !matches!(
         action,
-        Action::Leave { .. } | Action::AddComputer { .. } | Action::StartLimit { .. }
+        Action::Leave { .. }
+            | Action::AddComputer { .. }
+            | Action::StartLimit { .. }
+            | Action::ConfirmAnswer { .. }
     ) && new_workspace != ws.is_none()
     {
         return Err(Error::Invalid);
@@ -1565,6 +1572,18 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 ws.ok_or(Error::Invalid)?,
                 key,
                 change,
+            ))
+            .await;
+        }
+        Action::ConfirmAnswer { conversation, code } => {
+            if ws.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(super::setup::answer::button(
+                state,
+                person,
+                &conversation,
+                &code,
             ))
             .await;
         }

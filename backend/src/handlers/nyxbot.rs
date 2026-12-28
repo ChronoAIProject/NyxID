@@ -4024,6 +4024,56 @@ async fn start_chat_turn(
     } else {
         engine::question_key(text)
     };
+    {
+        use crate::services::assistant_workspaces::setup::answer;
+        let personal = exists
+            && private
+            && !guest
+            && !had_media
+            && sender.original_message
+            && sender.owner_eligible
+            && sender.truncated_original_bytes.is_none()
+            && sender.execution_kind() == crate::models::channel_thread::ThreadSenderKind::Human
+            && execution.is_none()
+            && row.org_specialist.is_none()
+            && row.bot_owner_id.is_none()
+            && origin.org_execution.is_none()
+            && origin.thread.is_none();
+        let explicit = answer::parse(text);
+        let mut anchor = None;
+        if personal
+            && explicit.is_none()
+            && answer::enabled(state)
+            && let Some(event) = state
+                .db
+                .collection::<NyxbotEvent>(EVENTS)
+                .find_one(doc! {"_id":event_key,"channel_id":&row.id})
+                .await?
+            && let Some(id) = event.relay_message_id
+            && let Some(target) = chats::inbound_reply_to(state, row, &id).await?
+        {
+            anchor = answer::replied_to(state, &actor, &conversation_id, &origin, &target).await?;
+        }
+        if let Some((id, reply)) =
+            explicit.or_else(|| anchor.as_deref().map(|id| (id, answer::Reply::Typed(text))))
+        {
+            if !personal || !answer::enabled(state) {
+                return Ok(Inbound::Reply(
+                    "This workspace answer is unavailable in this chat.".into(),
+                ));
+            }
+            let result = Box::pin(answer::receive(
+                state,
+                &actor,
+                &conversation_id,
+                Some(&origin),
+                id,
+                reply,
+            ))
+            .await;
+            return Ok(Inbound::Reply(answer::outcome(state, result).into()));
+        }
+    }
     if crate::services::supervisor_write::parse(text).is_some() {
         if !exists
             || !private
@@ -7741,6 +7791,7 @@ async fn direct_reply(
         crate::services::channel_reply_plan::assistant_metadata(&channel.platform),
     )
     .await
+    .map(|_| ())
 }
 
 async fn direct_reply_with_metadata(
@@ -7750,7 +7801,7 @@ async fn direct_reply_with_metadata(
     text: &str,
     reply_token: Option<&str>,
     metadata: Option<Value>,
-) -> AppResult<()> {
+) -> AppResult<Option<String>> {
     crate::services::platform_bot_authority::require_personal_routes(
         &state.db,
         &channel.channel_bot_id,
@@ -7785,7 +7836,7 @@ async fn direct_reply_with_metadata(
         }),
     )
     .await
-    .map(|_| ())
+    .map(|Json(reply)| reply.platform_message_id)
 }
 
 /// `POST /api/v1/nyxbot/relay/{channel_id}`: NyxID's signed relay callback for

@@ -250,6 +250,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
         if (action.kind === "recurring") {
           z.union([z.object({ deleted: z.literal(true) }), z.object({ enabled: z.boolean(), revision: z.number().positive() })]).parse(response);
         }
+        if (action.kind === "confirm_answer") return z.object({ outcome: z.enum(["sent", "settled", "changed", "refused"]) }).parse(response).outcome;
         if (action.kind === "leave" || action.kind === "start_limit") z.object({ ok: z.literal(true) }).parse(response);
       } catch (error) {
         // A lost browser reply needs a read, never a second submission.

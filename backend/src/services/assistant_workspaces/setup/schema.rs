@@ -525,6 +525,15 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             json!(["workspace_id"]),
         );
     }
+    if name == "workspace_answer" {
+        return object(
+            json!({"workspace_id":string(30),"ask_id":string(30),
+        "kind":{"type":"string","enum":["question","review","routing","decision"]},
+        "text":string(20000),"agent_id":string(30),"verdict":{"type":"string","enum":["approve","request_changes"]},
+        "choice":{"type":"string","enum":["continue","cancel","accept","reassign"]}}),
+            json!(["workspace_id", "ask_id", "kind"]),
+        );
+    }
     if name == "workspace_settings" {
         return object(
             json!({"workspace_id":string(30),"starts":{"type":"integer","minimum":1,"maximum":100000}}),

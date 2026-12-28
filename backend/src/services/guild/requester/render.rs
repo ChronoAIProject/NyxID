@@ -1,7 +1,7 @@
 use super::*;
 use access::Access;
 use guild_client::contract::{
-    ask::{AskBody, AskState},
+    ask::{Ask, AskBody, AskState},
     ids::AskId,
     ids::WorkItemId,
     lifecycle::Status,
@@ -27,7 +27,7 @@ pub(super) async fn question(a: &Access, w: &WorkItem, id: &AskId) -> AppResult<
     })
 }
 
-pub(super) fn answer_url(
+pub(crate) fn answer_url(
     frontend: &str,
     workspace: &WorkspaceId,
     item: &WorkItemId,
@@ -42,12 +42,12 @@ pub(super) fn answer_url(
 /// Re-read both ends. The goal's agent may not see a grandchild. The
 /// runtime can read work created by its other agents, but only the checked
 /// originator gets this single question. A stale part never closes the goal.
-pub(super) async fn part_question(
+pub(super) async fn owner_question(
     state: &AppState,
     a: &Access,
     row: &Link,
     d: &Delivery,
-) -> AppResult<Option<Notice>> {
+) -> AppResult<Option<(Notice, Ask, String)>> {
     let goal = a.read(row).await?;
     if row.parent.is_some()
         || row.communication.is_some()
@@ -56,6 +56,36 @@ pub(super) async fn part_question(
         || goal.status.is_terminal()
     {
         return Ok(None);
+    }
+    let id = AskId::try_from(d.ask.clone().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    if d.item == goal.id.as_str() {
+        let ask = match a.client.get_ask(&a.workspace, &id).await {
+            Ok(ask) => ask,
+            Err(e) if worker::denied(&e) => return Ok(None),
+            Err(e) => return Err(a.error(e)),
+        };
+        if ask.id != id
+            || ask.to != Party::Member(goal.originator)
+            || ask.state != AskState::Open
+            || ask.work_item_id.as_ref() != Some(&goal.id)
+        {
+            return Ok(None);
+        }
+        if d.revision.is_some_and(|rev| ask.revision.0 < rev as u64) {
+            return Err(deferred());
+        }
+        let AskBody::Question { text, choices } = &ask.body else {
+            return Ok(None);
+        };
+        let data = json!({"sender":ask.from,"question":text,"choices":choices});
+        let url = answer_url(&state.config.frontend_url, &a.workspace, &goal.id, &id);
+        let line = Update::Work {
+            title: goal.title,
+            data,
+        }
+        .display(a, row, false)
+        .await;
+        return Ok(Some((line, ask, url)));
     }
     let Some(child) = links(&state.db)
         .find_one(doc! {
@@ -89,7 +119,6 @@ pub(super) async fn part_question(
     {
         return Ok(None);
     }
-    let id = AskId::try_from(d.ask.clone().ok_or_else(invalid)?).map_err(|_| invalid())?;
     let ask = match client.get_ask(&a.workspace, &id).await {
         Ok(ask) => ask,
         Err(e) if worker::denied(&e) => return Ok(None),
@@ -104,14 +133,27 @@ pub(super) async fn part_question(
     if ask.to != Party::Member(goal.originator) {
         return Ok(None);
     }
-    let AskBody::Question { text, choices } = ask.body else {
+    let AskBody::Question { text, choices } = &ask.body else {
         return Ok(None);
     };
     let url = answer_url(&state.config.frontend_url, &a.workspace, &part.id, &id);
     let data = json!({"sender":ask.from,"question":text,"choices":choices});
-    Ok(Some(
-        notice::part_question(a, &part.title, &goal.title, &data, &url).await,
-    ))
+    Ok(Some((
+        notice::part_question(a, &part.title, &goal.title, &data).await,
+        ask,
+        url,
+    )))
+}
+
+pub(super) fn answerable(notice: &Notice, ask: &Ask, url: &str) -> bool {
+    let AskBody::Question { text, choices } = &ask.body else {
+        return false;
+    };
+    safe(text)
+        && choices.iter().all(|s| safe(s))
+        && safe(&notice.text)
+        && !notice.text.contains(WITHHELD)
+        && notice.text.encode_utf16().count() + url.encode_utf16().count() <= 2800
 }
 
 pub(super) fn result_values(w: &WorkItem) -> Option<&Value> {

@@ -187,14 +187,21 @@ pub(super) async fn unseal(state: &AppState, row: &Proposal) -> Result<Value> {
 }
 
 pub(super) fn initial(chat: &ChatAuthority) -> Result<Proposal> {
+    initial_for(
+        &chat.user_id,
+        &chat.conversation_id,
+        chat.turn_id.as_deref().ok_or(Error::Refused)?,
+    )
+}
+pub(super) fn initial_for(owner: &str, conversation: &str, turn: &str) -> Result<Proposal> {
     let id = Uuid::new_v4().to_string();
     let now = bson::DateTime::now().to_chrono();
     Ok(Proposal {
         id: id.clone(),
         proposal_id: id,
-        user_id: chat.user_id.clone(),
-        conversation_id: chat.conversation_id.clone(),
-        turn_id: chat.turn_id.clone().ok_or(Error::Refused)?,
+        user_id: owner.to_owned(),
+        conversation_id: conversation.to_owned(),
+        turn_id: turn.to_owned(),
         phase: "head".into(),
         generation: 0,
         digest: String::new(),

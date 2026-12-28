@@ -1,5 +1,6 @@
 import { NyxAgentAcknowledgementCard } from "@/components/assistant/nyxagent-acknowledgement-card";
 import { CardLanguageContext } from "@/components/assistant/card-language";
+import { passReason } from "@/components/assistant/workspace-map/model";
 import { LeaveDecision } from "@/components/assistant/workspace-leave";
 import { appI18n } from "@/i18n";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -2981,6 +2982,18 @@ it("shows the pass reason from the current work map snapshot", async () => {
   expect(seen.some(u => /view=(waits|questions)/.test(u))).toBe(false);
 });
 
+it("explains each workspace move without guessing whether a computer is online", () => {
+  expect(passReason("agent_stopped")).toBe("The agent is unavailable.");
+  expect(passReason("no_answer_in_time")).toBe("No answer arrived in time.");
+  expect(passReason("gone")).toBe("The agent or person is no longer available.");
+  expect(passReason("no_access")).toBe("The agent did not have access.");
+  expect(passReason("disconnected")).toBe("The agent’s connection could not take work.");
+  expect(passReason("not_independent")).toBe("Someone who did not work on the result must review it.");
+  expect(passReason("not_coordinator")).toBe("The agent is no longer the coordinator.");
+  expect(passReason("future_reason")).toBe("The question moved.");
+  expect(passReason(null)).toBeUndefined();
+});
+
 it("explains canceled questions and never shows unrecognized reason text", async () => {
   login("first", true, true);
   location.item = item;
@@ -2989,7 +3002,7 @@ it("explains canceled questions and never shows unrecognized reason text", async
     pass_reason: "future_internal_code", body: { kind: "question", text: "Status?" },
   }] } : undefined);
   show();
-  expect(await screen.findByText("Pixel of North · The agent could not answer.")).toBeVisible();
+  expect(await screen.findByText("Pixel of North · The question moved.")).toBeVisible();
   expect(screen.queryByText(/future_internal_code/)).toBeNull();
 });
 

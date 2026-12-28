@@ -1,5 +1,6 @@
 import type { ChannelBotNotice } from "@/schemas/assistant-nyxagent";
 import { translateUi } from "@/i18n/use-ui-translation";
+import { workspaceQuestionPath } from "./workspace-question";
 import { getProviderBrand } from "@/lib/provider-branding";
 import type {
   AssistantAgent,
@@ -226,17 +227,19 @@ export function workspaceLimitNotice(notice: string, t = translateUi) {
   }
 }
 
-// Only a final, unindented server line can offer this action. Rebuild a
-// local URL from typed IDs. Never follow a URL supplied by another agent.
+// Ignore the origin. Only a final, unindented server line can offer
+// the local link. External values have indented continuation lines.
 function workspaceQuestion(detail: string, t: typeof translateUi) {
-  const suffix = /\nNyxBot can’t answer for you\. Answer here: https?:\/\/[^\s/?#]+\/assistant\/workspaces\?workspace=(wsp_[0-7][0-9a-hjkmnp-tv-z]{25})&item=(wrk_[0-7][0-9a-hjkmnp-tv-z]{25})&ask=(ask_[0-7][0-9a-hjkmnp-tv-z]{25})$/.exec(detail);
+  const suffix = /\n(?:NyxBot can’t answer for you\. |To answer, start with (Q[a-f0-9]{10}) and a space\. Your exact words go to the workspace\. This code works for 7 days\.\n)Answer here: https?:\/\/[^\s/?#]+(\/\S+)$/.exec(detail);
   if (!suffix) return { detail };
-  const [, workspace, item, ask] = suffix;
-  if (!workspace || !item || !ask) return { detail };
+  const [, code, answerHref] = suffix;
+  if (!answerHref?.includes("&ask=") || !workspaceQuestionPath.test(answerHref)) return { detail };
   return {
     detail: detail.slice(0, suffix.index).replace(/ This is part of “([^“”]*)”\.$/, (_, title: string) =>
-      " " + t("This is part of “{{title}}”.", { title })) + "\n" + t("NyxBot can’t answer for you."),
-    answerHref: "/assistant/workspaces?" + new URLSearchParams({ workspace, item, ask }),
+      " " + t("This is part of “{{title}}”.", { title })) + "\n" + (code
+        ? t("To answer, start with {{code}} and a space. Your exact words go to the workspace. This code works for 7 days.", { code })
+        : t("NyxBot can’t answer for you.")),
+    answerHref,
   };
 }
 
@@ -316,6 +319,30 @@ function describeWorkspaceNotice(detail: string, t: typeof translateUi): EventNo
  */
 export function describeEventNotice(text: string, t = translateUi): EventNotice {
   const notice = text.trim();
+  const expired = /^(This code expired, so open the question in Workspaces|This code is no longer available, so open Workspaces) at https?:\/\/[^\s/?#]+(\/\S+)$/.exec(notice);
+  if (expired?.[2] && workspaceQuestionPath.test(expired[2])) {
+    return {
+      kind: "notice", tone: "warning", answerHref: expired[2],
+      summary: expired[2] === "/assistant/workspaces"
+        ? t("This code is no longer available, so open Workspaces.")
+        : t("This code expired, so open the question in Workspaces."),
+    };
+  }
+  switch (notice) {
+    case "Your answer was sent to the workspace.":
+      return { kind: "notice", tone: "success", summary: t("Your answer was sent to the workspace.") };
+    case "This question was already answered or canceled.":
+      return { kind: "notice", tone: "neutral", summary: t("This question was already answered or canceled.") };
+    case "The question changed. Read the current question and confirm a new answer.":
+      return { kind: "notice", tone: "warning", summary: t("The question changed. Check the current question in Workspaces.") };
+    case "The workspace did not accept this answer. Check the current question in Workspaces.":
+      return { kind: "notice", tone: "warning", summary: t("The workspace did not accept this answer.") };
+    case "Sending could not be confirmed. Try the same answer again before the code expires.":
+      return { kind: "notice", tone: "warning", summary: t("Delivery is unconfirmed. You can try sending this same answer again.") };
+    case "This answer cannot be sent. Open the question in Workspaces.":
+    case "This confirmation is expired, changed or unavailable. Check the current question in Workspaces.":
+      return { kind: "notice", tone: "warning", summary: t("Check the current question in Workspaces before answering.") };
+  }
   const workspace = describeWorkspaceNotice(notice, t);
   if (workspace) return workspace;
   const limit = workspaceLimitNotice(notice, t);

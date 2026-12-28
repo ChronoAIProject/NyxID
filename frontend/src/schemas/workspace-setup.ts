@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { workspaceQuestionPath } from "@/lib/assistant/workspace-question";
 import { nyxAgentAccessModeSchema as mode } from "./assistant-nyxagent";
 
 export const assignment = z.enum(["owner", "department", "workspace"]);
@@ -81,7 +82,13 @@ const sharing = z.object({
   generation: z.number().int().nonnegative(), expires_at: z.iso.datetime({ offset: true }),
 });
 export type Sharing = z.infer<typeof sharing>;
-export const proposalList = z.object({ proposals: z.array(reference), sharing: sharing.optional(), cma_button: z.string().max(64).optional(), computer_button: z.string().max(64).optional(), settings_button: z.string().max(64).optional(), leave_button: z.string().max(64).optional() });
+const proposedAnswer = z.object({
+  question_path: z.string().regex(workspaceQuestionPath).optional(),
+  code: z.string().regex(/^D[a-f0-9]{10}$/), text: z.string().min(1).max(3000),
+  expires_at: z.string().datetime({ offset: true }), confirmed: z.boolean(),
+});
+export type ProposedAnswer = z.infer<typeof proposedAnswer>;
+export const proposalList = z.object({ answers: z.array(proposedAnswer).max(8).optional(), proposals: z.array(reference), sharing: sharing.optional(), cma_button: z.string().max(64).optional(), computer_button: z.string().max(64).optional(), settings_button: z.string().max(64).optional(), leave_button: z.string().max(64).optional() });
 export const proposal = reference.extend({
   can_choose_department: z.boolean().optional(), can_choose_access: z.boolean().optional(), needs_review: z.boolean().optional(), changed_agents: z.array(ref).optional(),
   refresh_required: z.boolean().optional(), create_ready: z.boolean().optional(), daily_starts: z.number().int().positive().optional(),
