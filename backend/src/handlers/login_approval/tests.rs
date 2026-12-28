@@ -46,13 +46,13 @@ async fn exercise_identity(
         let setup = mfa_service::setup_totp(&db, &state.encryption_keys, &actor_id, &email)
             .await
             .unwrap();
-        let totp = totp_rs::TOTP::from_url(setup.qr_code_url).unwrap();
+        let totp = totp_rs::Totp::from_url(setup.qr_code_url).unwrap();
         let codes = mfa_service::verify_totp_setup(
             &db,
             &state.encryption_keys,
             &setup.factor_id,
             &actor_id,
-            &totp.generate_current().unwrap(),
+            &totp.generate_current().to_string(),
             None,
             None,
         )
@@ -396,7 +396,7 @@ async fn exercise_identity(
             .post(format!("{approval}/mfa"))
             .header("Origin", &origin)
             .header("Cookie", &cookie)
-            .json(&json!({"code": if recovery { recovery_code.clone().unwrap() } else { totp.generate((chrono::Utc::now().timestamp() as u64 / 30 + 1) * 30) }}))
+            .json(&json!({"code": if recovery { recovery_code.clone().unwrap() } else { totp.generate((chrono::Utc::now().timestamp() as u64 / 30 + 1) * 30).to_string() }}))
             .send()
             .await
             .unwrap();

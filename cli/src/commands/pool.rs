@@ -497,7 +497,7 @@ fn print_candidates(output: OutputFormat, result: &Value) -> Result<()> {
         eprintln!("Connection inventory. Use --method and --path to check an operation.");
     }
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_header([
         "Service",
         "Binding",
@@ -584,7 +584,7 @@ fn print_pool_list(output: OutputFormat, pools: &Value) -> Result<()> {
                 }
 
                 let mut table = Table::new();
-                table.load_preset(UTF8_FULL_CONDENSED);
+                table.load_style(UTF8_FULL_CONDENSED);
                 table.set_header(["ID", "Slug", "Name", "Strategy", "Members", "Active"]);
                 for pool in items {
                     let id = pool
@@ -680,7 +680,7 @@ fn print_pool_detail(pool: &Value) {
     {
         eprintln!();
         let mut table = Table::new();
-        table.load_preset(UTF8_FULL_CONDENSED);
+        table.load_style(UTF8_FULL_CONDENSED);
         table.set_header([
             "Connection",
             "Priority",

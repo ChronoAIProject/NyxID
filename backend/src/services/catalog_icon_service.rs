@@ -54,8 +54,7 @@ pub fn validate(svg: &str) -> AppResult<()> {
         let empty = matches!(&event, Event::Empty(_));
         match event {
             Event::Start(e) | Event::Empty(e) => {
-                let name = e.name();
-                let tag = std::str::from_utf8(name.as_ref()).map_err(|_| invalid())?;
+                let tag = e.name().into_inner();
                 if !matches!(
                     tag,
                     "svg"
@@ -85,14 +84,14 @@ pub fn validate(svg: &str) -> AppResult<()> {
                     root = true;
                     if !e
                         .attributes()
-                        .any(|a| a.is_ok_and(|a| a.key.as_ref() == b"viewBox"))
+                        .any(|a| a.is_ok_and(|a| a.key.as_ref() == "viewBox"))
                     {
                         return Err(invalid());
                     }
                 }
                 for attr in e.attributes() {
                     let attr = attr.map_err(|_| invalid())?;
-                    let key = std::str::from_utf8(attr.key.as_ref()).map_err(|_| invalid())?;
+                    let key = attr.key.into_inner();
                     if !matches!(
                         key,
                         "xmlns"
@@ -196,7 +195,7 @@ pub fn validate(svg: &str) -> AppResult<()> {
             Event::DocType(_) | Event::PI(_) | Event::CData(_) | Event::GeneralRef(_) => {
                 return Err(invalid());
             }
-            Event::Text(t) if depth == 0 && !t.iter().all(u8::is_ascii_whitespace) => {
+            Event::Text(t) if depth == 0 && !t.as_bytes().iter().all(u8::is_ascii_whitespace) => {
                 return Err(invalid());
             }
             Event::Eof => break,
@@ -307,7 +306,12 @@ mod tests {
             "<path style=\"fill:red\"/>",
             "<path fill=\"url(https://example.com/a)\"/>",
         ] {
-            assert!(validate(&format!("<svg viewBox=\"0 0 24 24\">{body}</svg>")).is_err());
+            assert!(
+                validate(&format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">{body}</svg>"
+                ))
+                .is_err()
+            );
         }
         assert!(validate("<!DOCTYPE svg><svg viewBox=\"0 0 1 1\"/>").is_err());
         assert!(
@@ -319,7 +323,7 @@ mod tests {
         assert!(validate("<svg viewBox=\"0 0 1 1\"/><svg viewBox=\"0 0 1 1\"/>").is_err());
         assert!(
             validate(
-                r#"<svg viewBox="0 0 1 1"><path fill="u&#114;l(https://example.com)"/></svg>"#
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><path fill="u&#114;l(https://example.com)"/></svg>"#
             )
             .is_err()
         );

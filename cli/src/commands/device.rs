@@ -341,7 +341,7 @@ fn print_approval_table(response: &ApproveDeviceResponse) {
     let api_key_id = short_id(&response.api_key_id);
     let node_id = short_id(&response.node_id);
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_header(["Device", "HW ID", "API Key", "Node", "Org"]);
     table.add_row([
         response.device_label.as_str(),

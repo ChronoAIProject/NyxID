@@ -192,7 +192,7 @@ async fn run_channel(command: ChannelEventChannelCommands) -> Result<()> {
                         return Ok(());
                     }
                     let mut table = Table::new();
-                    table.load_preset(UTF8_FULL_CONDENSED);
+                    table.load_style(UTF8_FULL_CONDENSED);
                     table.set_header(["ID", "Channel ID", "Type", "Agent Key", "Active"]);
                     for conv in devices {
                         let id = conv["id"].as_str().unwrap_or("-");

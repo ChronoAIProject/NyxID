@@ -264,8 +264,9 @@ reqwest clients and WSS connectors share `cli/src/tls.rs`. `self_update` is used
 only for local archive extraction (`Extract`), not its HTTP/download APIs.
 The node IFTTT adapter accepts a builder; the CLI supplies the shared TLS builder
 instead of calling the adapter crate's default-client singleton.
-Sigstore 0.13's `SigstoreTrustRoot::new` constructs a private tough HTTP client
-and exposes no injection hook. The CLI instead builds a separate client with shared TLS roots and tough's
+Sigstore 0.16 accepts a custom HTTP client. NyxID also needs durable TUF rollback
+state, its mirror policy and resumable downloads, so it keeps the dedicated
+transport. The CLI builds a separate client with shared TLS roots and tough's
 original timeouts/default headers (never GitHub Authorization) and range recovery.
 Timeouts, dropped or broken transfers, 5xx and 429 answers are repeated at most six
 times, with waits that double from 250 ms to 4 seconds or follow `Retry-After` up to
@@ -273,7 +274,7 @@ times, with waits that double from 250 ms to 4 seconds or follow `Retry-After` u
 through `tough::Transport` in `commands/update_attestation/trust.rs`, authenticates the TUF
 target, then calls Sigstore's parsing-only constructor. The bootstrap signing
 root in `cli/resources/sigstore-root.json` is copied byte-for-byte from
-sigstore 0.13.0's `trust_root/prod/root.json` (upstream sigstore-rs, Apache-2.0).
+sigstore 0.16.0's `trust_root/prod/root.json` (upstream sigstore-rs, Apache-2.0).
 When upgrading Sigstore, review this bootstrap root alongside that dependency;
 normal TUF root rotation remains signature-verified. TLS CA configuration never
 bypasses TUF/attestation verification.

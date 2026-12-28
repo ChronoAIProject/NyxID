@@ -681,9 +681,15 @@ fn verify_dsse_signature(
     envelope: &DsseEnvelope,
     payload: &[u8],
 ) -> Result<()> {
-    let verification_key =
-        CosignVerificationKey::try_from(&certificate.tbs_certificate.subject_public_key_info)
-            .context("Failed to extract attestation certificate public key")?;
+    // Sigstore and our SCT parser use different versions of x509-cert.
+    // Pass the full SPKI, including its algorithm and parameters, across that boundary.
+    let spki = certificate
+        .tbs_certificate
+        .subject_public_key_info
+        .to_der()
+        .context("Failed to encode attestation certificate public key")?;
+    let verification_key = CosignVerificationKey::try_from_der(&spki)
+        .context("Failed to extract attestation certificate public key")?;
     let signature = envelope
         .signatures
         .first()

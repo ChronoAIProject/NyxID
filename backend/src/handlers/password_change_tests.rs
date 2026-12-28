@@ -730,13 +730,13 @@ async fn password_change_pending_mfa_is_not_a_first_party_human_session() {
     let setup = mfa_service::setup_totp(&state.db, &state.encryption_keys, &user.id, &user.email)
         .await
         .unwrap();
-    let totp = totp_rs::TOTP::from_url(setup.qr_code_url).unwrap();
+    let totp = totp_rs::Totp::from_url(setup.qr_code_url).unwrap();
     let recovery = mfa_service::verify_totp_setup(
         &state.db,
         &state.encryption_keys,
         &setup.factor_id,
         &user.id,
-        &totp.generate_current().unwrap(),
+        &totp.generate_current().to_string(),
         None,
         None,
     )
@@ -1003,13 +1003,13 @@ async fn password_change_cancels_pending_proofs_and_other_completed_mfa_sessions
     let setup = mfa_service::setup_totp(&state.db, &state.encryption_keys, &user.id, &user.email)
         .await
         .unwrap();
-    let totp = totp_rs::TOTP::from_url(setup.qr_code_url).unwrap();
+    let totp = totp_rs::Totp::from_url(setup.qr_code_url).unwrap();
     let recovery = mfa_service::verify_totp_setup(
         &state.db,
         &state.encryption_keys,
         &setup.factor_id,
         &user.id,
-        &totp.generate_current().unwrap(),
+        &totp.generate_current().to_string(),
         None,
         None,
     )

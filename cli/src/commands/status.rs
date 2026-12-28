@@ -130,7 +130,7 @@ fn print_table_output(user: &Value, services: &Value, api_keys: &Value, nodes: &
         eprintln!("  unavailable with this key's scope");
     } else if svc_count > 0 {
         let mut table = Table::new();
-        table.load_preset(UTF8_FULL_CONDENSED);
+        table.load_style(UTF8_FULL_CONDENSED);
         table.set_header(["ID", "Slug", "Endpoint", "Status"]);
 
         for svc in svc_list.unwrap() {
@@ -161,7 +161,7 @@ fn print_table_output(user: &Value, services: &Value, api_keys: &Value, nodes: &
         eprintln!("  unavailable with this key's scope");
     } else if key_count > 0 {
         let mut table = Table::new();
-        table.load_preset(UTF8_FULL_CONDENSED);
+        table.load_style(UTF8_FULL_CONDENSED);
         table.set_header(["ID", "Name", "Scopes", "Services", "Nodes"]);
 
         for key in key_list.unwrap() {
@@ -199,7 +199,7 @@ fn print_table_output(user: &Value, services: &Value, api_keys: &Value, nodes: &
         eprintln!("  unavailable with this key's scope");
     } else if node_count > 0 {
         let mut table = Table::new();
-        table.load_preset(UTF8_FULL_CONDENSED);
+        table.load_style(UTF8_FULL_CONDENSED);
         table.set_header(["ID", "Name", "Status", "Last Seen"]);
 
         for node in node_list.unwrap() {

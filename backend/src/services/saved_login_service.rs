@@ -15,8 +15,8 @@ use mongodb::{
     bson::{self, doc},
 };
 use serde::Deserialize;
-use totp_rs::{Algorithm, Secret, TOTP};
-use zeroize::{Zeroize, Zeroizing};
+use totp_rs::{Algorithm, Builder, Secret, Totp};
+use zeroize::Zeroizing;
 
 use crate::{
     crypto::aes::EncryptionKeys,
@@ -98,28 +98,31 @@ pub fn validate(input: &Input) -> AppResult<()> {
         }
     }
     if let Some(secret) = &input.totp_secret {
-        let mut totp = parse_totp(secret)?;
-        totp.secret.zeroize();
+        parse_totp(secret)?;
     }
     Ok(())
 }
 
-fn parse_totp(value: &str) -> AppResult<TOTP> {
+fn parse_totp(value: &str) -> AppResult<Totp> {
     if value.starts_with("otpauth://") {
-        TOTP::from_url(value).map_err(|_| invalid())
+        Totp::from_url(value).map_err(|_| invalid())
     } else {
-        let secret = Secret::Encoded(value.to_owned())
-            .to_bytes()
-            .map_err(|_| invalid())?;
-        TOTP::new(Algorithm::SHA1, 6, 1, 30, secret, None, String::new()).map_err(|_| invalid())
+        let secret = Secret::try_from_base32(value).map_err(|_| invalid())?;
+        Builder::new()
+            .with_algorithm(Algorithm::SHA1)
+            .with_digits(6)
+            .with_step_duration(30)
+            .with_secret(secret)
+            .build()
+            .map_err(|_| invalid())
     }
 }
 
 pub fn one_time_code(value: &str, time: u64) -> AppResult<Zeroizing<String>> {
-    let mut totp = parse_totp(value)?;
-    let code = Zeroizing::new(totp.generate(time));
-    totp.secret.zeroize();
-    Ok(code)
+    // Both Totp and Token zeroize on drop with the zeroize feature.
+    Ok(Zeroizing::new(
+        parse_totp(value)?.generate(time).to_string(),
+    ))
 }
 
 pub async fn list(db: &Database, actor: &str, owner: &str) -> AppResult<Vec<SavedLogin>> {
@@ -414,8 +417,7 @@ pub(super) fn validate_plaintext(field: &str, value: &[u8]) -> AppResult<()> {
         return Err(AppError::Internal("Saved login secret is invalid".into()));
     }
     if field == "totp_secret_encrypted" {
-        let mut totp = parse_totp(text)?;
-        totp.secret.zeroize();
+        parse_totp(text)?;
     }
     Ok(())
 }

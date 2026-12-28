@@ -141,7 +141,7 @@ fn print_bindings_table(response: &Value) {
     }
 
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED).set_header(vec![
+    table.load_style(UTF8_FULL_CONDENSED).set_header(vec![
         "Hash (prefix)",
         "Application",
         "External account",

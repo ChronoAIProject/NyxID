@@ -161,7 +161,7 @@ pub async fn run(command: ProfileCommands) -> Result<()> {
                         }
 
                         let mut table = Table::new();
-                        table.load_preset(UTF8_FULL_CONDENSED);
+                        table.load_style(UTF8_FULL_CONDENSED);
                         table.set_header([
                             "Client ID",
                             "App Name",

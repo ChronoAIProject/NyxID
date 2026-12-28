@@ -171,7 +171,7 @@ pub async fn run(command: DeveloperAppCommands) -> Result<()> {
                     match items {
                         Some(items) if !items.is_empty() => {
                             let mut table = Table::new();
-                            table.load_preset(UTF8_FULL_CONDENSED);
+                            table.load_style(UTF8_FULL_CONDENSED);
                             table.set_header([
                                 "ID",
                                 "Name",
