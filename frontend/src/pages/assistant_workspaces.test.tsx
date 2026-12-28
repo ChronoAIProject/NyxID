@@ -5005,3 +5005,156 @@ it("shows one column at a time on a phone and starts with what is going on", asy
   expect(await screen.findByRole("link", { name: "Task 2" })).toBeVisible();
   expect(screen.queryByRole("link", { name: "Task 1" })).toBeNull();
 });
+
+const review = { conversation: "nyxa-" + "1".repeat(32), card: "abdc1234-1234-4000-8000-111111111111" };
+const reviewHref = "/assistant?c=" + review.conversation + "&card=" + review.card;
+const askId = "ask_00000000000000000000000009";
+
+function enableReviews() {
+  const user = useAuthStore.getState().user!;
+  useAuthStore.setState({ user: { ...user, capabilities: { ...user.capabilities!,
+    enabled_features: ["assistant:workspaces", "assistant:guild", "assistant:nyxagent-engine", "assistant:workspace-org-agents"] } } });
+}
+
+it("links only the owner's exact permission from Needs you until a live decision", async () => {
+  enableReviews();
+  let pending = true;
+  const wait = { status: "waiting", waiting_for: { type: "authorization", reason: "Waiting for you" } };
+  boardResponses(() => [
+    boardWork(1, pending ? { ...wait, assignee: { type: "department", id: second.id }, approval_agent: agent.id, approval_review: review }
+      : { revision: 2, status: "working" }),
+    boardWork(2, { ...wait, assignee: { type: "department", id: second.id }, approval_owner: "Taylor" }),
+  ]);
+  await showBoard(true);
+  expect(await lane("Needs you").findByRole("link", { name: "Review" })).toHaveAttribute("href", reviewHref);
+  expect(lane("Waiting").getByText("Waiting for Taylor")).toBeVisible();
+  expect(lane("Waiting").queryByRole("link", { name: "Review" })).toBeNull();
+  pending = false;
+  act(() => { event("live"); event("changed", next); });
+  expect(await lane("In progress").findByRole("link", { name: "Task 1" })).toBeVisible();
+  expect(lane("Needs you").queryByRole("link", { name: "Review" })).toBeNull();
+});
+
+it.each(["list", "detail", "work", "team"])("links a direct permission to the same hidden card from %s", async view => {
+  enableReviews();
+  if (view === "detail" || view === "work") location.item = item;
+  if (view === "work" || view === "team") location.map = view;
+  const task = { ...entry, status: "waiting", assignee: editor, approval_agent: agent.id, approval_review: review,
+    waiting_for: { type: "authorization", reason: "Waiting for you" } };
+  mapResponses(v => {
+    if (v === "work") return { as_of: position, items: [task] };
+    if (v === "item") return task;
+    if (v === "questions") return { items: [] };
+    if (v === "team") return mapTeam;
+    if (v === "work_tree") return { root_id: item, partial: false, left_out: 0, as_of: position,
+      items: [{ ...task, waiting_for: undefined, asks: [], handoffs: 0 }], agents: [], outside: [] };
+  });
+  show();
+  expect(await screen.findByRole("link", { name: "Review" })).toHaveAttribute("href", reviewHref);
+  expect(actions).toEqual([]);
+});
+
+it.each(["question", "routing", "decision", "review"])("reviews an open %s for this member from the list", async kind => {
+  enableReviews();
+  mapResponses(v => {
+    if (v === "work") return { as_of: position, items: [{ ...entry, status: "waiting" }, boardWork(2, { status: "in_review" })] };
+    if (v === "waits") return { items: [{ id: askId, item, kind, to: person },
+      { id: askId.slice(0, -1) + "8", item: boardWork(2).id, kind, to: lead }] };
+  });
+  show();
+  expect(await screen.findByRole("link", { name: "Review" })).toHaveAttribute("href",
+    "/assistant/workspaces?workspace=" + workspace + "&item=" + item + "&ask=" + askId);
+  expect(actions).toEqual([]);
+});
+
+it("opens the existing organization request in place and sends only the reviewed decision", async () => {
+  enableReviews();
+  location.item = item;
+  status = "waiting";
+  const target = { card: review.card, agent_id: "specialist", organization_id: "org" };
+  planning = { assignee: editor, local_wait: { work: "start", reason: "review" }, approval_review: target };
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const path = "/assistant/nyxagent/workspaces/reviews/" + target.card;
+  const decisions: unknown[] = [];
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.endpoint !== path) return request(args);
+    if (args.init.method === "POST") {
+      decisions.push(JSON.parse(String(args.init.body)));
+      return new Response(null, { status: 204 });
+    }
+    return Response.json({ ...target, id: target.card, workspace_id: workspace, item, agent: "Editor",
+      confirmation: { risk: "sensitive", reason: "access_mode", access_mode: "ask_every_time" },
+      version: "current", summary: "Publish notes", request: '{"name":"publish","arguments":{"title":"Full draft"}}' });
+  };
+  mapResponses(v => v === "questions" ? { items: [] } : undefined);
+  show();
+  const button = await screen.findByRole("button", { name: "Review" });
+  expect(screen.queryByText(/Open Approvals/)).toBeNull();
+  await userEvent.click(button);
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(await dialog.findByText(/Full draft/)).toBeVisible();
+  expect(dialog.getByText(/Your access mode/)).toBeVisible();
+  expect(dialog.getByRole("button", { name: "Allow" })).toBeEnabled();
+  await userEvent.click(dialog.getByRole("button", { name: "Deny" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(decisions).toEqual([{ version: "current", allow: false }]);
+  expect(actions).toEqual([]);
+});
+
+it.each(["question", "routing", "decision", "review"])("opens the existing %s controls from Review on the work page", async kind => {
+  enableReviews();
+  location.item = item;
+  status = "waiting";
+  askKind = kind;
+  options = ["continue", "cancel"];
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Review" }));
+  if (kind === "review") {
+    expect(screen.getByRole("button", { name: "Request changes" }).closest("article")).toHaveFocus();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  } else {
+    const dialog = within(await screen.findByRole("dialog"));
+    if (kind === "question") expect(dialog.getByLabelText("Your answer")).toBeVisible();
+    if (kind === "routing") expect(dialog.getByRole("heading", { name: "Choose a worker" })).toBeVisible();
+    if (kind === "decision") expect(dialog.getByLabelText("Decision")).toHaveValue("");
+  }
+  expect(actions).toEqual([]);
+});
+
+it("keeps the board return path on a question addressed to me", async () => {
+  enableReviews();
+  const row = boardWork(1, { status: "waiting" });
+  boardResponses(() => [row], name => name === "waits" ? { items: [{ id: askId, item: row.id, kind: "question", to: person }] } : undefined);
+  await showBoard(true);
+  expect(await lane("Needs you").findByRole("link", { name: "Review" })).toHaveAttribute("href",
+    "/assistant/workspaces?workspace=" + workspace + "&item=" + row.id + "&ask=" + askId + "&board=1");
+});
+
+it("shows the spending limit and detail inside the linked decision before any choice", async () => {
+  enableReviews();
+  location.item = item;
+  location.ask = askId;
+  status = "waiting";
+  mapResponses(view => view === "questions" ? { items: [{
+    id: askId, state: "open", from: agent.owner, to: person,
+    body: { kind: "decision", reason: "spend_per_root", detail: "Check the draft budget.", options: ["continue", "cancel"] },
+  }] } : undefined);
+  show();
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByText(/The spending limit for this work was reached\./)).toBeVisible();
+  expect(dialog.getByText(/Check the draft budget\./)).toBeVisible();
+  expect(dialog.getByLabelText("Decision")).toHaveValue("");
+  expect(dialog.getByRole("button", { name: "Make a decision" })).toBeDisabled();
+  expect(actions).toEqual([]);
+});
+
+it("does not show Review without the workspace agent feature, even for a cached approval", async () => {
+  location.item = item;
+  status = "waiting";
+  planning = { assignee: editor, approval_review: review };
+  askKind = "question";
+  show();
+  expect(await screen.findByRole("button", { name: "Answer" })).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Review" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Review" })).toBeNull();
+});

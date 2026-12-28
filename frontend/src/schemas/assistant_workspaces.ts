@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isNyxAgentConversationId } from "@/lib/assistant/conversation-ids";
 
 export const id = (prefix: string) => z.string().regex(new RegExp(`^${prefix}_[0-7][0-9a-hjkmnp-tv-z]{25}$`));
 export const workspaceId = id("wsp");
@@ -86,6 +87,13 @@ type DepartmentFields = {
 };
 export const connection = z.object({ computer: z.boolean().optional(), runtime_id: id("rtm"), delivery_state: z.string(), scopes: z.array(z.string()).default([]) });
 const result = z.object({ summary: z.string(), values: z.record(z.string(), z.unknown()).optional() }).nullish();
+export const approvalFields = {
+  approval_owner: z.string().optional(),
+  approval_review: z.union([
+    z.object({ conversation: z.string().refine(isNyxAgentConversationId), card: z.uuid() }),
+    z.object({ card: z.uuid(), organization_id: z.string().min(1), agent_id: z.string().min(1) }),
+  ]).optional(),
+};
 const expectedValue = z.object({
   name: z.string(), type: z.string(), required: z.boolean().optional(),
   choices: z.array(z.string()).optional(), description: z.string().optional(),
@@ -110,7 +118,7 @@ export const workItem = z.object({
   closed_at: z.string().nullish(),
   started_from: z.object({ id: itemId, key: z.string() }).optional(),
   cost: z.object({ item: cost, parts: cost.nullish() }).optional(),
-  local_wait: localWait, approval_agent: id("agt").optional(),
+  ...approvalFields, local_wait: localWait, approval_agent: id("agt").optional(),
   limits,
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
   assignee: actor.nullish(), result, failure,

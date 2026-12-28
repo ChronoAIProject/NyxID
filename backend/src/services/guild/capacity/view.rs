@@ -10,6 +10,7 @@ use std::collections::HashMap;
 pub(crate) enum Surface {
     Item,
     Items,
+    Facts,
     Agents,
     Team,
     Activity,
@@ -40,7 +41,7 @@ impl Surface {
     fn id(self, row: &Value) -> Option<&str> {
         match self {
             Self::Activity => row["item"]["id"].as_str(),
-            Self::Item | Self::Items
+            Self::Item | Self::Items | Self::Facts
                 if !matches!(
                     row["status"].as_str(),
                     Some("queued" | "waiting" | "in_review" | "working")
@@ -97,17 +98,24 @@ pub(crate) async fn annotate(
         rows,
     ))
     .await?;
-    if let Some(viewer) = viewer {
-        approvals(
-            &state.db,
+    let review_enabled = if let Some(viewer) = viewer
+        && matches!(surface, Surface::Item | Surface::Items)
+        && rows.iter().any(|row| permission_wait(row, None))
+        && Box::pin(super::super::registration::enabled(&state.db, viewer)).await?
+    {
+        Box::pin(approvals(
+            state,
             &config.runtime_id,
             workspace,
             viewer,
             surface,
             rows,
-        )
+        ))
         .await?;
-    }
+        true
+    } else {
+        false
+    };
     let ids: Vec<_> = rows.iter().filter_map(|r| surface.id(r)).collect();
     if ids.is_empty() {
         return Ok(());
@@ -148,7 +156,7 @@ pub(crate) async fn annotate(
                 continue;
             };
             let assigned = match (surface, budget) {
-                (Surface::Item | Surface::Items, Budget::Work) => {
+                (Surface::Item | Surface::Items | Surface::Facts, Budget::Work) => {
                     if visible["status"] != "queued" || visible["assignee"]["type"] == "member" {
                         continue;
                     }
@@ -294,6 +302,7 @@ pub(crate) async fn annotate(
     }
     let deadline = tokio::time::Instant::now() + limits::DIRECTORY_TIMEOUT;
     let mut reviewers = HashMap::new();
+    let mut review_locators = HashMap::new();
     for (row, work) in &pending {
         let (Ok(id), Ok(owner)) = (row.get_str(key), row.get_str("user_id")) else {
             continue;
@@ -364,6 +373,19 @@ pub(crate) async fn annotate(
             } else {
                 false
             };
+            if mine
+                && review_enabled
+                && *work == "start"
+                && let (Ok(agent), Ok(remote)) = (row.get_str("agent_id"), row.get_str("remote_id"))
+            {
+                review_locators.insert(
+                    id.to_owned(),
+                    (
+                        remote.to_owned(),
+                        json!({"card":card,"agent_id":agent,"organization_id":owner}),
+                    ),
+                );
+            }
             json!({"work":work,"reason":if mine{"review"}else{"approval"}})
         } else {
             continue;
@@ -374,52 +396,112 @@ pub(crate) async fn annotate(
         if let Some(id) = surface.id(row)
             && let Some(wait) = waits.get(id)
         {
+            if wait["reason"] == "review"
+                && let Some((agent, locator)) = review_locators.get(id)
+                && permission_wait(row, Some(agent))
+            {
+                row["approval_review"] = locator.clone();
+            }
             row["local_wait"] = wait.clone();
         }
     }
     Ok(())
 }
 
-// Work for a department names no agent while it waits. Only the owner of the
-// personal agent that paused it learns that it waits for their approval.
+// Work trees have a last holder instead of a waiting_for field. Neither
+// assignment nor holder alone identifies a request.
+fn permission_wait(row: &Value, agent: Option<&str>) -> bool {
+    row["status"] == "waiting"
+        && (row["waiting_for"]["type"] == "authorization"
+            || (row.get("waiting_for").is_none() && row.get("holder").is_some()))
+        && matches!(
+            row["assignee"]["type"].as_str(),
+            Some("agent" | "department")
+        )
+        && agent.is_none_or(|id| {
+            [&row["assignee"], &row["holder"]].into_iter().all(|party| {
+                party["type"] != "member" && (party["type"] != "agent" || party["id"] == id)
+            })
+        })
+}
+
 async fn approvals(
-    db: &Database,
+    state: &AppState,
     runtime: &str,
     workspace: &str,
     viewer: &str,
     surface: Surface,
     rows: &mut [Value],
 ) -> AppResult<()> {
-    if !matches!(surface, Surface::Item | Surface::Items) {
-        return Ok(());
-    }
     let ids: Vec<_> = rows
         .iter()
-        .filter(|row| {
-            row["status"] == "waiting"
-                && row["waiting_for"]["type"] == "authorization"
-                && row["assignee"]["type"] == "department"
-        })
+        .filter(|row| permission_wait(row, None))
         .filter_map(|row| surface.id(row))
         .collect();
     if ids.is_empty() {
         return Ok(());
     }
-    let mut cursor = db
-        .collection::<Document>(guild_run::COLLECTION_NAME)
-        .find(
-            doc! {"runtime_id":runtime,"workspace_id":workspace,"item":{"$in":ids},
-            "user_id":viewer,"owner_kind":{"$ne":"organization"},"phase":"waiting",
+    // Join only a pending card for the exact receipt and share. Project the
+    // private link only for the owner. The card endpoint rechecks authority.
+    let mut cursor = state.db.collection::<Document>(guild_run::COLLECTION_NAME).aggregate([
+        doc! {"$match":{"runtime_id":runtime,"workspace_id":workspace,"item":{"$in":ids},
+            "owner_kind":{"$ne":"organization"},"phase":"waiting",
             "reason":super::super::worker::authorization::WAIT,"card":{"$type":"string"},
-            "answered":{"$ne":true},"revoked":{"$ne":true}},
-        )
-        .projection(doc! {"item":1,"remote_id":1})
-        .await?;
+            "answered":{"$ne":true},"revoked":{"$ne":true}}},
+        doc! {"$lookup":{"from":crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            "localField":"card","foreignField":"_id","as":"request",
+            "let":{"run":"$_id","thread":"$conversation_id","owner":"$user_id","agent":"$agent_id","turn":"$turn_id"},
+            "pipeline":[{"$match":{"status":"pending","decider":"user","expires_at":{"$gt":DateTime::now()},
+                "$expr":{"$and":[{"$eq":["$continuation_receipt_id","$$run"]},{"$eq":["$creation_turn_id","$$turn"]},
+                {"$eq":["$conversation_id","$$thread"]},{"$eq":["$requester_agent_id","$$agent"]},{"$eq":["$user_id","$$owner"]}]}}},
+                {"$project":{"_id":1}}]}},
+        doc! {"$unwind":"$request"},
+        doc! {"$lookup":{"from":crate::models::guild_share::COLLECTION_NAME,
+            "localField":"agent_id","foreignField":"agent_id","as":"share",
+            "let":{"owner":"$user_id","remote":"$remote_id","generation":"$generation"},
+            "pipeline":[{"$match":{"workspace_id":workspace,"runtime_id":runtime,"desired":true,
+                "status":{"$in":["active","pending","retrying"]},"organization":null,
+                "$expr":{"$and":[{"$eq":["$user_id","$$owner"]},{"$eq":["$remote_id","$$remote"]},
+                    {"$eq":["$generation","$$generation"]},{"$eq":["$observed_generation","$$generation"]},
+                    {"$ne":["$ended_generation","$$generation"]}]}}},{"$project":{"member_id":1}}]}},
+        doc! {"$unwind":"$share"},
+        doc! {"$project":{"item":1,"remote_id":1,"member":"$share.member_id",
+            "link":{"$cond":[{"$eq":["$user_id",viewer]},{"conversation":"$conversation_id","card":"$card"},"$$REMOVE"]}}},
+    ]).await?;
+    let mut names = None;
     while let Some(run) = cursor.try_next().await? {
-        if let (Ok(item), Ok(agent)) = (run.get_str("item"), run.get_str("remote_id"))
-            && let Some(row) = rows.iter_mut().find(|row| surface.id(row) == Some(item))
-        {
-            row["approval_agent"] = json!(agent);
+        let (Ok(item), Ok(agent)) = (run.get_str("item"), run.get_str("remote_id")) else {
+            continue;
+        };
+        let Some(row) = rows
+            .iter_mut()
+            .find(|row| surface.id(row) == Some(item) && permission_wait(row, Some(agent)))
+        else {
+            continue;
+        };
+        if let Ok(link) = run.get_document("link") {
+            if let (Ok(conversation), Ok(card)) =
+                (link.get_str("conversation"), link.get_str("card"))
+            {
+                row["approval_agent"] = json!(agent);
+                row["approval_review"] = json!({"conversation":conversation,"card":card});
+            }
+        } else if let Ok(member) = run.get_str("member") {
+            if names.is_none() {
+                names = Some(
+                    Box::pin(super::super::owners::workspace_names(
+                        state, viewer, workspace,
+                    ))
+                    .await,
+                );
+            }
+            if let Some(name) = names
+                .as_ref()
+                .and_then(Option::as_ref)
+                .and_then(|book| book.member(member))
+            {
+                row["approval_owner"] = json!(name);
+            }
         }
     }
     Ok(())
@@ -436,7 +518,7 @@ async fn service_jobs(
     rows: &mut [Value],
 ) -> AppResult<()> {
     let team = matches!(surface, Surface::Team);
-    if !team && !matches!(surface, Surface::Item | Surface::Items) {
+    if !team && !matches!(surface, Surface::Item | Surface::Items | Surface::Facts) {
         return Ok(());
     }
     let ids: Vec<_> = rows.iter().filter_map(|row| surface.id(row)).collect();

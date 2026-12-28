@@ -13,7 +13,8 @@ import { team, wait } from "@/schemas/workspace-map";
 import { AssistantButton as Button } from "../ui/button";
 import { Capacity, ServiceWait } from "../workspace-capacity";
 import { card, focus } from "../workspace-map/canvas";
-import { waiting } from "../workspace-map/model";
+import { WorkReview } from "../workspace-reviews";
+import { myAsk, waiting } from "../workspace-map/model";
 import { Avatar } from "../workspace-map/team";
 import { asksByItem, claims, columnOf, columns, latest, openStatuses, sorted, type Column } from "./model";
 
@@ -30,6 +31,7 @@ type Props = {
   agents: { rows: Agent[] };
   departments: { rows: Department[] };
   me: string | null;
+  writable: boolean;
   who: (actor?: Actor | null) => string;
   label: (code: string) => string;
   /** What this work waits for, in words. */
@@ -66,7 +68,7 @@ function Filter({ title, all, choices, value, change }: {
   </NativeSelect>;
 }
 
-export default function WorkspaceBoard({ board, work, agents, departments, me, who, label, reason, approves, problem }: Props) {
+export default function WorkspaceBoard({ board, work, agents, departments, me, writable, who, label, reason, approves, problem }: Props) {
   const desktop = useMediaQuery("(min-width: 768px)");
   const [filters, setFilters] = useState({ department: "", agent: "", goal: "", goals: false });
   const [chosen, choose] = useState<Column>();
@@ -108,7 +110,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
     (item.assignee?.type === "agent" ? item.assignee.id : undefined);
   const group = (item: Item) => item.department_id ?? (item.assignee?.type === "department" ? item.assignee.id : undefined);
   const goal = (item: Item) => item.root_id ?? item.id;
-  const mine = (item: Item) => approves(item) || item.local_wait?.reason === "review" ||
+  const mine = (item: Item) => !!item.approval_review || approves(item) || item.local_wait?.reason === "review" ||
     !!me && !!asks.get(item.id)?.some(ask => ask.to.type === "member" && ask.to.id === me);
 
   const every = [...items.values()];
@@ -173,7 +175,9 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
         {item.status === "failed" ? <CircleAlert aria-hidden className="size-3.5" /> : <CircleSlash2 aria-hidden className="size-3.5" />}{label(item.status)}
       </p>}
       {!!lines.length && <p className={`type-secondary ${column === "you" ? "text-warning" : "text-text-secondary"}`}>{lines.join(" · ")}</p>}
-      {column !== "done" && <><Capacity wait={item.local_wait} /><ServiceWait job={item.service_wait} /></>}
+      {column !== "done" && <>{!item.approval_review && <Capacity wait={item.local_wait} />}<ServiceWait job={item.service_wait} /></>}
+      {column === "you" && writable && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
+        approval={item.approval_review} ask={myAsk(questions, me, item.unknown_review)} fromBoard />}
       {time && <time dateTime={time} title={new Date(time).toLocaleString(getFormattingLocale())} className={`block ${secondary}`}>
         {column === "done" ? t("Finished {{time}}", { time: formatRelativeTime(time) }) : t("Updated {{time}}", { time: formatRelativeTime(time) })}
       </time>}

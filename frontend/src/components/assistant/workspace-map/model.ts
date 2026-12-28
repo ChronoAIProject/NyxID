@@ -35,6 +35,11 @@ export function passReason(code?: string | null) {
   }
 }
 
+export function myAsk(asks: Ask[], me?: string | null, unknownReview?: boolean) {
+  return asks.find(a => a.id && me && a.to.type === "member" && a.to.id === me &&
+    (a.kind === "question" || a.kind === "routing" || a.kind === "decision" || (a.kind === "review" && !unknownReview)))?.id;
+}
+
 export function waiting(asks: Ask[], me: string | null | undefined, who: (a: Actor) => string) {
   if (!asks.length) return undefined;
   const mine = asks.filter(a => me && a.to.type === "member" && a.to.id === me);
@@ -102,8 +107,10 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     const members = open.filter(a => a.to.type === "member");
     const decision = item?.status === "waiting" && item.waiting_for?.type === "decision" &&
       !open.some(a => a.kind === "decision" && a.to.type === "agent");
-    if (!members.length && !decision) continue;
-    const text = waiting(members, me, who) ?? t("Decision needed");
+    const permission = item?.status === "waiting" && (item.approval_review ? t("Waiting for you") :
+      item.approval_owner && t("Waiting for {{name}}", { name: item.approval_owner }));
+    if (!members.length && !decision && !permission) continue;
+    const text = permission || waiting(members, me, who) || t("Decision needed");
     const request = { item: id, key: item?.key, text };
     const department = item?.department_id ?? (item?.assignee?.type === "department" ? item.assignee.id : undefined);
     const group = department ? departments.get(department) : undefined;
