@@ -79,7 +79,7 @@ pub(super) fn digest(params: &Value) -> String {
     )
 }
 
-fn business_name(params: &Value) -> Option<&str> {
+pub(super) fn business_name(params: &Value) -> Option<&str> {
     let name = params["name"].as_str()?;
     let name = if name == "nyx__call_tool" {
         params["arguments"]["tool_name"]

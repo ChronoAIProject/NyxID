@@ -855,11 +855,35 @@ async fn subagents_request_platform_services_and_execute_after_allow() {
             // Both call shapes ask for the same card; nothing executes yet.
             let mut ids = Vec::new();
             for direct in [true, false] {
-                let response = if direct {
-                    direct_call(&f, &auth, name, json!({})).await
-                } else {
-                    call(&f, &auth, name, json!({})).await
-                };
+                let context =
+                    crate::turn_trace::TurnContext::for_turn(f.chat.turn_id.as_deref().unwrap());
+                let (response, trace) =
+                    crate::turn_trace::capture(crate::turn_trace::scope(context, async {
+                        if direct {
+                            direct_call(&f, &auth, name, json!({})).await
+                        } else {
+                            call(&f, &auth, name, json!({})).await
+                        }
+                    }))
+                    .await;
+                let end = trace.last().unwrap();
+                assert_eq!(end["tool_outcome"], "waiting", "{trace:?}");
+                assert_eq!(end["tool_family"], "service_execution");
+                let cards: Vec<_> = trace
+                    .iter()
+                    .filter(|r| r["stage"].as_str().unwrap().starts_with("acknowledgement_"))
+                    .collect();
+                assert_eq!(cards.len(), 1);
+                assert_eq!(
+                    cards[0]["stage"],
+                    if direct {
+                        "acknowledgement_created"
+                    } else {
+                        "acknowledgement_reused"
+                    }
+                );
+                assert_eq!(cards[0]["span_id"], end["span_id"]);
+                assert!(!json!(trace).to_string().contains(name));
                 let refusal = result(response, true).await;
                 assert_eq!(refusal["error"], "acknowledgement_required");
                 assert_eq!(refusal["kind"], "service");

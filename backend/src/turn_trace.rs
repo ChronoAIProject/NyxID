@@ -380,6 +380,10 @@ pub(crate) enum Stage {
     SkillPreload,
     Engine,
     FirstOutput,
+    FirstText,
+    Model,
+    AcknowledgementCreated,
+    AcknowledgementReused,
     Mcp,
     Proxy,
     ProxyHeaders,
@@ -491,6 +495,57 @@ impl GuestServiceFailure {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolFamily {
+    ToolSearch,
+    ServiceDiscovery,
+    ServiceExecution,
+    Workspace,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolOutcome {
+    Success,
+    Waiting,
+    Rejected,
+    Failed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FailureKind {
+    Denied,
+    InvalidAcknowledgement,
+    PermissionMode,
+    ConnectionUnavailable,
+    ProviderResolution,
+    InvalidArguments,
+    Downstream,
+    Transport,
+    Policy,
+    Stopped,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ToolResult {
+    pub family: ToolFamily,
+    pub outcome: ToolOutcome,
+    pub failure: Option<FailureKind>,
+}
+
+/// A model marker identifies its enclosing proxy span. A card marker
+/// identifies the exact call that observed commit, even across replicas.
+pub(crate) fn current_milestone(stage: Stage) {
+    if let Some(context) = TurnContext::current() {
+        emit(Record::new(context, stage, Phase::Milestone));
+    }
+}
+
 fn trace_id<S: Serializer>(id: &Option<Uuid>, serializer: S) -> Result<S::Ok, S::Error> {
     match id {
         Some(id) => serializer.collect_str(&id.simple()),
@@ -547,6 +602,14 @@ struct Record {
     #[serde(skip_serializing_if = "Option::is_none")]
     guest_service_failure: Option<GuestServiceFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tool_family: Option<ToolFamily>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_outcome: Option<ToolOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_kind: Option<FailureKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     part_index: Option<u32>,
 }
 
@@ -573,6 +636,20 @@ impl Record {
             related_turn_id: None,
             gap_reason: None,
             guest_service_failure: None,
+            tool_family: None,
+            tool_outcome: None,
+            failure_kind: None,
+            process_ms: matches!(
+                stage,
+                Stage::Admission
+                    | Stage::FirstText
+                    | Stage::AcknowledgementCreated
+                    | Stage::AcknowledgementReused
+            )
+            .then(|| {
+                static ORIGIN: OnceLock<Instant> = OnceLock::new();
+                ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
+            }),
             part_index: None,
         }
     }
@@ -777,6 +854,15 @@ impl Operation {
         self.context
     }
     pub(crate) fn finish(&mut self, outcome: Outcome, status: Option<u16>, error: Option<u32>) {
+        self.finish_with_tool(outcome, status, error, None);
+    }
+    pub(crate) fn finish_with_tool(
+        &mut self,
+        outcome: Outcome,
+        status: Option<u16>,
+        error: Option<u32>,
+        tool: Option<ToolResult>,
+    ) {
         if self.finished {
             return;
         }
@@ -789,6 +875,11 @@ impl Operation {
             record.outcome = Some(outcome);
             record.http_status = status;
             record.error_code = error;
+            if let Some(tool) = tool {
+                record.tool_family = Some(tool.family);
+                record.tool_outcome = Some(tool.outcome);
+                record.failure_kind = tool.failure;
+            }
             emit(record);
         }
     }
