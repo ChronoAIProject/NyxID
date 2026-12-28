@@ -670,6 +670,7 @@ async fn directory_uses_only_active_session_memberships_and_its_own_principal() 
     .await
     .unwrap();
     let mut config = guild::configured();
+    config.url = server.uri().parse().unwrap();
     config.service_account_id = sa.client_id;
     let hash = crate::crypto::token::hash_token(config.service_account_secret.expose());
     state
@@ -2449,3 +2450,4 @@ async fn board_costs_exclude_siblings_and_do_not_total_a_hidden_part() {
     }
     state.db.drop().await.unwrap();
 }
+mod page_reads;

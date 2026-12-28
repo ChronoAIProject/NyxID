@@ -366,6 +366,9 @@ export function useNyxAgentAssistantChat({
     threadsLoaded: threads.threadsLoaded,
     /** The selected thread's row, once loaded. */
     conversation: selected,
+    // Older servers omit the hint. Wait for history before deciding.
+    workspaceCards: !!history.data && history.data.conversation.id === selectedConversationId &&
+      history.data.workspace_cards !== false,
     // Until adoption the page treats the draft as a new thread (no conversation id).
     session: viewId === selectedConversationId
       ? viewSession

@@ -155,13 +155,39 @@ pub(crate) fn own_message(task: &TaskAdmission, owner: &str) -> bool {
 
 async fn enabled(db: &Database, owner: &str) -> AppResult<bool> {
     let features = flags::personal_feature_snapshot(db, owner).await?;
-    Ok([
+    Ok(features_enabled(&features.enabled))
+}
+
+pub(crate) fn features_enabled(features: &[String]) -> bool {
+    [
         flags::WORKSPACE_SETUP_FLAG_KEY,
         flags::WORKSPACES_FLAG_KEY,
         flags::NYXAGENT_ENGINE_FLAG_KEY,
     ]
     .iter()
-    .all(|key| features.enabled.iter().any(|f| f == key)))
+    .all(|key| features.iter().any(|f| f == key))
+}
+
+// History only needs a hint. The list endpoint still checks the caller
+// and resolves each eligible review, button, draft and answer.
+pub(crate) fn card_lookup(owner: &str, conversation: &str) -> Document {
+    doc! {"$lookup":{
+        "from":crate::models::workspace_proposal::COLLECTION_NAME,
+        "pipeline":[
+            {"$match":{
+                "user_id":owner, "conversation_id":conversation,
+                "expires_at":{"$gt":bson::DateTime::now()},
+                "$or":[
+                    {"phase":"head"},
+                    {"phase":"proposal","generation":0},
+                    {"phase":"proposal","proposal_id":{"$regex":"^answer-D"}},
+                    {"phase":"proposal","approved_at":null,"$expr":{"$eq":["$_id","$proposal_id"]}}
+                ]
+            }},
+            {"$limit":1}, {"$project":{"_id":1}}
+        ],
+        "as":"cards"
+    }}
 }
 
 pub(crate) async fn visible(db: &Database, chat: &ChatAuthority) -> AppResult<bool> {

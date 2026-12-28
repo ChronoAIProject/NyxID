@@ -25,9 +25,9 @@ import { SharingDraft } from "./sharing";
 
 type Receipt = { id: string; message?: string; text: ReactNode };
 
-export default function WorkspaceProposals({ replyTurn, messageKey, ...scope }: Scope & { replyTurn?: string; messageKey?: string }) {
+export default function WorkspaceProposals({ replyTurn, messageKey, available = true, ...scope }: Scope & { replyTurn?: string; messageKey?: string; available?: boolean }) {
   useUiTranslation();
-  const list = useProposals(scope);
+  const list = useProposals(scope, available);
   const [selected, select] = useState<string>();
   // A live refresh can retire a button before its mutation returns. Only a
   // confirmed response may replace it with a result in this conversation.

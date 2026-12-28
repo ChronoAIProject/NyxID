@@ -1960,59 +1960,72 @@ async fn personal_flags_enabled_inner(
     person: &str,
     keys: &[&str],
 ) -> AppResult<Vec<String>> {
+    let rows: Vec<ScopedOverride> = db
+        .collection::<FeatureFlagOverride>(COLLECTION_NAME)
+        .aggregate(scoped_overrides(person, keys)?)
+        .with_type::<ScopedOverride>()
+        .await?
+        .try_collect()
+        .await?;
+    Ok(resolve_scoped_overrides(person, keys, rows))
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct ScopedOverride {
+    #[serde(flatten)]
+    row: FeatureFlagOverride,
+    membership_role: Option<OrgRole>,
+}
+
+pub(super) fn scoped_overrides(person: &str, keys: &[&str]) -> AppResult<Vec<bson::Document>> {
     for key in keys {
         if find_flag(key).is_none_or(|definition| definition.default_enabled) {
             return Err(AppError::Internal("Expected default-off code flags".into()));
         }
     }
-    #[derive(serde::Deserialize)]
-    struct ScopedOverride {
-        #[serde(flatten)]
-        row: FeatureFlagOverride,
-        membership_role: Option<OrgRole>,
-    }
     // Exclude unrelated orgs and people before cursor batching. The indexed
     // membership join stays inside this command, including for flag-off people.
     // Explicit disables can override a global or organization enable.
-    let rows: Vec<ScopedOverride> = db
-        .collection::<FeatureFlagOverride>(COLLECTION_NAME)
-        .aggregate(vec![
-            doc! {"$match": {
-                "flag_key":{"$in":with_followed(keys)}, "definition_id":null,
-                "$or":[
-                    {"org_user_id":{"$ne":null},"$or":[
-                        {"target_kind":{"$in":["org","role"]}},
-                        {"target_kind":"user","target_key":person},
-                    ]},
-                    {"org_user_id":null,"target_kind":"global","target_key":null},
-                    {"org_user_id":null,"target_kind":"user","target_key":person},
-                ],
-            }},
-            doc! {"$lookup": {
-                "from": crate::models::org_membership::COLLECTION_NAME,
-                "localField":"org_user_id", "foreignField":"org_user_id",
-                "pipeline":[
-                    {"$match":{"member_user_id":person,"revoked_at":null}},
-                    {"$project":{"_id":0,"role":1}},
-                ],
-                "as":"membership",
-            }},
-            doc! {"$set":{
-                "membership_role":{"$arrayElemAt":["$membership.role",0]},
-            }},
-            doc! {"$match":{"$or":[
-                {"org_user_id":null},
-                {"membership_role":{"$exists":true},"$expr":{"$or":[
-                    {"$ne":["$target_kind","role"]},
-                    {"$eq":["$target_key","$membership_role"]},
-                ]}},
+    Ok(vec![
+        doc! {"$match": {
+            "flag_key":{"$in":with_followed(keys)}, "definition_id":null,
+            "$or":[
+                {"org_user_id":{"$ne":null},"$or":[
+                    {"target_kind":{"$in":["org","role"]}},
+                    {"target_kind":"user","target_key":person},
+                ]},
+                {"org_user_id":null,"target_kind":"global","target_key":null},
+                {"org_user_id":null,"target_kind":"user","target_key":person},
+            ],
+        }},
+        doc! {"$lookup": {
+            "from": crate::models::org_membership::COLLECTION_NAME,
+            "localField":"org_user_id", "foreignField":"org_user_id",
+            "pipeline":[
+                {"$match":{"member_user_id":person,"revoked_at":null}},
+                {"$project":{"_id":0,"role":1}},
+            ],
+            "as":"membership",
+        }},
+        doc! {"$set":{
+            "membership_role":{"$arrayElemAt":["$membership.role",0]},
+        }},
+        doc! {"$match":{"$or":[
+            {"org_user_id":null},
+            {"membership_role":{"$exists":true},"$expr":{"$or":[
+                {"$ne":["$target_kind","role"]},
+                {"$eq":["$target_key","$membership_role"]},
             ]}},
-            doc! {"$unset":"membership"},
-        ])
-        .with_type::<ScopedOverride>()
-        .await?
-        .try_collect()
-        .await?;
+        ]}},
+        doc! {"$unset":"membership"},
+    ])
+}
+
+pub(super) fn resolve_scoped_overrides(
+    person: &str,
+    keys: &[&str],
+    rows: Vec<ScopedOverride>,
+) -> Vec<String> {
     let memberships: Vec<_> = rows
         .iter()
         .filter_map(|row| Some((row.row.org_user_id.clone()?, row.membership_role?)))
@@ -2023,13 +2036,13 @@ async fn personal_flags_enabled_inner(
         .into_iter()
         .map(|row| row.row)
         .partition(|row| row.org_user_id.is_some());
-    Ok(resolve_personal_definitions(
+    resolve_personal_definitions(
         keys.iter().map(|key| (*key, false, None)),
         &platform,
         &org_rows,
         &memberships,
         person,
-    ))
+    )
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

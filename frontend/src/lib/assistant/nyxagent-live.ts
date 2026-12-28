@@ -13,7 +13,8 @@ import { drainDirectSseBuffer } from "@/lib/assistant/direct-transport";
 export const NYXAGENT_LIVE_PATH = "/assistant/nyxagent/live";
 
 const liveEventSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("ready") }),
+  z.object({ type: z.literal("ready"), workspace_cursor: z.string().min(1).optional() }),
+  z.object({ type: z.literal("workspace"), id: z.string(), workspace_cursor: z.string().min(1) }),
   z.object({
     type: z.literal("conversation"),
     id: z.string(),

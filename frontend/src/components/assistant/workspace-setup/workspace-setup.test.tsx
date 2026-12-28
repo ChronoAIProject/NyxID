@@ -1,13 +1,15 @@
 import { api } from "@/lib/api-client";
 import { billingBenefitPreview, billingReadiness, billingWallet } from "@/test/billing-fixture";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import { workspaceSetupEnabled } from "@/hooks/use-workspace-setup";
-import { nyxAgentLiveRefresh } from "@/hooks/use-nyxagent-live";
+import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { useNyxAgentLive, nyxAgentLiveRefresh } from "@/hooks/use-nyxagent-live";
+import { resetNyxAgentLiveForTests } from "@/lib/assistant/nyxagent-live";
 import { nyxAgentConversationSchema } from "@/schemas/assistant-nyxagent";
 import { proposal, type Plan, type Proposal } from "@/schemas/workspace-setup";
 import WorkspaceProposals from ".";
@@ -984,4 +986,68 @@ it.each(["archive", "restore"])("applies %s once in the private chat with a sign
   expect(writes).toHaveLength(1);
   expect(writes[0]!.data.action).toEqual({ kind: "workspace_action", proposal, expected: operation });
   expect(reads).toBe(1);
+});
+
+it("waits for an eligible history and keeps quiet on a resumed stream, including the pending page", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.endpoint === "/assistant/nyxagent/live") return new Response(new ReadableStream<Uint8Array>({
+      start(controller) { stream = controller; },
+    }), { headers: { "content-type": "text/event-stream" } });
+    return request(args);
+  };
+  let cards: boolean | undefined = false;
+  function Surface() {
+    useNyxAgentLive(true);
+    const history = useQuery({
+      queryKey: [...nyxBotQueryKeys.history(owner, conversation), null],
+      queryFn: async () => ({ workspace_cards: cards }),
+    });
+    const available = !!history.data && history.data.workspace_cards !== false;
+    return <>
+      <WorkspaceProposals owner={owner} conversation={conversation} revision={getAssistantIdentityRevision()} available={available} />
+      <PendingSetups owner={owner} revision={getAssistantIdentityRevision()} />
+    </>;
+  }
+  const view = render(<QueryClientProvider client={client}><Surface /></QueryClientProvider>);
+  await waitFor(() => expect(reads).toContain("/pending"));
+  vi.useFakeTimers();
+  const send = (event: object) => act(async () => {
+    stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+    await vi.advanceTimersByTimeAsync(250);
+  });
+  const lists = () => reads.filter(path => path.startsWith("?conversation_id=")).length;
+  const pending = () => reads.filter(path => path === "/pending").length;
+  try {
+    await send({ type: "ready", workspace_cursor: "initial" });
+    await send({ type: "conversation", id: conversation });
+    expect(lists()).toBe(0);
+    const before = pending();
+    for (let i = 0; i < 12; i++) await send({ type: "ready", workspace_cursor: "initial" });
+    expect(pending()).toBe(before);
+    expect(lists()).toBe(0);
+    cards = true;
+    await send({ type: "workspace", id: conversation, workspace_cursor: "button" });
+    expect(lists()).toBe(1);
+    await send({ type: "ready", workspace_cursor: "button" });
+    expect(lists()).toBe(1);
+    await send({ type: "workspace", id: conversation, workspace_cursor: "next" });
+    expect(lists()).toBe(2);
+    expect(pending()).toBe(before + 2);
+    await send({ type: "ready", workspace_cursor: "next" });
+    expect(lists()).toBe(2);
+    await send({ type: "ready", workspace_cursor: "another-replica" });
+    await send({ type: "ready", workspace_cursor: "next" });
+    expect(lists()).toBe(3);
+    await send({ type: "resync" });
+    expect(lists()).toBe(4);
+    cards = undefined;
+    await send({ type: "ready" });
+    expect(lists()).toBe(5);
+  } finally {
+    view.unmount();
+    resetNyxAgentLiveForTests();
+    vi.useRealTimers();
+  }
 });

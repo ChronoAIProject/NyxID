@@ -96,64 +96,88 @@ impl Binding {
     }
 }
 
+async fn credential(
+    state: &AppState,
+) -> Result<tokio::sync::MutexGuard<'_, Option<Token>>, DirectoryError> {
+    let config = state.guild.as_ref().ok_or(Unavailable)?;
+    let runtime = RuntimeId::try_from(config.runtime_id.clone()).map_err(|_| Unavailable)?;
+    // Keep one connection pool across token renewals for this exact
+    // configuration. Never send an existing bearer to a new address.
+    let mut slot = config.token.lock().await;
+    if slot.as_ref().is_some_and(|t| {
+        t.account != config.service_account_id
+            || t.secret.as_str() != config.service_account_secret.expose()
+            || t.address != config.url
+            || t.runtime != runtime
+    }) {
+        *slot = None;
+    }
+    if slot.as_ref().is_none_or(|t| {
+        t.expires <= chrono::Utc::now().timestamp() + super::limits::TOKEN_MARGIN_SECONDS
+            || t.invalid.load(Ordering::Acquire)
+    }) {
+        let base = match slot.take() {
+            Some(t) => t.base,
+            None => {
+                let http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(DIRECTORY_TIMEOUT)
+                    .build()
+                    .map_err(|_| Unavailable)?;
+                Client::new(http, config.url.as_str(), None)
+            }
+        };
+        let mut retries = 0;
+        let bearer = loop {
+            match service_account_service::authenticate_client_credentials(
+                &state.db,
+                &state.config,
+                &state.jwt_keys,
+                &config.service_account_id,
+                config.service_account_secret.expose(),
+                None,
+            )
+            .await
+            {
+                Ok(issued) => break Zeroizing::new(issued.access_token),
+                Err(crate::errors::AppError::Conflict(_)) if retries < 2 => {
+                    let delay = (50 + u64::from(rand::random::<u8>())) << retries;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    retries += 1;
+                }
+                Err(_) => return Err(Unavailable),
+            }
+        };
+        let claims =
+            jwt::verify_token(&state.jwt_keys, &state.config, &bearer).map_err(|_| Unavailable)?;
+        *slot = Some(Token {
+            account: config.service_account_id.clone(),
+            secret: Zeroizing::new(config.service_account_secret.expose().to_owned()),
+            address: config.url.clone(),
+            runtime: runtime.clone(),
+            base,
+            verified: Default::default(),
+            principal: claims.sub,
+            expires: claims.exp - i64::from(rand::random::<u8>() % 15),
+            bearer,
+            invalid: Default::default(),
+        });
+    }
+    Ok(slot)
+}
+
+pub(in crate::services) async fn directory_credential(
+    state: &AppState,
+) -> Option<(Zeroizing<String>, Arc<AtomicBool>)> {
+    let slot = credential(state).await.ok()?;
+    let token = slot.as_ref()?;
+    Some((token.bearer.clone(), token.invalid.clone()))
+}
+
 impl Directory {
     pub async fn connect(state: &AppState) -> Result<Self, DirectoryError> {
-        let config = state.guild.as_ref().ok_or(Unavailable)?;
-        let runtime = RuntimeId::try_from(config.runtime_id.clone()).map_err(|_| Unavailable)?;
-        // Keep one connection pool across token renewals for this exact
-        // configuration. Never send an existing bearer to a new address.
-        let mut slot = config.token.lock().await;
-        if slot.as_ref().is_some_and(|t| {
-            t.account != config.service_account_id
-                || t.secret.as_str() != config.service_account_secret.expose()
-                || t.address != config.url
-                || t.runtime != runtime
-        }) {
-            *slot = None;
-        }
-        if slot.as_ref().is_none_or(|t| {
-            t.expires <= chrono::Utc::now().timestamp() + super::limits::TOKEN_MARGIN_SECONDS
-                || t.invalid.load(Ordering::Acquire)
-        }) {
-            let base = match slot.take() {
-                Some(t) => t.base,
-                None => {
-                    let http = reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .timeout(DIRECTORY_TIMEOUT)
-                        .build()
-                        .map_err(|_| Unavailable)?;
-                    Client::new(http, config.url.as_str(), None)
-                }
-            };
-            let bearer = Zeroizing::new(
-                service_account_service::authenticate_client_credentials(
-                    &state.db,
-                    &state.config,
-                    &state.jwt_keys,
-                    &config.service_account_id,
-                    config.service_account_secret.expose(),
-                    None,
-                )
-                .await
-                .map_err(|_| Unavailable)?
-                .access_token,
-            );
-            let claims = jwt::verify_token(&state.jwt_keys, &state.config, &bearer)
-                .map_err(|_| Unavailable)?;
-            *slot = Some(Token {
-                account: config.service_account_id.clone(),
-                secret: Zeroizing::new(config.service_account_secret.expose().to_owned()),
-                address: config.url.clone(),
-                runtime: runtime.clone(),
-                base,
-                verified: Default::default(),
-                principal: claims.sub,
-                expires: claims.exp,
-                bearer,
-                invalid: Default::default(),
-            });
-        }
+        let mut slot = credential(state).await?;
+        let runtime = slot.as_ref().ok_or(Unavailable)?.runtime.clone();
         let token = slot.as_mut().ok_or(Unavailable)?;
         if token
             .verified

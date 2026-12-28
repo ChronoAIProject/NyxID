@@ -6,6 +6,7 @@ mod config;
 pub(crate) mod credit;
 mod directory;
 pub(crate) use directory::agent_spend;
+pub(super) use directory::directory_credential;
 pub(crate) mod ingress;
 mod limits;
 pub(crate) mod organization;

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
-    feature_flag_service, oauth_token_authority_service::AuthorityReads, session_authority,
+    feature_flag_service, oauth_token_authority_service::AUTHORITY_READ_BUDGET, session_authority,
 };
 use crate::{
     AppState,
@@ -157,31 +157,75 @@ impl Person {
         Ok(())
     }
 
-    async fn live_session(self, state: &AppState) -> AppResult<Option<DisplayName>> {
+    async fn live(
+        self,
+        state: &AppState,
+        require_workspaces: bool,
+    ) -> AppResult<Option<DisplayName>> {
+        use futures::TryStreamExt;
+        use mongodb::options::{ReadConcern, ReadPreference, SelectionCriteria};
+        #[derive(Deserialize)]
+        struct Authority {
+            person: user::User,
+            session: session::Session,
+            #[serde(default)]
+            flags: Vec<feature_flag_service::ScopedOverride>,
+        }
+
+        if require_workspaces && state.workspaces.is_none() {
+            return Ok(None);
+        }
         let id = self.user.to_string();
-        let mut reads = AuthorityReads::new(&state.db);
-        let person = reads
-            .read::<user::User>(
-                user::COLLECTION_NAME,
-                doc! {"_id": &id, "is_active": true, "platform_personal_deleting": {"$ne": true}},
-            )
-            .await?;
-        let Some(person) = person.filter(|p| p.user_type.is_person()) else {
+        let session = session_authority::authenticated(doc! {
+            "_id": self.sid.to_string(), "user_id": &id, "revoked": false,
+            "expires_at": {"$gt": bson::DateTime::now()},
+        });
+        // Anchor the linearizable read on a unique person. Keep the session
+        // purpose and assurance checks shared with browser authentication.
+        let mut pipeline = vec![
+            doc! {"$match":{"_id":&id,"is_active":true,"platform_personal_deleting":{"$ne":true}}},
+            doc! {"$project":{"person":"$$ROOT"}},
+            doc! {"$lookup":{"from":session::COLLECTION_NAME,"pipeline":[{"$match":session}],"as":"session"}},
+            doc! {"$unwind":"$session"},
+        ];
+        let keys = &[feature_flag_service::WORKSPACES_FLAG_KEY];
+        if require_workspaces {
+            pipeline.push(doc! {"$lookup":{
+                "from":crate::models::feature_flag_override::COLLECTION_NAME,
+                "pipeline":feature_flag_service::scoped_overrides(&id,keys)?,
+                "as":"flags"
+            }});
+        }
+        let read = async {
+            state
+                .db
+                .collection::<user::User>(user::COLLECTION_NAME)
+                .aggregate(pipeline)
+                .read_concern(ReadConcern::linearizable())
+                .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+                .max_time(AUTHORITY_READ_BUDGET)
+                .with_type::<Authority>()
+                .await?
+                .try_next()
+                .await
+        };
+        let Some(Authority {
+            person,
+            session,
+            flags,
+        }) = tokio::time::timeout(AUTHORITY_READ_BUDGET + Duration::from_millis(250), read)
+            .await
+            .map_err(|_| AppError::OAuthAuthorityUnavailable)?
+            .map_err(|_| AppError::OAuthAuthorityUnavailable)?
+        else {
             return Ok(None);
         };
-        let live = reads
-            .read::<session::Session>(
-                session::COLLECTION_NAME,
-                session_authority::authenticated(doc! {
-                    "_id": self.sid.to_string(), "user_id": &id, "revoked": false,
-                    "expires_at": {"$gt": bson::DateTime::now()},
-                }),
-            )
-            .await?;
-        if !live.is_some_and(|s| {
-            s.expires_at > Utc::now()
-                && (!person.mfa_enabled || session_authority::satisfies_mfa(&s))
-        }) {
+        if !person.user_type.is_person()
+            || session.expires_at <= Utc::now()
+            || (person.mfa_enabled && !session_authority::satisfies_mfa(&session))
+            || (require_workspaces
+                && feature_flag_service::resolve_scoped_overrides(&id, keys, flags).is_empty())
+        {
             return Ok(None);
         }
         Ok(Some(DisplayName(
@@ -189,27 +233,8 @@ impl Person {
         )))
     }
 
-    async fn live(self, state: &AppState) -> AppResult<Option<DisplayName>> {
-        if state.workspaces.is_none() {
-            return Ok(None);
-        }
-        let Some(name) = self.live_session(state).await? else {
-            return Ok(None);
-        };
-        if !feature_flag_service::personal_flag_enabled(
-            &state.db,
-            &self.user.to_string(),
-            feature_flag_service::WORKSPACES_FLAG_KEY,
-        )
-        .await?
-        {
-            return Ok(None);
-        }
-        Ok(Some(name))
-    }
-
     async fn check(self, state: &AppState) -> AppResult<DisplayName> {
-        tokio::time::timeout(Duration::from_secs(5), self.live(state))
+        tokio::time::timeout(Duration::from_secs(5), self.live(state, true))
             .await
             .map_err(|_| AppError::OAuthAuthorityUnavailable)??
             .ok_or_else(refused)
@@ -289,7 +314,7 @@ pub(crate) async fn share_return(
     if !limit.check_shared(&person.user.to_string()).await? {
         return Err(Error::Busy);
     }
-    if person.live_session(state).await?.is_none() {
+    if person.live(state, false).await?.is_none() {
         return Err(Error::Refused);
     }
     let Some(ShareReturn {

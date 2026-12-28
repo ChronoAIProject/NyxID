@@ -66,6 +66,10 @@ The personal flag `assistant:workspaces` follows
 human session are required for the page. For the directory alone the
 configured service account calls `findWorkspaces` with the session subject
 and active organization IDs read from the primary, up to 100 per call.
+Directory callers and runtime workers share the service credential for the
+same configured account and destination on a replica. Renew it before expiry
+or after rejection. Retry a known issuance conflict with jitter. Each person
+and each batch still require live permission checks.
 [Private setup](#workspace-setup-in-chat) may also check eligible destinations
 through this call using the authenticated chat owner. No person token is
 issued to the chat. Workspace pickers in setup, private work lists and
@@ -163,8 +167,14 @@ finishes with normal authority checks, including between directory batches.
 
 The [page](05-frontend-ui.md#workspaces) holds one event stream for the
 selected workspace. A replica allows four per person and 256 in total. Each
-stream checks session, person and flag every ten seconds, closes on loss or
-drain, and reopens upstream with a fresh token after 270 seconds or on EOF.
+stream queries the primary with linearizable read concern on the unique
+person ID. It joins the exact session and flag overrides, including the
+Guild default and membership roles, and checks MFA. The joined records
+have no separate linearizability guarantee. Repeat the check every 24
+seconds independently of upstream renewal and fail closed on an error.
+Guild checks workspace membership
+on its stream. Close on loss or drain. Reopen upstream with a fresh token
+after 270 seconds or on EOF, retaining the position and capacity subscription.
 A new connection or an interrupted handshake during drain returns 503.
 Reads start with the board snapshot position. The browser reconnects after
 503 or disconnection and resumes after the last sequence. A jump,

@@ -671,8 +671,13 @@ rotates with its page. A failed target lookup falls back to individual checks.
 Browsers get the same changes over `GET /assistant/nyxagent/live` (human-only,
 server-sent events, reopened by the client): frames carry only
 `{type, id, group_id, turn_id, messages}` for the owner's conversations and
-groups,
-`channels` when a bot changes, and `resync` when changes may have been missed.
+groups, `channels` when a bot changes, and `resync` when changes may have been missed.
+For eligible owners `ready` can include an opaque `workspace_cursor`. A
+`workspace` frame carries the affected conversation ID and a replacement
+cursor. Matching cursors indicate uninterrupted workspace proposal delivery
+on this replica. An unfamiliar replica, eviction or interrupted change stream
+requires a fresh read. [Workspace chat cards](05-frontend-ui.md#workspaces)
+use this hint only to decide when to refresh.
 Each owner has their own channel and at most eight open streams (429 beyond);
 a replica whose change stream is not delivering answers 503, and streams end
 after five minutes so the browser re-authenticates.

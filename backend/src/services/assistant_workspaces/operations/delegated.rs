@@ -139,7 +139,7 @@ impl Directory {
                 subject: self.subject.clone(),
                 organization_ids: vec![],
             });
-            let found: Found = parse(&request.send_with(bearer).await?)?;
+            let found: Found = parse(&request.send_directory(&bearer).await?)?;
             partial |= found.partial;
             let mut entries = std::collections::HashMap::new();
             for place in found.workspaces {
