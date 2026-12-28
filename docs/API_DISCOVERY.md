@@ -666,6 +666,14 @@ GET /api/v1/catalog-specs/{spec_key}/openapi.json
 - Seeded services get their `openapi_spec_url` pointed at the hosted overlay automatically (new rows at seed time; existing rows via a null-guarded backfill that never overwrites an admin-set URL).
 - At startup, `catalog_spec_sync` parses every overlay and additively upserts `ServiceEndpoint` rows for the seeded services (matched by endpoint name; admin-added endpoints under other names are never touched or soft-deleted). This is what makes `/api/v1/mcp/config` publish concrete `service_id` + `endpoint_id` operations for catalog-backed user services -- required by Aevatar v4 workflow admission (issue #1290).
 
+After a catalog OpenAPI address changes, a background task updates matching
+copies on endpoints for that HTTP catalog service. It compares the previous
+nonempty address again in each journaled batch and reads the current catalog
+value, including a clear. A different address or an explicit opt-out stays
+untouched. No prior address means there is no copy to identify. Older
+mismatches carry no reliable record of inheritance. This does not change
+the separate reconciliation of catalog-owned automatic destinations.
+
 A valid instance-mounted `openapi_spec_url` (set via `nyxid service update --openapi-spec-url`) **overrides** the catalog template's registered endpoint rows for that instance -- the per-instance spec is a deliberate user decision. A broken or empty instance spec falls back to the template rows when they exist (so a bad override never takes a working catalog service offline); with no rows either, it degrades to the generic proxy tool like a custom endpoint.
 
 MCP keeps parsed operations with the fetched document. Replacing or evicting

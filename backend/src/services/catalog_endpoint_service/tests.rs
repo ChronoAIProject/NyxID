@@ -358,12 +358,100 @@ async fn repaired_auto_cma_passes_admission_before_send_and_mock_proxy_200() {
 }
 
 #[tokio::test]
+async fn spec_copies_follow_the_live_catalog_in_pages_and_preserve_overrides() {
+    let f = Fixture::new("spec-copies").await;
+    let previous = f.endpoint.openapi_spec_url.as_deref().unwrap();
+    let endpoints = f.db.collection::<UserEndpoint>(ENDPOINTS);
+    let connections = f.db.collection::<Document>(CONNECTIONS);
+    connections
+        .update_one(
+            doc! {"_id":&f.connection.id},
+            doc! {"$set":{"source":"manual"}},
+        )
+        .await
+        .unwrap();
+    let events =
+        f.db.collection::<Document>(crate::models::service_change_event::COLLECTION_NAME);
+    let history = doc! {"service_id":&f.connection.id};
+    let before = events.count_documents(history.clone()).await.unwrap();
+    let mut copies = Vec::new();
+    for _ in 0..PAGE_SIZE {
+        let mut endpoint = f.endpoint.clone();
+        endpoint.id = uuid::Uuid::new_v4().to_string();
+        copies.push(endpoint);
+    }
+    endpoints.insert_many(copies).await.unwrap();
+    let mut different = f.endpoint.clone();
+    different.id = uuid::Uuid::new_v4().to_string();
+    different.catalog_service_id = Some("another-catalog".into());
+    let mut edited = f.endpoint.clone();
+    edited.id = uuid::Uuid::new_v4().to_string();
+    edited.openapi_spec_url = Some("https://custom.example/schema".into());
+    let mut cleared = f.endpoint.clone();
+    cleared.id = uuid::Uuid::new_v4().to_string();
+    cleared.openapi_spec_url = None;
+    endpoints
+        .insert_many([&different, &edited, &cleared])
+        .await
+        .unwrap();
+
+    update_spec_copies(&f.db, &f.catalog.id, previous)
+        .await
+        .unwrap();
+    let current = f.catalog.openapi_spec_url.as_deref().unwrap();
+    assert_eq!(
+        endpoints
+            .count_documents(doc! {"openapi_spec_url":current})
+            .await
+            .unwrap(),
+        PAGE_SIZE as u64 + 1
+    );
+    assert_eq!(f.endpoint().await.url, f.endpoint.url);
+    assert_eq!(
+        events.count_documents(history.clone()).await.unwrap(),
+        before + 1
+    );
+    // A replay has no work. A later catalog clear removes only matching copies.
+    update_spec_copies(&f.db, &f.catalog.id, previous)
+        .await
+        .unwrap();
+    f.db.collection::<Document>(CATALOG)
+        .update_one(
+            doc! {"_id":&f.catalog.id},
+            doc! {"$unset":{"openapi_spec_url":""}},
+        )
+        .await
+        .unwrap();
+    update_spec_copies(&f.db, &f.catalog.id, current)
+        .await
+        .unwrap();
+    assert!(f.endpoint().await.openapi_spec_url.is_none());
+    assert_eq!(events.count_documents(history).await.unwrap(), before + 2);
+    for unchanged in [different, edited, cleared] {
+        let stored = endpoints
+            .find_one(doc! {"_id":&unchanged.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.openapi_spec_url, unchanged.openapi_spec_url);
+        assert_eq!(stored.updated_at, unchanged.updated_at);
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn admin_catalog_update_propagates_target_and_inherited_spec() {
     use crate::{
         handlers::services::{UpdateServiceRequest, update_service_inner},
         services::role_service,
     };
     let f = Fixture::new("cma").await;
+    let mut copy = f.endpoint.clone();
+    copy.id = uuid::Uuid::new_v4().to_string();
+    copy.openapi_spec_url
+        .clone_from(&f.catalog.openapi_spec_url);
+    let endpoints = f.db.collection::<UserEndpoint>(ENDPOINTS);
+    endpoints.insert_one(&copy).await.unwrap();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(404))
@@ -398,6 +486,18 @@ async fn admin_catalog_update_propagates_target_and_inherited_spec() {
     assert_eq!(endpoint.openapi_spec_url.as_deref(), Some(spec.as_str()));
     assert_eq!(endpoint.id, f.endpoint.id);
     assert_eq!(f.resolve().await.user_service_id, f.connection.id);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while endpoints
+            .find_one(doc! {"_id":&copy.id,"openapi_spec_url":&spec, "url":&copy.url})
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     f.db.drop().await.unwrap();
 }
 
