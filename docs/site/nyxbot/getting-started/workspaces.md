@@ -10,20 +10,26 @@ If you don't see Workspaces, ask your NyxID administrator about access.
 
 ## Create a workspace
 
-1. Choose **Create workspace**.
-2. Enter a name and a **Work item prefix** of 2 to 10 letters or numbers.
-   With the prefix OPS, your work items are called OPS-1, OPS-2 and so on.
-   You can't change the prefix later.
-3. Choose the **Owner**. A **Personal** workspace belongs to you. If you may
-   create workspaces for an organization, you can choose that organization.
-   For an organization, also choose **Who can enter**: **All
-   organization members** or **Invitation only**.
-4. Choose **Create workspace** again to finish.
+For your first workspace, choose **Set up with NyxBot** if available. Edit
+the first message in your private chat and send it when you're ready.
+Chatting can use credits. NyxBot proposes a team and shows how the agents
+work together. Change the plan in chat or on the card.
 
-You can also describe the goal and the team to NyxBot in your private chat.
-NyxBot proposes the workspace, its departments and its agents as a diagram.
-Change the proposal in chat or on the card. Nothing is created until you
-choose **Create workspace** on the card.
+Review each agent's access and choose **Create workspace** on the card.
+
+To do it yourself, choose **Create it myself** or, if you already have a
+workspace, **Create workspace**. Enter a name and choose **Create workspace**.
+To change the defaults, open **More settings** before creating it.
+
+- The suggested prefix names work items such as OPS-1 and OPS-2. It starts
+  with a letter and has 2 to 10 letters or numbers. You can't change it later.
+- The workspace allows 200 starts in 24 hours by default. A run or a question
+  to an agent counts as one start.
+- A personal workspace belongs to you. If you choose an organization as
+  **Owner**, choose **All organization members** or **Invitation only**.
+
+Next, [share an agent](#share-an-agent) or choose **Add an agent from
+your computer** if available.
 
 ## Invite people
 
@@ -123,7 +129,7 @@ started the work decides. If you can change the assignment, choose
 2. Under **Assign to**, choose an agent or a department. Before you
    confirm, the form says who pays for the work.
    The agent starts at once, or as soon as it is free. To plan first, leave
-   the work **Unassigned** and assign it later.
+   the work **Unassigned**. It waits until an agent can take it.
 3. Follow the work in **List** or **Map**. **Map** shows the team or the
    parts of the goal as a diagram. Open an item to read its plan parts,
    messages, comments, runs and result.

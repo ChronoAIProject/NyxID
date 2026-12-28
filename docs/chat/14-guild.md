@@ -82,6 +82,10 @@ The receiver verifies each candidate and returns accessible workspaces,
 effective roles, entry state and organizations eligible for creation. NyxID
 supplies organization names. No browser input selects the subject or candidates.
 
+The [first visit](05-frontend-ui.md#workspaces) offers private setup or
+name-only creation. A name suggests a prefix locally. Creating a personal
+workspace needs no agent and starts no work by itself.
+
 The directory carries `partial: true` when any page may omit workspaces.
 Show the available entries with a warning. An omitted destination proves
 neither loss of membership nor a unique match by name. Apply the same rule

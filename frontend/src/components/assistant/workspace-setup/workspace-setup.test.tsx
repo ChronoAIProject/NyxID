@@ -292,14 +292,15 @@ it("follows conversation notices without polling, closes stale edits and keeps o
   expect(reads.filter(p => p.startsWith("?conversation_id="))).toHaveLength(2);
 });
 
-it("renders names, jobs and refusal reasons as text and never offers a blocked agent confirmation", async () => {
+it("renders names and jobs as text, hides unknown refusal reasons and blocks confirmation", async () => {
   const row = current.agents[2]!;
   row.name = "<b>Writer</b>";
   row.job = current.plan.agents[2]!.job = "<img src=x>";
   row.reason = "<script>unsafe</script>";
   row.ready = false;
   const u = mount();
-  expect(await screen.findByText("<script>unsafe</script>")).toBeVisible();
+  expect(await screen.findByText("Choose another agent to continue.")).toBeVisible();
+  expect(screen.queryByText("<script>unsafe</script>")).toBeNull();
   expect(screen.getByText("<img src=x>")).toBeVisible();
   expect(document.querySelector("article img[src=x], article script, article b")).toBeNull();
   await u.click(screen.getByRole("button", { name: /Writer/ }));
@@ -463,6 +464,7 @@ it("shows a safe service error on the affected agent, keeps edits and sends the 
   const u = mount();
   await u.click(await screen.findByRole("button", { name:"Edit" }));
   const daily = await screen.findByLabelText("Starts in 24 hours");
+  expect(daily).toHaveAttribute("max", "5000");
   await u.clear(daily);
   await u.type(daily,"12");
   detail = {path:"agents[2].services[0]",reason:"unknown_service"};

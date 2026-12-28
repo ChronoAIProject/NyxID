@@ -1,3 +1,5 @@
+import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
+import { workspaceDraftKey } from "@/lib/assistant/search";
 import { NyxAgentAcknowledgementCard } from "@/components/assistant/nyxagent-acknowledgement-card";
 import { CardLanguageContext } from "@/components/assistant/card-language";
 import { passReason } from "@/components/assistant/workspace-map/model";
@@ -13,11 +15,12 @@ import { useAuthStore } from "@/stores/auth-store";
 import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/lib/workspace-invite";
 import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
+const navigate = vi.hoisted(() => vi.fn());
 const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
-  useNavigate: () => vi.fn(),
+  useNavigate: () => navigate,
   Link: ({ children, to, search, "aria-label": label }: { children: ReactNode; to: string; search?: Record<string, string>; "aria-label"?: string }) =>
     <a aria-label={label} href={to + "?" + new URLSearchParams(search)}>{children}</a>,
 }));
@@ -165,6 +168,7 @@ beforeEach(() => {
       workspaces: [{ ...place, name: useAuthStore.getState().user?.id, role }],
       can_create_for: [{ id: "org", name: "North" }], organizations: { org: "North" },
     });
+    if (view === "period_use") return Response.json({ used_up: false, limits: [] });
     if (view === "departments") return Response.json({ items: departments });
     if (view === "members") return Response.json({ items: [
       { id: member, display_name: "Taylor", active: true },
@@ -196,6 +200,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   client.clear();
+  navigate.mockClear();
+  useAssistantDraftStore.getState().clear();
   sessionStorage.removeItem("nyxid:pending-work:v1");
   clearWorkspaceInvite();
   globalThis.__nyxidAssistantHttpMock = undefined;
@@ -993,6 +999,135 @@ it("starts at the snapshot, refreshes on gaps and resumes a single stream until 
   expect(signal?.aborted).toBe(true);
 });
 
+function firstVisit() {
+  delete location.workspace;
+  const account = useAuthStore.getState().user!;
+  useAuthStore.setState({ user: { ...account, capabilities: {
+    billing_available: false, enabled_features: ["assistant:workspaces", "assistant:guild", "assistant:nyxagent-engine", "assistant:workspace-setup"],
+  } } });
+  mapResponses(view => view === "mine" ? { workspaces: [], can_create_for: [], organizations: {} } : undefined);
+}
+
+it("opens a separate editable NyxBot draft without sending or losing either draft", async () => {
+  firstVisit();
+  const user = userEvent.setup();
+  const drafts = useAssistantDraftStore.getState();
+  drafts.saveDraft("first", "screen:nyxagent:assistant", "Unrelated draft");
+  show();
+  await user.click(await screen.findByRole("button", { name: "Set up with NyxBot" }));
+  expect(screen.getByText(/you can see who does what/)).toBeVisible();
+  expect(screen.getByText(/Chatting with NyxBot may use credits/)).toBeVisible();
+  expect(navigate).toHaveBeenCalledWith({ to: "/assistant", search: { draft: true, from: "workspaces" } });
+  expect(drafts.getDraft(workspaceDraftKey)).toContain("Help me set up");
+  expect(drafts.getDraft("screen:nyxagent:assistant")).toBe("Unrelated draft");
+  drafts.saveDraft("first", workspaceDraftKey, "My edited goal");
+  await user.click(screen.getByRole("button", { name: "Set up with NyxBot" }));
+  expect(drafts.getDraft(workspaceDraftKey)).toBe("My edited goal");
+  expect(actions).toEqual([]);
+});
+
+it.each([["North Star", "NORTHSTAR"], ["工具", "WS"], ["42", "W42"]])("creates from the name %s alone", async (name, expected) => {
+  firstVisit();
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create it myself" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getAllByRole("textbox")).toHaveLength(1);
+  expect(dialog.queryByRole("spinbutton")).toBeNull();
+  await user.type(dialog.getByLabelText("Workspace name"), name!);
+  await user.click(dialog.getByRole("button", { name: "Create workspace" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "new_workspace", name, key_prefix: expected }]));
+});
+
+it("offers a fresh prefix after invalid and taken values without submitting it automatically", async () => {
+  firstVisit();
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create it myself" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText("Workspace name"), "Ocean");
+  await user.click(dialog.getByRole("button", { name: "More settings" }));
+  const starts = dialog.getByRole("spinbutton");
+  expect(starts).toHaveValue(200);
+  expect(starts).toHaveAttribute("max", "5000");
+  await user.clear(starts);
+  await user.type(starts, "5001");
+  expect(starts).toBeInvalid();
+  await user.click(dialog.getByRole("button", { name: "Create workspace" }));
+  expect(actions).toEqual([]);
+  await user.clear(starts);
+  await user.type(starts, "5000");
+  expect(starts).toBeValid();
+  const prefix = dialog.getByLabelText("Work item prefix");
+  expect(prefix).toHaveValue("OCEAN");
+  await user.clear(prefix);
+  await user.type(prefix, "2!");
+  const create = dialog.getByRole("button", { name: "Create workspace" });
+  await user.click(create);
+  expect(dialog.getByRole("alert")).toHaveTextContent("isn’t valid");
+  expect(actions).toEqual([]);
+  expect(prefix).toHaveValue("OCEAN");
+  response = 409;
+  refusal = "already_exists";
+  await user.click(create);
+  await waitFor(() => expect(prefix).toHaveValue("OCEAN2"));
+  expect(actions).toHaveLength(1);
+  expect(actions[0]).toMatchObject({ starts: 5000 });
+  await user.click(create);
+  await waitFor(() => expect(prefix).toHaveValue("OCEAN3"));
+  expect(actions).toHaveLength(2);
+});
+
+it("shows both ways to add the first agent and explains unassigned work", async () => {
+  firstVisit();
+  location.workspace = workspace;
+  mapResponses(view => {
+    if (view === "mine") return { workspaces: [{ ...place, role: "owner" }], can_create_for: [], organizations: {} };
+    if (view === "workspace") return { ...place, nyxid_runtime: agent.runtime_id, computer_runtimes: [], spend_unit: "credit" };
+    if (view === "agents" || view === "work") return { items: [], as_of: position };
+  });
+  const user = userEvent.setup();
+  show();
+  expect(await screen.findByText(/Share an agent or connect your computer/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Turn on agents" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Add an agent from your computer" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Create work" }));
+  expect(await screen.findByText(/No one will start this work/)).toBeVisible();
+  expect(actions).toEqual([]);
+});
+
+it("uses the live daily cap in workspace settings", async () => {
+  role = "owner";
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, coordinator: agent.id, spend_unit: "credit",
+      limits: { period_seconds: 7200, goal: "5500000", period: "8200000", max_runs_per_period: 100 } };
+    if (view === "period_use") return { used_up: false, limits: [
+      { metric: "runs", daily: true, seconds: 86400, limit: "450", used_up: false },
+      { metric: "spend", daily: true, seconds: 86400, limit: "17000000", used_up: false },
+    ] };
+  });
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  await waitFor(() => expect(screen.getByRole("spinbutton")).toHaveAttribute("max", "450"));
+  expect(actions).toEqual([]);
+});
+
+it.each([["en", "This work reached its time limit."], ["zh-CN", "这项工作已达到时间上限。"], ["zh-TW", "這項工作已達到時間上限。"]])(
+  "translates the server's time limit in %s", async (language, reason) => {
+    location.item = item;
+    status = "failed";
+    planning = { failure: { code: "timeout", message: "This work reached its time limit." } };
+    await appI18n.changeLanguage(language);
+    try {
+      show();
+      expect(await screen.findByText(reason!)).toBeVisible();
+    } finally {
+      cleanup();
+      await appI18n.changeLanguage("en");
+    }
+  });
+
 it("explains a reused prefix and rotates keys only after final refusals", async () => {
   delete location.workspace;
   const user = userEvent.setup();
@@ -1000,6 +1135,8 @@ it("explains a reused prefix and rotates keys only after final refusals", async 
   await user.click(await screen.findByRole("button", { name: "Create workspace" }));
   const dialog = within(screen.getByRole("dialog"));
   await user.type(dialog.getByLabelText("Workspace name"), "Review");
+  await user.click(dialog.getByRole("button", { name: "More settings" }));
+  await user.clear(dialog.getByLabelText("Work item prefix"));
   await user.type(dialog.getByLabelText("Work item prefix"), "ops");
   const submit = dialog.getByRole("button", { name: "Create workspace" });
   for (const [status, code] of [
@@ -1010,7 +1147,7 @@ it("explains a reused prefix and rotates keys only after final refusals", async 
     refusal = code;
     await user.click(submit);
     if (code === "already_exists") expect(await dialog.findByRole("alert")).toHaveTextContent(
-      "You already have a workspace with this prefix. Choose another one.");
+      "That prefix is already in use. Try REVIEW or enter another one.");
   }
   expect(keys).toHaveLength(8);
   expect(keys[1]).not.toBe(keys[0]);
@@ -1024,9 +1161,11 @@ it("only offers creation for organizations returned by the receiver", async () =
   show();
   await user.click(await screen.findByRole("button", { name: "Create workspace" }));
   const dialog = within(screen.getByRole("dialog"));
+  await user.click(dialog.getByRole("button", { name: "More settings" }));
   expect(dialog.getAllByRole("option")).toHaveLength(2);
   await user.selectOptions(dialog.getByLabelText("Owner"), "org");
   await user.type(dialog.getByLabelText("Workspace name"), "Review");
+  await user.clear(dialog.getByLabelText("Work item prefix"));
   await user.type(dialog.getByLabelText("Work item prefix"), "ops");
   await user.selectOptions(dialog.getByLabelText("Who can enter"), "invite_only");
   await user.click(dialog.getByRole("button", {name:"Create workspace"}));
@@ -1080,7 +1219,7 @@ it("shows open work above finished work, whatever came last", async () => {
   show();
   await screen.findByText("Task 0");
   const headings = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
-  expect(headings.filter((h) => /\d$/.test(h ?? ""))).toEqual(["In progress1", "new status1", "Completed2", "Failed1"]);
+  expect(headings.filter((h) => /\d$/.test(h ?? ""))).toEqual(["In progress1", "Unknown1", "Completed2", "Failed1"]);
 });
 
 it("keeps an unfamiliar work status open without enabling start or reassignment", async () => {

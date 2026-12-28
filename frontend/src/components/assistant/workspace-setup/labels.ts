@@ -25,7 +25,7 @@ export function reasonText(reason: ResolvedAgent["reason"]) {
     case "The specialist limit would be exceeded.": return t("The specialist limit would be exceeded.");
     case "Choose a machine access mode first.": return t("Choose a machine access mode first.");
     case "The current model is unavailable.": return t("The current model is unavailable.");
-    default: return reason || t("Choose another agent to continue.");
+    default: return t("Choose another agent to continue.");
   }
 }
 
@@ -69,7 +69,7 @@ export function failure(error: Error) {
       case "invalid_goal": return t("Enter a goal of up to 2,000 characters.");
       case "invalid_job": return t("Enter a one-line job of up to 240 characters.");
       case "invalid_name": return t("Enter a valid, unique name.");
-      case "invalid_count": return error.path === "daily_starts" ? t("Enter a whole number from 1 to 100,000.") : t("Select fewer items.");
+      case "invalid_count": return error.path === "daily_starts" ? t("Enter a whole number from 1 to 5,000.") : t("Select fewer items.");
       default: return t("Check this field and try again.");
     }
   }

@@ -106,7 +106,7 @@ import {
 import { useDirectAssistantChat } from "@/hooks/use-assistant-direct";
 import { markChatActivity } from "@/lib/assistant/connect-watch";
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
-import { parseAssistantSearch, type AssistantSearch } from "@/lib/assistant/search";
+import { parseAssistantSearch, workspaceDraftKey, type AssistantSearch } from "@/lib/assistant/search";
 import { PinnedSkillsetOverview } from "./skillset-overview";
 import { skillsetWorkflowState } from "@/lib/assistant/skillset-workflow-status";
 import {
@@ -1492,7 +1492,7 @@ function NyxAgentThreadPage() {
                 ? `conv:${selectedId}`
                 : headerAgent?.kind === "specialist"
                     ? `screen:nyxagent:agent:${headerAgent.id}`
-                    : "screen:nyxagent:assistant"
+                    : search.from === "workspaces" ? workspaceDraftKey : "screen:nyxagent:assistant"
             }
             focusRequest={focusRequest}
             agentOverride={agentOverride}

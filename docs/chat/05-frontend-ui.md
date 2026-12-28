@@ -861,6 +861,20 @@ or a comment in one field. Keep the draft on refusal and make posting it
 as a comment an explicit choice. Show the recipient and any pickup status
 in Messages, including the returned row before a list refresh completes.
 
+When a complete directory is empty, explain how agents work together on
+goals. With setup and NyxAgent available, **Set up with NyxBot** opens a
+private, editable first message. Keep this draft separate from the user's
+other drafts and out of the URL. Only Send starts the chat, which can use
+credits. **Create it myself** asks for a name. **More settings** contains
+the suggested work item prefix, starts, and any organization and access
+choices. A rejected prefix opens those settings with an editable alternative
+and waits for another submission. An empty board points to sharing an agent
+and, where supported, connecting a computer. Explain that unassigned work
+waits until an agent can take it.
+
+Translate known service failures and question instructions. Preserve the
+original work, answers, agent explanations and runner commands.
+
 An unresolved **Create work** request keeps its [request key](14-guild.md#planning-and-invitations)
 in this tab’s session storage for ten minutes. Reloading never submits work
 by itself. Only the same account sending the same work in the same workspace
@@ -898,7 +912,9 @@ request opens in full before Allow becomes available. Preserve line
 breaks and spacing. Older cards without a preview retain their summary.
 
 Workspace settings let an administrator or owner edit starts for the
-existing rolling window. Show the cost implication and the old and new
+existing rolling window. Use the deployment's daily start limit from the
+period meters, scaled for windows longer than one day. The default before
+creation or without a meter is 5,000 per day. Show the cost implication and the old and new
 values on the single signed-in chat action. For work held by a limit,
 show the full meters and their reset times in Activity and work details.
 Offer settings only to people who can change the workspace start limit.

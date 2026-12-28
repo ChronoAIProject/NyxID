@@ -1,3 +1,4 @@
+import { dailyStarts } from "@/hooks/use-workspace-starts";
 import { useEffect, useState, type ReactNode } from "react";
 import { Plus, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
@@ -206,7 +207,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
         </Label>}
         {hint("organization_id")}
         {card.daily_starts !== undefined && <Label className="block">{t("Starts in 24 hours")}
-          <Input className={field} type="number" required min={1} max={100000} step={1} value={daily} onChange={e => setDaily(e.target.value)} />
+          <Input className={field} type="number" required min={1} max={dailyStarts} step={1} value={daily} onChange={e => setDaily(e.target.value)} />
         </Label>}
         {hint("daily_starts")}
         <Label className="block">{t("Goal")}<Textarea className={field} maxLength={2000} {...form.register("goal")} /></Label>

@@ -234,9 +234,25 @@ function workspaceQuestion(detail: string, t: typeof translateUi) {
   if (!suffix) return { detail };
   const [, code, answerHref] = suffix;
   if (!answerHref?.includes("&ask=") || !workspaceQuestionPath.test(answerHref)) return { detail };
+  // Only translate the server's frame. Quotes and indentation delimit the
+  // original speaker, title, question, choices and optional parent title.
+  const line = detail.slice(0, suffix.index);
+  const parts = /^(Workspace agent “([^“”]*)”|Workspace member “([^“”]*)”|A workspace agent|A workspace member|The assigned department|The workspace|Someone in the workspace) asks about “([^“”]*)”\. (“[^“”]*”)(?: The choices are (“[^“”]*”(?:, “[^“”]*”)*)\.)?(?: This is part of “([^“”]*)”\.)?$/.exec(line);
+  let question = line;
+  if (parts) {
+    const [, speaker, agent, member, title, text, choices, goal] = parts;
+    const who = agent ? t("Workspace agent “{{name}}”", { name: agent })
+      : member ? t("Workspace member “{{name}}”", { name: member })
+      : speaker === "A workspace agent" ? t("A workspace agent")
+      : speaker === "A workspace member" ? t("A workspace member")
+      : speaker === "The assigned department" ? t("The assigned department")
+      : speaker === "The workspace" ? t("The workspace") : t("Someone in the workspace");
+    question = t("{{who}} asks about “{{title}}”. {{text}}", { who, title, text });
+    if (choices) question += " " + t("The choices are {{choices}}.", { choices });
+    if (goal) question += " " + t("This is part of “{{title}}”.", { title: goal });
+  }
   return {
-    detail: detail.slice(0, suffix.index).replace(/ This is part of “([^“”]*)”\.$/, (_, title: string) =>
-      " " + t("This is part of “{{title}}”.", { title })) + "\n" + (code
+    detail: question + "\n" + (code
         ? t("To answer, start with {{code}} and a space. Your exact words go to the workspace. This code works for 7 days.", { code })
         : t("NyxBot can’t answer for you.")),
     answerHref,

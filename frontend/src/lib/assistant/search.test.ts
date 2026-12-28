@@ -8,6 +8,14 @@ import { describe, expect, it } from "vitest";
 import { parseAssistantSearch } from "./search";
 
 describe("parseAssistantSearch", () => {
+  it("uses the workspace draft only for a new private NyxBot chat", () => {
+    const draft = { draft: true, from: "workspaces" };
+    expect(parseAssistantSearch(draft)).toEqual(draft);
+    for (const other of [{ c: "conversation" }, { g: "group" }, { agent: "specialist" }]) {
+      expect(parseAssistantSearch({ ...draft, ...other }).from).toBeUndefined();
+    }
+  });
+
   it("keeps a conversation id", () => {
     expect(parseAssistantSearch({ c: "conv-1" })).toEqual({ c: "conv-1" });
   });
