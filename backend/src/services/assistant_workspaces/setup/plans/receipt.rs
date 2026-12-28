@@ -276,7 +276,7 @@ pub(super) async fn response(state: &AppState, row: Document, body: Option<&str>
                 .ok_or(Error::Unavailable)?
                 .iter()
                 .enumerate()
-                .map(|(i, r)| json!({"ref":r,"agent_id":ids.get_str(&format!("agent_{i}")).ok()}))
+                .map(|(i, r)| json!({"ref":r,"agent_id":ids.get_str(format!("agent_{i}")).ok()}))
                 .collect::<Vec<_>>()
         );
         let departments = public["departments"].as_array().ok_or(Error::Unavailable)?;
