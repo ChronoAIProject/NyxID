@@ -9,7 +9,7 @@ use crate::services::{
     },
 };
 
-fn deployment(state: &AppState) -> Result<String> {
+pub(super) fn deployment(state: &AppState) -> Result<String> {
     let config = state.workspaces.as_ref().ok_or(Error::Refused)?;
     Ok(canonical_digest(&json!([config.base, config.client_id])))
 }

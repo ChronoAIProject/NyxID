@@ -10,20 +10,29 @@ If you don't see Workspaces, ask your NyxID administrator about access.
 
 ## Create a workspace
 
-1. Choose **Create workspace**.
-2. Enter a name and a **Work item prefix** of 2 to 10 letters or numbers.
-   With the prefix OPS, your work items are called OPS-1, OPS-2 and so on.
-   You can't change the prefix later.
-3. Choose the **Owner**. A **Personal** workspace belongs to you. If you may
-   create workspaces for an organization, you can choose that organization.
-   For an organization, also choose **Who can enter**: **All
-   organization members** or **Invitation only**.
-4. Choose **Create workspace** again to finish.
+For your first workspace, choose **Set up with NyxBot** if available. Edit
+the first message in your private chat and send it when you're ready.
+Chatting can use credits. NyxBot proposes a team and shows how the agents
+work together. Change the plan in chat or on the card.
 
-You can also describe the goal and the team to NyxBot in your private chat.
-NyxBot proposes the workspace, its departments and its agents as a diagram.
-Change the proposal in chat or on the card. Nothing is created until you
-choose **Create workspace** on the card.
+Review each agent's access and check [who pays](#costs-and-activity).
+**Start the goal now** starts off. Turn it on only if you want the agents
+to begin when setup finishes. Reopening the same review keeps your choice.
+Confirm the coordinator and choose **Create workspace**.
+
+To do it yourself, choose **Create it myself** or, if you already have a
+workspace, **Create workspace**. Enter a name and choose **Create workspace**.
+To change the defaults, open **More settings** before creating it.
+
+- The suggested prefix names work items such as OPS-1 and OPS-2. It starts
+  with a letter and has 2 to 10 letters or numbers. You can't change it later.
+- The workspace allows 200 starts in 24 hours by default. A run or a question
+  to an agent counts as one start.
+- A personal workspace belongs to you. If you choose an organization as
+  **Owner**, choose **All organization members** or **Invitation only**.
+
+Next, [share an agent](#share-an-agent) or choose **Add an agent from
+your computer** if available.
 
 ## Invite people
 
@@ -80,6 +89,12 @@ shared.
 workspace keeps its work history. Wait for removal to finish before sharing
 the agent elsewhere.
 
+For an agent on your computer, open **Connect your computer**. In its
+`[[agents]]` section of `guild-runner.toml`, change `name`, `description`
+or `offered_by`. Use `owner` for just you, `department` for your agent’s
+department or `workspace` for everyone in the workspace. Keep `id` and
+restart the runner. NyxBot can write those three lines for you.
+
 ## Choose a coordinator or department lead
 
 An owner or administrator can choose a **Coordinator** in **Workspace
@@ -106,6 +121,16 @@ you belong to several. You can also ask from a linked private chat.
 NyxBot can read the work you see in the workspace even if another agent
 is the coordinator and you haven’t shared NyxBot there.
 
+Search the board by words in the title or by the full key, such as
+`FIX-32`. NyxBot can do the same. The search includes finished and
+canceled work. It skips goal text and results.
+
+If a computer is **Offline**, an agent can still receive work. If no one
+picks it up, the department lead or coordinator can give it to someone
+else after about an hour by default. If neither can, the person who
+started the work decides. If you can change the assignment, choose
+**Reassign work** beside the queued item.
+
 ## Give a goal
 
 1. Choose **Create work**. Enter a title, and describe under **Goal** what
@@ -113,7 +138,7 @@ is the coordinator and you haven’t shared NyxBot there.
 2. Under **Assign to**, choose an agent or a department. Before you
    confirm, the form says who pays for the work.
    The agent starts at once, or as soon as it is free. To plan first, leave
-   the work **Unassigned** and assign it later.
+   the work **Unassigned**. It waits until an agent can take it.
 3. Follow the work in **List** or **Map**. **Map** shows the team or the
    parts of the goal as a diagram. Open an item to read its plan parts,
    messages, comments, runs and result.
@@ -134,6 +159,18 @@ or on its next turn. A message grants no new access and never restarts
 work. In **Ask every time**, check the recipient and the exact text before
 you allow the send.
 
+## Do the work again
+
+Open a finished or canceled item and choose **Use as new work**.
+Pick who gets it and set a new due date if you need one. Check the
+goal, criteria, reviewer and required results. Comments, results and
+parts stay with the original. **Started from** takes you back to it.
+
+You can also tell NyxBot “Do OPS-42 again.” For a failed item you
+can restart, check what the agent already did before choosing
+**Start again**. Those actions may happen again. Otherwise NyxBot
+prepares a new item for you.
+
 ## Start work on a schedule
 
 Open **Recurring work** in your workspace and choose **Add recurring work**.
@@ -149,8 +186,8 @@ Try “Every weekday at 9 am in London, have the workspace coordinator check
 our open issues.” Follow the review link and confirm once. Your workspace
 keeps the schedule even when you close the chat.
 
-Each agent's owner pays for its runs. The workspace owner pays for workspace
-agents. Agents on your computer need it to be on. Use the list to see the
+Check [who pays and the limits](#costs-and-activity) before switching on
+recurring work. Agents on your computer need it to be on. Use the list to see the
 next local start and open the last result. You can change, pause or delete
 your schedules. Deleting a schedule leaves the work it already started.
 
@@ -201,10 +238,35 @@ start. Actions they already took are not undone.
 
 ## Costs and activity
 
-The owner of an agent pays for its work. An organization pays for its own
-agents. If the credits of the one who pays run out, the work waits.
+You pay for your own agents. An organization pays for its agents. Eligible
+work uses free credits before paid credits. If you have no credits, open
+**Billing** from the review to check your account.
+
+By default, new work pauses at about 20 credits for one goal and its parts
+or 100 credits across the workspace in 24 hours. Costs can arrive after
+work finishes, so the total can be higher. Check the amounts in the review
+before starting. The number of starts is a separate limit.
+
 **Activity** shows what happened, what it cost and how much of the
-limits is left.
+limits is left. Open an item to see its own cost and the cost of all
+its parts separately. Ask NyxBot for this month’s total, or for costs by
+goal or agent. Months use UTC. A hidden or unknown cost does not mean
+the work was free. Some agents report no cost, so totals can be low.
+
+## Archive and restore
+
+As an owner, choose **Archive workspace** in **Workspace settings**
+or ask NyxBot. Running and queued work can continue. Close open work
+first if you want it to stop. Computers stay connected. Agents shared
+through NyxID lose access. Invitations expire and workspace questions
+are withdrawn. Questions on individual items stay open. Schedules
+skip missed times and webhook messages are lost while archived.
+
+Open **Archived**, select the workspace and choose **Restore workspace**,
+or ask NyxBot to restore it. If you’ve reached the active workspace limit,
+archive another one first. Send new invitations, ask withdrawn questions
+again and check which agents need new sharing permission. Schedules
+resume at the next scheduled time.
 
 ## Open settings from another product
 

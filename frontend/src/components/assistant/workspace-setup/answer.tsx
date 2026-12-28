@@ -8,17 +8,18 @@ import type { ProposedAnswer } from "@/schemas/workspace-setup";
 import { useCardTranslation } from "../card-language";
 import { DecisionCardInteractionBlocked } from "../decision-card-presentation";
 
-export function AnswerCard({ scope, answer }: { scope: Scope; answer: ProposedAnswer }) {
+export function AnswerCard({ scope, answer, onResult }: { scope: Scope; answer: ProposedAnswer; onResult: (text: string) => void }) {
   const { t, language } = useCardTranslation();
   const blocked = useContext(DecisionCardInteractionBlocked);
   const expired = useAttachmentExpiry(answer.expires_at);
-  const submit = useWorkspaceChange({ user: scope.owner, revision: scope.revision });
-  const result = submit.data === "sent" ? t("Your answer was sent to the workspace.")
-    : submit.data === "settled" ? t("This question was already answered or canceled.")
-    : submit.data === "changed" ? t("The question changed. Check the current question in Workspaces.")
-    : submit.data === "refused" ? t("The workspace did not accept this answer.")
-    : null;
-  if (result) return <p role="status">{result}</p>;
+  const submit = useWorkspaceChange({ user: scope.owner, revision: scope.revision }, { onConfirmed: outcome => {
+    const result = outcome === "sent" ? t("Your answer was sent to the workspace.")
+      : outcome === "settled" ? t("This question was already answered or canceled.")
+      : outcome === "changed" ? t("The question changed. Check the current question in Workspaces.")
+      : outcome === "refused" ? t("The workspace did not accept this answer.")
+      : null;
+    if (result) onResult(result);
+  } });
   const missing = submit.error instanceof ApiError && submit.error.status === 404;
   if (expired || missing || (submit.error instanceof ApiError && submit.error.status === 410)) {
     const question = missing ? undefined : answer.question_path;

@@ -546,6 +546,12 @@ async fn only_an_explicit_offline_obstacle_makes_a_connected_coordinator_wait() 
         assert_eq!(result["created"], true);
         assert_eq!(result["waiting_for_agent"], true);
         assert!(
+            !result["availability"]
+                .as_str()
+                .unwrap()
+                .contains("waits for it to come back")
+        );
+        assert!(
             result["availability"]
                 .as_str()
                 .unwrap()

@@ -33,6 +33,7 @@ export const workspace = z.object({
   stopped: z.object({ at: z.string(), reason: z.string() }).nullish(),
   limits,
   computer_runtimes: id("rtm").array().optional(),
+  key_runtimes: id("rtm").array().optional(),
   nyxid_runtime: id("rtm").nullish(), spend_unit: z.string().nullish(),
   id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.or(z.literal("unknown")).nullish(),
   created_at: z.iso.datetime({ offset: true }).nullish(),
@@ -46,6 +47,7 @@ export const localWait = z.object({
 }).optional();
 export type LocalWait = NonNullable<z.infer<typeof localWait>>;
 export const agent = z.object({
+  supports_expected_values: z.boolean().optional(),
   leadership: z.union([
     z.object({ status: z.enum(["ready", "owner", "administrator", "unavailable", "saving"]) }),
     z.object({ status: z.literal("grant"), review: z.string().min(1), restricted_chat: z.boolean().optional() }),
@@ -87,7 +89,15 @@ const expectedValue = z.object({
   choices: z.array(z.string()).optional(), description: z.string().optional(),
 });
 const failure = z.object({ code: z.string().optional(), message: z.string() }).nullish();
+const cost = z.object({
+  status: z.enum(["hidden", "unknown", "reported", "incomplete"]),
+  spend_micros: counter.nullish(),
+});
 export const workItem = z.object({
+  revision: z.number().int().positive().optional(),
+  due_at: z.string().nullish(),
+  started_from: z.object({ id: itemId, key: z.string() }).optional(),
+  cost: z.object({ item: cost, parts: cost.nullish() }).optional(),
   local_wait: localWait,
   limits,
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
@@ -99,6 +109,7 @@ export const workItem = z.object({
   root_id: itemId.nullish(), department_id: id("dep").nullish(), parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),
   acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
   holds: z.array(z.string()), resume_run: id("run").nullish(),
+  guidance: z.object({ run: id("run"), agent: id("agt") }).optional(),
   waiting_for: z.object({ type: z.string(), reason: z.string().nullish(), until: z.string().nullish() }).nullish(),
 });
 export const run = z.object({
@@ -106,7 +117,11 @@ export const run = z.object({
   progress: z.object({ message: z.string(), percent: z.number().nullish() }).nullish(),
   note: z.string().nullish(), result, failure,
 });
-export const message = z.object({ id: id("gdn"), from: actor, recipient: party.nullish(), to: id("agt").nullish(), text: z.string(), created_at: z.string() });
+export const message = z.object({
+  id: id("gdn"), from: actor, recipient: party.nullish(), to: id("agt").nullish(),
+  text: z.string(), created_at: z.string(), state: z.string().optional(), taken_by: id("run").nullish(),
+});
+export type WorkspaceMessage = z.infer<typeof message>;
 export const comment = z.object({ id: id("cmt"), author: actor, text: z.string(), created_at: z.string() });
 export const question = z.object({
   local_wait: localWait,
@@ -191,9 +206,13 @@ type RecurringCommand = {
   assignee?: string; expected_lead?: string; cron?: string; time_zone?: string; missed?: string; overlap?: string;
 };
 export type Action =
+  | { kind: "copy"; item: string; revision: number; assignee: string; due_at?: string }
+  | { kind: "archive" | "restore"; revision: number }
+  | { kind: "workspace_action"; proposal: string; expected: "archive" | "restore" | "restart" | "copy"; assignee?: string; due_at?: string }
   | { kind: "recurring"; command: RecurringCommand }
   | { kind: "recurring"; proposal: string; review: string }
   | { kind: "switch_agent"; agent: string; revision: number; enabled: boolean }
+  | { kind: "link_agent_key" | "remove_agent_key"; agent: string; key_id: string }
   | { kind: "add_computer"; name: string }
   | { kind: "add_computer"; proposal: string }
   | { kind: "add_computer"; heca_key: string; proposal?: string }
@@ -209,6 +228,7 @@ export type Action =
       coordinator?: { action: "remove" } | { action: "appoint"; agent: string; reads_all: true; grant?: string } }
   | { kind: "create"; title: string; goal: string; assignee?: string }
   | { kind: "comment"; item: string; text: string }
+  | { kind: "guidance"; item: string; run: string; text: string }
   | { kind: "connect_nyxid" }
   | { kind: "start"; item: string }
   | { kind: "assign"; item: string; assignee: string }

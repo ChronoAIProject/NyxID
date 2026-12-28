@@ -1,7 +1,9 @@
+import { api } from "@/lib/api-client";
+import { billingBenefitPreview, billingReadiness, billingWallet } from "@/test/billing-fixture";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import { workspaceSetupEnabled } from "@/hooks/use-workspace-setup";
@@ -10,6 +12,12 @@ import { nyxAgentConversationSchema } from "@/schemas/assistant-nyxagent";
 import { proposal, type Plan, type Proposal } from "@/schemas/workspace-setup";
 import WorkspaceProposals from ".";
 import { PendingSetups } from "./progress";
+
+vi.mock("@tanstack/react-router", async load => ({
+  ...await load<typeof import("@tanstack/react-router")>(),
+  Link: ({ to, search, children }: { to: string; search: Record<string, string>; children: string }) =>
+    <a href={to + "?" + new URLSearchParams(search)}>{children}</a>,
+}));
 
 const owner = "owner";
 const conversation = "nyxa-" + "a".repeat(32);
@@ -130,6 +138,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   cleanup();
   client.clear();
   useAuthStore.setState({ user: null });
@@ -292,14 +301,15 @@ it("follows conversation notices without polling, closes stale edits and keeps o
   expect(reads.filter(p => p.startsWith("?conversation_id="))).toHaveLength(2);
 });
 
-it("renders names, jobs and refusal reasons as text and never offers a blocked agent confirmation", async () => {
+it("renders names and jobs as text, hides unknown refusal reasons and blocks confirmation", async () => {
   const row = current.agents[2]!;
   row.name = "<b>Writer</b>";
   row.job = current.plan.agents[2]!.job = "<img src=x>";
   row.reason = "<script>unsafe</script>";
   row.ready = false;
   const u = mount();
-  expect(await screen.findByText("<script>unsafe</script>")).toBeVisible();
+  expect(await screen.findByText("Choose another agent to continue.")).toBeVisible();
+  expect(screen.queryByText("<script>unsafe</script>")).toBeNull();
   expect(screen.getByText("<img src=x>")).toBeVisible();
   expect(document.querySelector("article img[src=x], article script, article b")).toBeNull();
   await u.click(screen.getByRole("button", { name: /Writer/ }));
@@ -435,6 +445,90 @@ it("offers a changed prefix on the paused plan and sends only the confirmed pref
   expect(writes).toEqual([{ path: "/" + id + "/resume", data: { version: 1, digest: "server-1", key_prefix: "ST3" } }]);
 });
 
+it.each([
+  ["0", "0", "You have no credits."],
+  ["0", "0.000000000001", "You have free credits."],
+  ["2", "0", "Paid work uses your credits."],
+] as const)("shows funding with %s paid and %s free before an explicit start", async (paid, free, notice) => {
+  current.create_ready = current.can_approve = true;
+  current.confirmed_agents = ["chief", "lead", "writer"];
+  current.daily_starts = 200;
+  current.spend_limits = { goal: "7000000", period: "25000000" };
+  useAuthStore.setState({ user: { ...user(), capabilities: { billing_available: true, enabled_features: flags } } });
+  const benefits = billingBenefitPreview([]);
+  benefits.summary.unreserved = free;
+  vi.spyOn(api, "get").mockImplementation(async path => {
+    if (path === "/billing/wallet/readiness") return billingReadiness(billingWallet({ owner_id: owner, available: paid }));
+    if (path === "/billing/benefits?page=1") return benefits;
+    throw Error("Unexpected billing request");
+  });
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Review approval" }));
+  expect(await screen.findByText(notice, { exact: false })).toBeVisible();
+  expect(screen.getByText(/About 7 credits per goal and 25 credits per day/)).toBeVisible();
+  if (paid === "0" && free === "0") expect(screen.getByRole("link", { name: "Billing" })).toHaveAttribute("href", expect.stringContaining("panel=billing"));
+  const start = () => screen.getByRole("checkbox", { name: "Start the goal now" });
+  expect(start()).not.toBeChecked();
+  await u.click(start());
+  await u.keyboard("{Escape}");
+  await u.click(click("Review approval"));
+  expect(start()).toBeChecked();
+  await u.click(screen.getByRole("checkbox", { name: /NyxBot as coordinator/ }));
+  await u.click(click("Create workspace"));
+  await waitFor(() => expect(writes[0]?.data.start_goal).toBe(true));
+});
+
+it.each(["admin", "member"])("only checks organization funds with billing access as %s", async role => {
+  current.create_ready = current.can_approve = true;
+  current.confirmed_agents = ["chief", "lead", "writer"];
+  current.plan.organization_id = "org";
+  current.audience = { id: "org", name: "Studio Team" };
+  current.agents[1]!.payer = "org";
+  useAuthStore.setState({ user: { ...user(), capabilities: { billing_available: true, enabled_features: flags } } });
+  const benefits = billingBenefitPreview([]);
+  benefits.summary.unreserved = "0";
+  const get = vi.spyOn(api, "get").mockImplementation(async path => {
+    if (path === "/orgs") return { orgs: [{ id: "org", your_role: role }] };
+    if (path === "/billing/wallet/readiness") return billingReadiness(billingWallet({ owner_id: owner, available: "1" }));
+    if (path === "/billing/wallet?owner_id=org") return billingWallet({ owner_id: "org", available: "0", lago_subscription_id: "plan" });
+    if (path.startsWith("/billing/benefits?")) return benefits;
+    throw Error("Unexpected billing request");
+  });
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Review approval" }));
+  expect(await screen.findByText("Paid work uses your credits.")).toBeVisible();
+  expect(screen.getByText("Studio Team pays for its agents with organization credits.")).toBeVisible();
+  if (role === "admin") {
+    expect(await screen.findByText(/The organization has no credits/)).toBeVisible();
+    expect(screen.getByRole("link", { name: "Billing" })).toHaveAttribute("href", expect.stringContaining("panelOwnerId=org"));
+  } else {
+    await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
+    expect(get.mock.calls.some(([path]) => path.includes("owner_id"))).toBe(false);
+    expect(screen.queryByRole("link", { name: "Billing" })).toBeNull();
+  }
+  expect(writes).toHaveLength(0);
+});
+
+it("waits for the first funding check before starting and distinguishes an outage from zero credits", async () => {
+  current.create_ready = current.can_approve = true;
+  current.confirmed_agents = ["chief", "lead", "writer"];
+  useAuthStore.setState({ user: { ...user(), capabilities: { billing_available: true, enabled_features: flags } } });
+  let fail!: () => void;
+  const outage = new Promise<never>((_, reject) => { fail = () => reject(new Error("offline")); });
+  vi.spyOn(api, "get").mockImplementation(async path => path === "/billing/wallet/readiness" ? outage : billingBenefitPreview([]));
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Review approval" }));
+  await u.click(screen.getByRole("checkbox", { name: /NyxBot as coordinator/ }));
+  expect(click("Create workspace")).toBeEnabled();
+  await u.click(screen.getByRole("checkbox", { name: "Start the goal now" }));
+  expect(click("Create workspace")).toBeDisabled();
+  fail();
+  expect(await screen.findByText(/Couldn’t check available credits/)).toBeVisible();
+  expect(click("Create workspace")).toBeEnabled();
+  expect(screen.queryByText(/You have no credits/)).toBeNull();
+  expect(writes).toHaveLength(0);
+});
+
 it("creates only the reviewed version, preserves the goal choice and resumes from the same card", async () => {
   current.create_ready = current.can_approve = true;
   current.confirmed_agents = ["chief", "lead", "writer"];
@@ -442,8 +536,9 @@ it("creates only the reviewed version, preserves the goal choice and resumes fro
   const u = mount();
   await u.click(await screen.findByRole("button", { name:"Review approval" }));
   const start = screen.getByRole("checkbox", { name:"Start the goal now" });
-  expect(start).toBeChecked();
-  await u.click(start);
+  expect(start).not.toBeChecked();
+  expect(screen.getByText(/About 20 credits per goal and 100 credits per day/)).toBeVisible();
+  expect(screen.getByText(/Costs reported later/)).toBeVisible();
   expect(click("Create workspace")).toBeDisabled();
   await u.click(screen.getByRole("checkbox", { name:/NyxBot as coordinator/ }));
   await u.click(click("Create workspace"));
@@ -463,6 +558,7 @@ it("shows a safe service error on the affected agent, keeps edits and sends the 
   const u = mount();
   await u.click(await screen.findByRole("button", { name:"Edit" }));
   const daily = await screen.findByLabelText("Starts in 24 hours");
+  expect(daily).toHaveAttribute("max", "5000");
   await u.clear(daily);
   await u.type(daily,"12");
   detail = {path:"agents[2].services[0]",reason:"unknown_service"};
@@ -671,6 +767,7 @@ it("offers one settings file with separate tools and repository access for two c
     input.agents[i + 1] = { ref: i ? "writer" : "lead", kind: "connected", name, job: name,
       machine_ids: [], skill_ids: [], services: [] };
     return { id: "agt_" + String(i).padStart(26, "0"), name,
+      plan: i ? { repository_access: "read" } : { program: "codex", repository_access: "edit" },
       claude: { read: name + " read", edit: name + " edit" },
       codex: { read: name + " read codex", edit: name + " edit codex" } };
   });
@@ -688,7 +785,11 @@ it("offers one settings file with separate tools and repository access for two c
   const u = mount();
   await u.click(await screen.findByRole("button", { name: /One settings file/ }));
   const coder = within(await screen.findByRole("group", { name: "Coder" }));
-  await u.selectOptions(coder.getByLabelText("Coding tool"), "codex");
+  expect(coder.getByLabelText("Coding tool")).toHaveValue("codex");
+  expect(coder.getByLabelText("Repository access")).toHaveValue("read");
+  expect(coder.getByText("The plan calls for editing. Choose Read and edit to allow it.")).toBeVisible();
+  expect(screen.getByText("The plan calls for read-only access.")).toBeVisible();
+  expect(screen.getByLabelText("guild-runner.toml")).toHaveTextContent("runtime Coder read codex Reviewer read");
   await u.selectOptions(coder.getByLabelText("Repository access"), "edit");
   expect(screen.getByText("Already have a guild-runner.toml here? Copy only the [[agents]] parts into it and restart the runner.")).toBeVisible();
   expect(screen.getByLabelText("guild-runner.toml")).toHaveTextContent("runtime Coder edit codex Reviewer read");
@@ -789,4 +890,98 @@ it("links an expired answer draft back to its question without offering to send 
   expect(await screen.findByRole("link", { name: "This code expired, so open the question in Workspaces." })).toHaveAttribute("href", path);
   expect(screen.queryByRole("button", { name: "Send this answer" })).toBeNull();
   expect(writes).toHaveLength(0);
+});
+
+it("keeps completed setup details open across a live refresh and returns keyboard focus", async () => {
+  current.status = "approved";
+  current.progress = { status: "complete", workspace_id: "wsp_00000000000000000000000000", start_goal: false,
+    steps: [{ kind: "workspace", index: null, status: "done" }] };
+  const actor = mount();
+  const toggle = await screen.findByRole("button", { name: "View setup" });
+  expect(screen.getByText("Studio")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Open workspace" })).toHaveAttribute("href", "/assistant/workspaces?workspace=wsp_00000000000000000000000000&map=team");
+  expect(screen.queryByText("Launch")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Connect your computer/ })).toBeNull();
+  toggle.focus();
+  await actor.keyboard("{Enter}");
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  const dialog = await screen.findByRole("dialog", { name: "Workspace proposal" });
+  expect(within(dialog).getByText("Launch")).toBeVisible();
+  await act(async () => { await client.invalidateQueries(); });
+  expect(dialog).toBeVisible();
+  await actor.keyboard("{Escape}");
+  await waitFor(() => expect(toggle).toHaveFocus());
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await act(async () => { await client.invalidateQueries(); });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(writes).toEqual([]);
+});
+
+it("keeps the confirmed result when the list retires the button during submission, until a new message", async () => {
+  current.status = "approved";
+  current.progress = { status: "complete", workspace_id: "wsp_00000000000000000000000000", start_goal: true, steps: [] };
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  let pending = true;
+  let resolve!: (response: Response) => void;
+  const submitted = new Promise<Response>(done => { resolve = done; });
+  globalThis.__nyxidAssistantHttpMock = request => {
+    if (request.init.method === "POST") {
+      pending = false;
+      return submitted;
+    }
+    if (request.endpoint.startsWith(base + "?")) return Response.json({ proposals: [current], settings_button: pending ? "settings-" + id : undefined });
+    if (request.endpoint.includes("view=start_limit")) return Response.json({
+      workspace: current.progress?.workspace_id, name: "Studio", conversation, button: true, previous: 30, starts: 50, seconds: 86400,
+    });
+    return original(request);
+  };
+  const page = (messageKey: string) => <QueryClientProvider client={client}>
+    <WorkspaceProposals owner={owner} conversation={conversation} revision={getAssistantIdentityRevision()} messageKey={messageKey} />
+  </QueryClientProvider>;
+  const actor = userEvent.setup();
+  const { rerender } = render(page("first"));
+  const details = await screen.findByRole("button", { name: "View setup" });
+  const change = await screen.findByRole("button", { name: "Change start limit" });
+  expect(details.compareDocumentPosition(change) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await actor.click(change);
+  await waitFor(() => expect(pending).toBe(false));
+  await act(async () => { await client.invalidateQueries(); });
+  await waitFor(() => expect(change).not.toBeInTheDocument());
+  expect(screen.queryByText("Start limit changed.")).toBeNull();
+  resolve(Response.json({ ok: true }));
+  const receipt = await screen.findByText("Start limit changed.");
+  expect(details.compareDocumentPosition(receipt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await act(async () => { await client.invalidateQueries(); });
+  expect(receipt).toBeVisible();
+  rerender(page("next"));
+  expect(screen.queryByText("Start limit changed.")).toBeNull();
+  expect(details).toBeVisible();
+});
+
+it.each(["archive", "restore"])("applies %s once in the private chat with a signed click", async operation => {
+  const proposal = "action-" + id;
+  let reads = 0;
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true });
+    }
+    if (endpoint.startsWith(base)) return Response.json({ proposals: [], action_button: proposal });
+    const url = new URL(endpoint, "http://localhost");
+    expect(url.searchParams.get("view")).toBe("workspace_action");
+    expect(url.searchParams.get("proposal")).toBe(proposal);
+    reads++;
+    return Response.json({ workspace: "wsp_00000000000000000000000000", name: "Studio", conversation,
+      button: true, operation, member: "mem_00000000000000000000000000" });
+  };
+  const actor = mount();
+  expect(await screen.findByText("Studio")).toBeVisible();
+  if (operation === "archive") expect(screen.getByText(/Close open work first/)).toBeVisible();
+  else expect(screen.getByText(/Send new invitations/)).toBeVisible();
+  expect(writes).toHaveLength(0);
+  await actor.click(click(operation === "archive" ? "Confirm archive" : "Restore workspace"));
+  expect(await screen.findByText(operation === "archive" ? "Workspace archived." : "Workspace restored.")).toBeVisible();
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.data.action).toEqual({ kind: "workspace_action", proposal, expected: operation });
+  expect(reads).toBe(1);
 });

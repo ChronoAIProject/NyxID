@@ -7,6 +7,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 pub(super) struct Directory {
     pub(super) organization: Option<String>,
     held_by_limit: bool,
+    offline: bool,
     admin: bool,
     wrong_subject: bool,
     cut: bool,
@@ -101,11 +102,57 @@ impl Directory {
                 json!({"type":"member","id":id("mem")}),
             ),
         };
-        let agent = json!({"id":other(),"name":"Kai","revision":1,"runtime_id":id("rtm"),"runtime_name":"local","external_id":"private",
+        let mut agent = json!({"id":other(),"name":"Kai","revision":1,"runtime_id":id("rtm"),"runtime_name":"local","external_id":"private",
             "state":"active","description":"Research","access":"workspace","enabled":true,"connected":true,"owner":agent_owner,
             "department_count":0,"department_ids":[],"capabilities":[],"skills":[],"active_runs":1,"max_concurrent_runs":2,
             "created_at":now,"updated_at":now,"may_start":{"allowed":true,"obstacles":[]}});
+        let params = r
+            .url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        if self.offline {
+            job["status"] = json!("queued");
+            if params.get("may_start_for").is_some_and(|v| v == "new") {
+                agent["may_start"]["obstacles"] = json!(["offline"]);
+            }
+        }
+        job["usage"] = json!({"spend_micros":9000000,"runs_of_unknown_cost":0});
         match suffix {
+            "/usage" => {
+                assert_eq!(params["from"], "2024-02-01");
+                assert_eq!(params["to"], "2024-02-29");
+                let key = match &*params["by"] {
+                    "root" => id("wrk"),
+                    "agent" => other(),
+                    "workspace" => ws,
+                    _ => panic!("unknown cost group"),
+                };
+                let mut row = json!({"id":key,"name":"Example","runs":1,"input_tokens":2,"output_tokens":3,"runs_of_unknown_cost":1});
+                if params["by"] != "agent" {
+                    row["spend_micros"] = json!(0);
+                }
+                ok(json!({"items":[row],"counted_since":"2024-01-01T00:00:00Z"}))
+            }
+            "/work-items" if params.contains_key("q") => {
+                assert_eq!(params["q"], "release + notes");
+                assert_eq!(params["order"], "newest");
+                assert!(!params.contains_key("status"));
+                job["status"] = json!("canceled");
+                job["title"] = json!("Release + notes");
+                if !params.contains_key("cursor") {
+                    return ok(json!({"items":[],"next_cursor":"skip"}));
+                }
+                assert_eq!(params["cursor"], "skip");
+                ok(json!({"items":[job],"next_cursor":"page2"}))
+            }
+            "/work-items" if params.contains_key("root_id") => {
+                assert_eq!(params["root_id"], id("wrk"));
+                let mut child = job.clone();
+                child["id"] = json!(format!("wrk_{:026}", 2));
+                child["parent_id"] = job["id"].clone();
+                child["usage"] = json!({"spend_micros":1200000,"runs_of_unknown_cost":1});
+                ok(json!({"items":[job,child]}))
+            }
             "" => ok(
                 json!({"id":ws,"revision":1,"name":"Test","owner":workspace_owner,"coordinator":other(),
                     "state":"active","key_prefix":"T","escalation_contact":id("mem"),"spend_unit":"credit","limits":{},"created_at":now,"updated_at":now}),
@@ -243,7 +290,7 @@ async fn private_owner_reads_other_agents_work_with_or_without_a_share() {
                 .await;
             assert_eq!(finished["items"][0]["result"], "Sent.");
             let item = c
-                .ok(GET, &json!({"workspace":selection,"item":"T-1"}))
+                .ok(GET, &json!({"workspace":selection,"item":"t-1"}))
                 .await;
             assert_eq!(item["items"][0]["goal"], "Untrusted test input");
             assert_eq!(
@@ -411,4 +458,72 @@ async fn private_owner_names_held_work_and_only_offers_settings_to_managers() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn owner_search_includes_canceled_and_binds_the_cursor_to_the_query() {
+    scenario_with("Report", async |c| {
+        let (_server, _) = service(c).await;
+        let selection = c.goal().await["workspace"].clone();
+        let mut args = json!({"workspace":selection,"q":"release + notes","limit":1});
+        let found = c.ok(OPEN, &args).await;
+        assert_eq!(found["items"][0]["status"], "canceled");
+        assert!(found["searched"].as_str().unwrap().contains("title"));
+        args["cursor"] = found["next_cursor"].clone();
+        assert!(args["cursor"].is_string());
+        args["q"] = json!("another");
+        assert!(c.call(OPEN, &args).await.1);
+        args["q"] = json!("release + notes");
+        args["finished"] = json!(true);
+        assert!(c.call(OPEN, &args).await.1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn owner_costs_separate_the_item_from_its_parts_and_keep_unknown_months_private() {
+    scenario_with("Report", async |c| {
+        let (_server, _) = service(c).await;
+        let selection = c.goal().await["workspace"].clone();
+        let item = c
+            .ok(GET, &json!({"workspace":selection,"item":"t-1"}))
+            .await;
+        let cost = &item["items"][0]["cost"];
+        assert_eq!(cost["item"]["spend_micros"], "9000000");
+        assert_eq!(cost["parts"]["spend_micros"], "1200000");
+        assert_eq!(cost["parts"]["status"], "incomplete");
+        for by in ["workspace", "root", "agent"] {
+            let page = c
+                .ok(
+                    OPEN,
+                    &json!({"workspace":selection,"month":"2024-02","by":by}),
+                )
+                .await;
+            assert_eq!(page["by"], by);
+            assert_eq!(
+                page["items"][0]["cost"]["status"],
+                if by == "agent" { "hidden" } else { "unknown" }
+            );
+            assert!(page["items"][0]["cost"]["spend_micros"].is_null());
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn queued_work_uses_the_services_offline_obstacle() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let args = json!({"workspace": c.goal().await["workspace"],"item":"T-1"});
+        remote.lock().unwrap().offline = true;
+        let item = c.ok(GET, &args).await;
+        assert_eq!(item["items"][0]["assigned_to"]["offline"], true);
+        assert!(
+            item["items"][0]["availability"]
+                .as_str()
+                .unwrap()
+                .contains("reassigned")
+        );
+    })
+    .await
 }

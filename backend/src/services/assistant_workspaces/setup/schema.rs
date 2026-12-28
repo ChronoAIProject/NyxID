@@ -44,6 +44,10 @@ pub(in crate::services::assistant_workspaces) struct Agent {
     pub kind: Kind,
     pub job: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -429,6 +433,17 @@ impl Plan {
             {
                 return Err(bad("id", "invalid_selection"));
             }
+            let computer = a.kind == Kind::Connected && a.id.is_none() && a.name.is_some();
+            if let Some(program) = &a.program
+                && (!computer || !matches!(program.as_str(), "codex" | "claude"))
+            {
+                return Err(bad("program", "invalid_value"));
+            }
+            if let Some(access) = &a.repository_access
+                && (!computer || !matches!(access.as_str(), "read" | "edit"))
+            {
+                return Err(bad("repository_access", "invalid_value"));
+            }
             let external = matches!(a.kind, Kind::Connected | Kind::Cma);
             for (field, present) in [
                 ("mode", external && a.mode.is_some()),
@@ -534,6 +549,14 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             json!(["workspace_id", "ask_id", "kind"]),
         );
     }
+    if name == "workspace_action" {
+        return object(
+            json!({"workspace_id":string(30),
+            "operation":{"type":"string","enum":["archive","restore","repeat"]},
+            "item":string(64)}),
+            json!(["workspace_id", "operation"]),
+        );
+    }
     if name == "workspace_settings" {
         return object(
             json!({"workspace_id":string(30),"starts":{"type":"integer","minimum":1,"maximum":100000}}),
@@ -542,7 +565,9 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
     if name == "workspace_computer" {
         return object(
-            json!({"workspace_id":string(30),"owner_requested_settings":{"type":"boolean"}}),
+            json!({"workspace_id":string(30),"owner_requested_settings":{"type":"boolean"},
+            "agent_id":string(30),"name":string(100),"description":{"type":"string","maxLength":2000},
+            "offered_by":{"type":"string","enum":["owner","department","workspace"]}}),
             json!(["workspace_id"]),
         );
     }
@@ -567,6 +592,8 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!({
             "ref":{"type":"string","minLength":1,"maxLength":40,"pattern":"^[A-Za-z0-9_-]+$","description":"Unique reference in this plan. Use it for coordinator and department assignments."},"kind":{"type":"string","enum":["nyxbot","specialist","new_specialist","connected","cma"]},
             "id":string(256),"name":string(32),"job":job,"model":string(256),
+            "program":{"type":"string","enum":["claude","codex"],"description":"Computer without key only. Use the coding tool the owner named."},
+            "repository_access":{"type":"string","enum":["read","edit"],"description":"Computer without key only. State the repository access the job needs. Only the person can enable editing."},
             "access":access,"mode":{"type":"string","enum":["nyxmode","ask_every_time"]},
             "services":{"type":"array","items":service,"maxItems":32},"skill_ids":strings,"machine_ids":strings
         }),

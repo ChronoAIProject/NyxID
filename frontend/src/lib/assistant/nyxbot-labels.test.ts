@@ -116,10 +116,16 @@ describe("workspace event notices", () => {
     const path = "/assistant/workspaces?workspace=wsp_00000000000000000000000001&item=wrk_00000000000000000000000001&ask=ask_00000000000000000000000001";
     const question = "Workspace agent “Coder” asks about “Part”. “Where?”";
     const notice = describeEventNotice(question + " This is part of “Goal”.\nNyxBot can’t answer for you. Answer here: https://app.test" + path);
-    expect(notice).toMatchObject({ tone: "warning", answerHref: path, detail: question + " " + goal + "\n" + help });
-    const coded = describeEventNotice(question + "\nTo answer, start with Q0123456789 and a space. Your exact words go to the workspace. This code works for 7 days.\nAnswer here: https://app.test" + path);
+    expect(notice).toMatchObject({ tone: "warning", answerHref: path });
+    expect(notice.detail).toContain("Coder");
+    expect(notice.detail).toContain("Where?");
+    expect(notice.detail).toContain(goal + "\n" + help);
+    if (language !== "en") expect(notice.detail).not.toContain("asks about");
+    const coded = describeEventNotice(question + " The choices are “A”, “B”.\nTo answer, start with Q0123456789 and a space. Your exact words go to the workspace. This code works for 7 days.\nAnswer here: https://app.test" + path);
     expect(coded).toMatchObject({ tone: "warning", answerHref: path });
     expect(coded.detail).toContain("Q0123456789");
+    expect(coded.detail).toContain("“A”, “B”");
+    if (language !== "en") expect(coded.detail).not.toContain("The choices are");
     expect(coded.detail).not.toContain("https://");
     expect(coded.detail).toContain(language === "en" ? "This code works for 7 days." : language === "zh-CN" ? "7 天内有效" : "7 天內有效");
     expect(describeEventNotice("Your answer was sent to the workspace.").tone).toBe("success");

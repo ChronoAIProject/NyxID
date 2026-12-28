@@ -163,7 +163,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       {back}
       <span role="status" className="flex items-center gap-2 type-secondary text-text-tertiary">
         <span className={`size-1.5 rounded-full ${live === "live" ? "bg-success" : "bg-warning"}`} />
-        {live === "limited" ? t("Live update limit reached. Refreshing every 30 seconds.") :
+        {live === "limited" ? t("Live update limit reached. Retrying automatically.") :
           live === "live" ? t("Live") : live === "connecting" ? t("Connecting…") : t("Reconnecting")}
       </span>
     </div>

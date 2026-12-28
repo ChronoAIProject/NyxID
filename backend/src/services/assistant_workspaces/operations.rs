@@ -28,19 +28,24 @@ use serde_json::{Value, json};
 use super::{AppState, Person, Uuid};
 use crate::errors::AppError;
 
+pub(super) mod actions;
 mod activity;
 pub(crate) mod cma;
 mod computer;
 mod connection;
+pub(crate) mod cost;
 pub(crate) mod delegated;
+mod guidance;
 mod invitations;
 mod leadership;
 mod leave;
 mod map;
 pub(super) mod provision;
 pub(crate) mod recurring;
+mod search;
 pub(super) mod starts;
 mod switches;
+pub(crate) use search::Search;
 
 const PAGE_SIZE: usize = 30;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
@@ -141,10 +146,12 @@ impl Error {
 #[serde(rename_all = "snake_case")]
 enum View {
     Computer,
+    AgentKeys,
     Recurring,
     GithubIssues,
     GithubConnections,
     StartLimit,
+    WorkspaceAction,
     Leave,
     Activity,
     Usage,
@@ -172,6 +179,7 @@ enum View {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
+    q: Option<String>,
     ask: Option<AskId>,
     proposal: Option<String>,
     view: View,
@@ -211,6 +219,14 @@ impl Change {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    LinkAgentKey {
+        agent: AgentId,
+        key_id: Uuid,
+    },
+    RemoveAgentKey {
+        agent: AgentId,
+        key_id: Uuid,
+    },
     AddComputer {
         name: Option<String>,
         heca_key: Option<Uuid>,
@@ -220,6 +236,25 @@ enum Action {
     ConfirmAnswer {
         conversation: String,
         code: String,
+    },
+    #[serde(rename = "workspace_action")]
+    ReviewProposal {
+        proposal: String,
+        expected: String,
+        assignee: Option<Assignment>,
+        due_at: Option<Timestamp>,
+    },
+    Copy {
+        item: WorkItemId,
+        revision: Revision,
+        assignee: Assignment,
+        due_at: Option<Timestamp>,
+    },
+    Archive {
+        revision: Revision,
+    },
+    Restore {
+        revision: Revision,
     },
     StartLimit {
         proposal: String,
@@ -274,6 +309,11 @@ enum Action {
     },
     Comment {
         item: WorkItemId,
+        text: String,
+    },
+    Guidance {
+        item: WorkItemId,
+        run: RunId,
         text: String,
     },
     Answer {
@@ -553,6 +593,14 @@ struct Connection {
 #[derive(Deserialize, Serialize)]
 struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<Revision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due_at: Option<Timestamp>,
+    #[serde(default, skip_serializing)]
+    extensions: std::collections::BTreeMap<String, Value>,
+    #[serde(skip_serializing)]
+    usage: Option<guild_client::contract::common::Used>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     limits: Option<activity::Ceilings>,
     id: WorkItemId,
     key: String,
@@ -572,6 +620,10 @@ struct Item {
     waiting_for: Option<Waiting>,
     #[serde(skip_serializing)]
     fence: Option<Fence>,
+    #[serde(skip_serializing)]
+    run_id: Option<RunId>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    guidance: Option<guidance::Target>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     resume_run: Option<RunId>,
     holds: Vec<Hold>,
@@ -698,6 +750,10 @@ struct Message {
     recipient: Option<Party>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to: Option<AgentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<guild_client::contract::work::GuidanceState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    taken_by: Option<RunId>,
     text: String,
     created_at: Timestamp,
 }
@@ -768,6 +824,7 @@ pub(super) enum Resource<'a> {
     Subject(Uuid),
     Agent(&'a AgentId),
     Item(&'a WorkItemId),
+    Run(&'a RunId),
     ItemKey(&'a str),
     Ask(&'a AskId),
     Department(&'a DepartmentId),
@@ -797,6 +854,7 @@ pub(super) fn call(
             let segment = match (part, &resource) {
                 ("{workspace_id}", _) => ws.ok_or(Error::Invalid)?.as_str(),
                 ("{work_item_id}", Some(Resource::Item(id))) => id.as_str(),
+                ("{run_id}", Some(Resource::Run(id))) => id.as_str(),
                 ("{work_item_id}", Some(Resource::ItemKey(key)))
                     if (1..=100).contains(&key.len())
                         && key
@@ -829,7 +887,9 @@ pub(super) fn call(
     }
     // Fail closed on any change to the shared contract’s repeat requirements.
     let request = match (op.method, op.repeat) {
-        (Method::Delete, Repeat::Natural) if matches!(name, "removeMember" | "deleteTrigger") => {
+        (Method::Delete, Repeat::Natural)
+            if matches!(name, "removeMember" | "deleteTrigger" | "removeAgentKey") =>
+        {
             config.http.delete(url)
         }
         (Method::Get, Repeat::Safe) => config.http.get(url),
@@ -1151,14 +1211,20 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     {
         return Err(Error::Invalid);
     }
+    if query.q.is_some() && (!matches!(query.view, View::Work) || query.item.is_some()) {
+        return Err(Error::Invalid);
+    }
     if query.ask.is_some() && !matches!(query.view, View::Questions) {
         return Err(Error::Invalid);
     }
-    if matches!(query.view, View::Computer) {
+    if matches!(query.view, View::Computer | View::AgentKeys) {
         return Box::pin(computer::read(state, person, query)).await;
     }
     if query.proposal.is_some()
-        && !matches!(query.view, View::Leave | View::Recurring | View::StartLimit)
+        && !matches!(
+            query.view,
+            View::Leave | View::Recurring | View::StartLimit | View::WorkspaceAction
+        )
     {
         return Err(Error::Invalid);
     }
@@ -1169,6 +1235,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Box::pin(activity::read(state, person, query)).await;
     }
     let Read {
+        q,
         ask,
         proposal,
         view,
@@ -1213,6 +1280,16 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         }
         return Ok(json!({"items":[result.question]}));
     }
+    if let Some(q) = q {
+        return Box::pin(search::board(
+            state,
+            person,
+            workspace.as_ref().ok_or(Error::Invalid)?,
+            &q,
+            cursor,
+        ))
+        .await;
+    }
     let name = match view {
         View::GithubConnections => {
             if item.is_some() || cursor.is_some() {
@@ -1234,6 +1311,18 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             ))
             .await;
         }
+        View::WorkspaceAction => {
+            if workspace.is_some() || item.is_some() || cursor.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(actions::review(
+                state,
+                person,
+                &proposal.ok_or(Error::Invalid)?,
+                None,
+            ))
+            .await;
+        }
         View::StartLimit => {
             if workspace.is_some() || item.is_some() || cursor.is_some() {
                 return Err(Error::Invalid);
@@ -1252,7 +1341,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             }
             return Box::pin(leave::review(state, person, workspace, proposal, None)).await;
         }
-        View::Computer | View::Activity | View::Usage | View::PeriodUse => {
+        View::Computer | View::AgentKeys | View::Activity | View::Usage | View::PeriodUse => {
             return Err(Error::Invalid);
         }
         View::Invitations => {
@@ -1336,6 +1425,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     };
     let mut page = match view {
         View::Computer
+        | View::AgentKeys
         | View::Activity
         | View::Usage
         | View::PeriodUse
@@ -1345,6 +1435,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         | View::GithubIssues
         | View::GithubConnections
         | View::StartLimit
+        | View::WorkspaceAction
         | View::Leave => Err(Error::Invalid),
         View::Identity => {
             let me: Me = parse(&bytes)?;
@@ -1375,14 +1466,18 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             let mut result = value(&place)?;
             if place.stopped.is_none()
                 && place.state == Lifecycle::Active
-                && place.spend_unit.as_deref() == Some("credit")
-                && let Ok(Ok(ids)) = tokio::time::timeout(
+                && let Ok(Ok((computers, private))) = tokio::time::timeout(
                     Duration::from_secs(3),
                     Box::pin(computer::available(state, person)),
                 )
                 .await
             {
-                result["computer_runtimes"] = json!(ids);
+                result["key_runtimes"] = json!(private);
+                if place.spend_unit.as_deref() == Some("credit")
+                    && super::setup::runner_client(state).is_ok()
+                {
+                    result["computer_runtimes"] = json!(computers);
+                }
             }
             if place.stopped.is_none()
                 && place.state == Lifecycle::Active
@@ -1442,6 +1537,21 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                         .ok()
                         .flatten();
             }
+            if detail.status == Status::Working
+                && let Some(run) = &detail.run_id
+            {
+                // The run may be beyond the first page of history. A missing
+                // or unreadable capability must not block the rest of the item.
+                detail.guidance = Box::pin(guidance::target(
+                    state,
+                    person,
+                    workspace.as_ref().ok_or(Error::Invalid)?,
+                    &detail.id,
+                    run,
+                ))
+                .await
+                .ok();
+            }
             if matches!(detail.status, Status::Failed)
                 && let Some(parent) = &detail.parent_id
             {
@@ -1454,7 +1564,28 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 .await
                 .ok();
             }
-            value(detail)
+            let mut row = value(&detail)?;
+            if let Some(link) = Box::pin(actions::source_link(
+                state,
+                person,
+                workspace.as_ref().ok_or(Error::Invalid)?,
+                &detail,
+            ))
+            .await
+            {
+                row["started_from"] = link;
+            }
+            if let (Some(usage), Some(root)) = (detail.usage, detail.root_id.as_ref()) {
+                row["cost"] = Box::pin(cost::Reader::Page(state, person).detail(
+                    workspace.as_ref().ok_or(Error::Invalid)?,
+                    root,
+                    &detail.id,
+                    usage,
+                ))
+                .await;
+                person.check(state).await?;
+            }
+            Ok(row)
         }
         View::Runs => page::<Run>(&bytes),
         View::Comments => page::<Comment>(&bytes),
@@ -1548,6 +1679,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         Action::Leave { .. }
             | Action::AddComputer { .. }
             | Action::StartLimit { .. }
+            | Action::ReviewProposal { .. }
             | Action::ConfirmAnswer { .. }
     ) && new_workspace != ws.is_none()
     {
@@ -1555,6 +1687,28 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     }
     let creating = matches!(action, Action::Create { .. });
     let (mut request, body) = match action {
+        Action::LinkAgentKey { agent, key_id } => {
+            return Box::pin(computer::keys::change(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                agent,
+                key_id,
+                true,
+            ))
+            .await;
+        }
+        Action::RemoveAgentKey { agent, key_id } => {
+            return Box::pin(computer::keys::change(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                agent,
+                key_id,
+                false,
+            ))
+            .await;
+        }
         Action::AddComputer {
             name,
             heca_key,
@@ -1584,6 +1738,56 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 person,
                 &conversation,
                 &code,
+            ))
+            .await;
+        }
+        Action::ReviewProposal {
+            proposal,
+            expected,
+            assignee,
+            due_at,
+        } => {
+            if ws.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(actions::review(
+                state,
+                person,
+                &proposal,
+                Some(actions::Decision {
+                    key,
+                    expected,
+                    assignee,
+                    due_at,
+                }),
+            ))
+            .await;
+        }
+        Action::Copy {
+            item,
+            revision,
+            assignee,
+            due_at,
+        } => {
+            return Box::pin(actions::copy(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                item,
+                revision,
+                actions::NewWork { assignee, due_at },
+                key,
+            ))
+            .await;
+        }
+        Action::Archive { revision } | Action::Restore { revision } => {
+            return Box::pin(actions::lifecycle(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                revision,
+                matches!(action, Action::Archive { .. }),
+                key,
             ))
             .await;
         }
@@ -1854,6 +2058,18 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             }))
             .map_err(|_| Error::Invalid)?;
             (call(state, "createWorkItem", ws, None)?, value(body)?)
+        }
+        Action::Guidance { item, run, text } => {
+            return Box::pin(guidance::send(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                item,
+                run,
+                text,
+                key,
+            ))
+            .await;
         }
         Action::Comment {
             item,

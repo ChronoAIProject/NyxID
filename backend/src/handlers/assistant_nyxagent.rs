@@ -1445,7 +1445,7 @@ async fn history_page(
         conversation.project_model(&state.db, &user_id).await?;
         return Ok(Json(HistoryResponse {
             conversation,
-            acknowledgements: vec![card.into()],
+            acknowledgements: vec![AcknowledgementResponse::for_history(card, &auth, language)],
             messages: vec![],
             cma_operations: vec![],
             approval_history: vec![],
@@ -1744,7 +1744,8 @@ async fn history_page(
             .into_iter()
             .map(|row| {
                 let stale = stale_updates.get(&row.id).copied().unwrap_or(false);
-                AcknowledgementResponse::from(row).with_automation_stale(stale)
+                AcknowledgementResponse::for_history(row, &auth, language)
+                    .with_automation_stale(stale)
             })
             .collect(),
         approvals: approval_history
@@ -2205,7 +2206,42 @@ pub struct AcknowledgementResponse {
     decided_at: Option<DateTime<Utc>>,
     expires_at: DateTime<Utc>,
 }
+// Installed phone apps discard the private preview. Use the authenticated
+// session and stored tool, even for older cards with no preview fields.
+fn needs_web_review(
+    card: &crate::models::assistant_acknowledgement::AssistantAcknowledgement,
+    auth: &AuthUser,
+) -> bool {
+    auth.auth_method != crate::mw::auth::AuthMethod::Session
+        && card.kind == "action"
+        && acknowledgements::presentation_status(card) == "pending"
+        && card
+            .tool_name
+            .as_deref()
+            .and_then(|tool| tool.strip_prefix("nyxid__"))
+            .is_some_and(crate::services::guild::requester::goals::writes)
+}
+
+const OPEN_IN_BROWSER: &str = "Open NyxID in a browser to read the whole request.";
+
 impl AcknowledgementResponse {
+    fn for_history(
+        mut card: crate::models::assistant_acknowledgement::AssistantAcknowledgement,
+        auth: &AuthUser,
+        language: &str,
+    ) -> Self {
+        if needs_web_review(&card, auth) {
+            let instruction = match language {
+                "zh-TW" | "zh-Hant" | "zh-HK" => "請在瀏覽器中開啟 NyxID，閱讀完整請求。",
+                _ if language.starts_with("zh") => "请在浏览器中打开 NyxID，阅读完整请求。",
+                _ => OPEN_IN_BROWSER,
+            };
+            card.summary = format!("{instruction} {}", card.summary);
+            card.tool_name = None;
+        }
+        card.into()
+    }
+
     fn with_automation_stale(mut self, stale: bool) -> Self {
         if let Some(review) = self.automation_update.as_mut() {
             review.stale = stale;
@@ -2285,14 +2321,18 @@ pub async fn decide_acknowledgement(
     engine::require_public_conversation(&id)?;
     let user = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user).await?;
-    if let Some(card) = state
-        .db
-        .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
-            crate::models::assistant_acknowledgement::COLLECTION_NAME,
-        )
-        .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id})
-        .await?
     {
+        let card = state
+            .db
+            .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
+                crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id})
+            .await?
+            .ok_or_else(|| AppError::NotFound("Acknowledgement not found".into()))?;
+        if matches!(body.decision, Decision::Allow) && needs_web_review(&card, &auth) {
+            return Err(AppError::Forbidden(OPEN_IN_BROWSER.into()));
+        }
         if card.authored_skill.is_some()
             || card.continuation_receipt_id.is_some()
             || card.machine_context.is_some()

@@ -558,6 +558,13 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
     ) {
         return Some(Change);
     }
+    if tool == super::assistant_workspaces::setup::ACTION {
+        return Some(if args["operation"] == "archive" {
+            Destructive
+        } else {
+            Change
+        });
+    }
     if tool == super::assistant_workspaces::setup::LEAVE {
         return Some(Destructive);
     }
@@ -3345,7 +3352,11 @@ pub(crate) async fn request_in_session(
                     | super::assistant_workspaces::setup::ADD_COMPUTER
             )
         );
-        let leave = request.tool == Some(super::assistant_workspaces::setup::LEAVE);
+        let destructive = request.tool == Some(super::assistant_workspaces::setup::LEAVE)
+            || (request.tool == Some(super::assistant_workspaces::setup::ACTION)
+                && request
+                    .arguments
+                    .is_some_and(|args| args["operation"] == "archive"));
         Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
                 mandatory: None,
@@ -3354,7 +3365,7 @@ pub(crate) async fn request_in_session(
                 workspace_message: None,
                 workspace_request: None,
                 image_publication: None,
-                risk: if leave { "destructive" } else { "change" }.into(),
+                risk: if destructive { "destructive" } else { "change" }.into(),
                 reason: if link { "delegation" } else { "access_mode" }.into(),
                 access_mode: Some(effective_access_mode(db, chat).await?),
             },

@@ -856,6 +856,30 @@ opens the answer field only for its current recipient on an open question
 on that item. Opening a link sends no answer. Links work at phone widths. This page
 is separate from Sandbox storage.
 
+A writable work detail offers [a message to the working agent](14-guild.md#messages-to-a-working-agent)
+or a comment in one field. Keep the draft on refusal and make posting it
+as a comment an explicit choice. Show the recipient and any pickup status
+in Messages, including the returned row before a list refresh completes.
+
+When a complete directory is empty, explain how agents work together on
+goals. With setup and NyxAgent available, **Set up with NyxBot** opens a
+private, editable first message. Keep this draft separate from the user's
+other drafts and out of the URL. Only Send starts the chat, which can use
+credits. **Create it myself** asks for a name. **More settings** contains
+the suggested work item prefix, starts, and any organization and access
+choices. A rejected prefix opens those settings with an editable alternative
+and waits for another submission. An empty board points to sharing an agent
+and, where supported, connecting a computer. Explain that unassigned work
+waits until an agent can take it.
+
+Before creating, assigning or starting work, show who pays, how credits
+are used and the [spending limits](14-guild.md#assistant-workspaces).
+Wait for the initial reads before a start. Show unavailable information as
+such. A person with no available credits gets a link to **Billing**. Only
+check the person's own funding and organization funding they can manage.
+Translate known service failures and question instructions. Preserve the
+original work, answers, agent explanations and runner commands.
+
 An unresolved **Create work** request keeps its [request key](14-guild.md#planning-and-invitations)
 in this tab’s session storage for ten minutes. Reloading never submits work
 by itself. Only the same account sending the same work in the same workspace
@@ -886,6 +910,13 @@ organization access as **Unknown**. Missing access on an existing organization
 workspace means **Invitation only**. A rename leaves access unchanged unless the
 administrator explicitly selects another setting.
 
+Only owners see **Archive workspace** in settings and **Restore workspace**
+in the archived list or on an archived board. Read the revision only
+when a list row is opened. Explain what continues, which questions and invitations
+end, and how to stop open work first. Explain what to check after restore.
+Show the same consequences and the one signed action in private chat.
+See [workspace actions](14-guild.md#assistant-workspaces).
+
 In Ask every time, the [workspace approval](14-guild.md#review-rounds)
 shows the title, goal and criteria or the exact question as plain text.
 Show the recipient, workspace and any reviewer and revision limit. A long
@@ -893,12 +924,15 @@ request opens in full before Allow becomes available. Preserve line
 breaks and spacing. Older cards without a preview retain their summary.
 
 Workspace settings let an administrator or owner edit starts for the
-existing rolling window. Show the cost implication and the old and new
+existing rolling window. Use the deployment's daily start limit from the
+period meters, scaled for windows longer than one day. The default before
+creation or without a meter is 5,000 per day. Show the cost implication and the old and new
 values on the single signed-in chat action. For work held by a limit,
 show the full meters and their reset times in Activity and work details.
 Offer settings only to people who can change the workspace start limit.
 When adding agents to an existing runner file, copy only the `[[agents]]`
-sections and restart the runner.
+sections and restart the runner. For an existing agent, explain how
+to edit `name`, `description` and `offered_by` while keeping its ID.
 
 Workspace settings let an administrator or owner choose a coordinator.
 Explain its workspace-wide read access before saving. Both the coordinator
@@ -933,7 +967,10 @@ A gap requests both immediately. Each connection has 15 seconds to receive
 its first live notice. A silent stream closes and shows Reconnecting while
 the browser retries from the last position. A live stream can stay idle.
 At the [live update limit](14-guild.md#assistant-workspaces) the page
-explains the 30-second refresh interval until it reconnects.
+explains automatic retries. Increase the delay with jitter while refused.
+Pause those retries in a hidden tab, retry immediately on return and load
+the board and directory once the stream is back. An upstream renewal with
+a cursor retains the local capacity stream and needs no reload.
 Changes follow the [request key rules](14-guild.md#planning-and-invitations)
 and refresh the board on success or a stale revision.
 
@@ -999,6 +1036,14 @@ Only an unbound draft offers a destination picker. The owner reviews the
 same sharing dialog as the board and explicitly saves it. Chat text cannot open
 this dialog or change sharing by itself.
 
+In chat, only an approved proposal with complete setup folds into a summary
+with its name, **Workspace created**, **Open workspace** and any applicable
+computer settings. **View setup** opens the full card in a dialog. Keep its
+open or closed state through live refreshes of the same proposal. Leave
+unfinished setups fully visible. Put the workspace actions after the proposal,
+nearest the message field. Keep each confirmed result in the conversation
+until the next message, even if a refresh has removed its button.
+
 A disconnected personal agent shows the owner the reason on its workspace
 board. **Reconnect** opens the existing settings for that agent and workspace
 if the owner can publish again. For an organization specialist this action
@@ -1021,8 +1066,10 @@ explains the effect on incoming work before saving. An unavailable agent
 shows its reason and prevents approval. Each agent confirmation and the
 final decision (including the coordinator) bind to the displayed version
 and digest. A conflict requires fresh review. Expired and refused proposals
-cannot be used. A create-ready version shows editable daily starts and a
-checked-by-default goal choice. Explain coordinator visibility before Create.
+cannot be used. A create-ready version shows editable daily starts, costs
+and **Start the goal now**, initially off. Reopening approval on that draft
+keeps the choice. A different draft starts with it off. Explain coordinator
+visibility before Create.
 Older approvals stay inert. Poll progress while creating. Show blocked steps
 with reasons, a link to the workspace and an owner-only retry on the card
 and workspace page. A [prefix conflict](14-guild.md#workspace-setup-in-chat)
@@ -1034,6 +1081,11 @@ while running or paused. Explain that created work stays and remaining
 steps will not run. Show the stopped result with completed and outstanding
 steps, including how to finish on the workspace page or with NyxBot.
 A connected agent needs its runner to start work.
+Show **NyxID keys** only on the signed-in member’s own agent on a verified
+private runtime. Show linked names with short ID suffixes. Link a replacement
+before offering separate, confirmed removal. Remind the owner to change the
+program first. Never display or request a key value.
+
 Show **Connect your computer** on the finished setup card and the owner's
 agent row when [computer setup](14-guild.md#connect-a-computer) is configured.
 Show the runner guide, a copyable file, the repository placeholder, sign-in,
@@ -1044,7 +1096,9 @@ the app open instead of a file. For the command line ask only for a name.
 Explain that agents on this computer can also give work. Explain when an administrator needs to connect it.
 Offer **Agent on your computer** in the draft editor when available. The
 completed card offers one file for all such agents. Let the person set the
-coding tool and repository access for each before copying the file.
+coding tool and repository access for each before copying the file. Use
+the suggested tool if present. Show the requested access beside the
+selector. Editing always requires the person to change the selection.
 Private chat uses the same owner controls. Show the settings picker only
 under the reply that requested it. Offer agents with no recorded contact,
 or include previously connected agents on an explicit settings request.
@@ -1129,7 +1183,16 @@ the selected item or new work. Agents ready to start appear first on each
 page. A paused or offline agent or one waiting for a workspace connection
 is still selectable when allowed. Show Offline only on an explicit service
 mark and include the last seen time when available. The team and picker
-refresh with existing reads, without a presence timer. The picker shows the payer and loads additional pages
+refresh with existing reads, without a presence timer. Show the same
+offline label in Agents and beside queued assignments. Planners can
+open **Reassign work** there. Load current choices for that item on open.
+
+Board search matches title words or an exact key across all states,
+newest first within each section. Clearing it restores the board.
+Detail separates lifetime cost for this item and all its parts. Identify
+hidden, unknown and incomplete amounts as in [Activity](14-guild.md#activity-and-costs).
+
+The picker shows the payer and loads additional pages
 on request. Agent settings use the same directory as the page for personal
 sharing. An empty board and an empty assignment picker offer the next
 step. An administrator or owner can [turn on agents](14-guild.md#turning-on-agents)
@@ -1171,6 +1234,11 @@ The originator, department leader or a workspace administrator can start
 backlog work or restart failed work with no closed parent. Start again and
 Resume both warn that actions the agent already took may repeat. An open decision
 offers only its supplied choices. Reassignment and routing require a worker.
+**Use as new work** on a closed item shows the goal, criteria, review
+and expected values. Choose a fresh recipient and optional due date.
+The new item links to its source when that reference can be read.
+The private chat review uses the same form or offers **Start again**
+for eligible failures.
 [Planning and invitation rules](14-guild.md#planning-and-invitations) apply.
 
 Invitation links put the invitation in a fragment. The app strips it
@@ -1186,8 +1254,10 @@ The workspace board opens the [recurring work](14-guild.md#recurring-work)
 list on demand. Show the schedule in its configured zone and the next start
 in the viewer's local time. Presets cover exact intervals, hourly, daily,
 weekdays and weekly. Advanced accepts five cron fields. Default to the
-browser zone, the coordinator and skipping overlaps. Show who pays and
-when a computer must be on before saving. A private review link opens a
+browser zone, the coordinator and skipping overlaps. Show the same payer,
+funding and limits before creating, editing or switching on a schedule or
+GitHub rule, including linked reviews. Say when a computer must be on.
+A private review link opens a
 preview with one signed-in action. GitHub issue proposals allow edits before
 confirmation. Show the repository, label, author policy, target, work text
 and selected personal connection. Keep manual webhook setup secrets only

@@ -10,14 +10,14 @@ import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { parseRedirectUris } from "@/lib/oauth";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
-import { agent, id, memberId, page, position, itemId, workspaceId, type Action, type Agent } from "@/schemas/assistant_workspaces";
+import { agent, id, memberId, message, page, position, itemId, workspaceId, type Action, type Agent, type WorkspaceMessage } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
-  Record<"ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
+  Record<"q" | "ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
 > };
 
 export function accountKey({ user, revision }: Session) {
@@ -173,7 +173,7 @@ function saveWork(rows: Receipt[]) {
   } catch { /* Keep the in-memory key if the tab blocks storage. */ }
 }
 
-function createDigest(board: Session & { workspace?: string }, action: Extract<Action, { kind: "create" }>) {
+function createDigest(board: Session & { workspace?: string }, action: Extract<Action, { kind: "create" | "copy" }>) {
   return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([board.user, board.workspace, action]))));
 }
 
@@ -227,7 +227,11 @@ function requestIdentity(action: Action) {
 
 type LeaveReview = { workspace: string; organization: boolean };
 
-export function useWorkspaceChange(board: Session & { workspace?: string }, leave?: LeaveReview) {
+export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed }: {
+  leave?: LeaveReview;
+  onGuidance?: (row: WorkspaceMessage) => void;
+  onConfirmed?: (value: string | undefined) => void;
+} = {}) {
   const client = useQueryClient();
   const withKey = useWorkspaceKey();
   const refresh = () => client.invalidateQueries({ queryKey: accountKey(board) });
@@ -242,16 +246,25 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
           authorityGuard, reportErrors: false,
         });
         authorityGuard();
+        if (action.kind === "guidance") {
+          const sent = message.safeParse(response);
+          if (!sent.success || sent.data.text !== action.text) throw new Error("Invalid message response");
+          onGuidance?.(sent.data);
+        }
         if (action.kind === "add_computer") {
           const added = z.object({ id: id("agt"), workspace: workspaceId }).parse(response);
           if (board.workspace && board.workspace !== added.workspace) throw new Error("Invalid workspace");
           return added.id;
         }
+        if (action.kind === "link_agent_key" || action.kind === "remove_agent_key") {
+          z.object({ ok: z.literal(true) }).parse(response);
+        }
         if (action.kind === "recurring") {
           z.union([z.object({ deleted: z.literal(true) }), z.object({ enabled: z.boolean(), revision: z.number().positive() })]).parse(response);
         }
         if (action.kind === "confirm_answer") return z.object({ outcome: z.enum(["sent", "settled", "changed", "refused"]) }).parse(response).outcome;
-        if (action.kind === "leave" || action.kind === "start_limit") z.object({ ok: z.literal(true) }).parse(response);
+        if (action.kind === "leave" || action.kind === "start_limit" || action.kind === "archive" ||
+          action.kind === "restore" || (action.kind === "workspace_action" && action.expected !== "copy")) z.object({ ok: z.literal(true) }).parse(response);
       } catch (error) {
         // A lost browser reply needs a read, never a second submission.
         // The server already checked an explicitly unconfirmed outcome.
@@ -279,11 +292,19 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
           })) }),
         );
       }
-      return action.kind === "create" ? z.object({ id: itemId }).parse(response).id
+      return action.kind === "create" || action.kind === "copy" || (action.kind === "workspace_action" && action.expected === "copy") ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
-    }, action.kind === "create" ? createDigest(board, action) : undefined),
-    onSuccess: (_, action) => {
-      if (action.kind === "recurring" && "proposal" in action) {
+    }, action.kind === "create" || action.kind === "copy" ? createDigest(board, action) : undefined),
+    onSuccess: (value, action) => {
+      onConfirmed?.(value);
+      if (action.kind === "link_agent_key" || action.kind === "remove_agent_key") {
+        return client.invalidateQueries({ queryKey: [...accountKey(board), board.workspace, "agent_keys"] });
+      }
+      if (action.kind === "guidance") {
+        void refresh();
+        return;
+      }
+      if (action.kind === "workspace_action" || (action.kind === "recurring" && "proposal" in action)) {
         // The review page already shows the result. Refresh the board, excluding the link itself.
         return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey.at(-1) === undefined });
       }
@@ -318,7 +339,9 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
     let retry: number | undefined;
     let refresh: number | undefined;
     let after = start;
-    let connected = false;
+    let missedCapacity = false;
+    let limited = false;
+    let limitDelay = 0;
     let delay = 1000;
     // A work event can also signal a membership change. Coalesce those
     // directory checks separately, since each uses a service credential.
@@ -347,7 +370,16 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
         });
       }, 200);
     };
+    function visibilityChanged() {
+      if (!limited || signal.aborted) return;
+      window.clearTimeout(retry);
+      if (!document.hidden) void connect();
+    }
+    document.addEventListener("visibilitychange", visibilityChanged);
     async function connect() {
+      if (signal.aborted || (limited && document.hidden)) return;
+      limited = false;
+      let live = false;
       const params = new URLSearchParams({ workspace });
       if (after) params.set("after", after);
       // Limit only the handshake. An established workspace may be quiet indefinitely.
@@ -376,9 +408,13 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
                 window.clearTimeout(deadline);
                 setState("live");
                 delay = 1000;
-                if (connected || !after) refreshBoard();
-                connected = true;
-                if (!after) refreshDirectory(true);
+                // In-place renewals keep both the cursor and the capacity
+                // subscription. A browser disconnect loses local hints.
+                if (!after || missedCapacity || limitDelay > 0) refreshBoard();
+                if (!after || limitDelay > 0) refreshDirectory(true);
+                missedCapacity = false;
+                limitDelay = 0;
+                live = true;
               } else if (frame.event === "capacity") {
                 // Local waits have no position in the workspace history.
                 refreshBoard();
@@ -401,11 +437,10 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
         }
         if (error instanceof ApiError && error.status === 429 && error.errorResponse.error === "stream_limit") {
           setState("limited");
-          retry = window.setTimeout(() => {
-            refreshBoard();
-            refreshDirectory(true);
-            void connect();
-          }, 30_000);
+          limited = true;
+          limitDelay = Math.min(300_000, limitDelay ? limitDelay * 2 : 30_000);
+          const wait = Math.max((error.retryAfter ?? 0) * 1000, limitDelay * (1 + Math.random() / 4));
+          if (!document.hidden) retry = window.setTimeout(() => void connect(), wait);
           return;
         }
         if (error instanceof ApiError && error.retryAfter) delay = Math.max(delay, error.retryAfter * 1000);
@@ -413,6 +448,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
         window.clearTimeout(deadline);
       }
       if (!signal.aborted) {
+        missedCapacity ||= live;
         setState("reconnecting");
         retry = window.setTimeout(() => void connect(), delay);
         delay = Math.min(30000, delay * 2);
@@ -420,6 +456,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
     }
     void connect();
     return () => {
+      document.removeEventListener("visibilitychange", visibilityChanged);
       controller.abort();
       window.clearTimeout(retry);
       window.clearTimeout(refresh);

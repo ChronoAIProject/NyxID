@@ -43,7 +43,7 @@ export interface AssistantSearch extends AccountPanelSearch {
   readonly proposal?: string;
   readonly draft?: boolean;
   readonly tour?: true;
-  readonly from?: "learn";
+  readonly from?: "learn" | "workspaces";
   readonly agent?: string;
   readonly details?: AgentDetailsTab;
   /** Focus one connection in the agent Channels tab. */
@@ -64,6 +64,7 @@ function agentDetailsTab(value: unknown): AgentDetailsTab | undefined {
 function parseChatSearch(
   search: Record<string, unknown>,
 ): Omit<AssistantSearch, keyof AccountPanelSearch> {
+  const workspaceDraft = search.from === "workspaces" && !search.c && !search.agent && !search.g;
   const linkedGroup = search.draft !== true && search.draft !== "true" &&
     typeof search.c === "string" && /^nyxg-[a-fA-F0-9]{32}$/.test(search.c) ? search.c : undefined;
   const group = typeof search.g === "string" && search.g ? search.g : linkedGroup;
@@ -86,7 +87,7 @@ function parseChatSearch(
     ...(typeof search.proposal === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(search.proposal)
       ? { proposal: search.proposal } : {}),
     ...(search.draft === true || search.draft === "true"
-      ? { draft: true }
+      ? { draft: true, ...(workspaceDraft ? { from: "workspaces" as const } : {}) }
       : {}),
     ...(search.tour === true || search.tour === "true" ? { tour: true as const } : {}),
     ...(typeof search.agent === "string" && search.agent
@@ -105,5 +106,7 @@ function parseChatSearch(
       : {}),
   };
 }
+
+export const workspaceDraftKey = "screen:nyxagent:workspace-setup";
 
 export const parseAssistantSearch = withAccountPanelSearch(parseChatSearch);

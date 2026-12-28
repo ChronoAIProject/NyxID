@@ -4,6 +4,8 @@ use super::super::setup::{self, Actor as SetupActor};
 use super::*;
 use provision::{PersonalAgent, person_pages};
 
+pub(super) mod keys;
+
 const HECA: &str = "heca Guild agent ";
 
 fn heca_label(name: &str) -> Option<String> {
@@ -31,10 +33,25 @@ async fn runtimes(state: &AppState, person: Person) -> Result<Vec<RuntimeId>> {
         .collect()
 }
 
-pub(super) async fn available(state: &AppState, person: Person) -> Result<Vec<RuntimeId>> {
-    setup::runner_client(state)?;
+pub(super) async fn available(
+    state: &AppState,
+    person: Person,
+) -> Result<(Vec<RuntimeId>, Vec<RuntimeId>)> {
     SetupActor::Human(person).check(state, false).await?;
-    runtimes(state, person).await
+    let owner = person.user.to_string();
+    let mut computers = vec![];
+    let mut private = vec![];
+    for runtime in person_pages(state, person, "listRuntimes", None).await? {
+        if keys::private(&runtime, &owner) {
+            let id: RuntimeId =
+                serde_json::from_value(runtime["id"].clone()).map_err(|_| Error::Unavailable)?;
+            if provision::private(&runtime, &owner) {
+                computers.push(id.clone());
+            }
+            private.push(id);
+        }
+    }
+    Ok((computers, private))
 }
 
 // Private runtimes of other members are absent from listRuntimes. A member
@@ -174,7 +191,7 @@ async fn together(
     verify_runtime(state, person, &runtime).await?;
     let rows = person_pages(state, person, "listAgents", Some(ws)).await?;
     let mut agents = vec![];
-    for (id, external) in ids {
+    for (id, external, preferences) in ids {
         let current = rows.iter().find(|v| v["id"] == id).ok_or(Error::Changed)?;
         let r: Registration =
             serde_json::from_value(current.clone()).map_err(|_| Error::Changed)?;
@@ -185,7 +202,11 @@ async fn together(
         {
             return Err(Error::Changed);
         }
-        agents.push(r.settings(ws, "")?);
+        let mut settings = r.settings(ws, "")?;
+        if !preferences.is_null() {
+            settings["plan"] = preferences;
+        }
+        agents.push(settings);
     }
     SetupActor::Human(person).check(state, true).await?;
     Ok(json!({"header":header(state,&runtime)?,"agents":agents}))
@@ -205,7 +226,8 @@ async fn verify_runtime(state: &AppState, person: Person, id: &RuntimeId) -> Res
 
 pub(super) async fn read(state: &AppState, person: Person, query: Read) -> Result<Value> {
     let Read {
-        view: View::Computer,
+        q: None,
+        view,
         ask: None,
         workspace,
         agent,
@@ -223,6 +245,18 @@ pub(super) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     else {
         return Err(Error::Invalid);
     };
+    if matches!(view, View::AgentKeys) {
+        if proposal.is_some() {
+            return Err(Error::Invalid);
+        }
+        return Box::pin(keys::read(
+            state,
+            person,
+            workspace.ok_or(Error::Invalid)?,
+            agent.ok_or(Error::Invalid)?,
+        ))
+        .await;
+    }
     setup::runner_client(state)?;
     let actor = SetupActor::Human(person);
     actor.check(state, false).await?;

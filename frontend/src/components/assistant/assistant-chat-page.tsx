@@ -106,7 +106,7 @@ import {
 import { useDirectAssistantChat } from "@/hooks/use-assistant-direct";
 import { markChatActivity } from "@/lib/assistant/connect-watch";
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
-import { parseAssistantSearch, type AssistantSearch } from "@/lib/assistant/search";
+import { parseAssistantSearch, workspaceDraftKey, type AssistantSearch } from "@/lib/assistant/search";
 import { PinnedSkillsetOverview } from "./skillset-overview";
 import { skillsetWorkflowState } from "@/lib/assistant/skillset-workflow-status";
 import {
@@ -941,6 +941,7 @@ function NyxAgentThreadPage() {
     ...chat.session,
     messages: mergeVoiceCaptions(chat.session.messages, liveCaptions),
   };
+  const lastMessage = chat.session.messages.at(-1);
   const lastReply = chat.isStreaming
     ? undefined
     : [...chat.session.messages]
@@ -1272,7 +1273,8 @@ function NyxAgentThreadPage() {
                 !selectedAgent?.share_role && conversation?.id === selectedId &&
                 workspaceSetupEnabled(user, conversation) ? (
                   <Suspense fallback={null}>
-                    <WorkspaceProposals key={`${setupIdentityRevision}:${selectedId}`} replyTurn={lastReply?.turnId ?? undefined}
+                    <WorkspaceProposals key={`${user.id}:${setupIdentityRevision}:${selectedId}`} replyTurn={lastReply?.turnId ?? undefined}
+                      messageKey={lastMessage?.renderKey ?? lastMessage?.id}
                       owner={user.id} conversation={selectedId} revision={setupIdentityRevision} />
                   </Suspense>
                 ) : undefined}
@@ -1490,7 +1492,7 @@ function NyxAgentThreadPage() {
                 ? `conv:${selectedId}`
                 : headerAgent?.kind === "specialist"
                     ? `screen:nyxagent:agent:${headerAgent.id}`
-                    : "screen:nyxagent:assistant"
+                    : search.from === "workspaces" ? workspaceDraftKey : "screen:nyxagent:assistant"
             }
             focusRequest={focusRequest}
             agentOverride={agentOverride}

@@ -2806,6 +2806,136 @@ async fn invalid_and_wrong_owner_turns_do_not_consume_rate_limit() {
 }
 
 #[tokio::test]
+async fn phone_workspace_review_requires_web_for_allow_but_not_deny() {
+    use crate::models::assistant_acknowledgement::COLLECTION_NAME;
+    use crate::mw::auth::AuthMethod;
+    let f =
+        crate::services::assistant_authority_tests::orchestrator_fixture("phone_workspace").await;
+    let web = test_auth_user(&f.owner);
+    let mut phone = web.clone();
+    phone.auth_method = AuthMethod::AccessToken;
+    let cards = f.state.db.collection::<bson::Document>(COLLECTION_NAME);
+    let decide = |auth, id: &str, decision| {
+        Box::pin(decide_acknowledgement(
+            State(f.state.clone()),
+            auth,
+            Path((f.row.id.clone(), id.to_owned())),
+            Json(AcknowledgementDecision {
+                decision,
+                accept_reduced_scope: false,
+            }),
+        ))
+    };
+    let read = async |auth, language: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept-language", language.parse().unwrap());
+        Box::pin(localized_history(
+            State(f.state.clone()),
+            auth,
+            Path(f.row.id.clone()),
+            Query(HistoryQuery::default()),
+            headers,
+        ))
+        .await
+        .unwrap()
+        .0
+        .acknowledgements
+        .into_iter()
+        .find(|c| c.status == "pending")
+        .unwrap()
+    };
+    for tool in [
+        "guild_create_work",
+        "guild_send_message",
+        "guild_ask_agent",
+        "guild_ask_coordinator",
+        "delete_node",
+    ] {
+        let card = Box::pin(acknowledgements::request(
+            &f.state.db,
+            &f.chat,
+            acknowledgements::Request {
+                kind: "action",
+                service: None,
+                tool: Some("nyxid__delete_node"),
+                arguments: Some(&json!({"node_id":tool})),
+                summary: "Review",
+                platform: false,
+            },
+        ))
+        .await
+        .unwrap();
+        let id = &card.id;
+        if tool == "delete_node" {
+            assert_eq!(read(phone.clone(), "en").await.summary, "Review");
+            assert_eq!(
+                decide(phone.clone(), id, Decision::Allow)
+                    .await
+                    .unwrap()
+                    .0
+                    .status,
+                "allowed"
+            );
+            continue;
+        }
+        // Exercise persisted cards, including a request predating private previews.
+        let mut fields = doc! {"tool_name":format!("nyxid__{tool}")};
+        if tool != "guild_ask_coordinator" {
+            let mut confirmation = doc! {"risk":"change", "reason":"access_mode"};
+            if tool == "guild_send_message" {
+                confirmation.insert("workspace_message", doc! {"text":"private"});
+            } else {
+                confirmation.insert(
+                    "workspace_request",
+                    doc! {"text":"private","criteria":["exact"]},
+                );
+            }
+            fields.insert("confirmation", confirmation);
+        }
+        cards
+            .update_one(doc! {"_id":id}, doc! {"$set":fields})
+            .await
+            .unwrap();
+        assert!(
+            matches!(decide(phone.clone(), id, Decision::Allow).await, Err(AppError::Forbidden(message)) if message == OPEN_IN_BROWSER)
+        );
+        for (language, prompt) in [
+            ("en", OPEN_IN_BROWSER),
+            ("zh-CN", "请在浏览器中打开 NyxID，阅读完整请求。"),
+            ("zh-TW", "請在瀏覽器中開啟 NyxID，閱讀完整請求。"),
+        ] {
+            let pending = read(phone.clone(), language).await;
+            assert_eq!(&pending.id, id);
+            assert!(pending.summary == format!("{prompt} Review"));
+            assert!(pending.tool_name.is_none());
+        }
+        let pending = read(web.clone(), "en").await;
+        assert_eq!(pending.summary, "Review");
+        assert_eq!(pending.tool_name.unwrap(), format!("nyxid__{tool}"));
+        if tool == "guild_create_work" {
+            assert!(pending.confirmation.unwrap().workspace_request.is_some());
+            assert_eq!(
+                decide(web.clone(), id, Decision::Allow)
+                    .await
+                    .unwrap()
+                    .0
+                    .status,
+                "allowed"
+            );
+        } else {
+            assert_eq!(
+                decide(phone.clone(), id, Decision::Deny)
+                    .await
+                    .unwrap()
+                    .0
+                    .status,
+                "denied"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn acknowledgements_are_owner_scoped_sanitized_decided_once_and_audited() {
     use crate::services::assistant_authority_tests::fixture;
     let f = fixture("ack_route").await;

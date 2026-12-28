@@ -122,7 +122,7 @@ pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Va
             };
             let mut request = call(state, "getUsage", Some(&ws), None)?;
             request.request = request.request.query(&query);
-            let mut page = usage(&ws, &query, &request.send(state, person).await?)?;
+            let mut page = usage(&ws, &query, parse(&request.send(state, person).await?)?)?;
             if by == UsageBy::Agent {
                 Box::pin(crate::services::guild::agent_spend(
                     state,
@@ -151,8 +151,7 @@ pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Va
     }
 }
 
-fn usage(ws: &WorkspaceId, query: &UsageQuery, bytes: &[u8]) -> Result<Value> {
-    let page: UsageReport = parse(bytes)?;
+pub(super) fn usage(ws: &WorkspaceId, query: &UsageQuery, page: UsageReport) -> Result<Value> {
     check_page(
         page.items.len(),
         page.next_cursor.as_deref(),

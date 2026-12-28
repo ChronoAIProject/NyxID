@@ -22,6 +22,7 @@ const guide = "https://github.com/ChronoAIProject/chrono-guild/blob/main/docs/ru
 const options = z.object({ read: z.string().min(1), edit: z.string().min(1) });
 const target = z.object({ id: id("agt"), name: z.string() });
 const registration = target.extend({
+  plan: z.object({ program: z.enum(["claude", "codex"]).optional(), repository_access: z.enum(["read", "edit"]).optional() }).optional(),
   last_seen_at: z.iso.datetime({ offset: true }).nullish(), claude: options, codex: options,
 });
 const settings = z.union([z.object({ id: id("agt"), heca: z.literal(true) }), registration,
@@ -49,7 +50,9 @@ export function ComputerStatus({ seen }: { seen?: string | null }) {
 }
 
 type Runner = { program: "claude" | "codex"; access: "read" | "edit" };
-const defaults: Runner = { program: "claude", access: "read" };
+function defaults(row: z.infer<typeof registration>): Runner {
+  return { program: row.plan?.program ?? "claude", access: "read" };
+}
 type Destination = { agent: string; proposal?: never } | { proposal: string; agent?: never };
 
 function Settings({ board, agent, proposal }: { board: Board } & Destination) {
@@ -65,7 +68,7 @@ function Settings({ board, agent, proposal }: { board: Board } & Destination) {
   // The server serializes complete TOML tables. No names or descriptions
   // from the card are interpolated into the file here.
   const content = ("header" in data ? data.header : "") + agents.map(row => {
-    const { program, access } = choices[row.id] ?? defaults;
+    const { program, access } = choices[row.id] ?? defaults(row);
     return row[program][access];
   }).join("\n");
   return <div className="min-w-0 space-y-3 type-secondary">
@@ -80,8 +83,10 @@ function Settings({ board, agent, proposal }: { board: Board } & Destination) {
       <li className="space-y-2">
         <p>{proposal ? t("Save this as guild-runner.toml. Set the repository path for each agent and keep every agent ID unchanged.") : t("Save this as guild-runner.toml. Replace the repository path with the path to your Git repository. Keep the agent ID unchanged.")}</p>
         <p>{t("Already have a guild-runner.toml here? Copy only the [[agents]] parts into it and restart the runner.")}</p>
+        <p>{t("To change an existing agent, edit name, description and offered_by in its [[agents]] section. Keep id unchanged and restart the runner.")}</p>
+        <p>{t("Use owner for only you, department for people in the same department, or workspace for everyone here. This controls who can assign work.")}</p>
         {agents.map(row => {
-          const { program, access } = choices[row.id] ?? defaults;
+          const { program, access } = choices[row.id] ?? defaults(row);
           const change = (value: Runner) => setChoices(previous => ({ ...previous, [row.id]: value }));
           return <fieldset className="space-y-2" key={row.id}>
             {proposal && <Label asChild><legend className="[overflow-wrap:anywhere]"><bdi>{row.name}</bdi></legend></Label>}
@@ -97,6 +102,9 @@ function Settings({ board, agent, proposal }: { board: Board } & Destination) {
                 </NativeSelect>
               </Label>
             </div>
+            {row.plan?.repository_access === "read" && <p>{t("The plan calls for read-only access.")}</p>}
+            {row.plan?.repository_access === "edit" && access === "read" &&
+              <p className="text-ask">{t("The plan calls for editing. Choose Read and edit to allow it.")}</p>}
             {access === "edit" && <p className="text-ask">{program === "codex"
               ? t("The tool can change files and may run commands without asking.")
               : t("The tool can change files without asking. It runs other commands only if you allow them.")}</p>}

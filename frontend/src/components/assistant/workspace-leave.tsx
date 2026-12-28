@@ -22,11 +22,12 @@ const preview = z.object({
 });
 type Props = {
   session: Session & { workspace?: string };
+  onResult?: (text: string) => void;
   proposal?: string; conversation?: string;
   deny?: () => Promise<unknown>; disabled?: boolean;
   close?: () => void; left?: () => void;
 };
-function Review({ session, proposal, conversation, deny, disabled, close, left }: Props) {
+function Review({ session, proposal, conversation, deny, disabled, close, left, onResult }: Props) {
   const { t } = useCardTranslation();
   const lastOwner = t("You’re the last owner. Make someone else an owner first.");
   const [choice, select] = useState<{ review: string; id: string }>();
@@ -34,7 +35,9 @@ function Review({ session, proposal, conversation, deny, disabled, close, left }
   const [failed, fail] = useState(false);
   const client = useQueryClient();
   const query = useWorkspaceRead({ ...session, view: "leave", filters: { proposal } }, preview, { staleTime: Infinity });
-  const submit = useWorkspaceChange(session, query.data);
+  const submit = useWorkspaceChange(session, {
+    leave: query.data, onConfirmed: () => onResult?.(t("You left the workspace.")),
+  });
   const row = query.data;
   const busy = useContext(DecisionCardInteractionBlocked) || disabled || declining || submit.isPending || query.isFetching;
   const cancel = deny ? <Button variant="secondary" disabled={busy} onClick={async () => {

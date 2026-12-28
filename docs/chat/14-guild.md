@@ -82,6 +82,21 @@ The receiver verifies each candidate and returns accessible workspaces,
 effective roles, entry state and organizations eligible for creation. NyxID
 supplies organization names. No browser input selects the subject or candidates.
 
+The [first visit](05-frontend-ui.md#workspaces) offers private setup or
+name-only creation. A name suggests a prefix locally. Creating a personal
+workspace needs no agent and starts no work by itself.
+
+Before a start, show the receiver's existing spending limits. The defaults
+are about 20 credits per root goal including its parts and 100 per workspace
+in a rolling day. For existing workspaces use the current limits and
+period meters. Show a different rolling window separately from the daily
+ceiling and include tighter assignment limits when available. These checks
+pause starts. Costs reported after execution can take the total higher.
+The amounts describe usage across payers. They never reserve funds or
+authorize a charge. Each personal agent's owner pays for it and the
+workspace owner pays for workspace agents. Show eligible free credits,
+wallet availability and a way to open Billing only within existing access.
+
 The directory carries `partial: true` when any page may omit workspaces.
 Show the available entries with a warning. An omitted destination proves
 neither loss of membership nor a unique match by name. Apply the same rule
@@ -100,6 +115,39 @@ only `invite_only` or `members` as explicit choices. A missing value for an
 existing organization workspace means `invite_only`. Work is open unless
 its status is completed, failed, canceled or rejected. Apply this rule to a
 parent when deciding whether a failed part can start again.
+
+Members can use closed work as new work. Read the source item again as
+the person and match workspace, ID, terminal status and revision. Start
+an independent root with the original title, goal, acceptance criteria,
+expected values, review and revision limit. Keep a lead review in the
+department of the new recipient or, for a direct assignment, the original
+department. Disclose an unknown review type and omit it. Require a new
+recipient and accept only a fresh, future due date or none. Leave out
+inputs, participants, comments, results, dependencies and parts. Store
+only the source ID in `extensions["nyxid.ai/started_from"]`. Resolve that
+reference as the current reader in the same workspace before showing
+the original key. Never trust an extension as a grant.
+
+Only an owner can archive or restore. Check live membership before
+reading the workspace and send only the new state under `If-Match`.
+Read back an uncertain reply. Archiving ends invitations and withdraws
+open workspace questions. Work item questions stay open. Running and
+queued work can continue. Leave computer connections in place. NyxID
+sharing needs an active workspace and may require renewed confirmation.
+Schedules skip missed times and resume at their next occurrence. Webhook
+messages during the archive are lost. Restore can reach the owner's
+active workspace limit.
+
+In a private chat, `nyxid__workspace_action` prepares archive, restore
+or repeat. Repeat takes the work key or ID. A failed item restarts when
+the member can plan it and its parent is open or absent. Warn that
+actions can repeat. Otherwise offer a new assignment from closed work.
+Use a ten-minute sealed proposal bound to the person, conversation,
+deployment, membership and workspace and item revisions. The signed-in
+review and submission both check those facts and the operation. Consume
+once before sending. Archive is destructive. Restore and repeat are
+changes. The approval itself sends the request when the mode calls for
+approval. In other modes the person uses a single action button.
 
 An interrupted assignment with a local restart pause offers **Resume work**
 on its detail page. Match the current authorization wait to the workspace,
@@ -123,12 +171,37 @@ Reads start with the board snapshot position. The browser reconnects after
 undecodable frame or expired cursor triggers a fresh read.
 Each chunk advances to its last position in one notice, preserving any gap.
 The page receives no upstream event bodies. At the per-person or replica
-limit the stream returns 429 `stream_limit`. The page explains the limit
-and refreshes the board and directory every 30 seconds while retrying the
-stream. A live page does no periodic list reads.
+limit the stream returns 429 `stream_limit`. The page explains the limit and
+backs off with jitter. Suspend retries in hidden tabs and reconnect when visible.
+Refresh the board and directory when the stream recovers. A live page does no
+periodic list reads.
 A local capacity change sends a workspace-scoped `capacity` hint without
 a position. Refresh the board without moving the cursor or rereading the
-directory. Refresh again on reconnection to recover missed local hints.
+directory. Refresh again after a browser disconnect to recover missed local
+hints. An upstream renewal with a known position needs no reload.
+
+### Messages to a working agent
+
+On a writable item, **Tell the agent now** is the default when the active
+run belongs to an agent and accepts guidance. **Comment** stores text for
+people and later runs. Both choices use the same draft. Without a receptive
+run the page offers only a comment. The receiver decides who can send
+guidance. The page does not infer this from planning or assignment rights.
+
+Use the person's current membership and check the displayed run in that
+workspace again before sending. It must still be active on the same item,
+held by an agent and accepting guidance. Send up to 8,000 characters via
+`sendGuidance` to the worker with `restart: false`. Never start or restart
+work. Follow the [request key rules](#planning-and-invitations) on retry.
+On a refusal, keep the draft. A run change offers an explicit choice to
+post a comment. A message limit leaves the run active.
+
+Guidance addresses the item's worker. The receiver has no atomic run
+precondition on this write. If the run changes after the check, an accepted
+message can wait for a later briefing. Show the returned message immediately
+and reconcile by ID with the message list. Only the receiver's `taken`
+state confirms pickup. A named recipient takes precedence over the legacy
+`to` field. For worker messages, use the taking run's holder when known.
 
 ### Recurring work
 
@@ -429,6 +502,17 @@ failure or missing figure leaves the amount hidden. Never infer totals.
   breakdown is independent. A missing amount is private. Runs of unknown
   cost qualify the reported spend, and so does a start of counting that is
   later than both the first date and the workspace's creation.
+- Item detail reports lifetime spend for the item alone and separately for
+  all its descendants. Follow creation order within the root and verify each
+  parent before including a part. Never add a sibling. Hide the combined
+  amount if any included spend is private. Missing run counts or unpriced
+  runs make positive spend incomplete and zero unknown. A missing page,
+  invalid tree or read beyond 16 pages or four seconds leaves parts unknown.
+  Omit the parts figure for a verified leaf.
+- In a private chat, `guild_list_open_work` with `month` (YYYY-MM UTC)
+  reads the workspace total or one breakdown (`by=root` or `by=agent`)
+  through today. Apply the same visibility and counting warnings. A held
+  agent has no monthly or item cost view through these tools.
 - `period_use` calls `getPeriodUse` for the workspace and deployment,
   optionally including one `department`. Current rolling run and spend
   meters include their duration, ceiling, visible use and remaining room,
@@ -614,6 +698,12 @@ or creating it. Use the registration step's stable ID. A connected agent
 with an ID, including Heca, keeps the personal key flow. Bind exactly the
 reviewed key ID before assigning roles. Never accept or forward a key
 value. A legacy placeholder without either name or ID stays blocked.
+Only named computer agents without keys accept a program (`codex` or
+`claude`) and requested repository access (`read` or `edit`). Keep these
+preferences by agent reference in the sealed version, outside the plan
+read by older workers. Preserve them through page edits. When a review
+is required, name the reviewer in the plan and agent jobs. Set the
+reviewer on the writer's work so changes return to the same item.
 Connected rows may set assignment access. They and CMA rows take no model
 or permission settings. Return a schema path, a closed reason and repair
 guidance for an invalid draft or revision. Give the allowed fields for
@@ -644,6 +734,10 @@ model tool can decide or apply. The decision, erasure fence and metadata-only
 audit commit together. Drafts expire seven days after the first draft.
 Create binds the reviewed version, explicit start choice and daily starts
 (default 200 over a rolling 24 hours, including questions to agents).
+The web choice starts off. Leaving it off skips the goal step. The server
+requires the choice even when false. The card reports the receiver contract's
+default spending limits for the new workspace. Older cards use the same
+defaults on the page.
 Both draft tools accept optional daily_starts. Omission preserves an existing
 draft's choice. The page uses the same default on creation. Owners and admins
 can change the start count in workspace settings at the current revision.
@@ -730,13 +824,28 @@ On the finished card, one file covers all named, keyless computer agents
 from that setup. Verify the current owner, completed proposal, workspace,
 private runtime and each registration against the recorded IDs before
 returning the shared header and TOML tables. A mismatch withholds the file.
-Each agent defaults to read access and has its own program and access choice.
+Each agent defaults to read access. Preselect the program in the plan
+and show the requested access. Only the person can turn on editing.
 
 The person’s own runtime list and verified private stream connections
 identify computers for display. A connection lookup returns only a computer
 marker. Only the signed-in owner's private runtime list enables setup.
 Agent presence comes from the last contact time on the agent list.
 No presence polling or permission decision depends on this label.
+
+**NyxID keys.** A signed-in owner with setup access can manage the IDs
+on their own active or paused agent on their own active private runtime,
+including a runtime registered by the program. Check membership, workspace,
+agent and runtime again at each operation. A runtime name, runner config
+and the computer setup list do not prove ownership. The picker reads
+personal key names and IDs only. Reuse the [service eligibility checks](../AGENT_ISOLATION.md#service-bound-agent-key-introspection)
+on display and on link. Identify a single active catalog service by the
+workspace receiver’s configured confidential introspection client. Fail
+closed on missing or ambiguous configuration. Never take a bearer key.
+Link by ID, leave the old ID in place while the program switches, then
+remove only the explicitly selected ID on a separate confirmation. An
+inactive key owned by this person remains removable. Each link works only
+within this workspace. A conflict with another agent never moves the key.
 
 Adding to an active workspace uses the person's existing private setup runtime
 or creates one. Only an administrator or owner may establish a connection.
@@ -756,6 +865,11 @@ recorded contact. For an explicit request for settings, `owner_requested_setting
 also includes agents seen before. The picker belongs to that turn. It uses
 the same private runtimes and ownership checks in either case. Last contact
 does not expire and says nothing about whether the agent can work now.
+With `agent_id` the tool instead prepares three quoted replacement lines
+for an existing keyless computer agent. Verify ownership and the private
+runtime through the delegated GET reader. Keep unspecified settings and
+return only `name`, `description` and `offered_by` as data. The person keeps
+the same agent ID and restarts the runner.
 `workspace_add_computer` prepares a one-use confirmation in every access mode.
 Only a signed-in owner can read the settings or confirm an addition. No model
 call receives a person token or writes a registration.
@@ -1079,7 +1193,11 @@ try later and retry an existing reservation with the same key. Return a
 waiting note for `paused`, `disconnected` or `offline` and show agents
 without waits first. A connection describes permission to perform work.
 Only the service's `offline` obstacle says the agent's computer is offline.
-It can still receive assignments. Work waits for the computer to come back.
+It can still receive assignments. An unclaimed offer can return to a department
+or the coordinator, or require a person to decide. Never promise that a
+particular agent will pick it up. The default wait is about one hour.
+The last contact time gives no deadline. Without a lead or coordinator,
+the person who started the work decides.
 The service determines this after at least three minutes of failed contact.
 A quiet push runtime can have an old `last_seen_at` while still available.
 Use that timestamp for display only. Read both fields with the team and
@@ -1805,6 +1923,9 @@ the recipient and full question, including whether work waits for a reply.
 Keep request bodies separate from the summary and the message continuation
 marker. The original private channel gets the title where applicable, the
 first 300 characters of the goal or question and a link to the exact card.
+The phone app can decline work, messages and questions. To approve one,
+open the full card in NyxID on the web. See the
+[decision rule](08-nyxagent-engine.md#acknowledgements).
 Check the reviewer separately from the assignee. Guild decides
 access and independence on creation. A request for changes continues the
 same work item with the same assignee. At the effective revision limit
@@ -1986,8 +2107,8 @@ overrides. Do not publish different agent names to the workspace.
 | --- | --- |
 | `nyxid__guild_list_workspaces` | Show up to 25 desired shares with audience, coordinator and a selection tied to the chat, agent, generation and destination. For personal reads include other active memberships with a read-only selection. Include archived memberships after active ones only with `include_archived: true`. Report state and exclude archived memberships from reconnection suggestions. Follow `next_cursor` for more. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. Never return private resources or key references. |
-| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. A cursor belongs to one of the two lists. |
-| `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure. Missing and inaccessible work look alike. During a held run use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
+| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. With `q`, search all states by title words or exact key and state what was searched. Normalize keys to uppercase. Both board and chat fill a page across up to five service reads, keeping the cursor even on empty pages. With `month`, read [monthly costs](#activity-and-costs). Keep the same filters for every cursor. |
+| `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure, and separate item and parts costs in private. Missing and inaccessible work look alike. During a held run use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
 | `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
 | `nyxid__guild_send_message` | Send text to one listed contact. During held work this needs no card in any mode. In private chat and a W19 return this is a Change. Auto and Full access send directly. Ask every time shows the recipient, workspace and exact message on one owner card. A message cannot restart work or change access. |
