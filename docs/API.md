@@ -10620,7 +10620,9 @@ as JSON. This example leaves work unstarted.
 
 Replace the example ID with the person's existing NyxID agent key ID.
 Every `connected` entry here requires an active personal agent key ID
-with `proxy` scope. Never send a key value. The workspace service need
+with `proxy` scope. Omit `model`, `mode` and `skill_ids` for `nyxbot`. An app
+shares the person's NyxBot as it is, because those settings also apply outside
+the workspace. Never send a key value. The workspace service need
 not have seen the key. `daily_starts` is optional
 and accepts 1–100000. The default is 200. The server returns 201 with
 `id`, `url`, `status` (initially `waiting`) and `expires_at`, the original

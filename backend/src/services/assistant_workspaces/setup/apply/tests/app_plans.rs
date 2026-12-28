@@ -519,6 +519,22 @@ async fn workspace_plan_tool_and_app_share_text_limits_and_wait_for_all_readers(
             ))
         );
     }
+    // The person's own NyxBot is also used elsewhere, so an app shares it as it is.
+    for (field, value) in [
+        ("model", json!("chosen")),
+        ("mode", json!("nyxmode")),
+        ("skill_ids", json!(["voice"])),
+    ] {
+        let mut invalid = body();
+        invalid["plan"]["agents"][0][field] = value;
+        assert_eq!(
+            send(&f, &auth, "own-bot", &invalid).await,
+            Err(schema::issue(
+                format!("agents[0].{field}"),
+                "unsupported_settings"
+            ))
+        );
+    }
     let replica = security_readiness_service::overlapping_test_replica(&f.state.db).await;
     security_readiness_service::remove_test_replica_capability(&f.state.db, &replica, plans::READY)
         .await;

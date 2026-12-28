@@ -175,6 +175,18 @@ pub(crate) async fn post(
     plan.default_nyxbot(&bot.id);
     let keys = inventory::connected(db, &app.owner).await?;
     for (i, a) in plan.agents.iter().enumerate() {
+        // An app shares the person's own NyxBot as it is. Its model and skills
+        // also apply outside this workspace, so an app cannot change them.
+        if a.kind == Kind::Nyxbot {
+            for (field, set) in own_settings(a) {
+                if set {
+                    return Err(schema::issue(
+                        format!("agents[{i}].{field}"),
+                        "unsupported_settings",
+                    ));
+                }
+            }
+        }
         match a.kind {
             Kind::Nyxbot if a.id.as_deref() != Some(bot.id.as_str()) => {
                 return Err(schema::issue(format!("agents[{i}].id"), "unknown_agent"));
@@ -354,12 +366,21 @@ pub(super) async fn review(state: &AppState, person: Person, mut filter: Documen
     Ok(())
 }
 
+fn own_settings(agent: &schema::Agent) -> [(&'static str, bool); 3] {
+    [
+        ("model", agent.model.is_some()),
+        ("mode", agent.mode.is_some()),
+        ("skill_ids", !agent.skill_ids.is_empty()),
+    ]
+}
+
 pub(super) fn one_click(head: &Proposal, plan: &Plan, agents: &[Value]) -> bool {
     head.app_plan.is_some()
         && plan.agents.len() == agents.len()
-        && plan
-            .agents
-            .iter()
-            .all(|a| matches!(a.kind, Kind::Nyxbot | Kind::Connected) && a.id.is_some())
+        && plan.agents.iter().all(|a| {
+            matches!(a.kind, Kind::Nyxbot | Kind::Connected)
+                && a.id.is_some()
+                && own_settings(a).iter().all(|(_, set)| !set)
+        })
         && agents.iter().all(|a| a["ready"] == true)
 }

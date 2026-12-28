@@ -1058,7 +1058,9 @@ same sharing dialog as the board and explicitly saves it. Chat text cannot open
 this dialog or change sharing by itself.
 
 A connected app's proposal identifies the app and explains which setup
-results it can read. Show the selected key IDs and expand broad service or
+results it can read. Show the selected key IDs, also in the review of one
+agent. Name the own AI plan as payer of a connected agent and leave it out
+of credit checks. Expand broad service or
 machine grants. Keep department text in folded details. If a selection
 becomes unavailable before review, offer a reload alongside any other cards. Render the registration name, jobs, descriptions and
 instructions literally. When the server offers `confirm_team` for a ready

@@ -200,7 +200,7 @@ function Card({ card, scope, view, refresh }: {
     <footer className="space-y-3 px-3.5 py-4 type-secondary text-muted-foreground sm:px-5">
       <p className="flex items-center gap-2"><Users className="size-4 shrink-0" /><span>{t("People with access")} · {plan.organization_id
         ? card.audience.name : t("Only you")}</span></p>
-      <p className="flex items-center gap-2"><Coins className="size-4 shrink-0" />{t("Who pays")} · {Array.from(new Set(card.agents.map(a => payerName(card, scope.owner, a.payer)))).join(" · ")}</p>
+      <p className="flex items-center gap-2"><Coins className="size-4 shrink-0" />{t("Who pays")} · {Array.from(new Set(card.agents.map(a => payerName(card, scope.owner, a)))).join(" · ")}</p>
       {plan.departments.filter(d => d.instructions || d.description).map(d => <details key={d.name} className="space-y-2">
         <summary className="cursor-pointer type-secondary-emphasis text-foreground">{t("Department details")} · <bdi>{d.name}</bdi></summary>
         {d.description && <p dir="auto" className="whitespace-pre-wrap type-body">{d.description}</p>}

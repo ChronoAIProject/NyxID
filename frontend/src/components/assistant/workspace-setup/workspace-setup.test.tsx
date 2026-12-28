@@ -1088,6 +1088,23 @@ function fromApp(goal = "") {
   current.daily_starts = 37;
 }
 
+it("does not ask for credits when every agent of a team runs on its own AI plan", async () => {
+  const team = structuredClone(plan);
+  team.coordinator = "solo";
+  team.agents = [{ ref: "solo", kind: "connected", id: "key-solo", job: "Lead", services: [], skill_ids: [], machine_ids: [] }];
+  team.departments = [];
+  current = fixture(1, team);
+  current.prepared_by = "Planner";
+  current.agents[0]!.mode = null;
+  current.create_ready = current.confirm_team = true;
+  current.daily_starts = 37;
+  mount();
+  await screen.findByText("Connected agents run on their own AI plan and use no NyxID credits for it.");
+  expect(screen.getByText("37 starts in 24 hours")).toBeVisible();
+  expect(screen.queryByText("You pay for your agents’ work.")).toBeNull();
+  expect(screen.queryByText(/Personal credits/)).toBeNull();
+});
+
 it("reviews a connected app’s team inline and creates it with one click and no goal", async () => {
   fromApp();
   const u = mount();
@@ -1097,6 +1114,9 @@ it("reviews a connected app’s team inline and creates it with one click and no
   expect(screen.getAllByText("Who can assign work")).toHaveLength(3);
   expect(screen.getByText(/Work from others can use this agent’s connected services/)).toBeVisible();
   expect(screen.getByText("You pay for your agents’ work.")).toBeVisible();
+  expect(screen.getAllByText("Who pays · Own AI plan")).toHaveLength(2);
+  expect(screen.getByText("Who pays · You · Personal credits")).toBeVisible();
+  expect(screen.getByText("Connected agents run on their own AI plan and use no NyxID credits for it.")).toBeVisible();
   expect(screen.getByText("Research <b>ideas</b>")).not.toBeVisible();
   await u.click(screen.getByText(/Department details/));
   expect(screen.getByText("Research <b>ideas</b>")).toBeVisible();

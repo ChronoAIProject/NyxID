@@ -93,7 +93,7 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
         <p>{t("Starts when its runner is connected")} {t("Agents on this computer can also give work to this workspace.")}</p>
       </> : <p>{t("NyxBot can use your account and give work to other agents.")}</p>}
       <WorkspaceAssignment nyxbot={agent.kind === "nyxbot"} value={agent.access ?? "owner"} />
-      <p>{t("Who pays")} · {payerName(card, owner, agent.payer)}</p>
+      <p>{t("Who pays")} · {payerName(card, owner, agent)}</p>
       {agent.mode && <p>{t("Permission mode")} · {ACCESS_MODE_LABEL[agent.mode]}</p>}
       {agent.mode === "autopilot" && <p className="text-ask">
         {t("For incoming workspace work, this agent can use its permissions and spend credits without asking you first, even when another agent assigns the work. Protected connections can still require approval.")}
@@ -134,6 +134,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
       {t("Skills unavailable in workspaces")} · {agent.organization?.unavailable_skills.join(", ")}
     </p>}
     {agent.sharing && <p className="type-secondary text-muted-foreground">{t("Workspace members will see this description. The model and skill names stay private.")}</p>}
+    {agent.kind === "connected" && agent.id && <p className="type-secondary [overflow-wrap:anywhere]">{t("Agent key ID")} · <bdi>{agent.id}</bdi></p>}
     {agent.kind === "connected" && agent.ready && <p className="type-secondary">{t("Starts when its runner is connected")} {t("Agents on this computer can also give work to this workspace.")}</p>}
     {!agent.ready && <Blocked agent={agent} />}
     {agent.kind === "cma" ? <div className="space-y-3 type-body">
@@ -159,7 +160,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
       ? <WorkspaceAssignment department={card.can_choose_department} organization={!!agent.organization} nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
       : <Fact icon={Users} label={t("Who can assign work")}>{[t("You"), ...assigners].join(" · ")}</Fact>}
     </>}
-    <Fact icon={Coins} label={t("Who pays")}>{payerName(card, owner, agent.payer)}</Fact>
+    <Fact icon={Coins} label={t("Who pays")}>{payerName(card, owner, agent)}</Fact>
     {mode && <Modes value={mode} choose={submit && !pending ? value => form.setValue("mode", value) : undefined} />}
     {error}
     {submit && <div className="mt-auto space-y-3 pt-6">

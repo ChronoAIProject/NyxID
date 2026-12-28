@@ -29,7 +29,10 @@ export function reasonText(reason: ResolvedAgent["reason"]) {
   }
 }
 
-export function payerName(card: Proposal, owner: string, id: string) {
+export function payerName(card: Proposal, owner: string, agent: Pick<ResolvedAgent, "kind" | "payer">) {
+  // A connected agent runs in the person's own program, outside NyxID's credits.
+  if (agent.kind === "connected") return t("Own AI plan");
+  const id = agent.payer;
   if (id === owner) return t("You · Personal credits");
   return id === card.plan.organization_id ? card.audience.name : t("Unknown");
 }
