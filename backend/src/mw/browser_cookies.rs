@@ -1,4 +1,6 @@
 //! Enforce the browser host and preserve cookie names on incoming requests.
+pub(crate) mod namespace;
+
 use std::{collections::BTreeSet, net::SocketAddr};
 
 use axum::{
@@ -399,7 +401,15 @@ pub async fn middleware(
         && !request.headers().contains_key(header::AUTHORIZATION)
         && !request.headers().contains_key("x-api-key");
     if !config.browser_sso.isolated_cookies && !authorize {
-        return next.run(request).await;
+        let connector = config.browser_sso.cookie_namespace.is_some()
+            && (provider_callback(path)
+                || path.starts_with("/api/v1/providers/callback/continuation/"));
+        let response = next.run(request).await;
+        return if connector {
+            private_response(response)
+        } else {
+            response
+        };
     }
     let trusted = request
         .extensions()

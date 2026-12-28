@@ -12,7 +12,7 @@ import { useAuthStore } from "./stores/auth-store";
 import { useConsentStore } from "./stores/consent-store";
 import { usePublicConfig } from "./hooks/use-public-config";
 import { initTelemetry, identify as telemetryIdentify } from "./lib/telemetry";
-import { isSessionResumeLogin } from "./lib/return-url";
+import { isConnectorContinuationPath, isSessionResumeLogin } from "./lib/return-url";
 import { isPublicPath } from "./lib/public-paths";
 import { clearWorkspaceInvite } from "./lib/workspace-invite";
 import { subscribeAssistantIdentity } from "./lib/assistant/identity";
@@ -56,7 +56,8 @@ const queryClient = new QueryClient({
 });
 
 function isPublicBrowserEntry(path: string): boolean {
-  return isVerifyEmailPath(path) || isPublicPath(path);
+  return isVerifyEmailPath(path) ||
+    (isConnectorContinuationPath(path) && new URLSearchParams(window.location.search).get("recover") === "1") || isPublicPath(path);
 }
 subscribeCrashPermission(queryClient);
 

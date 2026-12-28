@@ -3723,9 +3723,9 @@ curl http://localhost:3001/api/v1/providers/p1a2b3c4-d5e6-7890-abcd-ef1234567890
 
 #### GET /api/v1/providers/callback
 
-NyxID registers this callback with external providers. It resolves the provider and initiating account from the one-time state. A matching per-attempt browser launch cookie authorizes the code exchange. An authenticated callback session, when present, must also match the initiating account.
+NyxID registers this callback with external providers. It resolves the provider and initiating account from the one-time state. Immediate web exchange requires a matching per-attempt launch cookie. With `BROWSER_COOKIE_NAMESPACE` set, web exchange also requires the initiating first-party NyxID account. Validated mobile returns and CLI wizard launches can complete with launch proof alone. A different authenticated account gets a session mismatch and must restart with the correct account.
 
-If the browser lacks the launch cookie, NyxID holds the provider code encrypted for at most five minutes within the original state lifetime and sends the browser to a confirmation page. The initiating NyxID user signs in and confirms before exchange. The normal web, CLI completion, and validated mobile connector destinations apply after exchange.
+If launch proof is missing or a namespaced web session is unavailable, NyxID holds the provider code encrypted for at most five minutes within the original state lifetime. The browser goes to `/connector-continuation/{id}`. Only the opaque continuation ID travels through sign-in. With a namespace, the server appends `?recover=1` to display the interrupted sign-in flow described below. This hint carries no authority. Without a namespace the original login, preview and form errors apply. After sign-in, the initiating first-party account previews the service and account via `POST /api/v1/providers/callback/continuation/{id}` and submits `confirm=true` to its `/confirm` subpath to finish once. A restricted federated session must sign in directly. If the session expires before submission, the form navigation returns to the same page for sign-in. Expired, used and other-account requests offer a fresh start without exposing the original connection. Non-navigation requests retain their ordinary 401 and 404 errors. The normal web, CLI completion and validated mobile connector destinations apply after exchange.
 
 **Query Parameters:**
 
@@ -3744,9 +3744,9 @@ This endpoint is not called directly by the frontend. It is the OAuth redirect U
 
 #### POST /api/v1/providers/callback
 
-OAuth callback endpoint for providers that use `response_mode=form_post` (e.g., Apple). Accepts the authorization code and state as a form body instead of query parameters. Without a matching browser launch proof, it stages the code or normalized provider error and redirects with 303 to `GET /api/v1/providers/callback/continuation/{id}/resume` on `FRONTEND_URL`. The resume route checks any authenticated account, atomically claims the staged result using the launch cookie, and completes the flow. Without proof it redirects to the initiating-user confirmation page. Unavailable or expired continuations also redirect to that page; malformed continuation UUIDs return 404. The [browser operations contract](BROWSER_SSO_OPERATIONS.md#prepare-the-browser-origins) defines cookie scope and host routing.
+OAuth callback endpoint for providers that use `response_mode=form_post` (e.g., Apple). Accepts the authorization code and state as a form body instead of query parameters. Without launch proof, or when a namespaced web code arrives without the Lax session, it stages the code or normalized provider error and redirects with 303 to `GET /api/v1/providers/callback/continuation/{id}/resume` on `FRONTEND_URL`. The top-level GET can recover the Lax cookies. It checks the same account and proof rules as GET above before atomically claiming the staged result. Missing proof or a lost namespaced web sign-in leads to the initiating-user confirmation page. A provider denial with valid proof needs no new sign-in. On namespaced deployments unavailable or expired continuations redirect to `/connector-continuation/unavailable?recover=1`. Malformed resume UUIDs return 404. The [browser operations contract](BROWSER_SSO_OPERATIONS.md#prepare-the-browser-origins) defines cookie scope and host routing.
 
-**Auth:** Optional session; matching browser launch proof or initiating-user confirmation authorizes completion.
+**Auth:** The initial POST accepts missing cookies. Code exchange follows the GET rules above.
 
 **Form Body:**
 

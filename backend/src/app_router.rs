@@ -75,8 +75,18 @@ pub(crate) fn build(state: AppState) -> Router {
         .metrics_bind_addr
         .as_ref()
         .map(|_| state.jobs.requests.clone());
-    let app = public_oauth
-        .merge(private_api)
+    // Enclose both CSRF layers and the host/alias cookie policy. All inner
+    // handlers and credential fences see the same logical names.
+    let app = public_oauth.merge(private_api);
+    let app = if config.browser_sso.cookie_namespace.is_some() {
+        app.layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            mw::browser_cookies::namespace::middleware,
+        ))
+    } else {
+        app
+    };
+    let app = app
         .with_state(state)
         .layer(DefaultBodyLimit::max(1_048_576))
         .layer(axum_mw::from_fn_with_state::<
