@@ -1190,6 +1190,31 @@ payment rule by agent ownership. Group rows describe the rule
 without inferring a payer split. Goal ceilings and shared limits do not
 imply an individual balance or a reset date.
 
+### Board
+
+**Board** (`board=1`) shows the work of a workspace in columns, from left to
+right **To do**, **In progress**, **Waiting**, **Needs you**, **In review**
+and **Done**. An item is in one column only. It is in **Needs you** while
+someone asked this person about it, or while it needs an approval that only
+this person can give. Failed, canceled and rejected work is in **Done** with
+its own mark.
+
+A card names the agent that has claimed the work, also when the work was
+given to a department. It shows the department, the item that it is a part
+of, what it waits for and when it last changed. A card opens the usual
+details, and the way back leads to the Board.
+
+The Board reads each open status on its own (`view=work&status=…`), so that
+finished work never hides older work that is still open. It reads up to four
+pages of each status and up to five pages of open questions. A **+** beside
+the number of a column says that not all of it was read. The reads refresh
+through the board stream, so work moves by itself.
+
+Filters by department, agent and goal apply to every column. **Goals only**
+hides the parts of a goal. On a narrow screen one column shows at a time and
+starts with work that is going on. The Board changes nothing. Assign, answer,
+review and cancel in the details of an item.
+
 ### Map
 
 The workspace opens in **List**. **Map** opens Team (`map=team`).

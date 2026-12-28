@@ -204,6 +204,7 @@ enum View {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
     q: Option<String>,
+    status: Option<Status>,
     ask: Option<AskId>,
     proposal: Option<String>,
     view: View,
@@ -625,6 +626,10 @@ struct Item {
     revision: Option<Revision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     due_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed_at: Option<Timestamp>,
     #[serde(default, skip_serializing)]
     extensions: std::collections::BTreeMap<String, Value>,
     #[serde(skip_serializing)]
@@ -1316,6 +1321,16 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     if query.q.is_some() && (!matches!(query.view, View::Work) || query.item.is_some()) {
         return Err(Error::Invalid);
     }
+    // The board reads each status on its own, so finished work never hides
+    // older work that is still open.
+    if query.status.is_some()
+        && (!matches!(query.view, View::Work)
+            || query.item.is_some()
+            || query.q.is_some()
+            || query.status == Some(Status::Unknown))
+    {
+        return Err(Error::Invalid);
+    }
     if query.ask.is_some() && !matches!(query.view, View::Questions) {
         return Err(Error::Invalid);
     }
@@ -1338,6 +1353,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     }
     let Read {
         q,
+        status,
         ask,
         proposal,
         view,
@@ -1509,6 +1525,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         // The first page must have the new work, however much is finished.
         if matches!(view, View::Work | View::Questions) {
             request.request = request.request.query(&[("order", EventOrder::Newest)]);
+        }
+        if let Some(status) = status {
+            request.request = request.request.query(&[("status", status)]);
         }
         if let Some(cursor) = cursor.as_ref() {
             request.request = request.request.query(&[("cursor", cursor)]);

@@ -2446,6 +2446,44 @@ async fn the_first_page_of_work_starts_with_the_newest_and_parts_keep_their_orde
 }
 
 #[tokio::test]
+async fn the_board_reads_one_status_and_the_times_of_each_work_item() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&format!("{}/api", server.uri())).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let (updated, closed) = ("2026-12-28T10:00:00Z", "2026-12-28T11:00:00Z");
+    let row = json!({"id":ITEM,"workspace_id":WS,"key":"EX-4","title":"Work","goal":"Goal","status":"completed",
+        "originator":MEMBER,"holds":[],"blocked_by":[],"acceptance_criteria":[],"updated_at":updated,"closed_at":closed});
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WS}/work-items")))
+        .and(wiremock::matchers::query_param("status", "completed"))
+        .and(wiremock::matchers::query_param("order", "newest"))
+        .and(wiremock::matchers::query_param("cursor", "next"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[row]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let read = async |query: Value| {
+        operations::read(&state, person, serde_json::from_value(query).unwrap()).await
+    };
+    let page = read(json!({"workspace":WS,"view":"work","status":"completed","cursor":"next"}))
+        .await
+        .unwrap();
+    assert_eq!(page["items"][0]["updated_at"], updated);
+    assert_eq!(page["items"][0]["closed_at"], closed);
+    for query in [
+        json!({"workspace":WS,"view":"work","status":"unheard_of"}),
+        json!({"workspace":WS,"view":"work","status":"queued","q":"EX-4"}),
+        json!({"workspace":WS,"view":"work","status":"queued","item":ITEM}),
+        json!({"workspace":WS,"view":"parts","status":"queued","item":ITEM}),
+        json!({"workspace":WS,"view":"agents","status":"queued"}),
+        json!({"workspace":WS,"view":"computer","status":"queued"}),
+    ] {
+        assert!(matches!(read(query).await, Err(operations::Error::Invalid)));
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn agent_list_projects_public_description_without_private_metadata() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&format!("{}/api", server.uri())).await;

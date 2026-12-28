@@ -104,6 +104,8 @@ export const workItem = z.object({
   ...serviceWork,
   revision: z.number().int().positive().optional(),
   due_at: z.string().nullish(),
+  updated_at: z.string().nullish(),
+  closed_at: z.string().nullish(),
   started_from: z.object({ id: itemId, key: z.string() }).optional(),
   cost: z.object({ item: cost, parts: cost.nullish() }).optional(),
   local_wait: localWait,

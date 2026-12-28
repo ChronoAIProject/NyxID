@@ -9,7 +9,7 @@ import { appI18n } from "@/i18n";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { ReactNode } from "react";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
@@ -17,7 +17,7 @@ import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/l
 import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
 const navigate = vi.hoisted(() => vi.fn());
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1; board?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
@@ -110,6 +110,7 @@ beforeEach(() => {
   delete location.map;
   delete location.tree;
   delete location.activity;
+  delete location.board;
   login("first");
   seen.length = 0;
   keys.length = 0;
@@ -4565,4 +4566,126 @@ it("reads a workspace total beyond an empty usage page", async () => {
   });
   await userEvent.click(await screen.findByRole("button", { name: "Load more · Workspace spend" }));
   expect(await screen.findByText("0.000037 credits")).toBeVisible();
+});
+
+const boardWork = (n: number, over: Record<string, unknown> = {}) => ({
+  ...entry, id: "wrk_" + String(n).padStart(26, "0"), key: "PR-" + n, title: "Task " + n, revision: 1,
+  updated_at: new Date(Date.now() - n * 60_000).toISOString(), ...over,
+});
+
+function boardResponses(rows: () => ReturnType<typeof boardWork>[], view?: (name: string, params: URLSearchParams) => unknown) {
+  location.board = 1;
+  departments = [department, second];
+  mapResponses((name, params) => {
+    const answer = view?.(name, params);
+    if (answer !== undefined) return answer;
+    if (name === "work") {
+      const status = params.get("status");
+      return { as_of: position, items: status ? rows().filter(row => row.status === status) : [] };
+    }
+    if (name === "team") return { ...mapTeam, coordinator: null, departments: [], agents: [
+      { ...mapAgent, department_ids: [], department_count: 0, active_runs: 1,
+        work: [{ id: boardWork(2).id, key: "PR-2", title: "Task 2", root_id: boardWork(1).id }] },
+    ] };
+  });
+}
+
+const lane = (name: string) => within(screen.getByRole("region", { name: new RegExp("^" + name) }));
+
+async function showBoard(desktop: boolean) {
+  const media = vi.spyOn(window, "matchMedia").mockImplementation(query => ({
+    matches: desktop, media: query, onchange: null, addEventListener() {}, removeEventListener() {},
+    addListener() {}, removeListener() {}, dispatchEvent: () => false,
+  }));
+  onTestFinished(() => media.mockRestore());
+  show();
+  await screen.findByRole("region", { name: desktop ? /^To do/ : /./ });
+}
+
+it("shows on the board who claimed what, what waits and what needs this person, and moves work live", async () => {
+  let rows = [
+    boardWork(1, { status: "waiting", waiting_for: { type: "children" } }),
+    boardWork(2, { status: "working", parent_id: boardWork(1).id, root_id: boardWork(1).id,
+      department_id: department.id, assignee: { type: "department", id: department.id } }),
+    boardWork(3, { status: "waiting", waiting_for: { type: "asks" }, assignee: editor }),
+    boardWork(4, { status: "queued", holds: ["blocked"], assignee: editor }),
+    boardWork(5, { status: "in_review", assignee: lead }),
+    boardWork(6, { status: "failed", assignee: lead, closed_at: "2026-12-28T10:00:00Z" }),
+  ];
+  boardResponses(() => rows, name => name === "waits" ? { as_of: position, items: [
+    { item: boardWork(3).id, kind: "question", to: person, pass_reason: "needs_person" },
+    { item: boardWork(5).id, kind: "review", to: lead },
+  ] } : undefined);
+  await showBoard(true);
+  expect(await lane("In progress").findByRole("link", { name: "Task 2" })).toHaveAttribute("href", expect.stringContaining("board=1"));
+  // The department has the work, and the agent that claimed it is named.
+  expect(await lane("In progress").findByText(/^Editor of /)).toBeVisible();
+  expect(lane("In progress").getByText("Editorial")).toBeVisible();
+  expect(lane("In progress").getByText("PR-2 · Part of PR-1")).toBeVisible();
+  expect(lane("Waiting").getByText("Waiting for plan parts")).toBeVisible();
+  expect(lane("Waiting").queryByRole("link", { name: "Task 3" })).toBeNull();
+  expect(lane("Needs you").getByRole("link", { name: "Task 3" })).toBeVisible();
+  expect(lane("Needs you").getByText(/Waiting for you · A person needs to decide\. · Question/)).toBeVisible();
+  expect(lane("To do").getByText(/Blocked/)).toBeVisible();
+  expect(lane("In review").getByText(/Waiting for Pixel of .+ · Review the result/)).toBeVisible();
+  expect(lane("Done").getByText("Failed")).toBeVisible();
+
+  rows = rows.map(row => row.key === "PR-2" ? { ...row, revision: 2, status: "completed", closed_at: new Date().toISOString() } : row);
+  act(() => { event("live"); event("changed", next); });
+  expect(await lane("Done").findByRole("link", { name: "Task 2" })).toBeVisible();
+  expect(lane("In progress").queryByRole("link", { name: "Task 2" })).toBeNull();
+});
+
+it("filters the board by department, agent and goal, and can hide the parts", async () => {
+  boardResponses(() => [
+    boardWork(1, { status: "working", assignee: editor, department_id: department.id }),
+    boardWork(2, { status: "queued", assignee: lead, department_id: second.id, parent_id: boardWork(1).id, root_id: boardWork(1).id }),
+    boardWork(3, { status: "queued", assignee: lead, department_id: second.id }),
+  ]);
+  const user = userEvent.setup();
+  await showBoard(true);
+  const shown = () => screen.queryAllByRole("link", { name: /^Task / }).map(link => link.textContent).sort();
+  await waitFor(() => expect(shown()).toEqual(["Task 1", "Task 2", "Task 3"]));
+  await user.selectOptions(screen.getByLabelText("Department"), "Design");
+  expect(shown()).toEqual(["Task 2", "Task 3"]);
+  await user.selectOptions(screen.getByLabelText("Goal"), "PR-1 · Task 1");
+  expect(shown()).toEqual(["Task 2"]);
+  await user.click(screen.getByRole("button", { name: "Clear filters" }));
+  await user.click(screen.getByRole("button", { name: "Goals only" }));
+  expect(shown()).toEqual(["Task 1", "Task 3"]);
+  await user.selectOptions(screen.getByLabelText("Agent"), pixel.id);
+  expect(shown()).toEqual(["Task 3"]);
+});
+
+it("reads every page of open work, and says when a column is not complete", async () => {
+  let broken = true;
+  boardResponses(() => [], (name, params) => {
+    if (name !== "work") return;
+    if (params.get("status") === "queued") return params.get("cursor")
+      ? { as_of: position, items: [boardWork(41, { status: "queued" })] }
+      : { as_of: position, items: [boardWork(40, { status: "queued" })], next_cursor: "more" };
+    if (params.get("status") === "working" && broken) return Response.json({ error: "unavailable" }, { status: 503 });
+    if (params.get("status") === "working") return { as_of: position, items: [boardWork(42, { status: "working" })] };
+  });
+  const user = userEvent.setup();
+  await showBoard(true);
+  expect(await lane("To do").findByRole("link", { name: "Task 41" })).toBeVisible();
+  expect(lane("To do").getByRole("heading")).toHaveTextContent("To do2");
+  expect(lane("In progress").getByRole("heading")).toHaveTextContent("In progress0+");
+  expect(screen.getByRole("alert")).toHaveTextContent("Some work couldn’t be loaded.");
+  broken = false;
+  await user.click(within(screen.getByRole("alert")).getByRole("button", { name: "Retry" }));
+  expect(await lane("In progress").findByRole("link", { name: "Task 42" })).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("shows one column at a time on a phone and starts with what is going on", async () => {
+  boardResponses(() => [boardWork(1, { status: "working", assignee: editor }), boardWork(2, { status: "completed" })]);
+  const user = userEvent.setup();
+  await showBoard(false);
+  expect(await screen.findByRole("link", { name: "Task 1" })).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Task 2" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Done 1" }));
+  expect(await screen.findByRole("link", { name: "Task 2" })).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Task 1" })).toBeNull();
 });
