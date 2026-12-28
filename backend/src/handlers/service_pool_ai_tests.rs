@@ -379,6 +379,46 @@ async fn machine_pool_discovery_and_execution_share_org_admin_only_acl() {
 }
 
 #[tokio::test]
+async fn pool_gateway_marks_one_model_callback_across_member_failover() {
+    let f = fixture(
+        "pool_gateway_trace",
+        ResponseTemplate::new(200).set_body_json(anthropic_text_response()),
+    )
+    .await;
+    let owner = f.auth.user_id.to_string();
+    crate::test_utils::set_test_approval_preference(&f.state.db, &owner, false).await;
+    let row = crate::services::assistant_authority_tests::new_orchestrator(
+        &f.state,
+        &owner,
+        "Use the pool",
+    )
+    .await;
+    let (body, trace) = crate::test_utils::traced_turn_post(
+        &f.state,
+        &row,
+        "/api/v1/llm/gateway/v1/chat/completions",
+        basic_request(),
+    )
+    .await;
+    assert_eq!(
+        body["choices"][0]["message"]["content"], "from backup",
+        "{body}"
+    );
+    assert_eq!(f.first.received_requests().await.unwrap().len(), 1);
+    assert_eq!(f.second.received_requests().await.unwrap().len(), 1);
+    let proxies: Vec<_> = trace
+        .iter()
+        .filter(|r| r["stage"] == "proxy" && r["phase"] == "start")
+        .collect();
+    assert_eq!(proxies.len(), 2);
+    let markers: Vec<_> = trace.iter().filter(|r| r["stage"] == "model").collect();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["span_id"], proxies[0]["span_id"]);
+    assert_eq!(markers[0]["turn_id"], row.active_turn.unwrap().turn_id);
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn pool_ai_gateway_accepts_llm_scope_without_widening_slug_access() {
     let mut fixture = fixture(
         "pool_ai_llm_scope",

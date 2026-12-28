@@ -36,6 +36,59 @@ mod pool_schema;
 pub(crate) use dns::{test_public_url_lookup, with_public_test_dns, with_test_dns};
 pub(crate) use pool_schema::connect_service_pool_test_database;
 
+/// Send a live turn callback through the mounted routes and collect its trace
+/// through response headers, before the server starts streaming the body.
+pub(crate) async fn traced_turn_post(
+    state: &AppState,
+    conversation: &crate::models::assistant_conversation::AssistantConversation,
+    path: &str,
+    body: serde_json::Value,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    use crate::turn_trace::{TurnContext, capture};
+    use axum::{extract::Request, middleware::Next};
+    let key = crate::services::assistant_agent_credential_service::load_for_conversation(
+        &state.db,
+        &state.encryption_keys,
+        &conversation.user_id,
+        &conversation.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let turn = &conversation.active_turn.as_ref().unwrap().turn_id;
+    let parent = TurnContext::for_turn(turn).unwrap().traceparent();
+    let (_, private) = crate::routes::build_router_with_state(state.clone());
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let router = private
+        .with_state(state.clone())
+        .layer(axum::middleware::from_fn(
+            move |request: Request, next: Next| {
+                let sender = sender.clone();
+                async move {
+                    let (response, trace) = capture(next.run(request)).await;
+                    sender.send(trace).unwrap();
+                    response
+                }
+            },
+        ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}{path}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let response = reqwest::Client::new()
+        .post(url)
+        .header("x-api-key", key.raw_key.as_str())
+        .header("traceparent", parent)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.unwrap();
+    server.abort();
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    (body, receiver.recv().await.unwrap())
+}
+
 // MongoDB uses real sockets. Suppress Tokio's automatic clock jumps while I/O
 // is pending so fixtures can advance their timers at known protocol boundaries.
 pub(crate) async fn with_manual_clock<T>(future: impl std::future::Future<Output = T>) -> T {

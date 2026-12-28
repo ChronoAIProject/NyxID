@@ -369,7 +369,6 @@ async fn cma_200_empty_inventory_preserves_outcome_across_direct_universal_and_g
 
 #[tokio::test]
 async fn trace_http_mcp_failure_then_success_uses_the_authenticated_turn() {
-    use crate::turn_trace::{TurnContext, capture};
     let fx = setup_cma_fixture("trace_mcp_http", false).await;
     let attempts = std::sync::atomic::AtomicUsize::new(0);
     Mock::given(method("GET"))
@@ -385,48 +384,20 @@ async fn trace_http_mcp_failure_then_success_uses_the_authenticated_turn() {
         .mount(&fx.server)
         .await;
     let f = &fx.f;
-    let key = crate::services::assistant_agent_credential_service::load_for_conversation(
-        &f.state.db,
-        &f.state.encryption_keys,
-        &f.owner,
-        &f.row.id,
-    )
-    .await
-    .unwrap()
-    .unwrap();
     let turn = f.chat.turn_id.as_deref().unwrap();
-    let parent = TurnContext::for_turn(turn).unwrap().traceparent();
-    let (_, private) = crate::routes::build_router_with_state(f.state.clone());
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let router = private
-        .with_state(f.state.clone())
-        .layer(axum::middleware::from_fn(
-            move |request: Request<Body>, next: axum::middleware::Next| {
-                let sender = sender.clone();
-                async move {
-                    let (response, trace) = capture(next.run(request)).await;
-                    sender.send(trace).unwrap();
-                    response
-                }
-            },
-        ));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let client = reqwest::Client::new();
     for (status, expected) in [(503, "failed"), (200, "success")] {
-        let response = client.post(&url).header("x-api-key", key.raw_key.as_str())
-            .header("traceparent", &parent)
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        let (body, trace) = crate::test_utils::traced_turn_post(
+            &f.state,
+            &f.row,
+            "/mcp",
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
                 "name":"nyx__call_tool","arguments":{"tool_name":"cma__get_api_v1_agents","arguments_json":"{}"}
-            }})).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: Value = response.json().await.unwrap();
+            }}),
+        ).await;
         let result = &body["result"];
         assert_eq!(result["isError"], status != 200, "{body}");
         let outcome = &result["structuredContent"]["nyxid_service_outcome"];
         assert_eq!(outcome["downstream_status"], status, "{body}");
-        let trace = receiver.recv().await.unwrap();
         let end = trace
             .iter()
             .find(|r| r["stage"] == "mcp" && r["phase"] == "end")
@@ -442,7 +413,6 @@ async fn trace_http_mcp_failure_then_success_uses_the_authenticated_turn() {
         assert!(!json!(trace).to_string().contains("cma__"));
     }
     fx.server.verify().await;
-    server.abort();
 }
 
 #[tokio::test]

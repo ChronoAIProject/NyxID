@@ -100,6 +100,7 @@ fn classify(
         Some(("transport_unreachable" | "transport_unknown", _)) => Kind::Transport,
         Some(("turn_stopped", _)) => Kind::Stopped,
         Some(("policy_refusal", _)) => return (ResultKind::Rejected, Some(Kind::Policy)),
+        None if policy.is_some() => return (ResultKind::Rejected, Some(Kind::Policy)),
         None if matches!(ext.get::<RpcFailureCode>(), Some(RpcFailureCode(-32602))) => {
             Kind::InvalidArguments
         }
@@ -208,6 +209,8 @@ mod tests {
                         "full_access_required",
                         ("rejected", Some("permission_mode")),
                     ),
+                    ("orchestrator_only", ("rejected", Some("policy"))),
+                    ("owner_only", ("rejected", Some("policy"))),
                     ("private-canary", ("failed", Some("unknown"))),
                 ] {
                     let mut operation = Operation::start(context, Stage::Mcp);

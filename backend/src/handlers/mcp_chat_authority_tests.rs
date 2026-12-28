@@ -607,18 +607,29 @@ async fn chat_mcp_native_account_and_action_refusals_are_tool_results() {
     assert_eq!(list["total"], 1);
     assert_eq!(list["items"][0]["id"], target);
     // Subagents cannot change or delete account resources at all.
-    let refused = result(
-        call(
-            &f,
-            &auth,
-            "nyxid__delete_agent_key",
-            json!({"api_key_id": target}),
-        )
-        .await,
-        true,
+    let (body, trace) = crate::test_utils::traced_turn_post(
+        &f.state,
+        &f.row,
+        "/mcp",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"nyx__call_tool","arguments":{
+                "tool_name":"nyxid__delete_agent_key",
+                "arguments_json":json!({"api_key_id": target}).to_string()
+            }
+        }}),
     )
     .await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let refused: Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(refused["error"], "orchestrator_only");
+    let end = trace
+        .iter()
+        .find(|r| r["stage"] == "mcp" && r["phase"] == "end")
+        .unwrap();
+    assert_eq!(end["outcome"], "rejected");
+    assert_eq!(end["tool_outcome"], "rejected");
+    assert_eq!(end["failure_kind"], "policy");
     // The orchestrator confirms destructive actions with the user by default.
     let auth = authenticate_id(&f, &f.nyxbot_thread).await;
     let action = result(
