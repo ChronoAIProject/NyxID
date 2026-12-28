@@ -272,12 +272,37 @@ class CacheWarmTests(unittest.TestCase):
             self.assertIn('--test-threads num-cpus', step['run'])
         report = self.backend['jobs']['report']
         self.assertEqual(report['name'], 'Verify complete suite')
-        self.assertEqual(report['needs'], ['build', 'billing-smoke', 'run'])
+        self.assertEqual(report['needs'], ['build', 'billing-smoke', 'management-api', 'run'])
         inventory = next(s for s in report['steps'] if s.get('name') == 'Verify full ordinary test inventory')
         self.assertEqual(inventory['run'],
                          'python3 .github/scripts/backend_shards.py test-inventory.json results --count "$SHARD_COUNT"')
         coverage = next(s for s in report['steps'] if s.get('name') == 'Enforce coverage gate (head)')
         self.assertIn('--fail-under-lines 73', coverage['run'])
+
+    def test_management_api_uses_archive_without_blocking_shards(self):
+        jobs = self.backend['jobs']
+        check = jobs['management-api']
+        for name in ('management-api', 'billing-smoke', 'run'):
+            self.assertEqual(jobs[name]['needs'], 'build')
+        self.assertEqual(check['if'], '!inputs.coverage')
+        self.assertNotIn('generate.py', str(jobs['build']))
+        self.assertTrue(any(step.get('with', {}).get('name') == 'backend-test-build-archive'
+                            for step in check['steps']))
+        command = check['steps'][-1]['run']
+        self.assertIn('--archive-file backend-tests.tar.zst', command)
+        self.assertIn('test(=api_docs::contract_tests::document_size_and_build_time)', command)
+        self.assertIn('python3 crates/nyxid-api/generate.py --check', command)
+        report = jobs['report']
+        self.assertIn('always()', report['if'])
+        gate = next(s for s in report['steps'] if 'API_RESULT' in s.get('env', {}))
+        self.assertEqual(gate['if'], 'always() && !inputs.coverage')
+        self.assertEqual(gate['env']['API_RESULT'], '${{ needs.management-api.result }}')
+        for outcome in ('success', 'failure', 'skipped', 'cancelled'):
+            result = subprocess.run(['bash', '-ec', gate['run']], text=True, capture_output=True,
+                                    env={**os.environ, 'API_RESULT': outcome})
+            self.assertEqual(result.returncode == 0, outcome == 'success')
+            if outcome != 'success':
+                self.assertIn('python3 crates/nyxid-api/generate.py <', result.stdout)
 
     def test_shard_downloads_keep_separate_profiles_and_require_each_identity(self):
         steps = self.backend['jobs']['report']['steps']
