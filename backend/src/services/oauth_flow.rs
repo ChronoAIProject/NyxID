@@ -314,6 +314,15 @@ pub async fn refresh_oauth_token(
     encryption_keys: &EncryptionKeys,
     token: &UserProviderToken,
 ) -> AppResult<zeroize::Zeroizing<String>> {
+    refresh_provider_token(db, encryption_keys, token, false).await
+}
+
+pub(super) async fn refresh_provider_token(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    token: &UserProviderToken,
+    required_mcp: bool,
+) -> AppResult<zeroize::Zeroizing<String>> {
     use super::credential_record_service as records;
     let raw = db
         .collection::<bson::Document>(COLLECTION_NAME)
@@ -386,6 +395,15 @@ pub async fn refresh_oauth_token(
     )
     .await?;
 
+    // The legacy provider store marks every HTTP refusal terminal. Do not
+    // turn an outage into a reconnect prompt on the next required MCP call.
+    if required_mcp
+        && (status.is_server_error()
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status == reqwest::StatusCode::REQUEST_TIMEOUT)
+    {
+        return Err(AppError::ProviderResolutionUnavailable);
+    }
     let tokens = match entry.interpret(status, &response_body)? {
         Reply::Tokens(tokens) => tokens,
         Reply::Transient => {
@@ -417,6 +435,14 @@ pub async fn refresh_oauth_token(
                 ));
             }
 
+            if required_mcp
+                && status.is_client_error()
+                && super::provider_diagnostics::response_code(&response_body) == "invalid_grant"
+            {
+                return Err(AppError::CredentialUnavailable(
+                    "Provider authorization expired or was revoked. Reconnect your account.".into(),
+                ));
+            }
             return Err(error);
         }
     };

@@ -3456,7 +3456,13 @@ async fn load_provider_token(
 async fn decrypt_provider_access_token(
     encryption_keys: &EncryptionKeys,
     token: &UserProviderToken,
+    required_mcp: bool,
 ) -> AppResult<zeroize::Zeroizing<String>> {
+    if required_mcp
+        && (token.status != "active" || token.expires_at.is_some_and(|at| at <= Utc::now()))
+    {
+        return Err(AppError::ProviderResolutionUnavailable);
+    }
     if !matches!(token.status.as_str(), "active" | "expired") {
         return Err(AppError::Internal(
             "OAuth credential is no longer active".to_string(),
@@ -3475,6 +3481,7 @@ async fn refresh_provider_token_with_runtime(
     encryption_keys: &EncryptionKeys,
     token: &UserProviderToken,
     runtime: &ClusterLeaseRuntime,
+    required_mcp: bool,
 ) -> AppResult<zeroize::Zeroizing<String>> {
     let lease_name = provider_token_refresh_lease_name(&token.id);
     let Some(lease) = runtime.acquire(db, &lease_name).await? else {
@@ -3487,13 +3494,14 @@ async fn refresh_provider_token_with_runtime(
             same_provider_token_refresh_revision,
         )
         .await?;
-        return decrypt_provider_access_token(encryption_keys, &current).await;
+        return decrypt_provider_access_token(encryption_keys, &current, required_mcp).await;
     };
 
     let current = load_provider_token(db, &token.id).await?;
-    let still_needs_refresh = current
-        .expires_at
-        .is_some_and(|expires_at| expires_at <= Utc::now() + Duration::minutes(5));
+    let still_needs_refresh = (required_mcp && current.status == "expired")
+        || current
+            .expires_at
+            .is_some_and(|expires_at| expires_at <= Utc::now() + Duration::minutes(5));
     if !same_provider_token_refresh_revision(token, &current)
         || !matches!(current.status.as_str(), "active" | "expired")
         || current.refresh_token_encrypted.is_none()
@@ -3502,15 +3510,17 @@ async fn refresh_provider_token_with_runtime(
         if let Err(error) = LeaseStore::release(db, &lease).await {
             tracing::warn!(lease_name = %lease.name, error = %error, "Failed to release OAuth refresh lease");
         }
-        return decrypt_provider_access_token(encryption_keys, &current).await;
+        return decrypt_provider_access_token(encryption_keys, &current, required_mcp).await;
     }
 
     let result = runtime
-        .run_while_renewed(
-            db,
-            &lease,
-            oauth_flow::refresh_oauth_token(db, encryption_keys, &current),
-        )
+        .run_while_renewed(db, &lease, async {
+            if required_mcp {
+                oauth_flow::refresh_provider_token(db, encryption_keys, &current, true).await
+            } else {
+                oauth_flow::refresh_oauth_token(db, encryption_keys, &current).await
+            }
+        })
         .await;
     if let Err(error) = LeaseStore::release(db, &lease).await {
         tracing::warn!(lease_name = %lease.name, error = %error, "Failed to release OAuth refresh lease");
@@ -3520,7 +3530,7 @@ async fn refresh_provider_token_with_runtime(
         Some(Ok(access_token)) => Ok(access_token),
         Some(Err(AppError::Conflict(_))) | None => {
             let current = load_provider_token(db, &token.id).await?;
-            decrypt_provider_access_token(encryption_keys, &current).await
+            decrypt_provider_access_token(encryption_keys, &current, required_mcp).await
         }
         Some(Err(error)) => Err(error),
     }
@@ -3534,6 +3544,17 @@ pub async fn get_active_token(
     provider_id: &str,
     notifier: Option<&ConnectionExpiryNotifier>,
 ) -> AppResult<DecryptedProviderToken> {
+    get_provider_token(db, encryption_keys, user_id, provider_id, notifier, false).await
+}
+
+pub(crate) async fn get_provider_token(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    user_id: &str,
+    provider_id: &str,
+    notifier: Option<&ConnectionExpiryNotifier>,
+    required_mcp: bool,
+) -> AppResult<DecryptedProviderToken> {
     let token = db
         .collection::<UserProviderToken>(COLLECTION_NAME)
         .find_one(doc! {
@@ -3542,10 +3563,22 @@ pub async fn get_active_token(
             "status": { "$in": ["active", "expired"] },
         })
         .await?
-        .ok_or_else(|| AppError::NotFound("No active token found for this provider".to_string()))?;
+        .ok_or_else(|| if required_mcp {
+            AppError::CredentialUnavailable("A provider connection is required. Connect your account before using this tool.".into())
+        } else {
+            AppError::NotFound("No active token found for this provider".to_string())
+        })?;
 
-    materialize_active_provider_token(db, encryption_keys, user_id, provider_id, token, notifier)
-        .await
+    materialize_active_provider_token(
+        db,
+        encryption_keys,
+        user_id,
+        provider_id,
+        token,
+        notifier,
+        required_mcp,
+    )
+    .await
 }
 
 /// Materialize only the legacy token lineage captured by an exact approval's
@@ -3579,6 +3612,7 @@ pub(crate) async fn get_active_token_at_revision(
         &expected.provider_config_id,
         current,
         notifier,
+        false,
     )
     .await;
     // Lazy refresh can await the provider and observe a concurrent replacement.
@@ -3598,7 +3632,17 @@ async fn materialize_active_provider_token(
     provider_id: &str,
     token: UserProviderToken,
     notifier: Option<&ConnectionExpiryNotifier>,
+    required_mcp: bool,
 ) -> AppResult<DecryptedProviderToken> {
+    let expired = token.status == "expired" || token.expires_at.is_some_and(|at| at <= Utc::now());
+    if required_mcp
+        && expired
+        && (token.token_type != "oauth2" || token.refresh_token_encrypted.is_none())
+    {
+        return Err(AppError::CredentialUnavailable(
+            "Provider connection expired. Reconnect your account.".into(),
+        ));
+    }
     if super::apex_oauth_service::provider_is_managed(db, provider_id).await? {
         return Err(super::apex_oauth_service::reconnect());
     }
@@ -3632,12 +3676,15 @@ async fn materialize_active_provider_token(
                 .expires_at
                 .is_some_and(|exp| exp <= now + Duration::minutes(5));
 
-            if needs_refresh && token.refresh_token_encrypted.is_some() {
+            if (needs_refresh || (required_mcp && expired))
+                && token.refresh_token_encrypted.is_some()
+            {
                 match refresh_provider_token_with_runtime(
                     db,
                     encryption_keys,
                     &token,
                     coordination_service::cluster_lease_runtime(),
+                    required_mcp,
                 )
                 .await
                 {
@@ -3660,6 +3707,9 @@ async fn materialize_active_provider_token(
                                 error = %transition_error,
                                 "Failed to transition legacy keys after OAuth refresh failure"
                             );
+                        }
+                        if required_mcp {
+                            return Err(e);
                         }
                         tracing::warn!(
                             user_id = %user_id,
@@ -8188,6 +8238,7 @@ mod tests {
                 &first_encryption_keys,
                 &first_token,
                 &first_runtime,
+                false,
             )
             .await
         });
@@ -8202,6 +8253,7 @@ mod tests {
                 &second_encryption_keys,
                 &second_token,
                 &second_runtime,
+                false,
             )
             .await
         });

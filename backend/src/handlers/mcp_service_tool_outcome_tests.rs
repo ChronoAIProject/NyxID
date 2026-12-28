@@ -1535,3 +1535,190 @@ async fn rolling_upgrade_bson_compat_and_settlement_does_not_invent_running_outc
         assistant_msg.activities[0].service_outcome
     );
 }
+
+#[tokio::test]
+async fn required_provider_chat_mcp_distinguishes_connection_refresh_and_arguments() {
+    use crate::models::{provider_config, service_provider_requirement, user_provider_token};
+    use crate::services::credential_record_service::fixtures;
+    use crate::test_utils::{test_auto_connected_catalog_service, test_service_endpoint};
+    let f = Box::pin(orchestrator_fixture("required_provider_chat")).await;
+    let db = &f.state.db;
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/issues/7"))
+        .and(wiremock::matchers::header(
+            "x-test-provider",
+            "fixture-access",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"found":true})))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"error":"private-canary"})))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let mut service = test_auto_connected_catalog_service();
+    service.service_category = "internal".into();
+    service.base_url = upstream.uri();
+    db.collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&service)
+        .await
+        .unwrap();
+    let mut endpoint = test_service_endpoint(&service.id, "read_issue", "GET", "/issues/{number}");
+    endpoint.risk = Some(EndpointRisk::Read);
+    endpoint.parameters =
+        Some(json!([{"name":"number","in":"path","required":true,"schema":{"type":"string"}}]));
+    db.collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
+        .insert_one(endpoint)
+        .await
+        .unwrap();
+    let mut provider = crate::services::connect_link_service::tests::test_oauth_provider();
+    provider.token_url = Some(format!("{}/token", upstream.uri()));
+    provider.client_id_encrypted =
+        Some(fixtures::provider(&provider.id, "client_id_encrypted", b"test-client").await);
+    provider.client_secret_encrypted =
+        Some(fixtures::provider(&provider.id, "client_secret_encrypted", b"private-canary").await);
+    db.collection::<provider_config::ProviderConfig>(provider_config::COLLECTION_NAME)
+        .insert_one(&provider)
+        .await
+        .unwrap();
+    let now = bson::DateTime::now();
+    db.collection::<bson::Document>(service_provider_requirement::COLLECTION_NAME).insert_one(doc! {
+        "_id": Uuid::new_v4().to_string(), "service_id": &service.id, "provider_config_id": &provider.id,
+        "required":true,"injection_method":"header","injection_key":"X-Test-Provider",
+        "created_at":now,"updated_at":now,
+    }).await.unwrap();
+    let key = crate::services::assistant_agent_credential_service::load_for_conversation(
+        db,
+        &f.state.encryption_keys,
+        &f.owner,
+        &f.row.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (_, private) = crate::routes::build_router_with_state(f.state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let router = private.with_state(f.state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::new();
+    let parent = crate::turn_trace::TurnContext::for_turn(f.chat.turn_id.as_deref().unwrap())
+        .unwrap()
+        .traceparent();
+    let call = async |name: &str, arguments: Value| {
+        let response = client.post(&url).header("x-api-key", key.raw_key.as_str()).header("traceparent", &parent)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert!(body.get("error").is_none(), "{body}");
+        assert!(!body.to_string().contains("private-canary"));
+        assert!(!body.to_string().contains("fixture-access"));
+        body["result"].clone()
+    };
+    let discovery = call("nyx__search_tools", json!({"query":"read_issue"})).await;
+    let listing: Value =
+        serde_json::from_str(discovery["content"][0]["text"].as_str().unwrap()).unwrap();
+    let name = listing["matches"][0]["name"]
+        .as_str()
+        .expect("discoverable platform tool");
+    let invoke = async |args: Value| {
+        call(
+            "nyx__call_tool",
+            json!({"tool_name":name,"arguments_json":args.to_string()}),
+        )
+        .await
+    };
+    let valid = json!({"number":"7"});
+    let check = |result: &Value, stage: &str, code: &str| {
+        assert_eq!(result["isError"], true, "{result}");
+        let outcome = &result["structuredContent"]["nyxid_service_outcome"];
+        assert_eq!(outcome["stage"], stage, "{result}");
+        assert_eq!(outcome["error_code"], code);
+        assert!(outcome.get("downstream_status").is_none());
+    };
+    let missing = invoke(valid.clone()).await;
+    check(&missing, "connection_unavailable", "credential_unavailable");
+    assert!(
+        missing["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Connect your account")
+    );
+    let tokens = db.collection::<bson::Document>(user_provider_token::COLLECTION_NAME);
+    let id = Uuid::new_v4().to_string();
+    let access = fixtures::token(&id, &f.owner, "access_token_encrypted", b"fixture-access").await;
+    let refresh =
+        fixtures::token(&id, &f.owner, "refresh_token_encrypted", b"private-canary").await;
+    let binary = |bytes| bson::Binary {
+        subtype: bson::spec::BinarySubtype::Generic,
+        bytes,
+    };
+    tokens
+        .insert_one(
+            doc! {"_id":&id,"user_id":&f.owner,"provider_config_id":&provider.id,
+            "status":"expired","token_type":"oauth2","state_version":1_i64,"expires_at":now,
+            "access_token_encrypted":binary(access),"created_at":now,"updated_at":now},
+        )
+        .await
+        .unwrap();
+    let expired = invoke(valid.clone()).await;
+    check(&expired, "connection_unavailable", "credential_unavailable");
+    assert!(
+        expired["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Reconnect")
+    );
+    tokens
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"status":"active","refresh_token_encrypted":binary(refresh)}},
+        )
+        .await
+        .unwrap();
+    let temporary = invoke(valid.clone()).await;
+    check(
+        &temporary,
+        "transport_unreachable",
+        "provider_resolution_unavailable",
+    );
+    let text = temporary["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Try again later") && !text.to_lowercase().contains("connect"));
+    assert_eq!(
+        tokens
+            .count_documents(doc! {"_id":&id,"status":"active"})
+            .await
+            .unwrap(),
+        1
+    );
+    tokens
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$unset":{"expires_at":1,"refresh_token_encrypted":1}},
+        )
+        .await
+        .unwrap();
+    let invalid = invoke(json!({})).await;
+    check(&invalid, "invalid_request", "invalid_tool_arguments");
+    assert!(
+        invalid["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("number")
+    );
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    let ok = invoke(valid).await;
+    assert_eq!(ok["isError"], false, "{ok}");
+    assert_eq!(
+        ok["structuredContent"]["nyxid_service_outcome"]["downstream_status"],
+        200
+    );
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
+    upstream.verify().await;
+    server.abort();
+}

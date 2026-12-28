@@ -21,6 +21,7 @@ fn excluded_variants_never_accumulate_after_one_hundred_repetitions() {
         AppError::RateLimited,
         AppError::ServiceConcurrencyLimited,
         AppError::ServerBusy,
+        AppError::ProviderResolutionUnavailable,
         AppError::SecurityReadinessUnavailable,
         AppError::Internal("synthetic".into()),
         AppError::AuthenticationFailed("synthetic".into()),

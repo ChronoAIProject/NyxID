@@ -62,6 +62,25 @@ pub async fn resolve_delegated_credentials(
     service_id: &str,
     connection_expiry_notifier: Option<&ConnectionExpiryNotifier>,
 ) -> AppResult<Vec<DelegatedCredential>> {
+    resolve_for_route(
+        db,
+        encryption_keys,
+        user_id,
+        service_id,
+        connection_expiry_notifier,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn resolve_for_route(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    user_id: &str,
+    service_id: &str,
+    connection_expiry_notifier: Option<&ConnectionExpiryNotifier>,
+    direct_mcp: bool,
+) -> AppResult<Vec<DelegatedCredential>> {
     // Load all requirements for this service
     let requirements: Vec<ServiceProviderRequirement> = db
         .collection::<ServiceProviderRequirement>(REQUIREMENTS)
@@ -77,6 +96,7 @@ pub async fn resolve_delegated_credentials(
         service_id,
         &requirements,
         connection_expiry_notifier,
+        direct_mcp,
     )
     .await
 }
@@ -416,6 +436,7 @@ async fn materialize_provider_requirements(
     service_id: &str,
     requirements: &[ServiceProviderRequirement],
     connection_expiry_notifier: Option<&ConnectionExpiryNotifier>,
+    direct_mcp: bool,
 ) -> AppResult<Vec<DelegatedCredential>> {
     if requirements.is_empty() {
         return Ok(vec![]);
@@ -441,6 +462,11 @@ async fn materialize_provider_requirements(
         let provider = match provider_map.get(req.provider_config_id.as_str()) {
             Some(p) => *p,
             None => {
+                if req.required && direct_mcp {
+                    return Err(AppError::CredentialUnavailable(
+                        "Required provider is unavailable. Contact your administrator.".into(),
+                    ));
+                }
                 if req.required {
                     return Err(AppError::BadRequest(format!(
                         "Required provider '{}' is not found or inactive. Please contact your admin.",
@@ -452,17 +478,19 @@ async fn materialize_provider_requirements(
         };
 
         // Try to get the user's active token for this provider
-        let token_result = user_token_service::get_active_token(
+        let token_result = user_token_service::get_provider_token(
             db,
             encryption_keys,
             user_id,
             &req.provider_config_id,
             connection_expiry_notifier,
+            req.required && direct_mcp,
         )
         .await;
 
         let decrypted = match token_result {
             Ok(t) => t,
+            Err(e) if req.required && direct_mcp => return Err(e),
             Err(e) => {
                 if req.required {
                     // CR-15: Return error for required providers without tokens
@@ -490,6 +518,9 @@ async fn materialize_provider_requirements(
 
         let credential = match credential_value {
             Some(c) => c,
+            None if req.required && direct_mcp => {
+                return Err(AppError::ProviderResolutionUnavailable);
+            }
             None => continue,
         };
 

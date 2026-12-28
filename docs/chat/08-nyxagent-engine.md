@@ -3494,6 +3494,13 @@ on `TurnActivity`, `AssistantToolResult` (outside `data_encrypted`), and history
 - `error_code` uses a closed server-owned allowlist. Downstream product codes are
   parsed only from non-2xx, non-HTML JSON bodies of at most 64 KiB; unknown
   provider codes yield no `error_code` while retaining `downstream_status`.
+- For a direct MCP call requiring a legacy provider, a missing usable connection,
+  a non-refreshable expired credential or a rejected grant yields
+  `connection_unavailable / credential_unavailable`. An inactive provider
+  directs the user to the administrator. Failed reads, decryption and uncertain
+  refresh errors yield `transport_unreachable / provider_resolution_unavailable`
+  without reconnect guidance. Neither case carries a downstream status.
+  Optional providers and node-local injection retain their fallback behavior.
 - `operation` is the resolved published operation name (or `request` for generic
   proxy tools), subject to credential-shaped redaction and the 120-scalar
   activity-label cap.
