@@ -275,15 +275,29 @@ pub(super) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             if intent.button {
                 let ids = runtimes(state, person).await?;
                 let mut agents = vec![];
-                for v in person_pages(state, person, "listAgents", Some(&ws)).await? {
+                // The availability projection includes contact history even
+                // for an agent whose runner has since gone offline.
+                let rows = provision::person_pages_for(
+                    state,
+                    person,
+                    "listAgents",
+                    Some(&ws),
+                    Some(StartFor::New),
+                )
+                .await?;
+                for v in rows {
                     let Ok(r) = serde_json::from_value::<Registration>(v) else {
                         continue;
                     };
                     if r.owned(&me.member_id) && ids.contains(&r.agent.runtime_id) {
-                        agents.push(json!({"id":r.agent.id,"name":r.agent.name}));
+                        agents.push(json!({"id":r.agent.id,"name":r.agent.name,
+                            "never_connected":r.agent.last_seen_at.is_none()}));
                     }
                 }
                 result["agents"] = json!(agents);
+                result["turn_id"] = json!(intent.row.turn_id);
+                result["owner_requested_settings"] =
+                    json!(intent.payload["args"]["owner_requested_settings"] == true);
             } else if intent.payload["args"]["heca"] == true {
                 result["heca"] = json!(true);
             } else {

@@ -1272,7 +1272,7 @@ function NyxAgentThreadPage() {
                 !selectedAgent?.share_role && conversation?.id === selectedId &&
                 workspaceSetupEnabled(user, conversation) ? (
                   <Suspense fallback={null}>
-                    <WorkspaceProposals key={`${setupIdentityRevision}:${selectedId}`}
+                    <WorkspaceProposals key={`${setupIdentityRevision}:${selectedId}`} replyTurn={lastReply?.turnId ?? undefined}
                       owner={user.id} conversation={selectedId} revision={setupIdentityRevision} />
                   </Suspense>
                 ) : undefined}

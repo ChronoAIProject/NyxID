@@ -531,7 +531,13 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             json!(["workspace_id", "starts"]),
         );
     }
-    if matches!(name, "workspace_leave" | "workspace_computer") {
+    if name == "workspace_computer" {
+        return object(
+            json!({"workspace_id":string(30),"owner_requested_settings":{"type":"boolean"}}),
+            json!(["workspace_id"]),
+        );
+    }
+    if name == "workspace_leave" {
         return object(json!({"workspace_id":string(30)}), json!(["workspace_id"]));
     }
     if name == "inspect_workspace_setup" {

@@ -704,7 +704,11 @@ metadata even after Heca renames the agent. Never return a settings file
 for a Heca key or an unverifiable binding. Reconcile by runtime and request
 identity before repeating a write.
 
-In a private chat, `workspace_computer` opens the owner's settings picker.
+In a private chat, `workspace_computer` offers settings for agents with no
+recorded contact. For an explicit request for settings, `owner_requested_settings`
+also includes agents seen before. The picker belongs to that turn. It uses
+the same private runtimes and ownership checks in either case. Last contact
+does not expire and says nothing about whether the agent can work now.
 `workspace_add_computer` prepares a one-use confirmation in every access mode.
 Only a signed-in owner can read the settings or confirm an addition. No model
 call receives a person token or writes a registration.
@@ -1816,6 +1820,13 @@ and organization workspaces. Explain who can read the goal and who pays.
 Never infer status from conversation history, schedules or approvals. When
 the lookup is complete and empty, offer to set up a workspace or share an
 existing one. An unavailable or incomplete lookup cannot establish absence.
+
+A verified share reports the live administrator stop state in either case.
+A complete private list with a startable workspace gives the required tool
+arguments for a roster lookup and a new goal. The goal carries the requested
+agent and any supplied external reference. Starting work needs no read of
+the referenced service. The coordinator or NyxBot receives the root. The
+selection and normal checks still apply at creation.
 
 The native tools use a live private owner turn, a verified private owner
 channel, the exact active workspace execution or a W19 return under

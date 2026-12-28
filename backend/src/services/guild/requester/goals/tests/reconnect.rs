@@ -279,6 +279,8 @@ async fn sharing_reasons_follow_reinvite_role_organization_archive_and_stop() {
         let list = c.ok(LIST, &json!({})).await;
         let place = &list["workspaces"][0];
         assert_eq!(place["stopped"], true);
+        assert!(place.get("goal_recipient").is_none());
+        assert!(list.get("goal_tools").is_none());
         assert_eq!(place["can_start_goal"], false);
         assert!(place["workspace"].is_string());
         assert!(list.get("sharing_issues").is_none());
@@ -614,4 +616,37 @@ async fn organization_reconnect(handed_off: bool) {
             }),
         )
         .await
+}
+
+#[tokio::test]
+async fn owner_can_hand_off_an_external_reference_from_the_live_workspace_list() {
+    const REQUEST: &str = "In Test, give the coder Example/Project#42.";
+    scenario_with(REQUEST, async |c| {
+        directory(c).await;
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        let listed = c.ok(LIST, &json!({})).await;
+        let place = &listed["workspaces"][0];
+        assert_eq!(place["stopped"], false);
+        assert_eq!(place["goal_recipient"], place["this_agent"]);
+        assert_eq!(place["can_start_goal"], true);
+        let tools = &listed["goal_tools"];
+        for name in ["guild_list_agents", CREATE] {
+            assert_eq!(
+                tools[format!("nyxid__{name}")]["required"],
+                schema(name)["required"]
+            );
+        }
+        let create = &tools["nyxid__guild_create_work"];
+        assert_eq!(create["named_agent_in"], "goal");
+        assert_eq!(create["external_reference_in"], "goal");
+        assert_eq!(create["external_read_required"], false);
+        let args =
+            json!({"workspace":place["workspace"],"title":"Example/Project#42","goal":REQUEST});
+        assert_eq!(c.ok(CREATE, &args).await["created"], true);
+        let sent = c.remote.created.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1["goal"], REQUEST);
+        assert_eq!(sent[0].1["assignee"]["id"], id("agt"));
+    })
+    .await;
 }

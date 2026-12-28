@@ -1036,7 +1036,11 @@ Explain that agents on this computer can also give work. Explain when an adminis
 Offer **Agent on your computer** in the draft editor when available. The
 completed card offers one file for all such agents. Let the person set the
 coding tool and repository access for each before copying the file.
-Private chat uses the same owner controls. Never ask for an agent key value.
+Private chat uses the same owner controls. Show the settings picker only
+under the reply that requested it. Offer agents with no recorded contact,
+or include previously connected agents on an explicit settings request.
+Hide an empty suggestion. Keep the owner's agent row and the file for a
+completed setup available. Never ask for an agent key value.
 Invalid edits keep the form open. Show localized reasons beside the affected
 field, selecting the agent and expanding access when needed. Only schema
 paths and known reason codes determine these messages.

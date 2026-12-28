@@ -19,7 +19,7 @@ import { CmaDecision } from "./cma-decision";
 import { StartLimitDecision } from "../workspace-start-limit";
 import { SharingDraft } from "./sharing";
 
-export default function WorkspaceProposals(scope: Scope) {
+export default function WorkspaceProposals({ replyTurn, ...scope }: Scope & { replyTurn?: string }) {
   useUiTranslation();
   const list = useProposals(scope);
   const [selected, select] = useState<string>();
@@ -29,7 +29,7 @@ export default function WorkspaceProposals(scope: Scope) {
   const button = list.data?.cma_button;
   const leave = list.data?.leave_button;
   const sharing = <>
-    {list.data?.computer_button && <ComputerDecision key={list.data.computer_button} proposal={list.data.computer_button} conversation={scope.conversation} />}
+    {list.data?.computer_button && <ComputerDecision key={list.data.computer_button} proposal={list.data.computer_button} conversation={scope.conversation} replyTurn={replyTurn} />}
     {list.data?.settings_button && <StartLimitDecision key={list.data.settings_button} proposal={list.data.settings_button} conversation={scope.conversation} />}
     {leave && <LeaveDecision key={leave} proposal={leave} conversation={scope.conversation} />}
     {button && <CmaDecision key={button} id={button} conversation={scope.conversation} />}
