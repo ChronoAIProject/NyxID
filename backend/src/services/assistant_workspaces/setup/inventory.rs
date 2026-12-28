@@ -555,6 +555,18 @@ pub(super) fn assigners(plan: &Plan, agent: &Agent) -> Vec<String> {
     result
 }
 
+pub(in crate::services::assistant_workspaces) fn connected_name<'a>(
+    reference: &'a str,
+    key_name: &'a str,
+    use_reference: bool,
+) -> &'a str {
+    if use_reference && guild_client::contract::common::name_problem(reference).is_none() {
+        reference
+    } else {
+        key_name
+    }
+}
+
 async fn resolve_agent(
     db: &Database,
     inv: &Inventory,
@@ -562,6 +574,7 @@ async fn resolve_agent(
     plan: &Plan,
     index: usize,
     over_limit: bool,
+    use_reference: bool,
 ) -> Result<(Value, Value)> {
     let a = &plan.agents[index];
     let bad = |field: &str, reason| schema::issue(format!("agents[{index}].{field}"), reason);
@@ -620,7 +633,7 @@ async fn resolve_agent(
             row["key_request"] = json!("nyxid__create_key_request");
             return Ok((row, Value::Null));
         };
-        row["name"] = json!(key.name);
+        row["name"] = json!(connected_name(&a.reference, &key.name, use_reference));
         row["ready"] = json!(true);
         row["note"] = json!(RUNNER);
         row["existing"]["all_services"] = json!(key.allow_all_services);
@@ -646,10 +659,13 @@ async fn resolve_agent(
                 .map(|(_, machine)| machine)
                 .collect::<Vec<_>>()
         );
-        return Ok((
-            row,
-            json!({"scopes":scope_digests(&key.assistant_operation_scopes),"agent_key":key.agent_key()}),
-        ));
+        let mut revision = json!({"scopes":scope_digests(&key.assistant_operation_scopes),"agent_key":key.agent_key()});
+        // A sealed key label pins both the original key metadata and the choice
+        // to use the app's ref. Older and personal reviews pin the label in name.
+        if use_reference {
+            revision["key_name"] = json!(key.name);
+        }
+        return Ok((row, revision));
     }
     let new = a.kind == Kind::NewSpecialist;
     let mut reason = inv.reason(id);
@@ -867,16 +883,10 @@ async fn resolve_agent(
     Ok((row, revision))
 }
 
-pub(super) async fn resolve(state: &AppState, actor: Actor<'_>, plan: &Plan) -> Result<Value> {
-    resolve_inner(state, actor, plan, false).await
-}
-
-pub(super) async fn resolve_for_review(
-    state: &AppState,
-    actor: Actor<'_>,
-    plan: &Plan,
-) -> Result<Value> {
-    resolve_inner(state, actor, plan, true).await
+pub(super) enum Resolution<'a> {
+    Draft(Option<&'a Value>),
+    App,
+    Review(&'a Value),
 }
 
 fn scope_digests(scopes: &crate::models::agent_operation_scope::OperationScopes) -> Value {
@@ -895,11 +905,11 @@ fn scope_digests(scopes: &crate::models::agent_operation_scope::OperationScopes)
     )
 }
 
-async fn resolve_inner(
+pub(super) async fn resolve(
     state: &AppState,
     actor: Actor<'_>,
     plan: &Plan,
-    review: bool,
+    source: Resolution<'_>,
 ) -> Result<Value> {
     plan.validate(true)?;
     let owner = actor.owner();
@@ -938,15 +948,42 @@ async fn resolve_inner(
     )
     .await
     .is_ok();
+    // Older workers compare the reviewed name directly to the current key label.
+    let app_names = matches!(source, Resolution::App)
+        && plan.agents.iter().any(|a| a.kind == Kind::Connected)
+        && security_readiness_service::require_serving(&state.db, plans::AGENT_NAMES_READY)
+            .await
+            .is_ok();
     for index in 0..plan.agents.len() {
+        let use_reference = match source {
+            Resolution::App => app_names,
+            Resolution::Review(stored) => stored["revisions"][index]["key_name"].is_string(),
+            // An edit detaches the app and can reorder the team. Keep the naming
+            // choice only for a connected key carried into the new version.
+            Resolution::Draft(Some(previous)) if plan.agents[index].kind == Kind::Connected => {
+                let id = plan.agents[index].id.as_deref();
+                previous["agents"].as_array().is_some_and(|rows| {
+                    rows.iter().enumerate().any(|(i, row)| {
+                        previous["revisions"][i]["key_name"].is_string() && row["id"].as_str() == id
+                    })
+                })
+            }
+            Resolution::Draft(_) => false,
+        };
         let (mut resolved, mut revision) = match Box::pin(resolve_agent(
-            &state.db, &inv, &owner, plan, index, over_limit,
+            &state.db,
+            &inv,
+            &owner,
+            plan,
+            index,
+            over_limit,
+            use_reference,
         ))
         .await
         {
             Ok(row) => row,
             Err(Error::Invalid | Error::Plan { .. } | Error::Missing | Error::Conflict)
-                if review =>
+                if matches!(source, Resolution::Review(_)) =>
             {
                 (Value::Null, Value::Null)
             }
@@ -1219,7 +1256,10 @@ pub(super) async fn check_step(
             } else if current.is_some() {
                 return Err(Error::Changed);
             }
-            Box::pin(resolve_agent(&state.db, &inv, &owner, plan, i, false)).await?
+            Box::pin(resolve_agent(
+                &state.db, &inv, &owner, plan, i, false, false,
+            ))
+            .await?
         } else if let Some(id) = result(run, "agent", index) {
             let a = inv
                 .agents
@@ -1347,6 +1387,7 @@ pub(super) async fn check_step(
                 plan,
                 i,
                 inv.remaining == 0,
+                previous["key_name"].is_string(),
             ))
             .await?
         };

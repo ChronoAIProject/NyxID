@@ -204,6 +204,7 @@ enum View {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
     q: Option<String>,
+    status: Option<Status>,
     ask: Option<AskId>,
     proposal: Option<String>,
     view: View,
@@ -428,6 +429,7 @@ enum CoordinatorChange {
 #[serde(deny_unknown_fields)]
 struct DepartmentFields {
     name: Option<String>,
+    instructions: Option<String>,
     description: Option<String>,
     leader: Option<AgentId>,
     members: Option<Vec<AgentId>>,
@@ -441,6 +443,10 @@ impl DepartmentFields {
             .as_ref()
             .is_some_and(|s| s.chars().count() > 2000)
             || self
+                .instructions
+                .as_deref()
+                .is_some_and(|text| !super::setup::schema::valid_department_text(text, 20_000))
+            || self
                 .members
                 .as_ref()
                 .is_some_and(|members| members.len() > 200)
@@ -451,6 +457,7 @@ impl DepartmentFields {
         let update = UpdateDepartment {
             name: self.name.map(|name| name_text(name, 100)).transpose()?,
             description: self.description,
+            instructions: self.instructions,
             leader: self.leader.map(Leader::Agent),
             members: self
                 .members
@@ -473,7 +480,7 @@ impl DepartmentFields {
             leader: fields.leader.ok_or(Error::Invalid)?,
             members: fields.members.unwrap_or_default(),
             routing: fields.routing.ok_or(Error::Invalid)?,
-            instructions: String::new(),
+            instructions: fields.instructions.unwrap_or_default(),
             max_concurrent_runs: None,
             limits: Default::default(),
             extensions: Default::default(),
@@ -593,6 +600,8 @@ struct Agent {
 
 #[derive(Deserialize, Serialize)]
 struct Department {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    instructions: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     limits: Option<activity::Ceilings>,
     id: DepartmentId,
@@ -625,6 +634,10 @@ struct Item {
     revision: Option<Revision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     due_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed_at: Option<Timestamp>,
     #[serde(default, skip_serializing)]
     extensions: std::collections::BTreeMap<String, Value>,
     #[serde(skip_serializing)]
@@ -1316,6 +1329,16 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     if query.q.is_some() && (!matches!(query.view, View::Work) || query.item.is_some()) {
         return Err(Error::Invalid);
     }
+    // The board reads each status on its own, so finished work never hides
+    // older work that is still open.
+    if query.status.is_some()
+        && (!matches!(query.view, View::Work)
+            || query.item.is_some()
+            || query.q.is_some()
+            || query.status == Some(Status::Unknown))
+    {
+        return Err(Error::Invalid);
+    }
     if query.ask.is_some() && !matches!(query.view, View::Questions) {
         return Err(Error::Invalid);
     }
@@ -1338,6 +1361,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     }
     let Read {
         q,
+        status,
         ask,
         proposal,
         view,
@@ -1509,6 +1533,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         // The first page must have the new work, however much is finished.
         if matches!(view, View::Work | View::Questions) {
             request.request = request.request.query(&[("order", EventOrder::Newest)]);
+        }
+        if let Some(status) = status {
+            request.request = request.request.query(&[("status", status)]);
         }
         if let Some(cursor) = cursor.as_ref() {
             request.request = request.request.query(&[("cursor", cursor)]);

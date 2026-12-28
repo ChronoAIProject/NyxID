@@ -647,6 +647,25 @@ The appointed coordinator and leads are agent IDs. Active work and
 open ask counts can be absent. A `waits` page summarizes open item asks
 from `listAsks` by recipient, kind, item and any confirmed reason for passing
 it on. It supplies the waiting person or reviewer without a lookup per agent.
+Join member requests to the item's department ID or department assignee.
+A waiting item with an explicit decision wait can show a decision without
+naming a recipient. A known agent recipient is not a request to a person.
+Use the coordinator for an item outside the recent work pages. Never infer
+a department from a worker's memberships or a recipient from free text.
+This display does not route an ask or confer permission to answer it.
+
+On the existing signed-in agent list, project only the string at
+`extensions["nyxid.ai/computer"]` as `computer`. Omit missing, blank,
+multiline or control-bearing labels and values longer than 60 Unicode
+characters. Reject direction controls, recognizable secrets, URLs, IP
+addresses, UUIDs, runtime and agent IDs, and the agent's own external
+identifier. Never substitute a runtime name. Identify
+NyxID agents by the configured runtime. An external member agent with
+owner-only access and CMA's share identifier format (`gsh_` and 32
+lowercase hex digits) has the display hint `cma: true`. Both product
+labels take precedence over a computer label. Keep external IDs and the
+extensions object private. These labels are untrusted and convey no
+identity, connection, readiness or assignment authority.
 
 The team map and tree use `local_working` for a live NyxID job even when
 Guild omits the assignment. Only the personal agent's owner gets
@@ -685,7 +704,7 @@ The `members` view includes the active flag so names stay readable in
 historical work without listing removed people under People with access.
 
 The paged `departments` view exposes only ID, revision, name, description,
-lead, roster, routing and state. Historical person references remain
+optional instructions, lead, roster, routing, limits and state. Historical person references remain
 readable. The receiver checks the effective role on every change.
 The team map uses `led_by` before the legacy `leader` ID. Missing leadership
 reads **No leader** even if the department includes a person. An unfamiliar
@@ -727,7 +746,10 @@ as a workspace member. Organization approval still requires an administrator.
 Viewing a role never edits consent.
 
 `create_department` takes `fields` with a name (1–100 characters), description
-(up to 2,000), `leader`, up to 200 other `members` and `routing`. Both
+(up to 2,000), optional `instructions` (up to 20,000), `leader`, up to
+200 other `members` and `routing`. Instructions accompany department work.
+Apply the same text checks as setup plans. Omission preserves the current
+instructions on edit and an empty string clears them. Both
 `leader` and each entry in `members` must be agent IDs. The server wraps
 each ID as an agent reference. The lead belongs automatically. With
 `leader` routing the lead chooses a worker. With `open` routing the first
@@ -772,7 +794,15 @@ Store the sealed request and a single event in a new private chat titled
 with the workspace name. No turn, wake, credit charge or home change
 accompanies the submission. Treat every supplied field as untrusted data.
 Only the signed-in owner's first card read resolves the private inventory
-and fixes the first review. If a selection is no longer available, report
+and fixes the first review. Once all replicas support app agent names,
+use the connected agent's valid local ref as its display and registration
+name, falling back to the personal key label. Seal the original key label
+privately for change detection. Older reviews, personal key selections and
+reviews prepared during mixed service keep the key label. A private edit
+retains the naming choice for each key carried over from the previous
+version, regardless of order. Recheck the original choice, key and grants
+on refresh and creation, including retries.
+If a selection is no longer available, report
 a retryable failure without exposing inventory details. Keep the pending
 request against the waiting limit until it recovers or expires. Check the
 review again when the owner clicks.

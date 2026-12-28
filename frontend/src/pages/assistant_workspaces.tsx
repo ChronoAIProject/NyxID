@@ -26,7 +26,7 @@ import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker, W
 import { toast } from "sonner";
 import { LimitHold } from "@/components/assistant/workspace-activity/room";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
+import { Columns3, History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
 import { RecurringWork, RecurringReview } from "@/components/assistant/workspace-recurring";
 import { AgentSwitch } from "@/components/assistant/workspace-switch";
 import { PeopleRoles } from "@/components/assistant/workspace-roles";
@@ -55,13 +55,17 @@ import type { Access, Action, Actor, Agent, Decision, Department, Item, Membersh
 
 const Activity = lazy(() => import("@/components/assistant/workspace-activity"));
 const WorkspaceMap = lazy(() => import("@/components/assistant/workspace-map"));
+const WorkspaceBoard = lazy(() => import("@/components/assistant/workspace-board"));
 const route = "/assistant/workspaces";
 
-function BoardSwitch({ workspace, map = false, activity = false }: { workspace: string; map?: boolean; activity?: boolean }) {
+function BoardSwitch({ workspace, tasks = false, map = false, activity = false }: { workspace: string; tasks?: boolean; map?: boolean; activity?: boolean }) {
   const style = (active: boolean) => `flex items-center gap-1.5 rounded-full px-3 py-1.5 type-secondary-emphasis focus-visible:outline-2 focus-visible:outline-violet-deep ${active ? "bg-lilac-soft text-violet-deep" : "text-muted-foreground hover:bg-overlay"}`;
   return <nav aria-label={translateUi("Workspace view")} className="flex shrink-0 gap-1 rounded-full border border-hairline p-1">
-    <Link className={style(!map && !activity)} to={route} search={{ workspace }} aria-current={!map && !activity ? "page" : undefined}>
+    <Link className={style(!tasks && !map && !activity)} to={route} search={{ workspace }} aria-current={!tasks && !map && !activity ? "page" : undefined}>
       <List className="size-4" />{translateUi("List")}
+    </Link>
+    <Link className={style(tasks)} to={route} search={{ workspace, board: 1 }} aria-current={tasks ? "page" : undefined}>
+      <Columns3 className="size-4" />{translateUi("Board")}
     </Link>
     <Link className={style(map)} to={route} search={{ workspace, map: "team" }} aria-current={map ? "page" : undefined}>
       <Network className="size-4" />{translateUi("Map")}
@@ -196,8 +200,8 @@ function date(raw: string) {
   return Number.isNaN(value.getTime()) ? "" : value.toLocaleString(getFormattingLocale(), { dateStyle: "medium", timeStyle: "short" });
 }
 
-function Back({ workspace, children }: { workspace?: string; children: ReactNode }) {
-  return <Link to={route} search={workspace ? { workspace } : {}} className="inline-flex max-w-full items-center gap-2 type-action-link text-text-tertiary hover:text-foreground">
+function Back({ workspace, tasks, children }: { workspace?: string; tasks?: boolean; children: ReactNode }) {
+  return <Link to={route} search={workspace ? { workspace, ...(tasks ? { board: 1 as const } : {}) } : {}} className="inline-flex max-w-full items-center gap-2 type-action-link text-text-tertiary hover:text-foreground">
     <ArrowLeft className="size-4 shrink-0" /><span className="truncate">{children}</span>
   </Link>;
 }
@@ -207,7 +211,7 @@ export function WorkspacesPage() {
   const user = useAuthStore((s) => s.user?.id);
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
-  const { workspace, item, ask, recurring } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { workspace, item, ask, recurring, board: tasks } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   if (!user || !enabled) return <p role="status" className={secondary}>{translateUi("Workspaces are not enabled for this account.")}</p>;
   const session = { user, revision: getAssistantIdentityRevision() };
   if ((workspace !== undefined && !schema.workspaceId.safeParse(workspace).success) ||
@@ -224,7 +228,7 @@ export function WorkspacesPage() {
       <Workspace board={{ ...session, workspace }} recurring />
     </RecurringReview></WorkspaceChats>;
   }
-  return <WorkspaceChats><div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
+  return <WorkspaceChats><div className={`mx-auto w-full space-y-6 [overflow-wrap:anywhere] ${workspace && tasks && !item ? "max-w-[104rem]" : "max-w-5xl"}`}>
     {setup && <PendingSetups key={JSON.stringify([user,session.revision,workspace])} owner={user} revision={session.revision} workspace={workspace} />}
     {workspace ? <Workspace key={JSON.stringify([user,session.revision,workspace])} board={{ ...session, workspace }} item={item} /> : <Directory key={JSON.stringify(session)} session={session} />}
   </div></WorkspaceChats>;
@@ -389,11 +393,11 @@ function WorkspaceList({ places, organizations, session }: { session?: Session; 
 }
 
 function Workspace({ board, item, recurring }: { board: Board; item?: string; recurring?: boolean }) {
-  const { map, tree, activity } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { map, tree, activity, board: tasks } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
   const work = useWorkspacePages({ ...board, view: "work", cacheScope: map === "team" ? "team" : undefined }, schema.workItem);
-  if (!info.isSuccess || (!work.isSuccess && !((map || activity) && work.isFetchNextPageError))) return <>
+  if (!info.isSuccess || (!work.isSuccess && !((map || activity || tasks) && work.isFetchNextPageError))) return <>
     <Back>{translateUi("Workspaces")}</Back><Feedback query={info} /><Feedback query={work} />
   </>;
   const role = directory.isSuccess ? directory.data.workspaces.find((place) => place.id === board.workspace)?.role : undefined;
@@ -407,16 +411,16 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
           <h1 className={heading}>{info.data.name}</h1></div><BoardSwitch workspace={board.workspace} map /></>}
         back={<Back>{translateUi("Workspaces")}</Back>} />
     </Suspense> : <BoardView board={board} item={item} recurring={recurring} work={work} initial={work.data?.pages[0]?.as_of}
-      workspace={info.data} role={role} activity={!!activity} organization={directory.data?.organizations[info.data.owner.id ?? ""]} places={directory.data?.workspaces ?? []} />}
+      workspace={info.data} role={role} activity={!!activity} tasks={!!tasks && !activity} organization={directory.data?.organizations[info.data.owner.id ?? ""]} places={directory.data?.workspaces ?? []} />}
     </CapacityVisible>
   </>;
 }
 
 type Names = (actor?: Actor | null) => string;
 type WorkspaceInfo = ReturnType<typeof schema.workspace.parse>;
-function BoardView({ board, work, item, recurring, initial, workspace, role, places, activity, organization }: {
+function BoardView({ board, work, item, recurring, initial, workspace, role, places, activity, tasks, organization }: {
   board: Board; work: Pages & { rows: Item[] }; item?: string; recurring?: boolean; initial?: string | null;
-  workspace: WorkspaceInfo; role?: string; places: Membership[]; activity: boolean; organization?: string;
+  workspace: WorkspaceInfo; role?: string; places: Membership[]; activity: boolean; tasks: boolean; organization?: string;
 }) {
   const { name, owner } = workspace;
   const { ask } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
@@ -425,7 +429,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   const writable = participant && !workspace.stopped;
   const setupEnabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP) && writable;
   const computers = setupEnabled ? workspace.computer_runtimes : undefined;
-  const live = useWorkspaceStream(board, initial);
+  const live = useWorkspaceStream(board, initial, tasks && !item);
   const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
   // Keep the full directory for names and sharing. Only assignment options
   // use the service's decision for this person and the exact work item.
@@ -437,7 +441,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   const connect = useWorkspaceChange(board);
   const [q, search] = useState("");
   const matches = useWorkspacePages({ ...board, view: "work", filters: { q } }, schema.workItem,
-    { enabled: !!q && !item && !activity });
+    { enabled: !!q && !item && !activity && !tasks });
   const visible = q ? matches : work;
   const noAgents = agents.isSuccess && !agents.hasNextPage && !agents.rows.length;
   const empty = noAgents && !work.rows.length && !work.hasNextPage;
@@ -468,7 +472,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   if (live === "refused") return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p></>;
   return <>
     <div className="flex flex-wrap items-center justify-between gap-3">
-      {item ? <Back workspace={board.workspace}>{name}</Back> : <Back>{translateUi("Workspaces")}</Back>}
+      {item ? <Back workspace={board.workspace} tasks={tasks}>{name}</Back> : <Back>{translateUi("Workspaces")}</Back>}
       <span role="status" className={`flex items-center gap-2 ${secondary}`}>
         <span className={`size-1.5 rounded-full ${live === "live" ? "bg-success" : "bg-warning"}`} />
         {live === "limited" ? translateUi("Live update limit reached. Retrying automatically.") :
@@ -485,7 +489,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0"><div className={secondary}>{(activity && organization) || ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
         <div className="flex flex-wrap items-center gap-2">
-          <BoardSwitch workspace={board.workspace} activity={activity} />
+          <BoardSwitch workspace={board.workspace} activity={activity} tasks={tasks} />
           {!activity && <>
           {manage && <WorkspaceForm session={board} workspace={workspace} picker={picker}>
             {role === "owner" && writable && <WorkspaceLifecycle board={board} workspace={workspace} />}
@@ -516,6 +520,10 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
         <Activity settings={manage && writable && <WorkspaceForm session={board} workspace={workspace} picker={picker} />}
           board={board} workspace={workspace} organization={organization} work={work} agents={agents}
           members={members} departments={departments} me={picker.member} problem={problem} />
+      </Suspense> : tasks ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
+        <WorkspaceBoard board={board} work={work} agents={agents} departments={departments} me={picker.member} who={who} label={label} problem={problem}
+          reason={(entry) => [waitFor(entry, picker), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
+          approves={(entry) => !!picker.member && approver(entry, picker)?.id === picker.member} />
       </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-6">
           <RecurringWork board={board} initialOpen={recurring} agents={agents} departments={departments} who={who} label={label}
@@ -600,16 +608,22 @@ function stopReason(reason: string) {
   }
 }
 
+/** Only the agent's owner can give an approval in NyxID. Null means that one is needed and the owner is not known here. */
+function approver(item: Item, picker: Picker) {
+  const wait = item.waiting_for;
+  if (wait?.type !== "authorization" || wait.reason !== "Waiting for you") return undefined;
+  const agent = picker.agents.rows.find((a) => a.id === item.assignee?.id);
+  return agent && agent.runtime_id === picker.runtime && agent.owner.type === "member" && agent.owner.id ? agent.owner : null;
+}
+
 function waitFor(item: Item, picker: Picker) {
   const wait = item.waiting_for;
-  if (wait?.type === "authorization" && wait.reason === "Waiting for you") {
-    const agent = picker.agents.rows.find((a) => a.id === item.assignee?.id);
-    if (!agent || agent.runtime_id !== picker.runtime || agent.owner.type !== "member" || !agent.owner.id) {
-      return translateUi("Decision needed");
-    }
-    return agent.owner.id === picker.member
+  const owner = approver(item, picker);
+  if (owner !== undefined) {
+    if (!owner) return translateUi("Decision needed");
+    return owner.id === picker.member
       ? translateUi("Waiting for you")
-      : translateUi("Waiting for {{value1}}", { value1: picker.who(agent.owner) });
+      : translateUi("Waiting for {{value1}}", { value1: picker.who(owner) });
   }
   return [wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until), ...item.holds.map(label)].filter(Boolean).join(" · ");
 }

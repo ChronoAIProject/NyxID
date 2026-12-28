@@ -998,7 +998,8 @@ The organization pays for its own agents, and an
 agent's personal owner pays for theirs. The page never displays platform
 administrator controls. Text is plain, including results and comments. Each
 account and login has its own queries. A single stream invalidates views
-without polling. Work events coalesce for 200 ms. A directory refresh triggered
+without polling. Work events coalesce for 200 ms. The [Board](#board) also
+limits repeated refreshes while work keeps changing. A directory refresh triggered
 by those events waits until the last directory snapshot is ten seconds old.
 A gap requests both immediately. Each connection has 15 seconds to receive
 its first live notice. A silent stream closes and shows Reconnecting while
@@ -1190,6 +1191,39 @@ payment rule by agent ownership. Group rows describe the rule
 without inferring a payer split. Goal ceilings and shared limits do not
 imply an individual balance or a reset date.
 
+### Board
+
+**Board** (`board=1`) shows the work of a workspace in columns, from left to
+right **To do**, **In progress**, **Waiting**, **Needs you**, **In review**
+and **Done**. An item is in one column only. It is in **Needs you** while
+someone asked this person about it, or while it needs an approval that only
+this person can give. Failed, canceled and rejected work is in **Done** with
+its own mark.
+
+A card names the agent that has claimed the work, also when the work was
+given to a department. It shows the department, the item that it is a part
+of, what it waits for and when it last changed. A card opens the usual
+details, and the way back leads to the Board.
+
+The Board reads each status on its own (`view=work&status=…`), so that
+finished work never hides older work that is still open. It reads up to four
+pages per open status, one per finished status and five of open questions
+automatically. A **+** beside a count indicates a partial column. **Load
+more** continues the relevant lists. When two lists contain the same item,
+the higher revision wins. A part whose parent is outside the loaded pages
+still shows as a part. Its goal filter names a visible part until the goal
+itself loads. A job running in NyxID counts as in progress even while the
+workspace waits for its result. Only its owner sees the service details.
+
+The stream refreshes the Board after the first 200 ms. During continuous
+changes, start at most one refresh every three seconds and include the
+last change. A stream gap bypasses this delay.
+
+Filters by department, agent and goal apply to every column. **Goals only**
+hides the parts of a goal. On a narrow screen one column shows at a time and
+starts with work that is going on. The Board changes nothing. Assign, answer,
+review and cancel in the details of an item.
+
 ### Map
 
 The workspace opens in **List**. **Map** opens Team (`map=team`).
@@ -1216,10 +1250,22 @@ shown in the branch, including folded descendants.
 
 Show the first sentence of the agent description below its name, omitting
 a leading name and comma. A clipped role is readable on hover and focus.
+Show the computer supplied on an agent row as plain text with a monitor
+icon. Use one label at the department only when the whole branch shares
+that computer. Keep different or missing labels separate. With at least
+one named computer, identify agents running in NyxID or CMA without
+the icon. With none, omit all three labels. A runtime can serve several
+computers and its name never identifies the machine.
 Historical person leads have a neutral label. People with access
 stay in settings. **Chat** opens the signed-in owner's NyxBot or specialist
 in the [workspace panel](#workspaces). Other agents show when chat is unavailable here.
+On Team, mark **Needs a person** on the department for an open request
+to a member or a pending decision. Show the item link and recipient on
+that department's lead, or on the coordinator when the lead or department
+is unavailable. A folded heading includes requests in its hidden branches.
+With no coordinator, show unplaced requests above the departments.
 An open ask addressed to the signed-in person says **Waiting for you**.
+Keep the worker's own task and agent-directed waits on the worker.
 
 Work connects a goal to its parts with solid arrows. Dashed arrows point
 from waiting work to its blockers, including outside work. Cards identify
@@ -1234,9 +1280,11 @@ from an agent's name.
 ### Departments
 
 The board lists [departments](14-guild.md#departments) with their lead,
-agents and who chooses the worker. Additional directory pages load on
-request. Owners and admins in active workspaces can create, edit and
-confirm an archive. Live updates leave the draft and its original revision
+agents and who chooses the worker. Display department instructions as
+plain text with line breaks. Owners and administrators can enter up to
+20,000 characters when creating or editing a department. An empty edit
+clears the instructions. Additional directory pages load on request.
+Owners and admins in active workspaces can create, edit and confirm an archive. Live updates leave the draft and its original revision
 intact. A conflicting change blocks submission until the person reviews
 the latest version. Only workspace agents appear in the lead and agent
 pickers. Changing the lead keeps a former agent lead unless removed.

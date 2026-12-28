@@ -62,11 +62,18 @@ export function departmentTree<T extends Department>(departments: T[], known: Re
       if (d.name.startsWith(parent.name)) branch.label = d.name.slice(parent.name.length).trim() || d.name;
     }
   }
+  const above = (d: T) => {
+    const result = new Set<T>();
+    for (let up = parents.get(d.id); up; up = parents.get(up.id)) result.add(up);
+    return result;
+  };
   for (const [id, groups] of memberships) {
     const leads = groups.filter(d => d.lead === id && parents.has(d.id));
-    for (const group of leads.length ? leads : groups) {
-      const parent = group.lead === id ? parents.get(group.id) : undefined;
-      const also = groups.filter(d => d !== group && d !== parent).map(d => d.name).join(", ");
+    // Someone who is also in a department further down shows there, once.
+    const upper = new Set(groups.flatMap(d => [...above(d)]));
+    for (const group of leads.length ? leads : groups.filter(d => !upper.has(d))) {
+      const parents = above(group);
+      const also = groups.filter(d => d !== group && !parents.has(d)).map(d => d.name).join(", ");
       const rows = branches.get(group.id)!.rows;
       if (group.lead === id) rows.unshift({ id, also });
       else rows.push({ id, also });

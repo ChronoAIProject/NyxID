@@ -107,6 +107,7 @@ pub(super) fn changed(before: &Value, after: &Value, i: usize) -> bool {
     }
     for key in [
         "share",
+        "key_name",
         "cma_deployment",
         "publication",
         "pins",
@@ -149,7 +150,14 @@ pub(super) async fn refresh(
     stored: &mut Value,
 ) -> Result<Vec<String>> {
     let all = || plan.agents.iter().map(|a| a.reference.clone()).collect();
-    let live = match Box::pin(inventory::resolve_for_review(state, actor, plan)).await {
+    let live = match Box::pin(inventory::resolve(
+        state,
+        actor,
+        plan,
+        inventory::Resolution::Review(stored),
+    ))
+    .await
+    {
         Ok(resolved) => resolved,
         Err(Error::Invalid | Error::Plan { .. } | Error::Missing | Error::Conflict) => {
             return Ok(all());

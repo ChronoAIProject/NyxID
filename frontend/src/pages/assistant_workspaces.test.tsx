@@ -7,9 +7,9 @@ import { RoleDecision } from "@/components/assistant/workspace-roles";
 import { LeaveDecision } from "@/components/assistant/workspace-leave";
 import { appI18n } from "@/i18n";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { ReactNode } from "react";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
@@ -17,7 +17,7 @@ import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/l
 import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
 const navigate = vi.hoisted(() => vi.fn());
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { ask?: string; recurring?: string; agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1; board?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
@@ -110,6 +110,7 @@ beforeEach(() => {
   delete location.map;
   delete location.tree;
   delete location.activity;
+  delete location.board;
   login("first");
   seen.length = 0;
   keys.length = 0;
@@ -1086,6 +1087,27 @@ it("reconnects after a draining server returns 503 and keeps the snapshot cursor
   expect(attempts).toHaveLength(2);
   expect(attempts[0]).toContain(`after=${position}`);
   expect(attempts[1]).toBe(attempts[0]);
+});
+
+it("reads only the runs of the open item again when an agent reports progress", async () => {
+  location.item = item;
+  const view = show();
+  expect(await screen.findByText("Live")).toBeVisible();
+  const runs = () => seen.filter(url => url.includes("view=runs")).length;
+  await waitFor(() => expect(runs()).toBe(1));
+  // Let the opening reads finish before counting what progress causes.
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const others = () => seen.filter(url => !url.includes("view=runs") && !url.includes("/events?")).length;
+  const before = others();
+  event("progress", next);
+  event("progress", "0000000000000000003");
+  await waitFor(() => expect(runs()).toBe(2), { timeout: 3000 });
+  expect(others()).toBe(before);
+  stream.close();
+  const streams = () => seen.filter(url => url.includes("/events?"));
+  await waitFor(() => expect(streams()).toHaveLength(2), { timeout: 3000 });
+  expect(streams()[1]).toContain("after=0000000000000000003");
+  view.unmount();
 });
 
 it("starts at the snapshot, refreshes on gaps and resumes a single stream until refused", async () => {
@@ -2776,6 +2798,50 @@ it("creates a department with only agents to choose as lead and workers", async 
     fields: { name: "Design", description: "Cover art", leader: pixel.id, members: [agent.id], routing: "open" } }]));
 });
 
+it("sends department instructions on creation and counts Unicode characters", async () => {
+  role = "admin";
+  show();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Create department" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText("Department name"), "Delivery");
+  await user.selectOptions(dialog.getByLabelText("Department lead"), pixel.id);
+  const field = dialog.getByLabelText("Instructions");
+  expect(field).toHaveAccessibleDescription(/What every agent of this department gets with its work/);
+  const create = dialog.getByRole("button", { name: "Create department" });
+  const instructions = "🧪".repeat(20000);
+  fireEvent.change(field, { target: { value: instructions + "!" } });
+  expect(create).toBeDisabled();
+  expect(field).toHaveAccessibleErrorMessage(/20,000/);
+  fireEvent.change(field, { target: { value: instructions } });
+  await user.click(create);
+  await waitFor(() => expect(actions[0]).toMatchObject({ kind: "create_department", fields: { instructions } }));
+});
+
+it.each(["owner", "admin", "member"])("shows department instructions as text and gates edits for %s", async current => {
+  role = current;
+  const instructions = "Read <b>every</b> change.\nCheck the results.";
+  mapResponses(v => v === "departments" ? { items: [{ ...department, instructions }] } : undefined);
+  show();
+  const user = userEvent.setup();
+  await user.click(await screen.findByText(department.name));
+  const row = within(screen.getByText(department.name).closest("details")!);
+  expect(row.getByText(/Read <b>every/)).toBeVisible();
+  if (current === "member") {
+    expect(row.queryByRole("button", { name: "Edit" })).toBeNull();
+    return;
+  }
+  await user.click(row.getByRole("button", { name: "Edit" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const field = dialog.getByLabelText("Instructions");
+  expect(field).toHaveValue(instructions);
+  await user.clear(field);
+  if (current === "admin") await user.type(field, "Verify each part");
+  await user.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "edit_department", department: department.id, revision: 7,
+    fields: { instructions: current === "owner" ? "" : "Verify each part" } }]));
+});
+
 async function openDepartment(button = "Edit") {
   role = "owner";
   departments = [department, archived];
@@ -3115,7 +3181,10 @@ it("shows only agents below the coordinator and opens owned chats and work from 
   });
   show();
   expect(await screen.findByText("Atlas")).toBeVisible();
-  expect(await screen.findByText("Waiting for you")).toBeVisible();
+  const request = await screen.findByText("Waiting for you");
+  expect(request.closest("article")).toHaveTextContent("Atlas");
+  expect(request.closest("a")?.search).toContain("item=" + item);
+  expect(screen.queryByText("Needs a person")).toBeNull();
   expect(screen.getAllByText("Also in Design")).toHaveLength(2);
   expect(screen.getByText("Review requested")).toBeVisible();
   expect(screen.getByText("Chat unavailable here").closest("a")).toBeNull();
@@ -3207,6 +3276,120 @@ const testing = { id: archived.id, name: "North Engineering QA", leader: agent.i
 const builder = { ...mapLead, name: "Felix", department_ids: [product.id, engineering.id] };
 const tester = { ...mapAgent, name: "Iris", department_ids: [engineering.id, testing.id] };
 
+it("marks a person needed on the department and its own lead, including while folded", async () => {
+  location.map = "team";
+  location.tree = true;
+  let open = true;
+  mapResponses(view => {
+    if (view === "team") return mapTeam;
+    if (view === "work") return { as_of: position, items: [{ ...entry, status: open ? "waiting" : "working",
+      department_id: department.id, assignee: editor, waiting_for: open ? { type: "decision" } : null }] };
+    if (view === "waits") return { items: open ? [
+      { item, to: person, kind: "decision", pass_reason: "no_credit" },
+      { item, to: person, kind: "question" },
+    ] : [] };
+  });
+  show();
+  const button = await screen.findByRole("button", { name: /Editorial.*Needs a person/ });
+  const mark = screen.getByText("Waiting for you · Not enough credits");
+  expect(mark.closest("article")).toHaveTextContent("Pixel");
+  expect(mark.closest("article")).toHaveTextContent("Review requested");
+  expect(mark.closest("a")?.search).toContain("item=" + item);
+  const worker = screen.getByText(mapAgent.name).closest("article")!;
+  expect(worker).toHaveTextContent(entry.title);
+  expect(worker).not.toHaveTextContent(/Waiting for you|Decision needed|Not enough credits/);
+  await userEvent.click(screen.getByRole("button", { name: /Design/ }));
+  expect(screen.getAllByText(/Waiting for you/)).toHaveLength(1);
+  expect(screen.getAllByText("Needs a person")).toHaveLength(1);
+  await userEvent.click(button);
+  expect(button).toHaveTextContent("Needs a person");
+  expect(screen.queryByText(/Waiting for you/)).toBeNull();
+  open = false;
+  act(() => event("changed", next));
+  await waitFor(() => expect(screen.queryByText("Needs a person")).toBeNull());
+  expect(seen.some(url => /view=(questions|item|work_tree|departments)/.test(url))).toBe(false);
+});
+
+it("keeps a decision on the nested lead and rolls the marker up only when folded", async () => {
+  location.map = "team";
+  location.tree = true;
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, coordinator: null, departments: [product, engineering],
+      agents: [chief, { ...builder, asks: [] }, { ...mapAgent, department_ids: [engineering.id], department_count: 1 }] };
+    if (view === "work") return { as_of: position, items: [{ ...entry, status: "waiting",
+      assignee: { type: "department", id: engineering.id }, waiting_for: { type: "decision" } }] };
+  });
+  show();
+  const decision = await screen.findByText("Decision needed");
+  expect(decision.closest("article")).toHaveTextContent("Felix");
+  expect(decision.closest("article")).not.toHaveTextContent("Idle");
+  expect(screen.getByText("Needs a person").closest("button")).toHaveTextContent("Engineering");
+  const toggle = screen.getByRole("button", { name: /^North 3/ });
+  await userEvent.click(toggle);
+  expect(toggle).toHaveTextContent("Needs a person");
+  expect(screen.queryByText("Decision needed")).toBeNull();
+});
+
+it("uses the coordinator for a missing lead or older work and keeps agent reviews on the worker", async () => {
+  location.map = "team";
+  location.tree = true;
+  const older = item.slice(0, -1) + "7";
+  const other = { type: "member", id: member.slice(0, -1) + "1" };
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, departments: [{ ...mapTeam.departments[0], leader: null }, mapTeam.departments[1]] };
+    if (view === "work") return { as_of: position, items: [{ ...entry, status: "waiting", department_id: department.id, assignee: editor }] };
+    if (view === "waits") return { items: [
+      { item, to: other, kind: "question" }, { item, to: lead, kind: "review" },
+      { item: older, to: person, kind: "question" },
+    ] };
+  });
+  show();
+  const mine = await screen.findByText("Waiting for you");
+  const coordinator = mine.closest("article")!;
+  expect(coordinator).toHaveTextContent("Atlas");
+  expect(mine.closest("a")?.search).toContain("item=" + older);
+  expect(mine).toBeVisible();
+  await userEvent.click(within(coordinator).getByText("and 1 more"));
+  expect(within(coordinator).getByText("Waiting for Former")).toBeVisible();
+  expect(screen.getByText("Needs a person").closest("button")).toHaveTextContent("Editorial");
+  for (const name of screen.getAllByText(mapAgent.name)) {
+    expect(name.closest("article")).toHaveTextContent("Waiting for Pixel");
+    expect(name.closest("article")).not.toHaveTextContent(/Former|Waiting for you/);
+  }
+});
+
+it("keeps a member request visible without a coordinator or an identified viewer", async () => {
+  location.map = "team";
+  mapResponses(view => {
+    if (view === "identity") return null;
+    if (view === "team") return { ...mapTeam, coordinator: null, departments: [],
+      agents: [{ ...mapAgent, department_ids: [], department_count: 0 }] };
+    if (view === "waits") return { items: [{ item, to: person, kind: "question" }] };
+  });
+  show();
+  const request = await screen.findByText("Waiting for Taylor");
+  expect(request).toBeVisible();
+  expect(request.closest("article")).toBeNull();
+  expect(request.closest("a")?.search).toContain("item=" + item);
+  expect(screen.queryByText(/Waiting for you|Coordinator details unavailable/)).toBeNull();
+});
+
+it("ignores closed work and does not turn agent questions or timer waits into person requests", async () => {
+  location.map = "team";
+  const closed = item.slice(0, -1) + "9";
+  mapResponses(view => {
+    if (view === "team") return mapTeam;
+    if (view === "work") return { as_of: position, items: [
+      { ...entry, status: "waiting", department_id: department.id, waiting_for: { type: "time" } },
+      { ...entry, id: closed, status: "completed", department_id: department.id, waiting_for: { type: "decision" } },
+    ] };
+    if (view === "waits") return { items: [{ item, to: lead, kind: "question" }, { item: closed, to: person, kind: "decision" }] };
+  });
+  show();
+  expect((await screen.findAllByText(/Waiting for Pixel/))[0]).toBeVisible();
+  expect(screen.queryByText(/Needs a person|Decision needed|Waiting for you/)).toBeNull();
+});
+
 it("nests three levels across pages, folds the branch and labels names and roles", async () => {
   location.map = "team";
   location.tree = true;
@@ -3281,6 +3464,51 @@ it.each([2, 3])("connects separate department boxes in parent-first keyboard ord
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it("shows the computer once for a whole branch even with two computers on one runtime", async () => {
+  location.map = "team";
+  const first = { ...chief, department_ids: [product.id], department_count: 1 };
+  const elsewhere = { ...chief, id: chief.id.slice(0, -1) + "8", name: "Ben" };
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, coordinator: null, departments: [product, engineering, testing],
+      agents: [first, builder, tester, elsewhere] };
+    if (view === "agents") return { items: [first, builder, tester, elsewhere].map(a => ({
+      ...a, runtime_id: agent.runtime_id, runtime_name: "Shared runtime",
+      computer: a === elsewhere ? "Desk" : "Studio <b>Mac</b>",
+    })) };
+  });
+  show();
+  const line = await screen.findByText("Studio <b>Mac</b>");
+  expect(line.closest("section")).toHaveAttribute("aria-label", product.name);
+  expect(line.closest("article")).toBeNull();
+  expect(screen.getByText("Desk").closest("article")).toHaveTextContent("Ben");
+  expect(screen.getAllByLabelText("Computer")).toHaveLength(2);
+  expect(screen.queryByText("Shared runtime")).toBeNull();
+});
+
+it.each([true, false])("shows product labels only alongside a named computer (%s)", async withComputer => {
+  location.map = "team";
+  const local = "rtm_00000000000000000000000005";
+  const unknown = { ...chief, name: "Other", id: chief.id.slice(0, -1) + "8" };
+  const rows = [chief, builder, tester, unknown].map(a => ({ ...a, department_ids: [product.id], department_count: 1 }));
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, nyxid_runtime: local };
+    if (view === "team") return { ...mapTeam, coordinator: null, agents: rows, departments: [product] };
+    if (view === "agents") return { items: [
+      { ...chief, runtime_id: local }, { ...builder, computer: withComputer ? "Studio" : undefined },
+      { ...tester, cma: true }, { ...unknown, runtime_name: "Not a computer", extensions: { "nyxid.ai/computer": "Private" } },
+    ] };
+  });
+  show();
+  const atlas = (await screen.findByText("Atlas")).closest("article")!;
+  const iris = screen.getByText("Iris").closest("article")!;
+  const felix = screen.getByText("Felix").closest("article")!;
+  expect(!!within(atlas).queryByText("NyxID")).toBe(withComputer);
+  expect(!!within(iris).queryByText("CMA")).toBe(withComputer);
+  expect(!!within(felix).queryByText("Studio")).toBe(withComputer);
+  expect(screen.queryAllByLabelText("Computer")).toHaveLength(withComputer ? 1 : 0);
+  expect(screen.queryByText(/Not a computer|Private/)).toBeNull();
 });
 
 it("chooses the first parent and keeps only the extra membership on the lead", async () => {
@@ -4565,4 +4793,126 @@ it("reads a workspace total beyond an empty usage page", async () => {
   });
   await userEvent.click(await screen.findByRole("button", { name: "Load more · Workspace spend" }));
   expect(await screen.findByText("0.000037 credits")).toBeVisible();
+});
+
+const boardWork = (n: number, over: Record<string, unknown> = {}) => ({
+  ...entry, id: "wrk_" + String(n).padStart(26, "0"), key: "PR-" + n, title: "Task " + n, revision: 1,
+  updated_at: new Date(Date.now() - n * 60_000).toISOString(), ...over,
+});
+
+function boardResponses(rows: () => ReturnType<typeof boardWork>[], view?: (name: string, params: URLSearchParams) => unknown) {
+  location.board = 1;
+  departments = [department, second];
+  mapResponses((name, params) => {
+    const answer = view?.(name, params);
+    if (answer !== undefined) return answer;
+    if (name === "work") {
+      const status = params.get("status");
+      return { as_of: position, items: status ? rows().filter(row => row.status === status) : [] };
+    }
+    if (name === "team") return { ...mapTeam, coordinator: null, departments: [], agents: [
+      { ...mapAgent, department_ids: [], department_count: 0, active_runs: 1,
+        work: [{ id: boardWork(2).id, key: "PR-2", title: "Task 2", root_id: boardWork(1).id }] },
+    ] };
+  });
+}
+
+const lane = (name: string) => within(screen.getByRole("region", { name: new RegExp("^" + name) }));
+
+async function showBoard(desktop: boolean) {
+  const media = vi.spyOn(window, "matchMedia").mockImplementation(query => ({
+    matches: desktop, media: query, onchange: null, addEventListener() {}, removeEventListener() {},
+    addListener() {}, removeListener() {}, dispatchEvent: () => false,
+  }));
+  onTestFinished(() => media.mockRestore());
+  show();
+  await screen.findByRole("region", { name: desktop ? /^To do/ : /./ });
+}
+
+it("shows on the board who claimed what, what waits and what needs this person, and moves work live", async () => {
+  let rows = [
+    boardWork(1, { status: "waiting", waiting_for: { type: "children" } }),
+    boardWork(2, { status: "working", parent_id: boardWork(1).id, root_id: boardWork(1).id,
+      department_id: department.id, assignee: { type: "department", id: department.id } }),
+    boardWork(3, { status: "waiting", waiting_for: { type: "asks" }, assignee: editor }),
+    boardWork(4, { status: "queued", holds: ["blocked"], assignee: editor }),
+    boardWork(5, { status: "in_review", assignee: lead }),
+    boardWork(6, { status: "failed", assignee: lead, closed_at: "2026-12-28T10:00:00Z" }),
+  ];
+  boardResponses(() => rows, name => name === "waits" ? { as_of: position, items: [
+    { item: boardWork(3).id, kind: "question", to: person, pass_reason: "needs_person" },
+    { item: boardWork(5).id, kind: "review", to: lead },
+  ] } : undefined);
+  await showBoard(true);
+  expect(await lane("In progress").findByRole("link", { name: "Task 2" })).toHaveAttribute("href", expect.stringContaining("board=1"));
+  // The department has the work, and the agent that claimed it is named.
+  expect(await lane("In progress").findByText(/^Editor of /)).toBeVisible();
+  expect(lane("In progress").getByText("Editorial")).toBeVisible();
+  expect(lane("In progress").getByText("PR-2 · Part of PR-1")).toBeVisible();
+  expect(lane("Waiting").getByText("Waiting for plan parts")).toBeVisible();
+  expect(lane("Waiting").queryByRole("link", { name: "Task 3" })).toBeNull();
+  expect(lane("Needs you").getByRole("link", { name: "Task 3" })).toBeVisible();
+  expect(lane("Needs you").getByText(/Waiting for you · A person needs to decide\. · Question/)).toBeVisible();
+  expect(lane("To do").getByText(/Blocked/)).toBeVisible();
+  expect(lane("In review").getByText(/Waiting for Pixel of .+ · Review the result/)).toBeVisible();
+  expect(lane("Done").getByText("Failed")).toBeVisible();
+
+  rows = rows.map(row => row.key === "PR-2" ? { ...row, revision: 2, status: "completed", closed_at: new Date().toISOString() } : row);
+  act(() => { event("live"); event("changed", next); });
+  expect(await lane("Done").findByRole("link", { name: "Task 2" })).toBeVisible();
+  expect(lane("In progress").queryByRole("link", { name: "Task 2" })).toBeNull();
+});
+
+it("filters the board by department, agent and goal, and can hide the parts", async () => {
+  boardResponses(() => [
+    boardWork(1, { status: "working", assignee: editor, department_id: department.id }),
+    boardWork(2, { status: "queued", assignee: lead, department_id: second.id, parent_id: boardWork(1).id, root_id: boardWork(1).id }),
+    boardWork(3, { status: "queued", assignee: lead, department_id: second.id }),
+  ]);
+  const user = userEvent.setup();
+  await showBoard(true);
+  const shown = () => screen.queryAllByRole("link", { name: /^Task / }).map(link => link.textContent).sort();
+  await waitFor(() => expect(shown()).toEqual(["Task 1", "Task 2", "Task 3"]));
+  await user.selectOptions(screen.getByLabelText("Department"), "Design");
+  expect(shown()).toEqual(["Task 2", "Task 3"]);
+  await user.selectOptions(screen.getByLabelText("Goal"), "PR-1 · Task 1");
+  expect(shown()).toEqual(["Task 2"]);
+  await user.click(screen.getByRole("button", { name: "Clear filters" }));
+  await user.click(screen.getByRole("button", { name: "Goals only" }));
+  expect(shown()).toEqual(["Task 1", "Task 3"]);
+  await user.selectOptions(screen.getByLabelText("Agent"), pixel.id);
+  expect(shown()).toEqual(["Task 3"]);
+});
+
+it("reads every page of open work, and says when a column is not complete", async () => {
+  let broken = true;
+  boardResponses(() => [], (name, params) => {
+    if (name !== "work") return;
+    if (params.get("status") === "queued") return params.get("cursor")
+      ? { as_of: position, items: [boardWork(41, { status: "queued" })] }
+      : { as_of: position, items: [boardWork(40, { status: "queued" })], next_cursor: "more" };
+    if (params.get("status") === "working" && broken) return Response.json({ error: "unavailable" }, { status: 503 });
+    if (params.get("status") === "working") return { as_of: position, items: [boardWork(42, { status: "working" })] };
+  });
+  const user = userEvent.setup();
+  await showBoard(true);
+  expect(await lane("To do").findByRole("link", { name: "Task 41" })).toBeVisible();
+  expect(lane("To do").getByRole("heading")).toHaveTextContent("To do2");
+  expect(lane("In progress").getByRole("heading")).toHaveTextContent("In progress0+");
+  expect(screen.getByRole("alert")).toHaveTextContent("Some work couldn’t be loaded.");
+  broken = false;
+  await user.click(within(screen.getByRole("alert")).getByRole("button", { name: "Retry" }));
+  expect(await lane("In progress").findByRole("link", { name: "Task 42" })).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("shows one column at a time on a phone and starts with what is going on", async () => {
+  boardResponses(() => [boardWork(1, { status: "working", assignee: editor }), boardWork(2, { status: "completed" })]);
+  const user = userEvent.setup();
+  await showBoard(false);
+  expect(await screen.findByRole("link", { name: "Task 1" })).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Task 2" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Done 1" }));
+  expect(await screen.findByRole("link", { name: "Task 2" })).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Task 1" })).toBeNull();
 });

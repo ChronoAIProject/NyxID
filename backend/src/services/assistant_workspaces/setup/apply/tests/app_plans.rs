@@ -225,6 +225,8 @@ async fn workspace_plan_one_press_registers_new_keys_shares_bot_and_sets_departm
     assert_eq!(card["confirm_team"], true);
     assert_eq!(card["prepared_by"], "Team planner");
     assert_eq!(card["daily_starts"], 39);
+    assert_eq!(card["agents"][1]["name"], "writer");
+    assert_eq!(card["agents"][2]["name"], "review");
     assert_eq!(card["plan"]["agents"][0]["id"], f.chat.agent_id);
     assert_eq!(card["plan"]["goal"], "");
     assert_eq!(
@@ -275,6 +277,14 @@ async fn workspace_plan_one_press_registers_new_keys_shares_bot_and_sets_departm
     assert_eq!(again["status"], "created");
     let remote = records.lock().unwrap();
     assert_eq!(remote.agents.len(), 3);
+    for (key, name) in [(&keys[1], "writer"), (&keys[0], "review")] {
+        assert!(
+            remote
+                .agents
+                .iter()
+                .any(|a| a["key_ids"] == json!([key]) && a["name"] == name)
+        );
+    }
     assert_eq!(remote.departments[0]["instructions"], text);
     assert_eq!(remote.departments[0]["description"], "Check changes");
     assert_eq!(remote.goals.len(), 0);
@@ -286,6 +296,111 @@ async fn workspace_plan_one_press_registers_new_keys_shares_bot_and_sets_departm
             .count(),
         1
     );
+}
+
+#[test]
+fn connected_agent_uses_a_valid_app_reference_only() {
+    assert_eq!(inventory::connected_name("Felix", "ci-bot", true), "Felix");
+    assert_eq!(
+        inventory::connected_name("Felix", "ci-bot", false),
+        "ci-bot"
+    );
+    assert_eq!(
+        inventory::connected_name("bad\nname", "ci-bot", true),
+        "ci-bot"
+    );
+}
+
+#[tokio::test]
+async fn workspace_plan_private_edits_keep_app_names_only_for_the_same_keys() {
+    let (f, person) = fixture().await;
+    let auth = app(&f).await;
+    let mut request = body();
+    let key = fixtures::ordinary_key(&f).await;
+    let other = fixtures::ordinary_key(&f).await;
+    request["plan"]["agents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"connected","ref":"Felix","job":"Write","id":key}));
+    let response = send(&f, &auth, "edited", &request).await.unwrap();
+    let id = response["id"].as_str().unwrap();
+    let mut card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let mut plan = card["plan"].clone();
+    plan["agents"].as_array_mut().unwrap().reverse();
+    for (version, name) in [(1, "Felix"), (2, "ci-bot")] {
+        if version == 2 {
+            plan["agents"][0]["id"] = json!(other);
+        }
+        card = signed(
+            &f,
+            person,
+            id,
+            Request::Edit(Edit {
+                version,
+                digest: card["digest"].as_str().unwrap().into(),
+                plan: serde_json::from_value(plan.clone()).unwrap(),
+                daily_starts: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(card["agents"][0]["name"], name);
+        assert!(card.get("prepared_by").is_none());
+        assert_eq!(card["needs_review"], false);
+    }
+    assert_eq!(
+        plans::get(&f.state, &auth, id).await.unwrap()["status"],
+        "stopped"
+    );
+}
+
+#[tokio::test]
+async fn workspace_plan_keeps_the_reviewed_key_name_across_a_rolling_update() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    guild::ensure_indexes(&f.state.db).await.unwrap();
+    let auth = app(&f).await;
+    let key = fixtures::ordinary_key(&f).await;
+    let mut request = body();
+    request["plan"]["agents"][0] =
+        json!({"kind":"connected","ref":"Felix","job":"Coordinate","id":key});
+    request["plan"]["coordinator"] = json!("Felix");
+    let replica = security_readiness_service::overlapping_test_replica(&f.state.db).await;
+    security_readiness_service::remove_test_replica_capability(
+        &f.state.db,
+        &replica,
+        plans::AGENT_NAMES_READY,
+    )
+    .await;
+    let response = send(&f, &auth, "mixed", &request).await.unwrap();
+    let id = response["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(card["agents"][0]["name"], "ci-bot");
+    f.state
+        .db
+        .collection::<Document>(crate::models::security_replica::COLLECTION_NAME)
+        .delete_one(doc! {"_id":replica.id})
+        .await
+        .unwrap();
+    security_readiness_service::require_serving(&f.state.db, plans::AGENT_NAMES_READY)
+        .await
+        .unwrap();
+    let refreshed = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(refreshed["agents"], card["agents"]);
+    signed(&f, person, id, click(&card, false)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = plans::get(&f.state, &auth, id).await.unwrap();
+            if status["status"] != "creating" {
+                assert_eq!(status["status"], "created", "{}", status["reason"]);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(records.lock().unwrap().agents[0]["name"], "ci-bot");
 }
 
 #[tokio::test]
@@ -455,7 +570,18 @@ async fn workspace_plan_stale_keys_and_stopped_or_failed_setups_never_restart_on
         signed(&f, person, id, click(&card, false)).await,
         Err(Error::Changed)
     );
-    keys.update_one(doc! {"_id":&key}, doc! {"$set":{"scopes":"proxy"}})
+    keys.update_one(
+        doc! {"_id":&key},
+        doc! {"$set":{"scopes":"proxy","name":"Renamed"}},
+    )
+    .await
+    .unwrap();
+    assert_eq!(card["agents"][0]["name"], "boss");
+    assert_eq!(
+        signed(&f, person, id, click(&card, false)).await,
+        Err(Error::Changed)
+    );
+    keys.update_one(doc! {"_id":&key}, doc! {"$set":{"name":"ci-bot"}})
         .await
         .unwrap();
     records.lock().unwrap().refusal = Some("person_required");

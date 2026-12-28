@@ -22,6 +22,8 @@ struct Listing {
     supports: Vec<String>,
     #[serde(skip_serializing)]
     external_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    extensions: Value,
     #[serde(flatten)]
     agent: Agent,
 }
@@ -138,6 +140,50 @@ async fn assess(
     })
 }
 
+// Only this extension is public. Reject the whole label on malformed input
+// instead of silently turning a multiline or invisible label into another name.
+fn computer_label(extensions: &Value) -> Option<&str> {
+    use std::sync::LazyLock;
+    static INVALID: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]",
+            // A label needs a base character. Exclude blank braille and Hangul fillers too.
+            r"|^[\s\p{M}\u{2800}\u{115f}\u{1160}\u{3164}\u{ffa0}]*$"
+        ))
+        .unwrap()
+    });
+    let name = extensions.get("nyxid.ai/computer")?.as_str()?;
+    if name.chars().count() > 60 || INVALID.is_match(name) {
+        return None;
+    }
+    let label = name.trim();
+    if crate::services::assistant_team_service::looks_secret(label)
+        || label.contains("://")
+        || label.parse::<std::net::IpAddr>().is_ok()
+        || label.parse::<std::net::SocketAddr>().is_ok()
+        || label.parse::<Uuid>().is_ok()
+        || RuntimeId::try_from(label.to_owned()).is_ok()
+        || AgentId::try_from(label.to_owned()).is_ok()
+    {
+        return None;
+    }
+    Some(label)
+}
+
+// CMA registers an owner-only member agent with its share ID as external
+// ID. This is a display hint only, never evidence of a link or permission.
+fn cma_listing(row: &Listing) -> bool {
+    matches!(row.agent.owner, AgentOwner::Member(_))
+        && row.agent.access == AgentAccess::Owner
+        && row
+            .external_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix("gsh_"))
+            .is_some_and(|id| {
+                id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+}
+
 pub(super) async fn agents(
     state: &AppState,
     person: Person,
@@ -146,7 +192,17 @@ pub(super) async fn agents(
 ) -> Result<Value> {
     let page = checked_page::<Listing>(bytes)?;
     let mut output = value(&page)?;
+    let nyxid = state.guild.as_ref().map(|cfg| cfg.runtime_id.as_str());
     for (i, row) in page.items.iter().enumerate() {
+        if Some(row.agent.runtime_id.as_str()) != nyxid {
+            if cma_listing(row) {
+                output["items"][i]["cma"] = json!(true);
+            } else if let Some(label) = computer_label(&row.extensions)
+                && row.external_id.as_deref() != Some(label)
+            {
+                output["items"][i]["computer"] = json!(label);
+            }
+        }
         if row
             .supports
             .iter()

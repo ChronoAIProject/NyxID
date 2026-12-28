@@ -64,12 +64,16 @@ pub(crate) struct Query {
 struct Position {
     workspaceid: WorkspaceId,
     sequence: Sequence,
+    #[serde(default, rename = "type")]
+    kind: String,
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Notice {
     Live,
     Changed(Sequence),
+    /// Only the progress of runs moved. No list or state changed.
+    Progress(Sequence),
     Capacity,
     Gap(Option<Sequence>),
     Refused,
@@ -91,6 +95,8 @@ impl Query {
         let previous = self.after.replace(next);
         if previous.is_some_and(|last| next.get() != last.get() + 1) {
             Some(Notice::Gap(Some(next)))
+        } else if position.kind == "run.progressed" {
+            Some(Notice::Progress(next))
         } else {
             Some(Notice::Changed(next))
         }
@@ -101,19 +107,23 @@ impl Query {
     fn chunk(&mut self, decoder: &mut BoundedEventDecoder, bytes: &[u8]) -> Option<Notice> {
         let start = self.after;
         let mut gap = false;
+        let mut changed = false;
         for frame in decoder.push(bytes) {
-            match frame {
-                Err(_) => gap = true,
-                Ok(frame) => gap |= matches!(self.advance(&frame.data), Some(Notice::Gap(_))),
+            match frame.map(|frame| self.advance(&frame.data)) {
+                Err(_) | Ok(Some(Notice::Gap(_))) => gap = true,
+                Ok(Some(Notice::Changed(_))) => changed = true,
+                Ok(_) => {}
             }
         }
         if gap {
-            Some(Notice::Gap(self.after))
-        } else {
-            self.after
-                .filter(|&pos| Some(pos) != start)
-                .map(Notice::Changed)
+            return Some(Notice::Gap(self.after));
         }
+        let notice = if changed {
+            Notice::Changed
+        } else {
+            Notice::Progress
+        };
+        self.after.filter(|&pos| Some(pos) != start).map(notice)
     }
 
     async fn connect(
@@ -317,6 +327,32 @@ mod tests {
         );
         assert_eq!(q.advance(&message(8)), Some(Notice::Gap(Sequence::new(8))));
         assert_eq!(q.advance("bad"), Some(Notice::Gap(Sequence::new(8))));
+    }
+
+    #[test]
+    fn progress_alone_is_not_a_change_and_never_hides_one() {
+        let event = |n: u64, kind: &str| {
+            format!(
+                "data: {{\"workspaceid\":\"{WS}\",\"sequence\":\"{n:019}\",\"type\":\"{kind}\"}}\n\n"
+            )
+        };
+        let mut decoder = BoundedEventDecoder::with_max_bytes(4 << 20);
+        let mut q = query();
+        let mut read = |text: String| q.chunk(&mut decoder, text.as_bytes());
+        let progress = "run.progressed";
+        assert_eq!(
+            read(event(5, progress) + &event(6, progress)),
+            Sequence::new(6).map(Notice::Progress)
+        );
+        assert_eq!(
+            read(event(7, "run.succeeded") + &event(8, progress)),
+            Sequence::new(8).map(Notice::Changed)
+        );
+        assert_eq!(read(event(8, progress)), None);
+        assert_eq!(
+            read(event(10, progress)),
+            Some(Notice::Gap(Sequence::new(10)))
+        );
     }
 
     #[test]

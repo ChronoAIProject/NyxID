@@ -483,7 +483,8 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
         .is_ok();
     if let Request::Edit(edit) = request {
         plan = edit.plan;
-        let next = Box::pin(inventory::resolve(state, actor, &plan)).await?;
+        let source = inventory::Resolution::Draft(Some(&payload["resolved"]));
+        let next = Box::pin(inventory::resolve(state, actor, &plan, source)).await?;
         payload = revision(&plan, next, Some(&payload), actor, ready, edit.daily_starts)?;
         head = store::save(state, actor, &head, Write::Revision(&payload)).await?;
         row = head.clone();
@@ -885,7 +886,8 @@ async fn propose(
         let (_, previous) = store::open(state, &head, head.generation).await?;
         (head, Some(previous))
     };
-    let next = Box::pin(inventory::resolve(state, actor, &plan)).await?;
+    let source = inventory::Resolution::Draft(prior.as_ref().map(|p| &p["resolved"]));
+    let next = Box::pin(inventory::resolve(state, actor, &plan, source)).await?;
     let ready = security_readiness_service::require_serving(&state.db, CREATE_READY)
         .await
         .is_ok();

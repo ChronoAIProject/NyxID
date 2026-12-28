@@ -25,7 +25,7 @@ import { WorkDiagram } from "./work";
 
 type Props = {
   board: Board;
-  workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped" | "spend_unit">;
+  workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped" | "spend_unit" | "nyxid_runtime">;
   work: ReturnType<typeof useWorkspacePages<schema.Item>>;
   role?: string;
   organization?: string;
@@ -159,7 +159,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       remaining -= agents.length;
       return { ...page, agents };
     });
-    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, waits.data?.pages.flatMap(p => p.items) ?? [], identity.data, who, label);
+    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, waits.data?.pages.flatMap(p => p.items) ?? [], identity.data, who, label, workspace.nyxid_runtime);
     const { agents, tasks } = model;
     const directoryById = new Map(directory.rows.map(row => [row.id, row]));
     for (const card of model.data.agents) {
@@ -173,6 +173,8 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
         {editable && !!agents.size && <Button size="sm" onClick={() => setCreate(true)}>{t("Create department")}</Button>}
       </div>}
       action={key => chat(agents.get(key)!)}
+      requestLink={(item, title) => <Link to={route} className={`${focus} block hover:underline`}
+        search={{ workspace: id, item }}>{title}</Link>}
       open={(key, title) => tasks.has(key) ? <Link to={route} className={`${focus} min-w-0 hover:text-violet-deep`}
         search={{ workspace: id, item: tasks.get(key) }}>{title}</Link> : title}
       task={(key, title) => {

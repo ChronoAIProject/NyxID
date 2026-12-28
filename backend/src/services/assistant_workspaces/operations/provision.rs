@@ -5,7 +5,7 @@ use crate::{
     models::workspace_proposal::Step,
     services::assistant_workspaces::setup::{
         apply::{Ticket, Work, remote, result},
-        inventory::personal_key,
+        inventory::{connected_name, personal_key},
     },
 };
 use guild_client::contract::runtime::{
@@ -354,7 +354,12 @@ async fn connected(
         .iter()
         .find(|v| v["runtime_id"] == runtime.as_str() && v["external_id"] == external.to_string());
     let name = match (key_id, &spec.name) {
-        (Some(id), None) => personal_key(&w.state.db, &w.head.user_id, id).await?.name,
+        (Some(id), None) => {
+            let key = personal_key(&w.state.db, &w.head.user_id, id).await?;
+            let pinned = &w.payload["resolved"]["revisions"][i]["key_name"];
+            require(pinned.is_null() || *pinned == key.name)?;
+            connected_name(&spec.reference, &key.name, pinned.is_string()).to_owned()
+        }
         (None, Some(name)) if s.kind == "register" => name.clone(),
         _ => return Err(Error::Changed),
     };
@@ -447,9 +452,9 @@ fn department_input(w: &Work<'_>, s: &Step) -> Result<CreateDepartment> {
         ),
         routing: Some(Routing::Leader),
         description: Some(d.description.clone()),
+        instructions: Some(d.instructions.clone()),
     };
     let mut input = fields.create()?;
-    input.instructions = d.instructions.clone();
     input.extensions = id(&json!({(MARKER):s.key}))?;
     Ok(input)
 }
