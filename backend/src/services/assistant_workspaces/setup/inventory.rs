@@ -286,7 +286,7 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
         db,
         &state.node_ws_manager,
         owner,
-        mcp_service::ServiceScope::Unrestricted,
+        mcp_service::ServiceScope::WorkspaceSetup,
         &[],
     ))
     .await?

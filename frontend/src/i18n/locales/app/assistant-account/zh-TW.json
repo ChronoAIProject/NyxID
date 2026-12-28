@@ -413,7 +413,7 @@
   "This records your decision for draft {{version}} only. It will not create anything or start work.": "這只會記錄你對草稿 {{version}} 的決定。不會建立任何內容或開始工作。",
   "This request is unavailable. Ask NyxBot again.": "此請求無法使用。請重新詢問 NyxBot。",
   "This run has ended. You can post your message as a comment.": "這次執行已結束。你可以將訊息改為留言。",
-  "This service is unavailable. Choose another service.": "此服務無法使用，請選擇其他服務。",
+  "This service is not connected. Connect it or remove it from the plan.": "此服務尚未連線。請連接此服務或將其從計畫中移除。",
   "This step conflicts with an existing setting.": "此步驟與現有設定衝突。",
   "This verification code expired. Generate a new code and send it privately to the bot, then confirm here.": "此驗證碼已過期。請產生新代碼並私下傳送給機器人，然後在此確認。",
   "This view isn’t available on this server yet.": "此伺服器暫不支援此檢視。",

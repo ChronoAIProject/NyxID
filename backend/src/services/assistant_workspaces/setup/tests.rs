@@ -1,3 +1,5 @@
+mod connections;
+
 use super::*;
 use crate::{
     models::{assistant_agent, workspace_proposal::COLLECTION_NAME},
@@ -1312,22 +1314,19 @@ async fn workspace_setup_human_edit_returns_the_tool_issue_at_the_selected_field
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(response.headers()["cache-control"], "no-store");
     let bytes = to_bytes(response.into_body(), 256).await.unwrap();
-    let expected =
-        json!({"error":"invalid","path":"agents[1].services[0]","reason":"unknown_service"});
-    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
-    assert_eq!(
-        tool(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
-            .await
-            .unwrap(),
-        (
-            schema::diagnostic(
-                "draft_workspace",
-                "agents[1].services[0]",
-                "unknown_service"
-            ),
-            true
-        )
-    );
+    let http: Value = serde_json::from_slice(&bytes).unwrap();
+    let (chat, error) = tool(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
+        .await
+        .unwrap();
+    assert!(error);
+    for reply in [&http, &chat] {
+        assert_eq!(reply["error"], "invalid");
+        assert_eq!(reply["path"], "agents[1].services[0]");
+        assert_eq!(reply["reason"], "unknown_service");
+        assert!(reply["fix"].as_str().unwrap().contains("not connected"));
+        assert!(!reply.to_string().contains("private-name"));
+    }
+    assert_eq!(http["fix"], chat["fix"]);
 }
 
 #[tokio::test]

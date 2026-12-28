@@ -1080,6 +1080,8 @@ the work. A grouped notice keeps the agent and workspace names and tells
 administrators without access who can confirm.
 
 A change in chat or in the editor creates a version and clears confirmations.
+If a proposed service is missing from the setup inventory, explain that
+it is not connected and let the person remove the selection.
 When the server refuses a selected operation, show the error beside that
 operation on the affected agent. Removing the last selected operation
 removes the proposed service addition.

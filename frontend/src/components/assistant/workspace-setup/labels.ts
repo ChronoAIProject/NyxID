@@ -50,7 +50,7 @@ export function failure(error: Error) {
       case "unknown_field": case "unexpected_field": return t("Remove the unsupported field.");
       case "person_only": return t("Only you can choose this mode.");
       case "too_large": return t("Shorten the plan or remove some agents.");
-      case "unknown_service": return t("This service is unavailable. Choose another service.");
+      case "unknown_service": return t("This service is not connected. Connect it or remove it from the plan.");
       case "unknown_machine": return t("Choose a machine you can still use.");
       case "unknown_skill": return t("Choose an available skill.");
       case "unknown_model": return t("Choose an available model.");

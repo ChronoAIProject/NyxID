@@ -10595,7 +10595,7 @@ Responses are private and uncached.
 
 | Method and suffix | Request and result |
 |---|---|
-| GET `/inventory` | The same agents, services with operations, skills, machines, models and organizations as the inspect tool. |
+| GET `/inventory` | The same agents, currently usable services with operations, skills, machines, models and organizations as the inspect tool. A catalog listing alone does not establish a connection. |
 | GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. Optional `answers` contains up to eight private drafts with `code`, `text`, `confirmed`, `expires_at` and optional local `question_path` to use after expiry. POST the [workspace answer](chat/14-guild.md#answers-from-a-private-chat) to the workspaces route with `action.kind=confirm_answer`, `action.conversation` and `action.code`. The outcome is `sent`, `settled`, `changed` or `refused`. Optional `action_button` names a ten-minute archive, restore or repeat review. Optional `role_button` and `settings_button` name ten-minute role and start limit reviews. Optional `leave_button` names a ten-minute [departure review](chat/14-guild.md#leaving-and-switching-agents) in Full access. An approval card uses its acknowledgement ID instead. Optional `sharing` is this chat’s current private sharing draft (id, agent_id, agent_name, nullable workspace_id and description, optional show_skills, show_model and access, generation, expires_at). It grants nothing. |
 | GET `/{id}` | Current card. Optional `?version=…` selects an immutable earlier version. |
 | POST `/{id}/edit` | Supply version, digest, complete plan and optional daily_starts (1–100000, initially 200). Returns the revised card. |
@@ -10634,6 +10634,9 @@ or `cma`. Optional additions are services (id and optional endpoint_ids),
 skill_ids, machine_ids, model and mode. Omitted endpoint_ids grants all
 operations. For a restricted addition use up to 256 distinct operation IDs
 from that service in the inventory, including mounted OpenAPI IDs.
+For a missing or inaccessible service, the draft tools and HTTP edit return
+`unknown_service` at `agents[i].services[j]` with a `fix` explaining that
+the service is not connected. The response does not disclose other accounts.
 An unsupported selection fails as a whole. The 400 response and draft
 tools identify the item with a path such as
 `agents[1].services[0].endpoint_ids[2]`, a reason and a `fix`.

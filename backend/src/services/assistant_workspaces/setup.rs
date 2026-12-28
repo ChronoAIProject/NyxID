@@ -680,6 +680,9 @@ fn revision(
 pub(crate) fn plan_issue(name: &str, path: &str, reason: &str) -> Value {
     let mut reply = schema::diagnostic(name, path, reason);
     let fix = match reason {
+        "unknown_service" => {
+            "This service is not connected. Connect it and refresh inspect_workspace_setup, or remove it from the plan."
+        }
         "unknown_operation" => {
             "Refresh the inventory with inspect_workspace_setup and choose a current operation ID from this service."
         }

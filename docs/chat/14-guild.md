@@ -762,6 +762,16 @@ ordinary confirmations, subject to mandatory checks. Auto and Ask every time
 keep their ordinary chat meanings. Auto adds no extra confirmation for
 incoming work. Show only enforced limits.
 
+Setup lists services the owner's specialist can use now. Start with the
+[grant catalog](../AGENT_ISOLATION.md#nyxbot-access-authority) and check live
+connection, routing and platform eligibility. A catalog entry that delegates
+authentication needs the owner's connection to each required provider.
+An optional provider does not block access. Keep authorized platform services
+and genuine no-auth routes. A disabled connection cannot be replaced by its
+catalog entry. An old deletion marker without an endpoint is not a connection.
+Inspection never provisions accounts or refreshes credentials. Use the same
+check for the page, chat, plan validation, review and creation.
+
 For a restricted service addition the plan and card retain the inventory
 IDs, including IDs from the connection's own OpenAPI document. Resolve
 them using the [operation scope compiler](../AGENT_OPERATION_SCOPES.md#compiled-contract).

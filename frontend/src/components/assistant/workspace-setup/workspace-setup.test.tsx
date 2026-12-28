@@ -585,7 +585,7 @@ it("shows a safe service error on the affected agent, keeps edits and sends the 
   await u.type(daily,"12");
   detail = {path:"agents[2].services[0]",reason:"unknown_service"};
   await u.click(click("Save new draft"));
-  const error = await screen.findByText("This service is unavailable. Choose another service.");
+  const error = await screen.findByText("This service is not connected. Connect it or remove it from the plan.");
   expect(error.closest("details")).toHaveAttribute("open");
   expect(screen.getByLabelText("Agent handle")).toHaveValue("Writer");
   expect(daily).toHaveValue(12);

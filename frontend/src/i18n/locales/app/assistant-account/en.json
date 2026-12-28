@@ -413,7 +413,7 @@
   "This records your decision for draft {{version}} only. It will not create anything or start work.": "This records your decision for draft {{version}} only. It will not create anything or start work.",
   "This request is unavailable. Ask NyxBot again.": "This request is unavailable. Ask NyxBot again.",
   "This run has ended. You can post your message as a comment.": "This run has ended. You can post your message as a comment.",
-  "This service is unavailable. Choose another service.": "This service is unavailable. Choose another service.",
+  "This service is not connected. Connect it or remove it from the plan.": "This service is not connected. Connect it or remove it from the plan.",
   "This step conflicts with an existing setting.": "This step conflicts with an existing setting.",
   "This verification code expired. Generate a new code and send it privately to the bot, then confirm here.": "This verification code expired. Generate a new code and send it privately to the bot, then confirm here.",
   "This view isn’t available on this server yet.": "This view isn’t available on this server yet.",
