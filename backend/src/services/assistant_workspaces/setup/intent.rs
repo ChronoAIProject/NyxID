@@ -42,7 +42,7 @@ impl Kind {
             Self::Action => "Review a workspace change",
             Self::Archive => "Archive a workspace",
             Self::Role => "Change a workspace role",
-            Self::Settings => "Change the workspace start limit",
+            Self::Settings => "Change workspace limits",
             Self::Leave => "Review leaving a workspace",
             Self::Computer => "Connect your computer",
             Self::AddComputer => "Add an agent from your computer",
@@ -241,7 +241,7 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
         }
         if action == Kind::Settings {
             response["instructions"] = json!(
-                "Explain the old and proposed start limit. The owner or administrator clicks once to apply it. End the turn. Do not claim the change has happened."
+                "Explain the old and proposed limits. The owner or administrator clicks once to apply it. End the turn. Do not claim the change has happened."
             );
             return Ok(response);
         }

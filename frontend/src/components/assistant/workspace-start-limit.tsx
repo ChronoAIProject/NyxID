@@ -4,6 +4,8 @@ import { z } from "zod";
 import { Button } from "@/components/ui/button";
 import { useWorkspaceRead, useWorkspaceChange, type Session } from "@/hooks/use-assistant-workspaces";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { ApiError } from "@/lib/api-error";
+import { creditsFromMicros, refusedMaximum } from "@/lib/assistant/workspace-spend";
 import { unlimitedStarts } from "@/hooks/use-workspace-starts";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { workspaceId } from "@/schemas/assistant_workspaces";
@@ -11,10 +13,16 @@ import { useAuthStore } from "@/stores/auth-store";
 import { useCardTranslation } from "./card-language";
 import { DecisionCardInteractionBlocked } from "./decision-card-presentation";
 
-const preview = z.object({
+const amount = z.string().regex(/^[0-9]{1,10}(?:[.][0-9]{1,6})?$/);
+const settings = z.object({ starts: z.number().int().nonnegative(), spend: z.object({ goal: amount, period: amount }) });
+const base = z.object({
   workspace: workspaceId, name: z.string(), conversation: z.string(), button: z.boolean(),
-  previous: z.number().int().nonnegative(), starts: z.number().int().positive(), seconds: z.number().int().positive(),
+  seconds: z.number().int().positive(),
 });
+const preview = z.union([
+  base.extend({ before: settings, after: settings }),
+  base.extend({ previous: z.number().int().nonnegative(), starts: z.number().int().positive() }),
+]);
 type Props = { onResult?: (text: string) => void; proposal: string; conversation?: string; disabled?: boolean; deny?: () => Promise<unknown> };
 
 function Review({ session, proposal, conversation, deny, disabled, onResult }: Props & { session: Session }) {
@@ -23,22 +31,39 @@ function Review({ session, proposal, conversation, deny, disabled, onResult }: P
   const [declining, decline] = useState(false);
   const [failed, fail] = useState(false);
   const query = useWorkspaceRead({ ...session, view: "start_limit", filters: { proposal } }, preview, { staleTime: Infinity });
-  const submit = useWorkspaceChange(session, { onConfirmed: () => onResult?.(t("Start limit changed.")) });
+  const spending = query.data && "before" in query.data ? query.data : undefined;
+  const success = spending ? t("Workspace limits changed.") : t("Start limit changed.");
+  const submit = useWorkspaceChange(session, { onConfirmed: () => onResult?.(success) });
   const busy = useContext(DecisionCardInteractionBlocked) || disabled || declining || submit.isPending || query.isFetching;
   const row = query.data;
-  if (submit.isSuccess) return <p role="status">{t("Start limit changed.")}</p>;
+  if (submit.isSuccess) return <p role="status">{success}</p>;
   if (query.isPending) return <p role="status">{t("Loading…")}</p>;
   const cancel = deny && <Button variant="secondary" disabled={busy} onClick={async () => {
     decline(true);
     try { await deny(); } catch { fail(true); } finally { decline(false); }
   }}>{t("Deny")}</Button>;
   if (query.isError || !row || row.button !== !deny || (row.button && row.conversation !== conversation) || submit.isError) {
-    return <><p role="alert">{t("Check the current start limit in Workspace settings before trying again.")}</p>{cancel}</>;
+    const error = submit.error instanceof ApiError ? submit.error.errorResponse : undefined;
+    const maximum = error && refusedMaximum(error);
+    return <><p role="alert">{error?.error === "limit_spend_ceiling"
+      ? <>{t("The spending limit for this period is too high. Choose a lower amount.")}{" "}
+        {maximum != null && t("Maximum for this period is {{amount}} credits.", { amount: creditsFromMicros(maximum) })}</>
+      : t("Check the current limits in Workspace settings before trying again.")}</p>{cancel}</>;
   }
+  const starts = "before" in row ? [row.before.starts, row.after.starts] : [row.previous, row.starts];
   return <section className="space-y-2">
     <p className="type-body-strong"><bdi>{row.name}</bdi></p>
-    <p>{row.seconds === 86400 ? t("Starts in 24 hours") : t("Starts in {{seconds}} seconds", { seconds: row.seconds })} · {[row.previous, row.starts].map(n => n < unlimitedStarts ? n : t("No limit")).join(" → ")}</p>
-    <p>{t("Each run and each question to an agent counts as one start. Raising this limit can increase costs.")}</p>
+    {starts[0] !== starts[1] && <>
+      <p>{row.seconds === 86400 ? t("Starts in 24 hours") : t("Starts in {{seconds}} seconds", { seconds: row.seconds })} · {starts.map(n => n < unlimitedStarts ? n : t("No limit")).join(" → ")}</p>
+      <p>{t("Each run and each question to an agent counts as one start. Raising this limit can increase costs.")}</p>
+    </>}
+    {spending && <>
+      {spending.before.spend.goal !== spending.after.spend.goal &&
+        <p>{t("Credits per goal")} · {spending.before.spend.goal} → {spending.after.spend.goal}</p>}
+      {spending.before.spend.period !== spending.after.spend.period &&
+        <p>{row.seconds === 86400 ? t("Credits in 24 hours") : t("Credits in {{seconds}} seconds", { seconds: row.seconds })} · {spending.before.spend.period} → {spending.after.spend.period}</p>}
+      <p>{t("These limits pause new starts. Costs reported later can take the total higher.")}</p>
+    </>}
     {failed && <p role="alert">{t("Try again")}</p>}
     <div className="flex flex-wrap gap-2">
       {cancel}
@@ -49,7 +74,7 @@ function Review({ session, proposal, conversation, deny, disabled, onResult }: P
             void client.invalidateQueries({ queryKey: nyxBotQueryKeys.threads(session.user) });
           }
         },
-      })}>{t("Change start limit")}</Button>
+      })}>{spending ? t("Change workspace limits") : t("Change start limit")}</Button>
     </div>
   </section>;
 }

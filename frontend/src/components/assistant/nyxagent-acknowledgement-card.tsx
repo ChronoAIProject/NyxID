@@ -160,7 +160,7 @@ export function NyxAgentAcknowledgementCard({
   const routed = acknowledgement.decider === "orchestrator";
   if (acknowledgement.status !== "pending" || confirmationsBypassed || expired) {
     const row = expired && !confirmationsBypassed ? { ...acknowledgement, status: "expired" as const } : acknowledgement;
-    const receiptSummary = row.tool_name === "nyxid__workspace_settings" ? translateUi("Change start limit")
+    const receiptSummary = row.tool_name === "nyxid__workspace_settings" ? translateUi("Change workspace limits")
       : row.tool_name === "nyxid__workspace_action" ? translateUi("Workspace action")
       : row.tool_name === "nyxid__workspace_role" ? translateUi("Change role")
       : row.tool_name === "nyxid__workspace_leave" ? translateUi("Leave workspace")

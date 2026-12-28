@@ -2,6 +2,7 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 
 export function workspaceLimit(code: string) {
   switch (code) {
+    case "limit_spend_ceiling": return t("The spending limit for this period is too high. Choose a lower amount.");
     case "limit_depth": return t("The plan reached its depth limit.");
     case "limit_children": return t("This work item has too many direct parts.");
     case "limit_descendants": return t("The plan reached its limit on work items.");

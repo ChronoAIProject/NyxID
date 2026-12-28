@@ -101,6 +101,24 @@ authorize a charge. Each personal agent's owner pays for it and the
 workspace owner pays for workspace agents. Show eligible free credits,
 wallet availability and a way to open Billing only within existing access.
 
+In a credit workspace a signed-in owner or administrator can set **Credits
+per goal** and **Credits in 24 hours**. The latter follows the workspace's
+existing rolling period, which can differ from a day. Keep the unit,
+period, and every omitted ceiling unchanged. Dollar and other units retain
+their own amounts and offer only start-count editing. A decimal credit
+string has one to ten whole digits and up to six fractional digits, with
+a maximum of `9007199254.740991`. Zero is a real ceiling. Guild resets
+nulls to defaults, so NyxID accepts neither null nor “No limit” for spend.
+
+Guild checks the workspace period against its own rolling daily cap
+(`GUILD_MAX_SPEND_PER_DAY`). Take the daily spend meter in millionths,
+multiply by the greater of 86,400 and the window in seconds, then divide by
+86,400 and round down, subject to the contract maximum. A longer period
+still has the separate daily cap. This check does not cap the per-goal
+setting. Before creation there is no workspace meter. On a refusal, show
+the maximum when the service provides a recognized amount. Never forward
+its error text or silently reduce a reviewed amount.
+
 The directory carries `partial: true` when any page may omit workspaces.
 Show the available entries with a warning. An omitted destination proves
 neither loss of membership nor a unique match by name. Apply the same rule
@@ -873,17 +891,25 @@ default spending limits for the new workspace. Older cards use the same
 defaults on the page.
 Both draft tools accept optional daily_starts, a number up to 100,000 or
 `unlimited`. Omission preserves an existing draft's choice. The page uses the
-same default on creation. Owners and admins can change the start count in
-workspace settings at the current revision. This leaves the shared spending window and every other ceiling alone.
+same default on creation. Owners and admins can change the start count and
+credit limits in workspace settings at the current revision. Preserve the
+rolling window and all other limits.
 
-In private chat `nyxid__workspace_settings` reads as the owner and prepares
-a sealed ten-minute review of an entered workspace. The signed-in owner
-or administrator clicks once to change the limit. In Ask every time this
-is the approval itself. Auto and Full access show a button. Recheck the
-account, deployment, membership, role, active workspace, revision, period
-and old count before consuming the exact proposal. Send only the reviewed
-new count with the revision and request key. Read back an uncertain result
-and never claim success without confirmation.
+In private chat `nyxid__workspace_settings` reads the current limits for
+an entered workspace. Changes use a sealed ten-minute review. The signed-in
+owner or administrator clicks once to change any combination of limits.
+In Ask every time this is the approval itself. Auto and Full access show a
+button. The delegated reader can only read, including for decreases.
+Recheck the account, deployment, membership, role, active workspace,
+revision, period, old count and reviewed amounts before consuming the
+proposal. Send only the reviewed changes with the revision and request
+key. Read back an uncertain result and verify every reviewed limit.
+
+Require `assistant:workspace-spending-v1` across serving replicas before
+preparing a change to spending in chat. A spending review has separate
+before and after settings without the top-level count fields required by
+older readers. Older reviews of starts retain their original format.
+Neither plan storage nor workspace settings need migration.
 
 The server sets the limit when creating the workspace,
 verifies it before the goal, and never adopts an existing workspace. The
@@ -1932,8 +1958,8 @@ turn. Lowering the setting lets active runs finish. Allow 2,000 new starts
 per person in the preceding hour and 20,000 in the preceding 24 hours. For
 an organization allow 8,000 and 80,000 respectively. Of those, at most
 1,000 may be for the same workspace root in 24 hours. These numbers only
-stop a fault that starts work without end. The limit that people see and
-set is the start limit of the workspace. No limit is stored as 4294967295,
+stop a fault that starts work without end. People can set the workspace
+start count independently of spending. No limit for starts is 4294967295,
 the highest number that Guild takes, and needs a deployment that allows it.
 A start leaves a window exactly one or 24 hours after admission. Receipt retention does not extend
 these windows. An exhausted root leaves other roots eligible under the

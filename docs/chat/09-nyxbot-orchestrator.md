@@ -243,6 +243,13 @@ See [operation discovery pagination](../AGENT_OPERATION_SCOPES.md#native-discove
 A live owner turn in a private NyxBot conversation can use
 `nyxid__inspect_workspace_setup`, `nyxid__draft_workspace` and
 `nyxid__revise_workspace` for [workspace proposals](14-guild.md#workspace-setup-in-chat).
+With `workspace_id` alone, `nyxid__workspace_settings` reads
+the start count, rolling period, unit and spending limits, including the
+deployment ceiling when available. Supply only requested changes to
+`starts`, `goal_credits` or `period_credits`. The last two take decimal strings
+in a credit workspace. Only the signed-in owner or administrator can apply
+a change, including an increase in Full access. Preparing a review never
+changes the workspace.
 With personal sharing available, `nyxid__draft_workspace_share` prepares
 the [sharing dialog](14-guild.md#personal-sharing-and-consent) for an owned
 agent. Supply its ID and at least one of a public description (blank to

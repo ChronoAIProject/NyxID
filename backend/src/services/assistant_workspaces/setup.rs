@@ -63,6 +63,7 @@ pub(super) async fn computers_enabled(state: &AppState) -> bool {
             .is_ok()
 }
 
+pub(crate) const SPEND_READY: &str = "assistant:workspace-spending-v1";
 pub(crate) const CREATE_READY: &str = "assistant:workspace-create-v1";
 pub(crate) const READINESS: &str = "assistant:workspace-setup-v1";
 pub(crate) fn runner_client(state: &AppState) -> Result<&str> {
@@ -757,6 +758,12 @@ pub(crate) async fn tool(
         Ok(value) => Ok((value, false)),
         Err(Error::Plan { path, reason }) => Ok((plan_issue(name, &path, reason), true)),
         Err(Error::Invalid) => Ok((invalid_shape(name, args), true)),
+        Err(Error::SpendCeiling(maximum)) => Ok((
+            json!({"error":"limit_spend_ceiling",
+            "maximum_period_credits":maximum.map(super::spending::credits),
+            "message":"Choose a lower spending limit for this period."}),
+            true,
+        )),
         Err(Error::Reason(_, code) | Error::RetryAfter(_, code, _))
             if let Some(message) = crate::services::guild::refusals::message(code) =>
         {

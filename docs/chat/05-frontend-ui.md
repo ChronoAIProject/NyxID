@@ -954,15 +954,16 @@ both let the last owner choose **Hand over and leave**. Show a single
 successor by name and leave multiple choices unselected. If only the
 promotion succeeds, say so and require a fresh review before another try.
 
-Workspace settings let an administrator or owner edit starts for the
-existing rolling window. Use the deployment's daily start limit from the
-period meters, scaled for windows longer than one day. The default before
-creation or without a meter is 5,000 per day. Show the allowed range
-beside the input before submission, including in manual creation and
-the chat setup editor. Show the cost implication and the old and new
-values on the single signed-in chat action. For work held by a limit,
-show the full meters and their reset times in Activity and work details.
-Offer settings only to people who can change the workspace start limit.
+Workspace settings let an administrator or owner edit starts and, in a
+credit workspace, [spending limits](14-guild.md#assistant-workspaces).
+Label the actual rolling window. Show the highest allowed value from the
+deployment meter when available. Only starts offer **No limit**, where
+supported. Manual creation and the setup editor use the existing starts
+range. Show the cost implication and every old and new value on the
+signed-in chat action. Keep a spending review distinct from a start-only
+review so an older page cannot confirm a change it did not display.
+For work held by a limit, show the full meters and their reset times in
+Activity and work details. Offer settings only to workspace managers.
 When adding agents to an existing runner file, copy only the `[[agents]]`
 sections and restart the runner. For an existing agent, explain how
 to edit `name`, `description` and `offered_by` while keeping its ID.

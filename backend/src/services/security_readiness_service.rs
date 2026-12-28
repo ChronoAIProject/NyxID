@@ -182,6 +182,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_workspaces::setup::READINESS,
     super::assistant_workspaces::setup::COMPUTER_READY,
     super::assistant_workspaces::setup::plans::READY,
+    super::assistant_workspaces::setup::SPEND_READY,
     super::assistant_workspaces::setup::CREATE_READY,
     super::assistant_workspaces::setup::cma::READY,
     super::assistant_workspaces::setup::cma::planning::READY,

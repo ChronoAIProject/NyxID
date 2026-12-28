@@ -896,6 +896,55 @@ async fn workspace_creation_and_settings_use_the_person_and_revision() {
 }
 
 #[tokio::test]
+async fn spending_changes_preserve_other_limits_and_only_apply_to_credit_workspaces() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for (unit, role, revision, want) in [
+        ("USD", "owner", 7, Err(operations::Error::Invalid)),
+        ("credit", "member", 7, Err(operations::Error::Refused)),
+        ("credit", "admin", 8, Err(operations::Error::Changed)),
+        ("credit", "owner", 7, Ok(json!({"ok":true}))),
+    ] {
+        server.reset().await;
+        let url = format!("/v1/workspaces/{WS}");
+        let me = json!({"subject":auth.user_id,"person_present":true,"memberships":[{
+            "member_id":"mem_00000000000000000000000000","workspace_id":WS,"role":role}]});
+        let place = json!({"id":WS,"name":"Studio","state":"active",
+            "owner":{"type":"person","id":auth.user_id},"spend_unit":unit,
+            "limits":{"period_seconds":3600},"revision":revision});
+        for (route, response) in [("/v1/me", me), (url.as_str(), place)] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("PATCH"))
+            .and(path(url))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        let change = request_change(
+            json!({"kind":"settings","name":"Studio","revision":7,"goal_credits":"12.010001"}),
+            Uuid::new_v4(),
+        );
+        let result = operations::change(&state, person, change).await;
+        assert_eq!(result, want);
+        let calls = server.received_requests().await.unwrap();
+        let write = calls.iter().find(|r| r.method == "PATCH");
+        assert_eq!(write.is_some(), want.is_ok());
+        if let Some(write) = write {
+            assert_eq!(write.headers["if-match"], r#""7""#);
+            assert_eq!(
+                write.body_json::<Value>().unwrap(),
+                json!({"name":"Studio","limits":{"max_spend_micros_per_root":12010001}})
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn successful_echo_and_error_detail_never_reach_the_page_logs_or_audit() {
     use futures::TryStreamExt;
     #[derive(Clone, Default)]

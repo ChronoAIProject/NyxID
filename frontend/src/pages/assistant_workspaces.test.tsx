@@ -1401,6 +1401,76 @@ it("keeps an unfamiliar work status open without enabling start or reassignment"
   expect(screen.queryByRole("button", { name: /Start work|Assign work/ })).toBeNull();
 });
 
+it("updates both limits exactly and explains a service refusal", async () => {
+  role = "owner";
+  mapResponses(view => view === "workspace" ? { ...place, spend_unit: "credit",
+    limits: { period_seconds: 86400, max_runs_per_period: 30 } } : undefined);
+  const user = userEvent.setup();
+  const previous = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.init.method !== "POST") return previous(args);
+    actions.push(JSON.parse(String(args.init.body)).action);
+    return Response.json({ error: "limit_spend_ceiling", maximum_micros: "123456789" }, { status: 400 });
+  };
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const goal = dialog.getByLabelText("Credits per goal");
+  const period = dialog.getByLabelText("Credits in 24 hours");
+  const save = dialog.getByRole("button", { name: "Save" });
+  expect(goal).toHaveValue("20");
+  expect(period).toHaveValue("100");
+  await user.clear(goal);
+  await user.type(goal, "0");
+  await user.clear(period);
+  await user.type(period, "125.0000001");
+  expect(period).toBeInvalid();
+  expect(save).toBeDisabled();
+  await user.clear(period);
+  await user.type(period, "125.000001");
+  await user.click(save);
+  expect(await dialog.findByText(/Maximum for this period is 123.456789/)).toBeVisible();
+  expect(actions).toEqual([{ kind: "settings", revision: 5, name: place.name, goal_credits: "0", period_credits: "125.000001" }]);
+  expect(save).toBeDisabled();
+  await user.clear(period);
+  await user.type(period, "123.456789");
+  expect(save).toBeEnabled();
+});
+
+it("scales a long window with integer micros and sends only the changed credit amount", async () => {
+  role = "admin";
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, spend_unit: "credit",
+      limits: { period_seconds: 129600, goal: "10000001", period: "8200000", max_runs_per_period: 300000 } };
+    if (view === "period_use") return { used_up: false, limits: [
+      { metric: "spend", daily: true, seconds: 86400, limit: "17000001", used_up: false },
+    ] };
+  });
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  expect(await screen.findByText(/Maximum for this period is 25.500001/)).toBeVisible();
+  expect(screen.getByLabelText("Credits per goal")).toHaveValue("10.000001");
+  const period = screen.getByLabelText("Credits in 129600 seconds");
+  expect(period).toHaveValue("8.2");
+  await user.clear(period);
+  await user.type(period, "25.500002");
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  await user.clear(period);
+  await user.type(period, "25.500001");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "settings", revision: 5, name: place.name, period_credits: "25.500001" }]));
+});
+
+it("keeps dollar amounts out of the credit editor", async () => {
+  role = "owner";
+  mapResponses(view => view === "workspace" ? { ...place, spend_unit: "USD", limits: { period_seconds: 86400, max_runs_per_period: 30 } } : undefined);
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  expect(screen.getByLabelText("Starts in 24 hours")).toBeVisible();
+  expect(screen.queryByLabelText("Credits per goal")).toBeNull();
+});
+
 it.each([12, 400])("changes only the start limit to %s at the displayed revision", async starts => {
   role = "admin";
   const user = userEvent.setup();
