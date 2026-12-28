@@ -116,12 +116,19 @@ async fn saved_login_lost_create_response_recovers_one_record() {
     let f = Fixture::new("saved_login_lost_create").await;
     enable(&f).await;
     let id = fresh_id();
-    let payload = login("retry");
+    let mut payload = login("retry");
+    let pasted = "gezd gnbv gy3t qojq";
+    let normalized = "GEZDGNBVGY3TQOJQ";
+    payload["totp_secret"] = json!(pasted);
     let (status, committed) = create(&f, &id, &payload).await;
     assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(committed["has_totp"], true);
     let (status, recovered) = create(&f, &id, &payload).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(committed["id"], recovered["id"]);
+    // Storage normalizes the key, but the receipt still binds the original text.
+    payload["totp_secret"] = json!(normalized);
+    assert_eq!(create(&f, &id, &payload).await.0, StatusCode::CONFLICT);
     for field in [
         "username",
         "password",
@@ -142,6 +149,14 @@ async fn saved_login_lost_create_response_recovers_one_record() {
         .unwrap();
     let audit = f.audit_rows_for(&["saved_login_created"]).await;
     assert_eq!(audit.len(), 1);
+    for text in [
+        committed.to_string(),
+        recovered.to_string(),
+        serde_json::to_string(&f.rows(RECEIPTS).await).unwrap(),
+        serde_json::to_string(&audit).unwrap(),
+    ] {
+        assert!(!text.contains(pasted) && !text.contains(normalized));
+    }
     assert!(audit[0].get_i64("seq").is_ok_and(|seq| seq > 0));
     assert_eq!(
         audit[0]
@@ -151,6 +166,42 @@ async fn saved_login_lost_create_response_recovers_one_record() {
             .unwrap(),
         recovered["id"].as_str().unwrap()
     );
+}
+
+#[tokio::test]
+async fn saved_login_bad_setup_key_is_safe_to_correct_and_resubmit() {
+    let f = Fixture::new("saved_login_bad_setup").await;
+    enable(&f).await;
+    let id = fresh_id();
+    let mut payload = login("setup");
+    payload["totp_secret"] = json!("otpauth://totp/test?secret=invalid-private-value!");
+    let (status, body) = create(&f, &id, &payload).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "validation_error");
+    assert_eq!(body["error_code"], 1008);
+    assert!(
+        body["message"]
+            == "Validation error: Paste the setup key or the otpauth:// address that the site shows."
+    );
+    assert!(!body.to_string().contains("invalid-private-value"));
+    assert!(f.rows(SAVED_LOGINS).await.is_empty());
+    assert!(f.rows(RECEIPTS).await.is_empty());
+    assert_eq!(created_intent_count(&f).await, 0);
+    payload["totp_secret"] = json!("otpauth://totp/test?secret=gezd+gnbv-gy3t%20qojq");
+    let (status, row) = create(&f, &id, &payload).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let login = saved_login_service::get(&f.state.db, &f.owner, row["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    let code = saved_login_service::materialize(
+        &f.state.encryption_keys,
+        &login,
+        "one_time_code",
+        1_234_567_890,
+    )
+    .await
+    .unwrap();
+    assert!(code.as_str() == "919219");
 }
 
 #[tokio::test]
