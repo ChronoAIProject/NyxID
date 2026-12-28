@@ -232,6 +232,16 @@ pub(crate) struct Details {
     summary: String,
     pub version: String,
     pub request: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmation: Option<ConfirmationDetails>,
+}
+
+#[derive(Serialize)]
+struct ConfirmationDetails {
+    risk: String,
+    reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_mode: Option<crate::models::assistant_settings::AccessMode>,
 }
 
 async fn check(
@@ -323,6 +333,14 @@ pub(crate) async fn details(state: &AppState, auth: &AuthUser, id: &str) -> AppR
         version: review.version,
         // Keep large integer identifiers exact when the browser displays the JSON.
         request: serde_json::to_string_pretty(&review.request).map_err(|_| hidden())?,
+        confirmation: review
+            .card
+            .confirmation
+            .map(|confirmation| ConfirmationDetails {
+                risk: confirmation.risk,
+                reason: confirmation.reason,
+                access_mode: confirmation.access_mode,
+            }),
     })
 }
 

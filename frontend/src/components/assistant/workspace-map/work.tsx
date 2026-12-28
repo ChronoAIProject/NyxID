@@ -7,14 +7,16 @@ import type { Named, TreeItem, WorkTree } from "@/schemas/workspace-map";
 import { AssistantButton as Button } from "../ui/button";
 import { Canvas, card, focus } from "./canvas";
 import type { Vertex } from "./layout";
-import { finishedParts, waiting } from "./model";
+import { WorkReview } from "../workspace-reviews";
+import { finishedParts, myAsk, waiting } from "./model";
 import { Capacity, ServiceWait } from "../workspace-capacity";
 import type { Board } from "@/hooks/use-assistant-workspaces";
 import { WorkspaceMessages } from "../workspace-messages";
 import { Avatar } from "./team";
 
-export function WorkDiagram({ pages, owners, board, workspace, outline, incomplete, toolbar, actions, label, me, who, chat }: {
+export function WorkDiagram({ pages, owners, board, writable, workspace, outline, incomplete, toolbar, actions, label, me, who, chat }: {
   board: Board;
+  writable: boolean;
   pages: WorkTree[];
   workspace: string;
   outline: boolean;
@@ -37,13 +39,15 @@ export function WorkDiagram({ pages, owners, board, workspace, outline, incomple
   const nodes: Vertex[] = [];
   const added = new Set<string>();
   const parents = new Set(rows.map(i => i.parent_id));
+  const reviewAsk = (i: TreeItem) => myAsk(i.asks.slice(-20), me);
+  const canReview = (i: TreeItem) => writable && !!(i.approval_review || reviewAsk(i));
   const visible = (id: string) => !hidden.has(id) || !finished.has(id);
   let missing = incomplete || items.size !== rows.length || pages.some(p => p.partial || p.left_out || p.root_id !== root);
   if (root && !items.has(root)) missing = true;
   for (const i of items.values()) {
     if (!visible(i.id)) continue;
     if (i.id !== root && !i.parent_id) missing = true;
-    nodes.push({ id: i.id, parent: i.parent_id, width: i.id === root ? 306 : 292, height: (i.local_wait ? 226 : 146) + (i.service_wait ? 46 : 0) + (owners?.has(i.holder?.id ?? "") || owners?.has(i.assignee?.id ?? "") ? 22 : 0),
+    nodes.push({ id: i.id, parent: i.parent_id, width: i.id === root ? 306 : 292, height: (i.local_wait ? 226 : 146) + (canReview(i) ? 38 : 0) + (i.service_wait ? 46 : 0) + (owners?.has(i.holder?.id ?? "") || owners?.has(i.assignee?.id ?? "") ? 22 : 0),
       waits: i.blocked_by.filter(visible) });
     for (const id of i.blocked_by) {
       if (items.has(id) || added.has(id) || !outside.has(id)) continue;
@@ -89,6 +93,8 @@ export function WorkDiagram({ pages, owners, board, workspace, outline, incomple
     const needsAnswer = asks.some(a => a.kind === "decision");
     const blocker = item.blocked_by.length && t("Waits for {{name}}", { name: blockedBy(item) });
     const markers = [
+      item.approval_owner && t("Waiting for {{name}}", { name: item.approval_owner }),
+      item.approval_review && t("Waiting for you"),
       ask, needsAnswer && label("decision"), review && label("review"),
       asks.some(a => a.kind === "routing") && label("routing"),
       asks.some(a => a.kind === "question") && label("asks"), blocker, !!handoffs && t("Handoffs · {{number}}", { number: handoffs }), coordinator,
@@ -121,7 +127,9 @@ export function WorkDiagram({ pages, owners, board, workspace, outline, incomple
         {omitted > 0 && <span className="shrink-0">{omitted === 1 ? t("1 more question") : t("{{number}} more questions", { number: omitted })}</span>}
       </div>}
       <ServiceWait job={item.service_wait} />
-      <Capacity wait={item.local_wait} />
+      {!item.approval_review && <Capacity wait={item.local_wait} />}
+      {canReview(item) && <WorkReview key={item.approval_review?.card} board={board} item={id}
+        approval={item.approval_review} ask={reviewAsk(item)} />}
       {outline && item.parent_id && <p className="type-secondary text-text-tertiary">
         {t("Part of {{key}}", { key: items.get(item.parent_id)?.key ?? t("Details unavailable") })}</p>}
     </article>;

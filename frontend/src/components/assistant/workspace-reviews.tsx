@@ -1,10 +1,17 @@
 import { organizationAgentLabel } from "@/lib/assistant/workspace-labels";
 import { useEffect, useState } from "react";
-import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
+import { Link } from "@tanstack/react-router";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { AssistantButton } from "./ui/button";
+import { actionRiskLabel, confirmationReason } from "@/lib/assistant/nyxbot-labels";
+import { nyxAgentActionConfirmationSchema } from "@/schemas/assistant-nyxagent";
+import type { Item } from "@/schemas/assistant_workspaces";
 import { useFeature } from "@/hooks/use-feature-flag";
-import { guard, type Session } from "@/hooks/use-assistant-workspaces";
+import { accountKey, guard, type Board, type Session } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { assistantHttp, assistantJson } from "@/lib/assistant/assistant-http";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
@@ -18,6 +25,7 @@ const listing = summary.extend({ workspace_name: z.string().optional(), item_tit
 const page = z.object({ items: z.array(listing), partial: z.boolean().optional(), next: z.string().nullish() });
 const operation = z.object({ name: z.string().min(1), arguments: z.record(z.string(), z.unknown()) });
 const details = summary.extend({
+  confirmation: nyxAgentActionConfirmationSchema.optional(),
   summary: z.string(), version: z.string().min(1),
   request: z.string().refine(text => {
     try { return operation.safeParse(JSON.parse(text)).success; } catch { return false; }
@@ -69,7 +77,9 @@ function Waiting({ session }: { session: Session }) {
   </section>;
 }
 
-function Request({ item, session, done }: { item: z.infer<typeof summary>; session: Session; done: (message: string) => void }) {
+type Target = Pick<z.infer<typeof summary>, "id" | "item" | "workspace_id" | "agent_id" | "organization_id">;
+
+function Request({ item, session, done }: { item: Target; session: Session; done: (message: string) => void }) {
   const path = base + "/" + encodeURIComponent(item.id);
   const detail = useQuery({
     queryKey: ["workspace-review", session, item.id], gcTime: 0, retry: false,
@@ -89,7 +99,10 @@ function Request({ item, session, done }: { item: z.infer<typeof summary>; sessi
     data.agent_id !== item.agent_id || data.organization_id !== item.organization_id || data.item !== item.item)
     return <Button onClick={() => done(t("The request may have changed. Review the current list before trying again."))}>{t("Refresh")}</Button>;
   return <>
-    {data.belongs_to && <p><bdi>{organizationAgentLabel(data.agent, data.belongs_to)}</bdi></p>}
+    <p><bdi>{data.belongs_to ? organizationAgentLabel(data.agent, data.belongs_to) : data.agent}</bdi></p>
+    {data.confirmation && <p className="type-secondary text-muted-foreground">
+      {actionRiskLabel(data.confirmation.risk)} · {confirmationReason(data.confirmation)}
+    </p>}
     <p className="whitespace-pre-wrap">{data.summary}</p>
     <pre tabIndex={0} className="max-h-80 overflow-auto whitespace-pre-wrap rounded-lg bg-overlay p-3 type-secondary [overflow-wrap:anywhere]">{data.request}</pre>
     <div className="flex flex-wrap gap-2">
@@ -97,4 +110,41 @@ function Request({ item, session, done }: { item: z.infer<typeof summary>; sessi
       <Button variant="primary" disabled={decision.isPending} onClick={() => decision.mutate({ version: data.version, allow: true })}>{t("Allow")}</Button>
     </div>
   </>;
+}
+
+// Never infer a permission link from a name, assignment or wait reason.
+export function WorkReview({ board, item, approval, ask, fromBoard, focus }: {
+  board: Board; item: string; approval?: Item["approval_review"]; ask?: string; fromBoard?: boolean; focus?: () => void;
+}) {
+  const client = useQueryClient();
+  const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
+  const organization = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_ORG_AGENTS);
+  const [open, setOpen] = useState(false);
+  if (!enabled) return null;
+  const style = "relative z-10 self-start";
+  if (approval && "conversation" in approval) return <AssistantButton asChild size="sm" className={style}>
+    <Link to="/assistant" search={{ c: approval.conversation, card: approval.card }}>{t("Review")}</Link>
+  </AssistantButton>;
+  if (approval && organization) return <>
+    <AssistantButton size="sm" className={style} aria-haspopup="dialog" onClick={() => setOpen(true)}>{t("Review")}</AssistantButton>
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogContent className="max-h-[85dvh] overflow-y-auto [overflow-wrap:anywhere]" aria-describedby={undefined}>
+        <DialogHeader><DialogTitle>{t("Review full request")}</DialogTitle></DialogHeader>
+        <Request session={board} item={{ id: approval.card, workspace_id: board.workspace, item,
+          agent_id: approval.agent_id, organization_id: approval.organization_id }}
+          done={message => {
+            setOpen(false);
+            toast(message);
+            void client.invalidateQueries({ queryKey: [...accountKey(board), board.workspace] });
+          }} />
+      </DialogContent>
+    </Dialog>
+  </>;
+  if (focus) return <AssistantButton size="sm" className={style} onClick={focus}>{t("Review")}</AssistantButton>;
+  if (!ask) return null;
+  return <AssistantButton asChild size="sm" className={style}>
+    <Link to="/assistant/workspaces" search={{ workspace: board.workspace, item, ask, ...(fromBoard && { board: 1 as const }) }}>
+      {t("Review")}
+    </Link>
+  </AssistantButton>;
 }

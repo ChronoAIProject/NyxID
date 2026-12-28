@@ -26,6 +26,8 @@ pub(super) fn check_page(len: usize, next: Option<&str>, after: Option<&str>) ->
 #[derive(Deserialize)]
 struct OpenAsk {
     #[serde(default)]
+    id: Option<super::AskId>,
+    #[serde(default)]
     pass_reason: Option<PassReason>,
     work_item_id: Option<super::WorkItemId>,
     to: super::Party,
@@ -48,6 +50,9 @@ pub(super) fn waits(bytes: &[u8], after: Option<&str>) -> Result<Value> {
         .filter_map(|a| {
             let item = a.work_item_id.as_ref()?;
             let mut row = json!({"item":item, "to":a.to, "kind":a.body.kind});
+            if let Some(id) = &a.id {
+                row["id"] = json!(id);
+            }
             if let Some(reason) = a.pass_reason {
                 row["pass_reason"] = json!(reason);
             }
@@ -155,7 +160,7 @@ pub(super) async fn snapshot(
         let items:Vec<_> = page.items.iter_mut().map(|i| {
             i.asks.sort_unstable_by(|a, b| b.id.as_str().cmp(a.id.as_str()));
             let asks:Vec<_> = i.asks.iter().take(QUESTIONS).map(|a| {
-                let mut ask = json!({"kind":a.kind,"to":a.to});
+                let mut ask = json!({"id":a.id,"kind":a.kind,"to":a.to});
                 if let Some(reason) = a.pass_reason {
                     ask["pass_reason"] = json!(reason);
                 }

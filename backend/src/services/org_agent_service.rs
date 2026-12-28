@@ -240,12 +240,26 @@ pub(crate) async fn member_rights_in_session(
     agent: &AssistantAgent,
     fence: MemberFence,
 ) -> AppResult<SpecialistRights> {
+    let membership = eligible_membership(db, tx, actor, &agent.user_id, fence).await?;
+    Ok(SpecialistRights {
+        eligibility_revision: membership.eligibility_revision,
+        ..member_rights(actor, agent, membership.role)
+    })
+}
+
+pub(super) async fn eligible_membership(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    actor: &str,
+    org: &str,
+    fence: MemberFence,
+) -> AppResult<crate::models::org_membership::OrgMembership> {
     use super::org_channel_service::live_doc;
     live_doc(
         db,
         tx,
         USERS,
-        doc! {"_id":&agent.user_id,"user_type":"org","is_active":true},
+        doc! {"_id":org,"user_type":"org","is_active":true},
         fence == MemberFence::MemberAndOrg,
     )
     .await?;
@@ -258,13 +272,10 @@ pub(crate) async fn member_rights_in_session(
     )
     .await?;
     let membership = live_doc(db,tx,crate::models::org_membership::COLLECTION_NAME,
-        doc! {"member_user_id":actor,"org_user_id":&agent.user_id,"revoked_at":null,"role":{"$in":["admin","member"]}},fence != MemberFence::ReadOnly).await?;
+        doc! {"member_user_id":actor,"org_user_id":org,"revoked_at":null,"role":{"$in":["admin","member"]}},fence != MemberFence::ReadOnly).await?;
     let membership: crate::models::org_membership::OrgMembership = bson::from_document(membership)
         .map_err(|_| AppError::Forbidden("Membership unavailable".into()))?;
-    Ok(SpecialistRights {
-        eligibility_revision: membership.eligibility_revision,
-        ..member_rights(actor, agent, membership.role)
-    })
+    Ok(membership)
 }
 
 /// Membership loss prunes explicit selections in the membership mutation's transaction.

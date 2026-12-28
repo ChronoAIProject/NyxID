@@ -1441,6 +1441,9 @@ async fn history_page(
         ))
         .await;
         thread.active_turn = None;
+        // A private execution reset says nothing about the outcome of this card.
+        thread.context_reset_at = None;
+        thread.context_reset_reason = None;
         let mut conversation = ConversationResponse::from_row(thread, false);
         conversation.message_count = 0;
         conversation.pending_acknowledgements = u32::from(card.status == "pending");

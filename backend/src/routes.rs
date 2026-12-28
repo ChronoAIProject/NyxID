@@ -3267,7 +3267,8 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/nyxagent/agents",
-            get(handlers::assistant_team::list_agents).post(handlers::assistant_team::create_agent),
+            get(handlers::assistant_team::list_agents)
+                .post(handlers::assistant_team::create_agent_http),
         )
         .route(
             "/nyxagent/agents/activity",

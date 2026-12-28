@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
+    handlers::creation::Creation,
     models::{
         assistant_acknowledgement::AssistantAcknowledgement,
         assistant_agent::{AgentGrants, AssistantAgent, GuestAccess},
@@ -40,7 +41,7 @@ use crate::{
         assistant_platform_model::own,
         assistant_settings_service as settings,
         assistant_team_service::{self as team, TeamRefusal},
-        assistant_team_tools,
+        assistant_team_tools, idempotency_service,
     },
 };
 
@@ -4357,7 +4358,7 @@ pub async fn list_agent_activity(
     Ok(Json(AgentActivityResponse { agents }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateAgentRequest {
     #[serde(default)]
@@ -4571,11 +4572,20 @@ async fn limit_reached(
     Ok((payload, message))
 }
 
-/// The owner creates a specialist directly.
-pub async fn create_agent(
-    State(state): State<AppState>,
+#[cfg(test)]
+pub(crate) async fn create_agent(
+    state: State<AppState>,
     auth: AuthUser,
     Json(body): Json<CreateAgentRequest>,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    create_agent_http(state, auth, Creation::unkeyed(body)).await
+}
+
+/// The owner creates a specialist directly.
+pub async fn create_agent_http(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Creation(body, attempt): Creation<CreateAgentRequest>,
 ) -> AppResult<(StatusCode, Json<Value>)> {
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
@@ -4585,6 +4595,17 @@ pub async fn create_agent(
         }
         None => owner.clone(),
     };
+    if resource_owner != owner && attempt.is_some() {
+        crate::services::org_agent_service::require_creation_enabled(&state.db, &owner).await?;
+    }
+    let claim = Box::pin(idempotency_service::begin(
+        &state.db,
+        idempotency_service::SPECIALIST,
+        &auth,
+        &resource_owner,
+        attempt,
+    ))
+    .await?;
     let targets = Box::pin(team::resolve_targets(
         &state.db,
         state.node_ws_manager.as_ref(),
@@ -4623,10 +4644,15 @@ pub async fn create_agent(
         Err(TeamRefusal::NameTaken) => Err(AppError::Conflict(
             "A live agent already uses that name".into(),
         )),
-        Ok((agent, home)) => Ok((
-            StatusCode::CREATED,
-            Json(json!({"id": agent.id, "name": agent.name, "home_conversation_id": home.id})),
-        )),
+        Ok((agent, home)) => {
+            if let Some(claim) = claim {
+                claim.complete(&agent.id, false).await;
+            }
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({"id": agent.id, "name": agent.name, "home_conversation_id": home.id})),
+            ))
+        }
     }
 }
 
