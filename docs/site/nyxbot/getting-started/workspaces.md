@@ -123,7 +123,16 @@ For an agent on a personal computer, the picker says whose computer runs it.
 After it connects, check **Last seen** under **Agents** for its latest contact.
 
 You can also give the goal to NyxBot, or to an agent you chose as
-coordinator, and ask it for the status later.
+coordinator, and ask it for the status later. NyxBot passes along the goal
+and any limits you or the workspace instructions give it.
+
+To add an instruction, go back to the private chat where you started the
+work. For example, say “Tell the editor working on the release notes to
+include the upgrade steps.” If NyxBot hasn’t assigned the parts yet, the
+message goes to the coordinator. The agent can receive it while working
+or on its next turn. A message grants no new access and never restarts
+work. In **Ask every time**, check the recipient and the exact text before
+you allow the send.
 
 ## Start work on a schedule
 

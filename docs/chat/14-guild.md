@@ -1868,6 +1868,12 @@ agent and any supplied external reference. Starting work needs no read of
 the referenced service. The coordinator or NyxBot receives the root. The
 selection and normal checks still apply at creation.
 
+When writing a goal, pass on the person's request and stated limits, with
+the facts and links the agent needs. A coordinator carries the parent goal
+into each part. Include only permissions, restrictions and working methods
+the person or the workspace instructions specify. The receiving agent's
+owner settings and rules govern what it can do.
+
 The native tools use a live private owner turn, a verified private owner
 channel, the exact active workspace execution or a W19 return under
 the live capability. Exclude guests, shared access, groups, voice,
@@ -2136,7 +2142,25 @@ contact into a new turn. Allow on a W19 message preserves the line and
 its counter. The owner turn that continues that decision exposes only
 the approved send when no new result has arrived. It cannot use the
 card to start fresh work. Resolve the contact from local links and the
-held briefing. Resolve a requester label from the agent in the held
+held briefing.
+
+In a private NyxBot chat, a human turn can also reach open parts created by
+the same agent at any supported depth under this chat's goals. Match the
+original chat link, root item, originator, share generation, membership,
+runtime and creator. A worker's conversation and lease confer no chat
+authority. List the part title with its worker. Before delegation, offer
+the coordinator on the goal itself. Keep event turns and worker contacts
+on their existing relationships.
+
+Send the person's instruction as worker guidance from the creating agent.
+Check the selected assignment again before sending. An accepting run can
+hear it live. Otherwise the service keeps guidance for the next briefing.
+When the selected run has ended, explain that and offer to start again
+with the new instruction. Never restart automatically. Report an accepted
+send in one sentence naming the recipient and the instruction. Acceptance
+does not establish that the agent read or acted on it.
+
+Resolve a requester label from the agent in the held
 item's `created_by`. The parent may be invisible. Read labels up to four
 at a time when listing. A send checks only the chosen edge. The destination for a delegated part is
 its worker. The card identifies the part and its current worker.

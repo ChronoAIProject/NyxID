@@ -270,7 +270,7 @@ fn stage(
     } else {
         ""
     };
-    let coordination = part_notice.map_or_else(|| "When coordinating parts, if available use nyxid__guild_list_workspaces and nyxid__guild_list_agents, then nyxid__guild_create_work for each eligible agent under this task. Use no other delegation path. Do not poll. End the turn after assigning the parts. Their results return for synthesis. Otherwise return only a final answer".to_owned(),
+    let coordination = part_notice.map_or_else(|| "When coordinating parts, if available use nyxid__guild_list_workspaces and nyxid__guild_list_agents, then nyxid__guild_create_work for each eligible agent under this task. Pass on the parent goal with the facts and links each part needs, preserving stated limits without adding restrictions, permissions or methods beyond the request and workspace instructions. Use no other delegation path. Do not poll. End the turn after assigning the parts. Their results return for synthesis. Otherwise return only a final answer".to_owned(),
         |notice| format!("{notice} Return only a final answer"));
     let prompt = |lead: String| {
         format!(
@@ -294,6 +294,19 @@ fn stage(
         return Err(invalid());
     }
     Ok(text)
+}
+
+#[test]
+fn workspace_coordinator_preserves_the_parent_goal_when_assigning_parts() {
+    let goal = "Open a pull request.\nDo not merge.";
+    let work = json!({"goal":goal});
+    let text = stage(work.clone(), vec![], vec![], &[], None).unwrap();
+    let (instructions, data) = text.split_once('\n').unwrap();
+    assert!(instructions.contains("Pass on the parent goal"));
+    assert!(instructions.contains("without adding restrictions, permissions or methods"));
+    assert!(serde_json::from_str::<Value>(data).unwrap()["work"]["goal"] == goal);
+    let final_only = stage(work, vec![], vec![], &[], Some("Finish now.")).unwrap();
+    assert!(!final_only.contains("Pass on the parent goal"));
 }
 
 async fn messages_for(

@@ -243,10 +243,14 @@ pub(super) enum Update {
     Answer(answers::Reply),
     Paused(String),
     Limit(&'static str),
+    RunEnded,
 }
 
 pub(super) async fn update(a: &Access, row: &Link, d: &Delivery) -> AppResult<Option<Update>> {
     if d.kind == "limit" && row.communication.is_some() {
+        if row.reason.as_deref() == Some("run_ended") {
+            return Ok(Some(Update::RunEnded));
+        }
         if row.reason.as_deref() == Some("agent_paused") {
             return Ok(Some(Update::Paused(outgoing::paused_target(a, row).await)));
         }
@@ -309,7 +313,7 @@ impl Update {
         match self {
             Self::Work { data, .. } => Some(data),
             Self::Answer(reply) => Some(&reply.data),
-            Self::Limit(_) | Self::Paused(_) => None,
+            Self::Limit(_) | Self::Paused(_) | Self::RunEnded => None,
         }
     }
 
@@ -334,6 +338,9 @@ impl Update {
 
     fn model(&self, workspace: &str, follow_up: bool, agents: Vec<Value>) -> String {
         let Some(data) = self.data() else {
+            if matches!(self, Self::RunEnded) {
+                return contacts::ENDED.into();
+            }
             if let Self::Paused(message) = self {
                 return format!(
                     "Question refused. Untrusted workspace data: {}",

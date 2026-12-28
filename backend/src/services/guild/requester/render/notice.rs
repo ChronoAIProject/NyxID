@@ -338,6 +338,8 @@ impl Update {
                 Self::Work { title, data } => work(a, title, data).await,
                 Self::Answer(reply) => answer(a, reply, &topic(a, row).await).await,
                 Self::Paused(message) => message.clone().into(),
+                Self::RunEnded =>
+                    "That run ended. Would you like to start the work again with the new instruction?".to_owned().into(),
                 Self::Limit(message) => {
                     let kind = if row
                         .communication
