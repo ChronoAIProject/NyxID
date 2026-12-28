@@ -25,6 +25,7 @@ import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
 import { RecurringWork, RecurringReview } from "@/components/assistant/workspace-recurring";
 import { AgentSwitch } from "@/components/assistant/workspace-switch";
+import { PeopleRoles } from "@/components/assistant/workspace-roles";
 import { LeaveWorkspace } from "@/components/assistant/workspace-leave";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -486,12 +487,14 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
                 <h3 className="type-section-heading">{translateUi("People with access")}</h3>
                 {participant && <InvitationManager board={board} owner={role === "owner"} stopped={!!workspace.stopped} />}
               </div>
+              <PeopleRoles board={board}>
               <Feedback query={members} />
               {members.rows.some((m) => m.active === undefined) && <p className={secondary}>{translateUi("Some entries couldn’t be loaded.")}</p>}
               {members.rows.filter((m) => m.active).map((person) => <div key={person.id} className={row}>
                 <UserRound className="size-4 shrink-0 text-text-tertiary" />{person.display_name}
               </div>)}
               <More query={members} />
+              </PeopleRoles>
             </section>
           </WorkspaceForm>}
           {role === "owner" && workspace.state === "archived" && !workspace.stopped &&

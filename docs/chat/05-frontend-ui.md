@@ -923,6 +923,13 @@ Show the recipient, workspace and any reviewer and revision limit. A long
 request opens in full before Allow becomes available. Preserve line
 breaks and spacing. Older cards without a preview retain their summary.
 
+Under **People with access**, show the stored role and only the changes
+offered by the [role review](14-guild.md#leaving-and-switching-agents).
+Explain the proposed role before confirmation. The page and private chat
+both let the last owner choose **Hand over and leave**. Show a single
+successor by name and leave multiple choices unselected. If only the
+promotion succeeds, say so and require a fresh review before another try.
+
 Workspace settings let an administrator or owner edit starts for the
 existing rolling window. Use the deployment's daily start limit from the
 period meters, scaled for windows longer than one day. The default before
@@ -1025,8 +1032,12 @@ Render only the server’s confirmed outcome as success.
 
 With the personal `assistant:workspace-setup`, Workspaces and NyxAgent
 features enabled, a private NyxBot thread shows its server proposals below
-the transcript. The most recent proposal opens first. Conversation changes
-and live stream resyncs refresh the open proposal without polling. Message
+the transcript. The most recent proposal opens first. Wait for history.
+A negative `workspace_cards` hint skips the list until a new history or a
+workspace event indicates a possible card. Missing hints retain compatibility
+with older servers. Workspace changes wake the affected chat and pending
+setups. A matching workspace cursor across live connections preserves
+the setup queries. Unknown positions and resyncs refresh them. Message
 text cannot supply a card or authorize an action. The card renders server
 labels, jobs and explanations as text. The Team diagram and phone tree show
 agents only. Audience and payer appear separately. Each supported agent’s

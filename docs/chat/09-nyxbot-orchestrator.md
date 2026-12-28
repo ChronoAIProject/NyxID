@@ -78,7 +78,7 @@ key, memory-only context, not addressable by the user). NyxAgent needs no change
 | `kind` | `nyxbot` (exactly one per owner, created on first use; unique partial index) or `specialist` |
 | `name`, `description` | NyxBot is fixed; a specialist has a unique slug-like name and a role description (≤ 2 KiB) |
 | `grants` | Specialists: `service_ids`, `platform_service_ids`, `account_read` |
-| `memory` | Up to 50 notes of ≤ 500 characters the agent saved with `nyxid__remember`; the owner can delete them |
+| `memory` | Up to 50 notes of ≤ 500 characters the agent saved with `nyxid__remember`; the owner can delete them. A note says what the person said, in their sense: the tool tells the agent to add no limits, prohibitions or permissions of its own, because a note applies to all later work |
 | `display_name`, `persona` | Optional friendly name (≤ 40 characters; `name` stays the `@handle`) and personality/tone (≤ 2000 characters) chosen by the owner or set by NyxBot at the owner's request. Injected as style only, never authority; credential shapes are refused and triple quotes stripped. NyxBot can set its own display name but only the owner changes NyxBot's persona |
 | `home_conversation_id` | The thread NyxID uses for work and events no thread asked for |
 | `created_by` | `user` or `nyxbot` |
@@ -671,8 +671,13 @@ rotates with its page. A failed target lookup falls back to individual checks.
 Browsers get the same changes over `GET /assistant/nyxagent/live` (human-only,
 server-sent events, reopened by the client): frames carry only
 `{type, id, group_id, turn_id, messages}` for the owner's conversations and
-groups,
-`channels` when a bot changes, and `resync` when changes may have been missed.
+groups, `channels` when a bot changes, and `resync` when changes may have been missed.
+For eligible owners `ready` can include an opaque `workspace_cursor`. A
+`workspace` frame carries the affected conversation ID and a replacement
+cursor. Matching cursors indicate uninterrupted workspace proposal delivery
+on this replica. An unfamiliar replica, eviction or interrupted change stream
+requires a fresh read. [Workspace chat cards](05-frontend-ui.md#workspaces)
+use this hint only to decide when to refresh.
 Each owner has their own channel and at most eight open streams (429 beyond);
 a replica whose change stream is not delivering answers 503, and streams end
 after five minutes so the browser re-authenticates.

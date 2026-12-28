@@ -40,7 +40,7 @@ export function workspaceSetupEnabled(user: User, thread: NyxAgentConversation) 
 }
 
 const base = "/assistant/nyxagent/workspaces/proposals";
-const options = { retry: false, staleTime: Infinity, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
+const options = { meta: { workspaceSetup: true }, retry: false, staleTime: Infinity, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 const listKey = (s: Scope) => [...nyxBotQueryKeys.proposals(s.owner, s.conversation), s.revision];
 export const pendingKey = (s: Scope) => [...nyxBotQueryKeys.root(s.owner), "workspace-pending", s.revision];
 export const cardKey = (s: Scope, id: string, version?: number) =>
@@ -69,15 +69,18 @@ async function request(scope: Scope, path: string, signal?: AbortSignal, body?: 
   }
 }
 
-export function useProposals(scope: Scope) {
-  return useQuery({
-    ...options, queryKey: listKey(scope),
+export function useProposals(scope: Scope, available: boolean) {
+  const query = useQuery({
+    ...options, queryKey: listKey(scope), enabled: available,
+    // A thread can go from no cards to a new one between snapshots.
+    staleTime: 0,
     queryFn: async ({ signal }) => {
       const data = proposalList.safeParse(await request(scope, "?conversation_id=" + encodeURIComponent(scope.conversation), signal));
       if (!data.success || data.data.proposals.some(p => p.conversation_id !== scope.conversation)) throw new Error("unavailable");
       return data.data;
     },
   });
+  return available ? query : { data: undefined, error: null, refetch: query.refetch };
 }
 
 export function useInventory(scope: Scope) {

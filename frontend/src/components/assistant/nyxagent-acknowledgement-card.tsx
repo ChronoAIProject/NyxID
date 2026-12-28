@@ -23,6 +23,7 @@ import { cn } from "@/lib/utils";
 import { actionRiskLabel, confirmationReason } from "@/lib/assistant/nyxbot-labels";
 import { ComputerDecision } from "./workspace-computer";
 import { StartLimitDecision } from "./workspace-start-limit";
+import { RoleDecision } from "./workspace-roles";
 import { LeaveDecision } from "./workspace-leave";
 import { CmaDecision } from "./workspace-setup/cma-decision";
 import type { NyxAgentAcknowledgement, NyxAgentAccessMode } from "@/schemas/assistant-nyxagent";
@@ -121,6 +122,10 @@ export function NyxAgentAcknowledgementCard({
     return <WorkspaceDecision proposal={acknowledgement.id} key={acknowledgement.id}
       disabled={deciding} deny={() => onDecision("deny")} />;
   }
+  if (!expired && acknowledgement.status === "pending" && acknowledgement.tool_name === "nyxid__workspace_role") {
+    return <RoleDecision proposal={acknowledgement.id} key={acknowledgement.id}
+      disabled={deciding} deny={() => onDecision("deny")} />;
+  }
   if (!expired && acknowledgement.status === "pending" && acknowledgement.tool_name === "nyxid__workspace_settings") {
     return <StartLimitDecision proposal={acknowledgement.id} key={acknowledgement.id}
       disabled={deciding} deny={() => onDecision("deny")} />;
@@ -157,6 +162,7 @@ export function NyxAgentAcknowledgementCard({
     const row = expired && !confirmationsBypassed ? { ...acknowledgement, status: "expired" as const } : acknowledgement;
     const receiptSummary = row.tool_name === "nyxid__workspace_settings" ? translateUi("Change start limit")
       : row.tool_name === "nyxid__workspace_action" ? translateUi("Workspace action")
+      : row.tool_name === "nyxid__workspace_role" ? translateUi("Change role")
       : row.tool_name === "nyxid__workspace_leave" ? translateUi("Leave workspace")
       : row.tool_name === "nyxid__workspace_add_computer" ? translateUi("Add an agent from your computer")
       : row.automation_update

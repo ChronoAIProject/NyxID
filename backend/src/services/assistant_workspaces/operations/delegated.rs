@@ -139,7 +139,7 @@ impl Directory {
                 subject: self.subject.clone(),
                 organization_ids: vec![],
             });
-            let found: Found = parse(&request.send_with(bearer).await?)?;
+            let found: Found = parse(&request.send_directory(&bearer).await?)?;
             partial |= found.partial;
             let mut entries = std::collections::HashMap::new();
             for place in found.workspaces {
@@ -427,6 +427,14 @@ impl WorkspaceFacts<'_> {
         }
         Err(Error::Unavailable)
     }
+
+    pub(super) async fn roster(
+        &self,
+        q: &guild_client::contract::common::PageQuery,
+    ) -> Result<Page<super::roles::Entry>> {
+        self.page("listMembers", q).await
+    }
+
     pub(crate) async fn labels(&self) -> Result<Vec<(MemberId, String)>> {
         let mut cursor = None;
         let mut labels = vec![];

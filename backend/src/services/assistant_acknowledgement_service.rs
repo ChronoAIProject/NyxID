@@ -554,6 +554,7 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
     if matches!(
         tool,
         super::assistant_workspaces::setup::ADD_COMPUTER
+            | super::assistant_workspaces::setup::ROLE
             | super::assistant_workspaces::setup::SETTINGS
     ) {
         return Some(Change);

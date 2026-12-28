@@ -847,11 +847,7 @@ async fn llm_proxy_request_inner(
             Some(&state.connection_expiry_notifier),
         )
         .await
-        .map_err(|e| {
-            AppError::BadRequest(format!(
-                "Provider credentials not available: {e}. Please connect the provider first."
-            ))
-        })?
+        .map_err(delegation_service::dispatch_error)?
     };
 
     let egress_guard = assistant_decision
@@ -1812,12 +1808,7 @@ async fn gateway_provider_request(
             Some(&state.connection_expiry_notifier),
         )
         .await
-        .map_err(|e| {
-            AppError::BadRequest(format!(
-                "Provider '{}' not connected. Connect at /providers. ({})",
-                provider_slug, e
-            ))
-        })?
+        .map_err(delegation_service::dispatch_error)?
     };
 
     let reqwest_method = convert_method(&method)?;

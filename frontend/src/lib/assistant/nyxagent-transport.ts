@@ -681,6 +681,7 @@ export class NyxAgentTransport {
       this.historyApplied.set(id, request);
     }
     if (beforeSeq && existing) {
+      page.workspace_cards = existing.workspace_cards;
       page.conversation = existing.conversation;
       page.cma_operations = existing.cma_operations;
     }

@@ -131,6 +131,51 @@ pub enum CreationConflict {
     },
 }
 
+/// A required provider was checked before dispatch. Only confirmed
+/// connection states can ask the caller to connect again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ProviderConnectionFailure {
+    #[error("A required provider is not connected. Connect it before trying again.")]
+    Missing,
+    #[error("The required provider connection has ended. Reconnect it before trying again.")]
+    Ended,
+    #[error("The required provider is temporarily unavailable. Try again later.")]
+    Temporary,
+    #[error("The required provider connection could not be checked. The request was not sent.")]
+    Unknown,
+}
+
+impl ProviderConnectionFailure {
+    fn message(self, provider: Option<&str>) -> String {
+        let Some(name) = provider else {
+            return self.to_string();
+        };
+        match self {
+            Self::Missing => {
+                format!("Provider '{name}' is not connected. Connect it before trying again.")
+            }
+            Self::Ended => {
+                format!("The connection to '{name}' has ended. Reconnect it before trying again.")
+            }
+            Self::Temporary => {
+                format!("Provider '{name}' is temporarily unavailable. Try again later.")
+            }
+            Self::Unknown => format!(
+                "The connection to '{name}' could not be checked. The request was not sent."
+            ),
+        }
+    }
+}
+
+impl From<ProviderConnectionFailure> for AppError {
+    fn from(reason: ProviderConnectionFailure) -> Self {
+        Self::ProviderConnection {
+            reason,
+            provider: None,
+        }
+    }
+}
+
 /// Application-level error variants.
 /// Each variant maps to a specific HTTP status code and error payload.
 #[derive(thiserror::Error)]
@@ -142,6 +187,12 @@ pub enum AppError {
     /// infrastructure failures. Keep the established public bad-request contract.
     #[error("Bad request: {0}")]
     CredentialUnavailable(String),
+
+    #[error("{}", reason.message(provider.as_deref()))]
+    ProviderConnection {
+        reason: ProviderConnectionFailure,
+        provider: Option<String>,
+    },
 
     #[error("{context} request body exceeds the configured limit of {max_bytes} bytes")]
     RequestBodyTooLarge { max_bytes: usize, context: String },
@@ -1034,6 +1085,7 @@ impl AppError {
             Self::InvocationDiagnostic { source, .. } => source.status_code(),
             Self::BadRequest(_)
             | Self::CredentialUnavailable(_)
+            | Self::ProviderConnection { .. }
             | Self::ValidationError(_)
             | Self::ServiceSelectionInvalid { .. }
             | Self::SkillDraftValidation(_) => StatusCode::BAD_REQUEST,
@@ -1315,6 +1367,7 @@ impl AppError {
             Self::InvocationDiagnostic { source, .. } => source.error_code(),
             Self::BadRequest(_)
             | Self::CredentialUnavailable(_)
+            | Self::ProviderConnection { .. }
             | Self::CmaJsonContentTypeRequired => 1000,
             Self::RequestBodyTooLarge { .. } => 11700,
             Self::Unauthorized(_) => 1001,
@@ -1638,6 +1691,7 @@ impl AppError {
             Self::InvocationDiagnostic { source, .. } => source.error_key(),
             Self::BadRequest(_)
             | Self::CredentialUnavailable(_)
+            | Self::ProviderConnection { .. }
             | Self::CmaJsonContentTypeRequired => "bad_request",
             Self::RequestBodyTooLarge { .. } => "request_body_too_large",
             Self::Unauthorized(_) => "unauthorized",
@@ -2395,6 +2449,40 @@ mod tests {
         assert_eq!(payload["error"], "request_body_too_large");
         assert_eq!(payload["error_code"], 11700);
         assert!(payload["message"].as_str().unwrap().contains("2048 bytes"));
+    }
+
+    #[tokio::test]
+    async fn provider_connection_failures_keep_the_bad_request_contract() {
+        use ProviderConnectionFailure::*;
+        for reason in [Missing, Ended, Temporary, Unknown] {
+            let error = AppError::from(reason);
+            let named = AppError::ProviderConnection {
+                reason,
+                provider: Some("Example".into()),
+            };
+            assert!(named.public_message().contains("'Example'"));
+            assert_eq!(named.status_code(), error.status_code());
+            assert_eq!(named.error_key(), error.error_key());
+            assert_eq!(named.error_code(), error.error_code());
+            assert_eq!(
+                named.counts_for_refusal_throttle(),
+                error.counts_for_refusal_throttle()
+            );
+            assert_eq!(
+                error.counts_for_refusal_throttle(),
+                matches!(reason, Missing | Ended)
+            );
+            assert_eq!(error.oauth_error_code(), "invalid_request");
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let payload: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(payload["error_code"], 1000);
+            assert_eq!(payload["error"], "bad_request");
+            assert_eq!(payload["message"], reason.to_string());
+            assert!(payload.get("details").is_none());
+        }
     }
 
     #[tokio::test]

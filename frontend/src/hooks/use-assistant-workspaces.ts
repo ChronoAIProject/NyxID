@@ -13,7 +13,7 @@ import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { agent, id, memberId, message, page, position, itemId, workspaceId, type Action, type Agent, type WorkspaceMessage } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "roles" | "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
@@ -263,7 +263,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
           z.union([z.object({ deleted: z.literal(true) }), z.object({ enabled: z.boolean(), revision: z.number().positive() })]).parse(response);
         }
         if (action.kind === "confirm_answer") return z.object({ outcome: z.enum(["sent", "settled", "changed", "refused"]) }).parse(response).outcome;
-        if (action.kind === "leave" || action.kind === "start_limit" || action.kind === "archive" ||
+        if (action.kind === "change_role" || action.kind === "leave" || action.kind === "start_limit" || action.kind === "archive" ||
           action.kind === "restore" || (action.kind === "workspace_action" && action.expected !== "copy")) z.object({ ok: z.literal(true) }).parse(response);
       } catch (error) {
         // A lost browser reply needs a read, never a second submission.
@@ -307,6 +307,9 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
       if (action.kind === "workspace_action" || (action.kind === "recurring" && "proposal" in action)) {
         // The review page already shows the result. Refresh the board, excluding the link itself.
         return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey.at(-1) === undefined });
+      }
+      if (action.kind === "change_role") {
+        return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey[4] !== "roles" || !!q.queryKey[3] });
       }
       if (action.kind === "leave") {
         // Refresh membership only. A workspace read could enter an open workspace.

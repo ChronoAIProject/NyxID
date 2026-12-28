@@ -579,7 +579,7 @@ pub fn schema(name: &str) -> Value {
         ),
         "remember" => (
             json!({"text": {"type": "string", "minLength": 1, "maxLength": 500,
-                "description": "A durable fact worth keeping; never secrets"},
+                "description": "A durable fact or the person's standing wish, in their own sense. Add no limits, prohibitions or permissions they did not state. Never secrets"},
             "replace_id": {"type": "string", "minLength": 1, "maxLength": 64,
                 "description": "Update this note instead of adding one"},
             "recovery": {"type": "object", "additionalProperties": false,
@@ -838,6 +838,9 @@ pub(crate) fn description(name: &str) -> &'static str {
         }
         "workspace_action" => {
             "Prepare archive, restore or repeat (item key or ID). Repeat restarts eligible failures or copies as new. The person clicks once."
+        }
+        "workspace_role" => {
+            "Prepare changing a member’s role by exact display name. Use workspace_id from inspect_workspace_setup. Ask if ambiguous. Only the signed-in person can confirm. Never claim success before that click."
         }
         "workspace_settings" => {
             "Prepare changing this workspace's start limit. Use the workspace_id from inspect_workspace_setup. The owner or administrator must click in chat to apply it. Never claim success before the click."

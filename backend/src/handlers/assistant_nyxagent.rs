@@ -1289,6 +1289,8 @@ pub async fn list(
 
 #[derive(Serialize)]
 pub struct HistoryResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_cards: Option<bool>,
     cma_operations: Vec<CmaOperationResponse>,
     conversation: ConversationResponse,
     messages: Vec<MessageResponse>,
@@ -1444,6 +1446,7 @@ async fn history_page(
         conversation.pending_acknowledgements = u32::from(card.status == "pending");
         conversation.project_model(&state.db, &user_id).await?;
         return Ok(Json(HistoryResponse {
+            workspace_cards: None,
             conversation,
             acknowledgements: vec![AcknowledgementResponse::for_history(card, &auth, language)],
             messages: vec![],
@@ -1454,8 +1457,12 @@ async fn history_page(
             before_seq: None,
         }));
     }
-    let (mut conversation, mut rows) =
-        engine::history_page(&state.db, &user_id, &id, limit + 1, query.before_seq).await?;
+    let setup = query.before_seq.is_none()
+        && crate::services::assistant_workspaces::setup::features_enabled(&features)
+        && super::login_client_context::require_first_party_human(&auth).is_ok();
+    let (mut conversation, mut rows, workspace_cards) =
+        engine::history_with_cards(&state.db, &user_id, &id, limit + 1, query.before_seq, setup)
+            .await?;
     let more = rows.len() > limit as usize;
     if more {
         rows.remove(0);
@@ -1738,6 +1745,7 @@ async fn history_page(
     let approval_history: Vec<ChatApprovalResponse> =
         approvals.into_iter().map(Into::into).collect();
     Ok(Json(HistoryResponse {
+        workspace_cards: query.before_seq.is_none().then_some(workspace_cards),
         cma_operations,
         conversation,
         acknowledgements: acknowledgements
@@ -4155,7 +4163,10 @@ const LIVE_STREAM_SECS: u64 = 280;
 pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Response> {
     use crate::services::assistant_live::LiveEvent;
     let user_id = auth.user_id.to_string();
-    engine::require_enabled(&state.db, &user_id).await?;
+    let features = engine::require_enabled_features(&state.db, &user_id).await?;
+    let workspace_updates =
+        crate::services::assistant_workspaces::setup::features_enabled(&features)
+            && super::login_client_context::require_first_party_human(&auth).is_ok();
     // Promise live updates only while this replica's change stream delivers;
     // otherwise the browser keeps polling and retries shortly.
     let mut open = state.assistant_live.watch_open();
@@ -4179,7 +4190,11 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
     let deadline = tokio::time::Instant::now() + lifetime;
     let stream = async_stream::stream! {
         yield Ok::<_, Infallible>(
-            Event::default().event("ready").data(json!({"type": "ready"}).to_string()),
+            Event::default().event("ready").data(if workspace_updates {
+                json!({"type":"ready","workspace_cursor":subscription.workspace_cursor}).to_string()
+            } else {
+                json!({"type":"ready"}).to_string()
+            }),
         );
         loop {
             let event = tokio::select! {
@@ -4193,6 +4208,9 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
                 {
                     ("conversation", json!({"type": "conversation", "id": id,
                         "group_id": group_id, "turn_id": turn_id, "messages": messages, "title_changed": title_changed}))
+                }
+                Ok(LiveEvent::Workspace { id, user_id: owner, cursor }) if workspace_updates && owner == user_id => {
+                    ("workspace", json!({"type":"workspace","id":id,"workspace_cursor":cursor}))
                 }
                 Ok(LiveEvent::OrgGroup { id, user_id: owner }) if owner == user_id => {
                     // The channel routes candidates; authority is live again at delivery,

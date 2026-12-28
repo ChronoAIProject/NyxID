@@ -1535,3 +1535,425 @@ async fn rolling_upgrade_bson_compat_and_settlement_does_not_invent_running_outc
         assistant_msg.activities[0].service_outcome
     );
 }
+
+mod provider_connection {
+    use super::*;
+    use crate::models::{
+        provider_config,
+        service_provider_requirement::{self, ServiceProviderRequirement},
+        user_api_key, user_provider_token,
+    };
+    use crate::services::connection_expiry_service::{
+        ConnectionExpiryNotifier, tests::insert_legacy_refresh_fixture,
+    };
+
+    struct ProviderFixture {
+        f: Fixture,
+        auth: McpAuthContext,
+        upstream: MockServer,
+        oauth: MockServer,
+        key_id: String,
+        token_id: String,
+        provider_id: String,
+    }
+
+    impl ProviderFixture {
+        async fn new(name: &str) -> Self {
+            let f = Box::pin(orchestrator_fixture(name)).await;
+            let db = &f.state.db;
+            let upstream = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/status/widget"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"ok":true}"#))
+                .mount(&upstream)
+                .await;
+            let oauth = MockServer::start().await;
+            let (_, key, token) = insert_legacy_refresh_fixture(
+                db,
+                &format!("{}/token", oauth.uri()),
+                f.owner.clone(),
+            )
+            .await;
+            let mut service = crate::test_utils::test_auto_connected_catalog_service();
+            service.slug = "inventory".into();
+            service.base_url = upstream.uri();
+            service.service_category = "internal".into();
+            db.collection::<DownstreamService>(downstream_service::COLLECTION_NAME)
+                .insert_one(&service)
+                .await
+                .unwrap();
+
+            let mut endpoint = crate::test_utils::test_service_endpoint(
+                &service.id,
+                "status",
+                "GET",
+                "/status/{id}",
+            );
+            endpoint.risk = Some(EndpointRisk::Read);
+            endpoint.parameters =
+                Some(json!([{"name":"id","in":"path","required":true,"schema":{"type":"string"}}]));
+            db.collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
+                .insert_one(endpoint)
+                .await
+                .unwrap();
+            let requirements = db.collection::<ServiceProviderRequirement>(
+                service_provider_requirement::COLLECTION_NAME,
+            );
+            let now = chrono::Utc::now();
+            requirements
+                .insert_one(ServiceProviderRequirement {
+                    id: Uuid::new_v4().to_string(),
+                    service_id: service.id.clone(),
+                    provider_config_id: token.provider_config_id.clone(),
+                    required: true,
+                    scopes: None,
+                    injection_method: "bearer".into(),
+                    injection_key: None,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+
+            let auth = chat_auth(&f).await;
+            Self {
+                f,
+                auth,
+                upstream,
+                oauth,
+                key_id: key.id,
+                token_id: token.id,
+                provider_id: token.provider_config_id,
+            }
+        }
+
+        fn tokens(&self) -> mongodb::Collection<bson::Document> {
+            self.f
+                .state
+                .db
+                .collection(user_provider_token::COLLECTION_NAME)
+        }
+
+        async fn set_token(&self, fields: bson::Document) {
+            self.tokens()
+                .update_one(doc! {"_id":&self.token_id}, doc! {"$set":fields})
+                .await
+                .unwrap();
+        }
+
+        async fn reply(&self, status: u16, reason: &str) {
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                    "error": reason, "error_description":"private-provider-detail invalid_grant"
+                })))
+                .mount(&self.oauth)
+                .await;
+        }
+
+        async fn check(&self, args: Value, text: &str, failure: Option<(&str, &str)>) {
+            let (http_status, body) = Box::pin(invoke_via_call_tool(
+                &self.f,
+                &self.auth,
+                "inventory__status",
+                args,
+            ))
+            .await;
+            assert_eq!(http_status, StatusCode::OK);
+            let serialized = body.to_string();
+            for private in [
+                "existing-access",
+                "refreshed-access",
+                "existing-refresh",
+                "test-client-secret",
+                "private-provider-detail",
+            ] {
+                assert!(!serialized.contains(private));
+            }
+            let result = &body["result"];
+            assert_eq!(result["content"][0]["text"], text);
+            assert_eq!(result["isError"], failure.is_some());
+            let expected = match failure {
+                Some((stage, code)) => {
+                    json!({"stage":stage, "error_code":code, "operation":"status"})
+                }
+                None => {
+                    json!({"stage":"downstream", "downstream_status":200, "operation":"status"})
+                }
+            };
+            assert_eq!(
+                result["structuredContent"]["nyxid_service_outcome"],
+                expected
+            );
+            assert_eq!(
+                last_active_activity_json(&self.f).await["service_outcome"],
+                expected
+            );
+
+            if failure.is_some() {
+                assert!(self.upstream.received_requests().await.unwrap().is_empty());
+            }
+        }
+
+        async fn unsent(&self, text: &str, stage: &str, code: &str) {
+            self.check(
+                json!({"id":"widget"}),
+                &format!("Tool execution failed: {text}"),
+                Some((stage, code)),
+            )
+            .await;
+        }
+
+        async fn check_refresh(&self, status: u16, reason: &str, text: &str, code: &str) {
+            self.set_token(doc! {"status":"expired"}).await;
+            self.reply(status, reason).await;
+            self.unsent(text, "transport_unreachable", code).await;
+            assert_eq!(self.oauth.received_requests().await.unwrap().len(), 1);
+            assert!(
+                self.tokens()
+                    .find_one(doc! {"_id":&self.token_id,"status":"expired"})
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                self.f
+                    .state
+                    .db
+                    .collection::<bson::Document>(user_api_key::COLLECTION_NAME)
+                    .find_one(doc! {"_id":&self.key_id,"status":"active"})
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_required_and_optional() {
+        let fx = Box::pin(ProviderFixture::new("chat_provider_missing")).await;
+        fx.tokens()
+            .delete_one(doc! {"_id":&fx.token_id})
+            .await
+            .unwrap();
+        fx.unsent(
+            "Provider 'Test Provider' is not connected. Connect it before trying again.",
+            "connection_unavailable",
+            "provider_connection_required",
+        )
+        .await;
+        fx.f.state
+            .db
+            .collection::<ServiceProviderRequirement>(service_provider_requirement::COLLECTION_NAME)
+            .update_one(doc! {"required":true}, doc! {"$set":{"required":false}})
+            .await
+            .unwrap();
+        fx.check(json!({"id":"widget"}), r#"{"ok":true}"#, None)
+            .await;
+        let requests = fx.upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].headers.contains_key("authorization"));
+    }
+
+    #[tokio::test]
+    async fn ended_grant_and_persisted_terminal_states() {
+        let fx = Box::pin(ProviderFixture::new("chat_provider_ended")).await;
+        fx.reply(400, "invalid_grant").await;
+        let text = "The connection to 'Test Provider' has ended. Reconnect it before trying again.";
+        fx.unsent(text, "connection_unavailable", "provider_connection_ended")
+            .await;
+        assert!(
+            fx.tokens()
+                .find_one(doc! {"_id":&fx.token_id,"status":"refresh_failed"})
+                .await
+                .unwrap()
+                .is_some()
+        );
+        fx.unsent(text, "connection_unavailable", "provider_connection_ended")
+            .await;
+        fx.set_token(doc! {"status":"revoked"}).await;
+        fx.unsent(text, "connection_unavailable", "provider_connection_ended")
+            .await;
+        fx.set_token(doc! {"status":"expired","refresh_token_encrypted":null})
+            .await;
+        fx.unsent(text, "connection_unavailable", "provider_connection_ended")
+            .await;
+        assert_eq!(fx.oauth.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn managed_apex_legacy_token_requires_a_new_sign_in() {
+        let fx = Box::pin(ProviderFixture::new("chat_provider_apex")).await;
+        fx.set_token(doc! {"expires_at":null}).await;
+        fx.f.state
+            .db
+            .collection::<bson::Document>(provider_config::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&fx.provider_id},
+                doc! {"$set":{
+                    "name":" \tManaged\n APEX  ",
+                    "apex_profile":{"environment":"sandbox","resources":[]}
+                }},
+            )
+            .await
+            .unwrap();
+        fx.unsent(
+            "The connection to 'Managed APEX' has ended. Reconnect it before trying again.",
+            "connection_unavailable",
+            "provider_connection_ended",
+        )
+        .await;
+        assert!(fx.oauth.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_catalog_row_omits_the_name_and_configuration_id() {
+        let fx = Box::pin(ProviderFixture::new("chat_provider_no_catalog")).await;
+        fx.f.state
+            .db
+            .collection::<bson::Document>(provider_config::COLLECTION_NAME)
+            .delete_one(doc! {"_id":&fx.provider_id})
+            .await
+            .unwrap();
+        fx.unsent(
+            "The required provider connection could not be checked. The request was not sent.",
+            "transport_unreachable",
+            "provider_connection_check_failed",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn json_refresh_refusal_without_an_oauth_code_notifies_once() {
+        use std::sync::Arc;
+        use tokio::time::{Duration, timeout};
+        let mut fx = Box::pin(ProviderFixture::new("chat_provider_refusal")).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        fx.f.state.connection_expiry_notifier =
+            Arc::new(ConnectionExpiryNotifier::with_test_delivery(
+                Arc::new(crate::test_utils::test_app_config()),
+                tx,
+            ));
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "status":400, "message":"Invalid refresh token"
+            })))
+            .mount(&fx.oauth)
+            .await;
+        for _ in 0..2 {
+            fx.unsent(
+                "The connection to 'Test Provider' has ended. Reconnect it before trying again.",
+                "connection_unavailable",
+                "provider_connection_ended",
+            )
+            .await;
+        }
+        assert!(
+            fx.tokens()
+                .find_one(doc! {"_id":&fx.token_id,"status":"refresh_failed"})
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            fx.f.state
+                .db
+                .collection::<bson::Document>(user_api_key::COLLECTION_NAME)
+                .find_one(doc! {"_id":&fx.key_id,"status":"refresh_failed"})
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(fx.oauth.received_requests().await.unwrap().len(), 1);
+        let notice = timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(notice.api_key_id, fx.key_id);
+        assert!(
+            timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn temporary_refresh_failure_keeps_the_grant_for_retry() {
+        let fx = Box::pin(ProviderFixture::new("chat_provider_temporary")).await;
+        fx.check_refresh(
+            503,
+            "invalid_grant",
+            "Provider 'Test Provider' is temporarily unavailable. Try again later.",
+            "provider_temporarily_unavailable",
+        )
+        .await;
+        fx.oauth.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"access_token":"refreshed-access","expires_in":3600})),
+            )
+            .mount(&fx.oauth)
+            .await;
+        fx.check(json!({"id":"widget"}), r#"{"ok":true}"#, None)
+            .await;
+        let requests = fx.upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .headers
+                .get("authorization")
+                .is_some_and(|v| v == "Bearer refreshed-access")
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_refresh_or_unreadable_token_never_suggests_reconnecting() {
+        let fx = Box::pin(ProviderFixture::new("chat_provider_unknown")).await;
+        let text =
+            "The connection to 'Test Provider' could not be checked. The request was not sent.";
+        fx.check_refresh(
+            400,
+            "invalid_client",
+            text,
+            "provider_connection_check_failed",
+        )
+        .await;
+        fx.set_token(doc! {"status":"active","expires_at":null,"access_token_encrypted":null})
+            .await;
+        fx.unsent(
+            text,
+            "transport_unreachable",
+            "provider_connection_check_failed",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn connected_with_valid_and_invalid_arguments() {
+        let fx = Box::pin(ProviderFixture::new("chat_provider_active")).await;
+        fx.set_token(doc! {"expires_at":null}).await;
+        fx.check(
+            json!({}),
+            concat!(
+                "Invalid tool arguments: Bad request: Endpoint status ",
+                "is missing required path parameter(s): id"
+            ),
+            Some(("invalid_request", "invalid_tool_arguments")),
+        )
+        .await;
+        fx.check(json!({"id":"widget"}), r#"{"ok":true}"#, None)
+            .await;
+        assert!(fx.oauth.received_requests().await.unwrap().is_empty());
+        let requests = fx.upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .headers
+                .get("authorization")
+                .is_some_and(|v| v == "Bearer existing-access")
+        );
+    }
+}

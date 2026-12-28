@@ -9,7 +9,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::crypto::aes::EncryptionKeys;
-use crate::errors::{AppError, AppResult};
+use crate::errors::{AppError, AppResult, ProviderConnectionFailure};
 use crate::models::oauth_flow_kind::OAuthFlowKind;
 use crate::models::oauth_state::{COLLECTION_NAME as OAUTH_STATES, OAuthState};
 use crate::models::provider_config::{COLLECTION_NAME as PROVIDER_CONFIGS, ProviderConfig};
@@ -3090,7 +3090,7 @@ async fn refresh_user_api_key_under_lease(
         &provider.id,
     )
     .await?;
-    let (status, response_body) = oauth_flow::refresh::send(request).await?;
+    let (status, response_body) = entry.send(request).await?;
     super::personal_erasure_service::issuance::observe_body(
         db,
         encryption_keys,
@@ -3456,7 +3456,16 @@ async fn load_provider_token(
 async fn decrypt_provider_access_token(
     encryption_keys: &EncryptionKeys,
     token: &UserProviderToken,
+    required: bool,
 ) -> AppResult<zeroize::Zeroizing<String>> {
+    if required {
+        if matches!(token.status.as_str(), "revoked" | "refresh_failed") {
+            return Err(ProviderConnectionFailure::Ended.into());
+        }
+        if token.status == "expired" || token.expires_at.is_some_and(|at| at <= Utc::now()) {
+            return Err(ProviderConnectionFailure::Temporary.into());
+        }
+    }
     if !matches!(token.status.as_str(), "active" | "expired") {
         return Err(AppError::Internal(
             "OAuth credential is no longer active".to_string(),
@@ -3475,6 +3484,7 @@ async fn refresh_provider_token_with_runtime(
     encryption_keys: &EncryptionKeys,
     token: &UserProviderToken,
     runtime: &ClusterLeaseRuntime,
+    required: bool,
 ) -> AppResult<zeroize::Zeroizing<String>> {
     let lease_name = provider_token_refresh_lease_name(&token.id);
     let Some(lease) = runtime.acquire(db, &lease_name).await? else {
@@ -3487,13 +3497,14 @@ async fn refresh_provider_token_with_runtime(
             same_provider_token_refresh_revision,
         )
         .await?;
-        return decrypt_provider_access_token(encryption_keys, &current).await;
+        return decrypt_provider_access_token(encryption_keys, &current, required).await;
     };
 
     let current = load_provider_token(db, &token.id).await?;
-    let still_needs_refresh = current
-        .expires_at
-        .is_some_and(|expires_at| expires_at <= Utc::now() + Duration::minutes(5));
+    let still_needs_refresh = (required && current.status == "expired")
+        || current
+            .expires_at
+            .is_some_and(|expires_at| expires_at <= Utc::now() + Duration::minutes(5));
     if !same_provider_token_refresh_revision(token, &current)
         || !matches!(current.status.as_str(), "active" | "expired")
         || current.refresh_token_encrypted.is_none()
@@ -3502,14 +3513,14 @@ async fn refresh_provider_token_with_runtime(
         if let Err(error) = LeaseStore::release(db, &lease).await {
             tracing::warn!(lease_name = %lease.name, error = %error, "Failed to release OAuth refresh lease");
         }
-        return decrypt_provider_access_token(encryption_keys, &current).await;
+        return decrypt_provider_access_token(encryption_keys, &current, required).await;
     }
 
     let result = runtime
         .run_while_renewed(
             db,
             &lease,
-            oauth_flow::refresh_oauth_token(db, encryption_keys, &current),
+            oauth_flow::refresh_provider_token(db, encryption_keys, &current, required),
         )
         .await;
     if let Err(error) = LeaseStore::release(db, &lease).await {
@@ -3520,7 +3531,7 @@ async fn refresh_provider_token_with_runtime(
         Some(Ok(access_token)) => Ok(access_token),
         Some(Err(AppError::Conflict(_))) | None => {
             let current = load_provider_token(db, &token.id).await?;
-            decrypt_provider_access_token(encryption_keys, &current).await
+            decrypt_provider_access_token(encryption_keys, &current, required).await
         }
         Some(Err(error)) => Err(error),
     }
@@ -3534,6 +3545,17 @@ pub async fn get_active_token(
     provider_id: &str,
     notifier: Option<&ConnectionExpiryNotifier>,
 ) -> AppResult<DecryptedProviderToken> {
+    provider_token_for_dispatch(db, encryption_keys, user_id, provider_id, false, notifier).await
+}
+
+pub(crate) async fn provider_token_for_dispatch(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    user_id: &str,
+    provider_id: &str,
+    required: bool,
+    notifier: Option<&ConnectionExpiryNotifier>,
+) -> AppResult<DecryptedProviderToken> {
     let token = db
         .collection::<UserProviderToken>(COLLECTION_NAME)
         .find_one(doc! {
@@ -3541,11 +3563,39 @@ pub async fn get_active_token(
             "provider_config_id": provider_id,
             "status": { "$in": ["active", "expired"] },
         })
-        .await?
-        .ok_or_else(|| AppError::NotFound("No active token found for this provider".to_string()))?;
-
-    materialize_active_provider_token(db, encryption_keys, user_id, provider_id, token, notifier)
-        .await
+        .await?;
+    let Some(token) = token else {
+        if !required {
+            return Err(AppError::NotFound(
+                "No active token found for this provider".into(),
+            ));
+        }
+        // Preserve the existing token selection. Inspect only status on a miss.
+        let prior = db
+            .collection::<bson::Document>(COLLECTION_NAME)
+            .find_one(doc! {"user_id":user_id,"provider_config_id":provider_id})
+            .projection(doc! {"status":1,"_id":0})
+            .sort(doc! {"updated_at":-1})
+            .await?;
+        let reason = match prior {
+            None => ProviderConnectionFailure::Missing,
+            Some(row) if matches!(row.get_str("status"), Ok("revoked" | "refresh_failed")) => {
+                ProviderConnectionFailure::Ended
+            }
+            Some(_) => ProviderConnectionFailure::Unknown,
+        };
+        return Err(reason.into());
+    };
+    materialize_active_provider_token(
+        db,
+        encryption_keys,
+        user_id,
+        provider_id,
+        token,
+        required,
+        notifier,
+    )
+    .await
 }
 
 /// Materialize only the legacy token lineage captured by an exact approval's
@@ -3578,6 +3628,7 @@ pub(crate) async fn get_active_token_at_revision(
         &expected.user_id,
         &expected.provider_config_id,
         current,
+        false,
         notifier,
     )
     .await;
@@ -3597,13 +3648,20 @@ async fn materialize_active_provider_token(
     user_id: &str,
     provider_id: &str,
     token: UserProviderToken,
+    required: bool,
     notifier: Option<&ConnectionExpiryNotifier>,
 ) -> AppResult<DecryptedProviderToken> {
     if super::apex_oauth_service::provider_is_managed(db, provider_id).await? {
         return Err(super::apex_oauth_service::reconnect());
     }
-    // Update last_used_at
     let now = Utc::now();
+    let expired = token.status == "expired" || token.expires_at.is_some_and(|at| at <= now);
+    if required
+        && expired
+        && (token.token_type != "oauth2" || token.refresh_token_encrypted.is_none())
+    {
+        return Err(ProviderConnectionFailure::Ended.into());
+    }
     db.collection::<UserProviderToken>(COLLECTION_NAME)
         .update_one(
             doc! { "_id": &token.id },
@@ -3632,12 +3690,13 @@ async fn materialize_active_provider_token(
                 .expires_at
                 .is_some_and(|exp| exp <= now + Duration::minutes(5));
 
-            if needs_refresh && token.refresh_token_encrypted.is_some() {
+            if (needs_refresh || (required && expired)) && token.refresh_token_encrypted.is_some() {
                 match refresh_provider_token_with_runtime(
                     db,
                     encryption_keys,
                     &token,
                     coordination_service::cluster_lease_runtime(),
+                    required,
                 )
                 .await
                 {
@@ -3649,7 +3708,26 @@ async fn materialize_active_provider_token(
                         });
                     }
                     Err(error @ AppError::Conflict(_)) => return Err(error),
+                    // A failed proactive refresh can still use a live credential.
+                    Err(AppError::ProviderConnection {
+                        reason: ProviderConnectionFailure::Temporary,
+                        ..
+                    }) if required
+                        && !expired
+                        && token.expires_at.is_some_and(|at| at > Utc::now()) => {}
                     Err(e) => {
+                        // Never mark linked keys dead on an inconclusive check.
+                        if required
+                            && !matches!(
+                                e,
+                                AppError::ProviderConnection {
+                                    reason: ProviderConnectionFailure::Ended,
+                                    ..
+                                }
+                            )
+                        {
+                            return Err(e);
+                        }
                         if let Err(transition_error) =
                             transition_legacy_keys_from_stored_token_state(db, &token, notifier)
                                 .await
@@ -3660,6 +3738,9 @@ async fn materialize_active_provider_token(
                                 error = %transition_error,
                                 "Failed to transition legacy keys after OAuth refresh failure"
                             );
+                        }
+                        if required {
+                            return Err(e);
                         }
                         tracing::warn!(
                             user_id = %user_id,
@@ -8188,6 +8269,7 @@ mod tests {
                 &first_encryption_keys,
                 &first_token,
                 &first_runtime,
+                false,
             )
             .await
         });
@@ -8202,6 +8284,7 @@ mod tests {
                 &second_encryption_keys,
                 &second_token,
                 &second_runtime,
+                false,
             )
             .await
         });

@@ -6285,16 +6285,14 @@ async fn execute_resolved_proxy_inner<'a>(
             Err(e) if node_route.is_some() => {
                 tracing::debug!(
                     service_id = %service_id,
-                    error = %e,
+                    error_code = e.error_code(),
                     "Server-side provider credentials unavailable; \
                      node agent will inject credentials"
                 );
                 vec![]
             }
             Err(e) => {
-                return Err(AppError::BadRequest(format!(
-                    "Provider credentials not available: {e}"
-                )));
+                return Err(delegation_service::dispatch_error(e));
             }
         }
     };

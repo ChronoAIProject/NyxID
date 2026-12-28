@@ -48,6 +48,25 @@ You need to be the owner or an administrator.
 To take back a link that nobody used, choose **Revoke** next to it.
 **People with access** lists everyone in the workspace.
 
+## Change a role or hand over a workspace
+
+In **Workspace settings** → **People with access**, choose **Change role**
+next to a person. Choose their new role and check what it allows before
+you confirm. You can also ask NyxBot in a private chat, for example,
+“Make Ana an admin of Fix desk.” Check the name and role, then confirm
+in the chat. NyxBot waits for your click even in Full access.
+
+An owner can make another person an owner. Administrators can switch
+people between member and viewer. In an organization workspace, only
+organization administrators can become admins or owners.
+
+Choose **Leave workspace** to leave. If you’re the last owner, choose an
+eligible member and select **Hand over and leave**. Viewers can’t take
+over. If the workspace belongs to you, its agents stop until the new
+owner turns them on and takes over their costs. Your agents stop here
+and your triggers turn off. If the new owner was added but leaving
+failed, reopen the workspace to check and leave again.
+
 ## Share an agent
 
 1. Choose **Share my agent**. If the workspace needs agents turned on,

@@ -3494,6 +3494,17 @@ on `TurnActivity`, `AssistantToolResult` (outside `data_encrypted`), and history
 - `error_code` uses a closed server-owned allowlist. Downstream product codes are
   parsed only from non-2xx, non-HTML JSON bodies of at most 64 KiB; unknown
   provider codes yield no `error_code` while retaining `downstream_status`.
+- A missing or ended required provider connection fails before dispatch with
+  `connection_unavailable` and `provider_connection_required` or
+  `provider_connection_ended`. A temporary provider failure or an inconclusive
+  check also prevents dispatch. These use `transport_unreachable` with
+  `provider_temporarily_unavailable` or `provider_connection_check_failed`.
+  Only a missing or ended connection prompts the person to connect. This
+  includes managed APEX sign-in and [terminal refresh refusals](../AI_SERVICES_ARCHITECTURE.md#legacy-provider-credentials).
+  The text uses the public provider name when available. The name has no
+  effect on the stage or error code and stays out of the structured outcome.
+  Argument validation keeps `invalid_request` and `invalid_tool_arguments`.
+  None of these failures has a downstream status.
 - `operation` is the resolved published operation name (or `request` for generic
   proxy tools), subject to credential-shaped redaction and the 120-scalar
   activity-label cap.

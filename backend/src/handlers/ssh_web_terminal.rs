@@ -269,55 +269,55 @@ async fn handle_web_terminal(
         None
     };
 
-    // ----- Check for node route -----
-    let node_route = crate::services::assistant_ssh_session::route(
-        &state,
-        session_admission.as_ref(),
+    match Box::pin(crate::services::node_routing_service::resolve_ssh_route(
+        &state.db,
         &user_id,
         &service_id,
-    )
+        &state.node_ws_manager,
+        session_admission
+            .as_ref()
+            .and_then(|admission| admission.connection()),
+        (!auth_user.allow_all_nodes).then_some(auth_user.allowed_node_ids.as_slice()),
+    ))
     .await
-    .ok()
-    .flatten();
-
-    if let Some(node_route) = node_route {
-        handle_node_web_terminal(
-            state,
-            service_id,
-            service_slug,
-            ssh_svc,
-            principal,
-            auth_mode,
-            cols,
-            rows,
-            socket,
-            user_id,
-            auth_user.api_key_id.clone(),
-            session_id,
-            started_at,
-            ip_address,
-            user_agent,
-            node_route,
-            ephemeral,
-            tele,
-            resource_owner_id,
-            billing_resolution_user_id,
-            billing_egress_permit,
-            slot_cancel,
-            session_admission,
-        )
-        .await;
-    } else {
-        tracing::warn!(
-            service_id = %service_id,
-            "Web terminal: no node agent bound to this service"
-        );
-        send_error_and_close(
-            &mut socket,
-            "No node agent is bound to this SSH service. \
-             Deploy a NyxID node agent on the target's network and bind it to this service.",
-        )
-        .await;
+    {
+        Ok(Some(node_route)) => {
+            handle_node_web_terminal(
+                state,
+                service_id,
+                service_slug,
+                ssh_svc,
+                principal,
+                auth_mode,
+                cols,
+                rows,
+                socket,
+                user_id,
+                auth_user.api_key_id.clone(),
+                session_id,
+                started_at,
+                ip_address,
+                user_agent,
+                node_route,
+                ephemeral,
+                tele,
+                resource_owner_id,
+                billing_resolution_user_id,
+                billing_egress_permit,
+                slot_cancel,
+                session_admission,
+            )
+            .await;
+        }
+        Ok(None) => {
+            send_error_and_close(
+                &mut socket,
+                "No node agent is bound to this SSH service. \
+                 Deploy a NyxID node agent on the target's network and bind it to this service.",
+            )
+            .await;
+        }
+        Err(error) => send_error_and_close(&mut socket, &error.public_message()).await,
     }
 }
 

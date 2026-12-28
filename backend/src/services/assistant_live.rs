@@ -63,6 +63,11 @@ pub enum LiveEvent {
         messages: i64,
         title_changed: bool,
     },
+    Workspace {
+        id: String,
+        user_id: String,
+        cursor: uuid::Uuid,
+    },
     /// A group or its transcript changed.
     Group {
         id: String,
@@ -141,6 +146,7 @@ impl LiveEvent {
     pub fn user_id(&self) -> Option<&str> {
         match self {
             Self::Conversation { user_id, .. }
+            | Self::Workspace { user_id, .. }
             | Self::Group { user_id, .. }
             | Self::OrgGroup { user_id, .. }
             | Self::ConnectLink { user_id, .. }
@@ -165,12 +171,20 @@ impl LiveEvent {
 #[derive(Clone, Debug)]
 pub struct AssistantLive {
     sender: broadcast::Sender<LiveEvent>,
-    owners: Arc<Mutex<HashMap<String, Owner>>>,
+    owners: Arc<Mutex<Owners>>,
     /// Whether this process's change stream is open right now. Browsers are
     /// only promised live updates (and slow their polls) while it is.
     open: watch::Sender<bool>,
     #[cfg(test)]
     pub(crate) stream_lifetime: Option<Duration>,
+}
+
+#[derive(Debug, Default)]
+struct Owners {
+    active: HashMap<String, Owner>,
+    // Reconnect hints can outlive the subscription. Forgotten positions
+    // and interrupted change streams always cause a fresh read.
+    workspace_cursors: HashMap<String, uuid::Uuid>,
 }
 
 #[derive(Debug)]
@@ -182,8 +196,9 @@ struct Owner {
 /// One browser stream's subscription; releases its slot when dropped.
 #[derive(Debug)]
 pub struct OwnerStream {
+    pub workspace_cursor: uuid::Uuid,
     pub events: broadcast::Receiver<LiveEvent>,
-    owners: Arc<Mutex<HashMap<String, Owner>>>,
+    owners: Arc<Mutex<Owners>>,
     user_id: String,
 }
 
@@ -193,10 +208,10 @@ impl Drop for OwnerStream {
             .owners
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(owner) = owners.get_mut(&self.user_id) {
+        if let Some(owner) = owners.active.get_mut(&self.user_id) {
             owner.streams = owner.streams.saturating_sub(1);
             if owner.streams == 0 {
-                owners.remove(&self.user_id);
+                owners.active.remove(&self.user_id);
             }
         }
     }
@@ -249,7 +264,14 @@ impl AssistantLive {
             .owners
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let owner = owners.entry(user_id.to_owned()).or_insert_with(|| Owner {
+        let Owners {
+            active,
+            workspace_cursors,
+        } = &mut *owners;
+        if workspace_cursors.len() >= active.len() + CAPACITY {
+            workspace_cursors.retain(|id, _| active.contains_key(id));
+        }
+        let owner = active.entry(user_id.to_owned()).or_insert_with(|| Owner {
             sender: broadcast::channel(OWNER_CAPACITY).0,
             streams: 0,
         });
@@ -257,7 +279,11 @@ impl AssistantLive {
             return None;
         }
         owner.streams += 1;
+        let workspace_cursor = *workspace_cursors
+            .entry(user_id.to_owned())
+            .or_insert_with(uuid::Uuid::new_v4);
         Some(OwnerStream {
+            workspace_cursor,
             events: owner.sender.subscribe(),
             owners: self.owners.clone(),
             user_id: user_id.to_owned(),
@@ -269,7 +295,9 @@ impl AssistantLive {
     /// every stream gets resyncs.
     pub fn publish(&self, event: LiveEvent) {
         let conversation = match &event {
-            LiveEvent::Conversation { id, .. } => Some(id.as_str()),
+            LiveEvent::Conversation { id, .. } | LiveEvent::Workspace { id, .. } => {
+                Some(id.as_str())
+            }
             LiveEvent::ChannelThread {
                 conversation_id, ..
             } => conversation_id.as_deref(),
@@ -277,18 +305,30 @@ impl AssistantLive {
         };
         if !conversation.is_some_and(super::channel_guest_access::is_hosted_conversation_namespace)
         {
-            let owners = self
+            let mut owners = self
                 .owners
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
+            // Capture the subscription and cursor under the same owner lock.
+            match &event {
+                LiveEvent::Workspace {
+                    user_id, cursor, ..
+                } => {
+                    if let Some(previous) = owners.workspace_cursors.get_mut(user_id) {
+                        *previous = *cursor;
+                    }
+                }
+                LiveEvent::Resync => owners.workspace_cursors.clear(),
+                _ => {}
+            }
             match event.user_id() {
                 Some(user_id) => {
-                    if let Some(owner) = owners.get(user_id) {
+                    if let Some(owner) = owners.active.get(user_id) {
                         let _ = owner.sender.send(event.clone());
                     }
                 }
                 None => {
-                    for owner in owners.values() {
+                    for owner in owners.active.values() {
                         let _ = owner.sender.send(event.clone());
                     }
                 }
@@ -470,6 +510,14 @@ fn pipeline() -> Vec<Document> {
         doc! {"$match": {
             "operationType": {"$in": ["insert", "update", "replace"]},
             "$or": [
+                {"ns.coll": crate::models::workspace_proposal::COLLECTION_NAME,
+                 "$or":[
+                     {"fullDocument.phase":"head"},
+                     {"fullDocument.phase":"proposal","fullDocument.generation":0},
+                     {"fullDocument.phase":"proposal","fullDocument.proposal_id":{"$regex":"^answer-D"}},
+                     {"fullDocument.phase":"proposal","$expr":{"$eq":["$fullDocument._id","$fullDocument.proposal_id"]}},
+                 ],
+                 "fullDocument.conversation_id":super::channel_guest_access::exclude_hosted_conversations()},
                 // Heartbeats are deliberately invisible to the browser live
                 // stream. They keep the durable fence alive without causing a
                 // conversation reload every ten seconds. Any other
@@ -650,6 +698,13 @@ fn decode(change: &ChangeStreamEvent<Document>) -> Option<LiveEvent> {
     }
     let full = change.full_document.as_ref()?;
     let user_id = full.get_str("user_id").ok()?.to_owned();
+    if collection == crate::models::workspace_proposal::COLLECTION_NAME {
+        return Some(LiveEvent::Workspace {
+            id: full.get_str("conversation_id").ok()?.to_owned(),
+            user_id,
+            cursor: uuid::Uuid::new_v4(),
+        });
+    }
     if collection == crate::models::assistant_acknowledgement::COLLECTION_NAME {
         return Some(LiveEvent::Approvals { user_id });
     }
@@ -809,6 +864,36 @@ mod tests {
         assert!(
             resolutions.recv().await.is_none(),
             "all duplicate group ids coalesced into one resolution"
+        );
+    }
+
+    #[test]
+    fn proposal_positions_follow_the_owner_across_streams_and_reset_on_resync() {
+        let live = AssistantLive::new();
+        let previous = live.subscribe_owner("owner").unwrap().workspace_cursor;
+        let other = live.subscribe_owner("other").unwrap().workspace_cursor;
+        assert_eq!(
+            live.subscribe_owner("owner").unwrap().workspace_cursor,
+            previous
+        );
+        let cursor = uuid::Uuid::new_v4();
+        live.publish(LiveEvent::Workspace {
+            user_id: "owner".into(),
+            id: "thread".into(),
+            cursor,
+        });
+        assert_eq!(
+            live.subscribe_owner("owner").unwrap().workspace_cursor,
+            cursor
+        );
+        assert_eq!(
+            live.subscribe_owner("other").unwrap().workspace_cursor,
+            other
+        );
+        live.publish(LiveEvent::Resync);
+        assert_ne!(
+            live.subscribe_owner("owner").unwrap().workspace_cursor,
+            cursor
         );
     }
 
@@ -1187,6 +1272,26 @@ mod tests {
         .await
         .unwrap();
         assert!(!format!("{changed:?}").contains("private title"));
+
+        db.collection::<Document>(crate::models::workspace_proposal::COLLECTION_NAME)
+            .insert_one(
+                doc! {"_id":"settings-review","proposal_id":"settings-review",
+                "phase":"proposal","user_id":"owner","conversation_id":"nyxa-1","payload":"sealed"},
+            )
+            .await
+            .unwrap();
+        let change = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(event @ LiveEvent::Workspace { .. }) = events.recv().await {
+                    return event;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(&change, LiveEvent::Workspace { id, user_id, .. }
+            if id == "nyxa-1" && user_id == "owner"));
+        assert!(!format!("{change:?}").contains("sealed"));
 
         // Group transcripts report their group; bots report activity.
         db.collection::<Document>(GROUP_MESSAGES)

@@ -489,6 +489,7 @@ export const nyxAgentWaitingSchema = z.object({
 export type NyxAgentWaiting = z.infer<typeof nyxAgentWaitingSchema>;
 
 const historyBodySchema = z.object({
+  workspace_cards: z.boolean().optional(),
   unsupported_history_items: z.number().int().positive().optional(),
   cma_operations: z.array(cmaOperationSchema).default([]),
   conversation: nyxAgentConversationSchema,

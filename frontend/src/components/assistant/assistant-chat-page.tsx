@@ -1274,7 +1274,7 @@ function NyxAgentThreadPage() {
                 workspaceSetupEnabled(user, conversation) ? (
                   <Suspense fallback={null}>
                     <WorkspaceProposals key={`${user.id}:${setupIdentityRevision}:${selectedId}`} replyTurn={lastReply?.turnId ?? undefined}
-                      messageKey={lastMessage?.renderKey ?? lastMessage?.id}
+                      messageKey={lastMessage?.renderKey ?? lastMessage?.id} available={chat.workspaceCards}
                       owner={user.id} conversation={selectedId} revision={setupIdentityRevision} />
                   </Suspense>
                 ) : undefined}

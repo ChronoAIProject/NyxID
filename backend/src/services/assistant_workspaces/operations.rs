@@ -42,6 +42,7 @@ mod leave;
 mod map;
 pub(super) mod provision;
 pub(crate) mod recurring;
+pub(super) mod roles;
 mod search;
 pub(super) mod starts;
 mod switches;
@@ -150,6 +151,7 @@ enum View {
     Recurring,
     GithubIssues,
     GithubConnections,
+    Roles,
     StartLimit,
     WorkspaceAction,
     Leave,
@@ -256,6 +258,7 @@ enum Action {
     Restore {
         revision: Revision,
     },
+    ChangeRole(roles::ChangeRole),
     StartLimit {
         proposal: String,
     },
@@ -896,7 +899,10 @@ pub(super) fn call(
         (Method::Post, Repeat::Key) => config.http.post(url),
         (Method::Post, Repeat::Natural) if name == "findWorkspaces" => config.http.post(url),
         (Method::Put, Repeat::Natural)
-            if matches!(name, "putConnection" | "putAgent" | "putAgentKey") =>
+            if matches!(
+                name,
+                "putMember" | "putConnection" | "putAgent" | "putAgentKey"
+            ) =>
         {
             config.http.put(url)
         }
@@ -943,6 +949,22 @@ impl Call {
     }
 
     pub(super) async fn send_with(self, bearer: header::HeaderValue) -> Result<Vec<u8>> {
+        self.send_checked(bearer, None).await
+    }
+
+    async fn send_directory(self, token: &DirectoryToken) -> Result<Vec<u8>> {
+        if token.invalid.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Unavailable);
+        }
+        self.send_checked(token.header.clone(), Some(&token.invalid))
+            .await
+    }
+
+    async fn send_checked(
+        self,
+        bearer: header::HeaderValue,
+        invalid: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<u8>> {
         let mut response = self
             .request
             .header(header::AUTHORIZATION, bearer.clone())
@@ -951,6 +973,11 @@ impl Call {
             .await
             .map_err(|_| Error::Unavailable)?;
         let status = response.status();
+        if status == StatusCode::UNAUTHORIZED
+            && let Some(invalid) = invalid
+        {
+            invalid.store(true, std::sync::atomic::Ordering::Release);
+        }
         let failure = status.as_u16() != self.success;
         let limit = if failure { 64 * 1024 } else { MAX_REPLY };
         if response.content_length().is_some_and(|n| n > limit as u64) {
@@ -1044,22 +1071,21 @@ pub(super) async fn setup_status(
     .map_err(|_| Error::Unavailable)?
 }
 
-async fn directory_token(state: &AppState) -> Result<header::HeaderValue> {
-    use crate::services::service_account_service;
-    let account = state.guild.as_ref().ok_or(Error::Refused)?;
-    let credential = service_account_service::authenticate_client_credentials(
-        &state.db,
-        &state.config,
-        &state.jwt_keys,
-        &account.service_account_id,
-        account.service_account_secret.expose(),
-        None,
-    )
-    .await
-    .map_err(|_| Error::Unavailable)?;
-    Ok(super::secret_header(zeroize::Zeroizing::new(
-        credential.access_token,
-    ))?)
+struct DirectoryToken {
+    header: header::HeaderValue,
+    invalid: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn directory_token(state: &AppState) -> Result<DirectoryToken> {
+    // Both addresses come from the one Guild file.
+    state.guild.as_ref().ok_or(Error::Refused)?;
+    let (token, invalid) = crate::services::guild::directory_credential(state)
+        .await
+        .ok_or(Error::Unavailable)?;
+    Ok(DirectoryToken {
+        header: super::secret_header(token)?,
+        invalid,
+    })
 }
 
 async fn directory_for(
@@ -1105,7 +1131,7 @@ async fn directory_for(
             subject: subject.clone(),
             organization_ids: organization_ids.iter().map(|id| (*id).to_owned()).collect(),
         });
-        let bytes = request.send_with(bearer.clone()).await?;
+        let bytes = request.send_directory(&bearer).await?;
         total += bytes.len();
         if total > MAX_REPLY {
             return Err(Error::Unavailable);
@@ -1137,7 +1163,7 @@ async fn directory_for(
         }
         let mut request = call(state, "getWorkspace", Some(&ws), None)?;
         request.request = request.request.header("Acting-As", &account.runtime_id);
-        let place: Workspace = parse(&request.send_with(bearer).await?)?;
+        let place: Workspace = parse(&request.send_directory(&bearer).await?)?;
         person.check(state).await?;
         if place.id != ws {
             return Err(Error::Unavailable);
@@ -1223,7 +1249,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     if query.proposal.is_some()
         && !matches!(
             query.view,
-            View::Leave | View::Recurring | View::StartLimit | View::WorkspaceAction
+            View::Leave | View::Recurring | View::StartLimit | View::WorkspaceAction | View::Roles
         )
     {
         return Err(Error::Invalid);
@@ -1335,6 +1361,12 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             ))
             .await;
         }
+        View::Roles => {
+            if item.is_some() || cursor.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(roles::review(state, person, workspace, proposal, None)).await;
+        }
         View::Leave => {
             if item.is_some() || cursor.is_some() {
                 return Err(Error::Invalid);
@@ -1436,6 +1468,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         | View::GithubConnections
         | View::StartLimit
         | View::WorkspaceAction
+        | View::Roles
         | View::Leave => Err(Error::Invalid),
         View::Identity => {
             let me: Me = parse(&bytes)?;
@@ -1677,6 +1710,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     if !matches!(
         action,
         Action::Leave { .. }
+            | Action::ChangeRole(_)
             | Action::AddComputer { .. }
             | Action::StartLimit { .. }
             | Action::ReviewProposal { .. }
@@ -1790,6 +1824,9 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 key,
             ))
             .await;
+        }
+        Action::ChangeRole(change) => {
+            return Box::pin(roles::review(state, person, workspace, None, Some(change))).await;
         }
         Action::StartLimit { proposal } => {
             if ws.is_some() {

@@ -12,6 +12,7 @@ use crate::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::services::assistant_workspaces) enum Kind {
+    Role,
     Settings,
     Action,
     Archive,
@@ -26,6 +27,7 @@ impl Kind {
         match self {
             Self::Link => cma::LINK,
             Self::End => cma::END,
+            Self::Role => ROLE,
             Self::Settings => SETTINGS,
             Self::Action | Self::Archive => ACTION,
             Self::Leave => LEAVE,
@@ -39,6 +41,7 @@ impl Kind {
             Self::End => "Review ending a CMA agent’s workspace permission",
             Self::Action => "Review a workspace change",
             Self::Archive => "Archive a workspace",
+            Self::Role => "Change a workspace role",
             Self::Settings => "Change the workspace start limit",
             Self::Leave => "Review leaving a workspace",
             Self::Computer => "Connect your computer",
@@ -50,6 +53,8 @@ impl Kind {
             "computer-"
         } else if matches!(self, Self::Action | Self::Archive) {
             "action-"
+        } else if self == Self::Role {
+            "role-"
         } else if self == Self::Settings {
             "settings-"
         } else if self == Self::Leave {
@@ -62,7 +67,9 @@ impl Kind {
         match self {
             Self::Computer => false,
             Self::Link | Self::AddComputer => true,
-            Self::End | Self::Settings | Self::Action => mode == AccessMode::AskEveryTime,
+            Self::End | Self::Settings | Self::Action | Self::Role => {
+                mode == AccessMode::AskEveryTime
+            }
             Self::Leave | Self::Archive => {
                 acks::owner_confirmation_required(mode, acks::OwnerActionClass::Destructive)
             }
@@ -116,6 +123,7 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
             | Kind::Computer
             | Kind::AddComputer
             | Kind::Settings
+            | Kind::Role
             | Kind::Action
             | Kind::Archive
     ) {
@@ -184,6 +192,8 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
                         "workspace_computer_requested"
                     } else if matches!(action, Kind::Action | Kind::Archive) {
                         "workspace_action_requested"
+                    } else if action == Kind::Role {
+                        "workspace_role_requested"
                     } else if action == Kind::Settings {
                         "workspace_settings_requested"
                     } else if action == Kind::Leave {
@@ -213,13 +223,19 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     }
     if matches!(
         action,
-        Kind::Leave | Kind::Settings | Kind::Action | Kind::Archive
+        Kind::Leave | Kind::Settings | Kind::Role | Kind::Action | Kind::Archive
     ) {
         let mut response = if card {
             json!({"acknowledgement_id":id,"status":"pending"})
         } else {
             json!({"button_id":id,"status":"owner_click_required"})
         };
+        if action == Kind::Role {
+            response["instructions"] = json!(
+                "Ask the person to review the role and confirm in chat. Nothing has changed yet. End the turn."
+            );
+            return Ok(response);
+        }
         if matches!(action, Kind::Action | Kind::Archive) {
             return Ok(response);
         }
@@ -230,7 +246,7 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
             return Ok(response);
         }
         response["instructions"] = json!(
-            "Say in one line that clicking Leave workspace ends membership, stops your agents and running work here and disables your triggers. The owner chooses a successor on the card if needed. The last owner needs to make another member an owner first. End the turn. Do not retry, redirect to a page or claim that you have left."
+            "Say in one line that clicking Leave workspace ends membership, stops your agents and running work here and disables your triggers. The owner chooses a successor on the card if needed. The last owner can hand over to an eligible member in the same step. End the turn. Do not retry, redirect to a page or claim that you have left."
         );
         return Ok(response);
     }
@@ -299,6 +315,7 @@ pub(in crate::services::assistant_workspaces) async fn open_for(
                 Kind::Action
             }
         }
+        None if kind == Kind::Role && payload["tool"] == ROLE => Kind::Role,
         None if kind == Kind::Settings && payload["tool"] == SETTINGS => Kind::Settings,
         None if kind == Kind::Leave && payload["tool"] == LEAVE => Kind::Leave,
         None if kind == Kind::Computer && button && payload["tool"] == Kind::Computer.tool() => {
@@ -361,6 +378,8 @@ impl Intent {
             "workspace_computer_confirmed"
         } else if matches!(self.action, Kind::Action | Kind::Archive) {
             "workspace_action_confirmed"
+        } else if self.action == Kind::Role {
+            "workspace_role_confirmed"
         } else if self.action == Kind::Settings {
             "workspace_settings_confirmed"
         } else if self.action == Kind::Leave {

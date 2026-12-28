@@ -38,12 +38,12 @@ async fn services(server: &MockServer, person: Person, other: &[&str], status: u
         .iter()
         .map(|id| {
             let name = if *id == NEXT { "Alex" } else { "Sam" };
-            json!({"id":id,"revision":4,"role":"owner","active":true,"display_name":name})
+            json!({"id":id,"subject":id,"effective_role":"owner","revision":4,"role":"owner","active":true,"display_name":name})
         })
         .collect();
     let first = json!({"items":[
-        {"id":ME,"revision":4,"role":"owner","active":true,"display_name":"Me"},
-        {"id":"mem_00000000000000000000000004","revision":7,"role":"owner","active":false,"display_name":"Former"}
+        {"id":ME,"subject":person.user,"effective_role":"owner","revision":4,"role":"owner","active":true,"display_name":"Me"},
+        {"id":"mem_00000000000000000000000004","revision":7,"role":"owner","active":false,"subject":"former","display_name":"Former"}
     ],"next_cursor":"rest"});
     Mock::given(method("GET"))
         .and(path(format!("{base}/members")))
@@ -459,8 +459,8 @@ async fn viewer_can_leave_a_stopped_workspace_and_only_personal_shares_here_end(
         .respond_with(ResponseTemplate::new(200).set_body_json(place))
         .mount(&server)
         .await;
-    let roster = json!({"items":[{"id":ME,"revision":1,"active":true,"role":"viewer","display_name":"Reader"},
-        {"id":NEXT,"revision":1,"active":true,"role":"owner","display_name":"Owner"}]});
+    let roster = json!({"items":[{"id":ME,"subject":person.user,"effective_role":"viewer","revision":1,"active":true,"role":"viewer","display_name":"Reader"},
+        {"id":NEXT,"subject":"other","effective_role":"owner","revision":1,"active":true,"role":"owner","display_name":"Owner"}]});
     Mock::given(path(format!("{base}/members")))
         .respond_with(ResponseTemplate::new(200).set_body_json(roster))
         .mount(&server)

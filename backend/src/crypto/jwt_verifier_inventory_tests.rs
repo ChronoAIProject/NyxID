@@ -673,14 +673,15 @@ const ALLOWLIST: &[Verifier] = &[
     ),
     v(
         "services/guild/directory.rs",
-        "connect",
+        "credential",
         "verify_token",
         1,
         "locally issued service account access token for the Guild runtime",
         "authenticate_client_credentials checks the secret, active account, scopes and \
          generation and persists the revocable token. Only its freshly issued token is \
          read with the kid-selected key, issuer and audience checks. Match its subject \
-         to getMe and the active runtime principal. Any failure blocks registration.",
+         to getMe and the active runtime principal. Any failure blocks \
+         registration and directory reads.",
     ),
     v(
         "services/oauth_broker_service.rs",

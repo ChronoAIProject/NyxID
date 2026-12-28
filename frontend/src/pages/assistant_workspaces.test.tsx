@@ -3,6 +3,7 @@ import { workspaceDraftKey } from "@/lib/assistant/search";
 import { NyxAgentAcknowledgementCard } from "@/components/assistant/nyxagent-acknowledgement-card";
 import { CardLanguageContext } from "@/components/assistant/card-language";
 import { passReason } from "@/components/assistant/workspace-map/model";
+import { RoleDecision } from "@/components/assistant/workspace-roles";
 import { LeaveDecision } from "@/components/assistant/workspace-leave";
 import { appI18n } from "@/i18n";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -151,7 +152,7 @@ beforeEach(() => {
       if (sent.action.kind === "create" && response === 0) throw new TypeError("Lost reply");
       if (sent.action.kind === "recurring") return Response.json(response === 200 ?
         sent.action.command?.action === "delete" ? { deleted: true } : { id: schedule.id, enabled: true, revision: 4 } : { error: refusal }, { status: response });
-      if (["archive", "restore", "leave"].includes(sent.action.kind) && response === 200) return Response.json({ ok: true });
+      if (["archive", "restore", "leave", "change_role"].includes(sent.action.kind) && response === 200) return Response.json({ ok: true });
       if (sent.action.kind === "switch_agent" && response === 200) {
         return Response.json({ ...agent, revision: sent.action.revision + 1, enabled: sent.action.enabled });
       }
@@ -553,6 +554,61 @@ const leaving = { workspace, organization: false, name: "Studio", review: "d".re
   { id: member.slice(0, -1) + "1", name: "<b>Alex</b>" },
   { id: member.slice(0, -1) + "2", name: "Jo" },
 ] };
+
+const roles = { workspace, name: "Studio", review: "f".repeat(64), members: [
+  { id: member, name: "Taylor", role: "owner", owns: true, choices: [] },
+  { id: leaving.owners[1]!.id, name: "Jo", role: "member", owns: false, choices: ["viewer", "admin", "owner"] },
+] };
+
+it("shows only permitted roles and explains a promotion before sending it", async () => {
+  role = "owner";
+  mapResponses(view => view === "roles" ? roles : undefined);
+  show();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  await user.click(await screen.findByRole("button", { name: "Change role" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "Change role" }));
+  const send = dialog.getByRole("button", { name: "Change role" });
+  expect(send).toBeDisabled();
+  expect(dialog.queryByRole("option", { name: "Member" })).toBeNull();
+  await user.selectOptions(dialog.getByRole("combobox"), "owner");
+  expect(dialog.getByText(/Owners manage/)).toBeVisible();
+  expect(actions).toHaveLength(0);
+  await user.click(send);
+  await waitFor(() => expect(actions).toEqual([{ kind: "change_role", member: roles.members[1]!.id, role: "owner", review: roles.review }]));
+});
+
+it.each([true, false])("requires the exact signed role click in chat, button %s", async button => {
+  mapResponses(view => view === "roles" ? { ...roles, member: roles.members[1]!.id, role: "admin", conversation: "private", button } : undefined);
+  render(<QueryClientProvider client={client}>
+    <RoleDecision proposal="request" conversation="private" deny={button ? undefined : vi.fn()} />
+  </QueryClientProvider>);
+  expect(await screen.findByText(/Admins manage/)).toBeVisible();
+  expect(screen.queryByRole("combobox")).toBeNull();
+  expect(!!screen.queryByRole("button", { name: "Deny" })).toBe(!button);
+  expect(actions).toHaveLength(0);
+  await userEvent.click(screen.getByRole("button", { name: "Change role" }));
+  expect(await screen.findByText("Role changed.")).toBeVisible();
+  expect(actions).toEqual([{ kind: "change_role", proposal: "request", member: roles.members[1]!.id, role: "admin", review: roles.review }]);
+});
+
+it.each([1, 2])("offers a handover with %s candidates and explains a partial result", async count => {
+  response = 409;
+  refusal = "owner_added_leave_unconfirmed";
+  mapResponses(view => view === "leave" ? { ...leaving, last_owner: true, candidates: leaving.owners.slice(0, count), owners: [] } : undefined);
+  show();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Leave workspace" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  const send = await dialog.findByRole("button", { name: "Hand over and leave" });
+  if (count === 2) {
+    expect(send).toBeDisabled();
+    await user.selectOptions(dialog.getByRole("combobox"), "Jo");
+  }
+  await user.click(send);
+  expect(await dialog.findByText(/The new owner was added/)).toBeVisible();
+  expect(actions).toEqual([{ kind: "leave", new_owner: leaving.owners[count - 1]!.id, review: leaving.review }]);
+});
 
 it("lets a person leave on the page after choosing a current owner", async () => {
   const user = userEvent.setup();

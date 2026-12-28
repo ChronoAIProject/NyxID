@@ -7711,16 +7711,14 @@ async fn execute_tool_resolved_inner(
                     Err(e) if node_route.is_some() => {
                         tracing::debug!(
                             service_id = %service.service_id,
-                            error = %e,
+                            error_code = e.error_code(),
                             "Server-side provider credentials unavailable; \
                              node agent will inject credentials"
                         );
                         vec![]
                     }
                     Err(e) => {
-                        return Err(AppError::BadRequest(format!(
-                            "Provider credentials not available: {e}"
-                        )));
+                        return Err(delegation_service::dispatch_error(e));
                     }
                 }
             }

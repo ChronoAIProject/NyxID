@@ -18,6 +18,7 @@ import { useAuthStore } from "@/stores/auth-store";
 const preview = z.object({
   conversation: z.string().optional(), button: z.boolean().optional(),
   workspace: workspaceId, name: z.string(), review: z.string().length(64),
+  candidates: z.array(z.object({ id: memberId, name: z.string() })).optional(),
   organization: z.boolean(), last_owner: z.boolean(), owners: z.array(z.object({ id: memberId, name: z.string() })),
 });
 type Props = {
@@ -49,7 +50,8 @@ function Review({ session, proposal, conversation, deny, disabled, close, left, 
     const code = submit.error instanceof ApiError ? submit.error.errorResponse.error : "";
     const changed = submit.error instanceof ApiError && submit.error.status >= 400 && submit.error.status < 500 && submit.error.status !== 408;
     return <div className="space-y-2">
-      <p role="alert">{code === "last_owner" ? lastOwner
+      <p role="alert">{code === "owner_added_leave_unconfirmed" ? t("The new owner was added. We couldn’t confirm that you left. Check your workspaces before trying again.")
+        : code === "last_owner" ? lastOwner
         : changed ? t("The workspace changed. Review it again before leaving.")
         : t("We couldn’t confirm that you left. Check your workspaces before trying again.")}</p>
       {changed && <Button disabled={busy || query.isFetching} onClick={async () => {
@@ -69,14 +71,15 @@ function Review({ session, proposal, conversation, deny, disabled, close, left, 
     </div>;
   }
   if (!row) return <p role="status">{t("Loading…")}</p>;
-  if (row.last_owner) return <div className="space-y-2"><p><bdi>{row.name}</bdi> · {lastOwner}</p>{cancel}</div>;
-  const owners = row.owners;
+  if (row.last_owner && !row.candidates?.length) return <div className="space-y-2"><p><bdi>{row.name}</bdi> · {lastOwner}</p>{cancel}</div>;
+  const owners = row.last_owner ? row.candidates ?? [] : row.owners;
   const ownerNames = new Set(owners.map(owner => owner.name.trim()));
   const successor = owners.length === 1 ? owners[0]?.id : choice?.review === row.review ? choice.id : undefined;
   return <section className="space-y-3 type-body [overflow-wrap:anywhere]">
     <h3 className="type-section-heading"><bdi>{row.name}</bdi></h3>
     {deny && <p>{t("Leave this workspace?")}</p>}
     <p>{t("Your agents will be archived here. Their running work will stop, and your triggers will be disabled.")}</p>
+    {row.last_owner && <p>{t("You’re the last owner. Give someone else the owner role before you leave.")}</p>}
     {owners.length === 1 && <p>{t("New owner")} · <bdi>{owners[0]?.name}</bdi></p>}
     {owners.length > 1 && <Label className="block space-y-1">
       <span>{t("New owner")}</span>
@@ -85,7 +88,7 @@ function Review({ session, proposal, conversation, deny, disabled, close, left, 
         {owners.map(owner => <option key={owner.id} value={owner.id}>{ownerNames.size === owners.length ? owner.name : `${owner.name} · ${owner.id}`}</option>)}
       </NativeSelect>
     </Label>}
-    {owners.length > 0 && <p>{t("Workspace agents will stop until the new owner turns them on and takes over their costs.")}</p>}
+    {!row.organization && owners.length > 0 && <p>{t("Workspace agents will stop until the new owner turns them on and takes over their costs.")}</p>}
     <div className="flex flex-wrap gap-2">
       {cancel}
       <Button variant="destructive" disabled={busy || (!!owners.length && !successor)} onClick={() =>
@@ -98,7 +101,7 @@ function Review({ session, proposal, conversation, deny, disabled, close, left, 
             }
           },
         })
-      }>{t("Leave workspace")}</Button>
+      }>{row.last_owner ? t("Hand over and leave") : t("Leave workspace")}</Button>
     </div>
   </section>;
 }

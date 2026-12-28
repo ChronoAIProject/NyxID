@@ -2805,8 +2805,7 @@ pub async fn reset_context(db: &Database, user_id: &str, id: &str) -> AppResult<
         .map_err(transactions::map_transaction_error)
 }
 
-/// Read metadata and its page from one MongoDB transaction snapshot so a reload
-/// never observes a cleared fence without the reply that cleared it.
+#[cfg(test)]
 pub async fn history_page(
     db: &Database,
     user_id: &str,
@@ -2814,24 +2813,64 @@ pub async fn history_page(
     limit: i64,
     before: Option<i64>,
 ) -> AppResult<(AssistantConversation, Vec<AssistantMessage>)> {
+    let (row, messages, _) = history_with_cards(db, user_id, id, limit, before, false).await?;
+    Ok((row, messages))
+}
+
+/// Read metadata and its page from one MongoDB transaction snapshot so a reload
+/// never observes a cleared fence without the reply that cleared it.
+pub(crate) async fn history_with_cards(
+    db: &Database,
+    user_id: &str,
+    id: &str,
+    limit: i64,
+    before: Option<i64>,
+    setup: bool,
+) -> AppResult<(AssistantConversation, Vec<AssistantMessage>, bool)> {
     require_public_conversation(id)?;
     let filter = owner_filter(user_id, id)?;
     let mut message_filter = doc! {"conversation_id": id, "user_id": user_id};
     if let Some(before) = before {
         message_filter.insert("seq", doc! {"$lt": before});
     }
+    #[derive(Deserialize)]
+    struct Head {
+        conversation: AssistantConversation,
+        cards: Vec<bson::Document>,
+    }
+    let lookup = setup.then(|| super::assistant_workspaces::setup::card_lookup(user_id, id));
     let mut session = db.client().start_session().await?;
     let db = db.clone();
     session
         .start_transaction()
         .and_run2(async move |session| {
             let operation: AppResult<_> = async {
-                let row = db
-                    .collection::<AssistantConversation>(CONVERSATIONS)
-                    .find_one(filter.clone())
-                    .session(&mut *session)
-                    .await?
-                    .ok_or_else(not_found)?;
+                let (row, cards) = if let Some(stage) = &lookup {
+                    let mut cursor = db
+                        .collection::<AssistantConversation>(CONVERSATIONS)
+                        .aggregate(vec![
+                            doc! {"$match":filter.clone()},
+                            doc! {"$project":{"_id":0,"conversation":"$$ROOT"}},
+                            stage.clone(),
+                        ])
+                        .with_type::<Head>()
+                        .session(&mut *session)
+                        .await?;
+                    let head = cursor
+                        .stream(&mut *session)
+                        .try_next()
+                        .await?
+                        .ok_or_else(not_found)?;
+                    (head.conversation, !head.cards.is_empty())
+                } else {
+                    let row = db
+                        .collection::<AssistantConversation>(CONVERSATIONS)
+                        .find_one(filter.clone())
+                        .session(&mut *session)
+                        .await?
+                        .ok_or_else(not_found)?;
+                    (row, false)
+                };
                 authorize_thread_read(&db, &row).await?;
                 let mut cursor = db
                     .collection::<AssistantMessage>(MESSAGES)
@@ -2843,7 +2882,7 @@ pub async fn history_page(
                 let mut rows: Vec<AssistantMessage> =
                     cursor.stream(&mut *session).try_collect().await?;
                 rows.reverse();
-                Ok((row, rows))
+                Ok((row, rows, cards))
             }
             .await;
             transactions::transaction_result(operation)
