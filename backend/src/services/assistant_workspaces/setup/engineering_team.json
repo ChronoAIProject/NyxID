@@ -17,7 +17,6 @@
   "plan": {
     "name": "Development",
     "key_prefix": "DEV",
-    "goal": "",
     "coordinator": "nyxbot",
     "agents": [
       {"ref": "nyxbot", "kind": "nyxbot", "job": "Leads the team and writes no code. Unclear faults go to Investigation, risky work to Design, building to Engineering with a reviewer, finished changes to Verification. Asks the owner only for real decisions."},
