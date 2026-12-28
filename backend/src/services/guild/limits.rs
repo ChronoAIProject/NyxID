@@ -13,10 +13,10 @@ pub(super) const SYNC_SWEEP: std::time::Duration = std::time::Duration::from_sec
 pub(super) const SYNC_LEASE: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 pub(super) const SYNC_RETRY: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 pub(super) const MAX_DEPTH: u32 = 3;
-pub(super) const CHILDREN_PER_PARENT: u32 = 16;
-pub(super) const DESCENDANTS_PER_ROOT: u32 = 48;
+pub(super) const CHILDREN_PER_PARENT: u32 = 20;
+pub(super) const DESCENDANTS_PER_ROOT: u32 = 100;
 pub(super) const OPEN_CHILDREN_ATTEMPTS: u32 = 4;
-pub(super) const STARTS_PER_ROOT: u32 = 48;
+pub(super) const STARTS_PER_ROOT: u32 = 1_000;
 pub(super) const MAX_AUTOMATIC_REPEATS: u32 = 2;
 /// Publish and verify the same per-agent limit used by the active index.
 pub(super) const fn active_per_agent() -> u32 {
@@ -27,7 +27,7 @@ pub(super) const LOCAL_RENEW_SECONDS: u64 = 10;
 pub(super) const LEASE_SECONDS: u32 = 120;
 pub(super) const HEARTBEAT_SECONDS: u64 = 40;
 pub(super) const SAFETY_SECONDS: u64 = 5;
-pub(super) const ANSWERS_PER_ROOT: u32 = 64;
+pub(super) const ANSWERS_PER_ROOT: u32 = 1_000;
 pub(super) const ANSWER_QUEUE_RETRY: chrono::TimeDelta = chrono::TimeDelta::seconds(5);
 pub(super) const REVIEW_CHARS: usize = 48_000;
 pub(super) const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -47,7 +47,7 @@ pub(crate) const MAX_LIVE_INPUTS: usize = 20;
 pub(super) const REPLAY_DAYS: i64 = 7;
 pub(super) const RUN_MINUTES: u32 = 30;
 pub(super) const CHILD_WAIT: chrono::TimeDelta = chrono::TimeDelta::hours(24);
-pub(super) const SYNTHESIS_ROUNDS: i32 = 12;
+pub(super) const SYNTHESIS_ROUNDS: i32 = 60;
 pub(super) const WAIT_STARTS: i32 = 2;
 pub(super) const RETURN_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 pub(super) const CONTACTS: usize = 25;
@@ -57,6 +57,9 @@ pub(super) const FOLLOW_UPS: u32 = 25;
 pub(super) const CHAT_CONTINUATIONS: i32 = 30;
 pub(super) const MAX_LINE_MESSAGES: u32 = 200;
 
+/// High enough that the agents of an automated workspace never reach it with
+/// the places they have. The limit that people see and set is the one of the
+/// workspace. These only stop a fault that starts work without end.
 pub(super) struct Allowance {
     pub work_hour: u32,
     pub work_day: u32,
@@ -69,17 +72,17 @@ pub(super) const fn allowance(owner: crate::models::guild_share::OwnerKind) -> A
     use crate::models::guild_share::OwnerKind;
     match owner {
         OwnerKind::Person => Allowance {
-            work_hour: 120,
-            work_day: 1_000,
-            question_hour: 240,
-            question_day: 2_000,
+            work_hour: 2_000,
+            work_day: 20_000,
+            question_hour: 4_000,
+            question_day: 40_000,
             answer_slots: 1,
         },
         OwnerKind::Organization => Allowance {
-            work_hour: 480,
-            work_day: 4_000,
-            question_hour: 960,
-            question_day: 8_000,
+            work_hour: 8_000,
+            work_day: 80_000,
+            question_hour: 16_000,
+            question_day: 160_000,
             answer_slots: 3,
         },
     }

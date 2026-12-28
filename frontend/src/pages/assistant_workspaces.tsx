@@ -1,6 +1,6 @@
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
-import { startsRange, useStartsMaximum } from "@/hooks/use-workspace-starts";
+import { startsRange, unlimitedStarts, useStartsMaximum } from "@/hooks/use-workspace-starts";
 import { WorkspaceCosts } from "@/components/assistant/workspace-costs";
 import { useOpenWorkspaceChat } from "@/components/assistant/workspace-chat-context";
 import { WorkspaceAgentChat, WorkspaceChatDirectory, WorkspaceChats } from "@/components/assistant/workspace-chat";
@@ -1129,7 +1129,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
   const [rejected, setRejected] = useState<string[]>([]);
   const [notice, setNotice] = useState("");
   const rangeId = useId();
-  const maximum = useStartsMaximum(session, workspace, open);
+  const { maximum, unlimited } = useStartsMaximum(session, workspace, open);
   const submit = useWorkspaceChange({ ...session, workspace: workspace?.id });
   const title = workspace ? translateUi("Workspace settings") : translateUi("Create workspace");
   const initialAccess: Access | "unknown" = workspace ? workspace.organization_access ?? "invite_only" : "members";
@@ -1154,6 +1154,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
       : translateUi("That prefix isn’t valid. Try {{prefix}} or enter another one.", { prefix: next }));
   }
   const organization = form.watch("organization");
+  const endless = form.watch("starts") === String(unlimitedStarts);
   const selected = form.watch("coordinator");
   const changing = !!workspace && (workspace.coordinator ?? "") !== selected;
   const candidates = picker?.agents.rows.filter(a => a.state === "active" && a.enabled) ?? [];
@@ -1241,9 +1242,11 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
                 <span>{workspace?.limits?.period_seconds && workspace.limits.period_seconds !== 86400
                   ? translateUi("Starts in {{seconds}} seconds", { seconds: workspace.limits.period_seconds })
                   : translateUi("Starts in 24 hours")}</span>
-                <Input type="number" aria-describedby={rangeId} min={1} max={maximum} onInvalid={() => setMore(true)} step={1} required {...form.register("starts")} />
+                {!endless && <Input type="number" aria-describedby={rangeId} min={1} max={maximum} onInvalid={() => setMore(true)} step={1} required {...form.register("starts")} />}
               </Label>
-              <p id={rangeId} className={secondary}>{startsRange(maximum)}</p>
+              {!endless && <p id={rangeId} className={secondary}>{startsRange(maximum)}</p>}
+              {(unlimited || endless) && <Label className="flex min-h-7 items-center gap-2"><input type="checkbox" className="accent-violet-deep" checked={endless}
+                onChange={e => form.setValue("starts", String(e.target.checked ? unlimitedStarts : 200))} />{translateUi("No limit")}</Label>}
               <p className={secondary}>{translateUi("Each run and each question to an agent counts as one start. Raising this limit can increase costs.")}</p>
             </div>}
           </div>

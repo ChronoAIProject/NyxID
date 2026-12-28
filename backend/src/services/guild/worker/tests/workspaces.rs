@@ -585,11 +585,11 @@ async fn history(db: &Database, n: u32, time: DateTime) {
 }
 
 #[tokio::test]
-async fn the_121st_start_waits_for_the_oldest_admission_and_two_servers_cannot_spend_the_last_slot()
-{
+async fn a_full_hour_waits_for_the_oldest_admission_and_two_servers_cannot_spend_the_last_slot() {
     let db = offered(&["a", "b", "c"]).await;
     let at = Utc::now() - chrono::TimeDelta::minutes(38);
-    history(&db, 119, DateTime::from_chrono(at)).await;
+    let most = limits::allowance(crate::models::guild_share::OwnerKind::Person).work_hour;
+    history(&db, most - 1, DateTime::from_chrono(at)).await;
     let one = next_offer(&db).await;
     let two = next_offer(&db).await;
     let (a, b) = tokio::join!(store::reserve(&db, &one), store::reserve(&db, &two));
@@ -647,7 +647,7 @@ async fn a_continuation_needs_an_agent_slot_but_can_pass_full_root_and_daily_win
         let db = offered(&["a", "b"]).await;
         history(
             &db,
-            999,
+            limits::allowance(crate::models::guild_share::OwnerKind::Person).work_day - 1,
             DateTime::from_chrono(Utc::now() - chrono::TimeDelta::hours(8)),
         )
         .await;
@@ -766,7 +766,7 @@ async fn capacity_hints_cross_replicas_on_wait_and_clear() {
 }
 
 async fn full_goal(db: &Database, oldest: DateTime) {
-    history(db, 48, DateTime::now()).await;
+    history(db, limits::STARTS_PER_ROOT, DateTime::now()).await;
     let queue = db.collection::<Document>(COLLECTION_NAME);
     queue
         .update_many(
@@ -860,8 +860,10 @@ async fn the_latest_release_wins_between_the_owner_and_goal_windows() {
     full_goal(&db, DateTime::from_chrono(goal_start)).await;
     let queue = db.collection::<Document>(COLLECTION_NAME);
     let hour_start = now - chrono::TimeDelta::minutes(12);
+    let others = limits::allowance(crate::models::guild_share::OwnerKind::Person).work_hour
+        - limits::STARTS_PER_ROOT;
     queue
-        .insert_many((0..73).map(|n| {
+        .insert_many((0..=others).map(|n| {
             doc! {"workspace_id":"a","user_id":"owner","item":format!("other-{n}"),
             "root":format!("other-{n}"),"admitted_at":DateTime::from_chrono(hour_start)}
         }))
@@ -889,7 +891,8 @@ async fn organization_starts_share_one_budget_and_notices_go_only_to_its_admins(
         .await
         .unwrap();
     let at = DateTime::from_chrono(Utc::now() - chrono::TimeDelta::minutes(35));
-    history(&db, 479, at).await;
+    let most = limits::allowance(crate::models::guild_share::OwnerKind::Organization).work_hour;
+    history(&db, most - 1, at).await;
     let first = next_offer(&db).await;
     let active = store::reserve(&db, &first).await.unwrap().unwrap();
     queue

@@ -685,7 +685,7 @@ fn revision(
         .map(u64::from)
         .or_else(|| previous.and_then(|p| p["daily_starts"].as_u64()))
         .unwrap_or(u64::from(DEFAULT_DAILY_STARTS));
-    if !(1..=100_000).contains(&daily) {
+    if !u32::try_from(daily).is_ok_and(schema::valid_starts) {
         return Err(schema::issue("daily_starts", "invalid_count"));
     }
     // Keep display preferences outside the closed plan read by older
@@ -772,6 +772,12 @@ pub(crate) async fn tool(
     }
 }
 
+/// Departments, roles and rules of a development team that NyxBot adapts.
+fn engineering_team() -> Result<Value> {
+    serde_json::from_str(include_str!("setup/engineering_team.json"))
+        .map_err(|_| Error::Unavailable)
+}
+
 async fn propose(
     state: &AppState,
     chat: &ChatAuthority,
@@ -812,6 +818,9 @@ async fn propose(
         return Box::pin(store::draft_share(state, chat, args)).await;
     }
     if name == "inspect_workspace_setup" {
+        if args.get("team").is_some() {
+            return engineering_team();
+        }
         let result = if let Some(ws) = args["workspace_id"].as_str() {
             if args.get("proposal_id").is_some() {
                 return Err(Error::Invalid);
@@ -876,8 +885,7 @@ async fn propose(
     let daily = args
         .get("daily_starts")
         .map(|value| {
-            serde_json::from_value(value.clone())
-                .map_err(|_| schema::issue("daily_starts", "invalid_count"))
+            schema::starts(value).ok_or_else(|| schema::issue("daily_starts", "invalid_count"))
         })
         .transpose()?;
     let payload = revision(&plan, next, prior.as_ref(), actor, ready, daily)?;

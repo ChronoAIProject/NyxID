@@ -502,7 +502,6 @@
   "Endpoint already deleted": "端点已删除",
   "Endpoint already updated": "端点已更新",
   "Endpoint update verified.": "端点更新已验证。",
-  "Enter a whole number from 1 to 5,000.": "请输入 1 到 5,000 之间的整数。",
   "Enter a whole number from 1 to {{maximum}}.": "请输入 1 到 {{maximum}} 之间的整数。",
   "Enter code": "输入代码",
   "Enter one unique specialty=model pair per line.": "每行输入一个不重复的专业领域=模型组合。",

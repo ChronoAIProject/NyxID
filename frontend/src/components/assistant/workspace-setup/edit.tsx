@@ -1,4 +1,4 @@
-import { dailyStarts, startsRange } from "@/hooks/use-workspace-starts";
+import { dailyStarts, startsRange, unlimitedStarts } from "@/hooks/use-workspace-starts";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { Plus, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
@@ -219,9 +219,12 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
         {hint("organization_id")}
         {card.daily_starts !== undefined && <div className="space-y-1">
           <Label className="block">{t("Starts in 24 hours")}
-            <Input className={field} aria-describedby={rangeId} type="number" required min={1} max={dailyStarts} step={1} value={daily} onChange={e => setDaily(e.target.value)} />
+            {daily !== String(unlimitedStarts) &&
+              <Input className={field} aria-describedby={rangeId} type="number" required min={1} max={dailyStarts} step={1} value={daily} onChange={e => setDaily(e.target.value)} />}
           </Label>
-          <p id={rangeId} className="type-secondary text-muted-foreground">{startsRange(dailyStarts)}</p>
+          {daily !== String(unlimitedStarts) && <p id={rangeId} className="type-secondary text-muted-foreground">{startsRange(dailyStarts)}</p>}
+          <Label className={check}><input type="checkbox" checked={daily === String(unlimitedStarts)}
+            onChange={e => setDaily(String(e.target.checked ? unlimitedStarts : 200))} />{t("No limit")}</Label>
         </div>}
         {hint("daily_starts")}
         <Label className="block">{t("Goal")}<Textarea className={field} maxLength={2000} {...form.register("goal")} /></Label>

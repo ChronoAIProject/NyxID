@@ -341,8 +341,9 @@ async fn refused(state: &AppState, thread: &AssistantConversation, retry_last: b
         "title":"Another part","goal":"Repeat the review"});
     if retry_last {
         let mut retry = args.clone();
-        retry["title"] = json!("Part 16");
-        retry["goal"] = json!("Complete step 16");
+        let last = limits::CHILDREN_PER_PARENT;
+        retry["title"] = json!(format!("Part {last}"));
+        retry["goal"] = json!(format!("Complete step {last}"));
         let (receipt, error) = Box::pin(execute_tool(
             state,
             &chat,
@@ -367,7 +368,7 @@ async fn refused(state: &AppState, thread: &AssistantConversation, retry_last: b
 }
 
 #[tokio::test]
-async fn workspace_seventeenth_part_gets_a_clear_refusal() {
+async fn workspace_one_part_too_many_gets_a_clear_refusal() {
     registration::TEST_READY
         .scope(
             (),
@@ -377,7 +378,7 @@ async fn workspace_seventeenth_part_gets_a_clear_refusal() {
                 let (held, session) = ready(&state).await;
                 let (_, thread) = start(&state, &Driver::default(), &held, &session).await;
                 response(db, &thread).await;
-                for n in 1..=16 {
+                for n in 1..=limits::CHILDREN_PER_PARENT as _ {
                     Box::pin(requester::create::reserve(&state, &thread, part(n)))
                         .await
                         .unwrap();
@@ -394,7 +395,7 @@ async fn workspace_seventeenth_part_gets_a_clear_refusal() {
                         .count_documents(doc! {})
                         .await
                         .unwrap(),
-                    16
+                    u64::from(limits::CHILDREN_PER_PARENT)
                 );
                 server.abort();
                 db.drop().await.unwrap();
@@ -458,12 +459,35 @@ async fn workspace_old_worker_cannot_take_a_later_round_after_drain() {
         .await
 }
 
+// Enough parts to reach the last round when the run starts that close to it.
+const LAST: usize = 12;
+
 async fn successive_parts(count: usize, switch_off: bool) {
     let (state, _, stub, server) = guild::sync::tests::fixture().await;
     let db = &state.db;
     let (held, session) = ready(&state).await;
     let driver = Driver::default();
     let (mut row, mut thread) = start(&state, &driver, &held, &session).await;
+    let skipped = if count == LAST {
+        limits::SYNTHESIS_ROUNDS - LAST as i32
+    } else {
+        0
+    };
+    if skipped > 0 {
+        jobs(db)
+            .update_one(store::local(&row), doc! {"$set":{"round":skipped}})
+            .await
+            .unwrap();
+        db.collection::<Document>(crate::models::assistant_conversation::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&thread.id},
+                doc! {"$set":{"active_turn.guild.round":skipped}},
+            )
+            .await
+            .unwrap();
+        row = store::owned(db, &row).await.unwrap();
+        thread = engine::get(db, &row.user_id, &thread.id).await.unwrap();
+    }
     for n in 1..=count {
         response(db, &thread).await;
         let link = Box::pin(requester::create::reserve(&state, &thread, part(n)))
@@ -586,7 +610,7 @@ async fn successive_parts(count: usize, switch_off: bool) {
         }
         row = store::owned(db, &draft).await.unwrap();
         thread = engine::get(db, &row.user_id, &thread.id).await.unwrap();
-        assert_eq!(row.round, n as i32);
+        assert_eq!(row.round, skipped + n as i32);
         assert_eq!(row.admitted_at, draft.admitted_at);
         if n == 2 {
             store::renew(db, &row).await.unwrap();
@@ -601,7 +625,7 @@ async fn successive_parts(count: usize, switch_off: bool) {
         }
     }
     response(db, &thread).await;
-    if count == 12 {
+    if count == LAST {
         assert!(
             thread
                 .active_turn
@@ -656,7 +680,7 @@ async fn workspace_coordinator_completes_five_successive_parts() {
 #[tokio::test]
 async fn workspace_last_round_refuses_more_parts_and_blocking_questions() {
     registration::TEST_READY
-        .scope((), Box::pin(successive_parts(12, false)))
+        .scope((), Box::pin(successive_parts(LAST, false)))
         .await
 }
 

@@ -1,4 +1,5 @@
 import { PlanIssue } from "@/hooks/use-workspace-setup";
+import { dailyStarts, startsRange } from "@/hooks/use-workspace-starts";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Proposal, PlanAgent, ResolvedAgent } from "@/schemas/workspace-setup";
 
@@ -74,7 +75,7 @@ export function failure(error: Error) {
       case "invalid_goal": return t("Enter a goal of up to 2,000 characters.");
       case "invalid_job": return t("Enter a one-line job of up to 240 characters.");
       case "invalid_name": return t("Enter a valid, unique name.");
-      case "invalid_count": return error.path === "daily_starts" ? t("Enter a whole number from 1 to 5,000.") : t("Select fewer items.");
+      case "invalid_count": return error.path === "daily_starts" ? startsRange(dailyStarts) : t("Select fewer items.");
       default: return t("Check this field and try again.");
     }
   }
