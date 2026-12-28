@@ -1198,11 +1198,18 @@ imply an individual balance or a reset date.
 **Board** (`board=1`) shows the work of a workspace in columns, from left to
 right **To do**, **In progress**, **Waiting**, **Needs you**, **In review**
 and **Done**. An item is in one column only. It is in **Needs you** while
-someone asked this person about it, or while it needs an approval that only
-this person can give. For work of a department only the owner of the waiting
-agent gets `approval_agent` with the item, so only their Board shows it in
-**Needs you**. Failed, canceled and rejected work is in **Done** with
-its own mark.
+someone asked this person about it or they can give the pending permission.
+Only the personal agent's owner gets `approval_agent` with the item.
+Failed, canceled and rejected work is in **Done** with its own mark.
+
+On the Board, List, Map and work page, **Review** opens the exact personal
+permission card. Back returns to the previous page. For an organization
+agent, **Review** opens the existing request dialog in place. The server
+supplies the reference for both. An open question, review, routing request
+or decision addressed to this person links to its action on the work page.
+The decision dialog shows the reason, including a spending limit, and any
+details before the person chooses an option.
+The List shares the Board's open question read and automatic page limit.
 
 A card names the agent that has claimed the work, also when the work was
 given to a department. It shows the department, the item that it is a part
@@ -1228,15 +1235,16 @@ last change. A stream gap bypasses this delay.
 
 Filters by department, agent and goal apply to every column. **Goals only**
 hides the parts of a goal. On a narrow screen one column shows at a time and
-starts with work that is going on. The Board changes nothing. Assign, answer,
-review and cancel in the details of an item.
+starts with work that is going on. Assign, answer and cancel in the details
+of an item. Permission reviews use the card or dialog described above.
 
 ### Map
 
 The workspace opens in **List**. **Map** opens Team (`map=team`).
 **Work** (`map=work`) and **Show on map** follow the goal containing the
 selected `item`. The [Map reads](14-guild.md#map-reads) refresh through the
-board stream. The Map is read-only. Item links open the usual details.
+board stream. Item links open the usual details. **Review** opens the
+same request as on the [Board](#board).
 
 Team places the appointed coordinator above one column per top-level
 department. Columns wrap on narrow screens. The graph, phone tree and

@@ -285,6 +285,55 @@ impl HistoryCache {
     }
 }
 
+async fn viewer_names(
+    state: &AppState,
+    viewer: &str,
+    id: &str,
+    deadline: Instant,
+    directory: &OnceCell<Option<Directory>>,
+) -> Option<(Instant, Arc<Names>)> {
+    state
+        .guild
+        .as_ref()?
+        .history_labels
+        .resolve(viewer, id, deadline, async {
+            let workspace = WorkspaceId::try_from(id.to_owned()).ok()?;
+            let directory = directory
+                .get_or_init(|| async { Directory::connect(state).await.ok() })
+                .await
+                .as_ref()?;
+            let mut b = directory
+                .lookup(
+                    workspace,
+                    viewer,
+                    crate::models::guild_share::OwnerKind::Person,
+                    true,
+                )
+                .await
+                .ok()??;
+            if b.names.failed || !b.names.organization(&state.db, viewer, &b.info.owner).await {
+                return None;
+            }
+            Some(b.names)
+        })
+        .await
+}
+
+pub(super) async fn workspace_names(
+    state: &AppState,
+    viewer: &str,
+    id: &str,
+) -> Option<Arc<Names>> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (expires, names) = timeout_at(
+        deadline,
+        viewer_names(state, viewer, id, deadline, &OnceCell::new()),
+    )
+    .await
+    .ok()??;
+    (expires > Instant::now()).then_some(names)
+}
+
 // Render the already-authorized page only. No display names on the durable
 // message, confirmed action, dispatch request or replay identity.
 pub(crate) async fn present(
@@ -300,9 +349,9 @@ pub(crate) async fn present(
         .chain(rows.iter().rev().flat_map(labels))
         .map(|l| l.workspace.clone())
         .collect();
-    let Some(config) = state.guild.as_ref().filter(|_| !workspaces.is_empty()) else {
+    if state.guild.is_none() || workspaces.is_empty() {
         return;
-    };
+    }
     let mut book = HashMap::new();
     let deadline = Instant::now() + Duration::from_secs(2);
     // A warm page does not even open the runtime connection. Cold entries
@@ -313,31 +362,7 @@ pub(crate) async fn present(
             if Instant::now() >= deadline {
                 break;
             }
-            let names = config
-                .history_labels
-                .resolve(viewer, &id, deadline, async {
-                    let workspace = WorkspaceId::try_from(id.clone()).ok()?;
-                    let directory = directory
-                        .get_or_init(|| async { Directory::connect(state).await.ok() })
-                        .await
-                        .as_ref()?;
-                    let mut b = directory
-                        .lookup(
-                            workspace,
-                            viewer,
-                            crate::models::guild_share::OwnerKind::Person,
-                            true,
-                        )
-                        .await
-                        .ok()??;
-                    if b.names.failed
-                        || !b.names.organization(&state.db, viewer, &b.info.owner).await
-                    {
-                        return None;
-                    }
-                    Some(b.names)
-                })
-                .await;
+            let names = viewer_names(state, viewer, &id, deadline, &directory).await;
             if let Some(names) = names {
                 book.insert(id, names);
             }

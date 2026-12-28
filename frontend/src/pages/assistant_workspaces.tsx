@@ -14,12 +14,14 @@ import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents"
 import { WorkCost, WorkSearch } from "@/components/assistant/workspace-work";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
-import { offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
+import { WorkReview } from "@/components/assistant/workspace-reviews";
+import { wait, type Wait } from "@/schemas/workspace-map";
+import { myAsk, offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
 import { CreationNotice, CreationRepair } from "@/components/assistant/workspace-leadership";
 import { AgentKeys } from "@/components/assistant/workspace-agent-keys";
 import { AddComputer, ComputerStatus, ConnectComputer } from "@/components/assistant/workspace-computer";
 import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
-import { lazy, Suspense, useId, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useId, useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
 import { DepartmentRouting, Departments, DirectoryStatus } from "@/components/assistant/workspace-departments";
 import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker, WorkspaceSharingIssues } from "@/components/assistant/workspace-agents";
@@ -443,6 +445,14 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   const matches = useWorkspacePages({ ...board, view: "work", filters: { q } }, schema.workItem,
     { enabled: !!q && !item && !activity && !tasks });
   const visible = q ? matches : work;
+  const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
+  const listWaits = guild && writable && !activity && (!!item || (!tasks && visible.rows.some(row => !finished.includes(row.status))));
+  const waits = useWorkspacePages({ ...board, view: "waits" }, wait, { enabled: listWaits });
+  const { fetchNextPage, isFetching, hasNextPage, isError } = waits;
+  const moreWaits = listWaits && hasNextPage && !isFetching && !isError && (waits.data?.pages.length ?? 0) < 5;
+  useEffect(() => {
+    if (moreWaits) void fetchNextPage({ cancelRefetch: false });
+  }, [moreWaits, fetchNextPage]);
   const noAgents = agents.isSuccess && !agents.hasNextPage && !agents.rows.length;
   const empty = noAgents && !work.rows.length && !work.hasNextPage;
   const [shareFrom, setShareFrom] = useState<HTMLButtonElement | null>(null);
@@ -464,7 +474,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     return found || [label(actor.type), actor.id?.slice(-6)].filter(Boolean).join(" · ");
   };
   const picker: Picker = {
-    workspace,
+    workspace, waits: listWaits ? waits.rows : [],
     agents, departments, who, labels, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
     computers: new Set([...(workspace.computer_runtimes ?? []), ...connections.rows.filter(c => c.computer).map(c => c.runtime_id)]),
     member: identity.isSuccess ? identity.data : null,
@@ -485,7 +495,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     {participant && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
       opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
     <WorkspaceChatDirectory board={board}>
-    {item ? <Detail key={item} board={board} id={item} picker={picker} writable={writable} /> : <>
+    {item ? <Detail key={ask ?? item} board={board} id={item} picker={picker} writable={writable} /> : <>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0"><div className={secondary}>{(activity && organization) || ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
         <div className="flex flex-wrap items-center gap-2">
@@ -522,7 +532,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           board={board} workspace={workspace} organization={organization} work={work} agents={agents}
           members={members} departments={departments} me={picker.member} problem={problem} />
       </Suspense> : tasks ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
-        <WorkspaceBoard board={board} work={work} agents={agents} departments={departments} me={picker.member} who={who} label={label} problem={problem}
+        <WorkspaceBoard writable={writable} board={board} work={work} agents={agents} departments={departments} me={picker.member} who={who} label={label} problem={problem}
           reason={(entry) => [waitFor(entry, picker), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
           approves={(entry) => !!picker.member && approver(entry, picker)?.id === picker.member} />
       </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
@@ -554,6 +564,10 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
             </section>;
           })}
           <More query={visible} />
+          {listWaits && (waits.isError || (waits.hasNextPage && (waits.data?.pages.length ?? 0) >= 5)) &&
+            <section><h2 className="type-section-heading">{translateUi("Questions and reviews")}</h2>
+              <Feedback query={waits} /><More query={waits} />
+            </section>}
         </div>
         <aside className="min-w-0 lg:border-l lg:border-hairline lg:pl-6">
           <Departments board={board} editable={writable && manage} departments={departments}
@@ -622,6 +636,9 @@ function approver(item: Item, picker: Picker) {
 
 function waitFor(item: Item, picker: Picker) {
   const wait = item.waiting_for;
+  if (item.approval_owner) return translateUi("Waiting for {{name}}", { name: item.approval_owner });
+  if (item.approval_review) return translateUi("Waiting for you");
+  if (item.local_wait?.reason === "review" || item.local_wait?.reason === "approval") return null;
   const owner = approver(item, picker);
   if (owner !== undefined) {
     if (!owner) return translateUi("Decision needed");
@@ -670,9 +687,11 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
         <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
         {away && <OfflineWork label={away} />}
         {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
-        <Capacity wait={item.local_wait} />
+        {!item.approval_review && <Capacity wait={item.local_wait} />}
       </div><ChevronRight className="size-4 shrink-0 text-text-tertiary" />
     </Link>
+    {writable && !finished.includes(item.status) && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
+      approval={item.approval_review} ask={myAsk(picker.waits.filter(q => q.item === item.id), picker.member, item.unknown_review)} />}
     {away && writable && planner(item, picker) && <QuickReassign board={board} item={item} picker={picker} />}
   </div>;
 }
@@ -721,6 +740,7 @@ function ResumeWork({ board, item, run }: { board: Board; item: string; run: str
 }
 
 type Picker = {
+  waits: Wait[];
   workspace: WorkspaceInfo;
   computers: Set<string>;
   labels: ReturnType<typeof workspaceLabels>;
@@ -780,7 +800,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const { who, member } = picker;
   const request = { ...board, item: id };
   const detail = useWorkspaceRead({ ...request, view: "item" }, schema.workItem);
-  const { ask } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { ask, board: fromBoard } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const [activeAsk, setActiveAsk] = useState(ask);
   const questions = useWorkspacePages({ ...request, view: "questions" }, schema.question);
   // The linked question can be outside the first page. Read it directly
   // and keep the same recipient and live-state checks as the list.
@@ -821,6 +842,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const away = offlineAssignee(item, picker);
   const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
   const open = !finished.includes(item.status);
+  const mine = myAsk(rows.filter(q => q.state === "open").map(q => ({ id: q.id, kind: q.body.kind, to: q.to })), member, item.unknown_review);
+  const pending = mine ?? myAsk(picker.waits.filter(q => q.item === id && !rows.some(row => row.id === q.id)), member, item.unknown_review);
   const round = current?.body.round ?? (open && item.waiting_for?.type !== "decision" && item.revisions_requested != null
     ? item.revisions_requested + 1 : last?.body.round);
   const shownWorker = item.service_wait ? { type: "agent" as const, id: item.service_wait.agent } : item.assignee;
@@ -840,6 +863,13 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         {translateUi("Started from {{key}}", { key: item.started_from.key })}
       </Link>}
       {waitFor(item, picker) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item, picker)}</p>}
+      {writable && open && (item.approval_review || pending) && <div className="mt-2">
+        <WorkReview key={item.approval_review?.card} board={board} item={id} approval={item.approval_review}
+          ask={pending} fromBoard={!!fromBoard} focus={mine ? () => {
+            if (rows.find(q => q.id === mine)?.body.kind === "review") document.getElementById(mine)?.focus();
+            else setActiveAsk(mine);
+          } : undefined} />
+      </div>}
       {item.holds.includes("limit") && <LimitHold board={board} item={item} unit={picker.workspace.spend_unit}
         settings={picker.manage && writable && <WorkspaceForm session={board} workspace={picker.workspace} picker={picker} />} />}
       {item.unknown_review && <p className={secondary}>{translateUi("Another kind of review")}</p>}
@@ -853,7 +883,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       </p>}
       {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
       <ServiceWait job={item.service_wait} />
-      <Capacity wait={item.local_wait} />
+      {!item.approval_review && <Capacity wait={item.local_wait} />}
       <WorkCost cost={item.cost} unit={picker.workspace.spend_unit} />
       {away && <OfflineWork label={away} />}
       {writable && !open && item.revision && <CopyWork board={board} item={item} member={member} />}
@@ -883,6 +913,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         {ask && <Feedback query={selected} />}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
           {rows.map((q) => <Ask key={q.id} linked={q.id === ask} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
+            dialog={{ open: activeAsk === q.id, onOpen: value => setActiveAsk(value ? q.id : undefined) }}
             answerable={writable && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
         </Section>
         <Section title={translateUi("Comments")} query={comments} empty={translateUi("No comments yet.")}>
@@ -919,12 +950,17 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   </>;
 }
 
-function Ask({ board, question: q, picker, answerable, unknownReview, linked }: { linked?: boolean; unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
+type AskDialog = { open: boolean; onOpen: (value: boolean) => void };
+
+function Ask({ board, question: q, picker, answerable, unknownReview, linked, dialog }: { dialog?: AskDialog; linked?: boolean; unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
   const { who } = picker;
   const reason = passReason(q.pass_reason);
   const previous = q.state === "canceled" && q.to.type === "agent" ? q.to : q.escalated_from;
   const options = q.body.options?.filter((v): v is Decision => !(unknownReview && v === "accept") && ["accept","cancel","continue","reassign"].includes(v));
-  return <article className="space-y-2 rounded-lg border border-hairline p-4">
+  useEffect(() => {
+    if (linked && q.body.kind === "review") document.getElementById(q.id)?.focus();
+  }, [linked, q.body.kind, q.id]);
+  return <article id={q.id} tabIndex={-1} className="space-y-2 rounded-lg border border-hairline p-4 focus-visible:outline-violet-deep">
     <p className={secondary}>{who(q.from)}{" "}
       {q.from.type === "agent" && <WorkspaceAgentChat id={q.from.id} name={who(q.from)} />}
       {" → "}{who(q.to)}{" "}
@@ -946,9 +982,11 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked }: 
     <p className={prose}>{q.body.text ?? q.body.detail ?? q.body.declined_reason ?? label(q.body.kind)}</p>
     {q.answer && <p className={prose}>{[q.answer.verdict && label(q.answer.verdict), q.answer.text,
       q.answer.feedback, q.answer.choice && label(q.answer.choice), q.answer.note, q.answer.assignee && who(q.answer.assignee)].filter(Boolean).join(" · ")}</p>}
-    {answerable && q.body.kind === "routing" && <Change board={board} kind="route" target={q.id} picker={picker} />}
-    {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options} initialOpen={linked} />}
-    {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} initialOpen={linked} question={q.body.text} />}
+    {answerable && q.body.kind === "routing" && <Change board={board} kind="route" target={q.id} picker={picker}
+      initialOpen={linked} dialog={dialog} question={[q.body.unclaimed && stopReason("unclaimed"), q.body.declined_reason].filter(Boolean).join("\n")} />}
+    {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options}
+      initialOpen={linked} dialog={dialog} question={[q.body.reason && stopReason(q.body.reason), q.body.detail].filter(Boolean).join("\n")} />}
+    {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} initialOpen={linked} dialog={dialog} question={q.body.text} />}
     {answerable && !unknownReview && q.body.kind === "review" && <div className="flex flex-wrap gap-2">
       <Change board={board} kind="accept" target={q.id} />
       <Change board={board} kind="revise" target={q.id} />
@@ -982,14 +1020,20 @@ function decisionLabel(choice: Decision) {
   return label(choice);
 }
 
-function Change({ board, kind, item, target = "", picker, choices = [], options = [], restart, current, working, initialOpen, question, onOpen }: {
+function Change({ board, kind, item, target = "", picker, choices = [], options = [], restart, current, working, initialOpen, question, onOpen, dialog }: {
+  dialog?: AskDialog;
   initialOpen?: boolean; question?: string; item?: Item; onOpen?: (value: boolean) => void;
   board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[];
   options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
 }) {
   const navigate = useNavigate();
-  const [open, toggle] = useState(initialOpen ?? false);
-  const setOpen = (value: boolean) => { toggle(value); onOpen?.(value); };
+  const [localOpen, toggle] = useState(initialOpen ?? false);
+  const open = dialog?.open ?? localOpen;
+  const setOpen = (value: boolean) => {
+    if (dialog) dialog.onOpen(value);
+    else toggle(value);
+    onOpen?.(value);
+  };
   const [checks, setChecks] = useState(0);
   const submit = useWorkspaceChange(board);
   const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "" } });

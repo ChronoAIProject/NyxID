@@ -336,9 +336,26 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
         .unwrap();
         assert_eq!(list.0.len(), 1);
         mode(db, &row.agent_id, "nyxmode").await;
-        department_approval(&state, &row, true).await;
+        *stub.owner_display.lock().unwrap() = Some("Another member".into());
+        Box::pin(approval_links(&state, &row, true)).await;
+        let cards = db.collection::<Document>(ACKS);
+        cards
+            .update_one(
+                doc! {"_id":&card.id},
+                doc! {"$set":{"expires_at":DateTime::now()}},
+            )
+            .await
+            .unwrap();
+        Box::pin(approval_links(&state, &row, false)).await;
+        cards
+            .update_one(
+                doc! {"_id":&card.id},
+                doc! {"$set":{"expires_at":DateTime::from_chrono(card.expires_at)}},
+            )
+            .await
+            .unwrap();
         decide().await.unwrap();
-        department_approval(&state, &row, false).await;
+        Box::pin(approval_links(&state, &row, false)).await;
     }
     assert!(decide().await.is_err());
     let cards = db.collection::<AssistantAcknowledgement>(ACKS);
@@ -618,33 +635,127 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
     db.drop().await.unwrap();
 }
 
-/// Work for a department names no agent. Only the owner learns whose approval it needs.
-async fn department_approval(state: &AppState, row: &Run, open: bool) {
+async fn approval_links(state: &AppState, row: &Run, open: bool) {
     use guild::capacity::{Surface, annotate};
     let mut item = work();
     item["status"] = json!("waiting");
     item["waiting_for"] = json!({"type":"authorization","reason":"Waiting for you"});
-    let assigned = item.clone();
-    item["assignee"] = json!({"type":"department","id":id("dep")});
-    for (page, department) in [(item, true), (assigned, false)] {
+    let mut department = item.clone();
+    department["assignee"] = json!({"type":"department","id":id("dep")});
+    let mut wrong = item.clone();
+    wrong["assignee"]["id"] = json!(format!("agt_{:026}", 2));
+    for (page, matches) in [(item, true), (department, true), (wrong, false)] {
         for viewer in [Some(row.user_id.as_str()), Some("other"), None] {
+            let mine = open && matches && viewer == Some(row.user_id.as_str());
             let mut one = page.clone();
             let mut list = json!({"items":[page.clone()]});
-            annotate(state, &row.workspace_id, viewer, Surface::Item, &mut one)
+            let mut tree = list.clone();
+            tree["items"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("waiting_for");
+            tree["items"][0]["holder"] = party();
+            let mut facts = list.clone();
+            Box::pin(annotate(
+                state,
+                &row.workspace_id,
+                viewer,
+                Surface::Facts,
+                &mut facts,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(facts, list);
+            Box::pin(annotate(
+                state,
+                &row.workspace_id,
+                viewer,
+                Surface::Item,
+                &mut one,
+            ))
+            .await
+            .unwrap();
+            for page in [&mut list, &mut tree] {
+                Box::pin(annotate(
+                    state,
+                    &row.workspace_id,
+                    viewer,
+                    Surface::Items,
+                    page,
+                ))
                 .await
                 .unwrap();
-            annotate(state, &row.workspace_id, viewer, Surface::Items, &mut list)
-                .await
-                .unwrap();
-            let expected = if open && department && viewer == Some(row.user_id.as_str()) {
-                json!(row.remote_id)
-            } else {
-                Value::Null
-            };
-            assert_eq!(one["approval_agent"], expected);
-            assert_eq!(list["items"][0]["approval_agent"], expected);
+            }
+            for result in [&one, &list["items"][0], &tree["items"][0]] {
+                if open && matches && viewer == Some("other") {
+                    assert_eq!(result["approval_owner"], "Test");
+                } else {
+                    assert!(result.get("approval_owner").is_none());
+                }
+                if mine {
+                    assert_eq!(
+                        result["approval_review"],
+                        json!({"conversation":row.conversation_id,"card":row.card})
+                    );
+                    assert_eq!(result["approval_agent"], row.remote_id);
+                } else {
+                    assert!(result.get("approval_review").is_none());
+                    assert!(result.get("approval_agent").is_none());
+                    assert!(!result.to_string().contains(row.card.as_ref().unwrap()));
+                    assert!(
+                        !result
+                            .to_string()
+                            .contains(row.conversation_id.as_ref().unwrap())
+                    );
+                }
+            }
         }
     }
+}
+
+#[tokio::test]
+async fn workspace_card_history_omits_execution_reset_and_transcript() {
+    use axum::extract::{Path, Query, State};
+    let check = async {
+        let (state, owner, _, server) = guild::sync::tests::fixture().await;
+        let db = &state.db;
+        let (held, session) = ready(&state).await;
+        mode(db, &held.agent_id, "ask_every_time").await;
+        let (_, thread) = start(&state, &Driver::default(), &held, &session).await;
+        response(db, &thread).await;
+        let card = ask(&state, &thread).await;
+        let threads =
+            db.collection::<Document>(crate::models::assistant_conversation::COLLECTION_NAME);
+        let reset = doc! {"context_reset_at":DateTime::now(),"context_reset_reason":"turn_failed"};
+        threads
+            .update_one(doc! {"_id":&thread.id}, doc! {"$set":reset})
+            .await
+            .unwrap();
+        let query = serde_json::from_value(json!({"card":card.id})).unwrap();
+        let response = Box::pin(crate::handlers::assistant_nyxagent::history(
+            State(state.clone()),
+            crate::test_utils::test_auth_user(&owner),
+            Path(thread.id.clone()),
+            Query(query),
+        ))
+        .await
+        .unwrap();
+        let body = serde_json::to_value(response.0).unwrap();
+        assert_eq!(body["messages"], json!([]));
+        assert_eq!(body["acknowledgements"][0]["id"], card.id);
+        assert!(body["conversation"]["context_reset_at"].is_null());
+        assert!(body["conversation"]["context_reset_reason"].is_null());
+        assert_eq!(
+            threads
+                .count_documents(doc! {"_id":&thread.id,"context_reset_reason":"turn_failed"})
+                .await
+                .unwrap(),
+            1
+        );
+        server.abort();
+        db.drop().await.unwrap();
+    };
+    registration::TEST_READY.scope((), Box::pin(check)).await;
 }
 
 #[tokio::test]
@@ -1750,6 +1861,13 @@ async fn review_flow(revoke: bool, funding_pause: Option<bool>, before_send: boo
         serde_json::from_str::<serde_json::Value>(&view.request).unwrap(),
         json!({"name":TOOL,"arguments":{"service_id":"fixture","enabled":false}})
     );
+    let detail = serde_json::to_value(&view).unwrap();
+    assert_eq!(detail["confirmation"]["risk"], "change");
+    assert_eq!(
+        detail["confirmation"]["reason"],
+        card.confirmation.as_ref().unwrap().reason
+    );
+    assert!(detail["confirmation"].get("workspace_label").is_none());
     let page = Box::pin(reviews::list(&state, &editor, None))
         .await
         .unwrap();
@@ -1793,7 +1911,8 @@ async fn review_flow(revoke: bool, funding_pause: Option<bool>, before_send: boo
     );
     for (viewer, reason) in [(&editor, "review"), (&outside, "approval")] {
         use guild::capacity::{Surface, annotate};
-        let mut page = json!({"items":[{"id":&row.item,"status":"waiting"}]});
+        let mut page = json!({"items":[{"id":&row.item,"status":"waiting","assignee":party(),
+            "waiting_for":{"type":"authorization","reason":"Waiting for approval"}}]});
         Box::pin(annotate(
             &state,
             &row.workspace_id,
@@ -1807,6 +1926,16 @@ async fn review_flow(revoke: bool, funding_pause: Option<bool>, before_send: boo
             page["items"][0]["local_wait"],
             json!({"work":"start","reason":reason})
         );
+        assert!(!page.to_string().contains(&thread.id));
+        if reason == "review" {
+            assert_eq!(
+                page["items"][0]["approval_review"],
+                json!({"card":id,"agent_id":row.agent_id,"organization_id":org})
+            );
+        } else {
+            assert!(!page.to_string().contains(id));
+            assert!(page["items"][0].get("approval_review").is_none());
+        }
     }
     let (one, two) = tokio::join!(
         Box::pin(reviews::decide(

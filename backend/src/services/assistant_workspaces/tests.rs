@@ -1916,6 +1916,7 @@ async fn work_tree_accepts_a_child_and_keeps_hidden_blockers_and_omissions_expli
     assert_eq!(result["root_id"], root);
     let asks = result["items"][0]["asks"].as_array().unwrap();
     assert_eq!(asks.len(), 20);
+    assert_eq!(asks[0]["id"], format!("ask_{:026}", 21));
     assert_eq!(asks[0]["pass_reason"], "no_credit");
     assert_eq!(result["items"][0]["asks_left_out"], 2);
     assert_eq!(asks[0]["to"]["id"], format!("mem_{:026}", 21));
@@ -1950,7 +1951,7 @@ async fn map_rejects_invalid_targets_oversize_and_looping_pages_and_projects_ope
         .is_err()
     );
     assert!(server.received_requests().await.unwrap().is_empty());
-    let ask = json!({"work_item_id":ITEM,"state":"open","pass_reason":"no_credit","to":{"type":"member","id":MEMBER},"body":{"kind":"decision","detail":"private"}});
+    let ask = json!({"id":ASK,"work_item_id":ITEM,"state":"open","pass_reason":"no_credit","to":{"type":"member","id":MEMBER},"body":{"kind":"decision","detail":"private"}});
     for (n, rows) in [vec![ask.clone(); 31], vec![], vec![ask]]
         .into_iter()
         .enumerate()
@@ -1970,6 +1971,7 @@ async fn map_rejects_invalid_targets_oversize_and_looping_pages_and_projects_ope
         if n == 2 {
             let result = result.unwrap();
             assert_eq!(result["items"][0]["item"], ITEM);
+            assert_eq!(result["items"][0]["id"], ASK);
             assert_eq!(result["items"][0]["pass_reason"], "no_credit");
             assert!(!result.to_string().contains("private"));
         } else {

@@ -769,7 +769,7 @@ pub(super) async fn read(
             state,
             view.info().id.as_str(),
             viewer,
-            Surface::Items,
+            Surface::Facts,
             &mut page,
         ))
         .await?;

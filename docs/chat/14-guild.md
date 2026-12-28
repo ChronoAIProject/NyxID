@@ -683,8 +683,9 @@ reads as incomplete. A retry resumes the failed page. The [Team hierarchy](05-fr
 is for display only and never changes membership, routing or permissions.
 The appointed coordinator and leads are agent IDs. Active work and
 open ask counts can be absent. A `waits` page summarizes open item asks
-from `listAsks` by recipient, kind, item and any confirmed reason for passing
-it on. It supplies the waiting person or reviewer without a lookup per agent.
+from `listAsks` by ID, recipient, kind, item and any confirmed reason for passing
+it on. Work tree asks also carry the ask ID for opening that exact question.
+Both reads supply the waiting person or reviewer without a lookup per agent.
 Join member requests to the item's department ID or department assignee.
 A waiting item with an explicit decision wait can show a decision without
 naming a recipient. A known agent recipient is not a request to a person.
@@ -1643,6 +1644,15 @@ dispatch from the old turn. Show **Waiting for you** and pause the exact run
 for authorization. Release execution capacity and the active lease. Keep
 the card visible while unanswered. Only the owner can open its review. The
 execution transcript stays private. The server owns continuation on all clients.
+
+For work assigned to a department or directly to an agent, signed-in work
+reads match the paused run in this runtime and workspace to the visible item.
+Only the personal agent's owner gets the pending card and conversation IDs.
+Other viewers can see the owner's display name from their workspace directory.
+For an organization agent, only a currently eligible reviewer gets the exact
+request reference. The organization conversation stays private. Model and
+activity projections never include these review references. Card-only history
+omits execution context resets because the page has no execution transcript.
 
 A decision wakes the checkpoint durably even if it precedes the pause reply.
 An administrator stop preserves a parked checkpoint. Defer the resume while

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { actor, localWait, id, itemId, position, serviceWork } from "./assistant_workspaces";
+import { actor, approvalFields, localWait, id, itemId, position, serviceWork } from "./assistant_workspaces";
 
 const page = {
   partial: z.boolean(), next_cursor: z.string().min(1).max(512).nullish(), as_of: position,
@@ -9,7 +9,7 @@ const named = z.object({
   id: id("agt"), name: z.string(),
   chat: z.object({ agent: z.string().min(1), kind: z.enum(["nyxbot", "specialist"]) }).nullish(),
 });
-const ask = z.object({ kind: z.string(), to: actor, pass_reason: z.string().nullish() });
+const ask = z.object({ id: id("ask").optional(), kind: z.string(), to: actor, pass_reason: z.string().nullish() });
 export const wait = ask.extend({ item: itemId });
 const work = z.object({ id: itemId, key: z.string(), title: z.string(), root_id: itemId });
 const agent = named.extend({
@@ -26,7 +26,7 @@ export const team = z.object({
   agents: z.array(agent).max(30),
 });
 const item = z.object({
-  ...serviceWork, local_wait: localWait,
+  ...serviceWork, ...approvalFields, local_wait: localWait,
   id: itemId, key: z.string(), title: z.string(), status: z.string(),
   parent_id: itemId.nullish(), department_id: id("dep").nullish(),
   assignee: actor.nullish(), holder: actor.nullish(), holds: z.array(z.string()),

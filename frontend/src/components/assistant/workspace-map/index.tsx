@@ -17,7 +17,8 @@ import { team, wait, workTree, type Named } from "@/schemas/workspace-map";
 import { AssistantButton as Button } from "../ui/button";
 import { DepartmentDialog } from "../workspace-departments";
 import { focus } from "./canvas";
-import { teamModel } from "./model";
+import { WorkReview } from "../workspace-reviews";
+import { myAsk, teamModel } from "./model";
 import { WorkspaceStop } from "../workspace-stop";
 import { WorkCost } from "../workspace-work";
 import { TeamDiagram } from "./team";
@@ -152,6 +153,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     }
   }
   const editable = !workspace.stopped && workspace.state === "active" && (role === "owner" || role === "admin");
+  const writable = editable || (!workspace.stopped && workspace.state === "active" && role === "member");
   function hierarchy() {
     let remaining = teamLimit;
     const visible = teamPages.map(page => {
@@ -159,7 +161,8 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       remaining -= agents.length;
       return { ...page, agents };
     });
-    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, waits.data?.pages.flatMap(p => p.items) ?? [], identity.data, who, label, workspace.nyxid_runtime);
+    const questions = waits.data?.pages.flatMap(p => p.items) ?? [];
+    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, identity.data, who, label, workspace.nyxid_runtime);
     const { agents, tasks } = model;
     const directoryById = new Map(directory.rows.map(row => [row.id, row]));
     for (const card of model.data.agents) {
@@ -173,8 +176,14 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
         {editable && !!agents.size && <Button size="sm" onClick={() => setCreate(true)}>{t("Create department")}</Button>}
       </div>}
       action={key => chat(agents.get(key)!)}
-      requestLink={(item, title) => <Link to={route} className={`${focus} block hover:underline`}
-        search={{ workspace: id, item }}>{title}</Link>}
+      requestLink={(item, title) => {
+        const row = work.rows.find(w => w.id === item);
+        return <div className="flex flex-wrap items-center gap-1">
+          <Link to={route} className={`${focus} block hover:underline`} search={{ workspace: id, item }}>{title}</Link>
+          {writable && <WorkReview key={row?.approval_review?.card} board={board} item={item}
+            approval={row?.approval_review} ask={myAsk(questions.filter(q => q.item === item), identity.data, row?.unknown_review)} />}
+        </div>;
+      }}
       open={(key, title) => tasks.has(key) ? <Link to={route} className={`${focus} min-w-0 hover:text-violet-deep`}
         search={{ workspace: id, item: tasks.get(key) }}>{title}</Link> : title}
       task={(key, title) => {
@@ -212,7 +221,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       {!ready || (main?.isError && !main.isFetchNextPageError) ? <div className="flex flex-wrap items-center gap-3 p-4">
         {toolbar}{!ready && <span role="status">{t("Loading…")}</span>}
       </div> : isTeam ? hierarchy() :
-        <WorkDiagram owners={labels.lines} key={item} board={board} workspace={id} who={who} me={identity.data} label={label} pages={pages} chat={chat}
+        <WorkDiagram writable={writable} owners={labels.lines} key={item} board={board} workspace={id} who={who} me={identity.data} label={label} pages={pages} chat={chat}
           outline={outline} toolbar={toolbar} actions={actions} incomplete={incomplete || loading} />}
       {!!more.length && <div className="flex justify-center py-3">
         <Button variant="quiet" disabled={more.some(q => q.isFetching)}

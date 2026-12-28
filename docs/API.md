@@ -10887,12 +10887,20 @@ confirmation. Only administrators can confirm publication. DELETE always
 specifies the workspace and generation. Administrators retain withdrawal
 when disconnected. See [organization ownership](chat/14-guild.md#organization-ownership).
 
+Work, parts, item and work tree reads can include `approval_review` on a
+[permission wait](chat/14-guild.md#permission-modes-and-waiting-for-a-person).
+The personal owner gets `{conversation, card}` and `approval_agent`. Other
+viewers can get a display name in `approval_owner`. Eligible organization
+reviewers get `{card, agent_id, organization_id}` for the reviews endpoint.
+The `waits` and work tree ask summaries can include the ask `id`.
+
 Under `/api/v1/assistant/nyxagent/workspaces/reviews`, GET lists up to 20 pending
 reviews for the current first-party person. Follow next with after, including
 for empty pages. Each checked entry includes `workspace_name` and `item_title`.
 An unavailable check omits that entry and sets `partial` on the page.
 GET /{id} returns the exact operation, summary and version
-for an eligible reviewer without caching. The request field contains JSON
+for an eligible reviewer without caching. Optional `confirmation` gives the
+same risk, reason and optional access mode as the card. The request field contains JSON
 text so that the browser can display even large integer identifiers exactly.
 POST /{id} with version and a
 boolean allow records one decision (204). A lost race or changed version
@@ -10956,7 +10964,7 @@ Pending workspace work, messages and questions require a web session for
 browser, `tool_name` is null and `allow` returns 403 without deciding. The owner can still deny.
 For a [workspace authorization](chat/14-guild.md#permission-modes-and-waiting-for-a-person),
 only the signed-in owner can load the exact review link. The response contains
-the requested card alone, with no messages, active turn or other decisions.
+the requested card alone, with no messages, active turn, context reset or other decisions.
 Approvals history keeps the owner's decision linked to its original work
 receipt after continuation. Viewing history grants no execution authority.
 The usual decision endpoint returns `continuation_owner=server`. Clients
