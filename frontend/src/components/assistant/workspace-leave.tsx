@@ -34,7 +34,7 @@ function Review({ session, proposal, conversation, deny, disabled, close, left }
   const [failed, fail] = useState(false);
   const client = useQueryClient();
   const query = useWorkspaceRead({ ...session, view: "leave", filters: { proposal } }, preview, { staleTime: Infinity });
-  const submit = useWorkspaceChange(session, query.data);
+  const submit = useWorkspaceChange(session, { leave: query.data });
   const row = query.data;
   const busy = useContext(DecisionCardInteractionBlocked) || disabled || declining || submit.isPending || query.isFetching;
   const cancel = deny ? <Button variant="secondary" disabled={busy} onClick={async () => {

@@ -3,6 +3,7 @@ import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
 import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
+import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
 import { offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
 import { CreationNotice, CreationRepair } from "@/components/assistant/workspace-leadership";
 import { AgentKeys } from "@/components/assistant/workspace-agent-keys";
@@ -552,11 +553,14 @@ function ItemLink({ board, item, picker }: { board: Board; item: Item; picker: P
   </Link>;
 }
 
-function Section({ title, query, empty, children }: { title: string; query: Pages; empty: string; children: ReactNode[] }) {
+function Section({ title, query, empty, children, recent }: {
+  title: string; query: Pages; empty: string; children: ReactNode[]; recent?: ReactNode[];
+}) {
   return <section className="min-w-0 space-y-3 border-t border-hairline pt-5">
     <h2 className="type-section-heading">{title}</h2>
+    {recent}
     <Feedback query={query} />
-    {!query.isPending && !query.isError && (children.length ? children : <p className={secondary}>{empty}</p>)}
+    {!query.isPending && !query.isError && (children.length ? children : !recent?.length && <p className={secondary}>{empty}</p>)}
     <More query={query} />
   </section>;
 }
@@ -647,9 +651,28 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const parts = useWorkspacePages({ ...request, view: "parts" }, schema.workItem);
   const runs = useWorkspacePages({ ...request, view: "runs" }, schema.run);
   const messages = useWorkspacePages({ ...request, view: "messages" }, schema.message);
+  const [sent, setSent] = useState<schema.WorkspaceMessage[]>([]);
   const comments = useWorkspacePages({ ...request, view: "comments" }, schema.comment);
   if (!detail.isSuccess) return <Feedback query={detail} />;
   const item = detail.data;
+  const worker = item.guidance && who({ type: "agent", id: item.guidance.agent });
+  function messageRow(m: schema.WorkspaceMessage) {
+    const recipient = m.recipient ?? (m.to ? { type: "agent", id: m.to } : undefined);
+    const holder = m.taken_by && runs.rows.find(r => r.id === m.taken_by)?.holder;
+    const target = recipient ? who(recipient) : holder ? who(holder)
+      : m.state === "pending" && worker ? worker : translateUi("Worker on this item");
+    const pickup = m.state === "taken" ? translateUi("Message received")
+      : m.state === "pending" ? translateUi("Not received yet") : undefined;
+    return <div key={m.id}>
+      <p className={secondary}><bdi>{who(m.from)}</bdi> → <bdi>{target}</bdi> · {date(m.created_at)}
+        {pickup && <> · {pickup}</>}</p>
+      <p className={prose}>{m.text}</p>
+    </div>;
+  }
+  // A new message may be beyond the first page. Keep it visible here and
+  // prefer the receiver's later pickup state as soon as that row is loaded.
+  const recent = new Set(sent.map(m => m.id));
+  const listed = new Map(messages.rows.map(m => [m.id, m]));
   const reviews = rows.filter(q => q.body.kind === "review" && q.body.round != null);
   const current = reviews.find(q => q.state === "open");
   const last = reviews.filter(q => q.state === "answered" && q.answer?.verdict)
@@ -716,11 +739,11 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
             <p className={secondary}>{who(c.author)} · {date(c.created_at)}</p><p className={prose}>{c.text}</p>
           </div>)}
         </Section>
-        {writable && <Change board={board} kind="comment" target={id} />}
-        <Section title={translateUi("Messages")} query={messages} empty={translateUi("No messages yet.")}>
-          {messages.rows.map((m) => <div key={m.id}>
-            <p className={secondary}>{who(m.from)} · {date(m.created_at)}</p><p className={prose}>{m.text}</p>
-          </div>)}
+        {writable && <WorkspaceReply board={board} item={item} agent={worker} problem={problem}
+          onGuidance={row => setSent(current => [row, ...current.filter(m => m.id !== row.id)])} />}
+        <Section title={translateUi("Messages")} query={messages} empty={translateUi("No messages yet.")}
+          recent={sent.map(m => messageRow(listed.get(m.id) ?? m))}>
+          {messages.rows.filter(m => !recent.has(m.id)).map(messageRow)}
         </Section>
       </div>
       <div className="min-w-0 space-y-6">
@@ -778,7 +801,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked }: 
   </article>;
 }
 
-type Command = "start" | "assign" | "route" | "decide" | "create" | "comment" | "cancel" | "answer" | "accept" | "revise";
+type Command = "start" | "assign" | "route" | "decide" | "create" | "cancel" | "answer" | "accept" | "revise";
 function agentChoices(picker: Picker, current?: Actor | null) {
   return picker.agents.rows.filter((a) => a.may_start?.allowed && current?.id !== a.id
     && a.may_start.obstacles.every((reason) => ["paused", "offline", "disconnected"].includes(reason)))
@@ -825,7 +848,7 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
     seen.add(a.name);
   }
   const startingAgent = kind === "start" && current?.type === "agent";
-  const needsText = ["create","comment","answer","cancel","accept","revise"].includes(kind);
+  const needsText = ["create","answer","cancel","accept","revise"].includes(kind);
   const assignee = form.watch("assignee");
   const startingDepartment = kind === "start" && current?.type === "department";
   const allowDepartments = pick && kind !== "route";
@@ -842,12 +865,12 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
     start: restart ? translateUi("Start again") : translateUi("Start work"),
     assign: current ? translateUi("Reassign work") : translateUi("Assign work"),
     route: translateUi("Choose a worker"), decide: translateUi("Make a decision"),
-    create: translateUi("Create work"), comment: translateUi("Add comment"), answer: translateUi("Answer"),
+    create: translateUi("Create work"), answer: translateUi("Answer"),
     accept: translateUi("Accept result"), revise: translateUi("Request changes"), cancel: translateUi("Cancel work"),
   }[kind];
   const field = {
     start: "", assign: "", route: "", decide: "",
-    create: translateUi("Goal"), comment: translateUi("Comment"), answer: translateUi("Your answer"),
+    create: translateUi("Goal"), answer: translateUi("Your answer"),
     accept: translateUi("Feedback (optional)"), revise: translateUi("What should change?"), cancel: translateUi("Reason for canceling"),
   }[kind];
   const confirm = form.handleSubmit((values) => {
@@ -860,7 +883,6 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
       case "route": action = { kind, ask: target, assignee: selected!.id }; break;
       case "decide": action = { kind, ask: target, choice: choice!, assignee: selected?.id }; break;
       case "create": action = { kind, title: values.title.trim(), goal: text, assignee: selected?.id }; break;
-      case "comment": action = { kind, item: target, text }; break;
       case "cancel": action = { kind, item: target, reason: text }; break;
       case "answer": action = { kind, ask: target, text }; break;
       default: action = { kind: "review", ask: target, approve: kind === "accept", feedback: text };

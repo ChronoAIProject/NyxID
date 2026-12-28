@@ -296,7 +296,7 @@
   "Clear {{plural}}": "清除 {{plural}}",
   "Codes are case-insensitive and may include dashes or spaces.": "代码不区分大小写，可包含连字符或空格。",
   "Colour treatment": "色彩效果",
-  "Comment": "意见",
+  "Comment": "评论",
   "Compare activity scenes across different avatars, with animated props and expressions.": "比较不同头像的活动场景、动画道具与表情。",
   "Compare expressions across different avatars. The face stays steady while the eyes react.": "比较不同头像的表情。头像保持稳定，由眼睛传达反应。",
   "Complete - {{amount}} - expires {{expiry}}": "已完成 - {{amount}} - {{expiry}} 到期",

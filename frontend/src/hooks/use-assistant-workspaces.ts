@@ -10,7 +10,7 @@ import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { parseRedirectUris } from "@/lib/oauth";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
-import { agent, id, memberId, page, position, itemId, workspaceId, type Action, type Agent } from "@/schemas/assistant_workspaces";
+import { agent, id, memberId, message, page, position, itemId, workspaceId, type Action, type Agent, type WorkspaceMessage } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
 type View = "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
@@ -227,7 +227,10 @@ function requestIdentity(action: Action) {
 
 type LeaveReview = { workspace: string; organization: boolean };
 
-export function useWorkspaceChange(board: Session & { workspace?: string }, leave?: LeaveReview) {
+export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance }: {
+  leave?: LeaveReview;
+  onGuidance?: (row: WorkspaceMessage) => void;
+} = {}) {
   const client = useQueryClient();
   const withKey = useWorkspaceKey();
   const refresh = () => client.invalidateQueries({ queryKey: accountKey(board) });
@@ -242,6 +245,11 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
           authorityGuard, reportErrors: false,
         });
         authorityGuard();
+        if (action.kind === "guidance") {
+          const sent = message.safeParse(response);
+          if (!sent.success || sent.data.text !== action.text) throw new Error("Invalid message response");
+          onGuidance?.(sent.data);
+        }
         if (action.kind === "add_computer") {
           const added = z.object({ id: id("agt"), workspace: workspaceId }).parse(response);
           if (board.workspace && board.workspace !== added.workspace) throw new Error("Invalid workspace");
@@ -288,6 +296,10 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
     onSuccess: (_, action) => {
       if (action.kind === "link_agent_key" || action.kind === "remove_agent_key") {
         return client.invalidateQueries({ queryKey: [...accountKey(board), board.workspace, "agent_keys"] });
+      }
+      if (action.kind === "guidance") {
+        void refresh();
+        return;
       }
       if (action.kind === "recurring" && "proposal" in action) {
         // The review page already shows the result. Refresh the board, excluding the link itself.

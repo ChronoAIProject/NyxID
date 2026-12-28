@@ -856,6 +856,11 @@ opens the answer field only for its current recipient on an open question
 on that item. Opening a link sends no answer. Links work at phone widths. This page
 is separate from Sandbox storage.
 
+A writable work detail offers [a message to the working agent](14-guild.md#messages-to-a-working-agent)
+or a comment in one field. Keep the draft on refusal and make posting it
+as a comment an explicit choice. Show the recipient and any pickup status
+in Messages, including the returned row before a list refresh completes.
+
 An unresolved **Create work** request keeps its [request key](14-guild.md#planning-and-invitations)
 in this tab’s session storage for ten minutes. Reloading never submits work
 by itself. Only the same account sending the same work in the same workspace

@@ -130,6 +130,29 @@ A local capacity change sends a workspace-scoped `capacity` hint without
 a position. Refresh the board without moving the cursor or rereading the
 directory. Refresh again on reconnection to recover missed local hints.
 
+### Messages to a working agent
+
+On a writable item, **Tell the agent now** is the default when the active
+run belongs to an agent and accepts guidance. **Comment** stores text for
+people and later runs. Both choices use the same draft. Without a receptive
+run the page offers only a comment. The receiver decides who can send
+guidance. The page does not infer this from planning or assignment rights.
+
+Use the person's current membership and check the displayed run in that
+workspace again before sending. It must still be active on the same item,
+held by an agent and accepting guidance. Send up to 8,000 characters via
+`sendGuidance` to the worker with `restart: false`. Never start or restart
+work. Follow the [request key rules](#planning-and-invitations) on retry.
+On a refusal, keep the draft. A run change offers an explicit choice to
+post a comment. A message limit leaves the run active.
+
+Guidance addresses the item's worker. The receiver has no atomic run
+precondition on this write. If the run changes after the check, an accepted
+message can wait for a later briefing. Show the returned message immediately
+and reconcile by ID with the message list. Only the receiver's `taken`
+state confirms pickup. A named recipient takes precedence over the legacy
+`to` field. For worker messages, use the taking run's holder when known.
+
 ### Recurring work
 
 The workspace service owns schedules, their clocks and the resulting work.

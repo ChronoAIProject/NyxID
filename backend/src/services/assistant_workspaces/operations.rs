@@ -33,6 +33,7 @@ pub(crate) mod cma;
 mod computer;
 mod connection;
 pub(crate) mod delegated;
+mod guidance;
 mod invitations;
 mod leadership;
 mod leave;
@@ -283,6 +284,11 @@ enum Action {
     },
     Comment {
         item: WorkItemId,
+        text: String,
+    },
+    Guidance {
+        item: WorkItemId,
+        run: RunId,
         text: String,
     },
     Answer {
@@ -581,6 +587,10 @@ struct Item {
     waiting_for: Option<Waiting>,
     #[serde(skip_serializing)]
     fence: Option<Fence>,
+    #[serde(skip_serializing)]
+    run_id: Option<RunId>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    guidance: Option<guidance::Target>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     resume_run: Option<RunId>,
     holds: Vec<Hold>,
@@ -707,6 +717,10 @@ struct Message {
     recipient: Option<Party>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to: Option<AgentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<guild_client::contract::work::GuidanceState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    taken_by: Option<RunId>,
     text: String,
     created_at: Timestamp,
 }
@@ -777,6 +791,7 @@ pub(super) enum Resource<'a> {
     Subject(Uuid),
     Agent(&'a AgentId),
     Item(&'a WorkItemId),
+    Run(&'a RunId),
     ItemKey(&'a str),
     Ask(&'a AskId),
     Department(&'a DepartmentId),
@@ -806,6 +821,7 @@ pub(super) fn call(
             let segment = match (part, &resource) {
                 ("{workspace_id}", _) => ws.ok_or(Error::Invalid)?.as_str(),
                 ("{work_item_id}", Some(Resource::Item(id))) => id.as_str(),
+                ("{run_id}", Some(Resource::Run(id))) => id.as_str(),
                 ("{work_item_id}", Some(Resource::ItemKey(key)))
                     if (1..=100).contains(&key.len())
                         && key
@@ -1458,6 +1474,21 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                         .ok()
                         .flatten();
             }
+            if detail.status == Status::Working
+                && let Some(run) = &detail.run_id
+            {
+                // The run may be beyond the first page of history. A missing
+                // or unreadable capability must not block the rest of the item.
+                detail.guidance = Box::pin(guidance::target(
+                    state,
+                    person,
+                    workspace.as_ref().ok_or(Error::Invalid)?,
+                    &detail.id,
+                    run,
+                ))
+                .await
+                .ok();
+            }
             if matches!(detail.status, Status::Failed)
                 && let Some(parent) = &detail.parent_id
             {
@@ -1892,6 +1923,18 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             }))
             .map_err(|_| Error::Invalid)?;
             (call(state, "createWorkItem", ws, None)?, value(body)?)
+        }
+        Action::Guidance { item, run, text } => {
+            return Box::pin(guidance::send(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                item,
+                run,
+                text,
+                key,
+            ))
+            .await;
         }
         Action::Comment {
             item,

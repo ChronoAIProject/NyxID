@@ -1101,6 +1101,178 @@ it("keeps the original settings revision", async () => {
   await waitFor(() => expect(actions).toEqual([{kind:"settings", name:place.name, revision:5, access:"invite_only"}]));
 });
 
+const guidance = { run: "run_00000000000000000000000000", agent: agent.id };
+const receipt = {
+  id: "gdn_00000000000000000000000000", from: person, state: "pending",
+  text: "Use <draft> instead", created_at: "2026-12-27T15:00:00Z",
+};
+
+function working() {
+  location.item = item;
+  status = "working";
+  planning = { guidance, assignee: editor };
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.init.method !== "POST") return request(args);
+    const sent = JSON.parse(String(args.init.body));
+    if (sent.action.kind !== "guidance" || response !== 200) return request(args);
+    actions.push(sent.action);
+    keys.push(sent.key);
+    return Response.json(receipt);
+  };
+}
+
+it("sends guidance only on submit, retries the same key and shows pickup beyond the first page", async () => {
+  working();
+  const user = userEvent.setup();
+  let taken = false;
+  mapResponses(view => {
+    if (view === "runs") return { items: [{ id: guidance.run, holder: editor, state: "active", started_at: receipt.created_at }] };
+    if (view === "messages") return {
+      items: taken ? [{ ...receipt, state: "taken", taken_by: guidance.run }] : [], next_cursor: "more",
+    };
+  });
+  show();
+  expect(await screen.findByRole("radio", { name: "Tell the agent now" })).toBeChecked();
+  const field = await screen.findByRole("textbox", { name: /Message for Editor/ });
+  expect(field).toHaveAccessibleDescription("The agent reads this while it works.");
+  await user.type(field, receipt.text);
+  expect(actions).toHaveLength(0);
+  response = 503;
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await screen.findByRole("alert");
+  expect(field).toHaveValue(receipt.text);
+  response = 200;
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  const row = (await screen.findByText(receipt.text)).parentElement!;
+  expect(row).toHaveTextContent(/Taylor.*→.*Editor.*Not received yet/);
+  expect(keys).toHaveLength(2);
+  expect(keys[1]).toBe(keys[0]);
+  const action = { kind: "guidance", item, run: guidance.run, text: receipt.text };
+  expect(actions).toEqual([action, action]);
+  expect(field).toHaveValue("");
+  taken = true;
+  await act(async () => { await client.invalidateQueries(); });
+  await waitFor(() => expect(screen.getByText(receipt.text).parentElement).toHaveTextContent("Message received"));
+  expect(screen.getAllByText(receipt.text)).toHaveLength(1);
+});
+
+it("keeps a guidance key through an unreadable receipt and disables a second send while waiting", async () => {
+  working();
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let reply!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { reply = resolve; });
+  globalThis.__nyxidAssistantHttpMock = args => {
+    const result = request(args);
+    return args.init.method === "POST" && keys.length === 1 ? pending : result;
+  };
+  const user = userEvent.setup();
+  show();
+  const field = await screen.findByRole("textbox", { name: /Message for Editor/ });
+  const send = screen.getByRole("button", { name: "Send message" });
+  expect(send).toBeDisabled();
+  await user.type(field, receipt.text);
+  await user.dblClick(send);
+  expect(send).toBeDisabled();
+  expect(keys).toHaveLength(1);
+  reply(Response.json({ ...receipt, text: "Unrelated response" }));
+  await screen.findByRole("alert");
+  expect(screen.queryByText("Unrelated response")).toBeNull();
+  expect(field).toHaveValue(receipt.text);
+  await user.click(send);
+  await screen.findByText(receipt.text);
+  expect(keys).toEqual([keys[0], keys[0]]);
+});
+
+it("keeps an idle comment a comment when an agent starts working", async () => {
+  location.item = item;
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Add comment" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByRole("textbox"), "For later");
+  status = "working";
+  planning = { guidance };
+  await act(async () => { await client.invalidateQueries(); });
+  await dialog.findByText(/The agent that is working now does not/);
+  await user.click(dialog.getByRole("button", { name: "Add comment" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "comment", item, text: "For later" }]));
+  expect(await screen.findByRole("radio", { name: "Tell the agent now" })).toBeChecked();
+});
+
+it.each([
+  [403, "refused", "You don’t have permission to message this agent."],
+  [409, "limit_messages", "This work has reached its message limit. The agent will keep working."],
+] as const)("explains %s %s, preserving the draft for an explicit comment", async (http, code, description) => {
+  working();
+  const user = userEvent.setup();
+  show();
+  const field = await screen.findByRole("textbox", { name: /Message for Editor/ });
+  await user.type(field, "Keep this");
+  response = http;
+  refusal = code;
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(description);
+  expect(field).toHaveValue("Keep this");
+  expect(actions).toHaveLength(1);
+  await user.click(screen.getByRole("radio", { name: "Comment" }));
+  expect(field).toHaveAccessibleDescription("People and later runs read this. The agent that is working now does not.");
+  response = 200;
+  await user.click(screen.getByRole("button", { name: "Add comment" }));
+  await waitFor(() => expect(actions[1]).toEqual({ kind: "comment", item, text: "Keep this" }));
+  expect(keys[1]).not.toBe(keys[0]);
+});
+
+it.each(["guidance_ended", "invalid_state", "new run", "unavailable"])("keeps guidance from falling through to another run or a comment (%s)", async reason => {
+  working();
+  const user = userEvent.setup();
+  show();
+  const field = await screen.findByRole("textbox", { name: /Message for Editor/ });
+  await user.type(field, "Read the update");
+  const refreshed = reason === "new run" || reason === "unavailable";
+  if (refreshed) {
+    planning = reason === "unavailable" ? {} : { guidance: { ...guidance, run: guidance.run.slice(0, -1) + "1" } };
+    await act(async () => { await client.invalidateQueries(); });
+  } else {
+    response = 409;
+    refusal = reason;
+    status = "completed";
+    planning = {};
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+  }
+  expect(await screen.findByRole("alert")).toHaveTextContent(reason === "unavailable" ? /can’t receive messages/ : /run has ended/);
+  expect(screen.queryByRole("button", { name: "Send message" })).toBeNull();
+  response = 200;
+  await user.click(screen.getByRole("button", { name: "Use as comment" }));
+  expect(actions).toHaveLength(refreshed ? 0 : 1);
+  expect(screen.getByRole("textbox")).toHaveValue("Read the update");
+  await user.click(screen.getByRole("button", { name: "Add comment" }));
+  await waitFor(() => expect(actions.at(-1)).toEqual({ kind: "comment", item, text: "Read the update" }));
+});
+
+it("identifies named and legacy recipients without assuming pickup or an active target", async () => {
+  location.item = item;
+  status = "working";
+  mapResponses(view => view === "messages" ? { items: [
+    { ...receipt, text: "For the lead", recipient: lead, to: agent.id, state: "future" },
+    { ...receipt, id: receipt.id.slice(0, -1) + "1", text: "Legacy", to: agent.id, state: undefined },
+  ] } : undefined);
+  show();
+  await waitFor(() => expect(screen.getByText("For the lead").parentElement).toHaveTextContent(/→.*Pixel/));
+  expect(screen.getByText("Legacy").parentElement).toHaveTextContent(/→.*Editor/);
+  expect(screen.queryByText(/Message received|Not received yet|Tell the agent now/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Add comment" })).toBeVisible();
+});
+
+it.each(["viewer", "stopped"])("offers no guidance or comment to a %s workspace reader", async state => {
+  working();
+  if (state === "viewer") role = "viewer";
+  else mapResponses(view => view === "workspace" ? { ...place, stopped } : undefined);
+  show();
+  await screen.findByText("No messages yet.");
+  expect(screen.queryByText(/Tell the agent now|Add comment/)).toBeNull();
+});
+
 it("hides cancellation on closed work and a review for another member", async () => {
   status = "completed";
   location.item = item;
