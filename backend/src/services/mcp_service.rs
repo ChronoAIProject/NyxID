@@ -7698,13 +7698,12 @@ async fn execute_tool_resolved_inner(
                 // verified effective owner. It is not the later billing payer.
                 let delegated_owner =
                     proxy_service::delegated_credential_owner(billing_principal_user_id, None);
-                match delegation_service::resolve_for_route(
+                match delegation_service::resolve_delegated_credentials(
                     db,
                     encryption_keys,
                     delegated_owner,
                     downstream_service_id,
                     Some(connection_expiry_notifier),
-                    node_route.is_none(),
                 )
                 .await
                 {
@@ -7718,10 +7717,11 @@ async fn execute_tool_resolved_inner(
                         );
                         vec![]
                     }
-                    Err(e @ AppError::CredentialUnavailable(_)) => return Err(e),
-                    // Batch reads, decryption, refresh and unknown failures do
-                    // not establish that the user needs a new connection.
-                    Err(_) => return Err(AppError::ProviderResolutionUnavailable),
+                    Err(e) => {
+                        return Err(AppError::BadRequest(format!(
+                            "Provider credentials not available: {e}"
+                        )));
+                    }
                 }
             }
         }};

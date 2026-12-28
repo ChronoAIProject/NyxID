@@ -227,31 +227,3 @@ fn classify_app_error_distinguishes_stages() {
         )
     );
 }
-
-#[test]
-fn provider_resolution_classification_depends_on_type_only() {
-    use ServiceToolStage::*;
-    for (error, stage, code) in [
-        (
-            AppError::CredentialUnavailable("invalid argument".into()),
-            ConnectionUnavailable,
-            "credential_unavailable",
-        ),
-        (
-            AppError::ProviderResolutionUnavailable,
-            TransportUnreachable,
-            "provider_resolution_unavailable",
-        ),
-        (
-            AppError::BadRequest("Provider connection required".into()),
-            InvalidRequest,
-            "invalid_tool_arguments",
-        ),
-    ] {
-        assert_eq!(classify_app_error(&error), (stage, code));
-        assert!(workspace_action_settled(
-            false,
-            Some(&build(stage, None, Some(code), None, None))
-        ));
-    }
-}

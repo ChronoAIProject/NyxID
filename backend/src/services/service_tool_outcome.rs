@@ -376,10 +376,6 @@ pub fn classify_app_error(error: &AppError) -> (ServiceToolStage, &'static str) 
             (ServiceToolStage::TurnStopped, "authority_changed")
         }
 
-        AppError::ProviderResolutionUnavailable => (
-            ServiceToolStage::TransportUnreachable,
-            "provider_resolution_unavailable",
-        ),
         AppError::CredentialUnavailable(_) => (
             ServiceToolStage::ConnectionUnavailable,
             "credential_unavailable",

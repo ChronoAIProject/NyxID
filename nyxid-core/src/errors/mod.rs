@@ -143,10 +143,6 @@ pub enum AppError {
     #[error("Bad request: {0}")]
     CredentialUnavailable(String),
 
-    /// Provider materialization failed before dispatch. No reconnect evidence.
-    #[error("Could not load the provider credentials. The tool was not sent. Try again later.")]
-    ProviderResolutionUnavailable,
-
     #[error("{context} request body exceeds the configured limit of {max_bytes} bytes")]
     RequestBodyTooLarge { max_bytes: usize, context: String },
 
@@ -1066,9 +1062,7 @@ impl AppError {
             Self::VoiceQueueFull => StatusCode::TOO_MANY_REQUESTS,
             Self::ApprovalUnsupported => StatusCode::FORBIDDEN,
             Self::SecurityReadinessUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-            Self::ServerBusy | Self::ProviderResolutionUnavailable => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::ServerBusy => StatusCode::SERVICE_UNAVAILABLE,
             Self::VoiceProviderUnavailable | Self::MonitoringUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -1363,7 +1357,6 @@ impl AppError {
             Self::AttachmentExtractionUnavailable => 12106,
             Self::ServiceConcurrencyLimited => 12600,
             Self::ServerBusy => 12601,
-            Self::ProviderResolutionUnavailable => 12602,
             Self::RateLimited | Self::RateLimitedWithRetry { .. } => 1005,
             Self::Internal(_) | Self::PoolAttemptTransport(_) => 1006,
             Self::DatabaseError(_) => 1007,
@@ -1685,7 +1678,6 @@ impl AppError {
             Self::GrantCascadeConfirmationRequired(_) => "grant_cascade_confirmation_required",
             Self::ServiceConcurrencyLimited => "service_concurrency_limited",
             Self::ServerBusy => "server_busy",
-            Self::ProviderResolutionUnavailable => "provider_resolution_unavailable",
             Self::RateLimited | Self::RateLimitedWithRetry { .. } => "rate_limited",
             Self::Internal(_) | Self::PoolAttemptTransport(_) => "internal_error",
             Self::DatabaseError(_) => "database_error",
