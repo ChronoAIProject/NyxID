@@ -191,6 +191,9 @@ pub struct ActionConfirmation {
     /// Private action-card preview. Keep message bodies out of summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_message: Option<WorkspaceMessageReview>,
+    /// Work and questions are separate from the message marker used for continuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_request: Option<Box<WorkspaceRequestReview>>,
     /// `read`, `change`, `sensitive` or `destructive`.
     pub risk: String,
     /// The effective access mode for the acting agent; absent when only a
@@ -209,6 +212,21 @@ pub struct WorkspaceMessageReview {
 impl std::fmt::Debug for WorkspaceMessageReview {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("WorkspaceMessageReview { [REDACTED] }")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRequestReview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<String>,
+}
+
+impl std::fmt::Debug for WorkspaceRequestReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkspaceRequestReview { [REDACTED] }")
     }
 }
 

@@ -376,6 +376,56 @@ async fn expected_values_require_a_capable_target_before_any_write() {
 }
 
 #[tokio::test]
+async fn work_approval_displays_the_sent_title_full_goal_and_review_terms() {
+    scenario(async |c| {
+        c.mode("ask_every_time").await;
+        let mut args = c.goal().await;
+        args["title"] = json!("Compare\nreports");
+        args["goal"] = json!("Check  both.\n".repeat(50));
+        args["reviewer"] = json!(other());
+        args["max_revisions"] = json!(0);
+        let (reply, _) = c.call(CREATE, &args).await;
+        assert_eq!(reply["error"], "acknowledgement_required");
+        assert!(!reply.to_string().contains("Check  both."));
+        let card = c
+            .state
+            .db
+            .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
+                crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            )
+            .find_one(doc! {"conversation_id":&c.thread.id,"status":"pending"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(card.summary.contains("Reviewer:") && card.summary.contains("Revision limit: 0."));
+        let review = card.confirmation.unwrap().workspace_request.unwrap();
+        assert_eq!(review.title.as_deref(), Some("Compare reports"));
+        assert_eq!(args["goal"], review.text);
+        assert!(c.remote.created.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+#[test]
+fn question_reviews_keep_exact_text_separate_from_messages() {
+    let text = "Which report?\nKeep  both.";
+    for name in [ASK, COORDINATOR] {
+        let tool = format!("nyxid__{name}");
+        let review = request_review(&tool, &json!({"text":text}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(review.text, text);
+        assert!(review.title.is_none());
+        assert!(request_review(&tool, &json!({"text":" "})).is_err());
+    }
+    assert!(
+        request_review("nyxid__guild_send_message", &json!({"text":text}))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn workspace_goal_sets_an_independent_reviewer_and_revision_limit() {
     scenario(async |c| {
         let mut args = c.goal().await;
@@ -1416,6 +1466,22 @@ async fn approved_coordinator_question_in_a_specialists_own_chat_runs_once() {
         c.mode("ask_every_time").await;
         let mut args = json!({"workspace":c.goal().await["workspace"],"text":"What is waiting?"});
         let card = c.pending(COORDINATOR, &args).await;
+        let saved = db
+            .collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
+            .find_one(doc! {"_id":&card})
+            .await
+            .unwrap()
+            .unwrap();
+        let confirmation = saved.get_document("confirmation").unwrap();
+        assert_eq!(
+            confirmation
+                .get_document("workspace_request")
+                .unwrap()
+                .get_str("text")
+                .unwrap(),
+            "What is waiting?"
+        );
+        assert!(!confirmation.contains_key("workspace_message"));
         c.resume(&card, true, false).await;
         assert!(!c.chat.is_orchestrator());
         assert!(!visible(&c.state.db, &c.chat).await.unwrap().contains(&ASK));
@@ -1446,12 +1512,23 @@ async fn approved_channel_goal_keeps_its_private_route_and_rechecks_the_binding(
         c.chat = acks::chat_for_conversation(db,&c.thread).await.unwrap().unwrap();
         c.mode("ask_every_time").await;
         let mut args = c.goal().await;
+        args["goal"] = json!(format!("{}tail","字".repeat(300)));
         let card = c.pending(CREATE,&args).await;
+        let original = c.thread.clone();
+        let origin = original.reply_channel.as_ref().unwrap();
+        let turn = c.chat.turn_id.clone().unwrap();
+        let text = decision::channel_reviews(&c.state,&original,&turn,origin).await.unwrap();
+        assert!(text.contains("Compare") && text.contains(&format!("{}…","字".repeat(300))));
+        assert!(!text.contains("tail"));
+        assert!(text.contains(&format!("/assistant?c={}&card={card}", original.id)));
+        assert!(decision::channel_reviews(&c.state,&original,"other",origin).await.unwrap().is_empty());
         c.resume(&card,true,false).await;
         assert!(c.thread.reply_channel.is_none());
+        assert_eq!(decision::channel_reviews(&c.state,&original,&turn,origin).await.unwrap(),text);
         assert!(!decision::private_setup(&c.state.db,&c.chat).await.unwrap());
         args["acknowledgement_id"] = json!(card);
         channels.update_one(doc!{"_id":"bot"},doc!{"$set":{"binding_id":"new"}}).await.unwrap();
+        assert!(decision::channel_reviews(&c.state,&original,&turn,origin).await.unwrap().is_empty());
         assert!(c.call(CREATE,&args).await.1);
         channels.update_one(doc!{"_id":"bot"},doc!{"$set":{"binding_id":"route"}}).await.unwrap();
         assert_eq!(c.ok(CREATE,&args).await["created"],true);
@@ -1564,6 +1641,13 @@ async fn approved_goal_for(enrolled: bool, report: bool, organization: bool) {
         }
         assert!(card.summary.contains("Test"));
         assert!(!card.summary.contains("Compare"));
+        let review = card.confirmation.as_ref().unwrap();
+        assert!(!format!("{review:?}").contains("Compare"));
+        let request = review.workspace_request.as_ref().unwrap();
+        assert_eq!(request.title.as_deref(), Some("Compare"));
+        assert_eq!(request.text, "Compare both approaches");
+        assert_eq!(request.criteria, ["Give evidence"]);
+        assert!(review.workspace_message.is_none());
         assert_eq!(c.remote.created.lock().unwrap().len(), usize::from(report));
         let turn = c.chat.turn_id.clone();
         c.resume(&card.id, true, enrolled).await;

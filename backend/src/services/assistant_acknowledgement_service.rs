@@ -1036,6 +1036,7 @@ async fn record_auto_allowed_from_origin(
                 key_request: super::assistant_key_request::card(tool, args),
                 workspace_label,
                 workspace_message: None,
+                workspace_request: None,
                 image_publication: None,
                 risk: auto.class.as_str().into(),
                 access_mode: Some(auto.mode),
@@ -1357,6 +1358,7 @@ async fn confirm_action_inner(
                     .then_some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
                 key_request: super::assistant_key_request::card(tool, args),
                 workspace_label,
+                workspace_request: super::guild::requester::goals::request_review(tool, args)?,
                 workspace_message: if message {
                     Some(crate::models::assistant_acknowledgement::WorkspaceMessageReview {
                         text: args["text"].as_str().ok_or(AppError::AssistantTurnRequired)?.to_owned(),
@@ -3350,6 +3352,7 @@ pub(crate) async fn request_in_session(
                 key_request: None,
                 workspace_label: None,
                 workspace_message: None,
+                workspace_request: None,
                 image_publication: None,
                 risk: if leave { "destructive" } else { "change" }.into(),
                 reason: if link { "delegation" } else { "access_mode" }.into(),
@@ -5625,7 +5628,7 @@ mod reply_selection_tests {
             if typed {
                 archive.confirmation = Some(crate::models::assistant_acknowledgement::ActionConfirmation {
                     mandatory: Some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
-                    key_request: None, workspace_message: None, workspace_label: None, image_publication: None, risk: "sensitive".into(), access_mode: None,
+                    key_request: None, workspace_message: None, workspace_request: None, workspace_label: None, image_publication: None, risk: "sensitive".into(), access_mode: None,
                     reason: "policy".into(),
                 });
             }

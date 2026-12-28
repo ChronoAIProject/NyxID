@@ -886,6 +886,12 @@ organization access as **Unknown**. Missing access on an existing organization
 workspace means **Invitation only**. A rename leaves access unchanged unless the
 administrator explicitly selects another setting.
 
+In Ask every time, the [workspace approval](14-guild.md#review-rounds)
+shows the title, goal and criteria or the exact question as plain text.
+Show the recipient, workspace and any reviewer and revision limit. A long
+request opens in full before Allow becomes available. Preserve line
+breaks and spacing. Older cards without a preview retain their summary.
+
 Workspace settings let an administrator or owner edit starts for the
 existing rolling window. Show the cost implication and the old and new
 values on the single signed-in chat action. For work held by a limit,
