@@ -24,6 +24,12 @@ import { setAppTranslationLanguage } from "../../i18n/appTranslation";
 const C = `nyxa-${"a".repeat(32)}`;
 const G = `nyxg-${"b".repeat(32)}`;
 const T = "7f6b2b3c-1c4a-4c33-9d1e-0a1b2c3d4e5f";
+test("a partial activity total leaves the decision count exact", () => {
+  assert.equal(notificationBellLabel(12, 1, true), "Notifications, 12+ unread, 1 needs your decision");
+  assert.equal(notificationBadge(12, true), "12+");
+  assert.equal(notificationBadge(100, true), "99+");
+});
+
 test("result and failure notifications for one trigger prefer their own run over the thread", () => {
   const source = { type: "trigger", id: T, trigger_id: T, conversation_id: C };
   const url = `https://nyx.example/assistant?c=${C}`;

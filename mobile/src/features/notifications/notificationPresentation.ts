@@ -68,22 +68,23 @@ export function notificationTone(kind: NotificationKind): NotificationTone {
 export function notificationBellLabel(
   unread: number,
   needsDecision: number,
+  truncated = false,
 ): string {
   return translateApp(
     needsDecision === 1 ? "Notifications, {{unread}} unread, {{count}} needs your decision"
       : needsDecision > 1 ? "Notifications, {{unread}} unread, {{count}} need your decision"
       : unread > 0 ? "Notifications, {{unread}} unread" : "Notifications",
-    { unread, count: needsDecision },
+    { unread: truncated && unread > 0 ? `${unread}+` : unread, count: needsDecision },
   );
 }
 
 export const NOTIFICATION_BADGE_CAP = 99;
 /** Bell badge text: empty when nothing is unread, capped at "99+". */
-export function notificationBadge(unread: number): string {
+export function notificationBadge(unread: number, truncated = false): string {
   if (!Number.isFinite(unread) || unread <= 0) return "";
   return unread > NOTIFICATION_BADGE_CAP
     ? `${NOTIFICATION_BADGE_CAP}+`
-    : String(Math.floor(unread));
+    : `${Math.floor(unread)}${truncated ? "+" : ""}`;
 }
 
 /** Coalesced rows say how many updates arrived since the row was opened. */

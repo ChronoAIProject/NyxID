@@ -354,6 +354,11 @@ async fn pm_f6_list_and_summary_share_the_same_live_visibility_matrix() {
         "unlinked_platform",
         "deleted_trigger",
         "deleted_run",
+        "wrong_run_owner",
+        "wrong_run_trigger",
+        "shared_trigger",
+        "paused_trigger",
+        "paused_wrong_owner",
         "decided_card",
         "expired_card",
         "pending_card",
@@ -372,6 +377,8 @@ async fn pm_f6_list_and_summary_share_the_same_live_visibility_matrix() {
             "personal"
                 | "org"
                 | "pending_card"
+                | "shared_trigger"
+                | "paused_trigger"
                 | "org_guest_admin"
                 | "current_channel_stamp"
                 | "changed_channel_binding"
@@ -475,7 +482,16 @@ async fn pm_f6_list_and_summary_share_the_same_live_visibility_matrix() {
             source.platform_binding_id = Some(binding);
             source.platform_binding_generation = Some(1);
         }
-        if matches!(case, "deleted_trigger" | "deleted_run") {
+        if matches!(
+            case,
+            "deleted_trigger"
+                | "deleted_run"
+                | "wrong_run_owner"
+                | "wrong_run_trigger"
+                | "shared_trigger"
+                | "paused_trigger"
+                | "paused_wrong_owner"
+        ) {
             let trigger = Uuid::new_v4().to_string();
             let run = Uuid::new_v4().to_string();
             if case != "deleted_trigger" {
@@ -484,9 +500,19 @@ async fn pm_f6_list_and_summary_share_the_same_live_visibility_matrix() {
                     .await
                     .unwrap();
             }
-            if case != "deleted_run" {
+            if !matches!(case, "deleted_run" | "paused_trigger") {
+                let user = if matches!(case, "wrong_run_owner" | "paused_wrong_owner") {
+                    "other"
+                } else {
+                    &f.owner
+                };
+                let parent = if case == "wrong_run_trigger" {
+                    "other"
+                } else {
+                    &trigger
+                };
                 db.collection::<Document>(RUNS)
-                    .insert_one(doc! {"_id": &run, "user_id": &f.owner, "trigger_id": &trigger})
+                    .insert_one(doc! {"_id": &run, "user_id": user, "trigger_id": parent})
                     .await
                     .unwrap();
             }
@@ -497,6 +523,19 @@ async fn pm_f6_list_and_summary_share_the_same_live_visibility_matrix() {
             source.run_id = Some(run);
         }
         let mut row = seeded(&f.owner, kind, source);
+        if matches!(case, "paused_trigger" | "paused_wrong_owner") {
+            row.kind = NotificationKind::AutomationProblem;
+            row.outcome = Some("paused".into());
+            if case == "paused_trigger" {
+                row.source.run_id = None;
+            }
+        }
+        if case == "shared_trigger" {
+            let mut missing = row.clone();
+            missing.id = Uuid::new_v4().to_string();
+            missing.source.run_id = Some(Uuid::new_v4().to_string());
+            insert_row(&f, &missing).await;
+        }
         if case.ends_with("_card") {
             let id = Uuid::new_v4().to_string();
             let expires =

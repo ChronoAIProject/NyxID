@@ -168,7 +168,7 @@ gated assistant routes. Requests always act for the authenticated person.
 List query parameters are `cursor`, `limit` (1–50), `unread_only` (default false),
 `pending_only` (default false) and `kind` (comma-separated subset of the six kinds).
 `unread_only` includes only unseen activity and still-pending decisions; resolved
-or timed-out cards are excluded, matching the summary's unread count.
+or timed-out cards are excluded. The same visibility checks apply to the summary.
 The **Needs you** filter sends `kind=needs_decision&pending_only=true`, which
 includes seen pending cards and excludes resolved cards. **All** retains resolved
 decisions as history. Ordering is descending `updated_at`, then `_id`.
@@ -231,11 +231,20 @@ datetimes are RFC3339 UTC strings ending in `Z`. Links are canonical
 `AssistantPage` URLs: saved conversations, visible groups, exact review cards or
 Automations when a run has no remaining thread.
 
-Summary uses one aggregate with a bounded source breakdown and returns:
+Summary checks the newest 1,000 unread activity candidates across the
+client's supported feeds, ordered by descending `updated_at` and then `_id`.
+It checks all unread, unresolved decisions with a future expiry separately.
+Only visible rows contribute to any count. When `unread_count_truncated` is
+true, older activity was outside the window. The total, activity counts by
+kind and source counts are lower bounds. Omitted rows might no longer be
+visible. The decision count is exact even then. An absent flag means false.
+
+The response includes the following fields.
 
 ```json
 {
   "unread_count": 4,
+  "unread_count_truncated": false,
   "needs_decision_count": 1,
   "by_kind": {
     "automation_result": 1,
@@ -257,8 +266,9 @@ Summary uses one aggregate with a bounded source breakdown and returns:
 
 Counts include unseen, unresolved activity. A seen pending card remains visible
 under **Needs you**, but stops contributing to the badge. Source entries are
-bounded to 200; `by_source_truncated` lets clients conservatively refresh or mark
-the open source when its entry was omitted. Channel and automation entries carry
+bounded to 200. Either omitted sources or an activity cutoff sets
+`by_source_truncated` so clients can conservatively refresh or mark the
+open source when its entry was omitted. Channel and automation entries carry
 `conversation_id` so clients can place their sidebar markers.
 
 Read accepts exactly one selector:
@@ -287,14 +297,19 @@ per-row audit noise.
 ## Web and mobile behavior
 
 A bell in the assistant shell opens Notifications. The badge shows exact counts
-through **99**, then **99+**. The single count pill uses the warning tone while decisions are pending; when unread is zero it shows the pending-decision count. Filters are **All**, **Needs you**,
+through **99** for a complete summary, then **99+**. For a partial summary
+show a trailing **+** on positive activity totals, including filter counts
+and accessible bell labels. Keep the same badge cap and the exact **Needs you**
+count. The single count pill uses the warning tone while decisions are pending.
+When unread is zero it shows the pending-decision count. Filters are **All**, **Needs you**,
 **Automations** and **Chats**. Rows show their kind, current source title, bounded
 preview, age, unread state and a count chip when activity coalesced. The panel
 supports cursor pagination, empty/error states and mark-all with the viewed
 `as_of` fence. Web labels the action **Mark all notifications as read**; mobile
 offers **Mark all as read** under Notification options. Both enable it from the
-global summary unread count on every filter, and clear all
-kinds through the same server fence. Opening a row navigates to its canonical source and marks it seen.
+global summary on every filter if it reports unread rows or omitted activity.
+They clear all kinds through the same server fence. Opening a row navigates
+to its canonical source and marks it seen.
 An empty page can still have a cursor when all its sources are hidden. Both clients
 keep pagination available until that cursor is exhausted, bound automatic traversal
 to five empty pages and prevent repeated cursors from causing automatic loops.
@@ -332,7 +347,7 @@ action also remains available below matching results while older pages exist.
 An empty search result is final only after the server's cursor is exhausted.
 Searching and opening Notification options do not mark rows read. The mark-all
 menu action retains the global `as_of` fence and is disabled while offline,
-pending, or when there is nothing unread. On Android the **Notification options**
+pending, or when a complete summary shows nothing unread. On Android the **Notification options**
 button itself is disabled whenever **Mark all as read** is unavailable.
 
 The existing owner live stream emits identifiers only:
@@ -480,11 +495,12 @@ retain their snapshot until settlement. The cache contains rollout decisions,
 never source content or organization authorization grants. Live visibility is
 checked independently of that cache.
 
-The summary uses one aggregate over the person's unread rows, with source
-visibility checked before counting. Its input is bounded by retention, while
-the returned source breakdown is capped at 200. It scans all retained unread
-rows to preserve exact counts after access revocation; it does not truncate the
-input and count inaccessible sources or present a partial total as an exact one.
+The summary uses one aggregate. Each feed reads one extra activity candidate
+to detect overflow before source checks. Automation rows verify the run's
+owner and trigger before grouping, since runs expire independently. Repeated
+runs share the trigger access check. Decisions retain their individual card
+and source checks. The activity window does not restrict list pagination
+or the fenced mark-all update.
 
 Notification writes participate in the source transaction when one exists.
 Database-only transaction retries preserve source settlement and notification

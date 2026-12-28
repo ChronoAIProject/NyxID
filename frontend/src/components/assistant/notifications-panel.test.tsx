@@ -36,7 +36,7 @@ function row(id: string, extra: Record<string, unknown> = {}) {
 const requests: { endpoint: string; method: string; body?: unknown }[] = [];
 let pages: Record<string, { items: Record<string, unknown>[]; next_cursor: string | null; as_of: string }>;
 let listStatus = 200;
-let summary: { unread_count: number; needs_decision_count: number; by_source: Record<string, unknown>[]; by_kind?: Record<string, number> };
+let summary: { unread_count: number; unread_count_truncated?: boolean; needs_decision_count: number; by_source: Record<string, unknown>[]; by_kind?: Record<string, number> };
 /** The fake server remembers what was marked read, as the real one does. */
 const readIds = new Set<string>();
 
@@ -219,6 +219,16 @@ describe("NotificationsPanel", () => {
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
   });
 
+  it("shows lower bounds for activity and the exact decision count", async () => {
+    summary = { unread_count: 12, unread_count_truncated: true, needs_decision_count: 2, by_source: [],
+      by_kind: { automation_result: 10, needs_decision: 2 } };
+    renderPanel();
+    await waitFor(() => expect(document.querySelector('[data-filter-count="all"]')).toHaveTextContent("12+"));
+    expect(document.querySelector('[data-filter-count="needs_you"]')).toHaveTextContent("2");
+    expect(document.querySelector('[data-filter-count="automations"]')).toHaveTextContent("10+");
+    expect(document.querySelector('[data-filter-count="chats"]')?.textContent).toBe("");
+  });
+
   it("marks everything read behind the first page's fence and announces it", async () => {
     const user = userEvent.setup();
     summary = { unread_count: 1, needs_decision_count: 0, by_source: [] };
@@ -252,6 +262,12 @@ describe("NotificationsPanel", () => {
     await user.click(markAll);
     await waitFor(() => expect(readRequests()).toHaveLength(1));
     expect(readRequests()[0]?.body).toEqual({ all: true, before: "2026-11-10T08:10:00Z" });
+  });
+
+  it("keeps mark-all available when only older activity might be visible", async () => {
+    summary = { unread_count: 0, unread_count_truncated: true, needs_decision_count: 0, by_source: [] };
+    renderPanel();
+    await waitFor(() => expect(screen.getByRole("button", { name: /mark all/i })).toBeEnabled());
   });
 
   it("disables global mark-all when the summary is zero even if a loaded row is stale-unread", async () => {
