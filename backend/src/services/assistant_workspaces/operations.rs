@@ -142,6 +142,8 @@ impl Error {
 enum View {
     Computer,
     Recurring,
+    GithubIssues,
+    GithubConnections,
     StartLimit,
     Leave,
     Activity,
@@ -194,6 +196,18 @@ pub(crate) struct Change {
     action: Action,
 }
 
+impl Change {
+    pub(crate) fn with_route(
+        mut self,
+        policy: Option<crate::services::billing::route_inventory::BillingRoutePolicy>,
+    ) -> Self {
+        if let Action::Recurring(request) = &mut self.action {
+            request.permit = crate::services::billing::route_inventory::enforce_billing_exempt_egress_classification(policy).ok();
+        }
+        self
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
@@ -202,11 +216,7 @@ enum Action {
         heca_key: Option<Uuid>,
         proposal: Option<String>,
     },
-    Recurring {
-        command: Option<Box<recurring::Command>>,
-        proposal: Option<String>,
-        review: Option<String>,
-    },
+    Recurring(recurring::ChangeRequest),
     StartLimit {
         proposal: String,
     },
@@ -384,6 +394,7 @@ impl DepartmentFields {
     fn create(self) -> Result<CreateDepartment> {
         let fields = self.update()?;
         Ok(CreateDepartment {
+            external_id: None,
             name: fields.name.ok_or(Error::Invalid)?,
             description: fields.description.unwrap_or_default(),
             leader: fields.leader.ok_or(Error::Invalid)?,
@@ -1199,7 +1210,13 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Ok(json!({"items":[result.question]}));
     }
     let name = match view {
-        View::Recurring => {
+        View::GithubConnections => {
+            if item.is_some() || cursor.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(recurring::connections(state, person)).await;
+        }
+        View::Recurring | View::GithubIssues => {
             if item.is_some() {
                 return Err(Error::Invalid);
             }
@@ -1209,6 +1226,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 workspace.ok_or(Error::Invalid)?,
                 cursor,
                 proposal,
+                matches!(view, View::GithubIssues),
             ))
             .await;
         }
@@ -1320,6 +1338,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         | View::Mine
         | View::Invitations
         | View::Recurring
+        | View::GithubIssues
+        | View::GithubConnections
         | View::StartLimit
         | View::Leave => Err(Error::Invalid),
         View::Identity => {
@@ -1538,19 +1558,13 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             ))
             .await;
         }
-        Action::Recurring {
-            command,
-            proposal,
-            review,
-        } => {
+        Action::Recurring(change) => {
             return Box::pin(recurring::change(
                 state,
                 person,
                 ws.ok_or(Error::Invalid)?,
                 key,
-                command,
-                proposal,
-                review,
+                change,
             ))
             .await;
         }
@@ -1749,6 +1763,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 None => Owner::Person(person.user.to_string()),
             };
             let body = value(CreateWorkspace {
+                external_id: None,
                 organization_access: access.map(Into::into),
                 owner,
                 name: name_text(name, 100)?,

@@ -12,7 +12,15 @@ pub(in crate::services::assistant_workspaces) fn schema() -> Value {
         "workspace_id":string(30),"id":string(30),
         "revision":{"type":"integer","minimum":1,"maximum":9007199254740991_i64},
         "cursor":string(512),"team_cursor":string(512),
-        "title":string(200),"name":string(100),"goal":string(20000),
+        "github":{"type":"object","additionalProperties":false,"required":["repository","authors"],
+        "description":"Use instead of timing for GitHub issue work. Other authors wait by default. An empty authors list requires a person to start work.",
+        "properties":{"repository":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,39}/[A-Za-z0-9._-]{1,100}$"},
+        "label":string(100),"authors":{"type":"array","uniqueItems":true,"maxItems":3,
+        "items":{"type":"string","enum":["owner","member","collaborator"]}},
+        "others":{"type":"string","enum":["list","ignore"]}}},
+        "title":string(200),"name":string(100),
+        "goal":{"type":"string","minLength":1,"maxLength":20000,
+        "description":"Pass on the person's request, including their limits, plus useful links and facts. Add no prohibitions, permissions or ways of working beyond what the person or workspace instructions say. The agent follows its owner's settings and rules."},
         "assignee":{"type":"string","maxLength":30,"description":"Exact agent or department ID. Omit to keep the assignee on edit."},
         "cron":string(256),"time_zone":string(64),
         "missed":{"type":"string","enum":["skip","fire_once"]},
@@ -24,9 +32,18 @@ async fn list(
     reader: &Reader<'_>,
     w: &Workspace,
     member: &Membership,
+    user: &str,
     args: &Value,
 ) -> Result<Value> {
-    let mut reply = reader.list(&w.id, args["cursor"].as_str(), true).await?;
+    let issues = github::enabled(reader.state, user).await?;
+    let mut reply = reader
+        .list(&w.id, args["cursor"].as_str(), true, issues)
+        .await?;
+    if issues {
+        reply["github_history"] = json!(
+            "Last recorded issue work only. Backlog waits for a person. GitHub Settings > Webhooks > Recent Deliveries shows left_out and its reason: ping, wrong repository, unrelated event, too_old, missing label, author excluded, or too_many (100 waiting). Never infer which delivery was skipped."
+        );
+    }
     let mut query = call(reader.state, "getTeam", Some(&w.id), None)?;
     query.request = query
         .request
@@ -117,7 +134,7 @@ pub(in crate::services::assistant_workspaces) async fn tool(
     };
     let w = reader.workspace(&ws).await?;
     if args["action"] == "list" {
-        let data = list(&reader, &w, &member, args).await?;
+        let data = list(&reader, &w, &member, &chat.user_id, args).await?;
         check(state, chat, Some(&binding)).await?;
         return public(data);
     }
@@ -127,6 +144,9 @@ pub(in crate::services::assistant_workspaces) async fn tool(
         .remove("workspace_id");
     let cmd: Command = serde_json::from_value(args).map_err(|_| Error::Invalid)?;
     let prepared = reader.prepare(&w, &member, cmd).await?;
+    if prepared.preview["github"].is_object() {
+        github::require(state, &chat.user_id).await?;
+    }
     let payload = json!({"command":prepared.command,"expected":prepared.binding()});
     check(state, chat, Some(&binding)).await?;
     proposal::prepare(state, chat, &ws, &payload).await

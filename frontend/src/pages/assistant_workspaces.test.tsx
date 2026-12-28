@@ -208,6 +208,96 @@ const schedule = {
   last: { id: item, key: "PR-42", status: "completed", summary: "Reviewed three issues" },
 };
 
+const github = {
+  repository: "octo/site", label: "agent", authors: ["owner"], others: "list",
+  events: ["issue_opened", "issue_reopened", "issue_labeled"],
+};
+
+function enableIssues() {
+  const account = useAuthStore.getState().user!;
+  useAuthStore.setState({ user: { ...account, capabilities: {
+    billing_available: false, enabled_features: ["assistant:workspaces", "assistant:guild"],
+  } } });
+  mapResponses(view => {
+    if (view === "github_connections") return { items: [{ connection: "bound-personal", name: "Personal GitHub" }] };
+    if (view === "github_issues") return { items: [{ ...schedule, github, name: "Website",
+      last: { ...schedule.last, issue: 23, status: "backlog", outcome: "waiting" } }] };
+    if (view === "recurring" && location.recurring) return { review: "bound", change: {
+      github, name: "Website", title: "Triage", goal: "Evaluate", member, action: "create",
+      workspace, workspace_name: place.name, target_name: agent.name, assignee: editor,
+    }, expires_at: "2030-01-01T00:00:00Z" };
+  });
+}
+
+it("shows the last GitHub issue and creates a label rule for a department in one click", async () => {
+  departments = [department];
+  enableIssues();
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Recurring work" }));
+  expect(await screen.findByText("octo/site")).toBeVisible();
+  expect(screen.getByRole("link", { name: /Last issue #23.*Waiting for a person/ })).toBeVisible();
+  expect(actions).toHaveLength(0);
+  await user.click(screen.getByRole("button", { name: "Set up GitHub issues" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  await dialog.findByText("Personal GitHub");
+  await user.type(dialog.getByLabelText("GitHub repository"), "org/another");
+  await user.type(dialog.getByLabelText("Required label (optional)"), "agent");
+  await user.selectOptions(dialog.getByLabelText("Who gets the work?"), department.id);
+  await user.type(dialog.getByLabelText("Title"), "Review");
+  await user.type(dialog.getByLabelText("Goal"), "Triage");
+  await user.click(dialog.getByRole("checkbox", { name: "Collaborators" }));
+  await user.click(dialog.getByRole("button", { name: "Set up GitHub issues" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "recurring", connection: "bound-personal",
+    command: { action: "create", title: "Review", goal: "Triage", assignee: department.id, expected_lead: pixel.id,
+      github: { repository: "org/another", label: "agent", authors: ["owner", "member"], others: "list" } },
+  }]));
+});
+
+it("edits a GitHub proposal and keeps a one-time manual secret out of the query caches", async () => {
+  location.recurring = "recurring-00000000-1234-4000-8000-000000000000";
+  enableIssues();
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const once = "whsec_" + secret + "=";
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.init.method !== "POST") return request(args);
+    actions.push(JSON.parse(String(args.init.body)).action);
+    return Response.json({ id: schedule.id, enabled: true, revision: 1,
+      manual: { url: "https://example.com/v1/hooks/" + schedule.id, secret: once } });
+  };
+  const user = userEvent.setup();
+  show();
+  expect(await screen.findByDisplayValue("octo/site")).toBeVisible();
+  expect(actions).toHaveLength(0);
+  await user.click(screen.getByRole("checkbox", { name: "Repository owner" }));
+  await user.type(screen.getByLabelText("Goal"), " changes");
+  await user.click(screen.getByRole("button", { name: "Set up GitHub issues" }));
+  expect(await screen.findByText(once)).toBeVisible();
+  expect(screen.getByText(/admin:repo_hook/)).toBeVisible();
+  expect(actions).toEqual([{ kind: "recurring", connection: "bound-personal", review: "bound", proposal: location.recurring,
+    command: expect.objectContaining({ name: "Website", goal: "Evaluate changes", github: expect.objectContaining({ authors: [] }) }) }]);
+  expect(JSON.stringify(client.getQueriesData({}))).not.toContain(once);
+  expect(client.getMutationCache().getAll()).toHaveLength(0);
+  await user.click(screen.getByRole("button", { name: "I have saved it" }));
+  expect(screen.queryByText(once)).toBeNull();
+});
+
+it("allows a GitHub switch off without a connection and explains how to finish cleanup", async () => {
+  enableIssues();
+  mapResponses(view => view === "github_connections" ? { items: [] } : undefined);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Recurring work" }));
+  const row = (await screen.findByText("octo/site")).closest("li")!;
+  await user.click(within(row).getByRole("button", { name: "Switch off" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(await dialog.findByText(/admin:repo_hook/)).toBeVisible();
+  expect(dialog.getByText(/finish removing it/)).toBeVisible();
+  await user.click(dialog.getByRole("button", { name: "Switch off" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "recurring", connection: "manual",
+    command: { action: "pause", id: schedule.id, revision: schedule.revision } }]));
+});
+
 it("lists local starts and last results and schedules a department without rewriting the goal", async () => {
   departments = [department, archived];
   const user = userEvent.setup();

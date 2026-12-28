@@ -326,6 +326,9 @@ pub async fn read(
 }
 
 pub async fn change(
+    axum::Extension(policy): axum::Extension<
+        crate::services::billing::route_inventory::BillingRoutePolicy,
+    >,
     State(state): State<AppState>,
     auth: AuthUser,
     payload: Result<Json<Change>, JsonRejection>,
@@ -336,7 +339,7 @@ pub async fn change(
     let Ok(Json(change)) = payload else {
         return reply(Err(Error::Invalid));
     };
-    reply(operations::change(&state, person, change).await)
+    reply(operations::change(&state, person, change.with_route(Some(policy))).await)
 }
 
 /// Browsers drop an event without data, so one without a position says `none`.

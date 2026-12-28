@@ -2314,6 +2314,20 @@
       }
     }
   ],
+  "workspace_github_hooks": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "workspace_id": "fixture-value",
+      "trigger_id": "fixture-value",
+      "scope": "fixture-value",
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
   "workspace_proposals": [
     {
       "_id": "fixture-value",

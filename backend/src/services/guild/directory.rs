@@ -583,6 +583,8 @@ impl Directory {
             AgentState::Archived
         };
         let request = PutAgent {
+            takes_work: None,
+            scopes: None,
             name: card.map_or("Archived agent", |c| &c.name).to_owned(),
             description: card.map_or_else(String::new, |c| c.description.clone()),
             owner: match binding.owner {

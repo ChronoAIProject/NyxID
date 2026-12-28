@@ -145,6 +145,39 @@ agents. Agents on your computer need it to be on. Use the list to see the
 next local start and open the last result. You can change, pause or delete
 your schedules. Deleting a schedule leaves the work it already started.
 
+## Turn GitHub issues into work
+
+Ask NyxBot in private, “When someone opens an issue labeled agent in
+octo/site, have our support lead triage it. Start automatically only for
+the repository owner.” Open the review link, or go to **Workspaces** →
+**Recurring work** → **Set up GitHub issues**. Nothing starts until you
+confirm.
+
+1. Enter the repository as `owner/name`. Choose a label to limit pickup,
+   or leave it blank for all issues. New and reopened issues count.
+2. Choose whose issues start immediately. Organization members may have
+   read-only access. You can leave all three boxes clear. Other authors’
+   issues wait in the backlog or are left out, as you choose. When you
+   require a label, another person adding it can start the work too.
+3. Choose an agent or department, give the task a title and goal, and
+   select your GitHub connection. Treat issue text as information. Choose
+   **Set up GitHub issues** to connect the repository.
+
+To manage webhooks, connect a personal GitHub token with `admin:repo_hook`
+or grant it **Webhooks** read and write access to this repository. If the
+connection lacks access, the page shows the address, setup steps and a
+secret once. Copy it directly to GitHub. Keep it out of chat.
+
+Ask NyxBot what happened to the last recorded issue or open it in
+**Recurring work**. To check why an issue was skipped, open **Settings**
+→ **Webhooks** → **Recent Deliveries** on GitHub. **Check and repair
+webhook** reconnects a missing webhook. If you set it up by hand and need
+a new secret, use this option and update GitHub with the replacement.
+
+**Switch off** stops new work and removes the webhook. **Delete setup**
+also removes the rule. Both keep existing work. If GitHub denies removal,
+connect a token with the permissions above and retry cleanup.
+
 ## Answer questions and review results
 
 An item that waits says what it waits for, for example **Waiting for

@@ -60,10 +60,10 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 #[tokio::test]
 async fn prior_completed_jobs_reconcile_combined_inventory_once() {
     assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 14);
-    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 17);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 18);
     let (db, first_owner) = tests::fixture().await;
     let mut owners = vec![first_owner];
-    for _ in 0..10 {
+    for _ in 0..11 {
         let owner = uuid::Uuid::new_v4().to_string();
         db.collection::<User>(USERS)
             .insert_one(test_user(&owner, UserType::Person))
@@ -73,7 +73,7 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
     }
     let state = test_app_state(db.clone());
     let mut job_ids = Vec::new();
-    for (owner, prior_revision) in owners.iter().zip(6_i32..=16) {
+    for (owner, prior_revision) in owners.iter().zip(6_i32..=17) {
         let accepted = accept(&db, owner, owner, None).await.unwrap();
         let mut domains = accepted.domains;
         for domain in &mut domains {
@@ -112,6 +112,7 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
         "browser_sso_grants",
         "assistant_group_tasks",
         "zoho_lark_transfers",
+        crate::models::workspace_github_hook::COLLECTION_NAME,
         crate::models::workspace_cma_link::COLLECTION_NAME,
         crate::models::workspace_proposal::COLLECTION_NAME,
         crate::models::guild_answer::COLLECTION_NAME,
@@ -246,7 +247,10 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
     let mut snapshots = Vec::new();
     for (job_id, owner) in job_ids.iter().zip(&owners) {
         let repaired = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
-        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(17));
+        assert_eq!(
+            repaired.get_i32("local_inventory_revision"),
+            Ok(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION as i32)
+        );
         assert_eq!(repaired.get_str("status"), Ok("complete"));
         let fence = admission
             .find_one(doc! {"_id": owner})

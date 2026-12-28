@@ -53,6 +53,7 @@ pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<
                     &access.id,
                     revision,
                     &PassAsk {
+                        note: None,
                         reason: code(why),
                         usage,
                     },

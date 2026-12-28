@@ -6,7 +6,7 @@ use crate::models::{
 };
 use bson::Document;
 use guild_client::contract::{
-    common::{PageQuery, Party},
+    common::{ExternalIdQuery, Party},
     ids::AgentId,
     org::Lifecycle,
     runtime::{AgentQuery, AgentState},
@@ -45,7 +45,8 @@ pub(super) async fn narrower(
     let mut members = HashSet::from([row.member_id.clone()]);
     let mut colleagues = HashSet::new();
     if access == Assignment::Department {
-        let mut query = PageQuery {
+        let mut query = ExternalIdQuery {
+            external_id: None,
             limit: Some(200),
             cursor: None,
         };

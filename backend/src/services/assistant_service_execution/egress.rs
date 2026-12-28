@@ -47,6 +47,7 @@ enum EgressAuthority<'a> {
         state: &'a crate::AppState,
         auth: &'a crate::mw::auth::AuthUser,
     },
+    WorkspaceHook(&'a crate::services::assistant_workspaces::operations::recurring::Dispatch<'a>),
     ImagePublication(&'a crate::services::image_publication::transport::Effect<'a>),
     LarkRead(&'a crate::services::lark_base_attachment_read::Effect<'a>),
     Lark {
@@ -450,6 +451,18 @@ impl<'a> HttpEgressGuard<'a> {
         }
     }
 
+    pub(crate) fn for_workspace_hook(
+        guard: &'a crate::services::assistant_workspaces::operations::recurring::Dispatch<'a>,
+    ) -> Self {
+        Self {
+            attachment: None,
+            skill_read: None,
+            guest_data: None,
+            model_request: None,
+            authority: EgressAuthority::WorkspaceHook(guard),
+        }
+    }
+
     pub(crate) fn for_image_publication(
         guard: &'a crate::services::image_publication::transport::Effect<'a>,
     ) -> Self {
@@ -690,6 +703,7 @@ impl<'a> HttpEgressGuard<'a> {
                     }
                     request.revalidate(state, auth).await
                 }
+                EgressAuthority::WorkspaceHook(guard) => guard.revalidate().await,
                 EgressAuthority::ImagePublication(guard) => guard.revalidate().await,
                 EgressAuthority::LarkRead(effect) => effect.revalidate().await,
                 EgressAuthority::Lark { guard, row, phase } => {

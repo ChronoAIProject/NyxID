@@ -235,6 +235,11 @@ pub const BILLING_ROUTE_INVENTORY: &[BillingRouteSpec] = &[
         policy: BillingRoutePolicy::Exempt("control-plane discovery; no downstream request"),
     },
     BillingRouteSpec {
+        handler: "handlers::assistant_workspaces::change",
+        route: "/api/v1/assistant/nyxagent/workspaces",
+        policy: BillingRoutePolicy::Exempt("Personal GitHub webhook setup in Workspaces"),
+    },
+    BillingRouteSpec {
         handler: "handlers::assistant_invocations::create",
         route: "/api/v1/assistant/nyxagent/invocations",
         policy: BillingRoutePolicy::Metered(BillingIngress::Proxy),

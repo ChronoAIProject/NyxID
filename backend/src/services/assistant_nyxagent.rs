@@ -325,7 +325,7 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "- In private read all owner workspaces, whoever coordinates. For status first call nyxid__guild_list_workspaces. On confirmed empty offer setup. ",
     "For stuck tasks use nyxid__guild_list_open_work. Never use chat or nyxid__task_status. Flag failed or partial reads. ",
     "Use nyxid__guild_create_work once per goal. Give key and Map link.\n",
-    "Recurring goals need nyxid__workspace_recurring. NyxBot schedules cannot start goals.\n",
+    "Only nyxid__workspace_recurring can propose recurring goals and GitHub issue work.\n",
     "\n",
     "How to work\n",
     "1. Look. The initial tools are a subset. Call visible tools directly. For other known ",

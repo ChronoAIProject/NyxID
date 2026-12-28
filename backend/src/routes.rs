@@ -231,6 +231,22 @@ macro_rules! proxy_billing_routes {
     };
 }
 
+macro_rules! workspace_billing_routes {
+    ($apply:ident, $router:expr) => {
+        $apply!($router;
+            (
+                "/nyxagent/workspaces",
+                "/api/v1/assistant/nyxagent/workspaces",
+                "handlers::assistant_workspaces::change",
+                get(handlers::assistant_workspaces::read)
+                    .post(handlers::assistant_workspaces::change)
+                    .route_layer(DefaultBodyLimit::max(96 * 1024)),
+                crate::services::billing::route_inventory::BillingRoutePolicy::Exempt("Personal GitHub webhook setup in Workspaces")
+            )
+        )
+    };
+}
+
 macro_rules! assistant_direct_billing_routes {
     ($apply:ident, $router:expr) => {
         $apply!($router;
@@ -586,6 +602,7 @@ pub(crate) fn mounted_billing_route_inventory()
         collect_billing_route_specs,
         ()
     ));
+    routes.extend(workspace_billing_routes!(collect_billing_route_specs, ()));
     routes.extend(assistant_direct_billing_routes!(
         collect_billing_route_specs,
         ()
@@ -3069,7 +3086,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 ),
             ),
         );
-    let assistant_routes = Router::new()
+    let assistant_routes = workspace_billing_routes!(register_billing_routes, Router::new())
         .route(
             "/nyxagent/sandboxes",
             get(handlers::assistant_cma_sandboxes::list),
@@ -3445,12 +3462,6 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_key_request::review)
                 .post(handlers::assistant_key_request::issue)
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
-        )
-        .route(
-            "/nyxagent/workspaces",
-            get(handlers::assistant_workspaces::read)
-                .post(handlers::assistant_workspaces::change)
-                .layer(axum::extract::DefaultBodyLimit::max(96 * 1024)),
         )
         .route(
             "/nyxagent/workspaces/cma-agents",

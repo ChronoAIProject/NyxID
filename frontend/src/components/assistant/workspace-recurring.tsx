@@ -11,6 +11,9 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { useWorkspaceChange, useWorkspacePages, useWorkspaceRead, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
+import { useFeature } from "@/hooks/use-feature-flag";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { GithubIssues, GithubProposal } from "./workspace-github-issues";
 import { ApiError } from "@/lib/api-error";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { recurring, recurringReview, type Actor, type Agent, type Department, type Recurring, type RecurringOp } from "@/schemas/assistant_workspaces";
@@ -106,6 +109,8 @@ export function RecurringReview({ board, proposal, children }: { board: Board; p
     return <div className="space-y-4"><p role="alert">{t("This review is unavailable. It may have expired or belong to another account.")}</p>{back}</div>;
   }
   const { review: digest } = pending;
+  if ("github" in row) return <GithubProposal board={board} row={row} proposal={proposal} review={digest}
+    back={back} checking={review.isFetching} />;
   return <section className="mx-auto w-full max-w-xl space-y-4 [overflow-wrap:anywhere]">
     <h1 className="type-section-heading">{t("Recurring work")} · <bdi>{row.workspace_name}</bdi></h1>
     <p><Explanation action={row.action} /></p>
@@ -163,6 +168,7 @@ function Row({ row, props, open }: { row: Recurring; props: Props; open: (value:
 
 export function RecurringWork(props: Props) {
   const [open, setOpen] = useState(!!props.initialOpen);
+  const github = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const [selection, setSelection] = useState<Selection>();
   const schedules = useWorkspacePages({ ...props.board, view: "recurring" }, recurring, { enabled: open, staleTime: 0 });
   return <section className="border-b border-hairline pb-3">
@@ -179,9 +185,10 @@ export function RecurringWork(props: Props) {
       {(schedules.isError || schedules.interrupted) && <div role="alert">{t("Some entries couldn’t be loaded.")}
         <Button size="sm" onClick={() => void schedules.refetch()}>{t("Retry")}</Button></div>}
       <ul>{schedules.rows.map(row => <Row key={row.id} row={row} props={props} open={setSelection} />)}</ul>
-      {schedules.isSuccess && !schedules.rows.length && !schedules.hasNextPage && <p className={secondary}>{t("No recurring work yet.")}</p>}
+      {!github && schedules.isSuccess && !schedules.rows.length && !schedules.hasNextPage && <p className={secondary}>{t("No recurring work yet.")}</p>}
       {schedules.hasNextPage && <Button disabled={schedules.isFetchingNextPage}
         onClick={() => void schedules.fetchNextPage()}>{t("Load more")}</Button>}
+      {github && <GithubIssues {...props} />}
     </>}
     {selection && <Editor props={props} selection={selection} close={() => setSelection(undefined)} />}
   </section>;
