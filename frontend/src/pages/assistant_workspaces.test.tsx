@@ -98,6 +98,10 @@ beforeAll(() => Promise.all([
   import("@/components/assistant/workspace-agent-settings"),
 ]), 30_000);
 
+vi.mock("@/hooks/use-public-config", () => ({
+  usePublicConfig: () => ({ data: { workspace_erasure_enabled: true } }),
+}));
+
 beforeEach(() => {
   location.workspace = workspace;
   delete location.item;
@@ -624,6 +628,26 @@ it("lets a person leave on the page after choosing a current owner", async () =>
   await user.selectOptions(prompt.getByRole("combobox"), "Jo");
   await user.click(send);
   await waitFor(() => expect(actions).toEqual([{ kind: "leave", review: leaving.review, new_owner: leaving.owners[1]!.id }]));
+});
+
+it.each([false, true])("offers a reversible archive when alone, chat %s", async chat => {
+  role = "owner";
+  mapResponses(view => view === "leave" ? { ...leaving, alone: true, archive: true, last_owner: true, owners: [],
+    ...chat && { conversation: "private", button: true } } : undefined);
+  if (chat) render(<QueryClientProvider client={client}>
+    <LeaveDecision proposal="request" conversation="private" />
+  </QueryClientProvider>);
+  else show();
+  const user = userEvent.setup();
+  if (!chat) await user.click(await screen.findByRole("button", { name: "Archive workspace" }));
+  expect(await screen.findByText(/restore this workspace later/)).toBeVisible();
+  expect(screen.getByText(/Open invitations end/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Leave workspace" })).toBeNull();
+  expect(actions).toEqual([]);
+  await user.click(screen.getByRole("button", { name: "Archive workspace" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "leave", archive: true, review: leaving.review,
+    ...chat && { proposal: "request" } }]));
+  if (chat) expect(await screen.findByText("Workspace archived.")).toBeVisible();
 });
 
 it("does not offer the last owner a departure that would fail", async () => {
@@ -1635,7 +1659,7 @@ it("keeps an idle comment a comment when an agent starts working", async () => {
   status = "working";
   planning = { guidance };
   await act(async () => { await client.invalidateQueries(); });
-  await dialog.findByText(/The agent that is working now does not/);
+  await dialog.findByText(/The agent may see it before it finishes/);
   await user.click(dialog.getByRole("button", { name: "Add comment" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "comment", item, text: "For later" }]));
   expect(await screen.findByRole("radio", { name: "Tell the agent now" })).toBeChecked();
@@ -1657,7 +1681,7 @@ it.each([
   expect(field).toHaveValue("Keep this");
   expect(actions).toHaveLength(1);
   await user.click(screen.getByRole("radio", { name: "Comment" }));
-  expect(field).toHaveAccessibleDescription("People and later runs read this. The agent that is working now does not.");
+  expect(field).toHaveAccessibleDescription("People can read this comment. The agent may see it before it finishes.");
   response = 200;
   await user.click(screen.getByRole("button", { name: "Add comment" }));
   await waitFor(() => expect(actions[1]).toEqual({ kind: "comment", item, text: "Keep this" }));
@@ -3118,24 +3142,31 @@ const ownJob = {
   service_wait: { item, agent: agent.id, service: "CMA", since: "2026-12-28T08:51:20Z" },
 };
 
-it.each(["team", "tree", "work"] as const)("shows the held job on the %s map with a missing active run count", async view => {
+it.each([
+  ["team", "working"], ["tree", "working"], ["work", "working"],
+  ["team", "waiting"], ["tree", "waiting"], ["work", "waiting"],
+] as const)("shows the job on the %s map while the item is %s with no active run count", async (view, phase) => {
   location.map = view === "work" ? "work" : "team";
   if (view === "tree") location.tree = true;
   if (view === "work") location.item = item;
-  const active = { ...entry, ...ownJob, status: "working", assignee: { type: "agent", id: agent.id } };
+  const asks = phase === "waiting" ? [{ kind: "question", to: person }] : [];
+  const active = { ...entry, ...ownJob, status: phase, assignee: { type: "agent", id: agent.id },
+    waiting_for: asks.length ? { type: "asks" } : undefined };
   mapResponses(v => {
     if (v === "work") return { as_of: position, items: [active] };
+    if (v === "waits") return { items: asks.map(ask => ({ ...ask, item })) };
     if (v === "team") return { ...mapTeam, departments: [], coordinator: null, agents: [
       { ...mapAgent, department_ids: [], department_count: 0, active_runs: 0, work: [], local_working: true },
     ] };
     if (v === "work_tree") return { as_of: position, partial: false, left_out: 0, root_id: item,
-      agents: [mapAgent], outside: [], items: [{ ...active, asks: [], handoffs: 0 }] };
+      agents: [mapAgent], outside: [], items: [{ ...active, asks, handoffs: 0 }] };
   });
   show();
   const line = await screen.findByText(/Waiting for its job at CMA · Since .+\d/);
   const card = within(line.closest("article")!);
   expect(card.getByText("In progress")).toBeVisible();
   expect(card.getByText(/Prepare notes/)).toBeVisible();
+  if (view === "work" && asks.length) expect(card.getByText(/Waiting for you/)).toBeVisible();
   expect(line.closest("a")).toBeNull();
   expect(screen.queryByText("Idle")).toBeNull();
 });
@@ -4876,6 +4907,49 @@ it("keeps department work that needs its owner's approval in Needs you", async (
   // Somebody else has to approve this one, and the server says so by leaving the agent out.
   expect(lane("Waiting").getByRole("link", { name: "Task 8" })).toBeVisible();
   expect(lane("Waiting").getByText("Decision needed")).toBeVisible();
+});
+
+it("keeps a department job that needs its owner's approval in Needs you", async () => {
+  const task = boardWork(7, {
+    status: "waiting", assignee: { type: "department", id: second.id },
+    waiting_for: { type: "authorization", reason: "Waiting for you" },
+    local_working: true, service_wait: { ...ownJob.service_wait, item: boardWork(7).id },
+  });
+  boardResponses(() => [task], name => name === "agents" ? { items: [{ ...agent, owner: person }] } : undefined);
+  await showBoard(true);
+  expect(await lane("Needs you").findByRole("link", { name: "Task 7" })).toBeVisible();
+  expect(lane("Needs you").getByText(/Waiting for its job at CMA/)).toBeVisible();
+  expect(lane("In progress").queryByRole("link", { name: "Task 7" })).toBeNull();
+});
+
+it("prefers the approval agent over the running job and falls back to the assignee without a job", async () => {
+  const wait = { status: "waiting", waiting_for: { type: "authorization", reason: "Waiting for you" } };
+  boardResponses(() => [
+    boardWork(7, { ...wait, assignee: { type: "department", id: second.id }, approval_agent: agent.id,
+      local_working: true, service_wait: { ...ownJob.service_wait, item: boardWork(7).id, agent: pixel.id } }),
+    boardWork(8, { ...wait, assignee: editor }),
+  ], name => name === "agents" ? { items: [{ ...agent, owner: person }, pixel] } : undefined);
+  await showBoard(true);
+  const task = (await lane("Needs you").findByRole("link", { name: "Task 7" })).closest("li")!;
+  expect(within(task).getByText(agent.name)).toBeVisible();
+  expect(lane("Needs you").getByRole("link", { name: "Task 8" })).toBeVisible();
+});
+
+it("continues In progress through a fifth page of waiting work", async () => {
+  boardResponses(() => [], (name, params) => {
+    if (name !== "work" || params.get("status") !== "waiting") return;
+    const page = Number(params.get("cursor") ?? "1");
+    if (page < 5) return { as_of: position, items: [], next_cursor: String(page + 1) };
+    return { as_of: position, items: [boardWork(9, { status: "waiting", local_working: true })] };
+  });
+  await showBoard(true);
+  const column = lane("In progress");
+  const more = await column.findByRole("button", { name: "Load more" });
+  expect(column.getByRole("heading")).toHaveTextContent("In progress0+");
+  await userEvent.click(more);
+  expect(await column.findByRole("link", { name: "Task 9" })).toBeVisible();
+  expect(column.getByRole("heading")).toHaveTextContent(/^In progress1$/);
+  expect(column.queryByRole("button", { name: "Load more" })).toBeNull();
 });
 
 it("filters the board by department, agent and goal, and can hide the parts", async () => {

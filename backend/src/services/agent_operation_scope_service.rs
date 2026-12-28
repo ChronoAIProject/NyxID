@@ -11,6 +11,7 @@ use serde::Serialize;
 mod discovery;
 pub(super) mod published;
 pub(crate) use discovery::PageRequest;
+pub(crate) use published::normalize_edit;
 
 use crate::{
     errors::{AppError, AppResult, operation_scope::ScopeReason},
@@ -827,45 +828,34 @@ pub fn contract_digest(scope: Option<&AgentOperationScope>) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Compile a selection without saving it, returning the digest an owner card binds.
-pub(crate) async fn preview_digest(
+/// Derive the displayed routes and the bound digest from the same compilation.
+pub(crate) async fn selection_review(
     db: &Database,
     owner: &str,
     agent_id: &str,
     service: &str,
-    input: SpecialistSelection<'_>,
-) -> AppResult<String> {
+    edit: SpecialistSelection<'_>,
+) -> AppResult<(String, String)> {
     let agent = team::maintained_agent(db, owner, agent_id).await?;
     super::org_agent_service::authorize_service(db, owner, Some(&agent.user_id), Some(service))
         .await?;
-    preview_agent_digest(db, &agent, service, input).await
-}
-
-/// Server-internal preview for a specialist's own permission request; the
-/// decision path re-authorizes the decider before anything is applied.
-pub async fn preview_request_digest(
-    db: &Database,
-    agent_id: &str,
-    service: &str,
-    input: &OperationSelection,
-) -> AppResult<String> {
-    let agent = db
-        .collection::<AssistantAgent>(AGENTS)
-        .find_one(doc! {"_id": agent_id, "kind": "specialist", "destroyed_at": bson::Bson::Null})
+    let current = Box::pin(options_for(db, owner, agent_id, false, Some(service), None))
         .await?
-        .ok_or_else(|| AppError::NotFound("Specialist not found".into()))?;
-    preview_agent_digest(db, &agent, service, input.into()).await
-}
-
-async fn preview_agent_digest(
-    db: &Database,
-    agent: &AssistantAgent,
-    service: &str,
-    input: SpecialistSelection<'_>,
-) -> AppResult<String> {
+        .pop()
+        .ok_or_else(|| AppError::NotFound("Granted service is unavailable".into()))?;
     let mut session = db.client().start_session().await?;
-    let scope = Box::pin(compile(db, agent, service, input, &mut session)).await?;
-    Ok(contract_digest(scope.as_ref()))
+    let scope = Box::pin(compile(db, &agent, service, edit, &mut session)).await?;
+    ensure_reviewed(edit.input, scope.as_ref())?;
+    if current.revision != edit.input.expected_revision {
+        return Err(
+            ScopeReason::RevisionChanged.conflict(edit.input.expected_revision, current.revision)
+        );
+    }
+    let summary = selection_summary(&current, edit, scope.as_ref());
+    Ok((
+        contract_digest(scope.as_ref()),
+        format!("{}: {summary}", agent.name),
+    ))
 }
 
 /// `allow_widening` is supplied only by a human handler or after a digest-bound
@@ -1600,7 +1590,27 @@ pub(crate) async fn initial_selection(
     input: &OperationSelection,
     session: &mut ClientSession,
 ) -> AppResult<()> {
-    require_configuration_enabled(db, &agent.user_id).await?;
+    install_reviewed(db, &agent.user_id.clone(), agent, service, input, session).await
+}
+
+pub(crate) async fn install_reviewed(
+    db: &Database,
+    actor: &str,
+    agent: &mut AssistantAgent,
+    service: &str,
+    input: &OperationSelection,
+    session: &mut ClientSession,
+) -> AppResult<()> {
+    require_configuration_enabled(db, actor).await?;
+    if actor != agent.user_id {
+        super::org_agent_service::authorize_service(db, actor, Some(&agent.user_id), Some(service))
+            .await?;
+    }
+    if !agent.operation_scope_revisions.contains_key(service)
+        && agent.operation_scope_revisions.len() >= 256
+    {
+        return Err(ScopeReason::SizeLimit.invalid("At most 256 scoped services per agent"));
+    }
     let scope = Box::pin(compile(db, agent, service, input.into(), session)).await?;
     ensure_reviewed(input, scope.as_ref())?;
     let scope = scope.ok_or_else(|| AppError::Conflict("Missing operation selection".into()))?;
@@ -1717,21 +1727,12 @@ pub fn service_endpoint_visible(
     })
 }
 
-pub async fn selection_summary<'a>(
-    db: &Database,
-    nodes: &super::node_ws_manager::NodeWsManager,
-    owner: &str,
-    agent: &str,
-    service: &str,
-    edit: impl Into<SpecialistSelection<'a>>,
-) -> AppResult<String> {
-    let edit = edit.into();
+fn selection_summary(
+    current: &ServiceOptions,
+    edit: SpecialistSelection<'_>,
+    scope: Option<&AgentOperationScope>,
+) -> String {
     let selection = edit.input;
-    let services = options(db, nodes, owner, agent).await?;
-    let current = services
-        .iter()
-        .find(|row| row.service_id == service)
-        .ok_or_else(|| AppError::NotFound("Granted service is unavailable".into()))?;
     let before = if current.all_operations {
         "all operations".to_owned()
     } else {
@@ -1741,42 +1742,26 @@ pub async fn selection_summary<'a>(
         )
     };
     if edit.read_only {
-        return Ok(format!(
+        return format!(
             "{}: keep only currently allowed published read operations with their saved input limits (revision {}).",
             current.service_name, selection.expected_revision
-        ));
-    }
-    let after = if selection.all_operations {
-        "all operations".to_owned()
-    } else {
-        let mut labels = Vec::new();
-        for id in &selection.endpoint_ids {
-            let endpoint = current
-                .operations
-                .iter()
-                .find(|op| &op.endpoint_id == id)
-                .ok_or_else(|| {
-                    ScopeReason::EndpointUnavailable.invalid("Selected operation is unavailable")
-                })?;
-            labels.push(format!("{} {}", endpoint.method, endpoint.path));
-        }
-        labels.extend(
-            selection
-                .rules
-                .iter()
-                .map(|rule| format!("{} {}", rule.method, rule.path_template)),
         );
-        if labels.is_empty() {
-            "no operations".to_owned()
-        } else {
-            labels.join(", ")
-        }
+    }
+    let after = match scope {
+        None => "all operations".to_owned(),
+        Some(scope) if scope.operations.is_empty() => "no operations".to_owned(),
+        Some(scope) => scope
+            .operations
+            .iter()
+            .map(|op| format!("{} {}", op.rule.method, op.rule.path_template))
+            .collect::<Vec<_>>()
+            .join(", "),
     };
     let limits = limit_changes(current, selection);
-    Ok(format!(
+    format!(
         "{}: {} → {} (revision {}).{}",
         current.service_name, before, after, selection.expected_revision, limits
-    ))
+    )
 }
 
 /// Spell out value-limit changes so an owner never approves an opaque digest.

@@ -3254,6 +3254,8 @@ async fn execute_turn_inner(
     let mut emitted = String::new();
     let mut first_output_recorded = false;
     let mut input = text;
+    let mut discussion: Option<super::guild::worker::Review> = None;
+    let mut discussion_sent = false;
     let mut recovery = engine::Recovery::default();
     let start_retry_deadline = tokio::time::Instant::now() + super::assistant_start_retry::BUDGET;
     let mut start_retries = 0;
@@ -3392,13 +3394,16 @@ async fn execute_turn_inner(
         let base = request_key_base.unwrap_or(turn_id);
         let request_key = if tool_images.fallback.is_some() {
             format!("{base}:images:{}", tool_images.rounds)
+        } else if discussion.is_some() && !discussion_sent {
+            format!("{base}:discussion")
         } else if continuations.count == 0 {
             base.to_owned()
         } else {
             format!("{base}:continuation:{}", continuations.count)
         };
         tool_images.attempted(state, row).await;
-        let first_input = continuations.count == 0 && tool_images.fallback.is_none();
+        let first_input =
+            continuations.count == 0 && tool_images.fallback.is_none() && discussion.is_none();
         let parts: &[Value] = if !tool_images.parts.is_empty() {
             &tool_images.parts
         } else if first_input {
@@ -3414,6 +3419,10 @@ async fn execute_turn_inner(
         let mut request_body = if let Some(original) = &channel_retry_body {
             original.clone()
         } else {
+            let input = discussion
+                .as_ref()
+                .filter(|_| !discussion_sent)
+                .map_or(input, |review| review.input.as_str());
             let request_input = if tool_images.note.is_empty() {
                 input.to_owned()
             } else {
@@ -3427,7 +3436,7 @@ async fn execute_turn_inner(
             let input = context.input_with_memory(
                 &format!("{notes}{}", pdf_delivery.notice()),
                 &request_input,
-                continuations.count == 0 || binding.is_none(),
+                (continuations.count == 0 && discussion.is_none()) || binding.is_none(),
             );
             // A legacy turn may already have been claimed with a blank model.
             let model = engine::thread_model(
@@ -3964,6 +3973,12 @@ async fn execute_turn_inner(
                 }
             }
             capacity_error = None;
+            // A discussion review has only the new context in this request.
+            // It cannot move to a fresh session without the original work.
+            if discussion.is_some() {
+                recovery.rebound = true;
+                recovery.replaced = true;
+            }
             match recovery.decide(status, code, binding.is_some()) {
                 RecoveryAction::Rebind => {
                     events.emit(
@@ -4366,6 +4381,9 @@ async fn execute_turn_inner(
             error.response_id = running_response_id.map(String::into_boxed_str);
             error
         })?;
+        if discussion.is_some() {
+            discussion_sent = true;
+        }
         let rejected = decoder.image_input_unsupported
             || result.error.as_ref().is_some_and(images::image_rejected);
         let rejected_pdf_ids = if rejected {
@@ -4501,6 +4519,23 @@ async fn execute_turn_inner(
                 continue;
             }
             tool_images.fallback = None;
+            if let Some(review) = &discussion {
+                Box::pin(review.received(state, row))
+                    .await
+                    .map_err(|_| TurnError::internal("cancelled", "workspace_comments"))?;
+            } else if turn.guild.is_some() && turn.restart_admission.is_none() && binding.is_some()
+            {
+                discussion = Box::pin(super::guild::worker::check_result(state, row))
+                    .await
+                    .map_err(|_| TurnError::internal("cancelled", "workspace_comments"))?;
+                if discussion.is_some() {
+                    // Replace the draft. Keep emitted so the next stream sends a replacement.
+                    completed.clear();
+                    completed_stream.clear();
+                    partial.clear();
+                    continue;
+                }
+            }
             return Ok(result);
         }
         if let Some(error) = &result.error {

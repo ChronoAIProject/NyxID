@@ -555,6 +555,17 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
         }
         return watches::ready(&state.db, w, None, "submission_uncertain", None).await;
     }
+    let read = Box::pin(poll(state, w));
+    if w.workspace_run_id.is_some() {
+        return Box::pin(
+            crate::services::guild::worker::service_jobs::with_poll_access(state, w, read),
+        )
+        .await;
+    }
+    read.await
+}
+
+async fn poll(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::AppResult<()> {
     if w.execution_task.is_some()
         && state
             .db

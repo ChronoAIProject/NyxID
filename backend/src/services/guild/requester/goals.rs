@@ -140,6 +140,10 @@ pub(crate) fn schema(name: &str) -> Value {
             properties["acknowledgement_id"] = text(64);
         }
         "guild_get_work" => {
+            properties["comments"] = json!({"type":"boolean","description":"During assigned work only. Use the exact item ID. Read comments newest first. Search with q where supported and check search_applied."});
+            properties["q"] = text(200);
+            properties["from_comment_id"] = json!({"type":"string","pattern":"^cmt_[A-Za-z0-9]{26}$","description":"With comments=true, repeat the same search with next_from_comment_id to read older comments."});
+            properties["comment_offset"] = json!({"type":"integer","minimum":0,"maximum":20000,"description":"With from_comment_id, use next_comment_offset when present to continue a long comment."});
             properties["result_offset"] = json!({"type":"integer","minimum":0,"description":"During assigned work only, read a direct blocker or child result from this character, starting at 0."});
             properties["item"] = json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,100}$"});
             required.push("item");

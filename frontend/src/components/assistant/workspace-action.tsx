@@ -1,3 +1,4 @@
+import { WorkspaceArchiveEffects } from "@/components/shared/workspace-archive-effects";
 import { useContext, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
@@ -41,17 +42,6 @@ function Outcome({ error }: { error: unknown }) {
 function Restored() {
   const { t } = useCardTranslation();
   return <p>{t("Check agent sharing and review any permissions that need confirmation. Send new invitations and ask withdrawn questions again. Schedules resume at the next occurrence.")}</p>;
-}
-
-function Consequences({ archive }: { archive: boolean }) {
-  const { t } = useCardTranslation();
-  if (!archive) return <Restored />;
-  return <div className="space-y-2">
-    <p>{t("Running and queued work can continue. Close open work first if you want it to stop.")}</p>
-    <p>{t("Open invitations end. Workspace questions are withdrawn. Questions on individual work items stay open.")}</p>
-    <p>{t("Computers stay connected. Agents shared through NyxID lose access and may need confirmation after restore.")}</p>
-    <p>{t("New work stops. Schedules skip missed times and webhook messages are lost while archived.")}</p>
-  </div>;
 }
 
 type Choice = { assignee?: string; due_at?: string };
@@ -136,7 +126,7 @@ function ReviewAction(props: Review) {
   }
   const archive = operation === "archive";
   return <>
-    <Consequences archive={archive} />
+    {archive ? <WorkspaceArchiveEffects t={t} /> : <Restored />}
     <div className="flex flex-wrap gap-2">{cancel}
       <Button variant={archive ? "destructive" : "primary"} disabled={busy} onClick={() => send({})}>
         {archive ? t("Confirm archive") : t("Restore workspace")}

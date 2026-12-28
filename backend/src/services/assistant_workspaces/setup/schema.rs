@@ -74,8 +74,19 @@ pub(in crate::services::assistant_workspaces) struct Agent {
 #[serde(deny_unknown_fields)]
 pub(in crate::services::assistant_workspaces) struct Service {
     pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "selected_operations",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub endpoint_ids: Option<Vec<String>>,
+}
+
+// Only omission selects the whole connection. An explicit null is malformed.
+fn selected_operations<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(from).map(Some)
 }
 
 /// Guild's highest number. A workspace can never use it up, so it means no limit.
@@ -177,6 +188,7 @@ pub(in crate::services::assistant_workspaces) fn issue(
     Error::Plan {
         path: path.into(),
         reason,
+        hint: None,
     }
 }
 
@@ -657,13 +669,13 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
     if name == "inspect_workspace_setup" {
         return object(
-            json!({"proposal_id":string(36),"workspace_id":string(30),"include_archived":{"type":"boolean","description":"Only when asked to include archived workspaces."},
+            json!({"proposal_id":string(36),"workspace_id":string(30),"service_id":string(256),"cursor":string(128),"include_archived":{"type":"boolean","description":"Only when asked to include archived workspaces."},
                 "team":{"type":"string","enum":["engineering"],"description":"Use alone. Returns a ready development team to adapt."}}),
             json!([]),
         );
     }
     let service = object(
-        json!({"id":string(256),"endpoint_ids":strings}),
+        json!({"id":string(256),"endpoint_ids":{"type":"array","items":string(256),"minItems":1,"uniqueItems":true,"description":"Exact unique operation names or IDs. Omission grants all operations."}}),
         json!(["id"]),
     );
     let mut job = string(240);

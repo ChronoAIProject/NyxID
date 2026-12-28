@@ -287,7 +287,7 @@
   "Own AI plan · {{total}} runs": "自有 AI 套餐 · {{total}} 次运行",
   "Own AI plan · {{total}} runs · {{tokens}} tokens": "自有 AI 套餐 · {{total}} 次运行 · {{tokens}} 个 Token",
   "People and later runs can read this comment.": "其他人和后续执行的智能体能看到这条评论。",
-  "People and later runs read this. The agent that is working now does not.": "其他人和后续执行的智能体能看到这条评论。正在工作的智能体看不到。",
+  "People can read this comment. The agent may see it before it finishes.": "其他人可以看到这条评论。智能体也可能在完成工作前看到它。",
   "Per goal": "每个目标",
   "Per period": "每个周期",
   "Permission mode": "权限模式",

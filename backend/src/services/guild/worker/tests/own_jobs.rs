@@ -1,3 +1,4 @@
+mod continuation;
 use super::super::parents::{Step, Wait};
 use super::*;
 use crate::{
@@ -27,7 +28,7 @@ enum Case {
     Withdrawn,
 }
 
-async fn submit(state: &AppState, thread: &AssistantConversation) -> String {
+async fn submit(state: &AppState, thread: &AssistantConversation, operation: &str) -> String {
     let db = &state.db;
     let owner = &thread.user_id;
     let catalog = mcp::load_operation_catalog(
@@ -62,7 +63,7 @@ async fn submit(state: &AppState, thread: &AssistantConversation) -> String {
         .unwrap();
     assert_eq!(watch.workspace_run_id, thread.guild_run_id);
     db.collection::<Document>(WATCHES).update_one(doc!{"_id":&watch.id},
-        doc!{"$set":{"operation_id":"candidate","state":"waiting","execution_binding":binding,"contract_binding":contract}}).await.unwrap();
+        doc!{"$set":{"operation_id":operation,"state":"waiting","execution_binding":binding,"contract_binding":contract}}).await.unwrap();
     watch.id
 }
 
@@ -184,10 +185,14 @@ async fn park(state: &AppState, row: &Run, session: &remote::Session, driver: &D
 async fn views(state: &AppState, row: &Run, open: bool) {
     use guild::capacity::{Surface, annotate};
     let team = json!({"agents":[{"id":&row.remote_id,"active_runs":0,"work":[{"id":&row.item}]}]});
+    let mut item = work();
+    if row.phase == "waiting" {
+        item["status"] = json!("waiting");
+    }
     for (surface, page) in [
         (Surface::Team, team),
-        (Surface::Item, work()),
-        (Surface::Items, json!({"items":[work()]})),
+        (Surface::Item, item.clone()),
+        (Surface::Items, json!({"items":[item]})),
     ] {
         for viewer in [Some(row.user_id.as_str()), Some("other")] {
             let mut result = page.clone();
@@ -224,7 +229,7 @@ async fn scenario(case: Case) {
     let driver = Driver::default();
     let (mut row, thread) = start(&state, &driver, &held, &session).await;
     response(db, &thread).await;
-    let watch = Box::pin(submit(&state, &thread)).await;
+    let watch = Box::pin(submit(&state, &thread, "candidate")).await;
     let ops = db.collection::<Document>(WATCHES);
     if case == Case::Answer {
         Box::pin(question(&state, &thread)).await;

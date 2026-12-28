@@ -82,6 +82,7 @@ async fn attempt(state: &AppState, row: &Proposal, offer: &Offer) -> Result<()> 
         jti: Uuid::new_v4(),
         token_type: "access".into(),
         purpose: PURPOSE.into(),
+        roles: None,
         authorization_details: Some([offer.details(row)?]),
     };
     if !Box::pin(confirmed(state, &claims)).await? {

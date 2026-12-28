@@ -48,6 +48,8 @@ pub(super) struct Token {
     // verification result. Acting-As and run fences belong to each call.
     base: Client,
     verified: Arc<tokio::sync::OnceCell<tokio::time::Instant>>,
+    // Only a query capability. Try the new shape again on token renewal.
+    legacy_comments: Arc<AtomicBool>,
     bearer: Zeroizing<String>,
     principal: String,
     expires: i64,
@@ -63,6 +65,7 @@ pub(super) fn stopped_conflict(error: &guild_client::Error) -> bool {
 #[derive(Clone)]
 pub(super) struct Directory {
     pub(super) client: Client,
+    pub(super) legacy_comments: Arc<AtomicBool>,
     runtime: RuntimeId,
     invalid: Arc<AtomicBool>,
 }
@@ -152,6 +155,7 @@ async fn credential(
             runtime: runtime.clone(),
             base,
             verified: Default::default(),
+            legacy_comments: Default::default(),
             principal: claims.sub,
             expires: claims.exp - i64::from(rand::random::<u8>() % 15),
             bearer,
@@ -184,12 +188,14 @@ impl Directory {
         let principal = token.principal.clone();
         let invalid = token.invalid.clone();
         let verified = token.verified.clone();
+        let legacy_comments = token.legacy_comments.clone();
         let client = token
             .base
             .with(Credential::Bearer(token.bearer.to_string()));
         drop(slot);
         let directory = Self {
             client: client.as_runtime(&runtime),
+            legacy_comments,
             runtime: runtime.clone(),
             invalid,
         };

@@ -305,6 +305,10 @@ Returns public deployment configuration without authentication: frontend, MCP an
 node URLs, version, configured social providers, registration/email gates,
 `mobile_new_domains`, and optional telemetry configuration.
 
+The optional boolean `workspace_erasure_enabled` is present and true only
+when [workspace account deletion](ENV.md#workspaces) is configured. It
+controls visibility of the review and grants no access.
+
 The optional boolean `crash_diagnostics_offered` is included only as `true` when
 the diagnostics rollout is Global or Cohort; Off or Killed omits the field. It is
 a process-local discovery hint with no per-person data and adds no database reads
@@ -3723,9 +3727,9 @@ curl http://localhost:3001/api/v1/providers/p1a2b3c4-d5e6-7890-abcd-ef1234567890
 
 #### GET /api/v1/providers/callback
 
-NyxID registers this callback with external providers. It resolves the provider and initiating account from the one-time state. A matching per-attempt browser launch cookie authorizes the code exchange. An authenticated callback session, when present, must also match the initiating account.
+NyxID registers this callback with external providers. It resolves the provider and initiating account from the one-time state. Immediate web exchange requires a matching per-attempt launch cookie. With `BROWSER_COOKIE_NAMESPACE` set, web exchange also requires the initiating first-party NyxID account. Validated mobile returns and CLI wizard launches can complete with launch proof alone. A different authenticated account gets a session mismatch and must restart with the correct account.
 
-If the browser lacks the launch cookie, NyxID holds the provider code encrypted for at most five minutes within the original state lifetime and sends the browser to a confirmation page. The initiating NyxID user signs in and confirms before exchange. The normal web, CLI completion, and validated mobile connector destinations apply after exchange.
+If launch proof is missing or a namespaced web session is unavailable, NyxID holds the provider code encrypted for at most five minutes within the original state lifetime. The browser goes to `/connector-continuation/{id}`. Only the opaque continuation ID travels through sign-in. With a namespace, the server appends `?recover=1` to display the interrupted sign-in flow described below. This hint carries no authority. Without a namespace the original login, preview and form errors apply. After sign-in, the initiating first-party account previews the service and account via `POST /api/v1/providers/callback/continuation/{id}` and submits `confirm=true` to its `/confirm` subpath to finish once. A restricted federated session must sign in directly. If the session expires before submission, the form navigation returns to the same page for sign-in. Expired, used and other-account requests offer a fresh start without exposing the original connection. Non-navigation requests retain their ordinary 401 and 404 errors. The normal web, CLI completion and validated mobile connector destinations apply after exchange.
 
 **Query Parameters:**
 
@@ -3744,9 +3748,9 @@ This endpoint is not called directly by the frontend. It is the OAuth redirect U
 
 #### POST /api/v1/providers/callback
 
-OAuth callback endpoint for providers that use `response_mode=form_post` (e.g., Apple). Accepts the authorization code and state as a form body instead of query parameters. Without a matching browser launch proof, it stages the code or normalized provider error and redirects with 303 to `GET /api/v1/providers/callback/continuation/{id}/resume` on `FRONTEND_URL`. The resume route checks any authenticated account, atomically claims the staged result using the launch cookie, and completes the flow. Without proof it redirects to the initiating-user confirmation page. Unavailable or expired continuations also redirect to that page; malformed continuation UUIDs return 404. The [browser operations contract](BROWSER_SSO_OPERATIONS.md#prepare-the-browser-origins) defines cookie scope and host routing.
+OAuth callback endpoint for providers that use `response_mode=form_post` (e.g., Apple). Accepts the authorization code and state as a form body instead of query parameters. Without launch proof, or when a namespaced web code arrives without the Lax session, it stages the code or normalized provider error and redirects with 303 to `GET /api/v1/providers/callback/continuation/{id}/resume` on `FRONTEND_URL`. The top-level GET can recover the Lax cookies. It checks the same account and proof rules as GET above before atomically claiming the staged result. Missing proof or a lost namespaced web sign-in leads to the initiating-user confirmation page. A provider denial with valid proof needs no new sign-in. On namespaced deployments unavailable or expired continuations redirect to `/connector-continuation/unavailable?recover=1`. Malformed resume UUIDs return 404. The [browser operations contract](BROWSER_SSO_OPERATIONS.md#prepare-the-browser-origins) defines cookie scope and host routing.
 
-**Auth:** Optional session; matching browser launch proof or initiating-user confirmation authorizes completion.
+**Auth:** The initial POST accepts missing cookies. Code exchange follows the GET rules above.
 
 **Form Body:**
 
@@ -7095,41 +7099,68 @@ curl -X POST http://localhost:3001/api/v1/admin/users/550e8400-e29b-41d4-a716-44
 
 ---
 
+#### GET /api/v1/users/me/workspaces
+
+When workspace erasure is configured, a first-party person with Workspaces
+enabled can review account deletion. Without that configuration this route
+and the administrator workspace erasure routes return 404. Both account
+deletion routes ignore workspace choices in that case.
+Returns `{items, partial}`. Each item contains `workspace`, `member`, `name`,
+`review`, `group` (leave, handover or alone), `candidates` (member ID and
+name) and `archive` availability. An incomplete list is never evidence
+that the remaining workspaces are empty.
+
+#### DELETE /api/v1/users/me
+
+The signed-in person confirms the current Machine deletion policy with
+`X-NyxID-Account-Deletion-Policy: machine-data-provider-revocation-v2`.
+The optional JSON body contains `workspaces` with `partial` and `choices`.
+Each choice names the workspace ID, member ID and review as returned above,
+`choice` (leave, handover, archive, decide or erase) and an optional
+`new_owner` member ID. Only the live person can leave, promote or archive
+before acceptance. The [review rules](chat/14-guild.md#leaving-and-switching-agents)
+apply. Missing, outdated or invalid workspace details do not prevent
+account deletion.
+
+#### GET and POST /api/v1/admin/workspace-erasures
+
+First-party signed-in platform administrators only. GET lists up to 25
+open [requests](security/PERSONAL_ERASURE_INVENTORY.md#workspace-erasure)
+after optional receipt ID `after`. Returns `items`, `more`, server time
+`now`, counts `unchecked` and `cannot_check`, `oldest` (deletion time or
+null) and `notice_unchecked` (receipt ID or null). Times including
+`deadline` are Unix milliseconds. Items identify the receipt and subject,
+state, choices, outstanding operations (`waiting`) and unread notices.
+
+POST accepts a JSON `action`. Acknowledge an in-app notice with
+`acknowledge`, receipt `id` and `notice` (opened, due or unchecked).
+The other actions require the [operator role](ENV.md#workspaces).
+A missing role on the signed-in account returns `partial=true` and `missing_role`.
+
+* `preview` takes a subject UUID and returns `items` with `workspace_id`,
+  `member_id`, `active` and optional `needs`, plus `partial`.
+* `check` returns the count `checked` in this step.
+* `erase` takes a receipt `id`, optional `owners` mapping member IDs
+  to successor account UUIDs and optional `whole` listing member IDs for
+  confirmed solo erasures. Process up to eight operations per request.
+  `continue` takes only `id` and resumes outstanding operations. Both
+  return the remaining records, `closed`, `waiting` and `refused`.
+
 #### DELETE /api/v1/admin/users/{user_id}
 
-Delete a user and cascade-delete all related data. Self-protection: an admin cannot delete themselves. Audit log entries referencing the deleted user are preserved (orphaned reference).
+A platform administrator can delete another person. This does not grant
+the person's authority to leave or archive. Preview with the operator
+endpoint above. The optional `workspaces` object carries `partial`,
+`evidence` (records found) and `choices` with workspace and member IDs,
+`choice=decide` and an explicit `new_owner` account UUID. An unavailable
+preview or missing operator permission leaves a check for an administrator
+when workspace erasure is configured.
 
-**Cascade delete** removes documents from 8 collections:
-- `sessions`
-- `refresh_tokens`
-- `api_keys`
-- `user_service_connections`
-- `user_provider_tokens`
-- `mfa_factors`
-- `authorization_codes`
-- `oauth_states`
-
-The deletion follows a two-phase approach: the user is first marked inactive (preventing authentication during cleanup), then related documents are deleted, and finally the user document itself is removed.
-
-**Auth:** Admin
-
-**Path Parameters:**
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `user_id` | UUID | The user ID |
-
-**Response (200):**
-
-```json
-{
-  "message": "User deleted"
-}
-```
-
-**Errors:**
-- `1003 not_found` -- User does not exist
-- `1008 validation_error` -- Cannot delete yourself
+Both DELETE operations return the accepted erasure receipt (200) with
+`job_id`, `status`, `accepted_at`, `completed_at`, `domains`, `effects`,
+`next_effect_after` and optional `retained`. Preparation can require a
+retry. Account acceptance and later erasure are distinct. Audit evidence
+is retained.
 
 **Example:**
 
@@ -10258,7 +10289,7 @@ rejected. Every read and preview uses the acting person's live source access.
 | [Workspace actions](chat/14-guild.md#assistant-workspaces) | GET `view=workspace_action&proposal=…` for the private review. POST `action.kind=workspace_action` with `proposal` and `expected` (archive, restore, restart or copy). Only copy takes a new `assignee` and optional future `due_at`. Page archive and restore take the workspace revision. Page copy takes `item`, its revision, `assignee` and optional future `due_at`. Copy returns the new ID. Item details may include `revision`, `due_at` and `started_from` with the verified ID and key. Agent rows may include `supports_expected_values`. |
 | [Question link](chat/14-guild.md#answering-workspace-asks) | GET with `view=questions`, `workspace`, `item` and optional `ask`. With an ask ID, return only that question on that item, without a cursor, under the signed-in person’s access. |
 | [Change a workspace role](chat/14-guild.md#leaving-and-switching-agents) | GET `view=roles` with `workspace` or private `proposal` returns workspace ID and name, a session-bound `review`, and active `members` (id, name, role, owns, choices). A proposal fixes `member` and `role` and includes `conversation` and `button`. POST `action.kind=change_role` with `member`, `role`, `review` and the same workspace or `action.proposal`. Demoting the personal owner requires `new_owner` naming another owner. Success returns `{"ok":true}`. |
-| [Leave a workspace](chat/14-guild.md#leaving-and-switching-agents) | GET with `view=leave` and either `workspace` or a private `proposal`. Returns the workspace name and ID, `organization` (boolean), `owners` (eligible successors), `last_owner`, `alone`, `candidates` (eligible for promotion) and a session-bound `review`. POST `action.kind=leave` with the reviewed `review` and the same workspace or `action.proposal`. Use `action.new_owner` for a transfer from `owners`. A last owner must name a member of `candidates` to promote before leaving. `owner_added_leave_unconfirmed` confirms only the promotion. `leave_unconfirmed` means the service could not confirm the outcome. Never automatically retry. |
+| [Leave a workspace](chat/14-guild.md#leaving-and-switching-agents) | GET with `view=leave` and either `workspace` or a private `proposal`. Returns the workspace name and ID, `organization` (boolean), `owners` (eligible successors), `last_owner`, `alone`, `candidates` (eligible for promotion) and a session-bound `review`. POST `action.kind=leave` with the reviewed `review` and the same workspace or `action.proposal`. Use `action.new_owner` for a transfer from `owners`. A last owner must name a member of `candidates` to promote before leaving. When `alone` and `archive` are true, `action.archive=true` without a successor archives the workspace and preserves membership. `owner_added_leave_unconfirmed` confirms only the promotion. `leave_unconfirmed` means the service could not confirm the outcome. Never automatically retry. |
 | [Connect a computer](chat/14-guild.md#connect-a-computer) | `view=workspace` optionally includes the person's `computer_runtimes`. GET `view=computer` with `workspace` and `agent` returns the verified name, last contact and settings for Claude Code and Codex with read or edit access. For an approved multi-agent file, each agent can include optional `plan.program` and `plan.repository_access` suggestions. With a private `proposal` alone, returns the owner's selection or addition to review. With `workspace` and a completed setup `proposal`, returns a settings `header` and an `agents` array of TOML sections by program and access for the owner's keyless computer agents. POST `action.kind=add_computer` with workspace, request key and `action.name`, or `action.heca_key` (ID only) for Heca. GET with just `view=computer` and `workspace` lists eligible Heca key IDs and labels. Heca settings return only `id` and `heca: true`. A chat confirmation supplies `action.proposal` instead of workspace and name, plus the selected ID for Heca. Returns the agent ID and workspace. |
 | [Recurring work](chat/14-guild.md#recurring-work) | Read `view=recurring` with `workspace` and optional `cursor`, or with a chat `proposal` for review. A proposal that its owner already confirmed returns only `confirmed_at` for seven days. POST `action.kind=recurring` with `command` for the page or `proposal` and `review` for a reviewed link. Commands have `action` create, edit, pause, resume or delete. Supply `id` and `revision` except on create. For create or edit include `name`, `title`, `goal`, `assignee`, five-field `cron`, IANA `time_zone` and optional `overlap` and `missed`. For a department, send its ID as `assignee` and its shown lead ID as `expected_lead`. The response gives the actual state or confirms deletion. |
 | [GitHub issues](chat/14-guild.md#github-issues) | Read `view=github_issues` with `workspace` and optional `cursor` for the list and last recorded issue. Use `view=recurring` for a proposal and POST the same recurring commands. For creation give `github` with `repository` (owner/name), optional `label`, `authors` (a subset of owner, member, collaborator) and `others` (list or ignore) in place of timing. A GitHub proposal can include an edited create or edit command on confirmation. `view=github_connections` returns only personal choices for the browser. Send the selected `connection` on the recurring action, or `manual` when no eligible connection is available. A permission failure returns `github_webhooks` or, for a new installation, `manual` with `url` and `secret`. `github_exists` indicates a conflicting setup and `github_delivery` an uncertain outcome. Use `repair` with the listed ID and revision to reconcile webhook delivery. Only a signed-in setup response can contain one-time manual setup details. |
@@ -10644,7 +10675,10 @@ body under that key returns 409 `conflict`. Each person can submit ten
 plans per rolling hour and have five waiting per app. Excess submissions
 return 429. Invalid requests return 400 with `problems`, an array of
 `{path, reason, fix, expected}` diagnostics. An unavailable or foreign
-connected key gives `unknown_agent`. Problems never echo the rejected value.
+connected key gives `unknown_agent`. For restricted services, use the
+[operation names or IDs](#workspace-setup-proposals) of that connection.
+An unresolved operation gives `invalid_selection` at the affected field.
+The app receives no private inventory suggestions or rejected values.
 
 `GET /api/v1/workspace-plans/{id}` returns the same identifying fields,
 `workspace_id`, `agents` with one `{ref, agent_id}` per submitted agent,
@@ -10665,7 +10699,9 @@ plan or a different person or client returns 404.
 
 All routes under `/api/v1/assistant/nyxagent/workspaces/proposals` require
 the [owner's live session and flags](chat/14-guild.md#workspace-setup-in-chat).
-Responses are private and uncached.
+Responses are private and uncached. The page inventory includes full
+operation IDs, names and routes. The chat tool provides a compact paged
+view of the same connections.
 
 | Method and suffix | Request and result |
 |---|---|
@@ -10705,9 +10741,15 @@ organization_id, optional goal, coordinator, agents and departments. An agent ha
 a unique local `ref`, a one-line job and a kind. Omitting `id` on `nyxbot`
 selects the person’s own NyxBot. Use `id` for
 `specialist`, `cma` or `connected` (parent key) and `name` for `new_specialist`. Optional additions are services (id and optional endpoint_ids),
-skill_ids, machine_ids, model and mode. Omitted endpoint_ids grants all
-operations. For a restricted addition use up to 256 distinct operation IDs
+skill_ids, machine_ids, model and mode. Only omission of `endpoint_ids`
+grants all operations. An explicit null or empty list is invalid, including
+on an owner edit. For a restricted addition use up to 256 distinct operation IDs
 from that service in the inventory, including mounted OpenAPI IDs.
+The [same selector](AGENT_OPERATION_SCOPES.md#compiled-contract) accepts
+exact unique operation names and matching stored row IDs on a connected app
+submission, a chat draft or revision, and a page edit. For example,
+`"endpoint_ids":["list_repo_issues","list_pull_requests"]` selects those two
+operations. The reviewed plan contains inventory IDs.
 For a missing or inaccessible service, the draft tools and HTTP edit return
 `unknown_service` at `agents[i].services[j]` with a `fix` explaining that
 the service is not connected. The response does not disclose other accounts.
@@ -10724,7 +10766,8 @@ Unknown fields fail.
 
 A connected app's card also supplies `prepared_by` and `confirm_team`.
 The signed-in owner opens the review through the standard list or card
-read. Only that first-party read resolves private permissions.
+read. Submission normalizes operation selectors without returning inventory
+details. Only that first-party read resolves the complete team's permissions.
 The card adds current_version, plan, agents with existing and added access,
 changes, audience, payer, confirmed_agents and can_approve to the reference.
 Reads preserve stale and approved snapshots. `needs_review` flags authority

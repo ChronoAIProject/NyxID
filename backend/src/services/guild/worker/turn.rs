@@ -16,6 +16,7 @@ pub(crate) async fn admit(
     let mut filter = store::live(&m.run_id, m.worker_epoch, m.share_generation);
     filter.extend(doc! {"agent_id":agent,"user_id":owner,"stop_check":null});
     let mut update = doc! {"$set":{"phase":"running","turn_generation":m.share_generation,"conversation_id":thread,"turn_id":turn,"sealed":null,
+    "comment_heads":bson::to_bson(&claim.comment_heads).map_err(|_|invalid())?,
     "child_receipts":bson::to_bson(&claim.directed).map_err(|_|invalid())?,"delivered":&claim.guidance,"inputs":&claim.events,"round":m.round,"has_children":false,"response_started":null}};
     if let Some(prior) = &claim.checkpoint {
         filter.extend(
@@ -31,8 +32,15 @@ pub(crate) async fn admit(
             .get_document_mut("$set")
             .map_err(|_| invalid())?
             .insert("continuation", !next.credit_resume);
-        let children =
-            authorization::admit(db, tx, &next, conversation, claim.arguments.as_deref()).await?;
+        let children = Box::pin(authorization::admit(
+            db,
+            tx,
+            &next,
+            conversation,
+            claim,
+            turn,
+        ))
+        .await?;
         update
             .get_document_mut("$set")
             .map_err(|_| invalid())?
@@ -78,6 +86,7 @@ pub(crate) async fn admit(
                 conversation,
                 turn,
                 results,
+                &prior.id,
             ))
             .await?;
             update
@@ -481,7 +490,15 @@ async fn stop_and_cleanup(db: &Database, row: &Run, revoke: bool) -> AppResult<(
         .as_ref()
         .is_some_and(|t| t.turn_id == *turn)
     {
-        Box::pin(engine::request_stop_row_target(db, &current)).await?;
+        // A recovered pause already fences calls. Even an empty watch
+        // scan can race a reservation committing before force_stop closes
+        // the turn. Never issue a conversation-wide Stop for this pause.
+        if revoke
+            || !row.owner_kind.is_person()
+            || row.reason.as_deref() != Some(authorization::WAIT)
+        {
+            Box::pin(engine::request_stop_row_target(db, &current)).await?;
+        }
         Box::pin(engine::force_stop(db, &row.user_id, thread, turn)).await?;
     }
     if row.owner_kind.is_person() && revoke {

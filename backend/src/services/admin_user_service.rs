@@ -1642,6 +1642,7 @@ mod tests {
                 HeaderMap::new(),
                 Path(org_id),
                 axum::extract::Query(crate::handlers::users::ErasureResponseQuery::default()),
+                axum::body::Body::empty(),
             )
             .await,
             Err(AppError::ValidationError(_))

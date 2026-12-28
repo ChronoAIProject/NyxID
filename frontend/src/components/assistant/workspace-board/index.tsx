@@ -104,7 +104,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
   const names = new Map([...teams.flatMap(p => p.departments), ...departments.rows].map(d => [d.id, d.name]));
   const agentNames = new Map([...roster].map(([id, a]) => [id, a.name]));
   for (const a of agents.rows) agentNames.set(a.id, who({ type: "agent", id: a.id }));
-  const holder = (item: Item) => item.service_wait?.agent ?? item.approval_agent ?? held.get(item.id) ??
+  const holder = (item: Item) => item.approval_agent ?? item.service_wait?.agent ?? held.get(item.id) ??
     (item.assignee?.type === "agent" ? item.assignee.id : undefined);
   const group = (item: Item) => item.department_id ?? (item.assignee?.type === "department" ? item.assignee.id : undefined);
   const goal = (item: Item) => item.root_id ?? item.id;

@@ -147,6 +147,44 @@ pub(crate) fn check_proxy_navigation(
     }
 }
 
+// With Referrer-Policy: no-referrer, browsers can submit Origin: null
+// even for the SPA's same-origin confirmation form. Require all three
+// browser-controlled navigation headers and an exact continuation path.
+fn same_origin_form(request: &Request<Body>, isolated: bool, namespaced: bool) -> bool {
+    let path = request.uri().path();
+    let consent = isolated
+        && matches!(
+            path,
+            "/oauth/authorize/decision" | "/oauth/authorize/incremental/decision"
+        );
+    let confirmation = path
+        .strip_prefix("/api/v1/providers/callback/continuation/")
+        .and_then(|tail| tail.strip_suffix("/confirm"))
+        .is_some_and(|id| {
+            if namespaced {
+                id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()
+            } else {
+                isolated
+            }
+        });
+    let headers = request.headers();
+    request.method() == Method::POST
+        && (confirmation || consent)
+        && (!namespaced
+            || (!headers.contains_key(header::REFERER)
+                && headers.get_all(header::ORIGIN).iter().all(|v| v == "null")))
+        && [
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ]
+        .into_iter()
+        .all(|(key, expected)| {
+            let mut values = headers.get_all(key).iter();
+            values.next().is_some_and(|v| v == expected) && (!namespaced || values.next().is_none())
+        })
+}
+
 pub async fn browser_csrf_middleware(
     State(state): State<AppState>,
     request: Request<Body>,
@@ -199,30 +237,12 @@ pub async fn browser_csrf_middleware(
     }
 
     let Some(request_origin) = extract_request_origin(request.headers()) else {
-        // The consent document intentionally uses no-referrer. A browser can
-        // send Origin: null on its normal form submission. Fetch Metadata
-        // still distinguishes this origin from same-site sibling origins.
-        let headers = request.headers();
-        if state.config.browser_sso.isolated_cookies
-            && request.method() == Method::POST
-            && (matches!(
-                request.uri().path(),
-                "/oauth/authorize/decision" | "/oauth/authorize/incremental/decision"
-            ) || (request
-                .uri()
-                .path()
-                .starts_with("/api/v1/providers/callback/continuation/")
-                && request.uri().path().ends_with("/confirm")))
-            && headers
-                .get("sec-fetch-site")
-                .is_some_and(|value| value == "same-origin")
-            && headers
-                .get("sec-fetch-mode")
-                .is_some_and(|value| value == "navigate")
-            && headers
-                .get("sec-fetch-dest")
-                .is_some_and(|value| value == "document")
-        {
+        let sso = &state.config.browser_sso;
+        if same_origin_form(
+            &request,
+            sso.isolated_cookies,
+            sso.cookie_namespace.is_some(),
+        ) {
             return Ok(next.run(request).await);
         }
         tracing::warn!(
@@ -453,6 +473,48 @@ mod tests {
         db.drop().await.unwrap();
     }
 
+    #[test]
+    fn no_referrer_form_requires_the_exact_same_origin_navigation() {
+        let path =
+            "/api/v1/providers/callback/continuation/8e1fcf2a-e679-4da2-9f54-2d90cd5f0085/confirm";
+        let request = |path: &str| {
+            Request::post(path)
+                .header(header::ORIGIN, "null")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-dest", "document")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert!(!same_origin_form(&request(path), false, false));
+        assert!(same_origin_form(&request(path), true, false));
+        for isolated in [false, true] {
+            assert!(same_origin_form(&request(path), isolated, true));
+            assert_eq!(
+                same_origin_form(&request("/oauth/authorize/decision"), isolated, true),
+                isolated
+            );
+            for other in [
+                "/api/v1/auth/logout",
+                "/api/v1/providers/callback/continuation/id/confirm",
+                "/api/v1/providers/callback/continuation/8e1fcf2a-e679-4da2-9f54-2d90cd5f0085/extra/confirm",
+            ] {
+                assert!(!same_origin_form(&request(other), isolated, true));
+            }
+            for (name, value) in [
+                ("sec-fetch-site", "same-site"),
+                ("sec-fetch-mode", "cors"),
+                ("sec-fetch-dest", "iframe"),
+            ] {
+                let mut req = request(path);
+                req.headers_mut().remove(name);
+                assert!(!same_origin_form(&req, isolated, true));
+                req.headers_mut().insert(name, value.parse().unwrap());
+                assert!(!same_origin_form(&req, isolated, true));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn isolated_upgrades_and_continuation_forms_enforce_exact_browser_origin() {
         use tower::ServiceExt;
@@ -460,7 +522,8 @@ mod tests {
         state.config.browser_sso.isolated_cookies = true;
         state.config.frontend_url = "https://nyxid.example".into();
         state.config.csrf_trusted_origins = vec!["https://tenant.nyxid.example".into()];
-        let path = "/api/v1/providers/callback/continuation/id/confirm";
+        let path =
+            "/api/v1/providers/callback/continuation/8e1fcf2a-e679-4da2-9f54-2d90cd5f0085/confirm";
         let app = axum::Router::new()
             .route("/ws", axum::routing::get(|| async {}))
             .route(path, axum::routing::post(|| async {}))
@@ -672,7 +735,7 @@ mod tests {
     fn connector_csrf_exemption_is_limited_to_the_external_callback() {
         assert!(is_provider_callback_path("/api/v1/providers/callback"));
         assert!(!is_provider_callback_path(
-            "/api/v1/providers/callback/continuation/id/confirm"
+            "/api/v1/providers/callback/continuation/8e1fcf2a-e679-4da2-9f54-2d90cd5f0085/confirm"
         ));
     }
 

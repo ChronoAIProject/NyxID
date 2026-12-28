@@ -237,6 +237,14 @@ async fn roundtrip(reply: Reply) {
         stub.ask_data.lock().unwrap().insert(path(), original);
         assert_eq!(driver.starts.load(SeqCst), 0);
     }
+    stub.discussion.items.lock().unwrap().push(discussion::note(
+        &row.item,
+        1,
+        "While waiting for the requester",
+    ));
+    if restart {
+        *stub.fail_read.lock().unwrap() = Some(("/comments".into(), 503));
+    }
     // No copy of the answer was present in the new briefing.
     let (resumed, continued) = Box::pin(start(&state, &driver, &next, &lease)).await;
     assert_eq!(continued.id, thread.id);
@@ -250,6 +258,13 @@ async fn roundtrip(reply: Reply) {
         1
     );
     assert_eq!(driver.reports.lock().unwrap()[0].matches(REPLY).count(), 1);
+    if restart {
+        assert!(driver.reports.lock().unwrap()[0].contains("discussion could not be read"));
+        assert_eq!(resumed.repeats, 0);
+        assert_eq!(driver.starts.load(SeqCst), 1);
+    } else {
+        assert!(driver.reports.lock().unwrap()[0].contains("While waiting for the requester"));
+    }
     assert_eq!(
         jobs(db)
             .count_documents(doc! {"_id":&row.id,"reason":"continued"})

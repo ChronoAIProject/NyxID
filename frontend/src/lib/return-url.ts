@@ -43,6 +43,12 @@ export function resolveTrustedAuthReturnTo(
   return url.href;
 }
 
+// The recovery screen explains a missing session before login. Only the
+// authenticated preview can reveal the account or service.
+export function isConnectorContinuationPath(path: string): boolean {
+  return /^\/connector-continuation\/(?:unavailable|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/.test(path);
+}
+
 /** Let the login route's beforeLoad guard see the restored session on cold OAuth returns. */
 export function isSessionResumeLogin(location: Location): boolean {
   if (location.pathname !== "/login") return false;
@@ -51,6 +57,8 @@ export function isSessionResumeLogin(location: Location): boolean {
   if (!target || params.get("direct") === "true" || params.has("mfa") ||
       params.has("error") || params.has("browser_sso_error")) return false;
   const url = new URL(target);
-  return url.origin === location.origin && url.pathname === "/oauth/authorize" &&
+  if (url.origin !== location.origin) return false;
+  if (isConnectorContinuationPath(url.pathname) && url.searchParams.get("recover") === "1") return true;
+  return url.pathname === "/oauth/authorize" &&
     !url.searchParams.get("prompt")?.split(/\s+/).includes("login");
 }

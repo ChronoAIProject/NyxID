@@ -1,3 +1,5 @@
+import { usePublicConfig } from "@/hooks/use-public-config";
+import { WorkspaceErasures } from "@/components/admin/workspace-erasures";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -70,6 +72,7 @@ export function AdminUsersPage() {
 
   const currentUser = useAuthStore((s) => s.user);
   const canWrite = canAdminWrite(currentUser);
+  const config = usePublicConfig({ enabled: canWrite });
 
   const { data, isLoading, error } = useAdminUsers(page, PER_PAGE, search);
   const createMutation = useCreateUser();
@@ -134,6 +137,8 @@ export function AdminUsersPage() {
           ) : null
         }
       />
+
+      {canWrite && currentUser && config.data?.workspace_erasure_enabled && <WorkspaceErasures key={currentUser.id} actor={currentUser.id} />}
 
       <form onSubmit={handleSearch} className="flex items-center gap-2">
         <div className="relative max-w-sm flex-1">

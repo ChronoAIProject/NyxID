@@ -164,8 +164,14 @@ impl Plan {
                 services,
                 access: Some(selection),
             } => {
-                let resolved =
-                    Box::pin(access::resolve(db, nodes, owner, &selection.choices)).await?;
+                let resolved = Box::pin(access::resolve(
+                    db,
+                    nodes,
+                    owner,
+                    selection.choices.clone(),
+                    false,
+                ))
+                .await?;
                 if resolved.digest != selection.digest || &resolved.ids != services {
                     return Err(changed());
                 }
@@ -297,14 +303,21 @@ pub async fn prepare(
             ));
         }
         let choices = access::choices(args)?;
-        let resolved = Box::pin(access::resolve(db, nodes, &chat.user_id, &choices)).await?;
+        let resolved = Box::pin(access::resolve(db, nodes, &chat.user_id, choices, true)).await?;
+        if let Some(items) = arguments.get_mut("services").and_then(Value::as_array_mut) {
+            for (entry, choice) in items.iter_mut().zip(&resolved.choices) {
+                if entry.get("endpoint_ids").is_some() {
+                    entry["endpoint_ids"] = json!(choice.endpoint_ids);
+                }
+            }
+        }
         arguments["_key_contract"] = json!(resolved.digest);
         (
             Plan::Create {
                 name: name.to_owned(),
                 services: resolved.ids,
                 access: Some(Selection {
-                    choices,
+                    choices: resolved.choices,
                     digest: resolved.digest,
                 }),
             },
@@ -369,8 +382,9 @@ pub async fn prepare(
         version: chat.key_version,
         arguments_digest: acks::arguments_digest(&arguments),
         card: match gate {
-            acks::Gate::Ask(_) => args["acknowledgement_id"].as_str().map(str::to_owned),
-            acks::Gate::AutoAllowed(_) => None,
+            acks::Gate::Ask(_) | acks::Gate::AutoAllowed(_) => {
+                args["acknowledgement_id"].as_str().map(str::to_owned)
+            }
             acks::Gate::Proceed => return Err(unavailable()),
         },
         plan,

@@ -2722,6 +2722,7 @@ async fn assistant_operation_scopes_auto_requires_exact_one_use_owner_card() {
         .unwrap();
     // The card binds the compiled contract: the retry sends retry_arguments.
     assert!(card["retry_arguments"]["selection"]["contract_digest"].is_string());
+    assert_eq!(card["retry_arguments"]["subagent"], f.chat.agent_id);
     let mut stale = args;
     stale["acknowledgement_id"] = json!(ack);
     let refused = result(
@@ -3316,6 +3317,19 @@ async fn assistant_operation_scopes_specialist_request_cannot_silently_widen() {
     .await;
     assert_eq!(request["decider"], "orchestrator");
     let ack = request["acknowledgement_id"].as_str().unwrap();
+    let card = acks::find_operation_request(&f.state.db, &f.owner, ack, Some("pending"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        card.summary.contains("worker") && card.summary.contains("all operations"),
+        "{}",
+        card.summary
+    );
+    assert_eq!(
+        card.operation_contract_digest.as_deref(),
+        Some(scopes::contract_digest(None).as_str())
+    );
     assert!(
         acks::decide_as(
             &f.state.db,

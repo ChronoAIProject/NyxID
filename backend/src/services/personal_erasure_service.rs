@@ -1,6 +1,7 @@
 //! Durable personal-erasure acceptance. A majority transaction installs the
 //! account fence and intent only after every synchronous lifecycle prerequisite.
 //! Domain completion is explicit; source absence alone is never completion.
+use super::assistant_workspaces::{Person, operations::erasure};
 use crate::{
     errors::{AppError, AppResult},
     models::{
@@ -143,7 +144,28 @@ async fn ensure_owner_index_gaps(db: &Database) -> AppResult<()> {
 
 pub async fn ensure_indexes(db: &Database) -> AppResult<()> {
     ensure_erasure_indexes_without_owner_gaps(db).await?;
+    if super::assistant_workspaces::Config::erasure_operator_role().is_some() {
+        ensure_workspace_indexes(db).await?;
+    }
     ensure_owner_index_gaps(db).await
+}
+
+pub(super) async fn ensure_workspace_indexes(db: &Database) -> AppResult<()> {
+    super::transaction_service::durable_database(db)
+        .collection::<Document>(JOBS)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"workspace_checked":1,"accepted_at":1,"_id":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"workspace_cleanup.state":1,"_id":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"workspace_cleanup.purge_after":1})
+                .build(),
+        ])
+        .await?;
+    Ok(())
 }
 
 /// Run the late startup index groups in the same order as the server.
@@ -191,13 +213,33 @@ pub async fn status(db: &Database, user_id: &str) -> AppResult<Option<PersonalEr
     }
 }
 
-/// The caller establishes self/admin HTTP authority. The owner policy is a
-/// separate explicit self-service authorization, never inferred for an admin.
+#[cfg(test)]
 pub async fn accept(
     db: &Database,
     user_id: &str,
     requested_by: &str,
     owner_policy: Option<&str>,
+) -> AppResult<PersonalErasureJob> {
+    Box::pin(accept_with_workspaces(
+        db,
+        user_id,
+        requested_by,
+        owner_policy,
+        None,
+        erasure::Plan::default(),
+    ))
+    .await
+}
+
+/// The caller establishes self/admin HTTP authority. The owner policy is a
+/// separate explicit self-service authorization, never inferred for an admin.
+pub(crate) async fn accept_with_workspaces(
+    db: &Database,
+    user_id: &str,
+    requested_by: &str,
+    owner_policy: Option<&str>,
+    session: Option<(&crate::AppState, Person)>,
+    mut workspaces: erasure::Plan,
 ) -> AppResult<PersonalErasureJob> {
     let durable = super::transaction_service::durable_database(db);
     let db = &durable;
@@ -227,8 +269,24 @@ pub async fn accept(
     if !preparation::ready_or_enqueue(db, user_id).await? {
         return Err(AppError::ErasurePreparing);
     }
+    // Workspace erasure is deployment-gated. When the receiver role is absent,
+    // ignore any body or stale page choices and preserve personal deletion.
+    let plan = if let Some(session) = session.filter(|(state, _)| erasure::enabled(state)) {
+        // External actions run under the live session before any claim or transaction.
+        Box::pin(workspaces.prepare(Some(session), user_id, requested_by)).await;
+        Some(&workspaces)
+    } else {
+        None
+    };
     let claims = super::channel_bot_service::claim_owner_aurinko_lifecycle(db, user_id).await?;
-    let result = accept_claimed(db, user_id, requested_by, owner_policy).await;
+    let result = Box::pin(accept_claimed(
+        db,
+        user_id,
+        requested_by,
+        owner_policy,
+        plan,
+    ))
+    .await;
     for claim in claims {
         // Releasing a coordination claim after COMMIT cannot invalidate durable
         // acceptance. Expiry also releases a failed release after process loss.
@@ -329,11 +387,57 @@ async fn guard_unsettled_channel_effects(
     Ok(())
 }
 
+// The acceptance transaction already reads the account. Fold the indexed
+// existence checks into that same command and snapshot. Never pull personal
+// records, prompts or credentials from the related collections.
+async fn acceptance_account(
+    db: &mongodb::Database,
+    tx: &mut mongodb::ClientSession,
+    id: &str,
+) -> AppResult<(User, bool)> {
+    use crate::models as m;
+    let mut pipeline = vec![doc! {"$match":{"_id":id}}];
+    let mut checks = vec![];
+    for (i, collection) in [
+        m::guild_share::COLLECTION_NAME,
+        m::guild_run::COLLECTION_NAME,
+        m::guild_link::COLLECTION_NAME,
+        m::guild_answer::COLLECTION_NAME,
+        m::workspace_github_hook::COLLECTION_NAME,
+        m::workspace_cma_link::COLLECTION_NAME,
+        m::workspace_proposal::COLLECTION_NAME,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let field = format!("evidence{i}");
+        pipeline.push(doc!{"$lookup":{"from":collection,"as":&field,"localField":"_id","foreignField":"user_id",
+            "pipeline":[{"$limit":1},{"$project":{"_id":1}}]}});
+        checks.push(doc! {"$gt":[{"$size":format!("${field}")},0]});
+    }
+    pipeline.push(doc! {"$set":{"workspace_evidence":{"$or":checks}}});
+    let mut cursor = db
+        .collection::<Document>(USERS)
+        .aggregate(pipeline)
+        .session(&mut *tx)
+        .await?;
+    let doc = cursor
+        .next(tx)
+        .await
+        .transpose()?
+        .ok_or_else(|| AppError::NotFound("User not found".into()))?;
+    let local = doc.get_bool("workspace_evidence").unwrap_or(true);
+    let live = bson::from_document(doc)
+        .map_err(|_| AppError::Internal("Invalid account record".into()))?;
+    Ok((live, local))
+}
+
 async fn accept_claimed(
     db: &Database,
     user: &str,
     actor: &str,
     owner_policy: Option<&str>,
+    workspaces: Option<&erasure::Plan>,
 ) -> AppResult<PersonalErasureJob> {
     let mut tx = db.client().start_session().await?;
     tx.start_transaction()
@@ -342,8 +446,13 @@ async fn accept_claimed(
         .await?;
     let result: AppResult<PersonalErasureJob>=async {
         if let Some(job)=db.collection::<PersonalErasureJob>(JOBS).find_one(doc! {"user_id":user}).session(&mut tx).await? {return Ok(job);}
-        let live=db.collection::<User>(USERS).find_one(doc! {"_id":user}).session(&mut tx).await?
-            .ok_or_else(||AppError::NotFound("User not found".into()))?;
+        let (live, local) = if workspaces.is_some() {
+            Box::pin(acceptance_account(db,&mut tx,user)).await?
+        } else {
+            let live = db.collection::<User>(USERS).find_one(doc! {"_id":user}).session(&mut tx).await?
+                .ok_or_else(||AppError::NotFound("User not found".into()))?;
+            (live, false)
+        };
         if live.user_type.is_org() {return Err(AppError::ValidationError("Organization accounts must use the organization lifecycle".into()));}
         // Same user write fence as membership and call admission. No destructive
         // effects before these guards; any later failure rolls everything back.
@@ -377,7 +486,13 @@ async fn accept_claimed(
         let job=PersonalErasureJob {id:uuid::Uuid::new_v4().to_string(),user_id:user.to_owned(),requested_by:actor.to_owned(),owner_deletion_policy:owner_policy.map(str::to_owned),status:ErasureStatus::Accepted,inventory_version:INVENTORY_VERSION,
             local_inventory_revision: 0,
             domains:DOMAINS.iter().map(|domain|DomainCheckpoint { retry_generation:0,last_retry_key_hash:None,last_retry_request_digest:None,consecutive_failures: 0,remote_wait_started_at:None,domain:(*domain).to_owned(),status:DomainStatus::Pending,reason:None,cursor:None,completed_at:None}).collect(),lease_token:None,lease_expires_at:None,retry_at:None,accepted_at:now,updated_at:now,completed_at:None};
-        db.collection::<PersonalErasureJob>(JOBS).insert_one(&job).session(&mut tx).await?;
+        if let Some(plan) = workspaces {
+            let mut receipt=bson::to_document(&job).map_err(|_| AppError::Internal("Invalid erasure receipt".into()))?;
+            plan.attach(&mut receipt,now,local)?;
+            db.collection::<Document>(JOBS).insert_one(receipt).session(&mut tx).await?;
+        } else {
+            db.collection::<PersonalErasureJob>(JOBS).insert_one(&job).session(&mut tx).await?;
+        }
         let key=super::audit_service::audit_chain_hmac_key().ok_or_else(||AppError::Internal("Audit chain key is not initialized".into()))?;
         super::audit_service::log_actor_event_in_session(db,&mut tx,key,&super::audit_service::AuditActor{user_id:actor.to_owned(),ip_address:None,user_agent:None,api_key_id:None,api_key_name:None},"user.account.deletion_accepted",serde_json::json!({"target_user_id":user,"owner_machine_data_authorized":owner_policy.is_some(),"inventory_version":INVENTORY_VERSION})).await?;
         Ok(job)

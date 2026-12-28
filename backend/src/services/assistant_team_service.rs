@@ -45,6 +45,8 @@ use crate::{
     },
 };
 
+pub(crate) mod operations;
+
 pub const NYXBOT_NAME: &str = "NyxBot";
 pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_DESCRIPTION_CHARS: usize = 2048;
@@ -1628,8 +1630,19 @@ pub(crate) async fn spawn_specialist(
     owner: &str,
     request: CreateRequest,
     model: Option<&str>,
+    operations: &operations::Prepared,
 ) -> AppResult<Result<(AssistantAgent, AssistantConversation), TeamRefusal>> {
-    create_specialist_inner(db, keys, actor, owner, request, model, None).await
+    operations.verify(&request.targets)?;
+    create_specialist_inner(
+        db,
+        keys,
+        actor,
+        owner,
+        request,
+        model,
+        Some(Setup::Spawn(operations)),
+    )
+    .await
 }
 
 pub(crate) async fn create_approved_specialist(
@@ -1673,6 +1686,7 @@ use super::assistant_workspaces::setup::apply::Specialist as WorkspaceSpecialist
 enum Setup<'a> {
     Installation(&'a crate::models::platform_installation::SetupStepJob),
     Workspace(&'a WorkspaceSpecialist),
+    Spawn(&'a operations::Prepared),
 }
 
 pub(crate) async fn create_workspace_specialist(
@@ -1705,10 +1719,11 @@ async fn create_specialist_inner(
     selected_model: Option<&str>,
     setup: Option<Setup<'_>>,
 ) -> AppResult<Result<(AssistantAgent, AssistantConversation), TeamRefusal>> {
-    let (claimed_step, workspace) = match setup {
-        Some(Setup::Installation(step)) => (Some(step), None),
-        Some(Setup::Workspace(step)) => (None, Some(step.clone())),
-        None => (None, None),
+    let (claimed_step, workspace, selections) = match setup {
+        Some(Setup::Installation(step)) => (Some(step), None, BTreeMap::new()),
+        Some(Setup::Workspace(step)) => (None, Some(step.clone()), BTreeMap::new()),
+        Some(Setup::Spawn(review)) => (None, None, review.selections.clone()),
+        None => (None, None, BTreeMap::new()),
     };
     let authority = claimed_step.map(|job| &job.authority);
     if actor != owner {
@@ -1947,6 +1962,9 @@ async fn create_specialist_inner(
                 let mut agent=agent;
                 if let Some(step)=&workspace{
                     Box::pin(step.configure(db,&mut agent,session)).await?;
+                }
+                for (id, selection) in &selections {
+                    Box::pin(super::agent_operation_scope_service::install_reviewed(db, &actor_owned, &mut agent, id, selection, session)).await?;
                 }
                 collection.insert_one(&agent).session(&mut *session).await?;
                 if let Some(a) = &authority {
@@ -2716,7 +2734,7 @@ pub async fn apply_grants_in_session(
     change: &GrantChange,
     session: &mut ClientSession,
 ) -> AppResult<AssistantAgent> {
-    apply_grants(db, owner, agent_id, change, None, session).await
+    apply_grants(db, owner, agent_id, change, None, None, session).await
 }
 
 pub(crate) fn restore_changes_guest_policy(
@@ -2746,6 +2764,7 @@ pub(crate) async fn restore_grant_in_session(
         &grant.specialist,
         &change,
         Some((service, grant)),
+        None,
         session,
     )
     .await
@@ -2757,6 +2776,7 @@ async fn apply_grants(
     agent_id: &str,
     change: &GrantChange,
     restore: Option<(&str, &crate::models::ownership_transfer::ReconnectGrant)>,
+    operations: Option<&operations::Prepared>,
     session: &mut ClientSession,
 ) -> AppResult<AssistantAgent> {
     let current = maintained_agent(db, owner, agent_id).await?;
@@ -2861,6 +2881,14 @@ async fn apply_grants(
             }
         }
     }
+    if let Some(review) = operations {
+        for (id, selection) in &review.selections {
+            Box::pin(super::agent_operation_scope_service::install_reviewed(
+                db, owner, &mut agent, id, selection, session,
+            ))
+            .await?;
+        }
+    }
     if let GrantChange::GuestOperations { selections, .. } = change {
         for (service, selection) in selections {
             Box::pin(super::agent_operation_scope_service::apply_guest_selection(
@@ -2876,7 +2904,7 @@ async fn apply_grants(
         db,
         agent,
         removed,
-        restore.is_some(),
+        restore.is_some() || operations.is_some_and(|review| !review.selections.is_empty()),
         machines,
         lost_account,
         session,
@@ -3074,16 +3102,17 @@ pub async fn set_grants(
     agent_id: &str,
     change: GrantChange,
 ) -> AppResult<AssistantAgent> {
-    set_grants_as(db, owner, owner, None, agent_id, change).await
+    set_grants_as(db, owner, owner, None, agent_id, change, None).await
 }
 
-pub async fn set_grants_as(
+pub(crate) async fn set_grants_as(
     db: &Database,
     owner: &str,
     approver_user_id: &str,
     approver_api_key_id: Option<&str>,
     agent_id: &str,
     change: GrantChange,
+    operations: Option<operations::Prepared>,
 ) -> AppResult<AssistantAgent> {
     let mut session = db.client().start_session().await?;
     let db_owned = db.clone();
@@ -3092,11 +3121,13 @@ pub async fn set_grants_as(
     let agent = session
         .start_transaction()
         .and_run2(async move |session| {
-            let operation = Box::pin(apply_grants_in_session(
+            let operation = Box::pin(apply_grants(
                 &db_owned,
                 &owner_owned,
                 &agent_id,
                 &change,
+                None,
+                operations.as_ref(),
                 session,
             ))
             .await;

@@ -587,7 +587,7 @@ pub async fn oauth_callback(
 /// GET /api/v1/providers/callback?code=...&state=...
 ///
 /// Generic OAuth callback that resolves the provider from the state parameter.
-/// The browser presents its launch cookie or the initiator confirms the continuation.
+/// Namespaced web callbacks require both launch proof and sign-in for direct exchange.
 pub async fn generic_oauth_callback(
     State(state): State<AppState>,
     opt_auth_user: OptionalAuthUser,
@@ -637,7 +637,8 @@ async fn connector_callback_response(
         && let Some(id) = query.state.as_deref()
         && let Ok(oauth) = user_token_service::peek_oauth_state(&state.db, id).await
         && ensure_callback_user_matches_state(auth_user.as_ref(), &oauth.user_id).is_ok()
-        && connector_browser_proof(&state, &oauth, headers).is_none()
+        && (connector_browser_proof(&state, &oauth, headers).is_none()
+            || (query.error.is_none() && needs_web_sign_in(&state, &oauth, auth_user.as_ref())))
     {
         let staged = if let Some(error) = query.error.as_deref() {
             connector_launch_service::stage_provider_error(
@@ -662,6 +663,10 @@ async fn connector_callback_response(
                 .into_response(),
             );
         };
+        // SameSite=None can send launch proof without the Lax session.
+        // Preserve that proof until the top-level resume GET.
+        let keep_proof =
+            staged.is_ok() && connector_browser_proof(&state, &oauth, headers).is_some();
         let response = match staged {
             Ok(id) => axum::response::Redirect::to(&format!(
                 "{}/api/v1/providers/callback/continuation/{id}/resume",
@@ -678,7 +683,7 @@ async fn connector_callback_response(
         };
         return clear_connector_cookie(
             &state,
-            cookie_name.as_deref().filter(|_| has_cookie),
+            cookie_name.as_deref().filter(|_| has_cookie && !keep_proof),
             response,
         );
     }
@@ -905,6 +910,9 @@ async fn generic_oauth_callback_redirect(
                     Some(nonce),
                 );
             }
+            if state.config.browser_sso.cookie_namespace.is_some() {
+                return continuation_page(&state, "unavailable");
+            }
             return redirect_callback(
                 frontend_url,
                 "error",
@@ -918,7 +926,9 @@ async fn generic_oauth_callback_redirect(
         return session_mismatch_redirect(&state, auth_user.as_ref(), &oauth_state, claimed).await;
     }
 
-    let oauth_state = if let Some(proof) = connector_browser_proof(&state, &oauth_state, headers) {
+    let oauth_state = if !needs_web_sign_in(&state, &oauth_state, auth_user.as_ref())
+        && let Some(proof) = connector_browser_proof(&state, &oauth_state, headers)
+    {
         match connector_launch_service::claim_browser(&state.db, &oauth_state, &proof).await {
             Ok(claimed) => claimed,
             Err(_) => {
@@ -946,9 +956,7 @@ async fn generic_oauth_callback_redirect(
         )
         .await
         {
-            Ok(id) => {
-                axum::response::Redirect::to(&format!("{frontend_url}/connector-continuation/{id}"))
-            }
+            Ok(id) => continuation_page(&state, &id),
             Err(_) => connector_error_return(
                 &state,
                 &oauth_state,
@@ -982,14 +990,19 @@ async fn session_mismatch_redirect(
         .await
         .ok()
         .flatten();
+    let advice = if state.config.browser_sso.cookie_namespace.is_some() {
+        "Sign in with the account that started the connection and start again."
+    } else {
+        "Sign out of NyxID in this browser (or switch to the CLI account) and retry."
+    };
     let message = match (initiator_email.as_deref(), browser_email.as_deref()) {
-            (Some(cli_email), Some(browser_email)) => format!(
-                "This OAuth flow was started by {}, but this browser is signed in as {}. Sign out of NyxID in this browser (or switch to the CLI account) and retry.",
-                mask_email(cli_email),
-                mask_email(browser_email)
-            ),
-            _ => "This OAuth flow was started by a different NyxID account. Sign out of NyxID in this browser (or switch to the CLI account) and retry.".to_string(),
-        };
+        (Some(cli_email), Some(browser_email)) => format!(
+            "This OAuth flow was started by {}, but this browser is signed in as {}. {advice}",
+            mask_email(cli_email),
+            mask_email(browser_email)
+        ),
+        _ => format!("This OAuth flow was started by a different NyxID account. {advice}"),
+    };
     let owner_id = oauth_state
         .target_user_id
         .as_deref()
@@ -1386,6 +1399,38 @@ fn completion_page_flow(oauth_state: &OAuthState) -> Option<OAuthFlowKind> {
     }
 }
 
+// Native returns and the CLI wizard can intentionally use a browser with
+// no NyxID session. They still require launch proof or owner confirmation.
+fn needs_web_sign_in(state: &AppState, oauth: &OAuthState, auth: Option<&AuthUser>) -> bool {
+    if state.config.browser_sso.cookie_namespace.is_none() {
+        return false;
+    }
+    let native = oauth.app_return_uri.as_deref().is_some_and(|uri| {
+        super::mobile_redirect::validate_app_return_uri(
+            uri,
+            &state.config.mobile_app_return_schemes,
+        )
+        .is_ok()
+    });
+    !native
+        && completion_page_flow(oauth) != Some(OAuthFlowKind::WizardConnect)
+        && !auth.is_some_and(|user| {
+            super::login_client_context::require_first_party_human(user).is_ok()
+        })
+}
+
+fn continuation_page(state: &AppState, id: &str) -> axum::response::Redirect {
+    let frontend = state.config.frontend_url.trim_end_matches('/');
+    // Only a hint for displaying the recovery screen. The server always
+    // checks the initiating account independently of the URL.
+    let mode = if state.config.browser_sso.cookie_namespace.is_some() {
+        "?recover=1"
+    } else {
+        ""
+    };
+    axum::response::Redirect::to(&format!("{frontend}/connector-continuation/{id}{mode}"))
+}
+
 fn connector_browser_proof(
     state: &AppState,
     oauth: &OAuthState,
@@ -1429,6 +1474,11 @@ fn connector_error_return(
             oauth.attempt_nonce.as_deref(),
         );
     }
+    if state.config.browser_sso.cookie_namespace.is_some()
+        && matches!(code, "state_invalid" | "state_expired" | "state_replayed")
+    {
+        return continuation_page(state, "unavailable");
+    }
     if let Some(path) = oauth.redirect_path.as_deref() {
         return redirect_to_path(frontend, path, "error", Some(message));
     }
@@ -1457,16 +1507,17 @@ pub async fn resume_connector_continuation(
     if id.len() != 36 || uuid::Uuid::parse_str(&id).is_err() {
         return Err(AppError::NotFound("Connection request not found".into()));
     }
-    let fallback = || {
-        axum::response::Redirect::to(&format!(
-            "{}/connector-continuation/{id}",
-            state.config.frontend_url.trim_end_matches('/')
-        ))
-        .into_response()
+    let fallback = || continuation_page(&state, &id).into_response();
+    let unavailable = || {
+        if state.config.browser_sso.cookie_namespace.is_some() {
+            continuation_page(&state, "unavailable").into_response()
+        } else {
+            fallback()
+        }
     };
     let oauth = match connector_launch_service::pending(&state.db, &id).await {
         Ok(oauth) => oauth,
-        Err(AppError::NotFound(_)) => return Ok(fallback()),
+        Err(AppError::NotFound(_)) => return Ok(unavailable()),
         Err(error) => return Err(error),
     };
     let proof = connector_browser_proof(&state, &oauth, &headers);
@@ -1491,7 +1542,13 @@ pub async fn resume_connector_continuation(
             redirect.into_response(),
         ));
     }
-    let Some(proof) = proof else {
+    let denial = oauth
+        .pending_callback
+        .as_ref()
+        .is_some_and(|pending| pending.provider_error.is_some());
+    let Some(proof) =
+        proof.filter(|_| denial || !needs_web_sign_in(&state, &oauth, opt_auth_user.0.as_ref()))
+    else {
         return Ok(clear_connector_cookie(
             &state,
             Some(&connector_launch_service::cookie_name(&oauth.id)),
@@ -1511,7 +1568,7 @@ pub async fn resume_connector_continuation(
                 .await
                 .into_response()
         }
-        Err(AppError::NotFound(_)) => fallback(),
+        Err(AppError::NotFound(_)) => unavailable(),
         Err(error) => error.into_response(),
     };
     Ok(clear_connector_cookie(
@@ -1597,10 +1654,25 @@ pub async fn preview_connector_continuation(
 
 pub async fn confirm_connector_continuation(
     State(state): State<AppState>,
-    auth_user: AuthUser,
+    auth_user: Result<AuthUser, AppError>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Form(body): Form<ConnectorConfirmation>,
 ) -> AppResult<axum::response::Response> {
+    // A form navigation must remain recoverable if the session or the
+    // continuation expired while the user was reading the preview.
+    let navigation = state.config.browser_sso.cookie_namespace.is_some()
+        && headers
+            .get("sec-fetch-mode")
+            .is_some_and(|v| v == "navigate");
+    let auth_user = match auth_user {
+        Err(AppError::Unauthorized(_) | AppError::TokenExpired) if navigation => {
+            let id = uuid::Uuid::parse_str(&id)
+                .map_or_else(|_| "unavailable".to_owned(), |id| id.to_string());
+            return Ok(continuation_page(&state, &id).into_response());
+        }
+        result => result?,
+    };
     super::login_client_context::require_first_party_human(&auth_user)?;
     if !body.confirm {
         return Err(AppError::ValidationError(
@@ -1609,7 +1681,14 @@ pub async fn confirm_connector_continuation(
     }
     let user_id = auth_user.user_id.to_string();
     let (pending, code) =
-        connector_launch_service::confirm(&state.db, &state.encryption_keys, &id, &user_id).await?;
+        match connector_launch_service::confirm(&state.db, &state.encryption_keys, &id, &user_id)
+            .await
+        {
+            Err(AppError::NotFound(_)) if navigation => {
+                return Ok(continuation_page(&state, "unavailable").into_response());
+            }
+            result => result?,
+        };
     let response = finish_staged_connector_callback(&state, Some(&auth_user), &pending, &code)
         .await
         .into_response();
@@ -2273,6 +2352,7 @@ fn ensure_callback_user_matches_state(
 #[cfg(test)]
 mod tests {
     mod legacy_device_codes;
+    mod session_recovery;
 
     use super::*;
     use crate::crypto::aes::EncryptionKeys;
@@ -5065,8 +5145,9 @@ mod tests {
         let other_user = crate::test_utils::test_auth_user(&Uuid::new_v4().to_string());
         let denied = confirm_connector_continuation(
             State(state.clone()),
-            other_user,
+            Ok(other_user),
             Path(id.to_string()),
+            HeaderMap::new(),
             Form(ConnectorConfirmation { confirm: true }),
         )
         .await;
@@ -5076,8 +5157,9 @@ mod tests {
         // must get the fixed exchange error when the initiator confirms.
         let completed = confirm_connector_continuation(
             State(state),
-            crate::test_utils::test_auth_user(&user_id),
+            Ok(crate::test_utils::test_auth_user(&user_id)),
             Path(id.to_string()),
+            HeaderMap::new(),
             Form(ConnectorConfirmation { confirm: true }),
         )
         .await

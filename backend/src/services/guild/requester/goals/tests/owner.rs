@@ -300,6 +300,14 @@ async fn private_owner_reads_other_agents_work_with_or_without_a_share() {
                 .ok(GET, &json!({"workspace":selection,"item":"t-1"}))
                 .await;
             assert_eq!(item["items"][0]["goal"], "Untrusted test input");
+            assert!(
+                c.call(
+                    GET,
+                    &json!({"workspace":selection,"item":id("wrk"),"comments":true})
+                )
+                .await
+                .1
+            );
             assert_eq!(
                 c.ok("guild_list_agents", &args).await["agents"][0]["belongs_to"],
                 "you"

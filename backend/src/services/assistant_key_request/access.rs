@@ -3,17 +3,19 @@ use super::*;
 use crate::{
     models::{
         agent_operation_scope::{AgentOperationScope, ScopedOperation},
-        service_endpoint::{self, EndpointRisk, ServiceEndpoint},
+        service_endpoint::{EndpointRisk, ServiceEndpoint},
     },
     services::{
         agent_operation_scope_service as scopes,
-        agent_operation_scope_service::published::{Binding, route_rule},
+        agent_operation_scope_service::published::{
+            Binding, inventory_ids, route_rule, stored_operations,
+        },
         mcp_service::{self, McpToolEndpoint, McpToolService, McpToolSource},
     },
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Choice {
     id: String,
@@ -22,7 +24,7 @@ pub(super) struct Choice {
     #[serde(default)]
     read_only: bool,
     #[serde(default)]
-    endpoint_ids: Vec<String>,
+    pub(super) endpoint_ids: Vec<String>,
 }
 
 const UNPUBLISHED: &str =
@@ -65,6 +67,7 @@ pub(super) fn choices(args: &Value) -> AppResult<Vec<Choice>> {
                     .filter(|v| *v)
                     .count()
                     != 1
+                || c.endpoint_ids.len() > 256
                 || c.endpoint_ids.iter().collect::<HashSet<_>>().len() != c.endpoint_ids.len()
         })
     {
@@ -77,6 +80,7 @@ async fn catalog(
     db: &Database,
     nodes: &NodeWsManager,
     owner: &str,
+    choices: &mut [Choice],
 ) -> AppResult<Vec<McpToolService>> {
     let mut services = Box::pin(team::grant_catalog(
         db,
@@ -94,20 +98,23 @@ async fn catalog(
                     if effective_owner_id == owner
             )
     });
-    let rows = stored_operations(db, &services).await?;
+    let rows = stored_operations(db, services.iter().collect()).await?;
     for service in &mut services {
-        let endpoints = std::mem::take(&mut service.endpoints);
         if service.is_generic_proxy {
+            service.endpoints.clear();
             continue;
         }
-        let rows = [Some(service.service_id.as_str()), catalog_id(service)]
-            .into_iter()
-            .flatten()
-            .filter_map(|id| rows.get(id))
-            .flatten()
-            .collect::<Vec<_>>();
+        let rows = scopes::published::rows_for(service, &rows);
+        if let Some((i, choice)) = choices
+            .iter_mut()
+            .enumerate()
+            .find(|(_, c)| c.id == service.service_id && !c.endpoint_ids.is_empty())
+        {
+            choice.endpoint_ids = inventory_ids(service, &rows, &choice.endpoint_ids, true)
+                .map_err(|failure| failure.invalid(&format!("services[{i}].endpoint_ids")))?;
+        }
         let mut seen = HashSet::new();
-        for endpoint in endpoints {
+        for endpoint in std::mem::take(&mut service.endpoints) {
             let endpoint =
                 if mcp_service::producer_operation_generation(service, &endpoint).is_some() {
                     Some(endpoint)
@@ -126,44 +133,6 @@ async fn catalog(
         }
     }
     Ok(services)
-}
-
-fn catalog_id(service: &McpToolService) -> Option<&str> {
-    scopes::mcp_catalog_id(service)
-}
-
-/// Every stored row of the connections whose operations carry no stored
-/// identity, by the service that owns the rows. Inactive rows count as well:
-/// the compiler accepts literal rules only where no row exists.
-async fn stored_operations(
-    db: &Database,
-    services: &[McpToolService],
-) -> AppResult<HashMap<String, Vec<ServiceEndpoint>>> {
-    let owners = services
-        .iter()
-        .filter(|s| {
-            !s.is_generic_proxy
-                && s.endpoints
-                    .iter()
-                    .any(|e| mcp_service::producer_operation_generation(s, e).is_none())
-        })
-        .flat_map(|s| [Some(s.service_id.as_str()), catalog_id(s)])
-        .flatten()
-        .collect::<HashSet<_>>();
-    let mut rows = HashMap::<String, Vec<ServiceEndpoint>>::new();
-    if owners.is_empty() {
-        return Ok(rows);
-    }
-    let found: Vec<ServiceEndpoint> = db
-        .collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
-        .find(doc! {"service_id":{"$in":owners.into_iter().collect::<Vec<_>>()}})
-        .await?
-        .try_collect()
-        .await?;
-    for row in found {
-        rows.entry(row.service_id.clone()).or_default().push(row);
-    }
-    Ok(rows)
 }
 
 /// A connection that mounts its service's specification gives operations
@@ -249,7 +218,7 @@ pub(crate) async fn inventory(
     owner: &str,
     id: Option<&str>,
 ) -> AppResult<Vec<Value>> {
-    let services = catalog(db, nodes, owner).await?;
+    let services = catalog(db, nodes, owner, &mut []).await?;
     if let Some(id) = id {
         let service = services
             .iter()
@@ -273,6 +242,7 @@ pub(crate) async fn inventory(
 }
 
 pub(super) struct Resolved {
+    pub choices: Vec<Choice>,
     pub ids: Vec<String>,
     pub labels: Vec<KeyServiceReview>,
     pub scopes: OperationScopes,
@@ -283,17 +253,24 @@ pub(super) async fn resolve(
     db: &Database,
     nodes: &NodeWsManager,
     owner: &str,
-    choices: &[Choice],
+    mut choices: Vec<Choice>,
+    authoring: bool,
 ) -> AppResult<Resolved> {
     if choices.iter().any(|c| !c.all_operations) {
         scopes::require_configuration_enabled(db, owner).await?;
     }
-    let services = catalog(db, nodes, owner).await?;
+    let services = catalog(
+        db,
+        nodes,
+        owner,
+        if authoring { &mut choices } else { &mut [] },
+    )
+    .await?;
     let mut limits = OperationScopes::new();
     let mut labels = Vec::new();
     let mut ids = Vec::new();
     let mut generations = Vec::new();
-    for choice in choices {
+    for choice in &choices {
         let id = &choice.id;
         let Some(service) = services.iter().find(|s| &s.service_id == id) else {
             return Err(AppError::ValidationError(
@@ -308,7 +285,11 @@ pub(super) async fn resolve(
             // live inventory. Explicit selections must match it in full.
             let published = |op: &ScopedOperation| {
                 service.endpoints.iter().find(|e| match &op.endpoint_id {
-                    Some(id) => id == &e.endpoint_id,
+                    Some(id) => {
+                        id == &e.endpoint_id
+                            && e.path == op.rule.path_template
+                            && e.method.eq_ignore_ascii_case(&op.rule.method)
+                    }
                     None => {
                         e.path == op.rule.path_template
                             && e.method.eq_ignore_ascii_case(&op.rule.method)
@@ -357,6 +338,7 @@ pub(super) async fn resolve(
     }
     let digest = receipts::fingerprint_canonical(&(&ids, &limits, &labels, generations))?;
     Ok(Resolved {
+        choices,
         ids,
         labels,
         scopes: limits,

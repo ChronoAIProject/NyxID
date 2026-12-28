@@ -757,6 +757,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/me", put(handlers::users::update_me))
         .route("/me", delete(handlers::users::delete_me))
         .route(
+            "/me/workspaces",
+            get(handlers::assistant_workspaces::deletion_preview),
+        )
+        .route(
             "/me/preferences/services",
             put(handlers::users::save_services_view),
         )
@@ -1172,6 +1176,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         );
 
     let admin_routes = model_contract_metadata_routes!(register_billing_routes, Router::new())
+        .route(
+            "/workspace-erasures",
+            get(handlers::assistant_workspaces::erasures)
+                .post(handlers::assistant_workspaces::manage_erasures),
+        )
         .route(
             "/personal-erasure/orphans",
             post(handlers::admin_personal_erasure::orphan_sweep),

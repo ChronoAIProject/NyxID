@@ -75,6 +75,7 @@ pub(in crate::services::guild) async fn request(
 ) -> AppResult<()> {
     let db = transaction_service::durable_database(&state.db);
     ready(&db).await?;
+    service_jobs::require_support(&db, row).await?;
     if row.originator_hash.as_ref() != Some(&digest(person.as_str())) {
         return Err(invalid());
     }

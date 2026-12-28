@@ -692,6 +692,7 @@ pub async fn delete_user(
     _headers: HeaderMap,
     Path(user_id): Path<String>,
     Query(query): Query<super::users::ErasureResponseQuery>,
+    body: axum::body::Body,
 ) -> AppResult<Json<super::users::DeleteAccountResponse>> {
     require_admin(&state, &auth_user).await?;
     let actor = auth_user.user_id.to_string();
@@ -706,8 +707,20 @@ pub async fn delete_user(
         mongodb::bson::doc! {"user_id":&user_id},
     )
     .await;
-    let job = crate::services::personal_erasure_service::accept(&state.db, &user_id, &actor, None)
-        .await?;
+    use crate::services::assistant_workspaces::Person;
+    let job = Box::pin(
+        crate::services::personal_erasure_service::accept_with_workspaces(
+            &state.db,
+            &user_id,
+            &actor,
+            None,
+            Person::authenticated(&auth_user)
+                .ok()
+                .map(|person| (&state, person)),
+            super::assistant_workspaces::deletion_plan(&state, body, true).await,
+        ),
+    )
+    .await?;
     Ok(Json(
         super::users::DeleteAccountResponse::from_job(&state.db, job, query.include_retained)
             .await?,

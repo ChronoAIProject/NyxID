@@ -883,6 +883,8 @@ A writable work detail offers [a message to the working agent](14-guild.md#messa
 or a comment in one field. Keep the draft on refusal and make posting it
 as a comment an explicit choice. Show the recipient and any pickup status
 in Messages, including the returned row before a list refresh completes.
+A working agent may read a comment before finishing. Avoid promising an
+interruption or telling people that the current run cannot see the text.
 
 When a complete directory is empty, explain how agents work together on
 goals. With setup and NyxAgent available, **Set up with NyxBot** opens a
@@ -1216,7 +1218,9 @@ the higher revision wins. A part whose parent is outside the loaded pages
 still shows as a part. Its goal filter names a visible part until the goal
 itself loads. A job running in NyxID counts as in progress even while the
 workspace waits for its result, so the count and pages of **In progress**
-include waiting items. Only its owner sees the service details.
+include waiting items. Only its owner sees the service details. For approval,
+use `approval_agent` first, then the job's agent and then the assignee.
+**Needs you** takes precedence over **In progress**.
 
 The stream refreshes the Board after the first 200 ms. During continuous
 changes, start at most one refresh every three seconds and include the
@@ -1341,6 +1345,12 @@ Every member, including a viewer, can [leave the workspace](14-guild.md#leaving-
 from List. The same review appears on the private chat card or button.
 Only the signed-in click sends the request. Show consequences and any
 choice of successor first. A missing reply never implies success.
+Show the workspace deletion review and administrator queue only when
+`workspace_erasure_enabled` is true in [public config](../API.md#get-apiv1publicconfig).
+With that setting, when the owner is alone in an active workspace and can archive it, show
+**Archive workspace** in place of leaving. Explain restoration and the
+same effects as in workspace settings. The [account deletion review](14-guild.md#leaving-and-switching-agents)
+shows these effects when the person selects archive for everyone.
 Agent cards explain a switch and offer the next permitted action.
 After a change display the returned state, even when another reason
 keeps the agent off.

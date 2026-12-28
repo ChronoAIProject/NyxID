@@ -323,7 +323,7 @@ pub(super) struct Access {
     mode: Option<crate::models::assistant_settings::AccessMode>,
     pub info: guild_client::contract::org::Workspace,
 }
-pub(super) fn department_member(
+pub(in crate::services::guild) fn department_member(
     d: &guild_client::contract::org::Department,
     agent: &AgentId,
 ) -> bool {

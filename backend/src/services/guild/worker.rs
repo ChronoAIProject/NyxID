@@ -1,6 +1,7 @@
 //! A push creates a durable candidate. MongoDB leases serialize recovery,
 //! while only a confirmed Guild lease can authorize a model turn.
 pub(crate) mod authorization;
+pub(super) mod comments;
 mod input;
 mod parents;
 pub(super) mod question;
@@ -22,13 +23,14 @@ use crate::{
     models::{
         assistant_conversation::{self, AssistantConversation},
         guild_event,
-        guild_run::{COLLECTION_NAME, Run},
+        guild_run::{COLLECTION_NAME, CommentHead, Run},
         guild_share::{self, Share},
         guild_turn::Execution,
     },
     services::{assistant_nyxagent as engine, transaction_service},
 };
 use chrono::Utc;
+pub(crate) use comments::{Review, check_result};
 use futures::{StreamExt, stream::FuturesUnordered};
 use guild_client::{
     Client, Held,

@@ -684,6 +684,14 @@ async fn recheck_before_acceptance_and_issue_and_never_insert_without_limits() {
         .await
         .unwrap();
     args["acknowledgement_id"] = json!(id);
+    mode(&f, AccessMode::Autopilot).await;
+    let mut wider = args.clone();
+    wider["services"] = json!([{"id":service,"all_operations":true}]);
+    for retry in [&args, &wider] {
+        let result = f.tools().execute(&f.auth, CREATE, retry).await;
+        assert_eq!(result.value["error"], "acknowledgement_invalid");
+    }
+    mode(&f, AccessMode::Nyxmode).await;
     assert!(f.tools().execute(&f.auth, CREATE, &args).await.is_error);
     args.as_object_mut().unwrap().remove("acknowledgement_id");
     let request = prepared(&f, CREATE, args.clone()).await;
@@ -861,6 +869,41 @@ async fn a_mounted_specification_offers_the_stored_operations_of_the_same_route(
         allowed(&key, &service, &calls),
         [false, false, false, true, false, false]
     );
+    // The same request can use either picker's name or ID before approval.
+    let services = crate::services::assistant_team_service::grant_catalog(
+        db,
+        &f.state.node_ws_manager,
+        &f.owner,
+        crate::services::mcp_service::ServiceScope::Unrestricted,
+        &[],
+    )
+    .await
+    .unwrap();
+    let mounted = services
+        .iter()
+        .find(|s| s.service_id == service)
+        .unwrap()
+        .endpoints
+        .iter()
+        .find(|op| op.name == "posts")
+        .unwrap();
+    assert_ne!(mounted.endpoint_id, list.id);
+    for selector in ["list_posts", "posts", mounted.endpoint_id.as_str()] {
+        let resolved = access::resolve(
+            db,
+            &f.state.node_ws_manager,
+            &f.owner,
+            access::choices(&choose(selector)).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.choices[0].endpoint_ids, [list.id.as_str()]);
+        assert_eq!(
+            resolved.scopes[&service].operations[0].endpoint_id.as_ref(),
+            Some(&list.id)
+        );
+    }
     let refused = f.tools().execute(&f.auth, CREATE, &choose(&gone.id)).await;
     assert!(refused.is_error && refused.value.get("acknowledgement_id").is_none());
     db.drop().await.unwrap();
@@ -992,7 +1035,7 @@ async fn a_service_without_stored_operations_uses_its_own_specification() {
         .into_iter()
         .find(|e| e["method"] == "POST" && e["path"] == "/devices")
         .unwrap();
-    let chosen = json!({"name":"Add","services":[{"id":service,"endpoint_ids":[add["id"]]}]});
+    let chosen = json!({"name":"Add","services":[{"id":service,"endpoint_ids":[add["name"]]}]});
     let request = prepared(&f, CREATE, chosen).await;
     let created = issue(&f.state, &f.owner, &request).await.unwrap();
     let key = key_service::get_api_key(db, &f.owner, &created.id)

@@ -56,7 +56,7 @@ export function WorkspaceReply({ board, item, agent, onGuidance, problem }: Prop
   });
   const commentTitle = t("Add comment");
   const commentHint = item.status === "working"
-    ? t("People and later runs read this. The agent that is working now does not.")
+    ? t("People can read this comment. The agent may see it before it finishes.")
     : t("People and later runs can read this comment.");
   const content = <form className="space-y-3" onSubmit={send}>
     {run && !dialog && !ended && <fieldset className="flex min-w-0 flex-wrap gap-x-5 gap-y-2" disabled={busy}>

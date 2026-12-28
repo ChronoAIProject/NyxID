@@ -31,7 +31,7 @@ pub(super) fn request_authority(headers: &HeaderMap, trusted_proxy: bool) -> Opt
     Some(raw)
 }
 
-fn alias_domain<'a>(
+pub(super) fn alias_domain<'a>(
     config: &'a AppConfig,
     headers: &HeaderMap,
     trusted_proxy: bool,

@@ -65,9 +65,17 @@ pub async fn openapi_json(
         state.config.base_url.trim_end_matches('/'),
     )]);
 
-    let value = serde_json::to_value(openapi).map_err(|e| {
+    let mut value = serde_json::to_value(openapi).map_err(|e| {
         crate::errors::AppError::Internal(format!("Failed to serialize OpenAPI document: {e}"))
     })?;
+    if let Some(namespace) = &state.config.browser_sso.cookie_namespace {
+        value["components"]["securitySchemes"]["session_cookie"]["name"] =
+            crate::mw::browser_cookies::namespace::session_name(
+                namespace,
+                state.config.browser_sso.isolated_cookies,
+            )
+            .into();
+    }
     Ok(Json(value))
 }
 
@@ -374,6 +382,19 @@ mod tests {
         assert!(body.contains("<title>NyxID API Catalog</title>"));
         assert!(body.contains("<h1>NyxID API Catalog</h1>"));
         assert!(body.contains("Discover NyxID proxy services"));
+    }
+
+    #[tokio::test]
+    async fn openapi_json_names_the_deployed_cookie() {
+        let mut state = crate::test_utils::test_app_state_no_db().await;
+        state.config.browser_sso.cookie_namespace = Some("preview".into());
+        state.config.browser_sso.isolated_cookies = true;
+        let auth = test_auth_user(&Uuid::new_v4().to_string());
+        let axum::Json(value) = openapi_json(State(state), auth).await.unwrap();
+        assert_eq!(
+            value["components"]["securitySchemes"]["session_cookie"]["name"],
+            "__Host-preview_nyx_session"
+        );
     }
 
     #[tokio::test]

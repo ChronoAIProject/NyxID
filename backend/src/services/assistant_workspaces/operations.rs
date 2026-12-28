@@ -38,6 +38,7 @@ mod computer;
 mod connection;
 pub(crate) mod cost;
 pub(crate) mod delegated;
+pub(crate) mod erasure;
 mod guidance;
 mod invitations;
 mod leadership;
@@ -60,7 +61,11 @@ pub(crate) enum Error {
     RetryAfter(StatusCode, &'static str, Duration),
     Invalid,
     SpendCeiling(Option<u64>),
-    Plan { path: String, reason: &'static str },
+    Plan {
+        path: String,
+        reason: &'static str,
+        hint: Option<String>,
+    },
     Refused,
     Missing,
     Conflict,
@@ -289,6 +294,8 @@ enum Action {
         proposal: Option<String>,
         review: String,
         new_owner: Option<MemberId>,
+        #[serde(default)]
+        archive: bool,
     },
     SwitchAgent {
         agent: AgentId,
@@ -864,6 +871,7 @@ pub(super) struct Call {
 pub(super) enum Resource<'a> {
     Trigger(&'a guild_client::contract::ids::TriggerId),
     Subject(Uuid),
+    Erasure(&'a guild_client::contract::ids::ErasureId),
     Agent(&'a AgentId),
     Item(&'a WorkItemId),
     Run(&'a RunId),
@@ -894,6 +902,7 @@ pub(super) fn call(
         segments.pop_if_empty();
         for part in op.path.trim_start_matches('/').split('/') {
             let segment = match (part, &resource) {
+                ("{erasure_id}", Some(Resource::Erasure(id))) => id.as_str(),
                 ("{workspace_id}", _) => ws.ok_or(Error::Invalid)?.as_str(),
                 ("{work_item_id}", Some(Resource::Item(id))) => id.as_str(),
                 ("{run_id}", Some(Resource::Run(id))) => id.as_str(),
@@ -936,7 +945,11 @@ pub(super) fn call(
         }
         (Method::Get, Repeat::Safe) => config.http.get(url),
         (Method::Post, Repeat::Key) => config.http.post(url),
-        (Method::Post, Repeat::Natural) if name == "findWorkspaces" => config.http.post(url),
+        (Method::Post, Repeat::Natural)
+            if matches!(name, "findWorkspaces" | "findPersonRecords") =>
+        {
+            config.http.post(url)
+        }
         (Method::Put, Repeat::Natural)
             if matches!(
                 name,
@@ -1947,13 +1960,14 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             proposal,
             review,
             new_owner,
+            archive,
         } => {
             return Box::pin(leave::review(
                 state,
                 person,
                 workspace,
                 proposal,
-                Some((review, new_owner)),
+                Some((review, new_owner, archive.then_some(key))),
             ))
             .await;
         }
@@ -2144,6 +2158,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                         max_runs_per_period: Some(
                             starts.unwrap_or(super::setup::DEFAULT_DAILY_STARTS),
                         ),
+                        max_depth: Some(crate::services::guild::MAX_DEPTH),
                         ..Default::default()
                     },
                 },

@@ -78,6 +78,7 @@ pub(super) use store::release;
 use store::{links, owned};
 use uuid::Uuid;
 
+pub(super) use access::department_member;
 pub(crate) use access::report_only;
 pub(crate) use children::Batch;
 pub(super) use children::{actionable, consume, resume};

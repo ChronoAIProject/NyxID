@@ -111,10 +111,8 @@ pub(super) async fn observe(
     }
 
     let collection = db.collection::<bson::Document>(COLLECTION_NAME);
-    let filter = doc! {
-        "_id":&watch.id,"user_id":&watch.user_id,"state":"waiting","lease_id":&watch.lease_id,
-        "cma.agent_id":agent,"cma.checked_at":cma.checked_at.map(bson::DateTime::from_chrono)
-    };
+    let mut filter = crate::services::async_service_operation::lease_filter(watch);
+    filter.extend(doc! {"user_id":&watch.user_id,"cma.agent_id":agent,"cma.checked_at":cma.checked_at.map(bson::DateTime::from_chrono)});
     // The Agent and transcript are independent reads. Record the first
     // terminal observation before reading the transcript so another replica
     // or a slow read cannot restart the grace period.

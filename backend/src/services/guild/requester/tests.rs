@@ -743,6 +743,58 @@ async fn directed_message_before_response_is_steered_and_taken_once_without_a_ru
 }
 
 #[tokio::test]
+async fn live_guidance_refuses_a_replayed_goal_and_links_a_new_goal_once() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            c.step().await;
+            let original = c.row().await;
+            let operation = Uuid::parse_str(&original.operation).unwrap();
+            response(&c.state.db, &c.initial).await;
+            c.guidance(3).await;
+            c.step().await;
+            assert_eq!(c.driver.steers.load(SeqCst), 1);
+            let thread = c.current().await;
+            assert_eq!(
+                thread.active_turn.as_ref().unwrap().turn_id,
+                original.turn_id
+            );
+            assert!(matches!(
+                Box::pin(create::reserve(&c.state, &thread, task(operation))).await,
+                Err(AppError::AssistantTurnRequired)
+            ));
+            let next = Uuid::new_v4();
+            let follow = || {
+                let mut request = task(next);
+                request.goal = "Check the figures in the report".into();
+                request
+            };
+            let saved = Box::pin(create::reserve(&c.state, &thread, follow()))
+                .await
+                .unwrap();
+            assert_ne!(saved, original.id);
+            let row = links(&c.state.db)
+                .find_one(doc! {"_id":&saved})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.follows_id.as_deref(), Some(id("wrk").as_str()));
+            assert_eq!(
+                Box::pin(create::reserve(&c.state, &thread, follow()))
+                    .await
+                    .unwrap(),
+                saved
+            );
+            assert_eq!(
+                links(&c.state.db).count_documents(doc! {}).await.unwrap(),
+                2
+            );
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
 async fn questions_wait_twice_then_terminal_and_capped_message_is_a_notice() {
     registration::TEST_READY.scope((),async{
         let c=Box::pin(Case::open()).await;

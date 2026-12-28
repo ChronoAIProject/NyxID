@@ -49,6 +49,11 @@ async fn reconcile_completed_if_due(
             }
         };
         schedule.scanned(now, found);
+        // This only purges closed workspace decisions. The ordinary
+        // erasure worker never acquires external operator authority.
+        if super::erasure::enabled(state) {
+            super::erasure::purge(&state.db).await?;
+        }
     }
     Ok(())
 }

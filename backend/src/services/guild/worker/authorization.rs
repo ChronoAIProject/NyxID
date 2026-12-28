@@ -103,6 +103,7 @@ pub(crate) async fn request(
     {
         return Err(invalid());
     }
+    service_jobs::require_support(db, &run).await?;
     if !run.owner_kind.is_person() {
         run.pending_call = CALL.try_with(|c| c.identity.clone()).ok();
         Box::pin(reviews::record(db, tx, &run, card)).await?;
@@ -194,9 +195,13 @@ pub(super) async fn parked(db: &Database, row: &Run) -> AppResult<()> {
     } else {
         limits::RECEIPT_TTL.num_milliseconds()
     };
+    // The old turn is closed, so no further reservation can arrive.
+    let watches = service_jobs::checkpoint(db, row).await?;
     let result=jobs(db).update_one(filter,vec![doc!{"$set":{
+        "service_jobs":{"$cond":[watches.is_empty(),"$$REMOVE",{"$literal":&watches}]},
         "phase":"waiting","active":false,"lease_until":null,"sealed":null,
-        "wait_signal":{"$cond":[{"$eq":["$owner_kind","organization"]},"$workspace_id","$$REMOVE"]},
+        "wait_signal":{"$cond":[!watches.is_empty(),{"$concat":["$workspace_id","/jobs/paused"]},
+            {"$cond":[{"$eq":["$owner_kind","organization"]},"$workspace_id","$$REMOVE"]}]},
         "due_at":{"$cond":[{"$or":["$answered","$revoked","$credit_signal"]},"$$NOW",{"$cond":["$credit_wait",{"$add":["$$NOW",delay]},{"$ifNull":["$arguments_until",{"$add":["$$NOW",delay]}]}]}]}
     }}]).await?;
     if result.matched_count != 1 {
@@ -312,6 +317,7 @@ pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppRes
         }
         remote::Eligibility::Ready => {}
     }
+    service_jobs::require_support(db, row).await?;
     let held = remote::held(row)?;
     let item = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
     let body = Resume {
@@ -394,7 +400,20 @@ pub(super) async fn prepare(db: &Database, row: &Run, prior: &Run) -> AppResult<
     if !valid {
         return change(db, row, doc! {"reason":recovery::ACTIONS}).await;
     }
+    // An older replica may have parked before recording the job IDs.
+    if prior.owner_kind.is_person() && prior.phase == "waiting" {
+        let watches = service_jobs::checkpoint(db, prior).await?;
+        if watches != prior.service_jobs {
+            jobs(db)
+                .update_one(
+                    doc! {"_id":&prior.id,"phase":"waiting","reason":WAIT,"revoked":{"$ne":true}},
+                    doc! {"$set":{"service_jobs":watches}},
+                )
+                .await?;
+        }
+    }
     let mut fields = doc! {"conversation_id":&prior.conversation_id,"round":prior.round,
+    "comment_heads":bson::to_bson(&prior.comment_heads).map_err(|_|invalid())?,
     "resumed_card":&prior.card,"credit_resume":credit};
     if question {
         fields.insert(
@@ -431,7 +450,7 @@ pub(super) async fn context(
     if row.resumed_question.is_some() {
         return Ok((
             format!(
-                "Continue this goal with the person's answer. No new permission was granted. Never repeat completed actions.{warning}"
+                "Continue this goal with the person's answer. No new permission was granted. Never repeat completed actions or uncertain submissions.{warning}"
             ),
             None,
         ));
@@ -515,8 +534,10 @@ pub(super) async fn admit(
     tx: &mut ClientSession,
     row: &Run,
     conversation: &AssistantConversation,
-    arguments: Option<&bson::Binary>,
+    claim: &ClaimInput,
+    turn: &str,
 ) -> AppResult<bool> {
+    let arguments = claim.arguments.as_deref();
     let thread = &conversation.id;
     let credit = row.credit_resume && !row.owner_kind.is_person() && row.resumed_card.is_none();
     let mut filter = doc! {
@@ -536,8 +557,21 @@ pub(super) async fn admit(
     } else {
         filter.extend(doc! {"answered":true,"credit_wait":{"$ne":true}});
     }
-    let prior=jobs(db).find_one_and_update(filter,doc!{"$set":{"reason":"continued","phase":"ended","pending_arguments":null,"lease_until":null,"due_at":null,"credit_wait":false,"credit_need":null,
+    if claim.marker.service_results.is_some() {
+        filter.extend(doc! {"phase":"waiting","active":false,"service_jobs.0":{"$exists":true}});
+    }
+    let prior=jobs(db).find_one_and_update(filter,doc!{"$unset":{"service_jobs":1},"$set":{"reason":"continued","phase":"ended","pending_arguments":null,"lease_until":null,"due_at":null,"credit_wait":false,"credit_need":null,
         "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL)}}).session(&mut *tx).await?.ok_or_else(invalid)?;
+    let watches = Box::pin(service_jobs::take_over(
+        db,
+        tx,
+        &prior,
+        row,
+        conversation,
+        turn,
+        claim.marker.service_results.as_deref(),
+    ))
+    .await?;
     let mut fresh = None;
     let mut until = None;
     let mut sealed = None;
@@ -639,13 +673,20 @@ pub(super) async fn admit(
         (refused, pending)
     };
     let mut child_turns = prior.child_turns;
-    if prior.has_children || prior.round > 0 || prior.communication_revision > 0 {
+    if prior.has_children
+        || prior.round > 0
+        || prior.communication_revision > 0
+        || !watches.is_empty()
+    {
         child_turns.extend(prior.previous_turns);
         child_turns.push(prior.turn_id.ok_or_else(invalid)?);
     }
     reconfirm.retain(|call| pending.as_ref() != Some(call) && !refused.contains(call));
     let mut fields = doc! {"approved_generation":prior.card_generation.or(prior.record_generation).unwrap_or(prior.generation),"refused_calls":&refused,"approved_call":&pending,
     "approval_receipt":receipt,"reconfirm_calls":reconfirm,"child_turns":child_turns};
+    if !prior.service_jobs.is_empty() {
+        fields.extend(doc! {"service_jobs":watches,"wait_signal":&row.workspace_id});
+    }
     fields.extend(doc!{"pending_arguments":sealed,"arguments_until":until,"fresh_card_call":fresh,"communication_revision":prior.communication_revision});
     if credit && pending.is_some() {
         fields.insert(

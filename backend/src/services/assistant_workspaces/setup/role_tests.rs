@@ -76,8 +76,18 @@ impl Service {
             );
         }
         if path == base {
+            let archive = req.method == "PATCH";
+            if archive {
+                assert!(
+                    req.headers.contains_key("if-match")
+                        && req.headers.contains_key("idempotency-key")
+                );
+                let body: Value = req.body_json().unwrap();
+                assert_eq!(body["state"], "archived");
+                self.writes.push(body);
+            }
             return ok(
-                json!({"id":WS,"name":"Desk","owner":self.owner,"state":"active","key_prefix":"DK","revision":7,"escalation_contact":ME,"spend_unit":"credit","limits":{},"created_at":Utc::now(),"updated_at":Utc::now()}),
+                json!({"id":WS,"name":"Desk","owner":self.owner,"state":if archive{"archived"}else{"active"},"key_prefix":"DK","revision":if archive{8}else{7},"escalation_contact":ME,"spend_unit":"credit","limits":{},"created_at":Utc::now(),"updated_at":Utc::now()}),
             );
         }
         if path == format!("{base}/members") {
@@ -334,4 +344,69 @@ async fn role_chat_requires_one_signed_click_on_the_exact_proposal() {
         assert_eq!(remote.lock().unwrap().writes.len(), 1);
         db.drop().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn deletion_review_checks_solo_deferred_and_stale_choices_before_personal_writes() {
+    use operations::erasure;
+    let (mut f, p) = tests::fixture().await;
+    let server = tests::directory_fixture(&mut f).await;
+    let remote = Service::mount(&server, p).await;
+    let user = p.user.to_string();
+    f.state.workspaces.as_mut().unwrap().operator_role = Some("cleanup".into());
+    let preview = || erasure::preview(&f.state, p);
+    let first = preview().await.unwrap();
+    let desk = &first["items"][0];
+    assert_eq!(desk["group"], "handover");
+    assert_eq!(desk["candidates"].as_array().unwrap().len(), 2);
+    let decide =
+        |choice: &str, heir: Option<&str>| {
+            erasure::plan(&serde_json::to_vec(&json!({"workspaces":{"choices":[{
+        "member":ME,"workspace":WS,"choice":choice,"new_owner":heir,"review":desk["review"]
+    }]}})).unwrap(),false)
+        };
+    let session = Some((&f.state, p));
+    let mut defer = decide("decide", None);
+    Box::pin(defer.prepare(session, &user, &user)).await;
+    let mut transfer = decide("handover", Some(ANA));
+    let others = remote.lock().unwrap().members.split_off(1);
+    Box::pin(transfer.prepare(session, &user, &user)).await;
+    assert!(remote.lock().unwrap().writes.is_empty());
+    let alone = preview().await.unwrap();
+    assert_eq!(alone["items"][0]["group"], "alone");
+    let solo = view(&f.state, p, "leave", None).await.unwrap();
+    let choice = json!({"kind":"leave","review":solo["review"],"archive":true});
+    let mut disabled = f.state.clone();
+    disabled.workspaces.as_mut().unwrap().operator_role = None;
+    assert!(
+        view(&disabled, p, "leave", None)
+            .await
+            .unwrap()
+            .get("archive")
+            .is_none()
+    );
+    assert_eq!(
+        send(&disabled, p, choice.clone()).await,
+        Err(Error::Changed)
+    );
+    assert!(remote.lock().unwrap().writes.is_empty());
+    let result = send(&f.state, p, choice).await;
+    assert_eq!(solo["archive"], true);
+    assert_eq!(result.unwrap()["ok"], true);
+    assert_eq!(remote.lock().unwrap().writes.len(), 1);
+    {
+        let mut service = remote.lock().unwrap();
+        service.members.extend(others);
+        service.writes.clear();
+    }
+    let mut plan = decide("handover", Some(ANA));
+    Box::pin(plan.prepare(session, &user, &user)).await;
+    assert_eq!(
+        remote.lock().unwrap().writes,
+        vec![
+            json!({"display_name":"Ana","role":"owner"}),
+            json!({"delete":format!("new_owner={ANA}")})
+        ]
+    );
+    f.state.db.drop().await.unwrap();
 }

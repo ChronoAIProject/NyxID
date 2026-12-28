@@ -1016,6 +1016,7 @@ async fn delete_account(
                 tele,
                 headers,
                 Query(users::ErasureResponseQuery::default()),
+                axum::body::Body::empty(),
             )
             .await?;
             mark_completed(&state.db, &receipt).await?;

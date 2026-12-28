@@ -234,7 +234,7 @@ export type Action =
   | { kind: "confirm_answer"; conversation: string; code: string }
   | { kind: "change_role"; proposal?: string; member: string; role: "owner" | "admin" | "member" | "viewer"; review: string; new_owner?: string }
   | { kind: "start_limit"; proposal: string }
-  | { kind: "leave"; proposal?: string; review: string; new_owner?: string }
+  | { kind: "leave"; proposal?: string; archive?: boolean; review: string; new_owner?: string }
   | { kind: "new_workspace"; starts?: number; name: string; key_prefix: string; organization?: string; access?: Access }
   | { kind: "grant_creation"; agent: string; grant: string; department?: string }
   | { kind: "create_department"; grant?: string; fields: DepartmentFields }

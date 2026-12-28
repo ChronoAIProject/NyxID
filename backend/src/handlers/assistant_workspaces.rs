@@ -57,7 +57,7 @@ pub async fn post_plan(
     };
     match Box::pin(setup::plans::post(&state, &auth, key, body)).await {
         Ok(value) => private((StatusCode::CREATED, Json(value)).into_response()),
-        Err(Error::Plan { path, reason }) => problem(&path, reason),
+        Err(Error::Plan { path, reason, .. }) => problem(&path, reason),
         Err(Error::Invalid) => problem("plan", "invalid_value"),
         Err(e) => reply(Err(e)),
     }
@@ -87,7 +87,74 @@ async fn proposal(
     reply(Box::pin(setup::human(&state, person, id, request)).await)
 }
 
-use operations::cma;
+use operations::{cma, erasure};
+
+pub(super) async fn deletion_plan(
+    state: &AppState,
+    body: axum::body::Body,
+    administrator: bool,
+) -> erasure::Plan {
+    if !erasure::enabled(state) {
+        return erasure::Plan::default();
+    }
+    let bytes = axum::body::to_bytes(body, 512 * 1024).await;
+    erasure::plan(bytes.as_deref().unwrap_or(b"?"), administrator)
+}
+
+pub async fn deletion_preview(State(state): State<AppState>, auth: AuthUser) -> Response {
+    if !erasure::enabled(&state) {
+        return reply(Err(Error::Missing));
+    }
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    reply(Box::pin(erasure::preview(&state, person)).await)
+}
+
+#[derive(Deserialize)]
+pub struct ErasurePage {
+    after: Option<String>,
+}
+
+pub async fn erasures(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    query: Result<Query<ErasurePage>, QueryRejection>,
+) -> Response {
+    if !erasure::enabled(&state) {
+        return reply(Err(Error::Missing));
+    }
+    let Ok(Query(query)) = query else {
+        return reply(Err(Error::Invalid));
+    };
+    if Person::authenticated(&auth).is_err() {
+        return reply(Err(Error::Refused));
+    }
+    if let Err(e) = super::admin_helpers::require_admin(&state, &auth).await {
+        return private(e.into_response());
+    }
+    reply(Box::pin(erasure::list(&state, query.after)).await)
+}
+
+pub async fn manage_erasures(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    payload: Result<Json<erasure::Request>, JsonRejection>,
+) -> Response {
+    if !erasure::enabled(&state) {
+        return reply(Err(Error::Missing));
+    }
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    if let Err(e) = super::admin_helpers::require_admin(&state, &auth).await {
+        return private(e.into_response());
+    }
+    let Ok(Json(request)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(erasure::admin(&state, person, request)).await)
+}
 
 pub async fn cma_agents(
     State(state): State<AppState>,
@@ -321,11 +388,11 @@ fn reply(result: Result<Value, Error>) -> Response {
             );
         }
         Error::Reason(status, reason) | Error::RetryAfter(status, reason, _) => (status, reason),
-        Error::Plan { path, reason } => {
+        Error::Plan { path, reason, hint } => {
             return private(
                 (
                     StatusCode::BAD_REQUEST,
-                    Json(setup::plan_issue("edit", &path, reason)),
+                    Json(setup::plan_failure("edit", &path, reason, hint)),
                 )
                     .into_response(),
             );
@@ -469,6 +536,7 @@ mod tests {
             bad,
             Error::Plan {
                 path: "agents[0]".into(),
+                hint: None,
                 reason: "unknown_field"
             }
         );
@@ -481,6 +549,7 @@ mod tests {
             let response = reply(Err(Error::Plan {
                 path: path.into(),
                 reason,
+                hint: None,
             }));
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let bytes = axum::body::to_bytes(response.into_body(), 4096)

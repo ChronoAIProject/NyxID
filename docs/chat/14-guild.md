@@ -222,8 +222,9 @@ hints. An upstream renewal with a known position needs no reload.
 ### Messages to a working agent
 
 On a writable item, **Tell the agent now** is the default when the active
-run belongs to an agent and accepts guidance. **Comment** stores text for
-people and later runs. Both choices use the same draft. Without a receptive
+run belongs to an agent and accepts guidance. **Comment** adds to the
+[discussion](#discussion-during-a-held-run) without interrupting the agent.
+Both choices use the same draft. Without a receptive
 run the page offers only a comment. The receiver decides who can send
 guidance. The page does not infer this from planning or assignment rights.
 
@@ -377,6 +378,43 @@ including unpublished choices, and invalidates their waiting approvals.
 It leaves organization shares and other workspaces alone. Rejoining
 requires a new sharing choice. The receiver archives the person's
 agents, ends their runs and disables their triggers.
+
+[Workspace erasure](../ENV.md#workspaces) enables the sole-owner shortcut
+and the account deletion review below. Without it, the original leave flow
+and archive action in workspace settings remain available.
+
+For an active workspace with only its owner, the page and the signed
+chat review offer **Archive workspace** when the archive action is
+available. Recheck the review and sole membership before sending that
+action with the current revision. Archiving preserves membership, allows
+restoration and can leave queued and running work in progress.
+
+**Deleting an account.** The enabled person's final account review
+reads current memberships and checks complete active rosters. Group
+ordinary departures separately from last owners with other active
+members and from workspaces without another active member. Show a sole
+existing successor for a personal transfer or ask which owner takes
+over. A last owner can name an eligible member, archive for everyone
+where allowed, or defer the choice. Confirm all solo deletions together
+by count. Keep a partial review visible if some workspaces are unavailable.
+
+After credential preparation, recheck the choices with the person's
+live authority. Spend at most ten seconds in total before the acceptance
+transaction. An outage never prevents deletion. A successful promotion,
+departure or archive stands even if a later step fails. Disabling an
+account leaves membership alone.
+
+The [administrator queue](../security/PERSONAL_ERASURE_INVENTORY.md#workspace-erasure)
+uses only the [signed-in operator profile](../OIDC.md#first-party-workspaces-token).
+An administrator deleting an account can enter a successor's NyxID
+account ID for `new_owner`. The service shows IDs only. It checks active
+membership and sign-in access on `createErasure`. It can refuse the
+choice. For `removal` a workspace owner must remove the person. The
+operator cannot force a transfer or erase a shared workspace. Archive
+keeps membership, so this rule still applies. Erasure of a member keeps
+the text of shared work. For `whole_workspace` require either the
+person's verified solo decision or a fresh administrator confirmation.
+An unverified nomination never supplies a default.
 
 Agent cards name the reason an agent is off. A member can stop new work
 for their own agent. Administrators can do so for others. Only the
@@ -672,7 +710,10 @@ Guild omits the assignment. Only the personal agent's owner gets
 `service_wait`, on a visible item or an assignment visible in the team
 response. The Work map and item use the same annotation. Show the item,
 service name and time the job started, and say that the agent is working
-and waiting for its own job. Other viewers get only the working indicator.
+and waiting for its own job. Keep that indicator alongside a question or
+approval wait while the service job is open. Remove it when the result
+arrives, even if the person has yet to answer. Other viewers get only the
+working indicator for private jobs.
 Never expose a watch ID, private result, callback or inferred job URL.
 
 The `work_tree` view takes an item in the workspace and calls `getWorkTree`
@@ -793,8 +834,11 @@ Runtime access still requires live introspection.
 Store the sealed request and a single event in a new private chat titled
 with the workspace name. No turn, wake, credit charge or home change
 accompanies the submission. Treat every supplied field as untrusted data.
-Only the signed-in owner's first card read resolves the private inventory
-and fixes the first review. Once all replicas support app agent names,
+On submission resolve restricted service selectors to inventory IDs before
+sealing. An invalid selection gives the app a field path and a generic
+diagnostic. Keep private names, routes and suggestions out of the response.
+Only the signed-in owner's first card read resolves the full team and fixes
+the first review. Once all replicas support app agent names,
 use the connected agent's valid local ref as its display and registration
 name, falling back to the personal key label. Seal the original key label
 privately for change detection. Older reviews, personal key selections and
@@ -891,6 +935,19 @@ and genuine no-auth routes. A disabled connection cannot be replaced by its
 catalog entry. An old deletion marker without an endpoint is not a connection.
 Inspection never provisions accounts or refreshes credentials. Use the same
 check for the page, chat, plan validation, review and creation.
+
+The chat inventory shows operation names once per service and identifies
+NyxBot's inherited access by reference. When existing access differs from the
+setup catalog, `operations_in` points to paged `agent_services` rows. Match
+`agent_id` and `service_id` to read the exact existing operations. These rows
+do not add setup choices. Use `service_id` for full operations
+with IDs, methods and paths. Continue either view with `cursor=next_cursor`
+and the same filters until `complete`. An unfinished page sets `truncated`
+and includes a continuation within the MCP text budget. When a service
+spans pages, append its `operations` in order using `operations_offset` and
+`operations_total`. A slice always has `operations_complete: false`.
+Restart without a cursor after a changed snapshot. The Workspaces page
+retains full operation details.
 
 For a restricted service addition the plan and card retain the inventory
 IDs, including IDs from the connection's own OpenAPI document. Resolve
@@ -2174,6 +2231,63 @@ when the response is starting. Call
 worker input. Keep live messaging disabled for production until requester
 delivery and sending are verified end to end.
 
+### Discussion during a held run
+
+A worker reads comments as the assigned agent. A comment supplies context.
+It grants no permission, approval or right to start a turn. Never use a
+comment as guidance, a requester instruction or evidence of authority for
+an organization connection. No comment body belongs in a receipt, a run
+cursor, a log or an audit entry.
+
+At admission, present the newest comments since the previous turn on the
+held item first. A product names its discussion with `input.topic_id`,
+a work item ID as text. Use one reference from the claim, the first
+distinct work item ID in `input.topic_id`, `follows_id` or `parent_id`.
+Never infer a reference from prose. Require the same workspace, an open
+topic and current participation by the agent or its active department
+before and after reading, even for an agent with wider read access.
+Closure or withdrawal stops automatic delivery.
+
+Ignore comments by the reading agent. Identify item, author, time and
+whether the author is the person who started the work. Share 12 KiB of
+encoded discussion within the existing input limit. Mark omissions.
+Use `nyxid__guild_get_work` with `comments: true` for earlier pages.
+An explicit read by exact ID may request comments on any item that the
+service lets the agent read in the held workspace. Use `q` and
+`from_comment_id` where supported. Forward-only services return the
+newest visible page with `search_applied: false`. Pass the first omitted
+ID and any character offset to continue through long comments. Each
+explicit page fits in 9,000 UTF-8 bytes including both layers of JSON
+escaping, the MCP result, the trust notice and continuation fields.
+
+Use the sealed briefing on the first claim. A signed comment receipt
+keeps only the item ID as a hint for a fresh read at admission. It
+never routes, wakes or steers work. An answer, a batch of results,
+a resumed claim and a result correction each take a fresh snapshot.
+Follow cursors even after empty pages. Check for credentials before
+shortening text. Store the last delivered comment ID per source in
+the admission transaction. Keep discussion separate from the role
+and instruction fields of messages.
+
+Discussion is optional at admission and on resumption. If a read fails
+or times out, discard incomplete pages for that source, retain its
+position and give the turn a short data note explaining how to read
+comments later. Continue with the assignment and any verified answer
+without spending another attempt. Omit an inaccessible topic silently.
+
+Before reporting a result, check once for new comments from people.
+Allow three seconds total for this check, including the connection and
+all pages. On unavailability, log one warning without content and keep
+the draft for ordinary settlement. A lost run, stale fence, stop or
+withdrawal of authority still prevents submission.
+If a new comment is present, use the same active turn and session to replace
+the draft. Count the model request normally. Record the position only
+after the revised response succeeds. This position covers people only.
+Earlier comments by other agents stay available for the next admission.
+A comment after this check can
+reach the next authorized turn if there is one. Submitting a result
+does not acknowledge later comments.
+
 ### Review rounds
 
 Include the reviewer and limit in the approval summary and the exact create
@@ -2233,13 +2347,42 @@ cannot act between turns and is retired on termination.
 ### Connected service jobs
 
 A personal specialist's [connected-service watch](../NYXBOT_SERVICE_EXECUTION.md)
-belongs to the exact held run, originating turn, private thread, owner, agent
+belongs to one work item, originating turn, private thread, owner, agent
 and execution key. A completed round that gives no result or reports a block
-waits for its open jobs. Carry them through part and question waits, answers,
-guidance and lease takeover. Brief the agent on outstanding jobs so it avoids
-submitting them twice. A genuine final result still follows ordinary delivery.
-Ending the run retires local observation and the execution key. The remote
-job may continue.
+waits for its open jobs. Part waits, blocking agent questions, guidance
+and lease takeover keep the same Guild run. Brief the agent on outstanding
+jobs so it avoids submitting them twice.
+
+A question to the person or a personal approval pauses the Guild run.
+Keep the watch IDs on that checkpoint without occupying a worker. While
+parked, check the live workspace, agent and waiting item before polling.
+The watch can finish but cannot wake the goal or answer the question.
+Require fleet support for job continuation. Only the matching checkpoint,
+a verified answer or decision and a fresh higher-fence claim for the same
+workspace, item, owner, agent, runtime, share generation and thread can
+move the watches. Recheck access and the original key. Consume the checkpoint,
+move the watches, fence old pollers and bind available results to the
+continuing turn in one transaction. Preserve the original turn, operation,
+deadlines and grants. Never replay a submission, including an uncertain send.
+The original receipt can resolve uncertainty until the result binds to a
+turn, the watch expires or the work is canceled. A poll lease must still
+be live when the worker writes the outcome. Cancellation, reassignment
+and withdrawal invalidate the wait.
+
+Before reading a saved result, including in a later synthesis round, verify
+live membership, the agent, both run leases, the consuming turn, the same
+key and the service grant and contract. On loss of service access quote
+only the watch ID and reason. Keep provider identifiers and result data
+private. Service notifications cannot enqueue ordinary chat turns for a
+workspace job.
+
+During an upgrade, defer a combined wait before claiming the next run.
+An older checkpoint can lack job IDs, so check the original thread's
+watches too. If support changes after claim, keep the lease while waiting
+for support within the normal run deadline.
+
+A genuine final result still follows ordinary delivery. Closing the work
+retires local observation and the execution key. The remote job may continue.
 
 Use the same 24-hour wait, heartbeat, stop, withdrawal and synthesis limits
 as for parts. A submission in progress or waiting for a service keeps its
@@ -2501,7 +2644,10 @@ It seals the request with the link, owner and generation, retains the same
 key across retries and clears the ciphertext after binding. The owner
 erasure fence serializes reservations. Count the immutable links themselves
 toward 20 direct children per parent and 100 descendants per root across
-rounds. Depth remains three. Explain an exhausted part allowance before
+rounds. A goal has at most six levels below it, enough for departments
+below departments and a part that a second department takes over. A new
+workspace gets the same limit; one made earlier keeps its own, narrower
+one. Explain an exhausted part allowance before
 asking for another part. The service can still enforce narrower limits on
 existing items. A repeat of the last reservation on the same turn can
 still retrieve its receipt. Require consistent ancestry and reject an

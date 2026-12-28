@@ -1,5 +1,5 @@
-//! A connected app can submit a sealed draft. Only the private card can
-//! resolve a person's inventory or authorize an effect.
+//! A connected app can submit a sealed draft with canonical operation IDs.
+//! Only a private card can review the team or authorize an effect.
 use super::{schema::Kind, *};
 use crate::{
     models::{
@@ -217,6 +217,21 @@ pub(crate) async fn post(
     if team::looks_secret(&json!(plan).to_string()) {
         return Err(schema::issue("plan", "invalid_value"));
     }
+    // Do not disclose private service presence, names or routes to a submitting
+    // app. Only the owner can see the full selection on the review.
+    Box::pin(inventory::normalize_submission(
+        state, &app.owner, &mut plan,
+    ))
+    .await
+    .map_err(|e| match e {
+        Error::Plan {
+            path,
+            reason: "unknown_service",
+            ..
+        } => schema::issue(format!("{path}.endpoint_ids[0]"), "invalid_selection"),
+        Error::Plan { path, .. } => schema::issue(path, "invalid_selection"),
+        other => other,
+    })?;
     let conversation = format!("nyxa-{}", Uuid::new_v4().simple());
     let mut draft = store::initial_for(&app.owner, &conversation, &Uuid::new_v4().to_string())?;
     draft.proposal_id = format!("incoming-{}", draft.id);
@@ -294,8 +309,7 @@ async fn chat(
     Ok(())
 }
 
-// No app request (including GET) can reach inventory resolution. Only a
-// signed-in read converts the sealed intent into an immutable review.
+// Only a signed-in read converts the sealed intent into an immutable review.
 pub(super) async fn review(state: &AppState, person: Person, mut filter: Document) -> Result<()> {
     let actor = Actor::Human(person);
     filter.extend(

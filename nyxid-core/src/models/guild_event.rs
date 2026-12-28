@@ -46,6 +46,9 @@ pub struct Receipt {
     /// Includes coordinator asks which have no item route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_id: Option<String>,
+    /// Hint for a live reader only. Never a work or message route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_item: Option<String>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub received_at: DateTime<Utc>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]

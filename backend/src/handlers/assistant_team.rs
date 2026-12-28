@@ -1552,7 +1552,11 @@ fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .take(16)
+            .take(if field == "services" {
+                team::MAX_GRANT_TARGETS
+            } else {
+                16
+            })
             .map(crate::services::assistant_nyxagent::identifier)
             .collect();
         if !items.is_empty() {
@@ -1767,6 +1771,9 @@ async fn execute_authorized_tool_impl(
             Box::pin(team::normalize_memory_agent(&state.db, chat, &mut normalized)).await?;
             memory_arguments = Some(normalized.clone());
         }
+        let operations = Box::pin(team::operations::prepare(
+            &state.db, &state.node_ws_manager, &chat.user_id, name, &mut normalized,
+        )).await?;
         let args = &normalized;
         if name == "update_settings" {
             engine::require_enabled(&state.db, &chat.user_id).await?;
@@ -1823,7 +1830,11 @@ async fn execute_authorized_tool_impl(
         } else { None };
         let workspace_summary = goal.as_ref().and_then(|p|p.summary.clone());
         let workspace_target = goal.as_ref().and_then(|g|g.label.clone());
-        let describe = || workspace_summary.clone().unwrap_or_else(||action_summary(name, args, model_label.as_deref()));
+        let describe = || workspace_summary.clone().unwrap_or_else(|| {
+            let mut summary = action_summary(name, args, model_label.as_deref());
+            summary.push_str(&operations.summary);
+            summary
+        });
         let mut auto_allowed = None;
         let mut delegation_approved = false;
         let mut approved_memory = false;
@@ -1981,6 +1992,13 @@ async fn execute_authorized_tool_impl(
                     // Reaching here consumed the exact action confirmation.
                     approved_memory = args["acknowledgement_id"].is_string();
                 }
+            } else if matches!(name, "grant_subagent" | "spawn_subagent")
+                && let Some(id) = args["acknowledgement_id"].as_str() {
+                // A retry can drop every restriction. Check the card even then.
+                auto_allowed = None;
+                if !Box::pin(acks::consume_action(&state.db,chat,id,tool_name,args)).await? {
+                    return Ok((json!({"error":"acknowledgement_invalid","message":"Review the current operation selection again."}),true));
+                }
             } else if goal.is_some() && goals::writes(name) && !matches!(&chat.guild, Some(crate::services::guild::Authority::Worker(_)))
                 && let Some(id) = args["acknowledgement_id"].as_str() {
                 // A more permissive mode cannot make an explicit changed or
@@ -2010,7 +2028,7 @@ async fn execute_authorized_tool_impl(
             Box::pin(memory_recovery::run(
                 state, chat, args, part, approved_memory,
                 || async {
-                    match dispatch(state, chat, name, args, delegation_approved).await {
+                    match dispatch(state, chat, name, args, delegation_approved, &operations).await {
                         Ok(outcome) => outcome,
                         Err(error) => {
                             let tool = crate::services::assistant_account_tools::memory_error_result_for(
@@ -2035,7 +2053,7 @@ async fn execute_authorized_tool_impl(
             model_policy::with_request_cohort(
                 chat.user_id.clone(),
                 features.iter().any(|key| key == model_policy::FLAG),
-                dispatch(state, chat, name, args, delegation_approved),
+                dispatch(state, chat, name, args, delegation_approved, &operations),
             ).await?
         };
         if let Some(preview) = &channel_preview { outcome.0["channel_preview"] = json!(preview); }
@@ -2125,6 +2143,7 @@ fn dispatch<'a>(
     name: &'a str,
     args: &'a Value,
     delegation_approved: bool,
+    operations: &'a team::operations::Prepared,
 ) -> futures::future::BoxFuture<'a, AppResult<(Value, bool)>> {
     match name {
         "workspace_answer" => Box::pin(async move {
@@ -2201,6 +2220,7 @@ fn dispatch<'a>(
             name,
             args,
             delegation_approved,
+            operations,
         )),
         "request_agent_operations" | "get_agent_operations" | "set_agent_operations" => {
             Box::pin(dispatch_operation_scopes(state, chat, name, args))
@@ -2305,12 +2325,23 @@ async fn specialist_offering(
     }
 }
 
+fn team_services(args: &Value) -> Vec<String> {
+    args["services"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().or_else(|| s["id"].as_str()))
+        .map(str::to_owned)
+        .collect()
+}
+
 async fn dispatch_specialists(
     state: &AppState,
     chat: &ChatAuthority,
     name: &str,
     args: &Value,
     delegation_approved: bool,
+    operations: &team::operations::Prepared,
 ) -> AppResult<(Value, bool)> {
     let db = &state.db;
     let owner = chat.user_id.as_str();
@@ -2400,7 +2431,7 @@ async fn dispatch_specialists(
             let resource_owner = args["org"].as_str().unwrap_or(owner);
             let model = args["model"].as_str();
             let offering = Box::pin(specialist_offering(state, chat, args)).await?;
-            let mut services = string_list(args, "services");
+            let mut services = team_services(args);
             if let (Some(model), Some(offering)) = (model, &offering) {
                 services.retain(|s| s.trim() != model && s.trim() != offering);
                 if services.len() >= team::MAX_GRANT_TARGETS
@@ -2440,6 +2471,7 @@ async fn dispatch_specialists(
                 resource_owner,
                 request,
                 model,
+                operations,
             ))
             .await?
             {
@@ -2556,7 +2588,7 @@ async fn dispatch_specialists(
         }
         "grant_subagent" | "revoke_subagent" => {
             let agent = team::live_specialist(db, owner, text_arg(args, "subagent")).await?;
-            let requested = string_list(args, "services");
+            let requested = team_services(args);
             let (targets, refused) = Box::pin(team::resolve_each_target(
                 db,
                 state.node_ws_manager.as_ref(),
@@ -2565,6 +2597,7 @@ async fn dispatch_specialists(
                 &requested,
             ))
             .await?;
+            operations.verify(&targets)?;
             let unchanged = if name == "grant_subagent" {
                 "not_granted"
             } else {
@@ -2611,6 +2644,7 @@ async fn dispatch_specialists(
                 Some(&chat.api_key_id),
                 &agent.id,
                 change,
+                Some(operations.clone()),
             ))
             .await?;
             let summary = team::summaries(db, owner, false, false, 0)
@@ -2637,6 +2671,38 @@ async fn dispatch_operation_scopes(
 ) -> AppResult<(Value, bool)> {
     let db = &state.db;
     let owner = chat.user_id.as_str();
+    let mut normalized;
+    let args = if matches!(name, "set_agent_operations" | "request_agent_operations")
+        && args.get("acknowledgement_id").is_none()
+        && args["selection"]["endpoint_ids"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty())
+    {
+        let selector = if name == "request_agent_operations" {
+            &chat.agent_id
+        } else {
+            text_arg(args, "subagent")
+        };
+        let agent = team::live_specialist(db, owner, selector).await?;
+        normalized = args.clone();
+        if name == "set_agent_operations" {
+            normalized["subagent"] = json!(agent.id);
+        }
+        Box::pin(
+            crate::services::agent_operation_scope_service::normalize_edit(
+                db,
+                &state.node_ws_manager,
+                owner,
+                &agent,
+                text_arg(args, "service_id"),
+                &mut normalized["selection"],
+            ),
+        )
+        .await?;
+        &normalized
+    } else {
+        args
+    };
     Ok(match name {
         "request_agent_operations" => {
             let agent = team::live_specialist(db, owner, &chat.agent_id).await?;
@@ -2645,7 +2711,7 @@ async fn dispatch_operation_scopes(
                     "A specialist may request only its own operation scope".into(),
                 ));
             }
-            let selection = crate::services::agent_operation_scope_service::parse_selection_value(
+            crate::services::agent_operation_scope_service::parse_selection_value(
                 args["selection"].clone(),
             )?;
             let service = text_arg(args, "service_id");
@@ -2660,17 +2726,6 @@ async fn dispatch_operation_scopes(
                     "Request a service grant before an operation scope".into(),
                 ));
             }
-            let summary = Box::pin(
-                crate::services::agent_operation_scope_service::selection_summary(
-                    db,
-                    &state.node_ws_manager,
-                    owner,
-                    &agent.id,
-                    service,
-                    &selection,
-                ),
-            )
-            .await?;
             let (card, created) = Box::pin(acks::request_tracked(
                 db,
                 chat,
@@ -2679,7 +2734,7 @@ async fn dispatch_operation_scopes(
                     service: Some((service, service, service)),
                     tool: None,
                     arguments: Some(&args["selection"]),
-                    summary: &summary,
+                    summary: "Request operation scope", // Filled from the compiled contract.
                     platform: agent
                         .grants
                         .platform_service_ids
@@ -2772,151 +2827,96 @@ async fn dispatch_operation_scopes(
                 } else {
                     acks::Gate::Proceed
                 };
-            if webhook_gate.ask().is_some() {
-                let digest = Box::pin(
-                    crate::services::agent_operation_scope_service::preview_digest(
-                        db, owner, &agent.id, service, edit,
-                    ),
+            use crate::services::agent_operation_scope_service as scopes;
+            let saved = |agent: &crate::models::assistant_agent::AssistantAgent| {
+                (
+                    json!({"agent_id":agent.id,"service_id":service,"revision":agent.operation_scope_revisions.get(service)}),
+                    false,
                 )
+            };
+            // A confirmed write already carries its reviewed digest. An ordinary
+            // narrowing needs no card. Everything else uses the same preview.
+            let gate = if webhook_gate == acks::Gate::Proceed {
+                match Box::pin(scopes::set(db, owner, &agent.id, service, edit, confirmed)).await {
+                    Ok(updated) => return Ok(saved(&updated)),
+                    Err(AppError::OperationScope {
+                        reason: crate::errors::operation_scope::ScopeReason::Widening,
+                        ..
+                    }) if !confirmed => {
+                        acks::confirmation_needed(
+                            db,
+                            chat,
+                            acks::ActionFacts::of(acks::OwnerActionClass::Sensitive),
+                            false,
+                        )
+                        .await?
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                webhook_gate
+            };
+            let (digest, description) = Box::pin(scopes::selection_review(
+                db, owner, &agent.id, service, edit,
+            ))
+            .await?;
+            let summary = format!("{description} Contract {}.", &digest[..12]);
+            let mut card_args = args.clone();
+            card_args["subagent"] = json!(agent.id);
+            card_args["selection"]["contract_digest"] = json!(digest);
+            if let Some(auto) = gate.auto_allowed() {
+                let mut reviewed = selection;
+                reviewed.contract_digest = Some(digest);
+                let updated = Box::pin(scopes::set(
+                    db,
+                    owner,
+                    &agent.id,
+                    service,
+                    scopes::SpecialistSelection {
+                        input: &reviewed,
+                        read_only,
+                    },
+                    true,
+                ))
                 .await?;
-                let summary = Box::pin(
-                    crate::services::agent_operation_scope_service::selection_summary(
-                        db,
-                        &state.node_ws_manager,
-                        owner,
-                        &agent.id,
-                        service,
-                        edit,
-                    ),
-                )
-                .await?;
-                let mut card_args = args.clone();
-                card_args["selection"]["contract_digest"] = json!(digest);
-                let (mut refusal, error) = operation_owner_card(
+                acks::record_auto_allowed(
                     db,
                     chat,
                     "nyxid__set_agent_operations",
                     &card_args,
-                    &format!(
-                        "Confirm for {}: {summary} Contract {}.",
-                        agent.name,
-                        &digest[..12]
-                    ),
+                    &auto,
+                    &summary,
                 )
-                .await?;
-                with_retry_arguments(&mut refusal, card_args);
-                return Ok((refusal, error));
-            }
-            match Box::pin(crate::services::agent_operation_scope_service::set(
-                db,
-                owner,
-                &agent.id,
-                service,
-                edit,
-                confirmed || webhook_gate.auto_allowed().is_some(),
-            ))
-            .await
-            {
-                Ok(updated) => {
-                    if let Some(auto) = webhook_gate.auto_allowed() {
-                        let summary = Box::pin(
-                            crate::services::agent_operation_scope_service::selection_summary(
-                                db,
-                                &state.node_ws_manager,
-                                owner,
-                                &agent.id,
-                                service,
-                                edit,
-                            ),
-                        )
-                        .await?;
-                        acks::record_auto_allowed(
-                            db,
-                            chat,
-                            "nyxid__set_agent_operations",
-                            args,
-                            &auto,
-                            &summary,
-                        )
-                        .await;
-                    }
-                    (
-                        json!({"agent_id":updated.id,"service_id":service,"revision":updated.operation_scope_revisions.get(service)}),
-                        false,
-                    )
-                }
-                Err(AppError::OperationScope {
-                    reason: crate::errors::operation_scope::ScopeReason::Widening,
-                    ..
-                }) if !confirmed && webhook_gate.auto_allowed().is_none() => {
-                    let digest = Box::pin(
-                        crate::services::agent_operation_scope_service::preview_digest(
-                            db, owner, &agent.id, service, edit,
-                        ),
-                    )
-                    .await?;
-                    let summary = Box::pin(
-                        crate::services::agent_operation_scope_service::selection_summary(
-                            db,
-                            &state.node_ws_manager,
-                            owner,
-                            &agent.id,
-                            service,
-                            edit,
-                        ),
-                    )
-                    .await?;
-                    let summary = format!("{summary} Contract {}.", &digest[..12]);
-                    let mut card_args = args.clone();
-                    card_args["selection"]["contract_digest"] = json!(digest);
-                    if let Some(map) = card_args.as_object_mut() {
-                        map.remove("acknowledgement_id");
-                    }
-                    let gate = acks::confirmation_needed(
+                .await;
+                saved(&updated)
+            } else {
+                let mut refusal = if webhook_gate.ask().is_some() {
+                    operation_owner_card(
                         db,
                         chat,
-                        acks::ActionFacts::of(acks::OwnerActionClass::Sensitive),
-                        false,
+                        "nyxid__set_agent_operations",
+                        &card_args,
+                        &summary,
                     )
-                    .await?;
-                    if let Some(auto) = gate.auto_allowed() {
-                        let updated =
-                            Box::pin(crate::services::agent_operation_scope_service::set(
-                                db, owner, &agent.id, service, edit, true,
-                            ))
-                            .await?;
-                        acks::record_auto_allowed(
-                            db,
-                            chat,
-                            "nyxid__set_agent_operations",
-                            &card_args,
-                            &auto,
-                            &summary,
-                        )
-                        .await;
-                        (
-                            json!({"agent_id": updated.id, "service_id": service, "revision": updated.operation_scope_revisions.get(service)}),
-                            false,
-                        )
-                    } else {
-                        let need = gate.ask().ok_or_else(|| {
-                            AppError::Forbidden("Owner confirmation required".into())
-                        })?;
-                        let mut refusal = acks::confirm_action(
-                            db,
-                            chat,
-                            "nyxid__set_agent_operations",
-                            &card_args,
-                            &need,
-                            &summary,
-                        )
-                        .await?
+                    .await?
+                    .0
+                } else {
+                    let need = gate
+                        .ask()
                         .ok_or_else(|| AppError::Forbidden("Owner confirmation required".into()))?;
-                        with_retry_arguments(&mut refusal, card_args);
-                        (refusal, true)
-                    }
-                }
-                Err(error) => return Err(error),
+                    acks::confirm_action(
+                        db,
+                        chat,
+                        "nyxid__set_agent_operations",
+                        &card_args,
+                        &need,
+                        &summary,
+                    )
+                    .await?
+                    .ok_or_else(|| AppError::Forbidden("Owner confirmation required".into()))?
+                };
+                with_retry_arguments(&mut refusal, card_args);
+                (refusal, true)
             }
         }
         _ => return Err(AppError::NotFound("NyxBot tool not found".into())),
@@ -3052,6 +3052,7 @@ async fn dispatch_agent_settings(
                 Some(&chat.api_key_id),
                 &agent.id,
                 change,
+                None,
             ))
             .await?;
             let summary = team::summaries(db, owner, false, false, 0)
@@ -3159,11 +3160,12 @@ async fn dispatch_permission_decisions(
             };
             // Refusals that do not depend on the owner's decision come first,
             // so a card is never raised for a decision that cannot apply.
+            let mut summary = action_summary("decide_permission", args, None);
             if !confirmed
-                && acks::find_operation_request(db, owner, request_id, None)
-                    .await?
-                    .is_some()
+                && let Some(request) =
+                    acks::find_operation_request(db, owner, request_id, None).await?
             {
+                summary.push_str(&format!(" — {}", request.summary));
                 Box::pin(
                     crate::services::agent_operation_scope_service::require_configuration_enabled(
                         db, owner,
@@ -3189,7 +3191,7 @@ async fn dispatch_permission_decisions(
                     "nyxid__decide_permission",
                     args,
                     &need,
-                    &action_summary("decide_permission", args, None),
+                    &summary,
                 )
                 .await?
             {
@@ -3232,14 +3234,14 @@ async fn dispatch_permission_decisions(
                 Err(error) => return Err(error),
             };
             acks::audit_decision(db, &team_audit_actor(chat), &row).await;
-            if let Some(auto) = gate.auto_allowed() {
+            if !confirmed && let Some(auto) = gate.auto_allowed() {
                 acks::record_auto_allowed(
                     db,
                     chat,
                     "nyxid__decide_permission",
                     args,
                     &auto,
-                    &action_summary("decide_permission", args, None),
+                    &summary,
                 )
                 .await;
             }

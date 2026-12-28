@@ -48,7 +48,7 @@ model/route changes are expected.
 | Frontend: `AddKeyDialog` shows the BYO Custom-App form whenever `credential_mode` is `"user"` **or `"both"`** — both the forward branch and the OAuth/device-code `onBack` handlers route through `oauth_credentials`. | `add-key-dialog.tsx:2285-2286,2678` |
 | `[v2]` `/keys` recognizes `tab`, `slug`, `action`, `service` — there is **no `connect` param** (TanStack `validateSearch` strips unknown params); `slug` alone opens the dialog. | `router.tsx:618`, `keys.tsx:816` |
 | Existing `GOOGLE_CLIENT_ID` / `GITHUB_CLIENT_ID` envs serve social login only (callback `/social/{provider}/callback`) | `config.rs:762-764`, `social_token_exchange_service.rs:206,288` |
-| `[v2]` The generic OAuth callback is intentionally usable without a browser session: possession of a valid, unexpired, one-time `state` is the trust anchor. "Human-only" applies to *initiation* (the `/keys`/`/providers` mounts), not the callback itself. | `handlers/user_tokens.rs:465+` |
+| The generic callback requires per-attempt launch proof for direct exchange. A namespaced web deployment also requires the initiating account. Otherwise the owner confirms the request. | [Connector API](API.md#get-apiv1providerscallback) |
 
 ## 3. Product decisions
 
@@ -258,9 +258,9 @@ uses a fresh `clientRequestId`.
   unchanged here (D7).
 - CSRF `state` (10-min, one-time) + encrypted PKCE verifier: existing. Google uses
   PKCE; GitHub OAuth apps ignore PKCE (`supports_pkce: false` stays).
-- `[v2]` Trust boundary stated precisely: initiation is authenticated (human-only
-  mounts); the generic callback is authenticated by possession of the one-time state,
-  by design — it is not itself session-bound.
+- The [callback contract](API.md#get-apiv1providerscallback) defines one-time state,
+  launch proof, account checks and recovery through encrypted staging. State alone
+  never authorizes a code exchange.
 - `[v2]` Platform-client scope allowlist (B4) is the control that prevents arbitrary
   scope escalation on the shared app; BYO keeps free-form scopes on the user's own app.
 - `[v2]` Callback audit metadata no longer stores raw provider `error_description` (B6).

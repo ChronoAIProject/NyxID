@@ -1,13 +1,18 @@
 use super::*;
 use crate::models::async_service_operation::AsyncServiceOperation;
 
+enum Workspace<'a> {
+    Poll(&'a AsyncServiceOperation),
+    Checkpoint(&'a AsyncServiceOperation),
+}
+
 /// A digest only: no key material, downstream arguments or internal authority
 /// metadata is exposed to the model or forwarded to a provider.
 fn connection_projection<'a>(
     db: &'a Database,
     id: &'a str,
     api_key_id: &'a str,
-    job: Option<&'a AsyncServiceOperation>,
+    job: Option<Workspace<'a>>,
 ) -> futures::future::BoxFuture<'a, AppResult<Value>> {
     Box::pin(async move {
         let service =
@@ -23,7 +28,7 @@ fn projection_for_service<'a>(
     db: &'a Database,
     service: UserService,
     api_key_id: &'a str,
-    job: Option<&'a AsyncServiceOperation>,
+    job: Option<Workspace<'a>>,
 ) -> futures::future::BoxFuture<'a, AppResult<Value>> {
     Box::pin(async move {
         let id = service.id.as_str();
@@ -118,9 +123,11 @@ fn projection_for_service<'a>(
             return Err(AppError::Forbidden("Assistant credential expired".into()));
         }
         let (access, mode) = if let Some(watch) = job {
-            let (_, agent) =
-                crate::services::guild::worker::service_jobs::polling_thread(db, watch, &key)
-                    .await?;
+            use crate::services::guild::worker::service_jobs;
+            let agent = match watch {
+                Workspace::Poll(w) => service_jobs::polling_thread(db, w, &key).await?.1,
+                Workspace::Checkpoint(w) => service_jobs::watch_agent(db, w, &key).await?,
+            };
             let mode = match agent.access_mode_override {
                 Some(mode) => mode,
                 None => {
@@ -200,10 +207,29 @@ fn projection_for_service<'a>(
 
 // Rebuild the same digest without borrowing a later model turn's authority.
 pub(crate) async fn watch_binding(db: &Database, w: &AsyncServiceOperation) -> AppResult<String> {
-    let job = w.workspace_run_id.as_ref().map(|_| w);
+    let job = w.workspace_run_id.as_ref().map(|_| Workspace::Poll(w));
     Ok(digest(
         connection_projection(db, &w.service_id, &w.api_key_id, job).await?,
     ))
+}
+
+// A stored result needs a fresh authority comparison even when there is
+// no live polling lease. This check grants no permission to send.
+pub(crate) async fn checkpoint_binding_matches(
+    db: &Database,
+    w: &AsyncServiceOperation,
+) -> AppResult<bool> {
+    let Some(binding) = &w.execution_binding else {
+        return Ok(false);
+    };
+    let projection = connection_projection(
+        db,
+        &w.service_id,
+        &w.api_key_id,
+        Some(Workspace::Checkpoint(w)),
+    )
+    .await?;
+    Ok(&digest(projection) == binding)
 }
 
 /// Preserve the persisted action/consent digest for rolling compatibility.

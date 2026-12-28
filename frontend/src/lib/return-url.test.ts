@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { isSessionResumeLogin, resolveTrustedAuthReturnTo } from "./return-url";
+import { isConnectorContinuationPath, isSessionResumeLogin, resolveTrustedAuthReturnTo } from "./return-url";
 
 describe("resolveTrustedAuthReturnTo", () => {
   beforeEach(() => {
@@ -65,6 +65,18 @@ describe("isSessionResumeLogin", () => {
     ["", {}],
   ] as const)("keeps the normal login flow for %s with %j", (path, options) => {
     expect(isSessionResumeLogin(resumeLogin(path, options))).toBe(false);
+  });
+
+  it("resumes only local connector continuations and keeps other paths protected", () => {
+    const path = "/connector-continuation/8e1fcf2a-e679-4da2-9f54-2d90cd5f0085";
+    expect(isConnectorContinuationPath(path)).toBe(true);
+    expect(isConnectorContinuationPath("/connector-continuation/unavailable")).toBe(true);
+    expect(isSessionResumeLogin(resumeLogin(path))).toBe(false);
+    expect(isSessionResumeLogin(resumeLogin(path + "?recover=1"))).toBe(true);
+    expect(isSessionResumeLogin(resumeLogin("https://other.example" + path + "?recover=1"))).toBe(false);
+    for (const other of [path + "/admin", "/connector-continuation/", "/connector-continuation/x", "/providers/callback"]) {
+      expect(isConnectorContinuationPath(other)).toBe(false);
+    }
   });
 
   it("limits session resume handling to the login route", () => {
