@@ -4392,7 +4392,9 @@ async fn begin_owner_turn_with_handoff(
     }
     row.stopped_window = None;
     let credential_id = credential.api_key_id.as_str();
-    if (returning.is_some() || (!workspace_rotation && worker.is_some_and(|c| c.marker.round > 0)))
+    if (returning.is_some()
+        || (!workspace_rotation
+            && worker.is_some_and(|c| c.marker.round > 0 || c.marker.service_results.is_some())))
         && row.credential_api_key_id != credential_id
     {
         return Err(AppError::AssistantTurnRequired);

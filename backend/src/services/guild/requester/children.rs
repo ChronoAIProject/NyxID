@@ -127,6 +127,9 @@ pub(in crate::services::guild) async fn resume(
     correction: Option<worker::Correction>,
 ) -> AppResult<bool> {
     ready(db).await?;
+    if !run.service_jobs.is_empty() {
+        Box::pin(worker::service_jobs::recheck(state, db, run)).await?;
+    }
     let Some((children, jobs)) = batch(db, run, correction.is_some()).await? else {
         return Ok(false);
     };

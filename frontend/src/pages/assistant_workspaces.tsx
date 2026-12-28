@@ -614,7 +614,8 @@ function approver(item: Item, picker: Picker) {
   if (wait?.type !== "authorization" || wait.reason !== "Waiting for you") return undefined;
   // Work for a department names no agent. The server tells only the owner of the agent that waits.
   if (item.approval_agent && picker.member) return { type: "member", id: picker.member };
-  const agent = picker.agents.rows.find((a) => a.id === item.assignee?.id);
+  const worker = item.approval_agent ?? item.service_wait?.agent ?? item.assignee?.id;
+  const agent = picker.agents.rows.find((a) => a.id === worker);
   return agent && agent.runtime_id === picker.runtime && agent.owner.type === "member" && agent.owner.id ? agent.owner : null;
 }
 

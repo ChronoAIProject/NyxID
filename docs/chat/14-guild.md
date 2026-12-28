@@ -673,7 +673,10 @@ Guild omits the assignment. Only the personal agent's owner gets
 `service_wait`, on a visible item or an assignment visible in the team
 response. The Work map and item use the same annotation. Show the item,
 service name and time the job started, and say that the agent is working
-and waiting for its own job. Other viewers get only the working indicator.
+and waiting for its own job. Keep that indicator alongside a question or
+approval wait while the service job is open. Remove it when the result
+arrives, even if the person has yet to answer. Other viewers get only the
+working indicator for private jobs.
 Never expose a watch ID, private result, callback or inferred job URL.
 
 The `work_tree` view takes an item in the workspace and calls `getWorkTree`
@@ -2307,13 +2310,42 @@ cannot act between turns and is retired on termination.
 ### Connected service jobs
 
 A personal specialist's [connected-service watch](../NYXBOT_SERVICE_EXECUTION.md)
-belongs to the exact held run, originating turn, private thread, owner, agent
+belongs to one work item, originating turn, private thread, owner, agent
 and execution key. A completed round that gives no result or reports a block
-waits for its open jobs. Carry them through part and question waits, answers,
-guidance and lease takeover. Brief the agent on outstanding jobs so it avoids
-submitting them twice. A genuine final result still follows ordinary delivery.
-Ending the run retires local observation and the execution key. The remote
-job may continue.
+waits for its open jobs. Part waits, blocking agent questions, guidance
+and lease takeover keep the same Guild run. Brief the agent on outstanding
+jobs so it avoids submitting them twice.
+
+A question to the person or a personal approval pauses the Guild run.
+Keep the watch IDs on that checkpoint without occupying a worker. While
+parked, check the live workspace, agent and waiting item before polling.
+The watch can finish but cannot wake the goal or answer the question.
+Require fleet support for job continuation. Only the matching checkpoint,
+a verified answer or decision and a fresh higher-fence claim for the same
+workspace, item, owner, agent, runtime, share generation and thread can
+move the watches. Recheck access and the original key. Consume the checkpoint,
+move the watches, fence old pollers and bind available results to the
+continuing turn in one transaction. Preserve the original turn, operation,
+deadlines and grants. Never replay a submission, including an uncertain send.
+The original receipt can resolve uncertainty until the result binds to a
+turn, the watch expires or the work is canceled. A poll lease must still
+be live when the worker writes the outcome. Cancellation, reassignment
+and withdrawal invalidate the wait.
+
+Before reading a saved result, including in a later synthesis round, verify
+live membership, the agent, both run leases, the consuming turn, the same
+key and the service grant and contract. On loss of service access quote
+only the watch ID and reason. Keep provider identifiers and result data
+private. Service notifications cannot enqueue ordinary chat turns for a
+workspace job.
+
+During an upgrade, defer a combined wait before claiming the next run.
+An older checkpoint can lack job IDs, so check the original thread's
+watches too. If support changes after claim, keep the lease while waiting
+for support within the normal run deadline.
+
+A genuine final result still follows ordinary delivery. Closing the work
+retires local observation and the execution key. The remote job may continue.
 
 Use the same 24-hour wait, heartbeat, stop, withdrawal and synthesis limits
 as for parts. A submission in progress or waiting for a service keeps its

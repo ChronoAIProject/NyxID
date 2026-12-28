@@ -179,7 +179,7 @@ pub struct Run {
     /// Expired decisions need a fresh prompt even if the mode now allows the action.
     #[serde(default)]
     pub reconfirm_calls: Vec<String>,
-    /// Previous claims whose child links were rebound at authorization.
+    /// Previous claims whose child links or service jobs moved at a checkpoint.
     /// These turns were metered on their own leases.
     #[serde(default)]
     pub child_turns: Vec<String>,

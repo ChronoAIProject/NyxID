@@ -2132,7 +2132,7 @@ Delivery captures the initiating turn's channel/reply-channel binding, group
 request, specialist report target, voice request, and automation run. A later
 web message or a different chat cannot redirect that result. Nested async work
 inherits the event turn's saved destination. [Personal workspace jobs](14-guild.md#connected-service-jobs)
-return through the held run. Other results enter `pending_events` once,
+return through the work item’s held run or its verified continuation. Other results enter `pending_events` once,
 transactionally with the watch transition, then take their own event turn through
 the existing owner pool and loop guards. Busy threads and full event queues defer
 without dropping other events. Async results are not drained into unrelated user

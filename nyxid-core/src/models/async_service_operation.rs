@@ -157,7 +157,7 @@ pub struct AsyncServiceOperation {
     pub conversation_id: String,
     pub agent_id: String,
     pub turn_id: String,
-    /// Local receipt of the personal workspace worker that submitted the job.
+    /// Current personal workspace receipt. The submitting turn stays fixed across pauses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

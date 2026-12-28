@@ -1218,7 +1218,9 @@ the higher revision wins. A part whose parent is outside the loaded pages
 still shows as a part. Its goal filter names a visible part until the goal
 itself loads. A job running in NyxID counts as in progress even while the
 workspace waits for its result, so the count and pages of **In progress**
-include waiting items. Only its owner sees the service details.
+include waiting items. Only its owner sees the service details. For approval,
+use `approval_agent` first, then the job's agent and then the assignee.
+**Needs you** takes precedence over **In progress**.
 
 The stream refreshes the Board after the first 200 ms. During continuous
 changes, start at most one refresh every three seconds and include the

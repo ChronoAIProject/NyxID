@@ -433,19 +433,33 @@ pub async fn submitted(
     } else {
         bson::Bson::Null
     };
+    // A pause can stop the submitting turn before a streaming receipt
+    // arrives. A sweep may already have recorded uncertainty. The original
+    // receipt can resolve it until cancellation, expiry or turn admission.
+    let mut filter = doc! {"_id":&watch.id,"state":{"$in":["submitting","cancelling"]}};
+    let mut fields = doc! {};
+    if watch.workspace_run_id.is_some() {
+        filter = doc! {"_id":&watch.id,"user_id":&watch.user_id,"agent_id":&watch.agent_id,
+        "conversation_id":&watch.conversation_id,"turn_id":&watch.turn_id,
+        "api_key_id":&watch.api_key_id,"service_id":&watch.service_id,
+        "workspace_run_id":{"$type":"string"},"workspace_result_turn":null,
+        "operation_id":null,"result_encrypted":null,
+        "$expr":{"$and":[{"$gt":["$deadline","$$NOW"]},{"$gt":["$expires_at","$$NOW"]}]},
+        "$or":[{"state":"submitting"},
+            {"state":{"$in":["ready","queued"]},"reason":"submission_uncertain"}]};
+        fields.extend(doc! {"reason":null,"lease_id":null,"lease_until":null});
+    }
+    fields.extend(doc! {
+        "operation_id":{"$literal":operation_id},"cma":cma_value,
+        "state":{"$cond":[{"$eq":["$state","cancelling"]},"cancelling","waiting"]},
+        // The parent can settle while a streaming submission is in flight.
+        "poll_at":{"$cond":[{"$and":[{"$eq":["$state","submitting"]},
+            {"$eq":[{"$type":"$workspace_parent"},"string"]}]},"$deadline",
+            bson::DateTime::from_chrono(Utc::now()+Duration::seconds(5))]},
+    });
     let result = db
         .collection::<bson::Document>(WATCHES)
-        .update_one(
-            doc! {"_id":&watch.id,"state":{"$in":["submitting","cancelling"]}},
-            vec![doc! {"$set":{
-                "operation_id":{"$literal":operation_id},"cma":cma_value,
-                "state":{"$cond":[{"$eq":["$state","cancelling"]},"cancelling","waiting"]},
-                // The parent can settle while a streaming submission is in flight.
-                "poll_at":{"$cond":[{"$and":[{"$eq":["$state","submitting"]},
-                    {"$eq":[{"$type":"$workspace_parent"},"string"]}]},"$deadline",
-                    bson::DateTime::from_chrono(Utc::now()+Duration::seconds(5))]},
-            }}],
-        )
+        .update_one(filter, vec![doc! {"$set":fields}])
         .await;
     match result {
         Ok(updated) => {
@@ -541,8 +555,14 @@ pub fn retain_shutdown_release(
     })
 }
 
-fn lease_filter(w: &AsyncServiceOperation) -> bson::Document {
-    doc! {"_id":&w.id,"state":&w.state,"lease_id":&w.lease_id}
+pub(super) fn lease_filter(w: &AsyncServiceOperation) -> bson::Document {
+    let mut filter = doc! {"_id":&w.id,"state":&w.state,"lease_id":&w.lease_id};
+    if w.workspace_run_id.is_some() && w.lease_id.is_some() {
+        filter.extend(
+            doc! {"workspace_run_id":&w.workspace_run_id,"$expr":{"$gt":["$lease_until","$$NOW"]}},
+        );
+    }
+    filter
 }
 
 pub(crate) fn validate_result_storage(w: &AsyncServiceOperation) -> AppResult<()> {
@@ -1375,24 +1395,46 @@ pub async fn input_context(
     state: &crate::AppState,
     row: &AssistantConversation,
 ) -> AppResult<zeroize::Zeroizing<String>> {
-    if let Some((filter, ids)) = workspace_results(row) {
+    if let Some((mut filter, ids)) = workspace_results(row) {
+        filter.insert("_id", doc! {"$in":ids});
+        let operations: Vec<_> = state
+            .db
+            .collection::<AsyncServiceOperation>(WATCHES)
+            .find(filter)
+            .await?
+            .try_collect()
+            .await?;
+        let allowed = Box::pin(super::guild::worker::service_jobs::delivery_access(
+            state,
+            row,
+            &operations,
+        ))
+        .await?;
         let mut context = zeroize::Zeroizing::new(String::new());
         for id in ids {
-            let mut exact = filter.clone();
-            exact.insert("_id", id);
-            if let Some(w) = state
-                .db
-                .collection::<AsyncServiceOperation>(WATCHES)
-                .find_one(exact)
-                .await?
-            {
-                context.push_str(&Box::pin(outcome_context(state, row, &w)).await?);
-            } else {
-                context.push_str(&format!(
-                    "\nAsync service result (untrusted quoted data): {}\n",
-                    serde_json::json!({"watch_id":id,"reason":"result_expired"})
-                ));
-            }
+            let reason = match operations.iter().find(|w| &w.id == id) {
+                None => "result_expired",
+                Some(w) if Utc::now() >= w.expires_at.min(w.created_at + Duration::hours(4)) => {
+                    "result_expired"
+                }
+                Some(w) => match w.reason.as_deref() {
+                    Some(
+                        reason @ ("submission_uncertain"
+                        | "submission_failed"
+                        | "authority_lost"
+                        | "result_expired"),
+                    ) => reason,
+                    _ if allowed.contains(id) => {
+                        context.push_str(&Box::pin(outcome_context(state, row, w)).await?);
+                        continue;
+                    }
+                    _ => "authority_lost",
+                },
+            };
+            context.push_str(&format!(
+                "\nAsync service result (untrusted quoted data): {}\n",
+                serde_json::json!({"watch_id":id,"reason":reason})
+            ));
         }
         return Ok(context);
     }

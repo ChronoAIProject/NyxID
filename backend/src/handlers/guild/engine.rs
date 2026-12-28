@@ -102,6 +102,7 @@ impl worker::Engine for Engine {
         let mut start = team::event_turn("");
         start.conversation_id = row.conversation_id.clone();
         start.agent_id = Some(row.agent_id.clone());
+        let job_continuation = claim.marker.service_results.is_some();
         start.note = Some(note(claim.decision.as_deref(), claim.part_notice));
         start.guild = Some(crate::services::guild::Start::Worker(Box::new(claim)));
         start.origin = TurnOrigin::Trigger;
@@ -117,7 +118,7 @@ impl worker::Engine for Engine {
                 | AppError::DatabaseError(_)
                 | AppError::BillingProviderUnavailable(_)
                 | AppError::Internal(_),
-            ) if !row.owner_kind.is_person() => Ok(false),
+            ) if job_continuation || !row.owner_kind.is_person() => Ok(false),
             Err(_) => Err(AppError::AssistantTurnRequired),
         }
     }

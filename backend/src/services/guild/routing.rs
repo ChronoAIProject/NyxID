@@ -164,7 +164,8 @@ impl Effect {
             let id = &row.identity;
             let scope = doc! {"runtime_id":&id.runtime_id,"workspace_id":&id.workspace_id};
             let mut active = scope.clone();
-            active.insert("active", true);
+            active.insert("$or", vec![doc!{"active":true},
+                doc!{"phase":"waiting","reason":super::worker::authorization::WAIT,"service_jobs.0":{"$exists":true}}]);
             db.collection::<bson::Document>(guild_run::COLLECTION_NAME)
                 .update_many(active, doc! {"$set":{"stop_check":&id.event_id}})
                 .session(&mut *tx)

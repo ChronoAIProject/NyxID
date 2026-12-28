@@ -1,16 +1,26 @@
-//! A connected-service job belongs to the submitting run, even when a
-//! question or correction starts another round on the same thread.
+//! A service job stays on its original key, thread and turn. Only an
+//! authenticated continuation can change its local run receipt.
+mod continuation;
 use super::*;
 use crate::models::async_service_operation::{AsyncServiceOperation, COLLECTION_NAME as WATCHES};
 use crate::services::async_service_operation as operations;
+pub(in crate::services::guild) use continuation::recheck;
+pub(super) use continuation::{briefing, checkpoint, require_support, take_over};
+pub(crate) use continuation::{delivery_access, with_poll_access};
 use futures::TryStreamExt;
 use mongodb::ClientSession;
 use serde_json::json;
 
 fn source(row: &Run) -> Document {
     doc! {"user_id":&row.user_id,"agent_id":&row.agent_id,"conversation_id":&row.conversation_id,
-    "turn_id":{"$in":row.turn_id.iter().chain(&row.previous_turns).collect::<Vec<_>>()},
+    "turn_id":{"$in":row.turn_id.iter().chain(&row.previous_turns).chain(&row.child_turns).collect::<Vec<_>>()},
     "workspace_run_id":&row.id,"workspace_owner":null,"workspace_parent":null}
+}
+
+fn pending(row: &Run) -> Document {
+    let mut filter = source(row);
+    filter.extend(doc! {"state":{"$in":["submitting","waiting","ready","queued"]},"workspace_result_turn":null});
+    filter
 }
 
 /// The turn transaction fences concurrent reservations on the conversation.
@@ -34,9 +44,8 @@ pub(super) async fn settle(
     {
         return Ok(());
     }
-    let mut filter = source(row);
-    filter.extend(doc! {"api_key_id":&thread.credential_api_key_id,
-    "state":{"$in":["submitting","waiting","ready","queued"]},"workspace_result_turn":null});
+    let mut filter = pending(row);
+    filter.insert("api_key_id", &thread.credential_api_key_id);
     let mut cursor = db
         .collection::<Document>(WATCHES)
         .find(filter)
@@ -77,11 +86,22 @@ pub(super) async fn settle(
 /// workspace invalidation as other local waits, including across replicas.
 pub(crate) async fn notify(db: &Database, watch: &AsyncServiceOperation) -> AppResult<()> {
     if let Some(run) = &watch.workspace_run_id {
-        jobs(db).update_one(doc!{"_id":run,"phase":"settled","has_children":true,"service_jobs":&watch.id,
+        jobs(db).update_one(doc!{"_id":run,"$or":[{"phase":"settled","has_children":true},{"phase":"waiting","reason":authorization::WAIT}],
+            "service_jobs":&watch.id,
             "user_id":&watch.user_id,"agent_id":&watch.agent_id,"conversation_id":&watch.conversation_id},
             vec![doc!{"$set":{"wait_signal":{"$concat":["$workspace_id","/jobs/",&watch.id]}}}]).await?;
     }
     Ok(())
+}
+
+async fn thread_key(db: &Database, row: &Run) -> AppResult<String> {
+    let thread = db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+        .find_one(doc!{"_id":&row.conversation_id,"guild_run_id":&row.id,"user_id":&row.user_id,"agent_id":&row.agent_id})
+        .projection(doc!{"credential_api_key_id":1}).await?.ok_or_else(invalid)?;
+    Ok(thread
+        .get_str("credential_api_key_id")
+        .map_err(|_| invalid())?
+        .to_owned())
 }
 
 #[derive(Default)]
@@ -96,10 +116,8 @@ pub(in crate::services::guild) async fn batch(db: &Database, row: &Run) -> AppRe
         return Ok(batch);
     }
     let mut filter = source(row);
-    let thread = db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
-        .find_one(doc!{"_id":&row.conversation_id,"guild_run_id":&row.id,"user_id":&row.user_id,"agent_id":&row.agent_id})
-        .projection(doc!{"credential_api_key_id":1}).await?.ok_or_else(invalid)?;
-    filter.extend(doc!{"_id":{"$in":&row.service_jobs},"api_key_id":thread.get_str("credential_api_key_id").map_err(|_|invalid())?});
+    let key = thread_key(db, row).await?;
+    filter.extend(doc! {"_id":{"$in":&row.service_jobs},"api_key_id":key});
     let watches: Vec<Document> = db.collection::<Document>(WATCHES).find(filter)
         .projection(doc!{"state":1,"workspace_service":1,"operation_id":1,"cma.agent_id":1,"deadline":1,"expires_at":1})
         .await?.try_collect().await?;
@@ -136,6 +154,7 @@ pub(super) async fn bind(
     thread: &AssistantConversation,
     turn: &str,
     results: &[String],
+    destination: &str,
 ) -> AppResult<Vec<String>> {
     let mut remaining = row.service_jobs.clone();
     for id in results {
@@ -154,8 +173,7 @@ pub(super) async fn bind(
         else {
             continue;
         };
-        let mut fields =
-            doc! {"state":"queued","workspace_result_turn":turn,"lease_id":null,"lease_until":null};
+        let mut fields = doc! {"state":"queued","workspace_run_id":destination,"workspace_result_turn":turn,"lease_id":null,"lease_until":null};
         match w.get_str("state") {
             Ok("ready" | "queued") => (),
             Ok("submitting" | "waiting")
@@ -189,22 +207,10 @@ pub(crate) async fn polling_thread(
 )> {
     let run = w.workspace_run_id.as_deref().ok_or_else(invalid)?;
     let lease = w.lease_id.as_deref().ok_or_else(invalid)?;
-    if !key.is_active
-        || key.expires_at.is_some_and(|at| at <= Utc::now())
-        || key.assistant_group_id.is_some()
-        || !crate::mw::auth::is_assistant_conversation_key_candidate(key)
-        || key.id != w.api_key_id
-        || key.user_id != w.user_id
-        || w.state != "waiting"
-        || !crate::mw::auth::scope_allows_rest_proxy(&key.scopes)
-        || w.shared_execution.is_some()
-        || w.delivery.invocation_id.is_some()
-        || w.delivery.automation_work.is_some()
-        || w.delivery.trigger_run_id.is_some()
-        || w.delivery.origin != assistant_conversation::TurnOrigin::Trigger
-    {
+    if w.state != "waiting" {
         return Err(invalid());
     }
+    let agent = watch_agent(db, w, key).await?;
     if db.collection::<Document>(crate::models::assistant_agent_credential::COLLECTION_NAME)
         .find_one(doc!{"user_id":&w.user_id,"api_key_id":&key.id,"conversation_id":&w.conversation_id,"collaboration":{"$ne":true}})
         .projection(doc!{"_id":1}).await?.is_none(){return Err(invalid());}
@@ -231,35 +237,27 @@ pub(crate) async fn polling_thread(
     {
         return Err(invalid());
     }
-    let agent = db
-        .collection::<crate::models::assistant_agent::AssistantAgent>(
-            crate::models::assistant_agent::COLLECTION_NAME,
-        )
-        .find_one(doc! {"_id":&w.agent_id,"user_id":&w.user_id,"destroyed_at":null})
-        .await?
-        .ok_or_else(invalid)?;
-    let grants_match = !agent.is_nyxbot()
-        && key.assistant_agent_owner_id.as_deref() == Some(w.user_id.as_str())
-        && !key.allow_all_services
-        && !key.allow_auto_connected_services
-        && agent.grants.service_ids == key.allowed_service_ids
-        && agent.grants.platform_service_ids == key.allowed_platform_service_ids
-        && agent.operation_scopes == key.assistant_operation_scopes;
-    if !grants_match {
-        return Err(AppError::Forbidden(
-            "Assistant service access changed".into(),
-        ));
-    }
     let identity = doc! {"_id":run,"user_id":&w.user_id,"agent_id":&w.agent_id,
     "conversation_id":&w.conversation_id,"owner_kind":{"$ne":"organization"},
-    "phase":{"$in":["running","settled"]},"stop_check":null,
-    "$or":[{"turn_id":&w.turn_id},{"previous_turns":&w.turn_id}]};
+    "stop_check":null,"revoked":{"$ne":true},
+    "$or":[{"turn_id":&w.turn_id},{"previous_turns":&w.turn_id},{"child_turns":&w.turn_id,"service_jobs":&w.id}]};
     let row = jobs(db)
         .find_one(identity.clone())
         .await?
         .ok_or_else(invalid)?;
-    let mut live = store::live(run, row.epoch, row.generation);
+    let mut live = if row.phase == "waiting" {
+        if thread.active_turn.is_some() || !continuation::checked(w) {
+            return Err(invalid());
+        }
+        continuation::parked(w)
+    } else {
+        let mut filter = store::live(run, row.epoch, row.generation);
+        filter.insert("phase", doc! {"$in":["running","settled"]});
+        filter
+    };
     live.extend(identity);
+    live.insert("generation", row.generation);
+
     if thread.active_turn.as_ref().is_some_and(|t| {
         t.guild.as_ref().is_none_or(|m| {
             m.worker_epoch != row.epoch || m.run_id != row.id || !m.owner_kind.is_person()
@@ -281,4 +279,48 @@ pub(crate) async fn polling_thread(
     }).projection(doc!{"_id":1}).await?.is_none() { return Err(invalid()); }
     thread.active_turn = None;
     Ok((thread, agent))
+}
+
+pub(crate) async fn watch_agent(
+    db: &Database,
+    w: &AsyncServiceOperation,
+    key: &crate::models::api_key::ApiKey,
+) -> AppResult<crate::models::assistant_agent::AssistantAgent> {
+    if !key.is_active
+        || key.expires_at.is_some_and(|at| at <= Utc::now())
+        || key.assistant_group_id.is_some()
+        || !crate::mw::auth::is_assistant_conversation_key_candidate(key)
+        || key.id != w.api_key_id
+        || key.user_id != w.user_id
+        || !crate::mw::auth::scope_allows_rest_proxy(&key.scopes)
+        || w.shared_execution.is_some()
+        || w.delivery.invocation_id.is_some()
+        || w.delivery.automation_work.is_some()
+        || w.delivery.trigger_run_id.is_some()
+        || w.delivery.origin != assistant_conversation::TurnOrigin::Trigger
+    {
+        return Err(invalid());
+    }
+    let agent = db
+        .collection::<crate::models::assistant_agent::AssistantAgent>(
+            crate::models::assistant_agent::COLLECTION_NAME,
+        )
+        .find_one(doc! {"_id":&w.agent_id,"user_id":&w.user_id,"destroyed_at":null})
+        .await?
+        .ok_or_else(invalid)?;
+    if agent.is_nyxbot()
+        || key.assistant_agent_owner_id.as_deref() != Some(w.user_id.as_str())
+        || key.allow_all_services
+        || key.allow_auto_connected_services
+        || agent.grants.service_ids != key.allowed_service_ids
+        || agent.grants.platform_service_ids != key.allowed_platform_service_ids
+        || agent.operation_scopes != key.assistant_operation_scopes
+        || !(key.allowed_service_ids.contains(&w.service_id)
+            || key.allowed_platform_service_ids.contains(&w.service_id))
+    {
+        return Err(AppError::Forbidden(
+            "Assistant service access changed".into(),
+        ));
+    }
+    Ok(agent)
 }

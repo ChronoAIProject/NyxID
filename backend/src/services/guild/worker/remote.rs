@@ -639,6 +639,9 @@ pub(super) async fn settle(
         turn::cleanup(db, row).await?;
         row
     };
+    if reason == Some(authorization::WAIT) {
+        service_jobs::require_support(db, row).await?;
+    }
     let usage = usage::snapshot(db, row).await?;
     let stop = match reason {
         Some("turn_lost" | "shutdown" | "access_lost" | AGENT_STOPPED)

@@ -674,6 +674,19 @@ async fn continuing(db: &Database, tx: &mut mongodb::ClientSession, row: &Run) -
         )
         .session(tx)
         .await?;
+    // During overlap a legacy pause may have watches but no saved IDs.
+    // Defer before reserving capacity or taking a remote lease.
+    if row.owner_kind.is_person()
+        && let Some(p) = &prior
+        && p.get_str("reason").ok() == Some(authorization::WAIT)
+        && p.get_str("user_id").ok() == Some(row.user_id.as_str())
+        && !registration::capability_ready(db, super::super::JOB_CONTINUATION_READINESS).await?
+        && let Some(parked) = jobs(db)
+            .find_one(doc! {"_id":p.get_str("_id").map_err(|_|invalid())?, "phase":"waiting","revoked":{"$ne":true}})
+            .await?
+    {
+        service_jobs::require_support(db, &parked).await?;
+    }
     Ok(prior.is_some_and(|p| {
         p.get_str("user_id").ok() == Some(row.user_id.as_str())
             && p.get_str("runtime_id").ok() == Some(row.runtime_id.as_str())

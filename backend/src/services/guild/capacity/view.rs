@@ -447,9 +447,13 @@ async fn service_jobs(
     let now = DateTime::now();
     let mut cursor=db.collection::<Document>(guild_run::COLLECTION_NAME).aggregate([
         doc!{"$match":{"runtime_id":runtime,"workspace_id":workspace,key:{"$in":ids},
-            "active":true,"revoked":{"$ne":true},"reason":null,"stop_check":null,"owner_kind":{"$ne":"organization"},
-            "phase":{"$in":["running","settled"]},"service_jobs.0":{"$exists":true},
-            "deadline":{"$gt":now},"remote_until":{"$gt":now},"lease_until":{"$gt":now}}},
+            "revoked":{"$ne":true},"stop_check":null,"owner_kind":{"$ne":"organization"},
+            "service_jobs.0":{"$exists":true},"$or":[
+                {"active":true,"reason":null,"phase":{"$in":["running","settled"]},
+                "deadline":{"$gt":now},"remote_until":{"$gt":now},"lease_until":{"$gt":now}},
+                {"phase":"waiting","active":false,"reason":super::super::worker::authorization::WAIT,
+                    "$or":[{"question_id":{"$type":"string"}},{"card":{"$type":"string"}}]}
+            ]}},
         doc!{"$lookup":{"from":crate::models::async_service_operation::COLLECTION_NAME,
             "localField":"service_jobs","foreignField":"_id","as":"job",
             "let":{"run":"$_id","thread":"$conversation_id","owner":"$user_id","agent":"$agent_id"},
@@ -488,8 +492,8 @@ async fn service_jobs(
         row["local_working"] = json!(true);
         if viewer.is_some()
             && r.get_str("user_id").ok() == viewer
-            && r.get_str("phase") == Ok("settled")
-            && r.get_bool("has_children") == Ok(true)
+            && (r.get_str("phase") == Ok("waiting")
+                || (r.get_str("phase") == Ok("settled") && r.get_bool("has_children") == Ok(true)))
             && (!team
                 || row["work"]
                     .as_array()

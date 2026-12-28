@@ -508,7 +508,7 @@ pub async fn record_observation(
     };
     let updated = db.collection::<bson::Document>(crate::models::async_service_operation::COLLECTION_NAME)
         .update_one(
-            doc! {"_id":&watch.id,"state":&watch.state,"lease_id":&watch.lease_id},
+            super::async_service_operation::lease_filter(watch),
             doc! {"$set":{"cma":bson::to_bson(&cma).map_err(|_| crate::errors::AppError::Internal("Could not serialize CMA status".into()))?}},
         )
         .await?;
@@ -606,7 +606,8 @@ async fn register_observed_reference(
         return Ok(false);
     };
     let updated=db.collection::<mongodb::bson::Document>(crate::models::async_service_operation::COLLECTION_NAME)
-        .update_one(doc! {"_id":&watch.id,"user_id":&watch.user_id,"cma.agent_id":agent,"cma.checked_at":cma.checked_at.map(mongodb::bson::DateTime::from_chrono)},
+        .update_one(doc! {"$and":[super::async_service_operation::lease_filter(watch),
+            {"user_id":&watch.user_id,"cma.agent_id":agent,"cma.checked_at":cma.checked_at.map(mongodb::bson::DateTime::from_chrono)}]},
             doc! {"$set":{"cma.agent_ref_id":&observed.reference.id,"cma.response_id":&response}}).await?;
     if updated.matched_count == 1
         && watch.state == "waiting"
@@ -948,6 +949,11 @@ async fn publish_wake(
 ) -> crate::errors::AppResult<bool> {
     use crate::models::async_service_operation::COLLECTION_NAME;
     use mongodb::bson::{self, doc};
+    // A workspace job has no ordinary chat recipient. Only the worker can
+    // admit input, including while it is waiting for a person's answer.
+    if watch.workspace_run_id.is_some() {
+        return Ok(false);
+    }
     let db = super::transaction_service::durable_database(db);
     let watch = watch.clone();
     let checked_at = cma.checked_at.map(bson::DateTime::from_chrono);

@@ -32,8 +32,15 @@ pub(crate) async fn admit(
             .get_document_mut("$set")
             .map_err(|_| invalid())?
             .insert("continuation", !next.credit_resume);
-        let children =
-            authorization::admit(db, tx, &next, conversation, claim.arguments.as_deref()).await?;
+        let children = Box::pin(authorization::admit(
+            db,
+            tx,
+            &next,
+            conversation,
+            claim,
+            turn,
+        ))
+        .await?;
         update
             .get_document_mut("$set")
             .map_err(|_| invalid())?
@@ -79,6 +86,7 @@ pub(crate) async fn admit(
                 conversation,
                 turn,
                 results,
+                &prior.id,
             ))
             .await?;
             update
@@ -482,7 +490,15 @@ async fn stop_and_cleanup(db: &Database, row: &Run, revoke: bool) -> AppResult<(
         .as_ref()
         .is_some_and(|t| t.turn_id == *turn)
     {
-        Box::pin(engine::request_stop_row_target(db, &current)).await?;
+        // A recovered pause already fences calls. Even an empty watch
+        // scan can race a reservation committing before force_stop closes
+        // the turn. Never issue a conversation-wide Stop for this pause.
+        if revoke
+            || !row.owner_kind.is_person()
+            || row.reason.as_deref() != Some(authorization::WAIT)
+        {
+            Box::pin(engine::request_stop_row_target(db, &current)).await?;
+        }
         Box::pin(engine::force_stop(db, &row.user_id, thread, turn)).await?;
     }
     if row.owner_kind.is_person() && revoke {
