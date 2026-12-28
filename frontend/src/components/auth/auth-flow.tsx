@@ -1,7 +1,7 @@
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { ResendVerification } from "./resend-verification";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { useState, useRef } from "react";
+import { useEffect, useState, useRef } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useNavigate, Link } from "@tanstack/react-router";
 import {
@@ -163,6 +163,8 @@ export function AuthFlow({
   const loginEmailRef = useRef<HTMLInputElement>(null);
   const inviteInputRef = useRef<HTMLInputElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const focusTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(focusTimer.current), []);
 
   // -- Forms --
   const loginForm = useAppForm<LoginFormData>({
@@ -235,7 +237,8 @@ export function AuthFlow({
     }
 
     const focusedBefore = document.activeElement;
-    setTimeout(() => {
+    clearTimeout(focusTimer.current);
+    focusTimer.current = setTimeout(() => {
       // Someone who already moved to another field keeps the focus there.
       // Otherwise the rest of a password lands in the readable email field.
       const focused = document.activeElement;
