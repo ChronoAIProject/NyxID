@@ -616,6 +616,13 @@ pub(crate) struct CatalogDisplay {
     slug: String,
     #[serde(default)]
     service_category: String,
+    #[serde(default)]
+    is_active: bool,
+}
+
+/// Read-only lists leave removal of stale automatic rows to reconciliation.
+pub(crate) fn visible_in_inventory(service: &UserService, catalog_active: bool) -> bool {
+    service.source.as_deref() != Some(AUTO_PROVISION_SOURCE) || catalog_active
 }
 
 pub(crate) async fn list_for_display(
@@ -647,24 +654,26 @@ pub(crate) async fn list_for_display(
         let rows: Vec<CatalogDisplay> = db
             .collection(DOWNSTREAM_SERVICES)
             .find(doc! {"_id":{"$in":ids.into_iter().collect::<Vec<_>>()}})
-            .projection(doc! {"name":1,"description":1,"slug":1,"service_category":1})
+            .projection(doc! {"name":1,"description":1,"slug":1,"service_category":1,"is_active":1})
             .await?
             .try_collect()
             .await?;
         catalog.extend(rows.into_iter().map(|row| (row.id.clone(), row)));
-        services.retain(|row| {
-            row.service
-                .catalog_service_id
-                .as_ref()
-                .and_then(|id| catalog.get(id))
-                .is_none_or(|entry| {
-                    !super::retired_service_service::is_retired_category(
-                        &entry.service_category,
-                        &entry.slug,
-                    )
-                })
-        });
     }
+    services.retain(|row| {
+        let entry = row
+            .service
+            .catalog_service_id
+            .as_ref()
+            .and_then(|id| catalog.get(id));
+        visible_in_inventory(&row.service, entry.is_some_and(|item| item.is_active))
+            && entry.is_none_or(|item| {
+                !super::retired_service_service::is_retired_category(
+                    &item.service_category,
+                    &item.slug,
+                )
+            })
+    });
     Ok((services, catalog))
 }
 

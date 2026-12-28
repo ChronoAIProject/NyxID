@@ -2685,7 +2685,7 @@ pub(crate) async fn list_keys_read_only_with_tool_bindings(
     // stay visible for the pause to be reversible. Each `KeyView` carries
     // `is_active` for the UI to badge them. Enforcement consumers keep using
     // the active-only `list_user_services_with_sources`.
-    let tagged = user_service_service::list_user_services_with_sources_including_disabled(
+    let mut tagged = user_service_service::list_user_services_with_sources_including_disabled(
         db,
         user_id,
         grants.memberships(),
@@ -2752,6 +2752,16 @@ pub(crate) async fn list_keys_read_only_with_tool_bindings(
         .iter()
         .map(|s| (s.id.as_str(), s))
         .collect();
+
+    tagged.retain(|item| {
+        let active = item
+            .service
+            .catalog_service_id
+            .as_deref()
+            .and_then(|id| cat_map.get(id))
+            .is_some_and(|catalog| catalog.is_active);
+        user_service_service::visible_in_inventory(&item.service, active)
+    });
 
     // Batch-load developer app names (for auto-provisioned services from apps).
     let source_app_ids: Vec<&str> = tagged

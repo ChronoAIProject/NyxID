@@ -356,6 +356,7 @@ fn check_mcp_allow(f: Fixture) -> futures::future::BoxFuture<'static, ()> {
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
         let id = connected(&f.state.db, &f.owner, "github", &address).await;
         let auto = connected(&f.state.db, &f.owner, "chrono-llm-public", &address).await;
+        let catalog = super::tests::insert_auto_connected_catalog(&f.state.db).await;
         f.state
             .db
             .collection::<mongodb::bson::Document>(crate::models::user_service::COLLECTION_NAME)
@@ -363,6 +364,7 @@ fn check_mcp_allow(f: Fixture) -> futures::future::BoxFuture<'static, ()> {
                 doc! {"_id": &auto},
                 doc! {"$set": {
                     "source": crate::models::user_service::AUTO_PROVISION_SOURCE,
+                    "catalog_service_id": catalog,
                 }},
             )
             .await

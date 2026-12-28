@@ -570,12 +570,13 @@ async fn restricted_keys_filter_lists_and_gate_resolved_details() {
 #[tokio::test]
 async fn restricted_keys_use_effective_auto_connected_scope() {
     let f = Fixture::new("inventory_auto_scope").await;
+    let catalog = f.platform_catalog().await;
     f.state
         .db
         .collection::<UserService>(SERVICES)
         .update_one(
             doc! {"_id": &f.personal.id},
-            doc! {"$set": {"source": "auto_provision"}},
+            doc! {"$set": {"source": "auto_provision", "catalog_service_id": &catalog.id}},
         )
         .await
         .unwrap();
@@ -721,6 +722,91 @@ async fn org_keys_and_endpoint_owner_selection_preserve_direct_and_admin_access(
     );
     assert!(!ids(&body, "endpoints").contains(&other.endpoint_id));
     f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn inventory_follows_catalog_activity_only_for_automatic_connections() {
+    let f = Fixture::new("inventory_catalog_activity").await;
+    let db = &f.state.db;
+    let catalog = f.platform_catalog().await;
+    let services = db.collection::<UserService>(SERVICES);
+    services
+        .update_many(doc! {}, doc! {"$set": {"catalog_service_id": &catalog.id}})
+        .await
+        .unwrap();
+    services
+        .update_one(
+            doc! {"_id": &f.shared.id},
+            doc! {"$set": {
+                "source": "auto_provision", "auth_method": "none", "api_key_id": null
+            }},
+        )
+        .await
+        .unwrap();
+    let key = f.key(&f.person, None, false).await;
+    let session = crate::services::token_service::create_session(db, &f.person, None, None)
+        .await
+        .unwrap();
+    let cookie = format!("nyx_session={}", session.session_token);
+    let catalogs = db.collection::<DownstreamService>(CATALOG);
+    for active in [Some(true), Some(false), None] {
+        if let Some(enabled) = active {
+            catalogs
+                .update_one(
+                    doc! {"_id": &catalog.id},
+                    doc! {"$set": {"is_active": enabled}},
+                )
+                .await
+                .unwrap();
+        } else {
+            catalogs
+                .delete_one(doc! {"_id": &catalog.id})
+                .await
+                .unwrap();
+        }
+        for (path, field, header) in [
+            (
+                "/api/v1/user-services",
+                "services",
+                ("cookie", cookie.as_str()),
+            ),
+            (
+                "/api/v1/user-services",
+                "services",
+                ("x-api-key", key.full_key.as_str()),
+            ),
+            ("/api/v1/keys", "keys", ("x-api-key", key.full_key.as_str())),
+        ] {
+            let (status, _, body) = f.request("GET", path, Some(header), None).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            let listed = ids(&body, field);
+            assert!(listed.contains(&f.personal.id), "{path}");
+            assert_eq!(
+                listed.contains(&f.shared.id),
+                active == Some(true),
+                "{path}"
+            );
+        }
+        let tools = crate::services::mcp_service::load_user_tools_all(
+            db,
+            &f.state.node_ws_manager,
+            &f.person,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tools.iter().any(|tool| tool.service_slug == f.shared.slug),
+            active == Some(true)
+        );
+        assert!(
+            services
+                .find_one(doc! {"_id": &f.shared.id, "is_active": true})
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]

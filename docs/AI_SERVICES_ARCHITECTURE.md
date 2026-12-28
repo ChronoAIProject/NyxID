@@ -522,6 +522,12 @@ API-key reads never auto-provision or reconcile services and never lazily reconc
 pending OAuth placeholders. Sessions, access JWTs, and delegated `account:read`
 tokens retain their existing behavior, including provisioning and reconciliation.
 
+Service lists omit `source=auto_provision` rows without an active catalog
+service. This applies to `/user-services`, read-only `/keys` inventory, proxy
+discovery and MCP connection lists. The check uses the current catalog and
+leaves stored rows for ordinary reconciliation. Explicit bindings, including
+connections using a person's own credentials, keep their existing visibility.
+
 Restricted keys see only their effective `UserService` allowlist, including the
 existing auto-connected expansion. Endpoint and external-credential reads require
 a backing allowed service. Resolvable out-of-allowlist details return 403

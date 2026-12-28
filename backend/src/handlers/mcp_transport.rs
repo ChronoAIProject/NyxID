@@ -10238,6 +10238,29 @@ mod tests {
         }
     }
 
+    /// An automatic connection is listed only while its catalog service is active.
+    pub(super) async fn insert_auto_connected_catalog(db: &mongodb::Database) -> String {
+        let catalog = crate::test_utils::test_auto_connected_catalog_service();
+        db.collection::<crate::models::downstream_service::DownstreamService>(
+            crate::models::downstream_service::COLLECTION_NAME,
+        )
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+        db.collection::<crate::models::service_endpoint::ServiceEndpoint>(
+            crate::models::service_endpoint::COLLECTION_NAME,
+        )
+        .insert_one(crate::test_utils::test_service_endpoint(
+            &catalog.id,
+            "status",
+            "GET",
+            "/status",
+        ))
+        .await
+        .unwrap();
+        catalog.id
+    }
+
     #[tokio::test]
     async fn auto_connected_mcp_auth_scope_and_tool_listing_follow_live_grant() {
         let db = crate::test_utils::connect_transaction_test_database("auto_connected_mcp").await;
@@ -10250,6 +10273,7 @@ mod tests {
         let ep = uuid::Uuid::new_v4().to_string();
         let mut service = test_user_service(&id, &owner, "autoplatform", &ep, None, None);
         service.source = Some(crate::models::user_service::AUTO_PROVISION_SOURCE.into());
+        service.catalog_service_id = Some(insert_auto_connected_catalog(&db).await);
         db.collection::<UserService>(USER_SERVICES)
             .insert_one(&service)
             .await

@@ -295,7 +295,11 @@ pub async fn list_proxy_discovery(
         .await?
         .into_iter()
         .map(|entry| entry.service)
-        .filter(|service| service.catalog_service_id.is_none() && service.service_type == "http")
+        .filter(|service| {
+            service.catalog_service_id.is_none()
+                && service.service_type == "http"
+                && user_service_service::visible_in_inventory(service, false)
+        })
         .collect::<Vec<_>>();
 
     let endpoint_ids: Vec<&str> = visible_user_services
