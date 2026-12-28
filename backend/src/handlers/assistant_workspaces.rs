@@ -483,10 +483,12 @@ mod tests {
             let bytes = axum::body::to_bytes(response.into_body(), 4096)
                 .await
                 .unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&bytes).unwrap(),
-                json!({"error":"invalid","path":path,"reason":reason})
-            );
+            let mut expected = json!({"error":"invalid","path":path,"reason":reason});
+            if reason == "unknown_service" {
+                expected["fix"] = setup::plan_issue("draft_workspace", path, reason)["fix"].clone();
+                assert!(expected["fix"].as_str().unwrap().contains("not connected"));
+            }
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
         }
     }
 
