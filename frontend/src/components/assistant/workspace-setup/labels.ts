@@ -64,6 +64,8 @@ export function failure(error: Error) {
       case "unknown_ref": case "invalid_ref": return t("Choose an agent from this plan.");
       case "unsupported_settings": return t("This agent cannot accept these settings.");
       case "unknown_operation": case "invalid_operation": return t("Choose an available operation.");
+      case "unmatched_operation": case "unsupported_operation": return t("This operation can't be limited. Uncheck it or choose another operation.");
+      case "operation_limit": return t("Choose up to 256 operations per service.");
       case "scopes_disabled": return t("Operation selection is unavailable for this account.");
       case "already_granted": return t("The agent already has this access. Remove the addition.");
       case "invalid_goal": return t("Enter a goal of up to 2,000 characters.");

@@ -1080,6 +1080,9 @@ the work. A grouped notice keeps the agent and workspace names and tells
 administrators without access who can confirm.
 
 A change in chat or in the editor creates a version and clears confirmations.
+When the server refuses a selected operation, show the error beside that
+operation on the affected agent. Removing the last selected operation
+removes the proposed service addition.
 Earlier versions are read-only. Review shows each agent's existing and added
 access, assigners, payer and effective mode. New specialists default to Auto.
 Existing agents retain their mode unless the person changes it. Full access

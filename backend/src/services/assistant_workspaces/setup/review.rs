@@ -106,6 +106,7 @@ pub(super) fn changed(before: &Value, after: &Value, i: usize) -> bool {
         "publication",
         "pins",
         "contracts",
+        "mounted",
         "platform",
         "model",
         "inherited",

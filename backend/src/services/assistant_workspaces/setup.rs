@@ -675,6 +675,27 @@ fn revision(
     )
 }
 
+/// Use only a schema path and closed reasons. Neither a caller's ID nor
+/// untrusted OpenAPI text belongs in a validation error.
+pub(crate) fn plan_issue(name: &str, path: &str, reason: &str) -> Value {
+    let mut reply = schema::diagnostic(name, path, reason);
+    let fix = match reason {
+        "unknown_operation" => {
+            "Refresh the inventory with inspect_workspace_setup and choose a current operation ID from this service."
+        }
+        "unmatched_operation" => {
+            "No unique published row matches this method and path. Remove this ID or choose a matching operation. If none remain, omit the service."
+        }
+        "unsupported_operation" => {
+            "This method or path cannot be limited. Remove this ID or choose another operation. If none remain, omit the service."
+        }
+        "operation_limit" => "Select at most 256 operations for this service.",
+        _ => return reply,
+    };
+    reply["fix"] = json!(fix);
+    reply
+}
+
 pub(crate) async fn tool(
     state: &AppState,
     chat: &ChatAuthority,
@@ -683,7 +704,7 @@ pub(crate) async fn tool(
 ) -> AppResult<(Value, bool)> {
     match Box::pin(propose(state, chat, name, args)).await {
         Ok(value) => Ok((value, false)),
-        Err(Error::Plan { path, reason }) => Ok((schema::diagnostic(name, &path, reason), true)),
+        Err(Error::Plan { path, reason }) => Ok((plan_issue(name, &path, reason), true)),
         Err(Error::Invalid) => Ok((invalid_shape(name, args), true)),
         Err(Error::Reason(_, code) | Error::RetryAfter(_, code, _))
             if let Some(message) = crate::services::guild::refusals::message(code) =>

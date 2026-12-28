@@ -713,24 +713,31 @@ async fn resolve_agent(
         }
         grants.push(grant.id.clone());
         let selected = grant.endpoint_ids.as_deref();
-        let view = service(s, selected, None);
         if let Some(ids) = selected {
-            if s.is_generic_proxy
-                || view["operations"]
-                    .as_array()
-                    .is_none_or(|ops| ops.len() != ids.len())
-            {
-                return Err(bad(&field, "unknown_operation"));
-            }
+            use scopes::published::Issue;
             scopes::require_configuration_enabled(db, owner)
                 .await
                 .map_err(|_| bad(&field, "scopes_disabled"))?;
-            let digest = scopes::preview_addition(db, &grant.id, platform, ids)
+            let operation = |i: usize, reason| bad(&format!("{field}.endpoint_ids[{i}]"), reason);
+            let preview = Box::pin(scopes::published::preview_addition(db, s, ids))
                 .await
-                .map_err(|_| bad(&field, "invalid_operation"))?;
-            contracts.insert(&grant.id, digest);
+                .map_err(|issue| match issue {
+                    Issue::Unknown(i) => operation(i, "unknown_operation"),
+                    Issue::NoMatchingRow(i) => operation(i, "unmatched_operation"),
+                    Issue::Unsupported(i) => operation(i, "unsupported_operation"),
+                    Issue::TooMany => bad(&format!("{field}.endpoint_ids"), "operation_limit"),
+                    Issue::Unavailable => Error::Unavailable,
+                })?;
+            contracts.insert(&grant.id, preview.digest);
+            if !preview.mounted_contracts.is_empty() {
+                // Only the sealed review sees the translation. The plan and
+                // the card keep the same IDs as both inventory readers.
+                revision["mounted"][&grant.id] = json!({
+                    "selection":preview.selection, "contracts":preview.mounted_contracts
+                });
+            }
         }
-        additions.push(view);
+        additions.push(service(s, selected, None));
     }
     row["added"]["services"] = json!(additions);
     revision["contracts"] = json!(contracts);

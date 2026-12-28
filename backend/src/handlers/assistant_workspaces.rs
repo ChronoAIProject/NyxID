@@ -287,7 +287,7 @@ fn reply(result: Result<Value, Error>) -> Response {
             return private(
                 (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({"error":"invalid","path":path,"reason":reason})),
+                    Json(setup::plan_issue("edit", &path, reason)),
                 )
                     .into_response(),
             );

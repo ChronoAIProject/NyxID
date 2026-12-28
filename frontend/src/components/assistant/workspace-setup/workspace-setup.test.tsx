@@ -555,6 +555,25 @@ it("creates only the reviewed version, preserves the goal choice and resumes fro
   ]);
 });
 
+it("marks the rejected operation using its selection index and keeps all operations off", async () => {
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name:"Edit" }));
+  await u.type(await screen.findByLabelText("Goal"), " now");
+  detail = {path:"agents[2].services[0].endpoint_ids[0]", reason:"unsupported_operation"};
+  await u.click(click("Save new draft"));
+  const error = await screen.findByText(/This operation can't be limited/);
+  const check = screen.getByLabelText(/Read · GET/);
+  expect(error.closest("label")).toContainElement(check);
+  expect(check).toBeChecked();
+  expect(screen.getByLabelText("All operations")).not.toBeChecked();
+  await u.click(check);
+  expect(error).not.toBeInTheDocument();
+  detail = undefined;
+  await u.click(click("Save new draft"));
+  await screen.findByText("Draft 2");
+  expect((writes[1]!.data.plan as Plan).agents[2]!.services).toEqual([]);
+});
+
 it("shows a safe service error on the affected agent, keeps edits and sends the daily limit", async () => {
   current.daily_starts = 30;
   const u = mount();

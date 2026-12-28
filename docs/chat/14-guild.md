@@ -762,6 +762,15 @@ ordinary confirmations, subject to mandatory checks. Auto and Ask every time
 keep their ordinary chat meanings. Auto adds no extra confirmation for
 incoming work. Show only enforced limits.
 
+For a restricted service addition the plan and card retain the inventory
+IDs, including IDs from the connection's own OpenAPI document. Resolve
+them using the [operation scope compiler](../AGENT_OPERATION_SCOPES.md#compiled-contract).
+The sealed review binds the selected mounted contracts and the resulting
+stored IDs or explicit rules. Recheck them before creation and compile the
+reviewed selection again in the specialist transaction before issuing or
+updating any thread key. A changed selection requires review. Later edits
+to a specification cannot add routes to a saved grant.
+
 Each proposal has a current pointer and immutable encrypted versions in
 `workspace_proposals`. Bind owner, source conversation and turn, expiry,
 version, destination, plan, server-resolved access and source revisions to

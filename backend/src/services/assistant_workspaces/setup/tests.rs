@@ -983,7 +983,7 @@ async fn workspace_setup_only_selected_live_operations_enter_a_grant() {
         propose(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
             .await
             .unwrap_err(),
-        schema::issue("agents[1].services[0]", "unknown_operation")
+        schema::issue("agents[1].services[0].endpoint_ids[0]", "unknown_operation")
     );
 }
 

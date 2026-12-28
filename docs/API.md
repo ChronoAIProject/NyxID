@@ -10632,7 +10632,12 @@ a unique local `ref`, a one-line job and a kind. Use `id` for `nyxbot`,
 `specialist` or `connected` (parent key) and `name` for `new_specialist`
 or `cma`. Optional additions are services (id and optional endpoint_ids),
 skill_ids, machine_ids, model and mode. Omitted endpoint_ids grants all
-operations. Only the person may set `autopilot`. Model proposals can request
+operations. For a restricted addition use up to 256 distinct operation IDs
+from that service in the inventory, including mounted OpenAPI IDs.
+An unsupported selection fails as a whole. The 400 response and draft
+tools identify the item with a path such as
+`agents[1].services[0].endpoint_ids[2]`, a reason and a `fix`.
+Only the person may set `autopilot`. Model proposals can request
 `nyxmode` or `ask_every_time` for new specialists. Departments have a name,
 lead and agents. All positions use local agent refs. The lead belongs
 automatically. An agent can be in multiple departments, once per department.
