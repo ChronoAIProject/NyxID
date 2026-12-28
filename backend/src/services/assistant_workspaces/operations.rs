@@ -141,6 +141,7 @@ impl Error {
 #[serde(rename_all = "snake_case")]
 enum View {
     Computer,
+    AgentKeys,
     Recurring,
     GithubIssues,
     GithubConnections,
@@ -211,6 +212,14 @@ impl Change {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    LinkAgentKey {
+        agent: AgentId,
+        key_id: Uuid,
+    },
+    RemoveAgentKey {
+        agent: AgentId,
+        key_id: Uuid,
+    },
     AddComputer {
         name: Option<String>,
         heca_key: Option<Uuid>,
@@ -829,7 +838,9 @@ pub(super) fn call(
     }
     // Fail closed on any change to the shared contract’s repeat requirements.
     let request = match (op.method, op.repeat) {
-        (Method::Delete, Repeat::Natural) if matches!(name, "removeMember" | "deleteTrigger") => {
+        (Method::Delete, Repeat::Natural)
+            if matches!(name, "removeMember" | "deleteTrigger" | "removeAgentKey") =>
+        {
             config.http.delete(url)
         }
         (Method::Get, Repeat::Safe) => config.http.get(url),
@@ -1154,7 +1165,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     if query.ask.is_some() && !matches!(query.view, View::Questions) {
         return Err(Error::Invalid);
     }
-    if matches!(query.view, View::Computer) {
+    if matches!(query.view, View::Computer | View::AgentKeys) {
         return Box::pin(computer::read(state, person, query)).await;
     }
     if query.proposal.is_some()
@@ -1252,7 +1263,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             }
             return Box::pin(leave::review(state, person, workspace, proposal, None)).await;
         }
-        View::Computer | View::Activity | View::Usage | View::PeriodUse => {
+        View::Computer | View::AgentKeys | View::Activity | View::Usage | View::PeriodUse => {
             return Err(Error::Invalid);
         }
         View::Invitations => {
@@ -1336,6 +1347,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     };
     let mut page = match view {
         View::Computer
+        | View::AgentKeys
         | View::Activity
         | View::Usage
         | View::PeriodUse
@@ -1375,14 +1387,18 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             let mut result = value(&place)?;
             if place.stopped.is_none()
                 && place.state == Lifecycle::Active
-                && place.spend_unit.as_deref() == Some("credit")
-                && let Ok(Ok(ids)) = tokio::time::timeout(
+                && let Ok(Ok((computers, private))) = tokio::time::timeout(
                     Duration::from_secs(3),
                     Box::pin(computer::available(state, person)),
                 )
                 .await
             {
-                result["computer_runtimes"] = json!(ids);
+                result["key_runtimes"] = json!(private);
+                if place.spend_unit.as_deref() == Some("credit")
+                    && super::setup::runner_client(state).is_ok()
+                {
+                    result["computer_runtimes"] = json!(computers);
+                }
             }
             if place.stopped.is_none()
                 && place.state == Lifecycle::Active
@@ -1555,6 +1571,28 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     }
     let creating = matches!(action, Action::Create { .. });
     let (mut request, body) = match action {
+        Action::LinkAgentKey { agent, key_id } => {
+            return Box::pin(computer::keys::change(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                agent,
+                key_id,
+                true,
+            ))
+            .await;
+        }
+        Action::RemoveAgentKey { agent, key_id } => {
+            return Box::pin(computer::keys::change(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                agent,
+                key_id,
+                false,
+            ))
+            .await;
+        }
         Action::AddComputer {
             name,
             heca_key,

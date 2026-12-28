@@ -3185,6 +3185,7 @@ function computerPage(configured = true, heca = false) {
       const sent = JSON.parse(String(args.init.body));
       expect(sent.workspace).toBe(sent.action.proposal ? undefined : workspace);
       actions.push(sent.action);
+      if (["link_agent_key", "remove_agent_key"].includes(sent.action.kind)) return Response.json({ ok: true });
       return Response.json({ workspace, id: agent.id });
     }
     return previous(args);
@@ -3203,6 +3204,34 @@ function computerPage(configured = true, heca = false) {
     };
   });
 }
+
+it("links a key before a separate removal and hides the controls for other owners", async () => {
+  const user = userEvent.setup();
+  computerPage(false);
+  const old = { id: crypto.randomUUID(), name: "Old" };
+  const next = { id: crypto.randomUUID(), name: "New", allowed: true };
+  const denied = { id: crypto.randomUUID(), name: "Limited", allowed: false };
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, key_runtimes: [agent.runtime_id] };
+    if (view === "agent_keys") return { agent: agent.id, configured: true,
+      linked: actions.length > 1 ? [next] : actions.length ? [old, next] : [old],
+      available: actions.length ? [denied] : [next, denied] };
+  });
+  show();
+  await user.click(await screen.findByRole("button", { name: /NyxID keys.*Editor/ }));
+  expect(screen.queryByRole("button", { name: /NyxID keys.*Pixel/ })).toBeNull();
+  const dialog = within(screen.getByRole("dialog"));
+  expect(await dialog.findByRole("option", { name: /Limited.*No workspace service access/ })).toBeDisabled();
+  await user.selectOptions(dialog.getByLabelText("Replace key"), next.id);
+  await user.click(dialog.getByRole("button", { name: "Link key" }));
+  expect(await dialog.findByRole("button", { name: /Remove key.*New/ })).toBeVisible();
+  expect(actions).toEqual([{ kind: "link_agent_key", agent: agent.id, key_id: next.id }]);
+  await user.click(dialog.getByRole("button", { name: /Remove key.*Old/ }));
+  expect(actions).toHaveLength(1);
+  await user.click(dialog.getByRole("button", { name: "Confirm removal" }));
+  await waitFor(() => expect(dialog.queryByText(/Old ·/)).toBeNull());
+  expect(actions[1]).toEqual({ kind: "remove_agent_key", agent: agent.id, key_id: old.id });
+});
 
 it("labels personal computers by owner and uses last contact, even with a healthy connection", async () => {
   computerPage();

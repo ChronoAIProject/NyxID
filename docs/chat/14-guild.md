@@ -614,6 +614,12 @@ or creating it. Use the registration step's stable ID. A connected agent
 with an ID, including Heca, keeps the personal key flow. Bind exactly the
 reviewed key ID before assigning roles. Never accept or forward a key
 value. A legacy placeholder without either name or ID stays blocked.
+Only named computer agents without keys accept a program (`codex` or
+`claude`) and requested repository access (`read` or `edit`). Keep these
+preferences by agent reference in the sealed version, outside the plan
+read by older workers. Preserve them through page edits. When a review
+is required, name the reviewer in the plan and agent jobs. Set the
+reviewer on the writer's work so changes return to the same item.
 Connected rows may set assignment access. They and CMA rows take no model
 or permission settings. Return a schema path, a closed reason and repair
 guidance for an invalid draft or revision. Give the allowed fields for
@@ -730,13 +736,28 @@ On the finished card, one file covers all named, keyless computer agents
 from that setup. Verify the current owner, completed proposal, workspace,
 private runtime and each registration against the recorded IDs before
 returning the shared header and TOML tables. A mismatch withholds the file.
-Each agent defaults to read access and has its own program and access choice.
+Each agent defaults to read access. Preselect the program in the plan
+and show the requested access. Only the person can turn on editing.
 
 The person’s own runtime list and verified private stream connections
 identify computers for display. A connection lookup returns only a computer
 marker. Only the signed-in owner's private runtime list enables setup.
 Agent presence comes from the last contact time on the agent list.
 No presence polling or permission decision depends on this label.
+
+**NyxID keys.** A signed-in owner with setup access can manage the IDs
+on their own active or paused agent on their own active private runtime,
+including a runtime registered by the program. Check membership, workspace,
+agent and runtime again at each operation. A runtime name, runner config
+and the computer setup list do not prove ownership. The picker reads
+personal key names and IDs only. Reuse the [service eligibility checks](../AGENT_ISOLATION.md#service-bound-agent-key-introspection)
+on display and on link. Identify a single active catalog service by the
+workspace receiver’s configured confidential introspection client. Fail
+closed on missing or ambiguous configuration. Never take a bearer key.
+Link by ID, leave the old ID in place while the program switches, then
+remove only the explicitly selected ID on a separate confirmation. An
+inactive key owned by this person remains removable. Each link works only
+within this workspace. A conflict with another agent never moves the key.
 
 Adding to an active workspace uses the person's existing private setup runtime
 or creates one. Only an administrator or owner may establish a connection.

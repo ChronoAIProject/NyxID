@@ -671,6 +671,7 @@ it("offers one settings file with separate tools and repository access for two c
     input.agents[i + 1] = { ref: i ? "writer" : "lead", kind: "connected", name, job: name,
       machine_ids: [], skill_ids: [], services: [] };
     return { id: "agt_" + String(i).padStart(26, "0"), name,
+      plan: i ? { repository_access: "read" } : { program: "codex", repository_access: "edit" },
       claude: { read: name + " read", edit: name + " edit" },
       codex: { read: name + " read codex", edit: name + " edit codex" } };
   });
@@ -688,7 +689,11 @@ it("offers one settings file with separate tools and repository access for two c
   const u = mount();
   await u.click(await screen.findByRole("button", { name: /One settings file/ }));
   const coder = within(await screen.findByRole("group", { name: "Coder" }));
-  await u.selectOptions(coder.getByLabelText("Coding tool"), "codex");
+  expect(coder.getByLabelText("Coding tool")).toHaveValue("codex");
+  expect(coder.getByLabelText("Repository access")).toHaveValue("read");
+  expect(coder.getByText("The plan calls for editing. Choose Read and edit to allow it.")).toBeVisible();
+  expect(screen.getByText("The plan calls for read-only access.")).toBeVisible();
+  expect(screen.getByLabelText("guild-runner.toml")).toHaveTextContent("runtime Coder read codex Reviewer read");
   await u.selectOptions(coder.getByLabelText("Repository access"), "edit");
   expect(screen.getByText("Already have a guild-runner.toml here? Copy only the [[agents]] parts into it and restart the runner.")).toBeVisible();
   expect(screen.getByLabelText("guild-runner.toml")).toHaveTextContent("runtime Coder edit codex Reviewer read");

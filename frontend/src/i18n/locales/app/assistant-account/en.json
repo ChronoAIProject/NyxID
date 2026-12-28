@@ -344,6 +344,8 @@
   "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.": "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.",
   "The organization wallet is suspended.": "The organization wallet is suspended.",
   "The organization’s credit or billing setup needs attention.": "The organization’s credit or billing setup needs attention.",
+  "The plan calls for editing. Choose Read and edit to allow it.": "The plan calls for editing. Choose Read and edit to allow it.",
+  "The plan calls for read-only access.": "The plan calls for read-only access.",
   "The question changed. Check the current question in Workspaces.": "The question changed. Check the current question in Workspaces.",
   "The request may have changed. Review the current list before trying again.": "The request may have changed. Review the current list before trying again.",
   "The reviewed settings or access changed. Check them before finishing this step.": "The reviewed settings or access changed. Check them before finishing this step.",

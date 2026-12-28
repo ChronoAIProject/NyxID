@@ -33,6 +33,7 @@ export const workspace = z.object({
   stopped: z.object({ at: z.string(), reason: z.string() }).nullish(),
   limits,
   computer_runtimes: id("rtm").array().optional(),
+  key_runtimes: id("rtm").array().optional(),
   nyxid_runtime: id("rtm").nullish(), spend_unit: z.string().nullish(),
   id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.or(z.literal("unknown")).nullish(),
   created_at: z.iso.datetime({ offset: true }).nullish(),
@@ -194,6 +195,7 @@ export type Action =
   | { kind: "recurring"; command: RecurringCommand }
   | { kind: "recurring"; proposal: string; review: string }
   | { kind: "switch_agent"; agent: string; revision: number; enabled: boolean }
+  | { kind: "link_agent_key" | "remove_agent_key"; agent: string; key_id: string }
   | { kind: "add_computer"; name: string }
   | { kind: "add_computer"; proposal: string }
   | { kind: "add_computer"; heca_key: string; proposal?: string }

@@ -171,7 +171,7 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Look up workspaces first. Default to active workspaces. In private use include_archived only on request. Follow next_cursor with the same options. Ask if ambiguous. Offer setup only on a complete empty lookup. Only start a goal if can_start_goal."
         }
         CREATE => {
-            "Start one workspace goal for the owner. In chat omit agent_id. It goes to the appointed coordinator or NyxBot. During assigned work give a child to an eligible agent_id. Report the key and Map link or the pending receipt. Never poll or repeat a pending create."
+            "Start one workspace goal for the owner. In chat omit agent_id. It goes to the appointed coordinator or NyxBot. During assigned work give a child to an eligible agent_id. If review is required, set reviewer on the same work item. Requested changes go back to the writer. Do not create separate review and repair work. Report the key and Map link or the pending receipt. Never poll or repeat a pending create."
         }
         "guild_list_agents" => {
             "List agents, capabilities, expected_values support and load. In a private owner read, eligible is for the person. During assigned work it is for this agent. Use belongs_to to distinguish agents with the same name. Only say a computer is offline when the waiting note says so. Last seen is for display only. Use include_unavailable to explain exclusions. Follow next_cursor for more."

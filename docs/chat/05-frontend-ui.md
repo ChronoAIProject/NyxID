@@ -1034,6 +1034,11 @@ while running or paused. Explain that created work stays and remaining
 steps will not run. Show the stopped result with completed and outstanding
 steps, including how to finish on the workspace page or with NyxBot.
 A connected agent needs its runner to start work.
+Show **NyxID keys** only on the signed-in member’s own agent on a verified
+private runtime. Show linked names with short ID suffixes. Link a replacement
+before offering separate, confirmed removal. Remind the owner to change the
+program first. Never display or request a key value.
+
 Show **Connect your computer** on the finished setup card and the owner's
 agent row when [computer setup](14-guild.md#connect-a-computer) is configured.
 Show the runner guide, a copyable file, the repository placeholder, sign-in,
@@ -1044,7 +1049,9 @@ the app open instead of a file. For the command line ask only for a name.
 Explain that agents on this computer can also give work. Explain when an administrator needs to connect it.
 Offer **Agent on your computer** in the draft editor when available. The
 completed card offers one file for all such agents. Let the person set the
-coding tool and repository access for each before copying the file.
+coding tool and repository access for each before copying the file. Use
+the suggested tool if present. Show the requested access beside the
+selector. Editing always requires the person to change the selection.
 Private chat uses the same owner controls. Show the settings picker only
 under the reply that requested it. Offer agents with no recorded contact,
 or include previously connected agents on an explicit settings request.

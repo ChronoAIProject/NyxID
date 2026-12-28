@@ -13,7 +13,7 @@ import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { agent, id, memberId, page, position, itemId, workspaceId, type Action, type Agent } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
@@ -247,6 +247,9 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
           if (board.workspace && board.workspace !== added.workspace) throw new Error("Invalid workspace");
           return added.id;
         }
+        if (action.kind === "link_agent_key" || action.kind === "remove_agent_key") {
+          z.object({ ok: z.literal(true) }).parse(response);
+        }
         if (action.kind === "recurring") {
           z.union([z.object({ deleted: z.literal(true) }), z.object({ enabled: z.boolean(), revision: z.number().positive() })]).parse(response);
         }
@@ -283,6 +286,9 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
     }, action.kind === "create" ? createDigest(board, action) : undefined),
     onSuccess: (_, action) => {
+      if (action.kind === "link_agent_key" || action.kind === "remove_agent_key") {
+        return client.invalidateQueries({ queryKey: [...accountKey(board), board.workspace, "agent_keys"] });
+      }
       if (action.kind === "recurring" && "proposal" in action) {
         // The review page already shows the result. Refresh the board, excluding the link itself.
         return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey.at(-1) === undefined });

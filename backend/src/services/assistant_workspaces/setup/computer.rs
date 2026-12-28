@@ -74,6 +74,47 @@ pub(in crate::services::assistant_workspaces) async fn load(
     Ok((ws, action))
 }
 
+// The role and coding tool can change independently. A suggestion can
+// change the selected program, but never the permissions in the file.
+pub(super) fn preferences(plan: &mut Value, prior: Option<&Value>, edit: bool) -> Result<Value> {
+    let mut prefs = serde_json::Map::new();
+    for agent in plan["agents"].as_array_mut().ok_or(Error::Invalid)? {
+        if agent["kind"] != "connected" || !agent["id"].is_null() {
+            continue;
+        }
+        let name = agent["ref"].as_str().ok_or(Error::Invalid)?.to_owned();
+        let mut pref = serde_json::Map::new();
+        for field in ["program", "repository_access"] {
+            if let Some(v) = agent.as_object_mut().and_then(|a| a.remove(field)) {
+                pref.insert(field.into(), v);
+            }
+        }
+        if !pref.is_empty() {
+            prefs.insert(name, Value::Object(pref));
+        } else if edit && let Some(old) = prior.and_then(|p| p["computer_preferences"].get(&name)) {
+            prefs.insert(name, old.clone());
+        }
+    }
+    Ok(if prefs.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(prefs)
+    })
+}
+
+pub(super) fn describe(plan: &mut Value, prefs: &Value) {
+    for agent in plan["agents"].as_array_mut().into_iter().flatten() {
+        if let Some(p) = agent["ref"]
+            .as_str()
+            .and_then(|id| prefs.get(id))
+            .and_then(Value::as_object)
+            && let Some(fields) = agent.as_object_mut()
+        {
+            fields.extend(p.clone());
+        }
+    }
+}
+
 // Only the server's completed receipts identify registrations for a file.
 // Loading settings never resumes a setup or sends a write.
 pub(in crate::services::assistant_workspaces) async fn completed(
@@ -81,7 +122,7 @@ pub(in crate::services::assistant_workspaces) async fn completed(
     person: Person,
     ws: &WorkspaceId,
     id: &str,
-) -> Result<(String, Vec<(String, String)>)> {
+) -> Result<(String, Vec<(String, String, Value)>)> {
     Actor::Human(person).check(state, true).await?;
     let head = store::current(&state.db, &person.user.to_string(), id).await?;
     let run = head
@@ -104,11 +145,42 @@ pub(in crate::services::assistant_workspaces) async fn completed(
                 .iter()
                 .find(|s| s.kind == "register" && s.index == Some(i as i32))
                 .ok_or(Error::Changed)?;
-            ids.push((step.result.clone().ok_or(Error::Changed)?, step.key.clone()));
+            ids.push((
+                step.result.clone().ok_or(Error::Changed)?,
+                step.key.clone(),
+                payload["computer_preferences"][&a.reference].clone(),
+            ));
         }
     }
     if ids.is_empty() {
         return Err(Error::Changed);
     }
     Ok((runtime.into(), ids))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_preferences_survive_page_edits_by_reference_outside_the_worker_plan() {
+        let mut plan = json!({"agents":[
+            {"ref":"writer","kind":"connected","program":"codex","repository_access":"edit"},
+            {"ref":"checker","kind":"connected","program":"claude"}
+        ]});
+        let prefs = preferences(&mut plan, None, false).unwrap();
+        assert_eq!(
+            plan["agents"][0],
+            json!({"ref":"writer","kind":"connected"})
+        );
+        let prior = json!({"computer_preferences":prefs});
+        plan["agents"].as_array_mut().unwrap().reverse();
+        let kept = preferences(&mut plan, Some(&prior), true).unwrap();
+        assert_eq!(kept, prefs);
+        describe(&mut plan, &kept);
+        assert_eq!(plan["agents"][1]["program"], "codex");
+        assert_eq!(plan["agents"][1]["repository_access"], "edit");
+        assert!(plan["agents"][0].get("repository_access").is_none());
+        assert_eq!(plan["agents"][0]["program"], "claude");
+    }
 }

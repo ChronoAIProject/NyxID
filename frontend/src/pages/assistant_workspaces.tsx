@@ -5,6 +5,7 @@ import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents"
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
 import { CreationNotice, CreationRepair } from "@/components/assistant/workspace-leadership";
+import { AgentKeys } from "@/components/assistant/workspace-agent-keys";
 import { AddComputer, ComputerStatus, ConnectComputer } from "@/components/assistant/workspace-computer";
 import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
 import { lazy, Suspense, useState, type ReactNode } from "react";
@@ -375,7 +376,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   const manage = role === "admin" || role === "owner";
   const participant = (manage || role === "member") && workspace.state === "active";
   const writable = participant && !workspace.stopped;
-  const computers = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP) && writable ? workspace.computer_runtimes : undefined;
+  const setupEnabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP) && writable;
+  const computers = setupEnabled ? workspace.computer_runtimes : undefined;
   const live = useWorkspaceStream(board, initial);
   const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
   // Keep the full directory for names and sharing. Only assignment options
@@ -497,6 +499,9 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
                 {computers?.includes(a.runtime_id) && a.state === "active" && a.owner.type === "member" &&
                   picker.member && a.owner.id === picker.member &&
                   <ConnectComputer board={board} agent={a.id} name={a.name} />}
+                {setupEnabled && workspace.key_runtimes?.includes(a.runtime_id) && ["active", "paused"].includes(a.state) &&
+                  a.owner.type === "member" && picker.member && a.owner.id === picker.member &&
+                  <AgentKeys board={board} agent={a.id} name={a.name} />}
                 <PublicDetails agent={a} />
                 <p className={secondary}>{a.enabled || a.state !== "active" ? label(a.state) : translateUi("Disabled")} · {picker.computers.has(a.runtime_id)
                   ? <ComputerStatus key={a.last_seen_at} seen={a.last_seen_at} /> : connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</p>
