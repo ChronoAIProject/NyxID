@@ -4820,6 +4820,19 @@ fn dispatch_service_tool<'a>(
                 .await;
             }
         }
+        if endpoint.path == crate::services::catalog_spec_registry::GITHUB_REFS
+            && endpoint.method == "PATCH"
+        {
+            Box::pin(github_reads::classify_ref(
+                state,
+                auth,
+                service,
+                endpoint,
+                &mut prepared,
+                billing_egress_permit,
+            ))
+            .await;
+        }
         let mut auto_allowed = match box_tool_future(|| {
             webhook_service_gate(
                 state,
@@ -7285,6 +7298,19 @@ async fn handle_meta_call_tool(
             )
             .await;
         }
+    }
+    if endpoint.path == crate::services::catalog_spec_registry::GITHUB_REFS
+        && endpoint.method == "PATCH"
+    {
+        Box::pin(github_reads::classify_ref(
+            state,
+            auth,
+            service,
+            endpoint,
+            &mut prepared,
+            billing_egress_permit,
+        ))
+        .await;
     }
     let mut auto_allowed = match box_tool_future(|| {
         webhook_service_gate(

@@ -266,6 +266,11 @@ disabling workflows. The other reads, creating and updating variables,
 enabling workflows and both deletes publish immediately. Before rollback,
 drain new writers and deactivate the nine gated rows on both GitHub catalogs.
 
+`catalog:github-git-write-v1` gates the four [Git data writes](API_DISCOVERY.md#hosted-catalog-overlay-specs)
+until serving readers support the no-force update and branch confirmations.
+The Git commit lookup publishes immediately. Before rollback, drain these
+writers and deactivate the four rows on both GitHub catalogs.
+
 ### Saved-login create receipts
 
 `machine:saved-login-create-receipts-v1` covers keyed saved-login creation

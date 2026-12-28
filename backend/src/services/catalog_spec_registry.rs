@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock};
 const SPEC_PATH_PREFIX: &str = "/api/v1/catalog-specs/";
 const SPEC_PATH_SUFFIX: &str = "/openapi.json";
 pub(super) const GITHUB_CONTENTS: &str = "/repos/{owner}/{repo}/contents/{path}";
+pub(crate) const GITHUB_REFS: &str = "/repos/{owner}/{repo}/git/refs/{ref}";
 pub(super) const GITHUB_JOB_LOG: &str = "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs";
 pub(super) const GITHUB_MERGE: &str = "/repos/{owner}/{repo}/pulls/{pull_number}/merge";
 

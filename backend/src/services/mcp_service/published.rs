@@ -4,6 +4,8 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Prepared {
+    pub(super) git_branch_read: bool,
+    pub(super) git_ref: Option<Box<github::RefUpdate>>,
     pub(super) review_environments: Option<Box<str>>,
     pub(super) job_log: Option<Box<github::job_log::Options>>,
     pub(super) lark_message: Option<crate::services::lark_im_tool::MessageMode>,

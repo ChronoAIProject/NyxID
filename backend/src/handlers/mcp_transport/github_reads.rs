@@ -1,5 +1,5 @@
-//! Optional GitHub metadata for job logs and deployment reviews. Neither
-//! operation grants access to the corresponding read or prompts for it.
+//! Optional GitHub metadata for job logs, deployments and ref updates.
+//! No operation grants access to another read or prompts for it.
 use super::{AppState, AuthMethod, McpAuthContext, guest_service_refusal, mcp_exec_context};
 use crate::models::downstream_service::COLLECTION_NAME;
 use crate::services::{
@@ -9,7 +9,7 @@ use crate::services::{
     mcp_approval, mcp_service,
     mcp_service::{
         McpToolEndpoint, McpToolService, McpToolSource, PreparedProxyCall, ToolResponse,
-        github::{PENDING, job_log},
+        github::{Branch, PENDING, job_log},
     },
 };
 use serde_json::{Value, json};
@@ -89,7 +89,88 @@ pub(super) async fn prepare_review(
     Ok(())
 }
 
+// The branch name comes from the prepared PATCH. A lookup is evidence
+// only for that repository on the same connection, never a cached decision.
+pub(super) async fn classify_ref(
+    state: &AppState,
+    auth: &McpAuthContext,
+    service: &McpToolService,
+    endpoint: &McpToolEndpoint,
+    prepared: &mut PreparedProxyCall,
+    permit: BillingEgressPermit,
+) {
+    let Some(update) = prepared.git_ref_update() else {
+        return;
+    };
+    if auth.chat.as_ref().is_none_or(|c| c.guest)
+        || endpoint.name != "update_ref"
+        || endpoint.target_id.is_some()
+        || endpoint.async_operation.is_some()
+        || !catalog_operation(service, endpoint)
+    {
+        return;
+    }
+    let Some(name) = update.reference.strip_prefix("heads/") else {
+        return;
+    };
+    let Some((owner, repo)) = update.repo.split_once('/') else {
+        return;
+    };
+    let args = json!({"owner":owner,"repo":repo});
+    let lookup = async {
+        let repo = read(state, auth, service, &args, Metadata::Repository, permit).await?;
+        let default = repo["default_branch"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())?;
+        if name == default {
+            return Some(Branch::Default);
+        }
+        // At most three pages, sharing one deadline with the repository read.
+        for page in 1..=3 {
+            let rows = read(
+                state,
+                auth,
+                service,
+                &args,
+                Metadata::Branches(page),
+                permit,
+            )
+            .await?;
+            let rows = rows.as_array()?;
+            let mut matches = rows.iter().filter(|row| row["name"] == name);
+            if let Some(branch) = matches.next() {
+                let protected = branch["protected"].as_bool()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                return Some(if protected {
+                    Branch::Protected
+                } else {
+                    Branch::Ordinary
+                });
+            }
+            if rows.len() < 100 {
+                break;
+            }
+        }
+        None
+    };
+    if let Ok(Some(status)) = tokio::time::timeout(TIMEOUT, lookup).await {
+        update.status = status;
+    }
+}
+
+fn catalog_operation(service: &McpToolService, ep: &McpToolEndpoint) -> bool {
+    service
+        .durable_endpoint_metadata
+        .get(&ep.endpoint_id)
+        .is_some_and(|m| m.catalog_contract)
+}
+
+#[derive(Clone, Copy)]
 enum Metadata<'a> {
+    Repository,
+    Branches(u8),
     Job,
     Pending(&'a PreparedProxyCall),
 }
@@ -124,22 +205,36 @@ async fn read(
     if *effective_owner_id != actor {
         return None;
     }
-    let (name, path, id) = match metadata {
-        Metadata::Job => (
-            "get_workflow_job",
-            "/repos/{owner}/{repo}/actions/jobs/{job_id}",
-            "job_id",
-        ),
+    if !matches!(metadata, Metadata::Job) {
+        // A custom service with a similarly named write cannot trigger a GET.
+        state.db.collection::<mongodb::bson::Document>(COLLECTION_NAME)
+            .find_one(mongodb::bson::doc! {
+                "_id": catalog, "is_active": true, "created_by": "system",
+                "tools_manager_created": {"$ne": true}, "slug": {"$in":["api-github","api-github-pat"]}
+            })
+            .projection(mongodb::bson::doc! {"_id": 1})
+            .await.ok()??;
+    }
+    let mut params = json!({"owner":args["owner"],"repo":args["repo"]});
+    let (name, path) = match metadata {
+        Metadata::Job => {
+            params["job_id"] = args["job_id"].clone();
+            (
+                "get_workflow_job",
+                "/repos/{owner}/{repo}/actions/jobs/{job_id}",
+            )
+        }
         Metadata::Pending(_) => {
-            // A custom service with a similarly named POST cannot trigger a GET.
-            state.db.collection::<mongodb::bson::Document>(COLLECTION_NAME)
-                .find_one(mongodb::bson::doc! {
-                    "_id": catalog, "is_active": true, "created_by": "system",
-                    "tools_manager_created": {"$ne": true}, "slug": {"$in":["api-github","api-github-pat"]}
-                })
-                .projection(mongodb::bson::doc! {"_id": 1})
-                .await.ok()??;
-            ("list_pending_deployments", PENDING, "run_id")
+            params["run_id"] = args["run_id"].clone();
+            ("list_pending_deployments", PENDING)
+        }
+        Metadata::Repository => ("get_repo", "/repos/{owner}/{repo}"),
+        Metadata::Branches(page) => {
+            if page > 1 {
+                params["page"] = json!(page);
+            }
+            params["per_page"] = json!(100);
+            ("list_branches", "/repos/{owner}/{repo}/branches")
         }
     };
     let endpoint = service.endpoints.iter().find(|ep| {
@@ -148,10 +243,22 @@ async fn read(
             && ep.path == path
             && ep.target_id.is_none()
             && ep.async_operation.is_none()
-            && mcp_service::producer_operation_generation(service, ep).is_some()
+            && match metadata {
+                Metadata::Repository | Metadata::Branches(_) => catalog_operation(service, ep),
+                _ => mcp_service::producer_operation_generation(service, ep).is_some(),
+            }
     })?;
-    let params = json!({"owner":args["owner"],"repo":args["repo"],(id):args[id]});
-    let prepared = mcp_service::prepare_proxy_tool_call(service, endpoint, &params).ok()?;
+    let mut prepared = mcp_service::prepare_proxy_tool_call(service, endpoint, &params).ok()?;
+    if matches!(metadata, Metadata::Repository | Metadata::Branches(_)) {
+        prepared.require_github_branch_source();
+        let expected = path
+            .replace("{owner}", args["owner"].as_str()?)
+            .replace("{repo}", args["repo"].as_str()?);
+        if prepared.canonical_path().ok()?.as_policy_path() != expected || !prepared.effects().reads
+        {
+            return None;
+        }
+    }
     if let Metadata::Pending(review) = metadata
         && prepared.canonical_path().ok()? != review.canonical_path().ok()?
     {
