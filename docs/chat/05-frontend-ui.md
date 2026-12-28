@@ -1206,6 +1206,11 @@ Show a nested lead in the department they lead and identify additional
 memberships outside the parent. Other shared agents appear in each department.
 Shorten a nested heading by removing its parent's full name when a nonempty
 suffix remains. Preserve the full name for hover and assistive technology.
+On the desktop Team graph, each department has its own box containing
+its agents. Stack child boxes below their parent in the same column.
+A line on the left connects the parent to each child. Announce the
+parent on the child box and its fold button. Keyboard order follows
+the parent, its agents and each child branch before the next sibling.
 Folding a department hides its entire branch. Counts cover distinct agents
 shown in the branch, including folded descendants.
 

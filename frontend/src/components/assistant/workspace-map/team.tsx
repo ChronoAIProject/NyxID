@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Circle, CircleDot, Clock3, Folder, Link2, PauseCircle, Unplug } from "lucide-react";
 import { AgentAvatar } from "../nyxbot-agent-avatar";
 import { translateUi as t } from "@/i18n/use-ui-translation";
@@ -105,15 +105,32 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
   const counts = new Map<Group, number>();
   roots.forEach(summarize);
 
-  function branch(group: Group, depth: number): ReactNode {
+  const graph = !outline && !compactAgent;
+  const descriptionId = useId();
+  function branch(group: Group, depth: number, parent?: string): ReactNode {
     const { department: d, label, children, rows } = group;
     const count = counts.get(group)!;
     const closed = folded.has(d.id);
     const leadLabel = d.lead ? undefined : d.unknown_leader ? t("Lead · Someone else") : t("No leader");
-    return <section key={d.id} aria-label={d.name} className={depth
+    const belongsTo = graph && parent ? descriptionId + d.id : undefined;
+    const descendants = !closed && children.map((child, i) => {
+      const next = branch(child, depth + 1, d.name);
+      if (!graph) return next;
+      // Each rail starts at the previous box or subtree. The last one ends
+      // level with the child heading, even when a sibling changes height.
+      const last = i === children.length - 1;
+      return <li key={child.department.id} className="relative pl-6 pt-3">
+        <span aria-hidden className={`pointer-events-none absolute left-3 top-0 w-3 border-l-2 border-line-strong ${last ? "h-8 rounded-bl-lg border-b-2" : "h-full"}`}>
+          {!last && <span className="absolute right-0 top-8 w-full border-t-2 border-line-strong" />}
+        </span>
+        {next}
+      </li>;
+    });
+    const box = <section key={d.id} aria-label={d.name} aria-describedby={belongsTo} className={depth && !graph
       ? `min-w-0 border-t border-line ${depth <= 4 ? "ml-3 border-l" : ""}`
       : `${card} min-w-0`}>
-      <button type="button" aria-expanded={!closed}
+      {belongsTo && <span id={belongsTo} className="sr-only">{t("Part of {{key}}", { key: parent })}</span>}
+      <button type="button" aria-expanded={!closed} aria-describedby={belongsTo}
         className="assistant-ui flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-[10px] px-3 py-2 text-left hover:bg-overlay focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep"
         onClick={() => {
           const next = new Set(folded);
@@ -139,9 +156,11 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
             </div>;
           })}
         </div>
-        {children.map(child => branch(child, depth + 1))}
+        {!graph && descendants}
       </>}
     </section>;
+    if (!graph) return box;
+    return <>{box}{!closed && children.length > 0 && <ul>{descendants}</ul>}</>;
   }
 
   const chief = coordinator && agents.get(coordinator);
