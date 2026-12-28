@@ -3,6 +3,8 @@ mod context;
 mod envelope;
 mod error;
 mod fingerprint;
+#[cfg(test)]
+mod known_answers;
 
 use std::fmt;
 
@@ -52,7 +54,7 @@ impl fmt::Debug for NodeKeypair {
 }
 
 pub fn generate_node_keypair() -> NodeKeypair {
-    let secret = StaticSecret::random_from_rng(OsRng);
+    let secret = StaticSecret::random();
     let public = PublicKey::from(&secret);
     NodeKeypair {
         private_key: Zeroizing::new(secret.to_bytes()),
@@ -67,7 +69,7 @@ pub fn encrypt(
 ) -> Result<CiphertextEnvelope> {
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
-    let admin_secret = StaticSecret::random_from_rng(OsRng);
+    let admin_secret = StaticSecret::random();
     encrypt_with_secret_and_nonce(plaintext, recipient_pubkey, context, admin_secret, nonce)
 }
 

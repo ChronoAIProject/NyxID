@@ -1177,7 +1177,7 @@ fn parse_yaml_spec(body: &[u8]) -> Result<serde_json::Value, YamlSpecError> {
         // YAML 1.2 core schema, as OpenAPI specifies: `yes`/`no`/`on`/`off` stay strings.
         strict_booleans: true,
         // `.inf`/`.nan` have no JSON number form; keep them as strings.
-        reject_non_finite_typeless_float: false,
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::AsString,
         // Errors carry a line and column, never a snippet of the fetched document.
         with_snippet: false,
     }
@@ -1528,6 +1528,26 @@ paths:
             operations,
             [("DELETE", "/workflows/{id}"), ("GET", "/workflows")]
         );
+    }
+
+    #[tokio::test]
+    async fn yaml_non_finite_scalars_stay_strings_including_json_fallback() {
+        let spec = parse_spec(
+            "openapi: 3.1.0\nx-values: [.nan, .NaN, .inf, +.INF, -.Inf, 1e999, -1e999, 1.25, '1e999']\n",
+        )
+        .await
+        .expect("YAML spec");
+        assert_eq!(
+            spec["x-values"],
+            serde_json::json!([
+                ".nan", ".nan", ".inf", ".inf", "-.inf", ".inf", "-.inf", 1.25, "1e999"
+            ])
+        );
+        // An overflowing JSON number sends this document through the same YAML parser.
+        let fallback = parse_spec(r#"{"openapi":"3.1.0","x-value":1e999}"#)
+            .await
+            .expect("YAML flow mapping");
+        assert_eq!(fallback["x-value"], ".inf");
     }
 
     #[tokio::test]
