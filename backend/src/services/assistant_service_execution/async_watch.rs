@@ -96,6 +96,14 @@ pub(crate) fn async_contract_binding(
 }
 
 impl AsyncContinuation {
+    pub(super) fn workspace_watch(&self) -> Option<&AsyncServiceOperation> {
+        self.watch.workspace_run_id.as_ref().map(|_| &self.watch)
+    }
+
+    pub(super) async fn binding(&self, db: &Database) -> AppResult<String> {
+        watch_binding(db, &self.watch).await
+    }
+
     pub(crate) fn new(
         watch: &AsyncServiceOperation,
         endpoint: &mcp_service::McpToolEndpoint,
@@ -232,10 +240,13 @@ impl AsyncContinuation {
             json!({w.contract.id_parameter.clone():crate::services::cma_operation::poll_id(w)});
         mcp_service::prepare_proxy_tool_call(service, endpoint, &args)?
             .authorize_agent_operations(&auth.assistant_operation_scopes, service, endpoint)?;
-        let fresh =
+        let fresh = if w.workspace_run_id.is_some() {
+            Box::pin(acks::workspace_watch_chat(db, &key, w)).await?
+        } else {
             acks::chat_for_key_version(db, &w.user_id, Some(&w.api_key_id), chat.key_version, None)
                 .await?
-                .ok_or_else(denied)?;
+                .ok_or_else(denied)?
+        };
         if fresh.agent_id != w.agent_id || fresh.conversation_id != w.conversation_id {
             return Err(denied());
         }
@@ -334,7 +345,7 @@ impl AsyncContinuation {
         let service = super::super::user_service_service::find_user_service_by_id(db, connection)
             .await?
             .ok_or_else(denied)?;
-        let binding = connection_binding(db, connection, &chat.api_key_id).await?;
+        let binding = watch_binding(db, &self.watch).await?;
         let mut authority = self.clone();
         let instruction_covered = instruction::covered(db, chat, &service).await?;
         if instruction_covered && authority.watch.instruction_receipt_version != 1 {

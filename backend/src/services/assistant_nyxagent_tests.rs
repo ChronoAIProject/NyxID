@@ -7334,6 +7334,8 @@ fn async_delivery_keeps_original_platform_proof_and_fresh_execution_origin_separ
         report_provenance: crate::models::assistant_conversation::REPORT_PROVENANCE_V1,
     };
     let watch = AsyncServiceOperation {
+        workspace_run_id: None,
+        workspace_service: None,
         cma_signin_notified: false,
         meta_contexts: Vec::new(),
         artifact_catalog_service_id: None,

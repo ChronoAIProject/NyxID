@@ -94,7 +94,14 @@ const cost = z.object({
   status: z.enum(["hidden", "unknown", "reported", "incomplete"]),
   spend_micros: counter.nullish(),
 });
+export const serviceWork = {
+  local_working: z.boolean().optional(),
+  service_wait: z.object({
+    item: itemId, agent: id("agt"), service: z.string(), since: z.iso.datetime({ offset: true }),
+  }).optional(),
+};
 export const workItem = z.object({
+  ...serviceWork,
   revision: z.number().int().positive().optional(),
   due_at: z.string().nullish(),
   started_from: z.object({ id: itemId, key: z.string() }).optional(),

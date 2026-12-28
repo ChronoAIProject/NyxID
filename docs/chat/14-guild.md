@@ -620,6 +620,14 @@ open ask counts can be absent. A `waits` page summarizes open item asks
 from `listAsks` by recipient, kind, item and any confirmed reason for passing
 it on. It supplies the waiting person or reviewer without a lookup per agent.
 
+The team map and tree use `local_working` for a live NyxID job even when
+Guild omits the assignment. Only the personal agent's owner gets
+`service_wait`, on a visible item or an assignment visible in the team
+response. The Work map and item use the same annotation. Show the item,
+service name and time the job started, and say that the agent is working
+and waiting for its own job. Other viewers get only the working indicator.
+Never expose a watch ID, private result, callback or inferred job URL.
+
 The `work_tree` view takes an item in the workspace and calls `getWorkTree`
 once per page. It returns the goal ID, parent and blocker links, assignment,
 last holder, open ask recipients, handoff counts, named agents and visible
@@ -1545,12 +1553,13 @@ A completed model turn can report a blocked task. When a required step cannot
 be completed or resolved by asking, return only the JSON object
 `{"nyxid_work":"blocked","reason":"brief public reason"}`. The worker accepts
 one optional plain or JSON code fence. After the credential check, a top-level
-object containing `nyxid_work` fails the item with non-retryable `cannot_complete`.
+object containing `nyxid_work` fails the item with non-retryable `cannot_complete`
+unless the run is [waiting for its own service job](#connected-service-jobs).
 Show a reason of at most 500 characters in the work page and the chat notice.
 Use a generic reason for malformed objects and blank or oversized reasons.
 Ordinary prose mentioning the field remains a result.
 
-Revoke the checkpoint on withdrawal, reassignment, closure or a refused
+Revoke the approval checkpoint on withdrawal, reassignment, closure or a refused
 claim. When an approval wait ends without continuation, record a pending
 resume on the ended run in the same write. The runtime calls `resumeWorkItem`
 with that run ID and one stable key even after archive. Retry temporary
@@ -2068,7 +2077,7 @@ delivery and sending are verified end to end.
 
 Include the reviewer and limit in the approval summary and the exact create
 request. For a pending work approval the private card also shows the one-line
-title, full goal and acceptance criteria. Agent and coordinator questions show
+title, full goal, acceptance criteria and any predecessor. Questions show
 the recipient and full question, including whether work waits for a reply.
 Keep request bodies separate from the summary and the message continuation
 marker. The original private channel gets the title where applicable, the
@@ -2119,6 +2128,27 @@ consumes the pending correction once, retains prior metering and checks the
 same share and billing owner. Each changed submission gets a fresh key.
 An uncertain submission retains its sealed body and key. The execution key
 cannot act between turns and is retired on termination.
+
+### Connected service jobs
+
+A personal specialist's [connected-service watch](../NYXBOT_SERVICE_EXECUTION.md)
+belongs to the exact held run, originating turn, private thread, owner, agent
+and execution key. A completed round that gives no result or reports a block
+waits for its open jobs. Carry them through part and question waits, answers,
+guidance and lease takeover. Brief the agent on outstanding jobs so it avoids
+submitting them twice. A genuine final result still follows ordinary delivery.
+Ending the run retires local observation and the execution key. The remote
+job may continue.
+
+Use the same 24-hour wait, heartbeat, stop, withdrawal and synthesis limits
+as for parts. A submission in progress or waiting for a service keeps its
+own shorter deadline. Only the leased watch can read its declared operations
+between turns under the original grant. A later turn lends it no authority.
+Bind ready outcomes to the next admitted turn once. Quote the encrypted
+result as untrusted data, including failure, loss of service access or expiry,
+and let the agent decide how to proceed. Keep the last synthesis round for
+all outstanding outcomes. Organization watches retain their separate
+cancellation-only rules across key rotation.
 
 ## Work and return routing
 
@@ -2205,8 +2235,10 @@ engineering and checks to review. Respect requests to skip review. A
 reviewer must be independent of the author. Use the reviewer on the same
 item for review rounds. In a handoff identify the prior part by key and
 task and carry its actual branch or pull request when known.
-When a part fails for lack of a fact, finish with a clear result or failure
-naming the missing fact. Text inside a failure never creates a question.
+When a missing fact prevents progress, the coordinator can explicitly ask
+the person who gave the goal. If asking is unavailable, finish with a clear
+result or failure naming the missing fact. Text inside a failure never
+creates a question.
 The receiving agent's owner settings and rules govern what it can do.
 
 The native tools use a live private owner turn, a verified private owner
@@ -2281,9 +2313,10 @@ overrides. Do not publish different agent names to the workspace.
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. During held work follow `next_cursor` for public descriptions, active departments, their guidance and eligible agents. Page held agents by ID after the last ID shown, independently of live availability. Join continued text in order by department ID. Restart the read if its revision changes between fragments. Never return private resources or key references. |
 | `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. With `q`, search all states by title words or exact key and state what was searched. Normalize keys to uppercase. Both board and chat fill a page across up to five service reads, keeping the cursor even on empty pages. With `month`, read [monthly costs](#activity-and-costs). Keep the same filters for every cursor. |
 | `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure, and separate item and parts costs in private. Missing and inaccessible work look alike. During a held run use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
-| `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID and optionally its `department_id`. Show the department on the approval. Verify active membership including the lead before first dispatch. Keep both IDs on the exact request through replay. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
+| `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID and optionally its `department_id`. For a part that builds on a completed sibling, set `predecessor` to that part’s key or ID. Show the dependency on the approval. Resolve only a completed direct child of the held parent and seal its ID in `blocked_by`. Its result is available in the next part’s briefing and through the direct blocker read. Show the department on the approval. Verify active membership including the lead before first dispatch. Keep both IDs on the exact request through replay. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
 | `nyxid__guild_send_message` | Send text to one listed contact. During held work this needs no card in any mode. In private chat and a W19 return this is a Change. Auto and Full access send directly. Ask every time shows the recipient, workspace and exact message on one owner card. A message cannot restart work or change access. |
+| `nyxid__guild_ask_person` | Change. The coordinator holding the root can ask its active originator for a missing fact and pause the goal. Supply only the workspace selection and question text, plus the one-use approval when required. |
 | `nyxid__guild_ask_agent` | Change. On a held item ask an eligible agent. Set wait only if blocked. |
 | `nyxid__guild_ask_coordinator` | Change. One outstanding question per workspace and conversation. NyxID connections omit `workspace_read`, so discovery and workspace lists omit this tool. A direct call denied for missing scope points to the assigning agent through workspace contacts. |
 
@@ -2527,6 +2560,22 @@ unavailable, show a generic member label. Without a creator reference use
 the service-selected run or next briefing, taking the message as its agent
 without a run. No message conveys private context or a permission. The Map and Activity show
 the two parties and load text only through the authorized item view.
+
+For a question to the person, use the ordinary Change policy. Auto needs no
+card. Ask every time shows the full question and the wait. Check the held
+root, coordinator, original member and current membership. Persist one
+encrypted request on the run and fence further calls. Send under Acting-Run
+with a stable key and no escalation. Seal the returned ask ID into the
+pause and release the lease. Guild reoffers the goal when the ask closes,
+including when it closed before the pause. Never send a resume request
+for this wait. Only a fresh matching claim, checkpoint, higher fence and
+the original member’s verified answer to that exact question continue the
+same thread. Read the ask directly even if outside the briefing window.
+A canceled or mismatched answer triggers the interruption guard. A refused
+offer cannot consume the question. Withdrawal, reassignment or closure
+revokes the checkpoint. The wait uses the work receipt lifetime independently
+of any earlier approval deadline. The answer grants no permission.
+Require fleet support before writing the checkpoint.
 
 Reserve encrypted communication intents on `guild_links`. Coalesce the
 same turn, destination and payload under a single operation key. Retry

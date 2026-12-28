@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 pub struct Execution {
     pub run_id: String,
     pub worker_epoch: i64,
+    /// Some marks a service-job synthesis. Only the listed results are bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_results: Option<Vec<String>>,
     pub round: i32,
     pub share_generation: i64,
     #[serde(

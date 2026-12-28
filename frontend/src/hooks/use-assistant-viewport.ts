@@ -6,7 +6,6 @@ export function useAssistantViewport() {
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;
-    const viewport = window.visualViewport;
     const roots = [document.documentElement, document.body];
     const previous = roots.map((root) => ({
       overflow: root.style.overflow,
@@ -17,20 +16,9 @@ export function useAssistantViewport() {
       root.style.overscrollBehavior = "none";
     }
 
-    function sync() {
-      // Keep the existing layout during pinch zoom so magnification can pan.
-      if (!element || !viewport || viewport.scale !== 1) return;
-      element.style.height = `${viewport.height}px`;
-      element.style.top = `${viewport.offsetTop}px`;
-    }
-    sync();
-    viewport?.addEventListener("resize", sync);
-    viewport?.addEventListener("scroll", sync);
-    window.addEventListener("resize", sync);
+    const reset = fitAssistantViewport(element);
     return () => {
-      viewport?.removeEventListener("resize", sync);
-      viewport?.removeEventListener("scroll", sync);
-      window.removeEventListener("resize", sync);
+      reset();
       roots.forEach((root, index) => {
         root.style.overflow = previous[index]!.overflow;
         root.style.overscrollBehavior = previous[index]!.overscrollBehavior;
@@ -39,4 +27,25 @@ export function useAssistantViewport() {
   }, []);
 
   return ref;
+}
+
+// Portalled chat panels also follow the on-screen keyboard. Only the shell
+// owns the document scroll lock.
+export function fitAssistantViewport(element: HTMLDivElement) {
+  const viewport = window.visualViewport;
+  function sync() {
+    // Keep the existing layout during pinch zoom so magnification can pan.
+    if (!viewport || viewport.scale !== 1) return;
+    element.style.height = `${viewport.height}px`;
+    element.style.top = `${viewport.offsetTop}px`;
+  }
+  sync();
+  viewport?.addEventListener("resize", sync);
+  viewport?.addEventListener("scroll", sync);
+  window.addEventListener("resize", sync);
+  return () => {
+    viewport?.removeEventListener("resize", sync);
+    viewport?.removeEventListener("scroll", sync);
+    window.removeEventListener("resize", sync);
+  };
 }

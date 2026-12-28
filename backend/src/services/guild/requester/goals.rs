@@ -18,6 +18,7 @@ const LIST: &str = "guild_list_workspaces";
 pub(crate) const CREATE: &str = "guild_create_work";
 pub(crate) const CONTACTS: &str = "guild_list_contacts";
 pub(crate) const SEND: &str = "guild_send_message";
+pub(crate) const PERSON: &str = "guild_ask_person";
 pub(crate) const ASK: &str = "guild_ask_agent";
 pub(crate) const COORDINATOR: &str = "guild_ask_coordinator";
 
@@ -42,7 +43,7 @@ pub(crate) fn request_review(
                 .map_err(|_| invalid())?
                 .unwrap_or_default(),
         },
-        Some(ASK | COORDINATOR) => WorkspaceRequestReview {
+        Some(ASK | PERSON | COORDINATOR) => WorkspaceRequestReview {
             title: None,
             text: outgoing::message_text(args)?.into(),
             criteria: Vec::new(),
@@ -65,10 +66,10 @@ pub(crate) fn call(params: &Value) -> bool {
     name.as_str().is_some_and(native)
 }
 pub(crate) fn writes(name: &str) -> bool {
-    matches!(name, CREATE | SEND | ASK | COORDINATOR)
+    matches!(name, CREATE | SEND | ASK | PERSON | COORDINATOR)
 }
 fn collaboration(name: &str) -> bool {
-    matches!(name, CONTACTS | SEND | ASK | COORDINATOR)
+    matches!(name, CONTACTS | SEND | ASK | PERSON | COORDINATOR)
 }
 pub(crate) const TOOLS: &[&str] = &[
     LIST,
@@ -79,6 +80,7 @@ pub(crate) const TOOLS: &[&str] = &[
     CONTACTS,
     SEND,
     ASK,
+    PERSON,
     COORDINATOR,
 ];
 const MAX_BYTES: usize = 16 * 1024;
@@ -97,7 +99,7 @@ pub(crate) fn schema(name: &str) -> Value {
             properties["cursor"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
         }
         CONTACTS => {}
-        SEND | ASK | COORDINATOR => {
+        SEND | ASK | PERSON | COORDINATOR => {
             required.push("text");
             properties["text"] = text(8000);
             if name == SEND {
@@ -132,6 +134,7 @@ pub(crate) fn schema(name: &str) -> Value {
             }}});
             properties["criteria"] = json!({"type":"array","items":text(1000),"maxItems":10});
             properties["agent_id"] = json!({"type":"string","pattern":"^agt_[A-Za-z0-9]{26}$","description":"Only for a child during assigned work. Omit in chat."});
+            properties["predecessor"] = json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,100}$","description":"For a handoff, key or ID of a completed part of this assignment whose result the new part needs. Omit in chat."});
             properties["department_id"] = json!({"type":"string","pattern":"^dep_[A-Za-z0-9]{26}$","description":"For a child, the matching department of agent_id from guild_list_agents. Omit in chat."});
             properties["acknowledgement_id"] = text(64);
         }
@@ -166,6 +169,9 @@ pub(crate) fn description(name: &str) -> &'static str {
         }
         SEND => {
             "Pass the person's instruction to one contact from guild_list_contacts. A live worker can hear it now. It grants no access and starts no work. Never include credentials, private conversation or notes. Do not resend a pending message. After acceptance say in one sentence whom you told and what you said."
+        }
+        PERSON => {
+            "Ask the person who gave this goal for one missing fact. Only the coordinator holding the goal can ask. End the turn after asking. The same task continues with the answer."
         }
         ASK => {
             "Ask an eligible workspace agent a question about the current assignment. An answer arrives automatically. Use wait only when blocked."
@@ -394,11 +400,26 @@ pub(crate) async fn visible(db: &Database, c: &ChatAuthority) -> AppResult<Vec<&
     let s = Box::pin(scope(db, c, None)).await?;
     let enabled = live(db).await?;
     let owner = s.shares.is_empty() && Box::pin(delegated::visible(db, c)).await?;
+    let person = if let Some(Authority::Worker(m)) = &c.guild {
+        enabled
+            && m.round < limits::SYNTHESIS_ROUNDS
+            && registration::capability_ready(db, super::super::PERSON_QUESTION_READINESS).await?
+            && db
+                .collection::<Document>(guild_run::COLLECTION_NAME)
+                .find_one(
+                    doc! {"_id":&m.run_id,"parent_hash":null,"$expr":{"$eq":["$root","$item"]}},
+                )
+                .projection(doc! {"_id":1})
+                .await?
+                .is_some()
+    } else {
+        false
+    };
     Ok(TOOLS
         .iter()
         .copied()
         .filter(|&name| {
-            if s.message_card.is_some() && name != SEND {
+            if (name == PERSON && !person) || (s.message_card.is_some() && name != SEND) {
                 return false;
             }
             if collaboration(name)
@@ -597,7 +618,7 @@ async fn workspaces(
                 "required":schema(CREATE)["required"],
                 "goal":schema(CREATE)["properties"]["goal"]["description"],
                 "named_agent_in":"goal","external_reference_in":"goal",
-                "external_read_required":false,"omit":["agent_id","department_id"]
+                "external_read_required":false,"omit":["agent_id","department_id","predecessor"]
             }
         });
     }
@@ -644,6 +665,7 @@ pub(crate) struct Prepared {
     selected: Option<(usize, Access)>,
     private_source: Option<String>,
     request: Option<create::Request>,
+    person: Option<guild_client::contract::ids::MemberId>,
     pub summary: Option<String>,
     pub label: Option<crate::models::assistant_message::WorkspaceAgentLabel>,
     waiting_for_agent: Option<&'static str>,
@@ -697,6 +719,7 @@ pub(crate) async fn prepare(
         selected: None,
         private_source,
         request: None,
+        person: None,
         summary: None,
         label: None,
         waiting_for_agent: None,
@@ -744,19 +767,43 @@ pub(crate) async fn prepare(
     }
     if let Some(Authority::Worker(m)) = &c.guild
         && m.round >= limits::SYNTHESIS_ROUNDS
-        && (name == CREATE || (name == ASK && args["wait"] == true))
+        && (matches!(name, CREATE | PERSON) || (name == ASK && args["wait"] == true))
     {
         return Err(AppError::ValidationError(create::FINAL_ROUND.into()));
     }
     if collaboration(name) {
         if !live(&state.db).await?
             || (writes(name) && share.tools != Tools::ReadAndCreate)
-            || (name == ASK && !matches!(&c.guild, Some(Authority::Worker(_))))
+            || (matches!(name, ASK | PERSON) && !matches!(&c.guild, Some(Authority::Worker(_))))
         {
             return Err(unavailable());
         }
-        if matches!(name, SEND | ASK | COORDINATOR) {
+        if matches!(name, SEND | ASK | PERSON | COORDINATOR) {
             outgoing::message_text(args)?;
+        }
+        if name == PERSON {
+            let run = contacts::held(&state.db, &prepared.scope.thread, share)
+                .await?
+                .ok_or_else(invalid)?;
+            if !registration::capability_ready(&state.db, super::super::PERSON_QUESTION_READINESS)
+                .await?
+                || !a
+                    .info
+                    .coordinator
+                    .as_ref()
+                    .map_or_else(|| c.is_orchestrator(), |id| id == &a.creator)
+            {
+                return Err(unavailable());
+            }
+            prepared.person = Some(
+                Box::pin(worker::question::originator(&a.directory, &run))
+                    .await?
+                    .ok_or_else(unavailable)?,
+            );
+            prepared.summary = Some(format!(
+                "Ask the person who gave the goal in {}. People with access can read the question. Work will wait for their answer.",
+                facts::text(&a.info.name, 100)
+            ));
         }
         if matches!(name, ASK | COORDINATOR) {
             let id = if name == ASK {
@@ -849,7 +896,18 @@ pub(crate) async fn prepare(
                 ));
             }
         };
+        let held = Box::pin(contacts::held(&state.db, &prepared.scope.thread, share)).await?;
+        let predecessor = if let Some(value) = args.get("predecessor") {
+            let key = crate::services::assistant_workspaces::operations::Search::normalized(
+                value.as_str().ok_or_else(invalid)?,
+            );
+            let run = held.as_ref().ok_or_else(invalid)?;
+            Some(Box::pin(create::predecessor(&a, run, &key)).await?)
+        } else {
+            None
+        };
         let request = create::Request {
+            predecessor: predecessor.as_ref().map(|(id, _)| id.clone()),
             department,
             workspace: Some(a.workspace.clone()),
             operation: Uuid::new_v4(),
@@ -871,9 +929,7 @@ pub(crate) async fn prepare(
         let body = create::body(&request).map_err(|_| {
             AppError::ValidationError("Check the goal and result fields. Use unique field names and leave out credentials.".into())
         })?;
-        if let Some(run) =
-            Box::pin(contacts::held(&state.db, &prepared.scope.thread, share)).await?
-        {
+        if let Some(run) = held {
             create::check_parts(&state.db, &run, body).await?;
         }
         let work = Box::pin(a.start_for(&state.db, share, c.guild.as_ref())).await?;
@@ -899,6 +955,12 @@ pub(crate) async fn prepare(
             }
         ));
         if let Some(summary) = &mut prepared.summary {
+            if let Some((_, key)) = predecessor {
+                summary.push_str(&format!(
+                    " The agent can read the result of {}.",
+                    facts::text(&key, 100)
+                ));
+            }
             if let Some(id) = &request.department {
                 let department = Box::pin(a.department(id, &request.target)).await?;
                 summary.push_str(&format!(" The department is {department}."));
@@ -954,6 +1016,23 @@ impl Prepared {
             let share = &self.scope.shares[i];
             if let Some(request) = self.request {
                 return Box::pin(start(state, &self.scope, share, &a, request)).await;
+            }
+            if name == PERSON {
+                let run = contacts::held(&state.db, &self.scope.thread, share)
+                    .await?
+                    .ok_or_else(invalid)?;
+                Box::pin(worker::question::request(
+                    state,
+                    &run,
+                    self.person.ok_or_else(invalid)?,
+                    outgoing::message_text(args)?,
+                    a.info.coordinator.is_some(),
+                ))
+                .await?;
+                return Ok((
+                    json!({"pending":true,"instructions":"End this turn. Work will wait for the person's answer. Do not repeat the question."}),
+                    false,
+                ));
             }
             if collaboration(name) {
                 let (mut data, error) = Box::pin(outgoing::tool(

@@ -465,13 +465,14 @@ impl Directory {
         workspace: &WorkspaceId,
         actor: &str,
     ) -> Result<Option<String>, DirectoryError> {
-        self.membership(workspace, actor, false).await
+        self.membership(workspace, |m| m.subject == actor, false)
+            .await
     }
 
-    async fn membership(
+    pub(super) async fn membership(
         &self,
         workspace: &WorkspaceId,
-        actor: &str,
+        matches: impl Fn(&guild_client::contract::org::Member) -> bool,
         read_only: bool,
     ) -> Result<Option<String>, DirectoryError> {
         let mut query = PageQuery {
@@ -484,11 +485,7 @@ impl Directory {
                 .list_members(workspace, &query)
                 .await
                 .map_err(|e| self.rejected(&e))?;
-            if let Some(row) = page
-                .items
-                .into_iter()
-                .find(|m| m.subject == actor && m.active)
-            {
+            if let Some(row) = page.items.into_iter().find(|m| m.active && matches(m)) {
                 if row.effective_role.is_none_or(|role| {
                     !read_only && role == guild_client::contract::org::Role::Viewer
                 }) {
@@ -749,7 +746,10 @@ pub(crate) async fn agent_spend(
             if !binding.matches(&share) {
                 return None;
             }
-            directory.membership(workspace, actor, true).await.ok()??;
+            directory
+                .membership(workspace, |m| m.subject == actor, true)
+                .await
+                .ok()??;
             let current = directory
                 .client
                 .get_agent(workspace, &agent, &Default::default())
@@ -792,7 +792,10 @@ pub(crate) async fn agent_spend(
             {
                 return None;
             }
-            directory.membership(workspace, actor, true).await.ok()??;
+            directory
+                .membership(workspace, |m| m.subject == actor, true)
+                .await
+                .ok()??;
             one.spend_micros
         };
         if let Ok(Some(amount)) = tokio::time::timeout_at(deadline, Box::pin(read)).await

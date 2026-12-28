@@ -3303,7 +3303,8 @@ pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde
         | "nyxid__guild_list_agents"
         | "nyxid__guild_get_work"
         | "nyxid__guild_list_open_work" => (true, false, true),
-        "nyxid__guild_ask_agent"
+        "nyxid__guild_ask_person"
+        | "nyxid__guild_ask_agent"
         | "nyxid__guild_ask_coordinator"
         | "nyxid__guild_send_message"
         | "nyxid__guild_create_work" => (false, false, true),
@@ -3376,6 +3377,7 @@ pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
         "nyxid__guild_create_work" => "Start workspace work",
         "nyxid__guild_list_contacts" => "List workspace contacts",
         "nyxid__guild_send_message" => "Send a workspace message",
+        "nyxid__guild_ask_person" => "Ask the person who gave the goal",
         "nyxid__guild_ask_agent" => "Ask a workspace agent",
         "nyxid__guild_ask_coordinator" => "Ask the workspace coordinator",
         "nyxid__task_status" => "Read task execution status",
@@ -7289,7 +7291,7 @@ async fn execute_tool_resolved_inner(
             ..
         } = &service.source
     {
-        super::assistant_service_execution::verify_resolved(
+        super::assistant_service_execution::verify_mcp_resolved(
             db,
             encryption_keys,
             chat,
@@ -7297,6 +7299,7 @@ async fn execute_tool_resolved_inner(
             &target,
             prepared.method.as_str(),
             &prepared.path,
+            prepared.async_continuation.as_ref(),
         )
         .await?;
         let mut operation = super::assistant_service_execution::http_operation(

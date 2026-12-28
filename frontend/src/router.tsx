@@ -57,6 +57,7 @@ import { normalizeAdminAuditLogSearch } from "@/lib/admin-audit-log";
 import { normalizeAdminOAuthClientSearch } from "@/lib/admin-oauth-clients";
 import { validateSettingsSearch, withAccountPanelSearch } from "@/lib/assistant/account-panel-search";
 import { parseAssistantSearch } from "@/lib/assistant/search";
+import { workspaceChatSearch } from "@/lib/assistant/workspace-chat";
 import { ASSISTANT_LAYOUT_ID } from "@/lib/assistant/shell-routes";
 import { parseSkillGallerySearch } from "@/lib/assistant/skill-templates";
 import { discardUnrelatedSkillSetup } from "@/lib/assistant/skill-template-handoff";
@@ -893,8 +894,9 @@ const assistantWorkspacesRoute = createRoute({
   getParentRoute: () => assistantLayout,
   beforeLoad: standaloneAuthBeforeLoad,
   validateSearch: withAccountPanelSearch((search: Record<string, unknown>): {
-    workspace?: string; recurring?: string; item?: string; ask?: string; map?: "team" | "work"; tree?: true; activity?: 1;
+    workspace?: string; recurring?: string; item?: string; ask?: string; map?: "team" | "work"; tree?: true; activity?: 1; chat?: string;
   } => ({
+    ...(typeof search.chat === "string" && workspaceChatSearch(search.chat) ? { chat: search.chat } : {}),
     ...(typeof search.ask === "string" ? { ask: search.ask } : {}),
     ...(typeof search.recurring === "string" ? { recurring: search.recurring } : {}),
     ...(search.activity === 1 ? { activity: 1 as const } : {}),

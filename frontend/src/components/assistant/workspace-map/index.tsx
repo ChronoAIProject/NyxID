@@ -1,11 +1,11 @@
 import { offMessage, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { useState, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ListTree, MessageCircle, Network } from "lucide-react";
+import { ListTree, Network } from "lucide-react";
+import { WorkspaceAgentChat } from "../workspace-chat";
 import { useMediaQuery } from "@/hooks/use-media-query";
-import { useFeature } from "@/hooks/use-feature-flag";
+import { useOpenWorkspaceChat } from "../workspace-chat-context";
 import { ApiError } from "@/lib/api-error";
-import { FEATURE_FLAG } from "@/lib/feature-flags";
 import {
   useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
   type Board,
@@ -51,7 +51,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const desktop = useMediaQuery("(min-width: 768px)");
   const outline = tree || !desktop;
   const [create, setCreate] = useState(false);
-  const canChat = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const canChat = !!useOpenWorkspaceChat();
   const isTeam = mode === "team";
   const first = work.rows[0];
   const item = selected ?? first?.root_id ?? first?.id;
@@ -92,8 +92,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   ]);
   const who = (actor: schema.Actor) => names.get(actor.id ?? "") || (actor.type === "member" ? t("A person") : label(actor.type));
   const chat = (agent: Named) => canChat && agent.chat
-    ? <Link to="/assistant" search={{ agent: agent.chat.agent }} className={`assistant-ui ${focus} inline-flex shrink-0 items-center gap-1 rounded-lg px-1 py-0.5 type-secondary-emphasis text-violet-deep hover:bg-overlay`}>
-      <MessageCircle className="size-3.5" />{t("Chat")}</Link>
+    ? <WorkspaceAgentChat agent={agent.chat.agent} name={agent.name} />
     : <span className="min-w-0 text-right type-group-label text-text-tertiary" title={t("Chat unavailable here")}>{t("Chat unavailable here")}</span>;
   const goals = new Map<string, string>();
   for (const row of work.rows) {

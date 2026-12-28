@@ -1178,6 +1178,8 @@ async fn async_result_settlement_retains_original_destination_across_new_revisio
         }
         let now = chrono::Utc::now();
         let watch = AsyncServiceOperation {
+            workspace_run_id: None,
+            workspace_service: None,
             cma_signin_notified: false,
             meta_contexts: Vec::new(),
             artifact_catalog_service_id: None,

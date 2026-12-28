@@ -788,15 +788,17 @@ impl AssistantEgressGuard<'_> {
             self.projection.unwrap_or(&projection),
             self.admission.operation_identity["kind"] == "raw_inference"
                 && !is_shared_chat(&self.admission.chat),
+            self.admission.async_continuation.as_ref(),
         )
         .await?;
         if let Some(route) = self.route {
-            verify_node_route(
+            super::node_routes::verify_route(
                 self.db,
                 &self.admission.chat,
                 &self.admission.connection,
                 route,
                 self.target,
+                self.admission.async_continuation.as_ref(),
             )
             .await?;
         }

@@ -113,6 +113,7 @@ pub(crate) enum Start {
 
 pub const MULTI_SHARE_READINESS: &str = "assistant:workspace-multi-share-v1";
 pub const VALUES_READINESS: &str = "assistant:workspace-expected-values-v1";
+pub const SERVICE_JOBS_READINESS: &str = "assistant:workspace-service-jobs-v1";
 pub const RESULT_CORRECTION_READINESS: &str = "assistant:workspace-result-correction-v1";
 pub const REPLAY_READINESS: &str = "assistant:workspace-replay-v1";
 pub const CARD_READINESS: &str = "assistant:workspace-agent-card-v1";
@@ -120,6 +121,7 @@ pub const READINESS: &str = "assistant:guild-v1";
 pub const ANSWERS_READINESS: &str = "assistant:guild-answers-v1";
 pub const ARGUMENTS_READINESS: &str = "assistant:guild-action-arguments-v1";
 pub const MODES_READINESS: &str = "assistant:guild-modes-v1";
+pub const PERSON_QUESTION_READINESS: &str = "assistant:guild-person-question-v1";
 pub const RECOVERY_READINESS: &str = "assistant:guild-recovery-v1";
 
 pub(super) fn execution_thread(row: &AssistantConversation) -> bool {

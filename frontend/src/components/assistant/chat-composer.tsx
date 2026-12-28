@@ -7,6 +7,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
@@ -176,6 +177,8 @@ interface ChatComposerProps {
   readonly stopDisabled?: boolean;
   readonly ownerUserId: string | null;
   readonly draftKey: string | null;
+  /** Save before another view renders the same draft in this navigation. */
+  readonly flushDraftRef?: React.Ref<() => void>;
   /**
    * Bumped by the page when the reader explicitly asks to be put in a chat —
    * a sidebar row or New Chat. Every change takes focus. Deliberately NOT
@@ -245,6 +248,7 @@ function DraftedChatComposer({
   stopDisabled = false,
   ownerUserId,
   draftKey,
+  flushDraftRef,
   focusRequest = 0,
   controls,
   footerControls,
@@ -520,6 +524,8 @@ function DraftedChatComposer({
       store.saveDraft(userId, key, savedText(contentRef.current));
     }
   }, [cancelScheduledSave]);
+
+  useImperativeHandle(flushDraftRef, () => flushDraft, [flushDraft]);
 
   const scheduleDraftSave = useCallback(() => {
     cancelScheduledSave();

@@ -82,6 +82,9 @@ export function teamModel(pages: Team[], work: Item[], waits: Wait[], me: string
     asks.set(wait.item, list);
   }
   const items = new Map(work.map(i => [i.id, i]));
+  // Guild can omit work from the team page. Use only an explicit
+  // server-projected wait on an item already visible to this viewer.
+  const jobs = new Map(work.flatMap(i => i.service_wait ? [[i.service_wait.agent, i] as const] : []));
   const paused = new Map<string, Item>();
   for (const item of work) {
     if (item.assignee?.type !== "agent" || !item.assignee.id ||
@@ -100,7 +103,9 @@ export function teamModel(pages: Team[], work: Item[], waits: Wait[], me: string
     }
     if (agent.department_count > agent.department_ids.length || agent.active_runs > (agent.work?.length ?? 0)) incomplete = true;
     const active = agent.work ?? [];
-    const assigned = active.find(i => asks.has(i.id)) ?? active[0] ?? paused.get(agent.id);
+    const job = agent.service_wait ?? jobs.get(agent.id)?.service_wait;
+    const jobItem = job && (active.find(i => i.id === job.item) ?? items.get(job.item));
+    const assigned = jobItem ?? active.find(i => asks.has(i.id)) ?? active[0] ?? paused.get(agent.id);
     const review = reviews.get(agent.id);
     const task = assigned ?? (review ? items.get(review) : undefined);
     const item = assigned && items.get(assigned.id);
@@ -113,7 +118,8 @@ export function teamModel(pages: Team[], work: Item[], waits: Wait[], me: string
       reviewing && t("Reviewer"), ...agent.capabilities,
     ].filter(Boolean).join(" · ");
     let activity: TeamAgent["activity"];
-    if (!agent.connected) activity = { text: t("Disconnected"), tone: "offline" };
+    if (agent.local_working || job) activity = { text: t("In progress"), tone: "working" };
+    else if (!agent.connected) activity = { text: t("Disconnected"), tone: "offline" };
     else if (!agent.enabled || agent.state !== "active") activity = { text: agent.enabled ? label(agent.state) : t("Disabled"), tone: "paused" };
     else if (agent.offline) activity = { text: offlineLabel(agent.last_seen_at), tone: "offline" };
     else if (pending || item?.waiting_for || item?.status === "in_review" || item?.status === "waiting") activity = {
@@ -125,7 +131,7 @@ export function teamModel(pages: Team[], work: Item[], waits: Wait[], me: string
     else activity = { text: t("Idle"), tone: "idle" };
     if (task) tasks.set(agent.id, task.id);
     const more = agent.active_runs > 1 ? " +" + (agent.active_runs - 1) : "";
-    rows.push({ id: agent.id, name: agent.name, kind: agent.chat?.kind, role, task: task && task.title + more, activity, wait: agent.local_wait });
+    rows.push({ id: agent.id, name: agent.name, kind: agent.chat?.kind, role, task: task && (jobItem ? task.key + " · " : "") + task.title + more, activity, job, wait: agent.local_wait });
   }
   return { agents, tasks, incomplete, data: { coordinator, departments: [...departments.values()], agents: rows } };
 }

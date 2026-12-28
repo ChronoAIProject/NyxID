@@ -31,7 +31,10 @@ pub(super) async fn call(
         "x-api-key",
         credential.raw_key.as_str().parse().map_err(|_| denied())?,
     );
-    let mut auth = if watch.shared_execution.is_some() || watch.execution_task.is_some() {
+    let mut auth = if watch.workspace_run_id.is_some()
+        || watch.shared_execution.is_some()
+        || watch.execution_task.is_some()
+    {
         let key =
             crate::services::key_service::get_api_key(&state.db, &watch.user_id, &watch.api_key_id)
                 .await?;

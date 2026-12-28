@@ -6,7 +6,7 @@ import { CHAT_CONTENT_WIDTH, clampChatContentWidth, useThemeStore } from "@/stor
 import { cn } from "@/lib/utils";
 import { ChatGripSlotContext, ChatHeaderAnimateContext, ChatHeaderCompactContext } from "./chat-header-context";
 
-export function ChatContentLayout({ children }: { readonly children: ReactNode }) {
+export function ChatContentLayout({ children, resizable = true }: { readonly children: ReactNode; readonly resizable?: boolean }) {
   useUiTranslation();
   const savedWidth = useThemeStore((state) => state.chatContentWidth);
   const setWidth = useThemeStore((state) => state.setChatContentWidth);
@@ -28,7 +28,7 @@ export function ChatContentLayout({ children }: { readonly children: ReactNode }
 
   useLayoutEffect(() => {
     const element = root.current;
-    const boundary = bounds.current;
+    const boundary = resizable ? bounds.current : element;
     if (!element || !boundary || typeof ResizeObserver === "undefined") return;
     let transcript: HTMLElement | null = null;
     let composer: HTMLElement | null = null;
@@ -90,7 +90,7 @@ export function ChatContentLayout({ children }: { readonly children: ReactNode }
       element.removeEventListener("scroll", scroll, true);
     };
     // The grips (and the bounds they measure) move when the shell's grip slot mounts.
-  }, [gripSlot]);
+  }, [gripSlot, resizable]);
 
   useLayoutEffect(() => {
     const anchor = headerAnchor.current;
@@ -223,7 +223,7 @@ export function ChatContentLayout({ children }: { readonly children: ReactNode }
           style={{ "--chat-content-width": `${width}px`, "--assistant-scrollbar-width": `${scrollbar}px`, "--assistant-content-inset": "calc(var(--assistant-scrollbar-width) + var(--chat-index-width, 0px))", "--assistant-composer-inset": composerInset === null ? undefined : `${composerInset}px` } as CSSProperties}
         >
           {children}
-          {gripSlot ? createPortal(grips, gripSlot) : grips}
+          {resizable && (gripSlot ? createPortal(grips, gripSlot) : grips)}
         </div>
       </ChatHeaderAnimateContext>
     </ChatHeaderCompactContext>

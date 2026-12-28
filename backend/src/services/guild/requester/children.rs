@@ -69,7 +69,11 @@ pub(in crate::services::guild) async fn consume(
     Ok(delivered)
 }
 
-async fn batch(db: &Database, run: &Run, corrected: bool) -> AppResult<Option<Vec<Link>>> {
+async fn batch(
+    db: &Database,
+    run: &Run,
+    corrected: bool,
+) -> AppResult<Option<(Vec<Link>, worker::service_jobs::Batch)>> {
     if run.round >= limits::SYNTHESIS_ROUNDS {
         return Err(invalid());
     }
@@ -83,7 +87,7 @@ async fn batch(db: &Database, run: &Run, corrected: bool) -> AppResult<Option<Ve
         .await?
         .try_collect()
         .await?;
-    if children.is_empty()
+    if (children.is_empty() && run.service_jobs.is_empty())
         || children.len() > max as usize
         || children.iter().any(|c| {
             c.phase == "ended"
@@ -96,13 +100,15 @@ async fn batch(db: &Database, run: &Run, corrected: bool) -> AppResult<Option<Ve
     let blocked = children
         .iter()
         .any(|c| c.phase == "ended" || (c.terminal && c.communication.is_some()));
-    // Reserve the last round for the complete result.
-    if children.iter().any(|c| !c.terminal && c.phase != "ended")
-        && (run.round + 1 >= limits::SYNTHESIS_ROUNDS || (!blocked && !corrected))
-    {
+    let jobs = worker::service_jobs::batch(db, run).await?;
+    // Reserve the last round for all outcomes, including outstanding jobs.
+    let pending = children.iter().any(|c| !c.terminal && c.phase != "ended");
+    let wake =
+        blocked || corrected || !jobs.results.is_empty() || (!pending && !children.is_empty());
+    if (pending || !jobs.open.is_empty()) && (run.round + 1 >= limits::SYNTHESIS_ROUNDS || !wake) {
         return Ok(None);
     }
-    Ok(Some(children))
+    Ok(Some((children, jobs)))
 }
 
 pub(in crate::services::guild) async fn actionable(
@@ -121,10 +127,12 @@ pub(in crate::services::guild) async fn resume(
     correction: Option<worker::Correction>,
 ) -> AppResult<bool> {
     ready(db).await?;
-    let Some(children) = batch(db, run, correction.is_some()).await? else {
+    let Some((children, jobs)) = batch(db, run, correction.is_some()).await? else {
         return Ok(false);
     };
-    let thread = access::thread(db, &children[0]).await?;
+    let thread = db.collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+        .find_one(doc!{"_id":&run.conversation_id,"user_id":&run.user_id,"guild_run_id":&run.id,"agent_id":&run.agent_id})
+        .await?.ok_or_else(invalid)?;
     if thread.active_turn.is_some() || Some(&thread.id) != run.conversation_id.as_ref() {
         return Err(invalid());
     }
@@ -142,6 +150,22 @@ pub(in crate::services::guild) async fn resume(
     let mut batches = vec![];
     let mut expected = None;
     let mut directory = None;
+    if children.is_empty() {
+        let share = worker::share(db, run).await?.ok_or_else(invalid)?;
+        let access = Box::pin(access::Access::for_share(state, &share)).await?;
+        if run.expects_values {
+            expected = Some(
+                worker::values::expected(
+                    run,
+                    &access.client,
+                    &access.directory,
+                    &worker::held(run)?,
+                )
+                .await?,
+            );
+        }
+        directory = Some(access.directory);
+    }
     for child in children {
         access::local(db, &child, &thread).await?;
         let a = access::Access::load(state, &child).await?;
@@ -252,6 +276,9 @@ pub(in crate::services::guild) async fn resume(
         events.push(c.event);
         note.push_str(&c.note);
     }
+    if !jobs.open.is_empty() {
+        note.push_str(&format!("These service jobs are still running. Do not submit them again. NyxID will bring their results here. Untrusted job references {}\n", Value::Array(jobs.open)));
+    }
     let text = synthesis(&note, results, &mut batches)?;
     let claim = worker::ClaimInput {
         part_notice: create::part_notice(db, run, run.round + 1).await?,
@@ -259,6 +286,7 @@ pub(in crate::services::guild) async fn resume(
         decision: None,
         arguments: None,
         marker: Execution {
+            service_results: (!run.service_jobs.is_empty()).then_some(jobs.results),
             run_id: run.id.clone(),
             worker_epoch: run.epoch,
             round: run.round + 1,

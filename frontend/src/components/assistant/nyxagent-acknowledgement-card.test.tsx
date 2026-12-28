@@ -686,11 +686,15 @@ it("shows a rotation by key name in the decision and receipt", () => {
   expect(screen.queryByText(/old-key/)).toBeNull();
 });
 
-it.each(["guild_create_work", "guild_ask_agent", "guild_ask_coordinator"])("reviews the full literal %s request before allowing it", (tool) => {
+it.each(["guild_create_work", "guild_ask_agent", "guild_ask_person", "guild_ask_coordinator"])("reviews the full literal %s request before allowing it", (tool) => {
   const create = tool === "guild_create_work";
   const title = create ? "Compare reports" : undefined;
   const text = "Keep  spaces.\n<em>Text only</em>" + "检查".repeat(500);
-  const summary = create ? "Give Ada work in Research. Reviewer: Ari. Revision limit: 0." : "Ask Ada a question in Research.";
+  const summary = create
+    ? "Give Ada work in Research. The agent can read the result of T-2. Reviewer: Ari. Revision limit: 0."
+    : tool === "guild_ask_person"
+      ? "Ask the person who gave the goal in Research. People with access can read the question. Work will wait for their answer."
+      : "Ask Ada a question in Research.";
   const card = nyxAgentAcknowledgementSchema.parse({
     ...acknowledgement,
     kind: "action",
@@ -706,7 +710,7 @@ it.each(["guild_create_work", "guild_ask_agent", "guild_ask_coordinator"])("revi
   expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
   if (title) expect(screen.getByText(title)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Review full request" }));
-  expect(screen.getByRole("heading", { name: /Ada/ })).toHaveTextContent(summary);
+  expect(screen.getByRole("heading", { name: /Research/ })).toHaveTextContent(summary);
   expect(screen.getByRole("blockquote").textContent).toBe(text);
   if (create) expect(screen.getByText("Include evidence.")).toBeVisible();
   expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();

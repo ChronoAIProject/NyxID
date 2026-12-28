@@ -18,7 +18,7 @@ async fn report_model(db: &Database, row: &Run, share: Option<&Share>) -> Option
     }
 }
 
-fn agent(row: &Run, directory: &Directory) -> AppResult<Client> {
+pub(super) fn agent(row: &Run, directory: &Directory) -> AppResult<Client> {
     Ok(directory
         .client
         .as_agent(&AgentId::try_from(row.remote_id.clone()).map_err(|_| invalid())?))
@@ -48,6 +48,15 @@ pub(super) async fn eligible(
     row: &Run,
     directory: &Directory,
 ) -> AppResult<Eligibility> {
+    eligible_if(db, row, directory, |_| true).await
+}
+
+pub(super) async fn eligible_if(
+    db: &Database,
+    row: &Run,
+    directory: &Directory,
+    accepts: impl FnOnce(&guild_client::contract::org::Workspace) -> bool,
+) -> AppResult<Eligibility> {
     let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| invalid())?;
     let Some(binding) = directory
         .binding(workspace.clone(), &row.user_id, row.owner_kind)
@@ -59,6 +68,9 @@ pub(super) async fn eligible(
     };
     if binding.stopped {
         return Ok(Eligibility::Stopped);
+    }
+    if !accepts(&binding.info) {
+        return Ok(Eligibility::Ineligible);
     }
     let id = AgentId::try_from(row.remote_id.clone()).map_err(|_| invalid())?;
     let a = directory
@@ -467,6 +479,7 @@ const MODEL: &str = "The model could not finish its response.";
 const STOPPED: &str = "The agent was stopped before it finished the work.";
 const DISCONNECTED: &str = "The connection was lost before the agent finished responding.";
 const EMPTY: &str = "The agent returned an empty result.";
+const QUESTION: &str = "The coordinator could not ask the person who gave the goal.";
 const INPUT: &str = "The agent could not read the workspace input.";
 const CHILD: &str = "The agent could not read the results of the delegated work.";
 const UNSAFE: &str = "This work could not be completed safely.";
@@ -502,6 +515,8 @@ pub(in crate::services::guild) fn failure_text(
         (DISCONNECTED, Traditional) => "代理程式尚未完成回覆，連線就中斷了。",
         (EMPTY, Simplified) => "智能体返回了空结果。",
         (EMPTY, Traditional) => "代理程式傳回了空白結果。",
+        (QUESTION, Simplified) => "协调员无法向提出目标的人提问。",
+        (QUESTION, Traditional) => "協調員無法向提出目標的人提問。",
         (INPUT, Simplified) => "智能体未能读取工作区输入。",
         (INPUT, Traditional) => "代理程式未能讀取工作區輸入。",
         (CHILD, Simplified) => "智能体未能读取委派工作的结果。",
@@ -548,7 +563,7 @@ fn failure(code: &str, message: &str, usage: Option<Usage>, retryable: bool) -> 
 }
 
 /// An explicit result protocol. Never infer success or failure from prose.
-fn blocked(text: &str) -> Option<String> {
+pub(super) fn blocked(text: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Blocked {
@@ -646,6 +661,7 @@ pub(super) async fn settle(
         Some(recovery::LIMIT) => Some(recovery::LIMIT),
         _ => None,
     };
+    let mut question_id = None;
     let mut intent = if let Some(stop) = stop {
         recovery::require_ready(db).await?;
         // Permanent failure would close the item. Only the person can
@@ -678,6 +694,22 @@ pub(super) async fn settle(
                     continuation: None,
                     usage,
                 })
+            }
+            Some(authorization::WAIT) if row.question_pending => {
+                match Box::pin(question::send(state, db, row)).await? {
+                    question::Dispatch::Sent(id) => {
+                        question_id = Some(id.to_string());
+                        Finish::Pause(Pause {
+                            until: WaitFor::Asks { ask_ids: vec![id] },
+                            continuation: Some(row.id.clone()),
+                            usage,
+                        })
+                    }
+                    question::Dispatch::Refused => {
+                        failure("cannot_complete", QUESTION, usage, false)
+                    }
+                    question::Dispatch::Deferred => return Ok(()),
+                }
             }
             Some(authorization::WAIT) => Finish::Pause(authorization::pause(state, row, usage)?),
             Some(code) => {
@@ -744,11 +776,13 @@ pub(super) async fn settle(
     if reason.is_none() {
         filter.extend(store::delivery(row));
     }
+    let mut fields = doc! {"phase":"finishing","sealed":sealed,"submit_fixed":submit_fixed,"restart_pause":stop.is_some()};
+    if row.question_pending {
+        filter.insert("question_pending", true);
+        fields.extend(doc! {"question_pending":false,"question_id":question_id});
+    }
     let stored = jobs(db)
-        .find_one_and_update(
-            filter,
-            doc! {"$set":{"phase":"finishing","sealed":sealed,"submit_fixed":submit_fixed,"restart_pause":stop.is_some()}},
-        )
+        .find_one_and_update(filter, doc! {"$set":fields})
         .return_document(mongodb::options::ReturnDocument::After)
         .await?
         .ok_or_else(invalid)?;
@@ -825,7 +859,12 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
             }
             client.submit_run(&held, submit, &key).await
         }
-        Finish::Pause(pause) => client.pause_run(&held, pause, &key).await,
+        Finish::Pause(pause) => {
+            if row.question_id.is_some() {
+                question::ready(db).await?;
+            }
+            client.pause_run(&held, pause, &key).await
+        }
         Finish::Fail(fail) => client.fail_run(&held, fail, &key).await,
         Finish::Release(release) => client.release_run(&held, release, &key).await,
     };
@@ -837,7 +876,12 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
                 Finish::Pause(_)
                     if !row.restart_pause && row.reason.as_deref() == Some(authorization::WAIT) =>
                 {
-                    if !matches!(work.waiting_for, Some(WaitFor::Authorization { .. })) {
+                    let parked = if let Some(id) = &row.question_id {
+                        question::paused(&work, id)
+                    } else {
+                        matches!(work.waiting_for, Some(WaitFor::Authorization { .. }))
+                    };
+                    if !parked {
                         return turn::lost(db, row).await;
                     }
                     return authorization::parked(db, row).await;

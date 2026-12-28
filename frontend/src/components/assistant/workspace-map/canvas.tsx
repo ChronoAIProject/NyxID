@@ -29,7 +29,11 @@ export function Canvas({ nodes, folded, outline, team = false, embedded = false,
   useLayoutEffect(() => {
     const el = viewport.current;
     if (!el || !window.ResizeObserver) return;
-    const observer = new ResizeObserver(() => setWidth(el.clientWidth));
+    const observer = new ResizeObserver(() => {
+      // Docking chat narrows the viewport. Keep its existing zoom and pan.
+      if (el.closest("[data-workspace-chat-open]")) setWidth(previous => previous || el.clientWidth);
+      else setWidth(el.clientWidth);
+    });
     observer.observe(el);
     return () => observer.disconnect();
   }, [outline]);
@@ -58,7 +62,10 @@ export function Canvas({ nodes, folded, outline, team = false, embedded = false,
           <Button variant="text" size="icon" disabled={scale <= .2} aria-label={t("Zoom out")} onClick={() => setZoom(Math.max(.2, scale - .1))}><Minus /></Button>
           <output className="min-w-11 text-center type-secondary tabular-nums">{Math.round(scale * 100)}%</output>
           <Button variant="text" size="icon" disabled={scale >= 2} aria-label={t("Zoom in")} onClick={() => setZoom(Math.min(2, scale + .1))}><Plus /></Button>
-          <Button variant="text" title={t("Fit to screen")} onClick={() => setZoom("fit")}><Maximize />{t("Fit")}</Button>
+          <Button variant="text" title={t("Fit to screen")} onClick={() => {
+            if (viewport.current) setWidth(viewport.current.clientWidth);
+            setZoom("fit");
+          }}><Maximize />{t("Fit")}</Button>
         </>}
       </div>
     </div>}

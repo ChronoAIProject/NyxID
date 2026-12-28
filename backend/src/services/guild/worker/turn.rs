@@ -20,7 +20,7 @@ pub(crate) async fn admit(
     if let Some(prior) = &claim.checkpoint {
         filter.extend(
             doc! {"phase":"held","turn_id":null,"conversation_id":thread,"checkpoint":prior,
-            "round":m.round,"$or":[{"resumed_card":{"$type":"string"}},{"credit_resume":true}]},
+            "round":m.round,"$or":[{"resumed_card":{"$type":"string"}},{"credit_resume":true},{"resumed_question":{"$type":"string"}}]},
         );
         let next = jobs(db)
             .find_one(filter.clone())
@@ -67,6 +67,24 @@ pub(crate) async fn admit(
             .await?
             .ok_or_else(invalid)?;
         store::admit_synthesis(db, tx, &prior).await?;
+        if let Some(results) = &m.service_results {
+            if prior.service_jobs.is_empty() || !prior.owner_kind.is_person() {
+                return Err(invalid());
+            }
+            let remaining = Box::pin(service_jobs::bind(
+                db,
+                tx,
+                &prior,
+                conversation,
+                turn,
+                results,
+            ))
+            .await?;
+            update
+                .get_document_mut("$set")
+                .map_err(|_| invalid())?
+                .extend(doc! {"service_jobs":remaining,"wait_signal":&prior.workspace_id});
+        }
         update.insert("$unset", doc! {"synthesis_wait":1});
         if claim.children.iter().any(requester::Batch::carried) {
             update
@@ -364,6 +382,7 @@ pub(crate) async fn settled(
     db: &Database,
     tx: &mut ClientSession,
     thread: &AssistantConversation,
+    result: &engine::TurnResult,
 ) -> AppResult<bool> {
     let turn = thread.active_turn.as_ref().ok_or_else(invalid)?;
     let m = turn.guild.as_ref().ok_or_else(invalid)?;
@@ -399,6 +418,7 @@ pub(crate) async fn settled(
         .session(&mut *tx)
         .await?;
     let Some(row) = current else { return Ok(false) };
+    Box::pin(service_jobs::settle(db, tx, &row, thread, result)).await?;
     if !row.owner_kind.is_person() && row.has_children && row.reason.is_none() {
         // The old key cannot poll during synthesis. Retain only this turn's
         // watches for cleanup, fencing any concurrent poll in this transaction.
@@ -464,7 +484,16 @@ async fn stop_and_cleanup(db: &Database, row: &Run, revoke: bool) -> AppResult<(
         Box::pin(engine::request_stop_row_target(db, &current)).await?;
         Box::pin(engine::force_stop(db, &row.user_id, thread, turn)).await?;
     }
-    if !row.owner_kind.is_person() {
+    if row.owner_kind.is_person() && revoke {
+        // Retiring the execution key ends observation. The external job
+        // may continue. Do not create a new authority to stop it.
+        db.collection::<Document>(crate::models::async_service_operation::COLLECTION_NAME)
+            .update_many(doc!{"user_id":&row.user_id,"agent_id":&row.agent_id,"conversation_id":thread,
+                "workspace_run_id":&row.id,"state":{"$in":["submitting","waiting","ready","queued"]}},
+                doc!{"$unset":{"secret_context_versions.result_encrypted":""},
+                "$set":{"state":"cancelled","result_encrypted":null,"lease_id":null,"lease_until":null}})
+            .await?;
+    } else if !row.owner_kind.is_person() {
         // A synthesis round never inherits control of earlier operations.
         // Retire them together only when the parent stops or ends.
         for prior in row

@@ -7,6 +7,7 @@ use crate::models::assistant_settings::AccessMode;
 use crate::services::{audit_service, security_effect_service};
 use access::Access;
 use guild_client::contract::common::Limits;
+use guild_client::contract::ids::WorkItemId;
 use guild_client::contract::values::{ExpectedValue, ValueType};
 use zeroize::Zeroizing;
 
@@ -58,6 +59,7 @@ pub(crate) struct Request {
     pub operation: Uuid,
     pub target: AgentId,
     pub department: Option<guild_client::contract::ids::DepartmentId>,
+    pub predecessor: Option<WorkItemId>,
     pub title: String,
     pub goal: String,
     pub reviewer: Option<AgentId>,
@@ -150,7 +152,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         department_id: request.department.clone(),
         project_id: None,
         parent_id: None,
-        blocked_by: vec![],
+        blocked_by: request.predecessor.iter().cloned().collect(),
         originator_subject: None,
         creator_ref: None,
         follows_id: None,
@@ -192,6 +194,35 @@ pub(super) async fn check_parts(
         }
     }
     Ok(())
+}
+
+// Resolve the reviewed key to an immutable ID. Visibility alone does not
+// make another goal's result a valid input to this part.
+pub(super) async fn predecessor(
+    access: &Access,
+    run: &Run,
+    key: &str,
+) -> AppResult<(WorkItemId, String)> {
+    let item = access
+        .client
+        .during(&worker::held(run)?)
+        .get_work_item(&access.workspace, key)
+        .await
+        .map_err(|e| access.error(e))?;
+    if item.workspace_id != access.workspace
+        || (item.id.as_str() != key && item.key != key)
+        || item.parent_id.as_ref().map(|id| id.as_str()) != Some(run.item.as_str())
+        || item.root_id.as_str() != run.root
+        || item.id.as_str() == run.item
+        || run.originator_hash.as_ref() != Some(&digest(item.originator.as_str()))
+        || item.status != guild_client::contract::lifecycle::Status::Completed
+        || item.result.is_none()
+    {
+        return Err(AppError::ValidationError(
+            "Choose a completed part of this assignment with a result.".into(),
+        ));
+    }
+    Ok((item.id, item.key))
 }
 
 async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<(u32, String)> {
@@ -291,7 +322,7 @@ pub(super) async fn reserve_for(
         || turn.automation_work.is_some()
         || turn.report_to.is_some()
         || !turn.also_deliver.is_empty()
-        || (request.department.is_some() && turn.guild.is_none())
+        || ((request.department.is_some() || request.predecessor.is_some()) && turn.guild.is_none())
         || request.coordination != (remote == request.target.as_str())
     {
         return Err(invalid());
@@ -669,6 +700,14 @@ async fn attempt(
             return Err(invalid());
         }
         ancestry(&access, row, &run).await?;
+        if !row.dispatched
+            && let Some(id) = body.blocked_by.first()
+        {
+            let (current, _) = Box::pin(predecessor(&access, &run, id.as_str())).await?;
+            if current != *id {
+                return Err(invalid());
+            }
+        }
         client = client.during(&worker::held(&run)?);
         parent = Some(run);
     } else if access

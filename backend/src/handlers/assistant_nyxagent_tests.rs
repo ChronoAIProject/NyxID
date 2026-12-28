@@ -2847,6 +2847,7 @@ async fn phone_workspace_review_requires_web_for_allow_but_not_deny() {
     for tool in [
         "guild_create_work",
         "guild_send_message",
+        "guild_ask_person",
         "guild_ask_agent",
         "guild_ask_coordinator",
         "delete_node",

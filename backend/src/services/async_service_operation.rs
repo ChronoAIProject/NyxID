@@ -256,6 +256,15 @@ pub async fn reserve_with_artifacts(
     super::shared_agent_transport::annotate_chat(&mut registration, chat);
     let chat = chat.clone();
     let service_id = service.service_id.clone();
+    let workspace_service = if !chat.is_orchestrator()
+        && matches!(&chat.guild, Some(super::guild::Authority::Worker(m)) if m.owner_kind.is_person())
+        && super::guild::registration::capability_ready(&db, super::guild::SERVICE_JOBS_READINESS)
+            .await?
+    {
+        Some(service.service_name.chars().take(100).collect::<String>())
+    } else {
+        None
+    };
     let endpoint_id = endpoint.endpoint_id.clone();
     let mut session = db.client().start_session().await?;
     let watch = session.start_transaction().and_run2(async move |session| {
@@ -299,7 +308,11 @@ pub async fn reserve_with_artifacts(
                     .update_one(doc!{"_id":request,"user_id":&chat.user_id,"state":{"$ne":"cancelled"}},doc!{"$set":{"async_operation_pending":true}}).session(&mut *session).await?;
             }
             let now=Utc::now();
+            let workspace_run_id=turn.guild.as_deref()
+            .filter(|m|workspace_service.is_some() && m.owner_kind.is_person() && Some(&m.run_id)==row.guild_run_id.as_ref())
+            .map(|m|m.run_id.clone());
             let watch=AsyncServiceOperation {
+            workspace_service:workspace_run_id.as_ref().and(workspace_service.clone()), workspace_run_id,
             cma_signin_notified: false,
             meta_contexts,
             execution_task: super::execution_permission_dispatch::tasks::child(&chat),
@@ -718,6 +731,7 @@ pub async fn ready(
     let changed = db.collection::<bson::Document>(WATCHES).update_one(lease_filter(w),doc!{"$set":{"state":"ready","reason":reason,"result_encrypted":bson::to_bson(&encrypted).map_err(|_|invalid())?,"secret_context_versions":bson::to_bson(&versions).map_err(|_|invalid())?,"lease_id":null,"lease_until":null,"poll_at":bson::DateTime::now()}}).await?.modified_count;
     if changed > 0 {
         audit(db, w, "finished", Some(reason));
+        super::guild::worker::service_jobs::notify(db, w).await?;
     }
     Ok(())
 }
@@ -735,6 +749,15 @@ pub async fn enqueue(db: &Database, w: &AsyncServiceOperation) -> AppResult<bool
             let Some(row)=conversations.find_one(doc!{"_id":&w.conversation_id,"user_id":&w.user_id}).session(&mut *session).await? else {
                 db.collection::<bson::Document>(WATCHES).delete_one(lease_filter(&w)).session(&mut *session).await?;return Ok(false);
             };
+            // A workspace worker admits results on the held run. Never put
+            // them in the ordinary chat queue or start an autonomous turn.
+            if let Some(run)=&w.workspace_run_id {
+                if row.guild_run_id.as_ref()!=Some(run) || row.credential_api_key_id!=w.api_key_id || row.agent_id.as_ref()!=Some(&w.agent_id){
+                    return Ok(false);
+                }
+                db.collection::<bson::Document>(WATCHES).update_one(lease_filter(&w),doc!{"$set":{"state":"queued","lease_id":null,"lease_until":null}}).session(&mut *session).await?;
+                return Ok(false);
+            }
             if !super::assistant_invocation_service::fence_in_session(&db,session,&w.user_id,w.delivery.invocation_id.as_deref()).await? {return Ok(false);}
             meta_lineage::fence(&db,session,&w.meta_contexts,true).await?;
             if let Some(work) = w.delivery.automation_work.as_ref() {super::trigger_schedule::continuation::fence_work(&db, &w.user_id, &w.conversation_id, work, session).await?;}
@@ -1352,15 +1375,44 @@ pub async fn input_context(
     state: &crate::AppState,
     row: &AssistantConversation,
 ) -> AppResult<zeroize::Zeroizing<String>> {
+    if let Some((filter, ids)) = workspace_results(row) {
+        let mut context = zeroize::Zeroizing::new(String::new());
+        for id in ids {
+            let mut exact = filter.clone();
+            exact.insert("_id", id);
+            if let Some(w) = state
+                .db
+                .collection::<AsyncServiceOperation>(WATCHES)
+                .find_one(exact)
+                .await?
+            {
+                context.push_str(&Box::pin(outcome_context(state, row, &w)).await?);
+            } else {
+                context.push_str(&format!(
+                    "\nAsync service result (untrusted quoted data): {}\n",
+                    serde_json::json!({"watch_id":id,"reason":"result_expired"})
+                ));
+            }
+        }
+        return Ok(context);
+    }
     if event_id(row).is_none() {
         return Ok(zeroize::Zeroizing::new(String::new()));
     }
     let Some(w) = bound(&state.db, row).await? else {
         return Ok(zeroize::Zeroizing::new(String::new()));
     };
+    outcome_context(state, row, &w).await
+}
+
+async fn outcome_context(
+    state: &crate::AppState,
+    row: &AssistantConversation,
+    w: &AsyncServiceOperation,
+) -> AppResult<zeroize::Zeroizing<String>> {
     if w.reason.as_deref() == Some("timeout")
         && let Some(text) =
-            Box::pin(super::cma_operation::signin::timeout_notice(&state.db, &w)).await
+            Box::pin(super::cma_operation::signin::timeout_notice(&state.db, w)).await
     {
         return Ok(zeroize::Zeroizing::new(text));
     }
@@ -1373,13 +1425,13 @@ pub async fn input_context(
     {
         read = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            Box::pin(super::cma_operation::snapshot_read(state, row, &w, &agent)),
+            Box::pin(super::cma_operation::snapshot_read(state, row, w, &agent)),
         )
         .await
         .ok()
         .flatten();
     }
-    quoted_result(&state.encryption_keys, &w, read).await
+    quoted_result(&state.encryption_keys, w, read).await
 }
 
 async fn quoted_result(
@@ -1556,11 +1608,29 @@ async fn consume_results_in_session(
     }))
 }
 
+fn workspace_results(row: &AssistantConversation) -> Option<(bson::Document, &[String])> {
+    let turn = row.active_turn.as_ref()?;
+    let m = turn.guild.as_ref()?;
+    let ids = m.service_results.as_deref().filter(|ids| !ids.is_empty())?;
+    Some((
+        doc! {"user_id":&row.user_id,"agent_id":&row.agent_id,"conversation_id":&row.id,
+        "workspace_run_id":&m.run_id,"api_key_id":&row.credential_api_key_id,
+        "workspace_result_turn":&turn.turn_id,"state":"queued"},
+        ids,
+    ))
+}
+
 pub async fn delivered_in_session(
     db: &Database,
     row: &AssistantConversation,
     session: &mut ClientSession,
 ) -> AppResult<()> {
+    if let Some((mut filter, ids)) = workspace_results(row) {
+        filter.insert("_id", doc! {"$in":ids});
+        db.collection::<bson::Document>(WATCHES)
+            .update_many(filter,doc!{"$unset":{"secret_context_versions.result_encrypted":""},"$set":{"state":"delivered","result_encrypted":null}})
+            .session(&mut *session).await?;
+    }
     if let Some(id) = event_id(row) {
         db.collection::<bson::Document>(WATCHES)
             .update_one(

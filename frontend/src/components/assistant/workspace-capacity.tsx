@@ -2,12 +2,25 @@ import { createContext, useContext, type ReactNode } from "react";
 import { Clock3 } from "lucide-react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
-import type { LocalWait } from "@/schemas/assistant_workspaces";
+import type { Item, LocalWait } from "@/schemas/assistant_workspaces";
 
 const Visible = createContext(true);
 
 export function CapacityVisible({ value, children }: { value: boolean; children: ReactNode }) {
   return <Visible value={value}>{children}</Visible>;
+}
+
+export function ServiceWait({ job }: { job: Item["service_wait"] }) {
+  const visible = useContext(Visible);
+  if (!visible || !job) return null;
+  const start = new Date(job.since);
+  const time = start.toLocaleString(getFormattingLocale(), {
+    ...(start.toDateString() === new Date().toDateString() ? {} : { month: "short", day: "numeric" }),
+    hour: "numeric", minute: "2-digit",
+  });
+  const line = t("Waiting for its job at {{service}} · Since {{time}}", { service: job.service, time });
+  return <span className="line-clamp-2 type-secondary text-text-tertiary [overflow-wrap:anywhere]"
+    title={line}>{line}</span>;
 }
 
 function waitText(wait: LocalWait) {

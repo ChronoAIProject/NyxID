@@ -748,7 +748,7 @@ enum Pause {
     Delete,
 }
 
-async fn install_service(db: &Database, owner: &str, address: &str) {
+pub(super) async fn install_service(db: &Database, owner: &str, address: &str) {
     let mut service = crate::models::downstream_service::test_helpers::dummy_service();
     service.id = "catalog".into();
     service.slug = "service".into();
@@ -1369,6 +1369,7 @@ async fn late_result(
         thread,
         requester::create::Request {
             department: None,
+            predecessor: None,
             reviewer: None,
             max_revisions: None,
             expected_values: vec![],

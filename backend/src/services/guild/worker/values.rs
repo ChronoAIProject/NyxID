@@ -81,7 +81,7 @@ pub(super) fn submission(text: &str) -> Result<Submission, Problem<'static>> {
 }
 
 pub(super) fn pending(row: &Run) -> bool {
-    row.phase == "settled" && row.value_attempt > 0 && row.sealed.is_some()
+    row.phase == "settled" && row.value_attempt > 0 && row.sealed.is_some() && !row.question_pending
 }
 
 // A refusal is definitive. An uncertain POST remains sealed as a finish,
@@ -203,6 +203,7 @@ pub(super) async fn start(
     let claim = ClaimInput {
         part_notice: requester::create::part_notice(db, row, row.round + 1).await?,
         marker: Execution {
+            service_results: None,
             run_id: row.id.clone(),
             worker_epoch: row.epoch,
             round: row.round + 1,

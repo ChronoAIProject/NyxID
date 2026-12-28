@@ -1,10 +1,8 @@
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { ArrowDown, Bot, CalendarDays, Folder, MessageCircle, Target } from "lucide-react";
+import { ArrowDown, Bot, CalendarDays, Folder, Target } from "lucide-react";
 import { AssistantButton as Button } from "../ui/button";
-import { useFeature } from "@/hooks/use-feature-flag";
-import { FEATURE_FLAG } from "@/lib/feature-flags";
-import { team } from "@/schemas/workspace-map";
+import { WorkspaceAgentChat } from "../workspace-chat";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useWorkspaceSnapshot, type Board } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
@@ -67,8 +65,7 @@ function Amount({ row, unit, agent }: { row: Usage; unit?: string | null; agent?
   </>;
 }
 
-function Breakdown({ ctx, data, group, label, chats }: {
-  chats?: Map<string, string>;
+function Breakdown({ ctx, data, group, label }: {
   ctx: Context; data: ReturnType<typeof useReport>; group: Group; label: string;
 }) {
   const Glyph = group === "root" ? Target : group === "department" ? Folder : Bot;
@@ -80,11 +77,7 @@ function Breakdown({ ctx, data, group, label, chats }: {
         {group === "root" ? <Link className="hover:underline focus-visible:outline-2 focus-visible:outline-violet-deep"
           to="/assistant/workspaces" search={{ workspace: ctx.board.workspace, item: row.id }}>
           {row.key && row.key + " · "}{row.name || t("Goal")}</Link> : <span>{row.name || label}</span>}
-        {chats?.has(row.id) && <Link to="/assistant" search={{ agent: chats.get(row.id) }}
-          className="assistant-ui inline-flex min-h-6 shrink-0 items-center gap-1 rounded-lg px-1 text-violet-deep hover:bg-overlay focus-visible:outline-2"
-          aria-label={t("Chat with {{name}}", { name: row.name })}>
-          <MessageCircle className="size-3.5" aria-hidden />{t("Chat")}
-        </Link>}
+        {group === "agent" && <WorkspaceAgentChat id={row.id} name={row.name || label} />}
       </div>
       <div className="flex justify-between gap-2 md:block md:text-right">
         <span className="text-muted-foreground md:sr-only">{t("Spent")}</span>
@@ -112,14 +105,6 @@ export function Costs(ctx: Context) {
   const roots = useReport(ctx.board, "root", dates);
   const departments = useReport(ctx.board, "department", dates);
   const agents = useReport(ctx.board, "agent", dates);
-  const canChat = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
-  const teamPage = useWorkspaceSnapshot({ ...ctx.board, view: "team" }, team, canChat && !!agents.rows.length);
-  const chats = new Map<string, string>();
-  if (canChat && teamPage.isSuccess) {
-    for (const page of teamPage.data.pages) {
-      for (const agent of page.agents) if (agent.chat) chats.set(agent.id, agent.chat.agent);
-    }
-  }
   const queries = [summary, roots, departments, agents];
   const groups = new Map(ctx.departments.rows.map(d => [d.id, d.name]));
   for (const row of departments.rows) groups.set(row.id, row.name);
@@ -178,9 +163,8 @@ export function Costs(ctx: Context) {
         </div>
         <Breakdown ctx={ctx} data={roots} group="root" label={t("Goals")} />
         <Breakdown ctx={ctx} data={departments} group="department" label={t("Departments")} />
-        <Breakdown ctx={ctx} chats={chats} data={agents} group="agent" label={t("Agents")} />
+        <Breakdown ctx={ctx} data={agents} group="agent" label={t("Agents")} />
       </div>
-      {canChat && <More query={teamPage} label={t("Load more chat links")} />}
       <p className="type-secondary text-muted-foreground">{t("These groups overlap. Goal limits cover the whole plan. Check current limits for department balances.")}</p>
     </>}
   </section>;

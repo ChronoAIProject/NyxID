@@ -9,6 +9,17 @@ pub fn verify_node_route<'a>(
     route: Option<&'a crate::services::node_routing_service::NodeRoute>,
     target: &'a crate::services::proxy_service::ProxyTarget,
 ) -> futures::future::BoxFuture<'a, AppResult<()>> {
+    verify_route(db, chat, id, route, target, None)
+}
+
+pub(super) fn verify_route<'a>(
+    db: &'a Database,
+    chat: &'a acks::ChatAuthority,
+    id: &'a str,
+    route: Option<&'a crate::services::node_routing_service::NodeRoute>,
+    target: &'a crate::services::proxy_service::ProxyTarget,
+    continuation: Option<&'a AsyncContinuation>,
+) -> futures::future::BoxFuture<'a, AppResult<()>> {
     Box::pin(async move {
         let service = crate::services::user_service_service::find_user_service_by_id(db, id)
             .await?
@@ -36,8 +47,13 @@ pub fn verify_node_route<'a>(
             .find_one(doc! {"_id":&chat.api_key_id,"is_active":true})
             .await?
             .ok_or_else(|| AppError::Forbidden("Assistant credential revoked".into()))?;
-        let access =
-            crate::services::org_agent_service::resolve_credential_access(db, &key).await?;
+        let access = if let Some(w) = continuation.and_then(AsyncContinuation::workspace_watch) {
+            Box::pin(crate::services::guild::worker::service_jobs::polling_thread(db, w, &key))
+                .await?;
+            None
+        } else {
+            crate::services::org_agent_service::resolve_credential_access(db, &key).await?
+        };
         let (all, nodes) =
             crate::services::org_agent_service::key_nodes(db, &key, access.as_deref()).await?;
         if let Some(route) = route {

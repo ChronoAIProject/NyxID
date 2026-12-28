@@ -856,6 +856,27 @@ opens the answer field only for its current recipient on an open question
 on that item. Opening a link sends no answer. Links work at phone widths. This page
 is separate from Sandbox storage.
 
+**Chat** opens a right-hand panel over the current workspace. The workspace
+keeps its selection, filters, scroll, map position and live updates. The map
+remains interactive beside the panel on desktop. On phones the panel fills
+the available height and traps focus. Close, Escape and Back dismiss it and
+restore focus to the last opener when it still exists. **Open in full page**
+opens the same chat in the assistant.
+
+The optional `chat` parameter addresses `agent:<local agent ID>`, an exact
+`nyxa-…` conversation or the private `setup` draft. Opening adds one
+history entry. Switching agents, selecting their latest thread and adopting
+the first conversation replace that entry. Reload and direct links retain
+the selection. The panel loads on demand and shares the chat page's thread,
+live updates, access checks and [draft keys](#draft-ownership). Closing it
+releases its subscriptions. A stale agent link never selects another agent.
+
+Use only the signed-in person's [Map chat targets](14-guild.md#map-reads).
+Team and Work use their own snapshots. The agent and department lists, work
+details, questions and Activity match workspace agent IDs to the paged Team
+response. Setup results can open their source conversation. Keep work
+messages, answer controls and links to other destinations separate.
+
 A writable work detail offers [a message to the working agent](14-guild.md#messages-to-a-working-agent)
 or a comment in one field. Keep the draft on refusal and make posting it
 as a comment an explicit choice. Show the recipient and any pickup status
@@ -1177,7 +1198,7 @@ Team shows the appointed coordinator above departments, then leads and
 agents. A shared agent appears in each department with the other departments
 identified. Historical person leads have a neutral label. People with access
 stay in settings. **Chat** opens the signed-in owner's NyxBot or specialist
-in the assistant. Other agents show when chat is unavailable here.
+in the [workspace panel](#workspaces). Other agents show when chat is unavailable here.
 An open ask addressed to the signed-in person says **Waiting for you**.
 
 Work connects a goal to its parts with solid arrows. Dashed arrows point

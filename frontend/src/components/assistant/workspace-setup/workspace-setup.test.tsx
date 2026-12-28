@@ -13,10 +13,14 @@ import { resetNyxAgentLiveForTests } from "@/lib/assistant/nyxagent-live";
 import { nyxAgentConversationSchema } from "@/schemas/assistant-nyxagent";
 import { proposal, type Plan, type Proposal } from "@/schemas/workspace-setup";
 import WorkspaceProposals from ".";
+import { WorkspaceChats } from "../workspace-chat";
 import { PendingSetups } from "./progress";
 
+const navigate = vi.hoisted(() => vi.fn());
 vi.mock("@tanstack/react-router", async load => ({
   ...await load<typeof import("@tanstack/react-router")>(),
+  useSearch: () => ({}),
+  useNavigate: () => navigate,
   Link: ({ to, search, children }: { to: string; search: Record<string, string>; children: string }) =>
     <a href={to + "?" + new URLSearchParams(search)}>{children}</a>,
 }));
@@ -634,12 +638,14 @@ it("keeps the stop result on the workspace page and offers retry only for other 
   ] };
   const u = userEvent.setup();
   render(<QueryClientProvider client={client}>
-    <PendingSetups owner={owner} revision={getAssistantIdentityRevision()} />
+    <WorkspaceChats><PendingSetups owner={owner} revision={getAssistantIdentityRevision()} /></WorkspaceChats>
   </QueryClientProvider>);
   expect(await screen.findByRole("button", {name:"Retry other steps"})).toBeVisible();
   await u.click(click("Stop setup"));
   expect(await screen.findByText("Setup stopped")).toBeVisible();
   expect(screen.getByText(/Check your workspaces first/)).toBeVisible();
+  await u.click(click("Open in chat"));
+  expect(navigate.mock.calls.at(-1)?.[0].search({})).toEqual({ chat: conversation });
   expect(screen.queryByRole("button", {name:"Retry other steps"})).toBeNull();
   expect(writes).toEqual([{path:"/"+id+"/stop",data:{version:1,digest:"server-1"}}]);
 });

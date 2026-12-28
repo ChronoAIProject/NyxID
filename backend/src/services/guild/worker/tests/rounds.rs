@@ -5,6 +5,7 @@ use crate::models::guild_link::{self, Link};
 pub(super) fn part(n: usize) -> requester::create::Request {
     requester::create::Request {
         department: None,
+        predecessor: None,
         workspace: None,
         reviewer: None,
         max_revisions: None,
@@ -18,11 +19,11 @@ pub(super) fn part(n: usize) -> requester::create::Request {
     }
 }
 
-async fn coordinator_chat(state: &AppState) -> (Run, acks::ChatAuthority, Value) {
+pub(super) async fn coordinator_chat(state: &AppState) -> (Run, acks::ChatAuthority, Value) {
     let db = &state.db;
     let (held, session) = ready(state).await;
     modes::mode(db, &held.agent_id, "autopilot").await;
-    let (_, thread) = start(state, &Driver::default(), &held, &session).await;
+    let (running, thread) = start(state, &Driver::default(), &held, &session).await;
     response(db, &thread).await;
     let chat = acks::chat_for_conversation(db, &thread)
         .await
@@ -36,7 +37,7 @@ async fn coordinator_chat(state: &AppState) -> (Run, acks::ChatAuthority, Value)
     ))
     .await;
     assert!(!error);
-    (held, chat, list["workspaces"][0]["workspace"].clone())
+    (running, chat, list["workspaces"][0]["workspace"].clone())
 }
 
 fn roster_agent(held: &Run, agent: &str, description: &str) -> Value {
@@ -253,6 +254,36 @@ async fn route_part() {
     engineering["state"] = json!("active");
     set(&detail, engineering.clone());
     args["title"] = json!("Record the release");
+    // A predecessor must be a completed direct child, even for a
+    // coordinator with visibility into other goals.
+    let prior = format!("wrk_{:026}", 8);
+    let mut item = work();
+    item["id"] = json!(prior);
+    item["key"] = json!("T-8");
+    item["depth"] = json!(1);
+    item["parent_id"] = json!(held.item);
+    item["result"] = json!({"summary":"Use docs/export"});
+    args["predecessor"] = json!("t-8");
+    set("work-items/T-8", item.clone());
+    assert!(Box::pin(execute_tool(&state, &chat, CREATE, &args)).await.1);
+    item["status"] = json!("completed");
+    item["parent_id"] = json!(format!("wrk_{:026}", 7));
+    set("work-items/T-8", item.clone());
+    assert!(Box::pin(execute_tool(&state, &chat, CREATE, &args)).await.1);
+    item["parent_id"] = json!(held.item);
+    set("work-items/T-8", item.clone());
+    set(&format!("work-items/{prior}"), item);
+    let review = Box::pin(requester::goals::prepare(
+        &state,
+        &chat,
+        "guild_create_work",
+        &args,
+    ))
+    .await
+    .unwrap();
+    assert!(review.summary.unwrap().contains("result of T-8"));
+    args["predecessor"] = json!(prior);
+
     stub.create_status.store(201, SeqCst);
     let (result, error) = Box::pin(execute_tool(&state, &chat, CREATE, &args)).await;
     assert!(!error && result["pending"] == true, "{result}");
@@ -284,6 +315,7 @@ async fn route_part() {
         assert_eq!(writes[0], writes[1]);
         let body = &writes[0].1;
         assert_eq!(body["department_id"], dep);
+        assert_eq!(body["blocked_by"], json!([prior]));
         assert_eq!(body["assignee"]["id"], agent);
         assert_eq!(body["goal"], goal);
         assert_eq!(body["review"]["type"], "none");

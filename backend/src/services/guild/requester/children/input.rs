@@ -11,13 +11,15 @@ pub(super) fn synthesis(
     if team::workspace_credential(note).is_some() {
         return Err(invalid());
     }
-    let task = if batches.iter().any(Batch::carried) {
+    let task = if batches.is_empty() {
+        "Continue the original assignment using the available service outcomes. Decide how to handle failures or expiry. Keep the person's limits."
+    } else if batches.iter().any(Batch::carried) {
         "Address the new input. Some parts or questions are still pending. Do not repeat them. Your response is an interim draft. Wait for their results before giving a final answer."
     } else {
         concat!(
             "Synthesize all child outcomes for the original assignment. Explicitly report any failed child. ",
-            "If a part failed for lack of a fact, finish with a clear result or failure naming the missing fact. ",
-            "Otherwise, for an allowed next stage give the requested or best matching department the prior part key, task and actual branch or pull request if known. ",
+            "If a part failed for lack of a fact, use nyxid__guild_ask_person if available and needed. Otherwise finish by naming the missing fact. ",
+            "For the next stage give the chosen department the prior part key, task and actual branch or pull request if known. Set predecessor to the completed part’s key to share its result. ",
             "Keep the person's limits. Never ask authors to check their own work. Return a final answer of at most 15,000 characters."
         )
     };
@@ -132,6 +134,8 @@ fn workspace_failed_part_remains_a_failure_when_it_contains_a_question() {
     }];
     let text = synthesis("", vec![part.clone()], &mut batch).unwrap();
     let (instruction, rows) = text.split_once('\n').unwrap();
+    assert!(instruction.contains("nyxid__guild_ask_person"));
+    assert!(instruction.contains("Set predecessor"));
     assert!(instruction.contains("naming the missing fact"));
     assert_eq!(serde_json::from_str::<Value>(rows).unwrap(), json!([part]));
 }

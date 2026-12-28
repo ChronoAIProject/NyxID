@@ -6,6 +6,17 @@ import {
 } from "@tanstack/react-router";
 import { describe, expect, it } from "vitest";
 import { parseAssistantSearch } from "./search";
+import { workspaceChatSearch } from "./workspace-chat";
+
+it("limits workspace chat addresses to a local agent, a NyxAgent thread or the private setup draft", () => {
+  const id = "a".repeat(32);
+  expect(workspaceChatSearch("agent:local")).toEqual({ agent: "local" });
+  expect(workspaceChatSearch(`nyxa-${id}`)).toEqual({ c: `nyxa-${id}` });
+  expect(workspaceChatSearch("setup")).toEqual({ draft: true, from: "workspaces" });
+  for (const value of [null, [], 1, "agent:", "agent:local&draft=true", "nyxa-1", `org-guest-${id}`, `nyxg-${id}`, `direct-${id}`]) {
+    expect(workspaceChatSearch(value)).toBeUndefined();
+  }
+});
 
 describe("parseAssistantSearch", () => {
   it("uses the workspace draft only for a new private NyxBot chat", () => {
