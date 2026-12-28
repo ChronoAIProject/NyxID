@@ -287,7 +287,7 @@
   "Own AI plan · {{total}} runs": "Own AI plan · {{total}} runs",
   "Own AI plan · {{total}} runs · {{tokens}} tokens": "Own AI plan · {{total}} runs · {{tokens}} tokens",
   "People and later runs can read this comment.": "People and later runs can read this comment.",
-  "People and later runs read this. The agent that is working now does not.": "People and later runs read this. The agent that is working now does not.",
+  "People can read this comment. The agent may see it before it finishes.": "People can read this comment. The agent may see it before it finishes.",
   "Per goal": "Per goal",
   "Per period": "Per period",
   "Permission mode": "Permission mode",

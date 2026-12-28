@@ -1635,7 +1635,7 @@ it("keeps an idle comment a comment when an agent starts working", async () => {
   status = "working";
   planning = { guidance };
   await act(async () => { await client.invalidateQueries(); });
-  await dialog.findByText(/The agent that is working now does not/);
+  await dialog.findByText(/The agent may see it before it finishes/);
   await user.click(dialog.getByRole("button", { name: "Add comment" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "comment", item, text: "For later" }]));
   expect(await screen.findByRole("radio", { name: "Tell the agent now" })).toBeChecked();
@@ -1657,7 +1657,7 @@ it.each([
   expect(field).toHaveValue("Keep this");
   expect(actions).toHaveLength(1);
   await user.click(screen.getByRole("radio", { name: "Comment" }));
-  expect(field).toHaveAccessibleDescription("People and later runs read this. The agent that is working now does not.");
+  expect(field).toHaveAccessibleDescription("People can read this comment. The agent may see it before it finishes.");
   response = 200;
   await user.click(screen.getByRole("button", { name: "Add comment" }));
   await waitFor(() => expect(actions[1]).toEqual({ kind: "comment", item, text: "Keep this" }));

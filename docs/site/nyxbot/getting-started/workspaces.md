@@ -167,6 +167,11 @@ agent gets no new questions. A reply it already started can still arrive.
    parts of the goal as a diagram. Open an item to read its plan parts,
    messages, comments, runs and result.
 
+A comment never starts a reply. NyxBot and its specialists read the
+discussion when they return from a question or finish waiting for parts.
+They check for new comments from people before finishing. To reach a
+working agent immediately, use **Tell the agent now**.
+
 For an agent on a personal computer, the picker says whose computer runs it.
 **Not connected yet** means the workspace hasn’t heard from the computer.
 After it connects, check **Last seen** under **Agents** for its latest contact.

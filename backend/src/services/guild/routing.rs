@@ -26,6 +26,7 @@ pub(super) struct Effect {
     pub refresh: bool,
     check_stop: bool,
     pub route: Option<Route>,
+    pub comment_item: Option<String>,
     offer: Option<(i64, String, Vec<String>)>,
     pub ask: Option<guild_client::contract::event::AskChanged>,
     invalidate_wait: bool,
@@ -72,6 +73,10 @@ impl Effect {
                 if e.state == AgentState::Archived && e.change.fields.iter().any(|f| f == "state") {
                     effect.archived = Some((e.runtime_id.to_string(), e.external_id.clone()));
                 }
+                None
+            }
+            CommentCreated(e) => {
+                effect.comment_item = Some(e.work_item_id.to_string());
                 None
             }
             WorkItemOffered(e) => {

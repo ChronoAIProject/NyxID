@@ -217,6 +217,7 @@ pub(super) async fn claim(
             "expects_values":!w.expected_values.is_empty(),
             "creator_hash":input::creator_hash(&w.created_by),
             "originator_hash":super::super::routing::digest(w.originator.as_str()),
+            "comment_topic":comments::topic(w),
             "parent_hash":w.parent_id.as_ref().map(|id|super::super::routing::digest(id.as_str())),
             "sealed":sealed,"remote_until":DateTime::from_chrono(initial)},
         )

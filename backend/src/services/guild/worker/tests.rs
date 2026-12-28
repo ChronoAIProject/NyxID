@@ -1,4 +1,5 @@
 use super::*;
+mod discussion;
 pub(in crate::services::guild) mod execution;
 mod modes;
 pub(in crate::services::guild) mod organization;
@@ -82,6 +83,7 @@ pub(in crate::services::guild) struct Remote {
     pub organization_owner: std::sync::atomic::AtomicBool,
     pub organization_target: std::sync::atomic::AtomicBool,
     pub foreign_target: std::sync::atomic::AtomicBool,
+    discussion: discussion::Discussion,
     pub work_queries: Mutex<Vec<String>>,
     pub messages: Mutex<Vec<(String, Value)>>,
     pub peers: Mutex<Vec<Value>>,
@@ -204,6 +206,7 @@ impl Remote {
     pub(in crate::services::guild) fn handles(&self, req: &Request) -> bool {
         let path = req.uri().path();
         self.ask_data.lock().unwrap().contains_key(path)
+            || (self.discussion.department.load(SeqCst) && path.ends_with(&id("dep")))
             || path.ends_with("/coordinator/asks")
             || path.ends_with("/usage")
             || path.ends_with("/team")
@@ -222,6 +225,15 @@ impl Remote {
         runtime: &str,
     ) -> Response {
         let path = req.uri().path().to_string();
+        if path.ends_with("/comments") && self.discussion.stall.swap(false, SeqCst) {
+            return std::future::pending().await;
+        }
+        if path.ends_with("/comments")
+            || (self.discussion.department.load(SeqCst) && path.ends_with(&id("dep")))
+            || (self.discussion.linked.load(SeqCst) && path.ends_with(&discussion::topic()))
+        {
+            return self.discussion.read(&req);
+        }
         if req.method() == reqwest::Method::GET {
             if path
                 .rsplit('/')
@@ -506,10 +518,20 @@ impl Remote {
                 .get("to")
                 .cloned()
                 .unwrap_or_else(|| json!({"type":"agent","id":format!("agt_{:026}",2)}));
-            let question = json!({"id":id("ask"),"revision":1,"work_item_id":item,"from":party(),
+            let mut questions = self.ask_data.lock().unwrap();
+            let first = format!("/v1/workspaces/{}/asks/{}", id("wsp"), id("ask"));
+            let ask = if questions
+                .get(&first)
+                .is_some_and(|q| q["state"] == "answered")
+            {
+                format!("ask_{:026}", 2)
+            } else {
+                id("ask")
+            };
+            let question = json!({"id":ask,"revision":1,"work_item_id":item,"from":party(),
                 "to":to,"state":"open","body":{"kind":"question","text":body["text"],"choices":[]},"created_at":Utc::now().to_rfc3339()});
-            self.ask_data.lock().unwrap().insert(
-                format!("/v1/workspaces/{}/asks/{}", id("wsp"), id("ask")),
+            questions.insert(
+                format!("/v1/workspaces/{}/asks/{ask}", id("wsp")),
                 question.clone(),
             );
             if self.uncertain.swap(false, SeqCst) {
@@ -728,6 +750,9 @@ impl Remote {
                 return self.stopped_response();
             }
             let mut item = work();
+            if self.discussion.linked.load(SeqCst) {
+                item["input"] = json!({"topic_id":discussion::topic()});
+            }
             item["expected_values"] = json!(*self.expected.lock().unwrap());
             item["run_id"] = json!(run_id);
             item["fence"] = json!(fence);
@@ -736,7 +761,7 @@ impl Remote {
                 item["created_by"] = actor;
             }
             return (status,Json(json!({"run":active,"work_item":item,"inherited_resources":[],
-                "skills":[],"peers":self.peers.lock().unwrap().clone(),"agent_resources":[],"related":self.related.lock().unwrap().clone(),"asks":self.briefing_asks.lock().unwrap().clone(),"comments":[],
+                "skills":[],"peers":self.peers.lock().unwrap().clone(),"agent_resources":[],"related":self.related.lock().unwrap().clone(),"asks":self.briefing_asks.lock().unwrap().clone(),"comments":self.discussion.briefing.lock().unwrap().clone(),
                 "continuation":self.checkpoint.lock().unwrap().clone(),"guidance":self.briefing.lock().unwrap().clone(),"earlier_runs":self.earlier.lock().unwrap().clone()}))).into_response();
         }
         let mut message = json!({"id":id("gdn"),"from":{"type":"member","id":id("mem")},"work_item_id":id("wrk"),
@@ -931,8 +956,17 @@ pub(in crate::services::guild) struct Driver {
     pub(in crate::services::guild) guidance: Mutex<Vec<String>>,
     pub(in crate::services::guild) starts: AtomicUsize,
     pub(in crate::services::guild) steers: AtomicUsize,
+    check_discussion: Option<(bool, String)>,
     started: tokio::sync::Notify,
     steered: tokio::sync::Notify,
+}
+impl Driver {
+    pub(in crate::services::guild) fn paired(modern: bool, comment: String) -> Self {
+        Self {
+            check_discussion: Some((modern, comment)),
+            ..Default::default()
+        }
+    }
 }
 #[async_trait::async_trait]
 impl Engine for Driver {
@@ -1031,6 +1065,18 @@ impl Engine for Driver {
             &state.encryption_keys,
         ))
         .await?;
+        if let Some((modern, comment)) = &self.check_discussion {
+            let directory = Directory::connect(state).await.ok().unwrap();
+            let data = Box::pin(comments::older(
+                row,
+                &directory,
+                &json!({"item":row.item,"q":"here","from_comment_id":comment}),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(data["search_applied"], *modern);
+            assert_eq!(data["comments"][0]["text"], "Look here");
+        }
         self.starts.fetch_add(1, SeqCst);
         self.started.notify_one();
         assert_eq!(thread.guild_run_id.as_ref(), Some(&row.id));

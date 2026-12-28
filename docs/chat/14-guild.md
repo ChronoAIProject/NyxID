@@ -222,8 +222,9 @@ hints. An upstream renewal with a known position needs no reload.
 ### Messages to a working agent
 
 On a writable item, **Tell the agent now** is the default when the active
-run belongs to an agent and accepts guidance. **Comment** stores text for
-people and later runs. Both choices use the same draft. Without a receptive
+run belongs to an agent and accepts guidance. **Comment** adds to the
+[discussion](#discussion-during-a-held-run) without interrupting the agent.
+Both choices use the same draft. Without a receptive
 run the page offers only a comment. The receiver decides who can send
 guidance. The page does not infer this from planning or assignment rights.
 
@@ -2173,6 +2174,63 @@ when the response is starting. Call
 `takeGuidance` only after delivery. Requester references cannot authorize
 worker input. Keep live messaging disabled for production until requester
 delivery and sending are verified end to end.
+
+### Discussion during a held run
+
+A worker reads comments as the assigned agent. A comment supplies context.
+It grants no permission, approval or right to start a turn. Never use a
+comment as guidance, a requester instruction or evidence of authority for
+an organization connection. No comment body belongs in a receipt, a run
+cursor, a log or an audit entry.
+
+At admission, present the newest comments since the previous turn on the
+held item first. A product names its discussion with `input.topic_id`,
+a work item ID as text. Use one reference from the claim, the first
+distinct work item ID in `input.topic_id`, `follows_id` or `parent_id`.
+Never infer a reference from prose. Require the same workspace, an open
+topic and current participation by the agent or its active department
+before and after reading, even for an agent with wider read access.
+Closure or withdrawal stops automatic delivery.
+
+Ignore comments by the reading agent. Identify item, author, time and
+whether the author is the person who started the work. Share 12 KiB of
+encoded discussion within the existing input limit. Mark omissions.
+Use `nyxid__guild_get_work` with `comments: true` for earlier pages.
+An explicit read by exact ID may request comments on any item that the
+service lets the agent read in the held workspace. Use `q` and
+`from_comment_id` where supported. Forward-only services return the
+newest visible page with `search_applied: false`. Pass the first omitted
+ID and any character offset to continue through long comments. Each
+explicit page fits in 9,000 UTF-8 bytes including both layers of JSON
+escaping, the MCP result, the trust notice and continuation fields.
+
+Use the sealed briefing on the first claim. A signed comment receipt
+keeps only the item ID as a hint for a fresh read at admission. It
+never routes, wakes or steers work. An answer, a batch of results,
+a resumed claim and a result correction each take a fresh snapshot.
+Follow cursors even after empty pages. Check for credentials before
+shortening text. Store the last delivered comment ID per source in
+the admission transaction. Keep discussion separate from the role
+and instruction fields of messages.
+
+Discussion is optional at admission and on resumption. If a read fails
+or times out, discard incomplete pages for that source, retain its
+position and give the turn a short data note explaining how to read
+comments later. Continue with the assignment and any verified answer
+without spending another attempt. Omit an inaccessible topic silently.
+
+Before reporting a result, check once for new comments from people.
+Allow three seconds total for this check, including the connection and
+all pages. On unavailability, log one warning without content and keep
+the draft for ordinary settlement. A lost run, stale fence, stop or
+withdrawal of authority still prevents submission.
+If a new comment is present, use the same active turn and session to replace
+the draft. Count the model request normally. Record the position only
+after the revised response succeeds. This position covers people only.
+Earlier comments by other agents stay available for the next admission.
+A comment after this check can
+reach the next authorized turn if there is one. Submitting a result
+does not acknowledge later comments.
 
 ### Review rounds
 

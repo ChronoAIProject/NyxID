@@ -883,6 +883,8 @@ A writable work detail offers [a message to the working agent](14-guild.md#messa
 or a comment in one field. Keep the draft on refusal and make posting it
 as a comment an explicit choice. Show the recipient and any pickup status
 in Messages, including the returned row before a list refresh completes.
+A working agent may read a comment before finishing. Avoid promising an
+interruption or telling people that the current run cannot see the text.
 
 When a complete directory is empty, explain how agents work together on
 goals. With setup and NyxAgent available, **Set up with NyxBot** opens a

@@ -423,6 +423,32 @@ pub(super) async fn read(
     name: &str,
     args: &Value,
 ) -> AppResult<Value> {
+    if name == "guild_get_work" {
+        if args["comments"] == true {
+            let View::Agent(a) = &view else {
+                return Err(invalid());
+            };
+            if args.get("result_offset").is_some() {
+                return Err(invalid());
+            }
+            let run = contacts::held(&state.db, thread, &a.share)
+                .await?
+                .ok_or_else(invalid)?;
+            let data = Box::pin(worker::comments::older(&run, &a.directory, args))
+                .await
+                .map_err(|_| unavailable())?;
+            contacts::held(&state.db, thread, &a.share)
+                .await?
+                .ok_or_else(invalid)?;
+            return Ok(data);
+        }
+        if ["q", "from_comment_id", "comment_offset"]
+            .iter()
+            .any(|key| args.get(*key).is_some())
+        {
+            return Err(invalid());
+        }
+    }
     let binding = args["workspace"].as_str().ok_or_else(unavailable)?;
     let profile = match view {
         View::Agent(_) => "workspace_tool_page",

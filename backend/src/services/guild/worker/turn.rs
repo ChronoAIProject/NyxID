@@ -16,6 +16,7 @@ pub(crate) async fn admit(
     let mut filter = store::live(&m.run_id, m.worker_epoch, m.share_generation);
     filter.extend(doc! {"agent_id":agent,"user_id":owner,"stop_check":null});
     let mut update = doc! {"$set":{"phase":"running","turn_generation":m.share_generation,"conversation_id":thread,"turn_id":turn,"sealed":null,
+    "comment_heads":bson::to_bson(&claim.comment_heads).map_err(|_|invalid())?,
     "child_receipts":bson::to_bson(&claim.directed).map_err(|_|invalid())?,"delivered":&claim.guidance,"inputs":&claim.events,"round":m.round,"has_children":false,"response_started":null}};
     if let Some(prior) = &claim.checkpoint {
         filter.extend(

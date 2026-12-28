@@ -395,6 +395,7 @@ pub(super) async fn prepare(db: &Database, row: &Run, prior: &Run) -> AppResult<
         return change(db, row, doc! {"reason":recovery::ACTIONS}).await;
     }
     let mut fields = doc! {"conversation_id":&prior.conversation_id,"round":prior.round,
+    "comment_heads":bson::to_bson(&prior.comment_heads).map_err(|_|invalid())?,
     "resumed_card":&prior.card,"credit_resume":credit};
     if question {
         fields.insert(

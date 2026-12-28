@@ -11,6 +11,16 @@ pub struct SynthesisWait {
     pub since: DateTime,
 }
 
+/// The final read covers people only. Keep the previous position too,
+/// so an intervening comment by a colleague can reach the next turn.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct CommentHead {
+    pub item: String,
+    pub admitted: Option<String>,
+    pub reviewed: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Run {
     #[serde(rename = "_id")]
@@ -131,6 +141,12 @@ pub struct Run {
     pub question_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_question: Option<String>,
+    /// Reference only. Current participation is checked on each read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_topic: Option<String>,
+    /// Last comment IDs by item, for this work and its discussion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comment_heads: Vec<CommentHead>,
     #[serde(default)]
     pub parent_hash: Option<String>,
     #[serde(default)]

@@ -23,6 +23,7 @@ pub(crate) struct ClaimInput {
     pub directed: Vec<(String, String)>,
     pub events: Vec<String>,
     pub children: Vec<requester::Batch>,
+    pub comment_heads: Vec<CommentHead>,
 }
 
 impl ClaimInput {
@@ -49,6 +50,8 @@ pub(super) struct Brief {
     #[serde(default)]
     answers: Vec<Value>,
     more: bool,
+    #[serde(default)]
+    comments: Option<comments::Seed>,
 }
 
 fn addressee(g: &Guidance) -> Option<Party> {
@@ -104,6 +107,7 @@ pub(super) fn briefing(b: &Briefing) -> Brief {
         })
         .collect();
     Brief {
+        comments: Some(comments::briefing(b)),
         answers: newest(asks.into_iter().rev().filter_map(answer), ANSWER_BYTES),
         work: json!({"title":w.title,"goal":w.goal,"criteria":w.acceptance_criteria,"input":w.input,
         "creator":w.created_by,"related":related,"expected_values":w.expected_values,"repository":repository(b),
@@ -277,6 +281,7 @@ fn stage(
     required: Option<Value>,
     updates: &[Value],
     part_notice: Option<&str>,
+    discussion: &mut comments::Snapshot,
 ) -> AppResult<String> {
     // Keep the verified answer last so it takes priority over older entries.
     let must_fit = required.is_some();
@@ -321,7 +326,15 @@ fn stage(
         prompt(lead(messages.iter().chain(&answers))).len()
     };
     if !answers.is_empty() {
-        let remaining = limits::MAX_INPUT_BYTES.saturating_sub(longest + input.to_string().len());
+        // Leave space for the newest comment or the omission notice even
+        // when the optional answer history would fill the rest of the turn.
+        let reserve = if must_fit || discussion.is_empty() {
+            0
+        } else {
+            1536
+        };
+        let remaining =
+            limits::MAX_INPUT_BYTES.saturating_sub(longest + input.to_string().len() + reserve);
         let kept = newest(answers.into_iter().rev(), remaining);
         if must_fit && kept.is_empty() {
             return Err(invalid());
@@ -332,7 +345,14 @@ fn stage(
             .extend(kept);
     }
     let kept = input["messages"].as_array().ok_or_else(invalid)?;
-    let text = format!("{}{input}", prompt(lead(kept.iter())));
+    let prompt = prompt(lead(kept.iter()));
+    // Recovery reads the JSON after the first newline, including on
+    // older replicas. Keep untrusted comments out of the prompt line.
+    let cost = prompt.len() + input.to_string().len() + r#","discussion":"#.len();
+    if let Some(data) = discussion.render(limits::MAX_INPUT_BYTES.saturating_sub(cost)) {
+        input["discussion"] = data;
+    }
+    let text = format!("{prompt}{input}");
     if text.len() > limits::MAX_INPUT_BYTES {
         return Err(invalid());
     }
@@ -351,6 +371,7 @@ fn verified_answer_takes_priority_and_cannot_be_silently_omitted() {
         Some(reply.clone()),
         &[],
         None,
+        &mut Default::default(),
     )
     .unwrap();
     let (_, data) = text.split_once('\n').unwrap();
@@ -365,17 +386,38 @@ fn verified_answer_takes_priority_and_cannot_be_silently_omitted() {
         Some(reply),
         &[],
         None,
+        &mut Default::default(),
     )
     .unwrap();
     assert!(text.contains("\"message\":\"new\""));
-    assert!(stage(json!({}), vec![], vec![], Some(large), &[], None).is_err());
+    assert!(
+        stage(
+            json!({}),
+            vec![],
+            vec![],
+            Some(large),
+            &[],
+            None,
+            &mut Default::default()
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn workspace_coordinator_preserves_the_parent_goal_when_assigning_parts() {
     let goal = "Open a pull request.\nDo not merge.";
     let work = json!({"goal":goal});
-    let text = stage(work.clone(), vec![], vec![], None, &[], None).unwrap();
+    let text = stage(
+        work.clone(),
+        vec![],
+        vec![],
+        None,
+        &[],
+        None,
+        &mut Default::default(),
+    )
+    .unwrap();
     let (instructions, data) = text.split_once('\n').unwrap();
     assert!(instructions.contains("Pass on the parent goal"));
     assert!(instructions.contains("verbatim once"));
@@ -388,14 +430,32 @@ fn workspace_coordinator_preserves_the_parent_goal_when_assigning_parts() {
     assert!(instructions.len() <= 1300);
     assert!(instructions.contains("without adding restrictions, permissions or methods"));
     assert!(serde_json::from_str::<Value>(data).unwrap()["work"]["goal"] == goal);
-    let final_only = stage(work, vec![], vec![], None, &[], Some("Finish now.")).unwrap();
+    let final_only = stage(
+        work,
+        vec![],
+        vec![],
+        None,
+        &[],
+        Some("Finish now."),
+        &mut Default::default(),
+    )
+    .unwrap();
     assert!(!final_only.contains("Pass on the parent goal"));
 }
 
 #[test]
 fn workspace_explicit_department_precedes_the_usual_assignment() {
     let goal = "In Cedar ask Documentation to change the export command. No review. Do not push.";
-    let text = stage(json!({"goal":goal}), vec![], vec![], None, &[], None).unwrap();
+    let text = stage(
+        json!({"goal":goal}),
+        vec![],
+        vec![],
+        None,
+        &[],
+        None,
+        &mut Default::default(),
+    )
+    .unwrap();
     let (instructions, data) = text.split_once('\n').unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(data).unwrap()["work"]["goal"],
@@ -752,6 +812,13 @@ pub(super) async fn start(
         None
     };
     let part_notice = requester::create::part_notice(db, row, row.round).await?;
+    let mut discussion = Box::pin(comments::first(
+        state,
+        row,
+        &session.directory,
+        brief.comments,
+    ))
+    .await?;
     let text = stage(
         brief.work,
         messages,
@@ -759,6 +826,7 @@ pub(super) async fn start(
         required,
         &updates,
         part_notice,
+        &mut discussion,
     )?;
     let (checkpoint, decision, arguments) =
         if row.resumed_card.is_some() || row.credit_resume || row.resumed_question.is_some() {
@@ -772,6 +840,7 @@ pub(super) async fn start(
             (None, None, None)
         };
     let claim = ClaimInput {
+        comment_heads: discussion.heads,
         part_notice,
         checkpoint,
         decision,

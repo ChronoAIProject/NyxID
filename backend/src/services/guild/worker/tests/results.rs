@@ -110,6 +110,11 @@ async fn result_correction_survives_takeover_once_and_keeps_plain_text() {
                     defer(db, &pending, Duration::ZERO).await.unwrap();
                     let retry = acquire(&state).await;
                     assert!(retry.epoch > pending.epoch);
+                    stub.discussion.items.lock().unwrap().push(discussion::note(
+                        &row.item,
+                        1,
+                        "While correcting",
+                    ));
                     let active = resume_correction(&state, &retry, &driver).await;
                     assert_eq!(active.previous_turns, vec![row.turn_id.unwrap()]);
                     assert_eq!(active.deadline, row.deadline);
@@ -118,6 +123,7 @@ async fn result_correction_survives_takeover_once_and_keeps_plain_text() {
                         let prompts = driver.reports.lock().unwrap();
                         assert!(prompts[1].contains("20001") && prompts[1].contains("20,000"));
                         assert!(!prompts[1].contains("expected_values"));
+                        assert!(prompts[1].contains("While correcting"));
                     }
                     assert!(
                         Box::pin(values::start(&state, db, &retry, &session, &driver))

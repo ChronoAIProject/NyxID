@@ -515,6 +515,11 @@ async fn successive_parts(count: usize, switch_off: bool) {
             .find(|w| w["creator_ref"] == child.creator_ref)
             .unwrap()
             .clone();
+        stub.discussion.items.lock().unwrap().push(discussion::note(
+            &held.item,
+            n as u32,
+            &format!("While waiting for part {n}."),
+        ));
         let summary = format!("Result of step {n} on branch docs/export");
         w["title"] = json!(format!("Step {n}"));
         w["revision"] = json!(3);
@@ -588,6 +593,9 @@ async fn successive_parts(count: usize, switch_off: bool) {
                     .is_some()
             );
         }
+        if n == 2 && !switch_off {
+            *stub.fail_read.lock().unwrap() = Some(("/comments".into(), 503));
+        }
         assert!(
             Box::pin(requester::resume(&state, db, &draft, &driver, None))
                 .await
@@ -605,6 +613,17 @@ async fn successive_parts(count: usize, switch_off: bool) {
         {
             let reports = driver.reports.lock().unwrap();
             let note = reports.last().unwrap();
+            if n == 2 && !switch_off {
+                assert!(
+                    note.contains("discussion could not be read") && note.contains("comments=true")
+                );
+            } else {
+                assert!(note.contains(&format!("While waiting for part {n}.")));
+                assert_eq!(
+                    note.contains(&format!("While waiting for part {}.", n - 1)),
+                    n == 3 && !switch_off
+                );
+            }
             assert!(note.contains("prior part key, task and actual branch or pull request"));
             assert!(note.contains(&format!("Step {n}")) && note.contains("T-1"));
         }

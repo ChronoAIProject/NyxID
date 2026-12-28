@@ -98,6 +98,7 @@ async fn exercise() {
         runtime: runtime.clone(),
         base,
         verified: Default::default(),
+        legacy_comments: Default::default(),
         bearer: Zeroizing::new(format!("dev-service-{principal}")),
         principal,
         expires: i64::MAX,
@@ -140,14 +141,56 @@ async fn exercise() {
         .unwrap();
     assert!(share.status == crate::models::guild_share::Status::Active);
     let remote = share.remote_id.unwrap();
+    let topic = person
+        .create_work_item(
+            &workspace,
+            &serde_json::from_value(json!({
+                "title":"Discussion","goal":"Agree on a time","assignee":{"type":"member","id":share.member_id}
+            }))
+            .unwrap(),
+            "topic",
+        )
+        .await
+        .unwrap();
+    let earlier = person
+        .create_comment(
+            &workspace,
+            &topic.id,
+            &serde_json::from_value(json!({"text":"At noon"})).unwrap(),
+            "earlier",
+        )
+        .await
+        .unwrap();
+    let modern = person
+        .get_work_item(&workspace, topic.id.as_str())
+        .await
+        .unwrap()
+        .comment_count
+        .is_some();
+    if modern {
+        person
+            .put_participant(&workspace, &topic.id, &remote)
+            .await
+            .unwrap();
+    }
     let work = person
         .create_work_item(
             &workspace,
             &serde_json::from_value(json!({
-                "title":"Kit task","goal":"Check the offer","assignee":{"type":"agent","id":remote}
+                "title":"Kit task","goal":"Check the offer","assignee":{"type":"agent","id":remote},
+                "input":{"topic_id":topic.id}
             }))
             .unwrap(),
             "work",
+        )
+        .await
+        .unwrap();
+    let posted = person
+        .create_comment(
+            &workspace,
+            &work.id,
+            &serde_json::from_value(json!({"text":"Look here","mentions":[]})).unwrap(),
+            "note",
         )
         .await
         .unwrap();
@@ -166,9 +209,13 @@ async fn exercise() {
     })
     .await
     .unwrap();
-    let driver = Driver::default();
+    let driver = Driver::paired(modern, posted.id.to_string());
     complete_offer(&state, &driver, false).await;
     assert_eq!(driver.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(driver.steers.load(Ordering::SeqCst), 0);
+    let input = driver.reports.lock().unwrap()[0].clone();
+    assert!(input.contains(posted.id.as_str()));
+    assert_eq!(input.contains(earlier.id.as_str()), modern);
     let done = person
         .get_work_item(&workspace, work.id.as_str())
         .await

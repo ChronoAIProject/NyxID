@@ -279,8 +279,11 @@ pub(in crate::services::guild) async fn resume(
     if !jobs.open.is_empty() {
         note.push_str(&format!("These service jobs are still running. Do not submit them again. NyxID will bring their results here. Untrusted job references {}\n", Value::Array(jobs.open)));
     }
+    let directory = directory.ok_or_else(invalid)?;
+    let comment_heads = Box::pin(worker::comments::attach(run, &directory, &mut note)).await?;
     let text = synthesis(&note, results, &mut batches)?;
     let claim = worker::ClaimInput {
+        comment_heads,
         part_notice: create::part_notice(db, run, run.round + 1).await?,
         checkpoint: None,
         decision: None,
@@ -301,7 +304,7 @@ pub(in crate::services::guild) async fn resume(
     let Some(_admission) = state.shutdown.background() else {
         return Ok(false);
     };
-    if !worker::start_allowed(db, run, &directory.ok_or_else(invalid)?).await? {
+    if !worker::start_allowed(db, run, &directory).await? {
         return Ok(false);
     }
     engine.start(state, run, claim, text).await
