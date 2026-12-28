@@ -228,6 +228,9 @@ async fn private_owner_reads_other_agents_work_with_or_without_a_share() {
             let listed = c.ok(LIST, &json!({})).await;
             let row = &listed["workspaces"][0];
             assert_eq!(row["can_start_goal"], shared);
+            assert_eq!(listed["goal_tools"].is_object(), shared);
+            assert_eq!(row.get("stopped").is_some(), shared);
+            assert_eq!(row.get("goal_recipient").is_some(), shared);
             let selection = &row["workspace"];
             let args = json!({"workspace":selection});
             let page = c.ok(OPEN, &args).await;
@@ -273,6 +276,7 @@ async fn private_owner_failed_cut_mismatched_and_revoked_reads_are_not_empty_rep
         let listed = c.ok(LIST, &json!({})).await;
         assert_eq!(listed["partial"], true);
         let key = &listed["workspaces"][0]["workspace"];
+        assert!(listed.get("goal_tools").is_none());
         remote.lock().unwrap().wrong_subject = true;
         assert!(c.call(LIST, &json!({})).await.1);
         remote.lock().unwrap().wrong_subject = false;

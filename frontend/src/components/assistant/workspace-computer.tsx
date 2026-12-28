@@ -29,7 +29,9 @@ const settings = z.union([z.object({ id: id("agt"), heca: z.literal(true) }), re
 ]);
 const preview = z.object({
   workspace: workspaceId, name: z.string(), conversation: z.string(),
-  agents: target.array().optional(), heca: z.literal(true).optional(), add: z.string().optional(),
+  turn_id: z.string().optional(), owner_requested_settings: z.boolean().optional(),
+  agents: target.extend({ never_connected: z.boolean().optional() }).array().optional(),
+  heca: z.literal(true).optional(), add: z.string().optional(),
 });
 
 export function ComputerStatus({ seen }: { seen?: string | null }) {
@@ -224,8 +226,8 @@ export function AddComputer({ board, admin, runtimes, connections, more }: {
   </>;
 }
 
-type ChatProps = { proposal: string; conversation?: string; disabled?: boolean; deny?: () => Promise<unknown> };
-function Review({ session, proposal, conversation, disabled, deny }: ChatProps & { session: Session }) {
+type ChatProps = { proposal: string; conversation?: string; replyTurn?: string; disabled?: boolean; deny?: () => Promise<unknown> };
+function Review({ session, proposal, conversation, replyTurn, disabled, deny }: ChatProps & { session: Session }) {
   const { t } = useCardTranslation();
   const client = useQueryClient();
   const query = useWorkspaceRead({ ...session, view: "computer", filters: { proposal } }, preview, { staleTime: Infinity });
@@ -245,6 +247,9 @@ function Review({ session, proposal, conversation, disabled, deny }: ChatProps &
     return <>{t("This request is unavailable. Ask NyxBot again.")}{cancel}</>;
   }
   if (!row) return <p role="status">{t("Loading…")}</p>;
+  if (row.turn_id && row.turn_id !== replyTurn) return null;
+  const agents = row.agents?.filter(a => row.owner_requested_settings || a.never_connected !== false);
+  if (row.agents?.length && !agents?.length) return null;
   const board = { ...session, workspace: row.workspace };
   if (add.data && closed) return <ConnectComputer board={board} agent={add.data} name={row.add ?? ""} showName />;
   if (add.data) return <SettingsDialog board={board} agent={add.data} close={() => {
@@ -254,7 +259,7 @@ function Review({ session, proposal, conversation, disabled, deny }: ChatProps &
   }} />;
   return <>
     <p className="type-body-strong"><bdi>{row.name}</bdi></p>
-    {row.agents?.map(a => <ConnectComputer key={a.id} board={board} agent={a.id} name={a.name} showName />)}
+    {agents?.map(a => <ConnectComputer key={a.id} board={board} agent={a.id} name={a.name} showName />)}
     {row.agents?.length === 0 && <p>{t("You have no computer agents here. Ask NyxBot to add one.")}</p>}
     {row.heca && <>
       <Permission />
@@ -275,7 +280,7 @@ export function ComputerDecision(props: ChatProps) {
   const user = useAuthStore(state => state.user?.id);
   const revision = getAssistantIdentityRevision();
   if (!user) return null;
-  return <div lang={language} className="space-y-2 rounded-xl border border-line bg-box p-4 type-body [overflow-wrap:anywhere]">
+  return <div lang={language} className="space-y-2 rounded-xl border border-line bg-box p-4 type-body [overflow-wrap:anywhere] empty:hidden">
     <Review key={JSON.stringify([user, revision, props.proposal])} session={{ user, revision }} {...props} />
   </div>;
 }

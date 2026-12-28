@@ -496,9 +496,11 @@ async fn workspaces(
             "key_prefix":a.info.key_prefix, "audience":if organization {"organization"}else{"personal"},
             "coordinator":a.info.coordinator,"this_agent":a.creator,
             "creation_granted":share.tools==Tools::ReadAndCreate,
-            "can_start_goal":create,"visibility":visibility(&a)});
+            "can_start_goal":create,"stopped":stopped,"visibility":visibility(&a)});
+        if create && owner.is_some() {
+            row["goal_recipient"] = json!(a.info.coordinator.as_ref().unwrap_or(&a.creator));
+        }
         if stopped {
-            row["stopped"] = json!(true);
             row["message"] = json!(crate::services::guild::sharing::Reason::Stopped.message());
         }
         rows.push((share, row));
@@ -571,6 +573,23 @@ async fn workspaces(
             issues.pop();
         }
         result["sharing_issues"] = json!(issues);
+    }
+    if owner.is_some()
+        && result["partial"] == false
+        && result["workspaces"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|w| w["can_start_goal"] == true))
+    {
+        // One contract for the whole page. The selection is still checked
+        // at dispatch and the person cannot assign a child from chat.
+        result["goal_tools"] = json!({
+            "nyxid__guild_list_agents": {"required":schema("guild_list_agents")["required"]},
+            "nyxid__guild_create_work": {
+                "required":schema(CREATE)["required"],
+                "named_agent_in":"goal","external_reference_in":"goal",
+                "external_read_required":false,"omit":["agent_id"]
+            }
+        });
     }
     if s.shares
         .iter()

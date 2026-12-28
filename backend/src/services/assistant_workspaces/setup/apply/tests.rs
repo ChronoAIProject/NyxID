@@ -163,7 +163,19 @@ fn respond(
             r.connections.push(v.clone());
             v
         }
-        ("GET", p) if p.ends_with("/agents") => json!({"items":r.agents}),
+        ("GET", p) if p.ends_with("/agents") => {
+            let mut items = r.agents.clone();
+            if !req
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "may_start_for" && v == "new")
+            {
+                for row in &mut items {
+                    row.as_object_mut().unwrap().remove("last_seen_at");
+                }
+            }
+            json!({"items":items})
+        }
         ("GET", p) if p.contains("/agents/") => {
             let mut row = r
                 .agents

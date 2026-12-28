@@ -95,11 +95,24 @@ pub(super) async fn person_pages(
     name: &'static str,
     ws: Option<&WorkspaceId>,
 ) -> Result<Vec<Value>> {
+    person_pages_for(state, person, name, ws, None).await
+}
+
+pub(super) async fn person_pages_for(
+    state: &AppState,
+    person: Person,
+    name: &'static str,
+    ws: Option<&WorkspaceId>,
+    may_start_for: Option<StartFor>,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..100 {
         let mut req = call(state, name, ws, None)?;
         req.request = req.request.query(&[("limit", PAGE_SIZE)]);
+        if let Some(work) = &may_start_for {
+            req.request = req.request.query(&[("may_start_for", work)]);
+        }
         if let Some(after) = &cursor {
             req.request = req.request.query(&[("cursor", after)]);
         }

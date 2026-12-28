@@ -707,6 +707,33 @@ it("links each completed connected registration by its workspace agent ID only w
   expect(screen.queryByText(/with the personal agent key/)).toBeNull();
 });
 
+it.each([
+  { requested: false, turn: "first", seen: true, visible: false },
+  { requested: false, turn: "first", seen: false, visible: true },
+  { requested: true, turn: "first", seen: true, visible: true },
+  { requested: true, turn: "later", seen: true, visible: false },
+])("shows computer settings for the right reply and agent ($requested, $turn, $seen)", async ({ requested, turn, seen, visible }) => {
+  const proposal = "computer-" + id;
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => {
+    if (endpoint.startsWith(base)) return Response.json({ proposals: [], computer_button: proposal });
+    expect(endpoint).toContain("proposal=" + proposal);
+    return Response.json({
+      workspace: "wsp_00000000000000000000000000", name: "Desk", conversation,
+      turn_id: "first", owner_requested_settings: requested,
+      agents: [{ id: "agt_00000000000000000000000001", name: "Pixel", never_connected: !seen }],
+    });
+  };
+  render(<QueryClientProvider client={client}>
+    <WorkspaceProposals owner={owner} conversation={conversation} revision={getAssistantIdentityRevision()} replyTurn={turn} />
+  </QueryClientProvider>);
+  await waitFor(() => expect(client.getQueryCache().getAll().some(q => q.state.data &&
+    typeof q.state.data === "object" && "agents" in q.state.data)).toBe(true));
+  await waitFor(() => expect(screen.queryByText("Loading…")).toBeNull());
+  expect(!!screen.queryByRole("button", { name: /Connect your computer.*Pixel/ })).toBe(visible);
+  expect(!!screen.queryByText("Desk")).toBe(visible);
+  expect(screen.queryByText(/no computer agents/)).toBeNull();
+});
+
 it("applies the chat start limit with one signed action and no editable arguments", async () => {
   const proposalId = "settings-" + id;
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {

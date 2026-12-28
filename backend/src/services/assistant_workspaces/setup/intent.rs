@@ -189,8 +189,9 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     }
     if action == Kind::Computer {
         return Ok(json!({"button_id":id,"status":"settings_card",
+            "agents":if args["owner_requested_settings"] == true {"all_owned"} else {"never_connected_only"},
             "guide":"https://github.com/ChronoAIProject/chrono-guild/blob/main/docs/runner.md#get-the-runner",
-            "instructions":"The signed-in owner can choose their agent in the chat card. For Heca, open Settings, Share an agent and pick its key on the card when adding. Keep Heca open. For Claude Code or Codex get the runner, copy guild-runner.toml there, replace the repository path, then run guild-runner sign-in, guild-runner --check and guild-runner. Never guess a file, an ID or a key."}));
+            "instructions":"For Heca, open Settings, Share an agent and pick its key on the card when adding. Keep Heca open. For Claude Code or Codex get the runner, copy guild-runner.toml there, replace the repository path, then run guild-runner sign-in, guild-runner --check and guild-runner. Never guess a file, an ID or a key."}));
     }
     if action == Kind::AddComputer {
         return Ok(json!({"acknowledgement_id":id,"status":"pending",

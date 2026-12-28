@@ -296,3 +296,43 @@ async fn computer_private_chat_is_configured_only_and_registration_needs_the_sig
     assert_eq!(choices["agents"][0]["id"], added["id"]);
     assert_eq!(records.lock().unwrap().agents.len(), 1);
 }
+
+#[tokio::test]
+async fn computer_picker_distinguishes_first_contact_from_an_explicit_settings_request() {
+    let (f, person, _server, records) = ready().await;
+    for name in ["Seen", "New"] {
+        add(&f, person, Uuid::new_v4(), json!({"name":name}))
+            .await
+            .unwrap();
+    }
+    records.lock().unwrap().agents[0]["last_seen_at"] = json!(NOW);
+    for requested in [false, true] {
+        let mut args = json!({"workspace_id":WS});
+        if requested {
+            args["owner_requested_settings"] = json!(true);
+        }
+        let button = Box::pin(propose(&f.state, &f.chat, "workspace_computer", &args))
+            .await
+            .unwrap();
+        assert_eq!(
+            button["agents"],
+            if requested {
+                "all_owned"
+            } else {
+                "never_connected_only"
+            }
+        );
+        let card = read(
+            &f,
+            person,
+            json!({"view":"computer","proposal":button["button_id"]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(card["turn_id"], json!(f.chat.turn_id));
+        assert_eq!(card["owner_requested_settings"], requested);
+        assert_eq!(card["agents"][0]["never_connected"], false);
+        assert_eq!(card["agents"][1]["never_connected"], true);
+        assert!(!card.to_string().contains(NOW));
+    }
+}
