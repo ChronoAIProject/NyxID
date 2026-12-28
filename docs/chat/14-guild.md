@@ -1449,18 +1449,35 @@ redemption or termination. Older cards have only a digest. A call above 32 KiB
 of UTF-8 JSON receives no replay grant. Tell the agent to prepare a smaller
 call for a fresh card and never infer the missing arguments.
 
-Ask for a final answer of at most 15,000 characters in each round. Reject
-results over 20,000 characters or containing suspected secrets. An interrupted
-or empty turn can be retried only with positive evidence that the turn took
-no actions and has an automatic repeat left.
+The final answer or structured summary is limited to 20,000 Unicode characters.
+Prompts and corrections ask for at most 15,000, because models count badly.
+The worker checks results, named values, public reasons, delegated goals,
+questions, answers, review feedback and messages for credential shapes before
+passing them on. A known token prefix needs at least 16 letters, digits,
+hyphens or underscores after it. An all-X placeholder, a bare prefix and a
+public key are safe to discuss. A PEM private key needs a body. Password and
+API key assignments need an adjacent value of at least eight characters
+containing both letters and digits. Memory and private approval checks keep
+their stricter rules.
+
+For an overlong result or a credential, request one [correction](#expected-values)
+on the same run. Give the current and allowed character counts or the kind
+of credential. Omit the credential-bearing reply from the correction input.
+Never include a credential in a submission, failure message or log. If the
+corrected result still fails either check, report the specific cause with
+non-retryable `cannot_complete`. Chat notices translate fixed worker messages
+into the owner's language. Model failures, stops and interrupted connections
+have distinct messages. An interrupted or empty turn can be retried only
+with positive evidence that the turn took no actions and has an automatic
+repeat left.
 
 A completed model turn can report a blocked task. When a required step cannot
 be completed or resolved by asking, return only the JSON object
 `{"nyxid_work":"blocked","reason":"brief public reason"}`. The worker accepts
-one optional plain or JSON code fence. A top-level object containing
-`nyxid_work` always fails the item with non-retryable `cannot_complete`.
+one optional plain or JSON code fence. After the credential check, a top-level
+object containing `nyxid_work` fails the item with non-retryable `cannot_complete`.
 Show a reason of at most 500 characters in the work page and the chat notice.
-Use a generic reason for malformed objects, blank, oversized or unsafe reasons.
+Use a generic reason for malformed objects and blank or oversized reasons.
 Ordinary prose mentioning the field remains a result.
 
 Revoke the checkpoint on withdrawal, reassignment, closure or a refused
@@ -2024,7 +2041,10 @@ work. A plain text assignment keeps its original result format.
 A definitive refusal of the values keeps the held run. The worker seals the
 field errors, reads the latest list under the same fence and gives the agent
 up to two corrections within its original execution deadline. A third
-refusal fails the work with `cannot_complete`. Each admission
+refusal fails the work with `cannot_complete`. A length or credential
+correction uses the last available attempt. The worker waits for
+[fleet support](../SECURITY_ROLLOUT_READINESS.md) before sealing that
+correction, including for a plain text assignment. Each admission
 consumes the pending correction once, retains prior metering and checks the
 same share and billing owner. Each changed submission gets a fresh key.
 An uncertain submission retains its sealed body and key. The execution key

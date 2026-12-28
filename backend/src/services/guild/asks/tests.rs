@@ -929,6 +929,33 @@ async fn eight_items_route_and_review_without_using_work_starts() {
 }
 
 #[test]
+fn answers_and_reviews_allow_code_examples_but_refuse_tokens() {
+    let key = format!("nyxid_ag_{}", uuid::Uuid::new_v4().simple());
+    for (text, allowed) in [
+        ("Check nyxid_ag_ and password: first.", true),
+        (key.as_str(), false),
+    ] {
+        for (kind, answer) in [
+            (
+                context::Kind::Question,
+                json!({"kind":"question","text":text}),
+            ),
+            (
+                context::Kind::Review,
+                json!({"kind":"review","verdict":"request_changes","feedback":text}),
+            ),
+        ] {
+            let input = context::Input {
+                kind,
+                root: None,
+                payload: Value::Null,
+            };
+            assert_eq!(turn::parse(&input, &answer.to_string()).is_ok(), allowed);
+        }
+    }
+}
+
+#[test]
 fn one_json_fence_and_extra_fields_never_widen_the_choice() {
     let input = context::Input {
         kind: context::Kind::Routing(vec![Assignee::Agent(AgentId::try_from(other()).unwrap())]),

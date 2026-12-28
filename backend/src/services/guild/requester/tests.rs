@@ -22,6 +22,23 @@ fn task(operation: Uuid) -> create::Request {
 }
 
 #[test]
+fn goals_questions_and_guidance_share_the_result_credential_check() {
+    let token = format!("xoxb-{}", Uuid::new_v4().simple());
+    for (text, allowed) in [
+        ("Document nyxid_ag_, password: and xoxb-.", true),
+        (token.as_str(), false),
+    ] {
+        let mut request = task(Uuid::new_v4());
+        request.goal = text.into();
+        assert_eq!(create::body(&request).is_ok(), allowed);
+        assert_eq!(
+            outgoing::message_text(&json!({"text":text})).is_ok(),
+            allowed
+        );
+    }
+}
+
+#[test]
 fn a_title_becomes_one_line_before_it_is_checked() {
     let mut request = task(Uuid::new_v4());
     for (title, sent) in [
@@ -411,11 +428,16 @@ async fn notices_apply_the_secret_check_and_bound_before_and_after_formatting() 
     with_notice(async |a, row| {
         let max = limits::MAX_SUMMARY_CHARS + 4096;
         let data = json!({"message":"hello","name":"agent"});
+        let example = "Describe password: and api_key=example in nyxid_ag_ docs.";
+        let message = update(json!({"message":example,"name":"agent"}));
+        assert!(message.notice(a, &row, false).await.contains(example));
+        assert!(message.for_turn(false).contains(example));
+        let key = format!("api_key=example{}", 123);
         for message in [
-            update(json!({"message":"api_key=example"})),
+            update(json!({"message":key})),
             update(json!({"message":"x".repeat(max)})),
             render::Update::Work {
-                title: "api_key=example".into(),
+                title: key,
                 data: data.clone(),
             },
             render::Update::Work {

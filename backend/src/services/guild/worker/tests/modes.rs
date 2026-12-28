@@ -890,6 +890,10 @@ async fn a_blocked_model_result_fails_the_item_instead_of_submitting_it() {
     let plain = format!("```\n{raw}\n```");
     for (reply, expected) in [
         (raw, Some(reason)),
+        (
+            r#"{"nyxid_work":"blocked","reason":"Check the nyxid_ag_ prefix and password: handling."}"#,
+            Some("Check the nyxid_ag_ prefix and password: handling."),
+        ),
         (&json, Some(reason)),
         (&plain, Some(reason)),
         (r#"{"nyxid_work":"done","reason":"ok"}"#, Some(fallback)),

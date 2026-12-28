@@ -1142,6 +1142,7 @@ pub const MAX_ALSO_DELIVER: usize = 4;
 pub(crate) struct PostTurnReply {
     pub text: String,
     pub status: String,
+    pub error_code: Option<String>,
     #[serde(default)]
     pub post_turn_deliver_also: Vec<ChannelOrigin>,
 }
@@ -1160,7 +1161,7 @@ pub(crate) async fn post_turn_reply(
             conversation_id,
             turn_id,
         ))
-        .projection(doc! {"text": 1, "status": 1, "post_turn_deliver_also": 1})
+        .projection(doc! {"text": 1, "status": 1, "error_code": 1, "post_turn_deliver_also": 1})
         .await?)
 }
 

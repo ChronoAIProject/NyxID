@@ -8,7 +8,7 @@ pub(super) fn synthesis(
     mut results: Vec<Value>,
     batches: &mut [Batch],
 ) -> AppResult<String> {
-    if team::looks_secret(note) {
+    if team::workspace_credential(note).is_some() {
         return Err(invalid());
     }
     let task = if batches.iter().any(Batch::carried) {
@@ -36,7 +36,7 @@ pub(super) fn synthesis(
     for (i, row) in results.iter().enumerate() {
         let full = row.to_string();
         // Scan before shortening so a split cannot hide a credential.
-        if team::looks_secret(&full) {
+        if team::workspace_credential(&full).is_some() {
             return Err(invalid());
         }
         sizes.push((full.len(), i));

@@ -4,6 +4,7 @@ mod modes;
 pub(in crate::services::guild) mod organization;
 mod parents;
 mod refresh;
+mod results;
 mod rounds;
 mod saves;
 mod scenarios;
@@ -2084,15 +2085,13 @@ async fn correct_result(org: bool) {
 
 #[test]
 fn structured_result_requires_an_object_and_bounds_the_output() {
-    assert!(values::submission("plain text").is_none());
+    assert!(values::submission("plain text").is_err());
     for (summary, data) in [
         ("ok", json!([])),
         ("", json!({})),
         ("ok", json!({"x":"a".repeat(MAX_JSON_BYTES)})),
     ] {
-        assert!(
-            values::submission(&json!({"summary":summary,"values":data}).to_string()).is_none()
-        );
+        assert!(values::submission(&json!({"summary":summary,"values":data}).to_string()).is_err());
     }
 }
 

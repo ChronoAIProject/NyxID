@@ -105,7 +105,8 @@ pub(super) async fn result(a: &Access, row: &Link) -> AppResult<Reply> {
     Ok(Reply {
         data,
         notice_text: answer.filter(|text| {
-            text.chars().count() <= limits::MAX_SUMMARY_CHARS && !team::looks_secret(text)
+            text.chars().count() <= limits::MAX_SUMMARY_CHARS
+                && team::workspace_credential(text).is_none()
         }),
         by: if ask.state == AskState::Answered {
             ask.answered_by

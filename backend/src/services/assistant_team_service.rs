@@ -3385,6 +3385,67 @@ pub(crate) fn looks_secret(text: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
+/// Workspace handoffs often discuss authentication code. Return only a fixed
+/// description of a credential, never the matching text or a capture.
+pub(crate) fn workspace_credential(text: &str) -> Option<&'static str> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i-u)nyxid_ag_|nyx_nauth_|nyx_owk_|github_pat_|ghp_|xoxb-|sk-").unwrap()
+    });
+    static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)-----BEGIN (?:[a-z0-9-]+ )*PRIVATE KEY-----(?:\s|\\[nrt])*",
+            r"(?:Proc-Type:[^\r\n\\]+(?:\s|\\[rn])+DEK-Info:[^\r\n\\]+(?:\s|\\[rn])+)?",
+            r"[a-z0-9+/]{4,}={0,2}[ \t]*(?:\r?\n|\\[rn]|-----END|$)",
+        ))
+        .unwrap()
+    });
+    static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+        // Quotes and tabs may be escaped inside a serialized workspace value.
+        Regex::new(concat!(
+            r#"(?i-u)\b(password|api_key)(?:\\?["'])?(?:[ \t]|\\t)*[:=]"#,
+            r#"(?:[ \t]|\\t)*(?:\\?["'`])?([a-z0-9_!@#$%^&*+=./?:()~-]{8,})"#,
+        ))
+        .unwrap()
+    });
+
+    for prefix in PREFIX.find_iter(text) {
+        let kind = match prefix.as_str().to_ascii_lowercase().as_str() {
+            "sk-" if text[..prefix.start()].ends_with(|c: char| c.is_ascii_alphanumeric()) => {
+                continue;
+            }
+            "sk-" => "an OpenAI API key",
+            "github_pat_" | "ghp_" => "a GitHub token",
+            "xoxb-" => "a Slack bot token",
+            _ => "a NyxID key or token",
+        };
+        let token = text[prefix.end()..]
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+            .next()
+            .unwrap_or_default();
+        if token.len() >= 16 && !token.bytes().all(|b| b.eq_ignore_ascii_case(&b'x')) {
+            return Some(kind);
+        }
+    }
+    if PRIVATE_KEY.is_match(text) {
+        return Some("a PEM private key");
+    }
+    for capture in ASSIGNMENT.captures_iter(text) {
+        let value = &capture[2];
+        if value.bytes().any(|b| b.is_ascii_alphabetic())
+            && value.bytes().any(|b| b.is_ascii_digit())
+        {
+            return Some(if capture[1].eq_ignore_ascii_case("password") {
+                "a password"
+            } else {
+                "an API key"
+            });
+        }
+    }
+    None
+}
+
 /// Shared by the native schema boundary and both memory stores; never echo input.
 pub(crate) fn validate_memory_text(text: &str) -> AppResult<&str> {
     use crate::errors::memory_write::MemoryWriteReason as Reason;

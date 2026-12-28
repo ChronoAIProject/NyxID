@@ -179,7 +179,7 @@ pub(super) async fn outcome(a: &Access, w: &WorkItem) -> AppResult<Value> {
                     .unwrap_or("No result was available.")
             );
             if let Some(values) = result_values(w) {
-                if team::looks_secret(&values.to_string()) {
+                if team::workspace_credential(&values.to_string()).is_some() {
                     data["values_withheld"] = json!(true);
                 } else {
                     data["values"] = values.clone();
@@ -349,7 +349,8 @@ pub(super) async fn update(a: &Access, row: &Link, d: &Delivery) -> AppResult<Op
 const WITHHELD: &str = "The workspace update could not be displayed safely.";
 
 fn safe(text: &str) -> bool {
-    text.chars().count() <= limits::MAX_SUMMARY_CHARS + 4096 && !team::looks_secret(text)
+    text.chars().count() <= limits::MAX_SUMMARY_CHARS + 4096
+        && team::workspace_credential(text).is_none()
 }
 
 impl Update {

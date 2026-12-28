@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::assistant_team_service::workspace_credential;
 use guild_client::contract::runtime::{Agent, AgentState};
 use tokio::time::Instant;
 
@@ -459,6 +460,15 @@ const FIELDS: &str = "The agent could not provide the requested result fields.";
 const CONFIRM: &str = "This work needed confirmation. The action was not taken.";
 const TIMEOUT: &str = "This work reached its time limit.";
 const DELIVERY: &str = "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.";
+const TOO_LONG: &str = "The result was longer than 20,000 characters, also after a second try.";
+const CREDENTIAL: &str =
+    "The result contained something that looks like a password or key, so it was not passed on.";
+const MODEL: &str = "The model could not finish its response.";
+const STOPPED: &str = "The agent was stopped before it finished the work.";
+const DISCONNECTED: &str = "The connection was lost before the agent finished responding.";
+const EMPTY: &str = "The agent returned an empty result.";
+const INPUT: &str = "The agent could not read the workspace input.";
+const CHILD: &str = "The agent could not read the results of the delegated work.";
 const UNSAFE: &str = "This work could not be completed safely.";
 
 // Only translate the fixed worker copy. An agent can also supply its own reason.
@@ -480,20 +490,53 @@ pub(in crate::services::guild) fn failure_text(
         (DELIVERY, Traditional) => {
             "組織代理程式未能在 24 小時內提交結果。請檢查代理程式設定，然後重新啟動工作。"
         }
+        (TOO_LONG, Simplified) => "第二次尝试后，结果仍超过 20,000 个字符。",
+        (TOO_LONG, Traditional) => "第二次嘗試後，結果仍超過 20,000 個字元。",
+        (CREDENTIAL, Simplified) => "结果中含有疑似密码或密钥的内容，因此未转交。",
+        (CREDENTIAL, Traditional) => "結果中含有疑似密碼或金鑰的內容，因此未轉交。",
+        (MODEL, Simplified) => "模型未能完成回复。",
+        (MODEL, Traditional) => "模型未能完成回覆。",
+        (STOPPED, Simplified) => "智能体在完成工作前被停止。",
+        (STOPPED, Traditional) => "代理程式在完成工作前被停止。",
+        (DISCONNECTED, Simplified) => "智能体尚未完成回复，连接就中断了。",
+        (DISCONNECTED, Traditional) => "代理程式尚未完成回覆，連線就中斷了。",
+        (EMPTY, Simplified) => "智能体返回了空结果。",
+        (EMPTY, Traditional) => "代理程式傳回了空白結果。",
+        (INPUT, Simplified) => "智能体未能读取工作区输入。",
+        (INPUT, Traditional) => "代理程式未能讀取工作區輸入。",
+        (CHILD, Simplified) => "智能体未能读取委派工作的结果。",
+        (CHILD, Traditional) => "代理程式未能讀取委派工作的結果。",
         (UNSAFE, Simplified) => "无法安全完成这项工作。请检查工作要求和智能体权限后再试。",
         (UNSAFE, Traditional) => "無法安全完成這項工作。請檢查工作要求和代理程式權限後再試。",
         _ => message,
     }
 }
 
-fn failure(code: &str, usage: Option<Usage>, retryable: bool) -> Finish {
-    let message = match code {
-        "cannot_complete" => FIELDS,
-        "confirmation_required" => CONFIRM,
-        "timeout" => TIMEOUT,
-        "delivery_timeout" => DELIVERY,
+fn turn_failure(reply: Option<&engine::PostTurnReply>) -> &'static str {
+    let Some(reply) = reply else { return UNSAFE };
+    match reply.status.as_str() {
+        "completed" => return EMPTY,
+        "cancelled" => return STOPPED,
+        _ => {}
+    }
+    match reply.error_code.as_deref() {
+        Some("cancelled") => STOPPED,
+        Some("turn_lost" | "invalid_stream" | "model_interrupted" | "connection_lost") => {
+            DISCONNECTED
+        }
+        Some("first_byte_timeout" | "idle_timeout" | "turn_timeout" | "queue_timeout") => TIMEOUT,
+        Some(
+            "assistant_unavailable"
+            | "model_unavailable"
+            | "model_not_configured"
+            | "turn_failed"
+            | "upstream_error",
+        ) => MODEL,
         _ => UNSAFE,
-    };
+    }
+}
+
+fn failure(code: &str, message: &str, usage: Option<Usage>, retryable: bool) -> Finish {
     Finish::Fail(Fail {
         failure: Failure {
             code: code.into(),
@@ -524,12 +567,41 @@ fn blocked(text: &str) -> Option<String> {
             if result.nyxid_work == "blocked"
                 && !result.reason.trim().is_empty()
                 && result.reason.chars().count() <= 500
-                && !crate::services::assistant_team_service::looks_secret(&result.reason) =>
+                && workspace_credential(&result.reason).is_none() =>
         {
             result.reason
         }
-        _ => "This work could not be completed safely.".into(),
+        _ => UNSAFE.into(),
     })
+}
+
+fn completed(
+    text: String,
+    row: &Run,
+    usage: Option<Usage>,
+) -> Result<Finish, values::Problem<'static>> {
+    if let Some(kind) = values::credential(&text) {
+        return Err(values::Problem::Credential(kind));
+    }
+    if let Some(reason) = blocked(&text) {
+        return Ok(failure("cannot_complete", &reason, usage, false));
+    }
+    let result = if row.expects_values {
+        values::submission(&text)?
+    } else {
+        values::check_length(&text)?;
+        Submission {
+            summary: text,
+            output: None,
+        }
+    };
+    Ok(Finish::Submit(Submit {
+        result,
+        artifacts: vec![],
+        model: None,
+        usage,
+        continuation: None,
+    }))
 }
 
 pub(super) async fn settle(
@@ -608,7 +680,19 @@ pub(super) async fn settle(
                 })
             }
             Some(authorization::WAIT) => Finish::Pause(authorization::pause(state, row, usage)?),
-            Some(code) => failure(code, usage, false),
+            Some(code) => {
+                let message = match code {
+                    "cannot_complete" => FIELDS,
+                    "turn_failed" => MODEL,
+                    "confirmation_required" => CONFIRM,
+                    "timeout" => TIMEOUT,
+                    "delivery_timeout" => DELIVERY,
+                    "input_unavailable" => INPUT,
+                    "child_unavailable" => CHILD,
+                    _ => UNSAFE,
+                };
+                failure(code, message, usage, false)
+            }
             None => {
                 let result = engine::post_turn_reply(
                     db,
@@ -617,47 +701,29 @@ pub(super) async fn settle(
                     row.turn_id.as_deref().ok_or_else(invalid)?,
                 )
                 .await?;
-                let interrupted = result
-                    .as_ref()
-                    .is_none_or(|r| r.status != "completed" || r.text.trim().is_empty());
-                if let Some(reply) = result.filter(|r| {
-                    r.status == "completed"
-                        && !r.text.trim().is_empty()
-                        && (row.expects_values
-                            || r.text.chars().count() <= limits::MAX_SUMMARY_CHARS)
-                        && !crate::services::assistant_team_service::looks_secret(&r.text)
-                }) {
-                    if let Some(reason) = blocked(&reply.text) {
-                        Finish::Fail(Fail {
-                            failure: Failure {
-                                code: "cannot_complete".into(),
-                                message: reason,
-                            },
-                            retryable: false,
-                            usage,
-                        })
-                    } else {
-                        let result = if !row.expects_values {
-                            Submission {
-                                summary: reply.text,
-                                output: None,
+                match result {
+                    Some(reply) if reply.status == "completed" && !reply.text.trim().is_empty() => {
+                        let limit = values::correction_limit(row);
+                        match completed(reply.text, row, usage) {
+                            Ok(finish) => finish,
+                            Err(values::Problem::TooLong(_)) if row.value_attempt >= limit => {
+                                failure("cannot_complete", TOO_LONG, usage, false)
                             }
-                        } else if let Some(result) = values::submission(&reply.text) {
-                            result
-                        } else {
-                            return values::correct(state, db, row, &[]).await;
-                        };
-                        Finish::Submit(Submit {
-                            result,
-                            artifacts: vec![],
-                            model: None,
-                            usage,
-                            continuation: None,
-                        })
+                            Err(values::Problem::Credential(_)) if row.value_attempt >= limit => {
+                                failure("cannot_complete", CREDENTIAL, usage, false)
+                            }
+                            Err(problem) => return values::correct(state, db, row, problem).await,
+                        }
                     }
-                } else {
-                    let retryable = interrupted && recovery::guarded(db, row).await?.is_none();
-                    failure("turn_failed", usage, retryable)
+                    other => {
+                        let retryable = recovery::guarded(db, row).await?.is_none();
+                        failure(
+                            "turn_failed",
+                            turn_failure(other.as_ref()),
+                            usage,
+                            retryable,
+                        )
+                    }
                 }
             }
         }
@@ -803,7 +869,13 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
                         .iter()
                         .any(|e| e.field.starts_with("/result/output/values")))
             {
-                return values::correct(state, db, row, &problem.problem.errors).await;
+                return values::correct(
+                    state,
+                    db,
+                    row,
+                    values::Problem::Fields(&problem.problem.errors),
+                )
+                .await;
             }
             if matches!(action, Finish::Submit(_))
                 && e.code() == Some(guild_client::contract::error::ErrorCode::OpenChildren)

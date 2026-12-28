@@ -1844,7 +1844,9 @@ async fn roster_redacts_capabilities_and_a_guessed_unrelated_key_fails_closed() 
         unseen["assignee"]["id"]=json!(other());
         c.set("work-items/T-1",unseen);
         assert!(c.call("guild_get_work",&json!({"workspace":args["workspace"],"item":"T-1"})).await.1);
-        assert_eq!(facts::text("Bearer nyxid_ag_example",3),"[withheld]");
+        let token = format!("Bearer nyxid_ag_{}", Uuid::new_v4().simple());
+        assert_eq!(facts::text(&token,3),"[withheld]");
+        assert_eq!(facts::text("Bearer nyxid_ag_example",3),"Bea…");
     }).await
 }
 

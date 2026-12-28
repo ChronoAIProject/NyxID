@@ -21,7 +21,7 @@ use guild_client::contract::{
 use serde::{Deserialize, Serialize};
 
 pub(in crate::services::guild) fn text(s: &str, max: usize) -> String {
-    if team::looks_secret(s) {
+    if team::workspace_credential(s).is_some() {
         return "[withheld]".into();
     }
     let mut chars = s.chars().filter(|c| !c.is_control());
@@ -280,11 +280,11 @@ async fn related_result(
         return Err(unavailable());
     }
     let result = w.result.ok_or_else(unavailable)?;
-    if team::looks_secret(&result.summary)
+    if team::workspace_credential(&result.summary).is_some()
         || result
             .output
             .as_ref()
-            .is_some_and(|v| team::looks_secret(&v.to_string()))
+            .is_some_and(|v| team::workspace_credential(&v.to_string()).is_some())
     {
         return Ok(json!({"result":"[withheld]"}));
     }
@@ -1089,14 +1089,14 @@ pub(in crate::services::guild) fn work_rows(
             row["goal"] = json!(label(&w.goal, 1000, partial));
             if !w.expected_values.is_empty() {
                 let fields = json!(w.expected_values);
-                if team::looks_secret(&fields.to_string()) {
+                if team::workspace_credential(&fields.to_string()).is_some() {
                     *partial = true;
                 } else {
                     row["expected_values"] = fields;
                 }
             }
             if let Some(values) = super::super::render::result_values(w) {
-                if team::looks_secret(&values.to_string()) {
+                if team::workspace_credential(&values.to_string()).is_some() {
                     *partial = true;
                 } else {
                     row["values"] = values.clone();

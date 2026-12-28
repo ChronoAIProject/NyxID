@@ -104,7 +104,7 @@ fn valid_values(entries: &[ExpectedValue]) -> bool {
                 && v.description.chars().count() <= 500
         })
         && serde_json::to_string(entries)
-            .is_ok_and(|s| s.len() <= 64 * 1024 && !team::looks_secret(&s))
+            .is_ok_and(|s| s.len() <= 64 * 1024 && team::workspace_credential(&s).is_none())
 }
 
 pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
@@ -124,7 +124,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         || std::iter::once(&title)
             .chain([&request.goal])
             .chain(&request.criteria)
-            .any(|s| team::looks_secret(s))
+            .any(|s| team::workspace_credential(s).is_some())
     {
         return Err(invalid());
     }
