@@ -2061,6 +2061,55 @@ pub(crate) async fn post_current_turn(
     }))
 }
 
+pub(crate) async fn validate_reminder(
+    state: &AppState,
+    actor: &str,
+    agent: &str,
+    chat: &crate::models::trigger::ReminderChat,
+) -> AppResult<()> {
+    use crate::services::trigger_schedule::reminder;
+    let owner = reminder::transport_owner(&state.db, actor, agent, &chat.origin).await?;
+    let (channel, thread) = load_chat(state, &owner, &chat.chat_id).await?;
+    if reminder::audience(&channel.channel_bot_id, &thread) != chat.audience
+        || crate::services::channel_adapters::meta::is_meta(&channel.platform)
+    {
+        return Err(AppError::ChannelPlatformSendUnsupported);
+    }
+    validate_post_rows(state, &owner, &channel, &thread, Some(agent), None).await
+}
+
+pub(crate) async fn post_reminder(
+    state: &AppState,
+    run: &crate::models::trigger_run::TriggerRun,
+    chat: &crate::models::trigger::ReminderChat,
+    text: &str,
+) -> AppResult<()> {
+    use crate::services::trigger_schedule::reminder;
+    let agent = run
+        .agent_id
+        .as_deref()
+        .ok_or(AppError::TriggerDeliveryUnsupported)?;
+    reminder::check_sender(&state.db, run, agent).await?;
+    let owner = reminder::transport_owner(&state.db, &run.user_id, agent, &chat.origin).await?;
+    let target = prepare_post(state, &owner, &chat.chat_id, Some(agent)).await?;
+    if reminder::audience(&target.bot.id, &target.thread) != chat.audience {
+        return Err(AppError::TriggerDeliveryUnsupported);
+    }
+    post_prepared(
+        state,
+        &target,
+        text,
+        Some((
+            run.thread_id
+                .as_deref()
+                .ok_or(AppError::TriggerDeliveryUnsupported)?,
+            &run.id,
+        )),
+    )
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn post_automation(
     state: &AppState,
     owner: &str,
@@ -2666,6 +2715,16 @@ async fn post_inner(
         )));
     }
     let target = prepare_post(state, owner, chat_id, agent_id).await?;
+    post_prepared(state, &target, text, full_thread).await
+}
+
+async fn post_prepared(
+    state: &AppState,
+    target: &PostTarget,
+    text: &str,
+    full_thread: Option<(&str, &str)>,
+) -> AppResult<Value> {
+    let owner = &target.channel.user_id;
     let text = text.to_owned();
     let request = full_thread.map_or_else(
         || uuid::Uuid::new_v4().to_string(),
@@ -2673,7 +2732,7 @@ async fn post_inner(
     );
     let sent = send_post_planned(
         state,
-        &target,
+        target,
         crate::services::channel_platform::OutboundReply {
             text: Some(text),
             metadata: None,

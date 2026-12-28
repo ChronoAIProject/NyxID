@@ -35,6 +35,15 @@ def dev_digest(api, repository, commit):
     return f"sha256:{digest}"
 
 
+def dev_commits(api, repository, commit, tree):
+    """The rollup's own commit, then the merge that brought this exact tree to dev."""
+    yield commit
+    for item in api(f"repos/{repository}/commits?sha=dev&per_page=100"):
+        merged = [parent["sha"] for parent in item["parents"][1:]]
+        if item["commit"]["tree"]["sha"] == tree and commit in merged:
+            yield item["sha"]
+
+
 def promoted_recipe(recipe, image, digest):
     if recipe.splitlines().count(SERVER_COPY) != 1:
         raise ValueError("Unexpected backend Dockerfile")
@@ -57,11 +66,18 @@ def prepare(repository, sha, api):
         raise ValueError("Different dev tree")
 
     image = f"ghcr.io/{repository.split('/')[0].lower()}/nyxid/backend"
-    digest = dev_digest(api, repository, commit)
-    inspect_amd64("backend", image, digest, commit)
+    for source in dev_commits(api, repository, commit, tree):
+        try:
+            digest = dev_digest(api, repository, source)
+            break
+        except ValueError:
+            continue
+    else:
+        raise ValueError("No dev build of this tree")
+    inspect_amd64("backend", image, digest, source)
     recipe = promoted_recipe(Path("backend/Dockerfile").read_text(), image, digest)
     Path(os.environ["RUNNER_TEMP"], "Dockerfile.backend").write_text(recipe)
-    print(f"Using server from dev {commit} at {image}@{digest}")
+    print(f"Using server from dev {source} at {image}@{digest}")
 
 
 def main():

@@ -142,7 +142,7 @@ fn personal(group: AssistantGroup) -> AppResult<AssistantGroup> {
 }
 
 /// Writes the parent as a fence against a simultaneous membership change or deletion.
-async fn group_in_session(
+pub(super) async fn group_in_session(
     db: &Database,
     owner: &str,
     group: &str,
@@ -353,9 +353,33 @@ async fn post(
     recipients: Vec<String>,
     session: &mut ClientSession,
 ) -> AppResult<String> {
+    post_in_session(
+        db,
+        &task.user_id,
+        &task.group_id,
+        &task.id,
+        author,
+        text,
+        recipients,
+        session,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn post_in_session(
+    db: &Database,
+    owner: &str,
+    group_id: &str,
+    request_id: &str,
+    author: Option<&AssistantAgent>,
+    text: &str,
+    recipients: Vec<String>,
+    session: &mut ClientSession,
+) -> AppResult<String> {
     let now = now_ms();
     let group = db.collection::<AssistantGroup>(assistant_group::COLLECTION_NAME).find_one_and_update(
-        doc! {"_id": &task.group_id, "user_id": &task.user_id, "collaboration": null},
+        doc! {"_id": group_id, "user_id": owner, "collaboration": null},
         doc! {"$inc": {"message_count": 1_i64}, "$set": {"last_message_at": date(now), "updated_at": date(now)}},
     ).return_document(mongodb::options::ReturnDocument::After).session(&mut *session)
         .await?.ok_or_else(not_found)?;
@@ -363,8 +387,8 @@ async fn post(
         owner_task_source: false,
         task_proposal: None,
         id: Uuid::new_v4().to_string(),
-        group_id: task.group_id.clone(),
-        user_id: task.user_id.clone(),
+        group_id: group_id.into(),
+        user_id: owner.into(),
         seq: group.message_count,
         role: if author.is_some() { "agent" } else { "notice" }.into(),
         agent_id: author.map(|agent| agent.id.clone()),
@@ -378,7 +402,7 @@ async fn post(
         org_group: false,
         author_user_id: None,
         author_display_name: None,
-        request_id: Some(task.id.clone()),
+        request_id: Some(request_id.into()),
         attachments: Vec::new(),
     };
     db.collection::<GroupMessage>(assistant_group::MESSAGES_COLLECTION_NAME)

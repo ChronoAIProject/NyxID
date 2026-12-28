@@ -11,6 +11,7 @@ from promote_backend import SERVER_COPY, dev_digest, main, prepare, promoted_rec
 
 MAIN = "a" * 40
 DEV = "b" * 40
+ROLLUP = "e" * 40
 TREE = "c" * 40
 HASH = "d" * 64
 IMAGE = "ghcr.io/o/nyxid/backend"
@@ -29,12 +30,22 @@ CONFIG = {
 MANIFEST = {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:" + HASH}
 
 
-def github(runs, artifacts):
+def runs_of(commit):
+    return ("repos/O/R/actions/workflows/publish-dev-images.yml/runs"
+            f"?event=push&branch=dev&head_sha={commit}&per_page=100")
+
+
+def github(runs, artifacts, history=()):
     return {
-        f"repos/O/R/actions/workflows/publish-dev-images.yml/runs?event=push&branch=dev&head_sha={DEV}&per_page=100":
-            {"workflow_runs": runs},
+        runs_of(DEV): {"workflow_runs": runs},
+        runs_of(ROLLUP): {"workflow_runs": []},
         "repos/O/R/actions/runs/71/artifacts?per_page=100": {"artifacts": artifacts},
+        "repos/O/R/commits?sha=dev&per_page=100": list(history),
     }.__getitem__
+
+
+def dev_commit(sha, tree, *parents):
+    return {"sha": sha, "commit": {"tree": {"sha": tree}}, "parents": [{"sha": parent} for parent in parents]}
 
 
 class BackendPromotionTests(unittest.TestCase):
@@ -51,6 +62,25 @@ class BackendPromotionTests(unittest.TestCase):
             self.assertIn(replacement, recipe)
             self.assertNotIn("--from=builder ", recipe)
             self.assertEqual(recipe.replace(replacement, SERVER_COPY), Path("backend/Dockerfile").read_text())
+
+    def test_rollup_commit_reuses_the_merge_that_brought_its_tree_to_dev(self):
+        history = [dev_commit("f" * 40, "9" * 40, "1" * 40, ROLLUP), dev_commit(DEV, TREE, "1" * 40, ROLLUP),
+                   dev_commit(ROLLUP, TREE, "1" * 40)]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RUNNER_TEMP=tmp), patch(
+            "promote_backend.subprocess.check_output",
+            side_effect=[f"{MAIN} {TREE} parent {ROLLUP}", TREE, json.dumps({"image": CONFIG, "manifest": MANIFEST})]
+        ):
+            prepare("O/R", MAIN, github([RUN], [RECORD], history))
+            self.assertIn(f"{IMAGE}@sha256:{HASH}", Path(tmp, "Dockerfile.backend").read_text())
+
+    def test_only_a_merge_of_the_same_commit_and_tree_counts(self):
+        for item in (dev_commit(DEV, "9" * 40, "1" * 40, ROLLUP), dev_commit(DEV, TREE, "1" * 40, "2" * 40),
+                     dev_commit(DEV, TREE, ROLLUP, "2" * 40), dev_commit(DEV, TREE, ROLLUP)):
+            with self.subTest(item=item), patch("promote_backend.subprocess.check_output",
+                                                side_effect=[f"{MAIN} {TREE} parent {ROLLUP}", TREE]) as command:
+                with self.assertRaises(ValueError):
+                    prepare("O/R", MAIN, github([RUN], [RECORD], [item]))
+                self.assertEqual(command.call_count, 2)
 
     def test_missing_merge_parent_or_unequal_tree_skips_registry(self):
         for head in (f"{MAIN} {TREE} parent", f"{MAIN} {TREE} parent {DEV}", f"{DEV} {TREE} parent {DEV}"):

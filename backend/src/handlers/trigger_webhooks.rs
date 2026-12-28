@@ -237,6 +237,7 @@ mod tests {
     ) -> Trigger {
         let now = Utc::now();
         let mut trigger = Trigger {
+            reminder: None,
             assistant_target_owner: None,
             secret_context_versions: Default::default(),
             source: Default::default(),

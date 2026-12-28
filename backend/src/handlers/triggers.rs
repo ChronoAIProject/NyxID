@@ -670,7 +670,8 @@ async fn resolve_target_owner(
     Ok(target.to_string())
 }
 
-pub(crate) fn response(state: &AppState, trigger: Trigger, zone: &str) -> TriggerResponse {
+pub(crate) fn response(state: &AppState, mut trigger: Trigger, zone: &str) -> TriggerResponse {
+    schedules::reminder::project(&mut trigger);
     let next_runs = trigger
         .schedule
         .as_ref()
@@ -1130,6 +1131,7 @@ mod tests {
         let now = Utc::now();
         db.collection::<Trigger>(TRIGGERS)
             .insert_one(Trigger {
+                reminder: None,
                 assistant_target_owner: None,
                 secret_context_versions: Default::default(),
                 source: Default::default(),

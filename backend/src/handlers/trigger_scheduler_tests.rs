@@ -5,6 +5,8 @@ mod group_task_routes;
 mod model_scope_tests;
 #[path = "trigger_notification_tests.rs"]
 mod notification_tests;
+#[path = "trigger_reminder_tests.rs"]
+mod reminders;
 use crate::models::trigger_run::RunOutcome;
 use crate::services::assistant_engine_policy as engine_policy;
 use crate::{
@@ -811,9 +813,10 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
     state
         .db
         .collection::<Document>(schedules::WORK)
-        .insert_one(
+        .insert_many([
             doc! { "_id": "group-task:due", schedules::GROUP_TASK_AT: schedules::date(now) },
-        )
+            doc! { "_id": "schedule:reminder", reminder::DUE: schedules::date(now) },
+        ])
         .await
         .unwrap();
     let explain = state
@@ -833,6 +836,7 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
     for cursor in [
         "/stages/0/$cursor",
         "/stages/1/$unionWith/pipeline/0/$cursor",
+        "/stages/2/$unionWith/pipeline/0/$cursor",
     ] {
         let cursor = explain.pointer(cursor).expect("discovery cursor");
         let plan = &cursor["queryPlanner"]["winningPlan"];
@@ -845,10 +849,10 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
     }
     let start = std::time::Instant::now();
     for _ in 0..100 {
-        assert_eq!(schedules::due(&state.db, now).await.unwrap().len(), 2);
+        assert_eq!(schedules::due(&state.db, now).await.unwrap().len(), 3);
     }
     eprintln!(
-        "S7 discovery at 10000 active schedules / 1 due schedule and 1 due group task: {:.3} ms/query",
+        "S7 discovery at 10000 active schedules / 1 due schedule, 1 due group task and 1 due reminder: {:.3} ms/query",
         start.elapsed().as_secs_f64() * 10.0
     );
     let start = std::time::Instant::now();
@@ -870,7 +874,7 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
     let mut claim_ms = 0.0;
     for _ in 0..100 {
         let start = std::time::Instant::now();
-        let claimed = schedules::claim(&state.db, &job_id, now)
+        let claimed = schedules::claim_due(&state.db, &job_id, now, "test", "at")
             .await
             .unwrap()
             .unwrap();
@@ -893,7 +897,7 @@ async fn schedule_benchmark_10000_covering_discovery_and_100_list() {
     state
         .db
         .collection::<Document>(schedules::WORK)
-        .delete_one(doc! { "_id": "group-task:due" })
+        .delete_many(doc! { "_id": {"$in":["group-task:due","schedule:reminder"]} })
         .await
         .unwrap();
     let start = std::time::Instant::now();
@@ -2065,16 +2069,12 @@ async fn scheduled_notification_dispatch_honors_overlap_policy() {
     server.abort();
 }
 
-#[tokio::test]
-async fn schedule_result_delivers_to_telegram_and_push_with_live_acl() {
-    let (mut state, _, agent_server) = setup("schedule_result_transport").await;
-    let (client, requests, transport_server) = result_transport().await;
-    state.http_client = client;
-    let agent = team::ensure_nyxbot(&state.db, OWNER).await.unwrap();
-    let trigger = automation(&state, &agent.id, None).await;
-    let thread = team::home_thread(&state.db, &state.encryption_keys, &agent)
-        .await
-        .unwrap();
+async fn result_chat(
+    state: &AppState,
+    agent: &str,
+    thread: &str,
+    platform: &str,
+) -> (String, String, String) {
     let route = crate::services::key_service::create_api_key(
         &state.db,
         OWNER,
@@ -2105,8 +2105,8 @@ async fn schedule_result_delivers_to_telegram_and_push_with_live_acl() {
             doc! {
                 "_id": &bot_id,
                 "user_id": OWNER,
-                "platform": "telegram",
-                "label": "My Telegram bot",
+                "platform": platform,
+                "label": "My test bot",
                 "platform_bot_id": "123",
                 "platform_bot_username": "test_bot",
                 "webhook_registered": true,
@@ -2116,7 +2116,11 @@ async fn schedule_result_delivers_to_telegram_and_push_with_live_acl() {
                 "created_at": now,
                 "updated_at": now,
             },
-            b"test-token",
+            if platform == "lark" {
+                b"app:secret"
+            } else {
+                b"test-token"
+            },
         )
         .await;
     state
@@ -2126,13 +2130,13 @@ async fn schedule_result_delivers_to_telegram_and_push_with_live_acl() {
             "_id": &channel_id,
             "user_id": OWNER,
             "channel_bot_id": &bot_id,
-            "platform": "telegram",
-            "bot_label": "My Telegram bot",
+            "platform": platform,
+            "bot_label": "My test bot",
             "transport": "direct",
             "status": "active",
             "route_api_key_id": &route.id,
             "route_id": Uuid::new_v4().to_string(),
-            "agent_id": &agent.id,
+            "agent_id": agent,
             "created_at": now,
             "updated_at": now,
         })
@@ -2146,7 +2150,7 @@ async fn schedule_result_delivers_to_telegram_and_push_with_live_acl() {
             "user_id": OWNER,
             "channel_id": &channel_id,
             "partition": "private:42",
-            "conversation_id": &thread.id,
+            "conversation_id": thread,
             "platform_chat_id": "42",
             "kind": "private",
             "allow_posts": true,
@@ -2155,6 +2159,21 @@ async fn schedule_result_delivers_to_telegram_and_push_with_live_acl() {
         })
         .await
         .unwrap();
+    (bot_id, channel_id, chat_id)
+}
+
+#[tokio::test]
+async fn schedule_result_delivers_to_telegram_and_push_with_live_acl() {
+    let (mut state, _, agent_server) = setup("schedule_result_transport").await;
+    let (client, requests, transport_server) = result_transport().await;
+    state.http_client = client;
+    let agent = team::ensure_nyxbot(&state.db, OWNER).await.unwrap();
+    let trigger = automation(&state, &agent.id, None).await;
+    let thread = team::home_thread(&state.db, &state.encryption_keys, &agent)
+        .await
+        .unwrap();
+    let (_, _, chat_id) = result_chat(&state, &agent.id, &thread.id, "telegram").await;
+    let now = mongodb::bson::DateTime::now();
     let mut run = schedules::new_run(&trigger, Utc::now(), Utc::now() + Duration::hours(1));
     run.outcome = RunOutcome::Started;
     run.started_at = Some(Utc::now());

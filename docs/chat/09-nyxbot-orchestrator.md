@@ -1911,16 +1911,17 @@ confirmation card, the card keeps its bounded `summary` free of instruction text
 while carrying an owner-only `automation_update` diff snapshot bound to the
 automation's live authored state so the web confirmation card shows the exact
 pending change and refuses stale approvals (see
-[NYXBOT_SCHEDULES.md](../NYXBOT_SCHEDULES.md)). Specialists cannot manage automations (the tools return
-`orchestrator_only`): a specialist you talk to directly points you to the
-Automations page filtered to its own automations
-(`AssistantPage::Automations { setup, agent }`: `/assistant/automations?agent=<id>`),
-and NyxBot manages them when you talk to NyxBot; guests cannot discover or
-execute these tools. The web
+[NYXBOT_SCHEDULES.md](../NYXBOT_SCHEDULES.md)). Specialists receive `orchestrator_only` for
+these general tools. In the person's own chat, use
+[`nyxid__reminder`](../NYXBOT_SCHEDULES.md#one-time-reminders-in-the-current-chat)
+to set, move or cancel a one-time plain message from the answering agent.
+NyxBot uses `create_schedule` with `reminder:true` for that same delivery.
+Use the saved zone or report UTC when unset. Guests cannot discover or
+execute reminder or schedule tools. The web
 Automations page (`/assistant/automations`) exposes the same configuration and run history,
 and an agent's details show its automations.
 
-The create tool accepts `schedule` (`cron`, `every`, or `at`), an instruction,
+For other work the create tool accepts `schedule` (`cron`, `every`, or `at`), an instruction,
 agent name, optional thread policy, overlap and `deliver_to`. Cron has five fields
 and an IANA timezone. Intervals use elapsed UTC time; cron collapses missing local
 times onto the first valid instant after the gap, once, and chooses the earlier

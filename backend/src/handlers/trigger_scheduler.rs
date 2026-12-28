@@ -2,6 +2,7 @@
 //! turns enter their existing owner-authorized handlers without HTTP loopback.
 use crate::models::trigger_run::RunOutcome;
 use crate::services::job_health::mongo::DbJob;
+use crate::services::trigger_schedule::reminder;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -51,11 +52,12 @@ pub(crate) async fn tick(state: &AppState) -> AppResult<usize> {
                 return;
             };
             let result: AppResult<()> = async {
-                if let Some(job) = schedules::claim_for_replica(
+                if let Some(job) = schedules::claim_due(
                     &state.db,
                     candidate.get_str("_id").unwrap_or_default(),
                     Utc::now(),
                     &state.replica_identity.generation_id,
+                    schedules::due_key(&candidate),
                 )
                 .await?
                 {
@@ -68,11 +70,12 @@ pub(crate) async fn tick(state: &AppState) -> AppResult<usize> {
                     if job.get_str("kind").ok() == Some("schedule") {
                         if let Some(run) =
                             schedules::claim_occurrence(&state.db, &job, Utc::now()).await?
-                            && let Some(run_job) = schedules::claim_for_replica(
+                            && let Some(run_job) = schedules::claim_due(
                                 &state.db,
                                 &run.id,
                                 Utc::now(),
                                 &state.replica_identity.generation_id,
+                                schedules::due_key(&job),
                             )
                             .await?
                         {
@@ -164,6 +167,9 @@ async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
         for group in schedules::group::run_groups(&state.db, &run).await? {
             Box::pin(super::assistant_group::advance(state, &run.user_id, &group)).await;
         }
+    }
+    if run.outcome == RunOutcome::Started && job.contains_key(reminder::DUE) {
+        return Box::pin(settle_reminder(state, &run)).await;
     }
     if run.outcome == RunOutcome::Started {
         if run.agent_id.is_none() && !schedules::result_delivery::versioned(&state.db, &run).await?
@@ -337,7 +343,7 @@ async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
     } else {
         None
     };
-    let Some(trigger) = state
+    let Some(mut trigger) = state
         .db
         .collection::<Trigger>(TRIGGERS)
         .find_one(doc! { "_id": &run.trigger_id, "user_id": &run.user_id })
@@ -378,6 +384,31 @@ async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
             id,
             RunOutcome::Skipped,
             Some("owner_unavailable"),
+            &state.config.frontend_url,
+        )
+        .await;
+    }
+    if trigger.reminder.is_some() {
+        if continuation || !job.contains_key(reminder::DUE) || !reminder::valid_run(&trigger, &run)
+        {
+            return schedules::finish_claimed(
+                &state.db,
+                job,
+                id,
+                RunOutcome::Skipped,
+                Some("target_changed"),
+                &state.config.frontend_url,
+            )
+            .await;
+        }
+        reminder::project(&mut trigger);
+    } else if job.contains_key(reminder::DUE) {
+        return schedules::finish_claimed(
+            &state.db,
+            job,
+            id,
+            RunOutcome::Skipped,
+            Some("target_changed"),
             &state.config.frontend_url,
         )
         .await;
@@ -461,6 +492,29 @@ async fn run_job_once(state: &AppState, job: &Document) -> AppResult<()> {
             .await;
         }
         Err(error) => return Err(error),
+    }
+    if trigger.reminder.is_some() {
+        return match Box::pin(reminder::admit(&state.db, job, &run, &trigger, &agent)).await {
+            Ok(saved) => Box::pin(settle_reminder(state, &saved)).await,
+            Err(AppError::TriggerRateLimited) => defer(state, job, &run, "budget_exhausted").await,
+            Err(AppError::Conflict(_)) => defer(state, job, &run, "overlap").await,
+            Err(
+                AppError::NotFound(_)
+                | AppError::Forbidden(_)
+                | AppError::TriggerDeliveryUnsupported,
+            ) => {
+                schedules::finish_claimed(
+                    &state.db,
+                    job,
+                    id,
+                    RunOutcome::Skipped,
+                    Some("target_unavailable"),
+                    &state.config.frontend_url,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
     }
     if continuation && run.agent_id.as_deref() != Some(agent_id.as_str()) {
         return schedules::finish_claimed(
@@ -699,7 +753,7 @@ async fn defer(state: &AppState, job: &Document, run: &TriggerRun, reason: &str)
         .collection::<Document>(schedules::WORK)
         .update_one(
             doc! { "_id": &run.id, "fence": job.get_str("fence").unwrap_or_default() },
-            doc! { "$set": {"at": schedules::date(at)}, "$inc": {"deferrals": 1} },
+            doc! { "$set": {schedules::due_key(job): schedules::date(at)}, "$inc": {"deferrals": 1} },
         )
         .await?;
     state
@@ -1059,7 +1113,7 @@ pub(super) async fn settle_result(
     }
     schedules::terminal_result(&state.db, run, error, &state.config.frontend_url).await?;
     match run.deliver_to {
-        DeliverTo::Chat { .. } => settle_chat_result(state, row, run, text, error).await,
+        DeliverTo::Chat { .. } => settle_chat_result(state, row, run, text, error, None).await,
         DeliverTo::Notification => settle_notification_result(state, row, run, text, error).await,
         // The saved reply is the delivery for Thread, including legacy rows
         // whose former finalizer claimed the result before stopping.
@@ -1232,12 +1286,53 @@ async fn settle_notification_result(
     .await
 }
 
+async fn settle_reminder(state: &AppState, run: &TriggerRun) -> AppResult<()> {
+    let db = &state.db;
+    let frontend = &state.config.frontend_url;
+    if run.deliver_to == DeliverTo::Thread {
+        return schedules::finish_thread_result(db, run, None, frontend).await;
+    }
+    let trigger = db
+        .collection::<Trigger>(TRIGGERS)
+        .find_one(doc! {"_id":&run.trigger_id,"user_id":&run.user_id,"status":"active"})
+        .await?;
+    let Some(r) = trigger
+        .as_ref()
+        .filter(|t| reminder::valid_run(t, run))
+        .and_then(|t| t.reminder.as_ref())
+    else {
+        return schedules::finish_thread_result(db, run, Some("target_unavailable"), frontend)
+            .await;
+    };
+    let Some(channel) = r.channel.as_ref() else {
+        return schedules::finish_thread_result(db, run, Some("target_changed"), frontend).await;
+    };
+    if run.thread_id.as_ref() != Some(&r.thread_id)
+        || run.agent_id.as_ref() != Some(&r.agent_id)
+        || !matches!(&run.deliver_to,DeliverTo::Chat{chat_id} if chat_id==&channel.chat_id)
+    {
+        return schedules::finish_thread_result(db, run, Some("target_changed"), frontend).await;
+    }
+    let row = match engine::get(db, &run.user_id, &r.thread_id).await {
+        Ok(row) if row.agent_id.as_ref() == Some(&r.agent_id) && row.member_use == r.member_use => {
+            row
+        }
+        Ok(_) | Err(AppError::NotFound(_) | AppError::Forbidden(_)) => {
+            return schedules::finish_thread_result(db, run, Some("target_unavailable"), frontend)
+                .await;
+        }
+        Err(e) => return Err(e),
+    };
+    settle_chat_result(state, &row, run, &r.text, None, Some(channel)).await
+}
+
 async fn settle_chat_result(
     state: &AppState,
     row: &crate::models::assistant_conversation::AssistantConversation,
     run: &TriggerRun,
     text: &str,
     error: Option<&str>,
+    reminder_chat: Option<&crate::models::trigger::ReminderChat>,
 ) -> AppResult<()> {
     use schedules::result_delivery::{self as delivery, Claim};
     let claim = match delivery::claim(&state.db, run).await? {
@@ -1271,7 +1366,12 @@ async fn settle_chat_result(
                 claim: claim.attempt.clone(),
             },
             async {
-                if error.is_none() {
+                if let Some(channel) = reminder_chat {
+                    Box::pin(super::nyxbot::chats::post_reminder(
+                        state, run, channel, text,
+                    ))
+                    .await
+                } else if error.is_none() {
                     Box::pin(super::nyxbot::chats::post_automation_images(
                         state, run, chat_id, agent, &row.id, text,
                     ))
@@ -1294,6 +1394,11 @@ async fn settle_chat_result(
         ),
     )
     .await;
+    let key = if reminder_chat.is_some() {
+        reminder::DUE
+    } else {
+        "at"
+    };
     match result {
         Ok(Ok(())) => {
             delivery::finish(
@@ -1310,11 +1415,19 @@ async fn settle_chat_result(
             .await
         }
         Ok(Err(ref failure)) if failure.retry_after_seconds().is_some() => {
-            delivery::defer(&state.db, &claim, failure.retry_after_seconds().unwrap()).await
+            delivery::defer_on(
+                &state.db,
+                &claim,
+                failure.retry_after_seconds().unwrap(),
+                key,
+            )
+            .await
         }
         // A cancelled attempt may have persisted a receipt before cancellation.
         // The journal, not this worker's timeout, decides whether a retry can send.
-        Err(_) | Ok(Err(AppError::DatabaseError(_))) => delivery::defer(&state.db, &claim, 5).await,
+        Err(_) | Ok(Err(AppError::DatabaseError(_))) => {
+            delivery::defer_on(&state.db, &claim, 5, key).await
+        }
         Ok(Err(_)) => {
             delivery::finish(
                 &state.db,

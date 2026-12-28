@@ -94,8 +94,31 @@ pub struct AssistantTargetOwner {
     pub owner_id: String,
 }
 
+/// Server-only binding. Never deserialize a reminder from a management DTO.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ReminderChat {
+    pub origin: super::assistant_conversation::ChannelOrigin,
+    pub chat_id: String,
+    pub audience: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Reminder {
+    pub agent_id: String,
+    pub thread_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub channel: Option<ReminderChat>,
+    #[serde(default)]
+    pub member_use: super::org_membership::MemberUse,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Trigger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<Box<Reminder>>,
     /// Owner resolved at target selection. Absent on legacy assistant deliveries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assistant_target_owner: Option<AssistantTargetOwner>,
@@ -176,6 +199,7 @@ mod tests {
     fn bson_roundtrip_and_debug_redaction() {
         let now = Utc::now();
         let trigger = Trigger {
+            reminder: None,
             assistant_target_owner: None,
             secret_context_versions: Default::default(),
             source: Default::default(),
