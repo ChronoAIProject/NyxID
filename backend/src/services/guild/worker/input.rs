@@ -29,7 +29,10 @@ impl ClaimInput {
     /// No child or card can authorize this path. Admission must consume a
     /// pending result correction on the same live run in its transaction.
     pub(crate) fn correction(&self) -> bool {
-        self.marker.round > 0 && self.checkpoint.is_none() && self.children.is_empty()
+        self.marker.round > 0
+            && self.checkpoint.is_none()
+            && self.children.is_empty()
+            && self.marker.service_results.is_none()
     }
 
     pub(crate) fn prior_run(&self) -> Option<&str> {
@@ -710,6 +713,7 @@ pub(super) async fn start(
         decision,
         arguments: arguments.map(Box::new),
         marker: Execution {
+            service_results: None,
             run_id: row.id.clone(),
             worker_epoch: row.epoch,
             round: row.round,

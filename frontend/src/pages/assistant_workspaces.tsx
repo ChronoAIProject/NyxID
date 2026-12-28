@@ -5,7 +5,7 @@ import { WorkspaceCosts } from "@/components/assistant/workspace-costs";
 import { CopyWork, WorkspaceLifecycle } from "@/components/assistant/workspace-action";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
-import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
+import { Capacity, CapacityVisible, ServiceWait } from "@/components/assistant/workspace-capacity";
 import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
 import { WorkCost, WorkSearch } from "@/components/assistant/workspace-work";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
@@ -787,7 +787,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
     ? item.revisions_requested + 1 : last?.body.round);
   return <>
     <header>
-      <p className={secondary}>{item.key} · {label(item.status)} · {who(item.assignee)}</p>
+      <p className={secondary}>{item.key} · {label(item.local_working ? "working" : item.status)} · {who(item.service_wait ? { type: "agent", id: item.service_wait.agent } : item.assignee)}</p>
       {item.assignee?.type === "department" && <DirectoryStatus query={picker.departments} kind="departments" />}
       <h1 className={`mt-1 ${heading}`}>{item.title}</h1>
       <Link className="mt-2 inline-flex items-center gap-1.5 type-action-link text-primary-text"
@@ -809,6 +809,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
           { number: last.body.round, verdict: label(last.answer.verdict) }),
       ].filter(Boolean).join(" · ")}</p>}
       {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
+      <ServiceWait job={item.service_wait} />
       <Capacity wait={item.local_wait} />
       <WorkCost cost={item.cost} unit={picker.workspace.spend_unit} />
       {away && <OfflineWork label={away} />}

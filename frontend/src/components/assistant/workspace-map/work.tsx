@@ -8,7 +8,7 @@ import { AssistantButton as Button } from "../ui/button";
 import { Canvas, card, focus } from "./canvas";
 import type { Vertex } from "./layout";
 import { finishedParts, waiting } from "./model";
-import { Capacity } from "../workspace-capacity";
+import { Capacity, ServiceWait } from "../workspace-capacity";
 import type { Board } from "@/hooks/use-assistant-workspaces";
 import { WorkspaceMessages } from "../workspace-messages";
 import { Avatar } from "./team";
@@ -43,7 +43,7 @@ export function WorkDiagram({ pages, owners, board, workspace, outline, incomple
   for (const i of items.values()) {
     if (!visible(i.id)) continue;
     if (i.id !== root && !i.parent_id) missing = true;
-    nodes.push({ id: i.id, parent: i.parent_id, width: i.id === root ? 306 : 292, height: (i.local_wait ? 226 : 146) + (owners?.has(i.holder?.id ?? "") || owners?.has(i.assignee?.id ?? "") ? 22 : 0),
+    nodes.push({ id: i.id, parent: i.parent_id, width: i.id === root ? 306 : 292, height: (i.local_wait ? 226 : 146) + (i.service_wait ? 46 : 0) + (owners?.has(i.holder?.id ?? "") || owners?.has(i.assignee?.id ?? "") ? 22 : 0),
       waits: i.blocked_by.filter(visible) });
     for (const id of i.blocked_by) {
       if (items.has(id) || added.has(id) || !outside.has(id)) continue;
@@ -71,7 +71,8 @@ export function WorkDiagram({ pages, owners, board, workspace, outline, incomple
     const { assignee, holder, department_id: dept, status, handoffs } = item;
     const asks = item.asks.slice(-20);
     const omitted = (item.asks_left_out ?? 0) + item.asks.length - asks.length;
-    const working = status === "working" && holder?.type === "agent" ? holder : undefined;
+    const working = item.service_wait ? { type: "agent", id: item.service_wait.agent }
+      : status === "working" && holder?.type === "agent" ? holder : undefined;
     const worker = working ?? assignee;
     const agent = worker?.type === "agent" && worker.id ? agents.get(worker.id) : undefined;
     const owner = agent && owners?.get(agent.id);
@@ -94,15 +95,15 @@ export function WorkDiagram({ pages, owners, board, workspace, outline, incomple
       ...item.holds.filter(h => h !== "blocked" || !blocker).map(label),
     ].filter(Boolean).join(" · ");
     const Mark = review ? FileCheck2 : ask ? MessageCircleQuestion : blocker ? Link2 : handoffs ? ArrowRightLeft : GitFork;
-    const active = status === "working";
-    const stuck = item.local_wait || asks.length || status === "waiting" || item.holds.length || status === "failed";
+    const active = item.local_working || status === "working";
+    const stuck = !item.local_working && (item.local_wait || asks.length || status === "waiting" || item.holds.length || status === "failed");
     const Icon = status === "failed" ? CircleAlert : stuck ? Clock3 : active ? CircleDot : status === "completed" ? CheckCircle2 : Circle;
     return <article className={`${card} flex h-full flex-col justify-center gap-2 px-4 py-3`}>
       <div className="flex items-center gap-2 type-secondary">
         <span className="type-assistant-eyebrow text-text-tertiary">{item.key}</span>
         {root === id && <span className="rounded-md bg-lilac-soft px-1.5 text-violet-deep">{t("Goal")}</span>}
         <span className={`ml-auto flex min-w-0 items-center gap-1.5 ${stuck ? "text-ask" : active || status === "completed" ? "text-done" : "text-text-tertiary"}`}>
-          <Icon className="size-3.5 shrink-0" /><span className="truncate">{item.holds.includes("blocked") ? label("blocked") : label(status)}</span></span>
+          <Icon className="size-3.5 shrink-0" /><span className="truncate">{item.local_working ? label("working") : item.holds.includes("blocked") ? label("blocked") : label(status)}</span></span>
       </div>
       {link(id, <span className={`block type-body-strong ${outline ? "" : "truncate"}`} title={item.title}>{item.title}</span>)}
       <div className="flex min-w-0 items-center gap-1.5 type-secondary text-muted-foreground">
@@ -119,6 +120,7 @@ export function WorkDiagram({ pages, owners, board, workspace, outline, incomple
         <Mark className="size-3.5 shrink-0" /><span className={outline ? "" : "truncate"} title={markers}>{markers}</span>
         {omitted > 0 && <span className="shrink-0">{omitted === 1 ? t("1 more question") : t("{{number}} more questions", { number: omitted })}</span>}
       </div>}
+      <ServiceWait job={item.service_wait} />
       <Capacity wait={item.local_wait} />
       {outline && item.parent_id && <p className="type-secondary text-text-tertiary">
         {t("Part of {{key}}", { key: items.get(item.parent_id)?.key ?? t("Details unavailable") })}</p>}

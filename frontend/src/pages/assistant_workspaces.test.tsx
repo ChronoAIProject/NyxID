@@ -2961,6 +2961,63 @@ function mapResponses(fixture: (view: string, params: URLSearchParams) => unknow
   };
 }
 
+const ownJob = {
+  local_working: true,
+  service_wait: { item, agent: agent.id, service: "CMA", since: "2026-12-28T08:51:20Z" },
+};
+
+it.each(["team", "tree", "work"] as const)("shows the held job on the %s map with a missing active run count", async view => {
+  location.map = view === "work" ? "work" : "team";
+  if (view === "tree") location.tree = true;
+  if (view === "work") location.item = item;
+  const active = { ...entry, ...ownJob, status: "working", assignee: { type: "agent", id: agent.id } };
+  mapResponses(v => {
+    if (v === "work") return { as_of: position, items: [active] };
+    if (v === "team") return { ...mapTeam, departments: [], coordinator: null, agents: [
+      { ...mapAgent, department_ids: [], department_count: 0, active_runs: 0, work: [], local_working: true },
+    ] };
+    if (v === "work_tree") return { as_of: position, partial: false, left_out: 0, root_id: item,
+      agents: [mapAgent], outside: [], items: [{ ...active, asks: [], handoffs: 0 }] };
+  });
+  show();
+  const line = await screen.findByText(/Waiting for its job at CMA · Since .+\d/);
+  const card = within(line.closest("article")!);
+  expect(card.getByText("In progress")).toBeVisible();
+  expect(card.getByText(/Prepare notes/)).toBeVisible();
+  expect(line.closest("a")).toBeNull();
+  expect(screen.queryByText("Idle")).toBeNull();
+});
+
+it("shows only working when the service job is private", async () => {
+  location.map = "team";
+  location.tree = true;
+  mapResponses(v => v === "team" ? { ...mapTeam, departments: [], coordinator: chief.id,
+    agents: [{ ...chief, local_working: true }] } : undefined);
+  show();
+  const card = within((await screen.findByText("Atlas")).closest("article")!);
+  expect(card.getByText("In progress")).toBeVisible();
+  expect(card.queryByText(/CMA|Since|Prepare notes|Idle/)).toBeNull();
+});
+
+it.each([
+  ["en", /Waiting for its job at CMA · Since/],
+  ["zh-CN", /等待自己在 CMA 提交的任务完成/],
+  ["zh-TW", /等待自己在 CMA 提交的工作完成/],
+] as const)("names the service on the working item in %s", async (language, line) => {
+  location.item = item;
+  status = "working";
+  planning = { ...ownJob, assignee: { type: "agent", id: agent.id } };
+  await appI18n.changeLanguage(language);
+  try {
+    show();
+    expect(await screen.findByText(line)).toBeVisible();
+    expect(screen.getByText(/PR-42.*Editor/)).toBeVisible();
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
+});
+
 it("shows only agents below the coordinator and opens owned chats and work from both departments", async () => {
   login("first", true, true);
   role = "viewer";

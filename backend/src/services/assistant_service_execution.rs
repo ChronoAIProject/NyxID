@@ -56,6 +56,7 @@ pub(crate) async fn observe_legacy_model_refusal_for_test(
 #[cfg(test)]
 pub(crate) use card_binding::publish as publish_card_binding;
 mod authority;
+pub(crate) use authority::watch_binding;
 pub use authority::{connection_binding, org_card_binding};
 mod availability;
 pub(crate) mod guest_model;
@@ -79,6 +80,7 @@ pub(crate) use guest_model::is_shared_chat;
 pub(crate) use guest_model::owner_model_route_allowed;
 #[cfg(test)]
 pub use http::check_http;
+pub(crate) use http::verify_mcp_resolved;
 pub use http::{HttpProjection, check_http_projected, verify_resolved, verify_resolved_projected};
 use request_identity::selection_fingerprint;
 pub(crate) use request_identity::{

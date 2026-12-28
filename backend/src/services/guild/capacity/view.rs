@@ -88,6 +88,15 @@ pub(crate) async fn annotate(
         return Ok(());
     };
     let rows = surface.rows(page);
+    Box::pin(service_jobs(
+        &state.db,
+        &config.runtime_id,
+        workspace,
+        viewer,
+        surface,
+        rows,
+    ))
+    .await?;
     let ids: Vec<_> = rows.iter().filter_map(|r| surface.id(r)).collect();
     if ids.is_empty() {
         return Ok(());
@@ -355,6 +364,87 @@ pub(crate) async fn annotate(
             && let Some(wait) = waits.get(id)
         {
             row["local_wait"] = wait.clone();
+        }
+    }
+    Ok(())
+}
+
+// Join only watches pinned by settlement. Never query for an item by an
+// agent ID and return its identity if Guild omitted it from this page.
+async fn service_jobs(
+    db: &Database,
+    runtime: &str,
+    workspace: &str,
+    viewer: Option<&str>,
+    surface: Surface,
+    rows: &mut [Value],
+) -> AppResult<()> {
+    let team = matches!(surface, Surface::Team);
+    if !team && !matches!(surface, Surface::Item | Surface::Items) {
+        return Ok(());
+    }
+    let ids: Vec<_> = rows.iter().filter_map(|row| surface.id(row)).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let key = surface.key();
+    let now = DateTime::now();
+    let mut cursor=db.collection::<Document>(guild_run::COLLECTION_NAME).aggregate([
+        doc!{"$match":{"runtime_id":runtime,"workspace_id":workspace,key:{"$in":ids},
+            "active":true,"revoked":{"$ne":true},"reason":null,"stop_check":null,"owner_kind":{"$ne":"organization"},
+            "phase":{"$in":["running","settled"]},"service_jobs.0":{"$exists":true},
+            "deadline":{"$gt":now},"remote_until":{"$gt":now},"lease_until":{"$gt":now}}},
+        doc!{"$lookup":{"from":crate::models::async_service_operation::COLLECTION_NAME,
+            "localField":"service_jobs","foreignField":"_id","as":"job",
+            "let":{"run":"$_id","thread":"$conversation_id","owner":"$user_id","agent":"$agent_id"},
+            "pipeline":[{"$match":{"state":{"$in":["submitting","waiting"]},"deadline":{"$gt":now},
+                "expires_at":{"$gt":now},"$expr":{"$and":[{"$eq":["$workspace_run_id","$$run"]},
+                {"$eq":["$conversation_id","$$thread"]},{"$eq":["$agent_id","$$agent"]},{"$eq":["$user_id","$$owner"]}]}}},
+                {"$sort":{"created_at":1,"_id":1}},{"$limit":1},{"$project":{"created_at":1,"workspace_service":1}}]}},
+        doc!{"$unwind":"$job"},
+        doc!{"$project":{"user_id":1,"remote_id":1,"item":1,"run_id":1,"phase":1,"has_children":1,"job":1}},
+    ]).await?;
+    while let Some(r) = cursor.try_next().await? {
+        let (Ok(agent), Ok(item), Ok(job)) = (
+            r.get_str("remote_id"),
+            r.get_str("item"),
+            r.get_document("job"),
+        ) else {
+            continue;
+        };
+        let Some(row) = rows
+            .iter_mut()
+            .find(|row| surface.id(row) == Some(if team { agent } else { item }))
+        else {
+            continue;
+        };
+        if !team
+            && (!matches!(row["status"].as_str(), Some("working" | "waiting"))
+                || row["guidance"]["run"]
+                    .as_str()
+                    .is_some_and(|id| r.get_str("run_id") != Ok(id))
+                || [&row["holder"], &row["assignee"]]
+                    .into_iter()
+                    .any(|a| a["type"] == "member" || (a["type"] == "agent" && a["id"] != agent)))
+        {
+            continue;
+        }
+        row["local_working"] = json!(true);
+        if viewer.is_some()
+            && r.get_str("user_id").ok() == viewer
+            && r.get_str("phase") == Ok("settled")
+            && r.get_bool("has_children") == Ok(true)
+            && (!team
+                || row["work"]
+                    .as_array()
+                    .is_some_and(|work| work.iter().any(|w| w["id"] == item)))
+            && let (Ok(name), Ok(since)) = (
+                job.get_str("workspace_service"),
+                job.get_datetime("created_at"),
+            )
+        {
+            row["service_wait"] =
+                json!({"service":name,"since":since.to_chrono(),"item":item,"agent":agent});
         }
     }
     Ok(())

@@ -464,6 +464,7 @@
   "Waiting for a payment review to finish.": "正在等候付款審核完成。",
   "Waiting for an answer. The agent has reached its owner’s question limit.": "正在等待答覆。代理程式擁有者已達到問題數量上限。",
   "Waiting for an answer. The agent is busy with another question.": "正在等待答覆。代理程式正在處理另一個問題。",
+  "Waiting for its job at {{service}} · Since {{time}}": "自 {{time}} 起等待自己在 {{service}} 提交的工作完成",
   "Waiting for organization credit": "正在等候組織補充點數",
   "Waiting for the agent to appear.": "正在等待代理程式就緒。",
   "Waiting for the organization agent to be available.": "正在等待組織代理程式恢復可用。",

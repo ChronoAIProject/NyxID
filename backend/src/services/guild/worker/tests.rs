@@ -2,6 +2,7 @@ use super::*;
 pub(in crate::services::guild) mod execution;
 mod modes;
 pub(in crate::services::guild) mod organization;
+mod own_jobs;
 mod parents;
 mod refresh;
 mod results;

@@ -7289,7 +7289,7 @@ async fn execute_tool_resolved_inner(
             ..
         } = &service.source
     {
-        super::assistant_service_execution::verify_resolved(
+        super::assistant_service_execution::verify_mcp_resolved(
             db,
             encryption_keys,
             chat,
@@ -7297,6 +7297,7 @@ async fn execute_tool_resolved_inner(
             &target,
             prepared.method.as_str(),
             &prepared.path,
+            prepared.async_continuation.as_ref(),
         )
         .await?;
         let mut operation = super::assistant_service_execution::http_operation(

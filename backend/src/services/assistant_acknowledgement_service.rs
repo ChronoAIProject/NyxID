@@ -2363,9 +2363,11 @@ pub(crate) async fn chat_for_key_version(
     version: i64,
     access: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
 ) -> AppResult<Option<ChatAuthority>> {
-    Ok(Box::pin(chat_with_override(db, user, key, version, access))
-        .await?
-        .map(|(chat, _)| chat))
+    Ok(
+        Box::pin(chat_with_override(db, user, key, version, access, None))
+            .await?
+            .map(|(chat, _)| chat),
+    )
 }
 
 /// Resolve the mode with the agent read for this binding. Shared agents
@@ -2379,6 +2381,7 @@ pub(super) async fn binding_access_mode(
         &key.user_id,
         Some(&key.id),
         key.state_version,
+        None,
         None,
     ))
     .await?
@@ -2395,12 +2398,47 @@ pub(super) async fn binding_access_mode(
         .access_mode)
 }
 
+pub(crate) async fn workspace_watch_chat(
+    db: &Database,
+    key: &crate::models::api_key::ApiKey,
+    watch: &crate::models::async_service_operation::AsyncServiceOperation,
+) -> AppResult<ChatAuthority> {
+    let binding = Box::pin(super::guild::worker::service_jobs::polling_thread(
+        db, watch, key,
+    ))
+    .await?;
+    let (mut chat, _) = Box::pin(chat_with_override(
+        db,
+        &key.user_id,
+        Some(&key.id),
+        key.state_version,
+        None,
+        Some(Box::new(binding)),
+    ))
+    .await?
+    .ok_or(AppError::AssistantTurnRequired)?;
+    chat.turn_usage = Some(Box::new(crate::models::usage_meter::TurnUsageIdentity {
+        conversation_id: watch.conversation_id.clone(),
+        turn_id: watch.turn_id.clone(),
+        agent_id: Some(watch.agent_id.clone()),
+        run_id: None,
+        model_label: None,
+    }));
+    Ok(chat)
+}
+
 async fn chat_with_override(
     db: &Database,
     user: &str,
     key: Option<&str>,
     version: i64,
     access: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
+    polling: Option<
+        Box<(
+            AssistantConversation,
+            crate::models::assistant_agent::AssistantAgent,
+        )>,
+    >,
 ) -> AppResult<
     Option<(
         ChatAuthority,
@@ -2408,9 +2446,11 @@ async fn chat_with_override(
     )>,
 > {
     let Some(key) = key else { return Ok(None) };
-    let Some((conversation, agent)) =
-        Box::pin(bound_thread_for_key(db, user, key, version, access)).await?
-    else {
+    let watch = polling.is_some();
+    let Some((conversation, agent)) = (match polling {
+        Some(binding) => Some(*binding),
+        None => Box::pin(bound_thread_for_key(db, user, key, version, access)).await?,
+    }) else {
         return Ok(None);
     };
     if conversation.stopped_window.is_some()
@@ -2422,7 +2462,9 @@ async fn chat_with_override(
     {
         return Err(AppError::AssistantTurnRequired);
     }
-    let resolved = if access.is_none() && super::guild::execution_thread(&conversation) {
+    let resolved = if watch {
+        None
+    } else if access.is_none() && super::guild::execution_thread(&conversation) {
         Box::pin(super::guild::organization::conversation(db, &conversation)).await?
     } else if access.is_none() {
         match super::org_channel_service::conversation_access(db, &conversation).await? {

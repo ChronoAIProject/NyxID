@@ -548,7 +548,7 @@ fn failure(code: &str, message: &str, usage: Option<Usage>, retryable: bool) -> 
 }
 
 /// An explicit result protocol. Never infer success or failure from prose.
-fn blocked(text: &str) -> Option<String> {
+pub(super) fn blocked(text: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Blocked {

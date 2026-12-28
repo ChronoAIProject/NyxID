@@ -464,6 +464,7 @@
   "Waiting for a payment review to finish.": "Waiting for a payment review to finish.",
   "Waiting for an answer. The agent has reached its owner’s question limit.": "Waiting for an answer. The agent has reached its owner’s question limit.",
   "Waiting for an answer. The agent is busy with another question.": "Waiting for an answer. The agent is busy with another question.",
+  "Waiting for its job at {{service}} · Since {{time}}": "Waiting for its job at {{service}} · Since {{time}}",
   "Waiting for organization credit": "Waiting for organization credit",
   "Waiting for the agent to appear.": "Waiting for the agent to appear.",
   "Waiting for the organization agent to be available.": "Waiting for the organization agent to be available.",

@@ -5,6 +5,7 @@ mod input;
 mod parents;
 mod recovery;
 mod remote;
+pub(crate) mod service_jobs;
 mod store;
 #[cfg(test)]
 pub(super) mod tests;
@@ -46,7 +47,7 @@ pub(super) use remote::{ends as denied, failure_text, held, start_allowed};
 use std::{sync::Arc, time::Duration};
 use store::{change, defer, end, jobs};
 pub(crate) use store::{ensure_indexes, slots_raised, wake_after_settlement};
-pub(super) use store::{live, schedule};
+pub(super) use store::{live, schedule, share};
 use tokio::sync::broadcast;
 pub(crate) use turn::{
     admit, authorize, bind_model, bind_organization_route, check_turn, response_started, settled,
@@ -147,6 +148,7 @@ pub(super) async fn listen(
             let _ = capacity.send(workspace.to_owned());
             // A capacity hint alone does not make any worker due.
             if !matches!(change.get_bool("slot"), Ok(false))
+                && !signal.contains("/jobs")
                 && !matches!(change.get_str("phase"), Ok("sending" | "ended"))
             {
                 continue;

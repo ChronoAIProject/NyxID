@@ -325,7 +325,10 @@ pub(super) async fn pending(db: &Database, row: &Run) -> AppResult<bool> {
     Ok(!row.owner_kind.is_person() && super::super::organization::pending(db, choice(row)).await?)
 }
 
-pub(super) async fn share(db: &Database, row: &Run) -> AppResult<Option<Share>> {
+pub(in crate::services::guild) async fn share(
+    db: &Database,
+    row: &Run,
+) -> AppResult<Option<Share>> {
     Ok(observed(db, row)
         .await?
         .filter(|s| s.status == guild_share::Status::Active))

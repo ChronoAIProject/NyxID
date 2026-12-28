@@ -620,6 +620,14 @@ open ask counts can be absent. A `waits` page summarizes open item asks
 from `listAsks` by recipient, kind, item and any confirmed reason for passing
 it on. It supplies the waiting person or reviewer without a lookup per agent.
 
+The team map and tree use `local_working` for a live NyxID job even when
+Guild omits the assignment. Only the personal agent's owner gets
+`service_wait`, on a visible item or an assignment visible in the team
+response. The Work map and item use the same annotation. Show the item,
+service name and time the job started, and say that the agent is working
+and waiting for its own job. Other viewers get only the working indicator.
+Never expose a watch ID, private result, callback or inferred job URL.
+
 The `work_tree` view takes an item in the workspace and calls `getWorkTree`
 once per page. It returns the goal ID, parent and blocker links, assignment,
 last holder, open ask recipients, handoff counts, named agents and visible
@@ -1545,7 +1553,8 @@ A completed model turn can report a blocked task. When a required step cannot
 be completed or resolved by asking, return only the JSON object
 `{"nyxid_work":"blocked","reason":"brief public reason"}`. The worker accepts
 one optional plain or JSON code fence. After the credential check, a top-level
-object containing `nyxid_work` fails the item with non-retryable `cannot_complete`.
+object containing `nyxid_work` fails the item with non-retryable `cannot_complete`
+unless the run is [waiting for its own service job](#connected-service-jobs).
 Show a reason of at most 500 characters in the work page and the chat notice.
 Use a generic reason for malformed objects and blank or oversized reasons.
 Ordinary prose mentioning the field remains a result.
@@ -2119,6 +2128,27 @@ consumes the pending correction once, retains prior metering and checks the
 same share and billing owner. Each changed submission gets a fresh key.
 An uncertain submission retains its sealed body and key. The execution key
 cannot act between turns and is retired on termination.
+
+### Connected service jobs
+
+A personal specialist's [connected-service watch](../NYXBOT_SERVICE_EXECUTION.md)
+belongs to the exact held run, originating turn, private thread, owner, agent
+and execution key. A completed round that gives no result or reports a block
+waits for its open jobs. Carry them through part and question waits, answers,
+guidance and lease takeover. Brief the agent on outstanding jobs so it avoids
+submitting them twice. A genuine final result still follows ordinary delivery.
+Ending the run retires local observation and the execution key. The remote
+job may continue.
+
+Use the same 24-hour wait, heartbeat, stop, withdrawal and synthesis limits
+as for parts. A submission in progress or waiting for a service keeps its
+own shorter deadline. Only the leased watch can read its declared operations
+between turns under the original grant. A later turn lends it no authority.
+Bind ready outcomes to the next admitted turn once. Quote the encrypted
+result as untrusted data, including failure, loss of service access or expiry,
+and let the agent decide how to proceed. Keep the last synthesis round for
+all outstanding outcomes. Organization watches retain their separate
+cancellation-only rules across key rotation.
 
 ## Work and return routing
 

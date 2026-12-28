@@ -6977,7 +6977,7 @@ artifact_recovery_target: None,
                 let meta_grants = current.active_turn.as_ref().map(turn_meta_grants).unwrap_or_default();
                 for grant in &meta_grants {super::channel_meta_service::scopes::fence_reference(&db,session,grant,false).await?;}
                 let mut use_revoked = current.guild_run_id.is_some()
-                    && !Box::pin(super::guild::worker::settled(&db,session,&current)).await?;
+                    && !Box::pin(super::guild::worker::settled(&db,session,&current,&result)).await?;
                 if super::guild::requester::report_only(&current) {
                     use_revoked = !Box::pin(super::guild::requester::settled(&db,session,&current,result.error.is_none())).await?;
                 }

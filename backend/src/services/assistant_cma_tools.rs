@@ -170,6 +170,7 @@ pub(crate) async fn scope(
         db,
         &live.user_id,
         &live.api_key_id,
+        None,
         service,
         method,
         path,
@@ -184,6 +185,7 @@ async fn key_scope(
     db: &Database,
     owner: &str,
     key_id: &str,
+    watch_grants: Option<&[String]>,
     service: &str,
     method: &str,
     path: &str,
@@ -204,7 +206,10 @@ async fn key_scope(
     {
         return Err(refused());
     }
-    let allowed = super::key_service::effective_allowed_service_ids(db, &key).await?;
+    let allowed = match watch_grants {
+        Some(ids) => ids.to_vec(),
+        None => super::key_service::effective_allowed_service_ids(db, &key).await?,
+    };
     let connections: Vec<crate::models::user_service::UserService> = db
         .collection(crate::models::user_service::COLLECTION_NAME)
         .find(
@@ -320,9 +325,13 @@ pub(crate) async fn watch_scope(
         return Err(refused());
     }
     let key = super::key_service::get_api_key(db, &watch.user_id, &watch.api_key_id).await?;
-    let mut chat = acks::chat_for_authenticated_key(db, &key, None)
-        .await?
-        .ok_or_else(refused)?;
+    let mut chat = if watch.workspace_run_id.is_some() {
+        Box::pin(acks::workspace_watch_chat(db, &key, watch)).await?
+    } else {
+        acks::chat_for_authenticated_key(db, &key, None)
+            .await?
+            .ok_or_else(refused)?
+    };
     if chat.conversation_id != watch.conversation_id || chat.agent_id != watch.agent_id {
         return Err(refused());
     }
@@ -403,6 +412,10 @@ pub(crate) async fn watch_scope(
         db,
         &watch.user_id,
         &watch.api_key_id,
+        watch
+            .workspace_run_id
+            .as_ref()
+            .map(|_| auth.allowed_service_ids.as_slice()),
         service,
         method,
         path,
@@ -425,7 +438,7 @@ pub(crate) async fn watch_scope(
     {
         return Err(refused());
     }
-    let binding = execution::connection_binding(db, &watch.service_id, &watch.api_key_id).await?;
+    let binding = execution::watch_binding(db, watch).await?;
     if watch
         .execution_binding
         .as_ref()

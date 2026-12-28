@@ -11,7 +11,9 @@ pub(super) fn synthesis(
     if team::workspace_credential(note).is_some() {
         return Err(invalid());
     }
-    let task = if batches.iter().any(Batch::carried) {
+    let task = if batches.is_empty() {
+        "Continue the original assignment using the available service outcomes. Decide how to handle failures or expiry. Keep the person's limits."
+    } else if batches.iter().any(Batch::carried) {
         "Address the new input. Some parts or questions are still pending. Do not repeat them. Your response is an interim draft. Wait for their results before giving a final answer."
     } else {
         concat!(

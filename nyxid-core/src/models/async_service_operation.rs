@@ -157,6 +157,11 @@ pub struct AsyncServiceOperation {
     pub conversation_id: String,
     pub agent_id: String,
     pub turn_id: String,
+    /// Local receipt of the personal workspace worker that submitted the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_service: Option<String>,
     pub api_key_id: String,
     pub service_id: String,
     pub submit_endpoint_id: String,

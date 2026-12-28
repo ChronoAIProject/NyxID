@@ -94,6 +94,9 @@ pub struct Run {
     pub previous_turns: Vec<String>,
     #[serde(default)]
     pub has_children: bool,
+    /// Pending personal service watches. References survive watch TTL cleanup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_jobs: Vec<String>,
     /// Queue hint only. A live lease and the owner transaction decide admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synthesis_wait: Option<SynthesisWait>,
