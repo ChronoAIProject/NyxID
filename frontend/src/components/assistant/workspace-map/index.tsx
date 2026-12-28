@@ -1,7 +1,7 @@
 import { offMessage, workspaceLabels } from "@/lib/assistant/workspace-labels";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ListTree, Network } from "lucide-react";
+import { ListTree, MessageCircleOff, Network } from "lucide-react";
 import { WorkspaceAgentChat } from "../workspace-chat";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useOpenWorkspaceChat } from "../workspace-chat-context";
@@ -38,6 +38,8 @@ type Props = {
   label: (code: string) => string;
 };
 
+const teamLimit = 200;
+const recentPages = 3;
 const route = "/assistant/workspaces";
 
 function CreateDepartment({ board, ...props }: Omit<React.ComponentProps<typeof DepartmentDialog>, "departments" | "editable">) {
@@ -67,17 +69,34 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   // The board list starts before these reads. Replay from that position so
   // changes while the lazy chunk or a snapshot loads also invalidate it.
   const live = useWorkspaceStream(board, work.data?.pages[0]?.as_of);
-  if (live === "refused") return <>{back}<p role="alert">{t("You don’t have access to this workspace or action.")}</p></>;
   const queries = [
     work, members, directory, ...(isTeam ? [groups, waits] : item ? [plans, departments] : []),
   ];
+  // Each cursor depends on its predecessor. Limit concurrent continuations
+  // across team, directory, owner, work and wait reads, including empty pages.
+  const teamPages = isTeam ? groups.data?.pages ?? [] : [];
+  const count = teamPages.reduce((n, page) => n + page.agents.length, 0);
   const errors = [...queries, identity, ...(showCost ? [detail] : [])].filter(q => q.isError);
   const denied = errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
+  const pending = queries.filter(q => q.hasNextPage);
+  const continuations = pending.filter(q => !q.isError &&
+    (q.data?.pages.length ?? 0) < (q === work || q === waits ? recentPages : teamLimit) &&
+    (q !== groups || count < teamLimit) && (q !== directory || directory.rows.length < teamLimit));
+  useEffect(() => {
+    if (!isTeam || denied || live === "refused") return;
+    const slots = Math.max(0, 3 - queries.filter(q => q.isFetching).length);
+    for (const query of continuations.filter(q => !q.isFetching).slice(0, slots)) {
+      void query.fetchNextPage({ cancelRefetch: false });
+    }
+  });
+  if (live === "refused") return <>{back}<p role="alert">{t("You don’t have access to this workspace or action.")}</p></>;
   if (denied) return <>{back}<p role="alert">{problem(denied.error)}</p></>;
-  const more = queries.filter(q => q.hasNextPage);
-  const loading = queries.some(q => q.isPending) || identity.isPending;
-  const incomplete = !!errors.length || !!more.length || queries.some(q => q.interrupted);
-  const teamPages = isTeam ? groups.data?.pages ?? [] : [];
+  const more = isTeam ? [] : pending;
+  const loading = queries.some(q => q.isPending) || identity.isPending || (isTeam && !!continuations.length);
+  // Waits only includes open asks. Older work can all be finished, so its
+  // continuation alone cannot tell us that any active work is missing.
+  const incomplete = !!errors.length || pending.some(q => !isTeam || q !== work) ||
+    count > teamLimit || queries.some(q => q.interrupted);
   const pages = isTeam ? [] : plans.data?.pages ?? [];
   // The snapshot has no switch reasons. Use the agent directory for these and ownership.
   const snapshot = new Map([...teamPages.flatMap(p => p.agents), ...pages.flatMap(p => p.agents)]
@@ -93,7 +112,9 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const who = (actor: schema.Actor) => names.get(actor.id ?? "") || (actor.type === "member" ? t("A person") : label(actor.type));
   const chat = (agent: Named) => canChat && agent.chat
     ? <WorkspaceAgentChat agent={agent.chat.agent} name={agent.name} />
-    : <span className="min-w-0 text-right type-group-label text-text-tertiary" title={t("Chat unavailable here")}>{t("Chat unavailable here")}</span>;
+    : isTeam ? <span title={t("Chat unavailable here")} className="shrink-0 text-text-tertiary">
+      <MessageCircleOff className="size-3.5" /><span className="sr-only">{t("Chat unavailable here")}</span>
+    </span> : <span className="min-w-0 text-right type-group-label text-text-tertiary" title={t("Chat unavailable here")}>{t("Chat unavailable here")}</span>;
   const goals = new Map<string, string>();
   for (const row of work.rows) {
     if (!row.parent_id) goals.set(row.id, row.key + " · " + row.title);
@@ -123,7 +144,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     </Link>
   </Button>;
   const main = isTeam ? groups : item ? plans : null;
-  const ready = !main?.isPending;
+  const ready = !main?.isPending && (!isTeam || !loading);
   function retry() {
     for (const query of errors) {
       if ("isFetchNextPageError" in query && query.isFetchNextPageError) void query.fetchNextPage();
@@ -132,7 +153,13 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   }
   const editable = !workspace.stopped && workspace.state === "active" && (role === "owner" || role === "admin");
   function hierarchy() {
-    const model = teamModel(teamPages, work.rows, waits.data?.pages.flatMap(p => p.items) ?? [], identity.data, who, label);
+    let remaining = teamLimit;
+    const visible = teamPages.map(page => {
+      const agents = page.agents.slice(0, remaining);
+      remaining -= agents.length;
+      return { ...page, agents };
+    });
+    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, waits.data?.pages.flatMap(p => p.items) ?? [], identity.data, who, label);
     const { agents, tasks } = model;
     const directoryById = new Map(directory.rows.map(row => [row.id, row]));
     for (const card of model.data.agents) {
@@ -140,7 +167,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       if (row && !row.enabled && !agents.get(card.id)?.enabled) card.activity = { tone: "paused", text: offMessage(row) };
     }
     return <TeamDiagram owners={labels.lines} data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
-      incomplete={incomplete || model.incomplete || loading}
+      incomplete={incomplete || model.incomplete}
       empty={!groups.hasNextPage && !model.incomplete && <div className="flex flex-wrap items-center justify-center gap-3 px-3 pb-4 type-secondary text-text-tertiary">
         {agents.size ? t("No departments yet.") : workspace.stopped ? t("No agents in this workspace.") : t("No agents yet. Open List to see how to add one.")}
         {editable && !!agents.size && <Button size="sm" onClick={() => setCreate(true)}>{t("Create department")}</Button>}

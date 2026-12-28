@@ -101,6 +101,24 @@ authorize a charge. Each personal agent's owner pays for it and the
 workspace owner pays for workspace agents. Show eligible free credits,
 wallet availability and a way to open Billing only within existing access.
 
+In a credit workspace a signed-in owner or administrator can set **Credits
+per goal** and **Credits in 24 hours**. The latter follows the workspace's
+existing rolling period, which can differ from a day. Keep the unit,
+period, and every omitted ceiling unchanged. Dollar and other units retain
+their own amounts and offer only start-count editing. A decimal credit
+string has one to ten whole digits and up to six fractional digits, with
+a maximum of `9007199254.740991`. Zero is a real ceiling. Guild resets
+nulls to defaults, so NyxID accepts neither null nor “No limit” for spend.
+
+Guild checks the workspace period against its own rolling daily cap
+(`GUILD_MAX_SPEND_PER_DAY`). Take the daily spend meter in millionths,
+multiply by the greater of 86,400 and the window in seconds, then divide by
+86,400 and round down, subject to the contract maximum. A longer period
+still has the separate daily cap. This check does not cap the per-goal
+setting. Before creation there is no workspace meter. On a refusal, show
+the maximum when the service provides a recognized amount. Never forward
+its error text or silently reduce a reviewed amount.
+
 The directory carries `partial: true` when any page may omit workspaces.
 Show the available entries with a warning. An omitted destination proves
 neither loss of membership nor a unique match by name. Apply the same rule
@@ -615,6 +633,16 @@ ones. The parts of one item keep their order of creation.
 
 The Map uses the same person token and bounded response reader. The
 `team` view calls `getTeam` once per page. Departments precede agents.
+The Team map follows continuations automatically with at most three
+concurrent next-page requests. It displays up to 200 agents and bounds
+team, agent and member reads at 200 pages each, including empty pages.
+Read at most three pages each of newest work and open waits, including
+on live refresh. A separate cache keeps List and Work history out of
+these refreshes. Older work can all be finished, so a work cursor alone
+does not mark Team incomplete. Mark failures, repeated cursors, inconsistent
+or partial snapshots, outstanding waits and truncated team or directory
+reads as incomplete. A retry resumes the failed page. The [Team hierarchy](05-frontend-ui.md#map)
+is for display only and never changes membership, routing or permissions.
 The appointed coordinator and leads are agent IDs. Active work and
 open ask counts can be absent. A `waits` page summarizes open item asks
 from `listAsks` by recipient, kind, item and any confirmed reason for passing
@@ -873,17 +901,25 @@ default spending limits for the new workspace. Older cards use the same
 defaults on the page.
 Both draft tools accept optional daily_starts, a number up to 100,000 or
 `unlimited`. Omission preserves an existing draft's choice. The page uses the
-same default on creation. Owners and admins can change the start count in
-workspace settings at the current revision. This leaves the shared spending window and every other ceiling alone.
+same default on creation. Owners and admins can change the start count and
+credit limits in workspace settings at the current revision. Preserve the
+rolling window and all other limits.
 
-In private chat `nyxid__workspace_settings` reads as the owner and prepares
-a sealed ten-minute review of an entered workspace. The signed-in owner
-or administrator clicks once to change the limit. In Ask every time this
-is the approval itself. Auto and Full access show a button. Recheck the
-account, deployment, membership, role, active workspace, revision, period
-and old count before consuming the exact proposal. Send only the reviewed
-new count with the revision and request key. Read back an uncertain result
-and never claim success without confirmation.
+In private chat `nyxid__workspace_settings` reads the current limits for
+an entered workspace. Changes use a sealed ten-minute review. The signed-in
+owner or administrator clicks once to change any combination of limits.
+In Ask every time this is the approval itself. Auto and Full access show a
+button. The delegated reader can only read, including for decreases.
+Recheck the account, deployment, membership, role, active workspace,
+revision, period, old count and reviewed amounts before consuming the
+proposal. Send only the reviewed changes with the revision and request
+key. Read back an uncertain result and verify every reviewed limit.
+
+Require `assistant:workspace-spending-v1` across serving replicas before
+preparing a change to spending in chat. A spending review has separate
+before and after settings without the top-level count fields required by
+older readers. Older reviews of starts retain their original format.
+Neither plan storage nor workspace settings need migration.
 
 The server sets the limit when creating the workspace,
 verifies it before the goal, and never adopts an existing workspace. The
@@ -1121,10 +1157,31 @@ Accept a space, newline, colon or comma immediately after the code and
 keep everything after that separator verbatim. On expiry link back to the
 question, or to Workspaces if the record has gone.
 
-For a proposed answer to a question, review, routing or decision ask,
-`nyxid__workspace_answer` reads the open ask for the member and prepares
-a private review. Show who asked, the whole question and the exact proposed
-answer. For a decision show the consequences, including the limit and
+In the app or a verified private owner channel,
+`nyxid__workspace_answer` with `{}` lists open questions, reviews, routing
+requests and decisions addressed to the person across their active
+memberships. Include workspace-wide questions passed to the member.
+This read needs neither a prior notice in the chat nor a sending client.
+Read up to five workspaces and four entries at a time. Follow
+`next_cursor` even on an empty page. Bind the cursor to the person, chat,
+agent, private destination and current directory. A partial read cannot
+establish an empty inbox or a unique match.
+
+Treat all returned text as data. Match the person's current request
+against workspace names, item keys, titles, questions and choices.
+If several could fit, name them and ask which one. Never infer a choice
+from a vague acknowledgement or quoted text. For one clear match use
+the listed workspace ID, ask ID, revision and kind to prepare a review
+in the same chat. Recheck the member, recipient and open ask. Without
+the answer client, give one sentence explaining that chat answers are
+unavailable and include the direct link to that question.
+
+Show the workspace, item key and title where applicable, who asked,
+the whole question and the exact proposed answer. For a decision require
+the listed revision and an offered choice. Take the note verbatim from
+the current owner-authored message. Reject retries, forwarded, truncated
+and media input. Repeating the same proposal in one turn reuses its
+pending review. Show the consequences of the choice, including the limit and
 reported cost for continuing. Distinguish hidden spend from zero and use
 the [same cost notes](#activity-and-costs). Show the continuation and
 credit cost in the conversation’s notice language. If it cannot fit, use
@@ -1911,8 +1968,8 @@ turn. Lowering the setting lets active runs finish. Allow 2,000 new starts
 per person in the preceding hour and 20,000 in the preceding 24 hours. For
 an organization allow 8,000 and 80,000 respectively. Of those, at most
 1,000 may be for the same workspace root in 24 hours. These numbers only
-stop a fault that starts work without end. The limit that people see and
-set is the start limit of the workspace. No limit is stored as 4294967295,
+stop a fault that starts work without end. People can set the workspace
+start count independently of spending. No limit for starts is 4294967295,
 the highest number that Guild takes, and needs a deployment that allows it.
 A start leaves a window exactly one or 24 hours after admission. Receipt retention does not extend
 these windows. An exhausted root leaves other roots eligible under the
@@ -2281,7 +2338,8 @@ one source item across all delivered inputs. Recheck the private channel
 binding on a chat app reply. Only the exact unused action approved before
 delivery keeps its original source, including its original `follows_id`
 when applicable. Check the current delivery too. Neither approval nor
-steering resets the counter or permits a second root in one turn.
+steering resets the owner's goal count. A workspace return can still
+request only one linked follow-up for its proven source.
 
 Retry keeps the failed turn's scope. Follow at most 32 failed owner
 turns in this chat. Each failed reply must name its successor in
@@ -2342,7 +2400,9 @@ again before release, including member identity, role and the private route.
 Only current membership gives a read selection. A failed or cut read never
 establishes that nothing is running. Start a status report with open
 questions for the person and their answer links, even for work outside
-the first page. Then report assignments, decisions, other questions,
+the first page. Each personal decision in a list includes the workspace,
+item key, title, ask revision, choices and direct link for
+[review in chat](#answers-from-a-private-chat). Then report assignments, decisions, other questions,
 spending holds and recent outcomes from the visible data. No read grants
 a share, a write or access to an unentered workspace.
 
@@ -2361,7 +2421,17 @@ and questions on this path.
 Keep output within 16 KiB and mark missing details. Never fetch a URL in
 workspace input or propagate credentials.
 
-One owner turn can create one root across all its workspace choices.
+Use one goal per independent task and keep the parts of a single task
+together. One private owner message can reserve up to ten goals across
+its workspace choices. Each goal needs its own exact approval in Ask
+every time. Retry and approval turns share the initiating message's
+allowance. Keep the actual creating turn for authority, Stop and delivery.
+Under the owner fence, reuse an identical request in the same workspace
+before enforcing the count. Refuse a reused operation with changed
+arguments, workspace or binding. Count pending reservations too. At the
+limit tell the person how many goals fit and ask for another message.
+Each goal has its own creator reference and result route. Each admitted
+run counts separately under the normal start limits.
 Recheck the selected share before reserving the goal. Withdrawing a share
 invalidates only its selection. Route the goal to the current coordinator.
 With no coordinator, NyxBot takes the root itself. A specialist can send a
@@ -2371,8 +2441,9 @@ worker may divide the goal into direct children for eligible agents in
 that workspace. Derive the parent and lease from the live execution. An
 approved child retains proof of card use across retries of the same
 reservation. A change of workspace, share generation or coordinator
-invalidates an old selection. Return the confirmed key, status and work
-Map link, or a pending receipt when creation is uncertain. Never recreate
+invalidates an old selection. Report each confirmed goal by title, key,
+status and its own Map link. Identify each unconfirmed goal by title and
+pending receipt. Never recreate
 or poll for pending work. When the service reports a wait, return `waiting_for_agent`
 so the requester can explain the wait. Check the target before the first
 send and record dispatch durably before making the call. A directory failure
@@ -2472,8 +2543,10 @@ attempt one literal delivery to that same verified route after commit.
 Do not resend on an uncertain external dispatch.
 An actionable wait can show its open
 questions, authorization or needed decision. Child and timer waits do not
-spend that allowance. Routine progress stays on the Map without adding
-idle chat notices. Signed outcomes and directed messages return to the
+spend that allowance. Routine progress stays on the Map. Consume a root's progress receipt
+without steering or writing a notice, even while the owner turn is live.
+The push still wakes the worker. Keep separate results on their own
+delivery boundaries when steering would mix sources. Signed outcomes and directed messages return to the
 creating chat. The agent never answers for the person.
 
 For another owner's agent, include the owner in the agent's name in
@@ -2492,8 +2565,8 @@ the opening event of a separate report and a notice without a model turn.
 Queue only references. Render the transcript text at authorized delivery.
 Identify the workspace agent or member and the work title. Include the
 workspace name for completed or failed work and coordinator questions.
-Render question and failure notices in the original private channel’s
-notice language. For a web chat, use the UI language last supplied on a
+Render work notices, including decisions, approvals, questions and
+terminal outcomes, in the original private channel’s notice language. For a web chat, use the UI language last supplied on a
 first-party owner turn in that conversation. Use English without a
 supported preference. Keep the same language for the speaker, choices
 label, reply instructions and any pause notice. Translate only NyxID’s

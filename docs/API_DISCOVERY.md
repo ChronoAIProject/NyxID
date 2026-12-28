@@ -500,7 +500,7 @@ parameter metadata, so adding or removing the opt-in invalidates an old exact
 approval; argument and execution-authority digest formats are unchanged.
 
 The [GitHub overlay](#hosted-catalog-overlay-specs) opts in the path for both
-contents operations, `ref` for `get_ref`, `delete_ref`, `get_commit`,
+contents operations, `ref` for `get_ref`, `update_ref`, `delete_ref`, `get_commit`,
 `get_combined_status` and `list_check_runs_for_ref`, and `basehead` for
 `compare_commits`. For example, `heads/feature/x`
 retains its slashes and `src/a b/file.ts` becomes `src/a%20b/file.ts`. The
@@ -693,7 +693,7 @@ Admin-created catalog services get the same treatment: any active HTTP service w
 
 A weekly `catalog-spec-drift` workflow (`scripts/check-catalog-spec-drift.py`) verifies every overlay operation still exists in the official upstream spec for providers that publish one (including GitHub, OpenAI, X, Discord, ElevenLabs, Telnyx and Twilio). A red run means a provider moved or removed an operation. Update the overlay by hand.
 
-The GitHub OAuth and PAT catalogs share 75 operations. Keep the owner's
+The GitHub OAuth and PAT catalogs share 80 operations. Keep the owner's
 selected connection, owner and repository throughout the task. The sequences
 below are suggestions. When the person has already checked or asks to proceed,
 use the supplied details. Required inputs, GitHub permissions and protection
@@ -741,21 +741,50 @@ rules, key limits and access-mode confirmations still apply.
 An administrator's account may merge past the repository's rules.
 
 Typed MCP dispatch rejects missing, blank or non-string file branches and
-merge SHAs, and requires a supported merge method. Raw HTTP proxy requests
-keep GitHub's own body contract. Use [Agent Key input limits](AGENT_OPERATION_SCOPES.md#github-agent-key)
-to restrict both routes. Saved operation selections gain no new endpoint IDs.
+merge SHAs, and requires a supported merge method. The HTTP proxy uses
+GitHub's native body contract except for assistant and operation-scoped ref
+updates, which also enforce the SHA-only body. Use
+[Agent Key input limits](AGENT_OPERATION_SCOPES.md#github-agent-key) to
+restrict both routes. Saved operation selections gain no new endpoint IDs.
 
 | Owner class | Operations | Minimum specialist guest level |
 | --- | --- | --- |
 | Read | Lookups, lists, searches and comparisons | `read` |
-| Change | Create a ref, issue, PR, issue comment, review reply or repository variable | `use` |
-| Change | Edit issues or PRs, submit reviews, request reviewers, add labels or assignees, update branches, dispatch or enable workflows, rerun runs or jobs, cancel a run or update a repository variable | `all` |
-| Destructive | Commit a file (including a new file), merge a PR, delete a ref, approve a fork run, approve or reject a deployment, disable a workflow, force cancellation or delete a run or variable | `all` |
+| Change | Create a blob, tree, Git commit, ref, issue, PR, issue comment, review reply or repository variable | `use` |
+| Change | Advance an unprotected non-default branch, edit issues or PRs, submit reviews, request reviewers, add labels or assignees, update branches, dispatch or enable workflows, rerun runs or jobs, cancel a run or update a repository variable | `all` |
+| Destructive | Commit a file (including a new file), advance the default branch or a protected or unverified ref, merge a PR, delete a ref, approve a fork run, approve or reject a deployment, disable a workflow, force cancellation or delete a run or variable | `all` |
 
 Auto asks for Destructive operations. Ask every time asks for Changes and
 Destructive operations. Full access skips ordinary confirmations. Independent
 service and organization rules still apply. A submitted review can change the
 account's effective vote, and a rerun changes the attempt of an existing run.
+
+**Commit several files together**
+
+1. Use `get_ref` with `ref: "heads/feature/x"`. Keep `object.sha` as the parent.
+   Call `get_git_commit` with that `commit_sha` to get `tree.sha`.
+2. Call `create_tree` once with that SHA as `base_tree` and a `tree` array.
+   Each entry includes a repository-relative path, mode, type and either
+   inline text or an object SHA. For example, a regular text file uses
+   `{"path":"src/a.rs","mode":"100644","type":"blob","content":"..."}`.
+   For binary content, call `create_blob` with base64 data and
+   `encoding: "base64"` and supply its `sha` in the entry. To remove a file,
+   use an explicit `"sha": null` with no content. A rename can add the
+   previous blob SHA at the new path and remove the old path in one tree.
+3. Call `create_commit` once with the new tree SHA, a message and the
+   parent commit SHA in `parents`. The objects are now on GitHub. The branch
+   has not moved yet.
+4. Call `update_ref` with the same ref and the new commit SHA. This tool
+   only sends `sha`. GitHub rejects non-fast-forward changes. Check the
+   current ref after a conflict or lost response before trying again.
+
+Hosted chat checks the default branch with `get_repo` and protection with
+`list_branches` on the same connection with separate read permission.
+The repository lookup and up to three pages of 100 branches share a
+five-second deadline. Each response is limited to 256 KiB. It asks as for
+a merge if the branch is the default, protected, or cannot be verified.
+GitHub still applies its rules at the time of the update. Branch metadata
+can change between the read and the write.
 
 **Run a workflow**
 
@@ -847,7 +876,8 @@ own access too.
 | Review pending deployments | `repo` | Deployments write and an eligible reviewer |
 | List or change repository variables | `repo` | Variables read or write respectively |
 | Read check annotations | `repo` for private repositories | Checks read |
-| Commit or merge files, open or review PRs | `repo` | Contents write for commits and merges, Pull requests write for PRs and reviews |
+| Read Git objects and branch protection flags | `repo` for private repositories | Contents read |
+| Create Git objects, update refs, commit or merge files, open or review PRs | `repo` | Contents write for commits and merges, Pull requests write for PRs and reviews |
 | Create or change `.github/workflows/` files, including merges and branch updates | Add `workflow` to `repo` | Add Workflows write to the operation’s permissions |
 
 Choose `workflow` when connecting or managing GitHub scopes. NyxBot offers
@@ -863,9 +893,12 @@ independently for `catalog:github-file-write-v1` (file commits) and
 assignee additions and failed-job reruns). `catalog:github-actions-write-v1`
 gates the job log reader, dispatch, full and single-job reruns, both kinds
 of cancellation, fork approval, deployment review and disabling workflows.
-Other operations publish immediately. When refreshing GitHub guidance, startup
-sync replaces the previous stock summary and description together only on
-an exact match. It preserves administrator edits, including a cleared description.
+`catalog:github-git-write-v1` gates `create_blob`, `create_tree`, `create_commit`
+and `update_ref`. For these writes a hosted GitHub mount also checks for
+a matching published catalog row. Other operations publish immediately.
+When refreshing GitHub guidance, startup sync replaces the previous stock
+summary and description together only on an exact match. It preserves
+administrator edits, including a cleared description.
 Each server classifies stored rows from its compiled overlay. Older readers
 lack the merge checks and treat those POST edits as creates. Every ten seconds
 the startup worker retries deferred publication until it succeeds. Additive

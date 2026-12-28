@@ -236,7 +236,7 @@ export type Action =
   | { kind: "create_department"; grant?: string; fields: DepartmentFields }
   | { kind: "edit_department"; grant?: string; department: string; revision: number; fields: Partial<DepartmentFields> }
   | { kind: "archive_department"; department: string; revision: number }
-  | { kind: "settings"; starts?: number; name: string; revision: number; access?: Access;
+  | { kind: "settings"; starts?: number; goal_credits?: string; period_credits?: string; name: string; revision: number; access?: Access;
       coordinator?: { action: "remove" } | { action: "appoint"; agent: string; reads_all: true; grant?: string } }
   | { kind: "create"; title: string; goal: string; assignee?: string }
   | { kind: "comment"; item: string; text: string }

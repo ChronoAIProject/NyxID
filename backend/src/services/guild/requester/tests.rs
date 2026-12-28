@@ -1318,14 +1318,19 @@ async fn owner_chat_requires_a_destination_and_never_replays_an_operation_across
                 );
                 let mut fresh = task(Uuid::new_v4());
                 fresh.workspace = Some(selected);
-                // Changing the operation key cannot create a second root
-                // in the same owner turn, even in a different workspace.
-                assert!(
-                    Box::pin(create::reserve(&c.state, &c.initial, fresh))
+                let next = Box::pin(create::reserve(&c.state, &c.initial, fresh))
+                    .await
+                    .unwrap();
+                assert_ne!(next, row.id);
+                let mut same = task(Uuid::new_v4());
+                same.workspace = Some(other.try_into().unwrap());
+                assert_eq!(
+                    Box::pin(create::reserve(&c.state, &c.initial, same))
                         .await
-                        .is_err()
+                        .unwrap(),
+                    next
                 );
-                assert_eq!(links(db).count_documents(doc! {}).await.unwrap(), 1);
+                assert_eq!(links(db).count_documents(doc! {}).await.unwrap(), 2);
                 c.server.abort();
                 db.drop().await.unwrap();
             }),
@@ -1424,4 +1429,66 @@ async fn stopped_chat_creator_only_gets_a_notice_even_when_switched_after_the_re
             c.close().await;
         }
     })).await
+}
+
+#[tokio::test]
+async fn work_notices_translate_fixed_text_and_keep_the_result_and_reason() {
+    use crate::models::nyxbot_channel::NoticeLanguage::*;
+    with_notice(async |a, row| {
+        for (language, workspace, decision, approval, rejected, agent) in [
+            (
+                Simplified,
+                "工作区",
+                "正在等待决定",
+                "需要获得批准才能继续处理",
+                "已被拒绝",
+                "工作区智能体",
+            ),
+            (
+                Traditional,
+                "工作區",
+                "正在等待決定",
+                "需要獲得核准才能繼續處理",
+                "已被拒絕",
+                "工作區代理程式",
+            ),
+        ] {
+            for (data, expected) in [
+                (
+                    json!({"status":"completed","assignee":party(),"result":"See #17"}),
+                    format!(
+                        "{workspace}“Test”中的“Collect prices”已完成。{agent}“agent”：“See #17”"
+                    ),
+                ),
+                (
+                    json!({"authorization_needed":"Open #17","assignee":party()}),
+                    format!("{agent}“agent”{approval}“Collect prices”。“Open #17”"),
+                ),
+                (
+                    json!({"decision_needed":true}),
+                    format!("“Collect prices”{decision}。"),
+                ),
+                (
+                    json!({"status":"canceled"}),
+                    "“Collect prices”已取消。".into(),
+                ),
+                (
+                    json!({"status":"rejected"}),
+                    format!("“Collect prices”{rejected}。"),
+                ),
+                (
+                    json!({"status":"working"}),
+                    "“Collect prices”有新消息。".into(),
+                ),
+            ] {
+                let update = update(data);
+                assert!(update.localized());
+                assert_eq!(
+                    update.display(a, &row, false, language).await.text,
+                    expected
+                );
+            }
+        }
+    })
+    .await
 }

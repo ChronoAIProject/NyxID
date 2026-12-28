@@ -172,6 +172,9 @@ pub(super) async fn outcome(a: &Access, w: &WorkItem) -> AppResult<Value> {
         json!({"key":w.key,"status":w.status,"assignee":w.assignee,"revision":w.revision});
     match w.status {
         Status::Completed => {
+            if w.result.is_none() {
+                data["result_missing"] = json!(true);
+            }
             data["result"] = json!(
                 w.result
                     .as_ref()

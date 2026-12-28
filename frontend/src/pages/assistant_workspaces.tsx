@@ -1,5 +1,7 @@
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
+import { WorkspaceSpendLimits } from "@/components/assistant/workspace-spend-limits";
+import { refusedMaximum, spendChanges, spendFields } from "@/lib/assistant/workspace-spend";
 import { startsRange, unlimitedStarts, useStartsMaximum } from "@/hooks/use-workspace-starts";
 import { WorkspaceCosts } from "@/components/assistant/workspace-costs";
 import { useOpenWorkspaceChat } from "@/components/assistant/workspace-chat-context";
@@ -209,7 +211,7 @@ export function WorkspacesPage() {
   if (!user || !enabled) return <p role="status" className={secondary}>{translateUi("Workspaces are not enabled for this account.")}</p>;
   const session = { user, revision: getAssistantIdentityRevision() };
   if ((workspace !== undefined && !schema.workspaceId.safeParse(workspace).success) ||
-      (ask !== undefined && (!item || !schema.id("ask").safeParse(ask).success)) ||
+      (ask !== undefined && (!workspace || !schema.id("ask").safeParse(ask).success)) ||
       (item !== undefined && (!workspace || !schema.itemId.safeParse(item).success))) {
     return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("This workspace or work item could not be found.")}</p></>;
   }
@@ -390,7 +392,7 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
   const { map, tree, activity } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
-  const work = useWorkspacePages({ ...board, view: "work" }, schema.workItem);
+  const work = useWorkspacePages({ ...board, view: "work", cacheScope: map === "team" ? "team" : undefined }, schema.workItem);
   if (!info.isSuccess || (!work.isSuccess && !((map || activity) && work.isFetchNextPageError))) return <>
     <Back>{translateUi("Workspaces")}</Back><Feedback query={info} /><Feedback query={work} />
   </>;
@@ -417,6 +419,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   workspace: WorkspaceInfo; role?: string; places: Membership[]; activity: boolean; organization?: string;
 }) {
   const { name, owner } = workspace;
+  const { ask } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const manage = role === "admin" || role === "owner";
   const participant = (manage || role === "member") && workspace.state === "active";
   const writable = participant && !workspace.stopped;
@@ -508,6 +511,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           </>}
         </div>
       </header>
+      {ask && <WorkspaceQuestion key={ask} board={board} ask={ask} picker={picker} writable={writable} />}
       {activity ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
         <Activity settings={manage && writable && <WorkspaceForm session={board} workspace={workspace} picker={picker} />}
           board={board} workspace={workspace} organization={organization} work={work} agents={agents}
@@ -746,6 +750,14 @@ function ExpectedValues({ item }: { item: Item }) {
   </>;
 }
 
+function WorkspaceQuestion({ board, ask, picker, writable }: { board: Board; ask: string; picker: Picker; writable: boolean }) {
+  const selected = useWorkspacePages({ ...board, view: "questions", filters: { ask } }, schema.question);
+  const question = selected.rows.find(q => q.id === ask && q.body.kind === "question");
+  if (!question) return <Feedback query={selected} />;
+  return <Ask linked board={board} question={question} picker={picker}
+    answerable={writable && !!picker.member && question.state === "open" && question.to.type === "member" && question.to.id === picker.member} />;
+}
+
 function Detail({ board, id, picker, writable }: { board: Board; id: string; picker: Picker; writable: boolean }) {
   const { who, member } = picker;
   const request = { ...board, item: id };
@@ -917,7 +929,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked }: 
     {q.answer && <p className={prose}>{[q.answer.verdict && label(q.answer.verdict), q.answer.text,
       q.answer.feedback, q.answer.choice && label(q.answer.choice), q.answer.note, q.answer.assignee && who(q.answer.assignee)].filter(Boolean).join(" · ")}</p>}
     {answerable && q.body.kind === "routing" && <Change board={board} kind="route" target={q.id} picker={picker} />}
-    {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options} />}
+    {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options} initialOpen={linked} />}
     {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} initialOpen={linked} question={q.body.text} />}
     {answerable && !unknownReview && q.body.kind === "review" && <div className="flex flex-wrap gap-2">
       <Change board={board} kind="accept" target={q.id} />
@@ -1129,16 +1141,22 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
   const [rejected, setRejected] = useState<string[]>([]);
   const [notice, setNotice] = useState("");
   const rangeId = useId();
-  const { maximum, unlimited } = useStartsMaximum(session, workspace, open);
+  const { maximum, unlimited, spending } = useStartsMaximum(session, workspace, open);
+  const credits = workspace?.spend_unit === "credit" && !!workspace.limits;
+  const initial = spendFields(credits ? workspace.limits : undefined);
+  const [refused, setRefused] = useState<bigint>();
   const submit = useWorkspaceChange({ ...session, workspace: workspace?.id });
   const title = workspace ? translateUi("Workspace settings") : translateUi("Create workspace");
   const initialAccess: Access | "unknown" = workspace ? workspace.organization_access ?? "invite_only" : "members";
   const defaults = {
     name: workspace?.name ?? "", prefix: "", organization: workspace?.owner.type === "organization" ? workspace.owner.id : "",
+    spending: initial,
     starts: String(workspace ? workspace.limits?.max_runs_per_period ?? "" : 200),
     access: initialAccess, revision: workspace?.revision ?? 0, coordinator: workspace?.coordinator ?? "",
   };
   const form = useAppForm({ defaultValues: defaults });
+  const amounts = form.watch("spending");
+  const spend = spendChanges(initial, amounts, refused ?? spending);
   const name = form.watch("name");
   const prefix = form.watch("prefix");
   const suggestion = suggestedPrefix(name, rejected);
@@ -1154,14 +1172,18 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
       : translateUi("That prefix isn’t valid. Try {{prefix}} or enter another one.", { prefix: next }));
   }
   const organization = form.watch("organization");
-  const endless = form.watch("starts") === String(unlimitedStarts);
+  const startCount = form.watch("starts");
+  const endless = startCount === String(unlimitedStarts);
+  // Preserve existing counts outside the editor's range on spend-only changes.
+  const keepStarts = credits && startCount === defaults.starts;
   const selected = form.watch("coordinator");
   const changing = !!workspace && (workspace.coordinator ?? "") !== selected;
   const candidates = picker?.agents.rows.filter(a => a.state === "active" && a.enabled) ?? [];
   const appoint = changing && selected ? appointment(candidates.find(a => a.id === selected)) : undefined;
   const changed = workspace && workspace.revision !== form.watch("revision");
   const confirm = form.handleSubmit((values) => {
-    if (changed || appoint?.blocked) return;
+    if (changed || appoint?.blocked || spend.invalid) return;
+    const limits = credits ? { goal_credits: spend.goal_credits, period_credits: spend.period_credits } : {};
     const access = values.organization && values.access !== "unknown" && (!workspace || values.access !== initialAccess)
       ? values.access : undefined;
     const name = values.name.trim();
@@ -1172,13 +1194,16 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
     }
     const starts = values.starts && values.starts !== defaults.starts ? Number(values.starts) : undefined;
     const action: Action = workspace
-      ? { kind: "settings", name, access, starts, revision: values.revision,
+      ? { kind: "settings", name, access, starts, ...limits, revision: values.revision,
         coordinator: !changing ? undefined : selected
           ? { action: "appoint", agent: selected, reads_all: true, grant: appoint?.grant }
           : { action: "remove" } }
       : { kind: "new_workspace", name, starts, key_prefix: key, organization: values.organization || undefined, access };
     setNotice("");
     submit.mutate(action, { onError: (error) => {
+      if (error instanceof ApiError && error.errorResponse.error === "limit_spend_ceiling") {
+        setRefused(refusedMaximum(error.errorResponse));
+      }
       if (!workspace && error instanceof ApiError && error.errorResponse.error === "already_exists") {
         replacePrefix(key, true);
       }
@@ -1191,6 +1216,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
   return <>
     <Button variant={first ? "outline" : workspace ? "default" : "primary"} onClick={() => {
       setManualPrefix(false);
+      setRefused(undefined);
       setMore(false);
       setNotice("");
       setRejected([]);
@@ -1242,13 +1268,19 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
                 <span>{workspace?.limits?.period_seconds && workspace.limits.period_seconds !== 86400
                   ? translateUi("Starts in {{seconds}} seconds", { seconds: workspace.limits.period_seconds })
                   : translateUi("Starts in 24 hours")}</span>
-                {!endless && <Input type="number" aria-describedby={rangeId} min={1} max={maximum} onInvalid={() => setMore(true)} step={1} required {...form.register("starts")} />}
+                {!endless && <Input type="number" aria-describedby={rangeId} min={keepStarts ? 0 : 1} max={keepStarts ? Math.max(maximum, Number(startCount)) : maximum} onInvalid={() => setMore(true)} step={1} required {...form.register("starts")} />}
               </Label>
               {!endless && <p id={rangeId} className={secondary}>{startsRange(maximum)}</p>}
               {(unlimited || endless) && <Label className="flex min-h-7 items-center gap-2"><input type="checkbox" className="accent-violet-deep" checked={endless}
                 onChange={e => form.setValue("starts", String(e.target.checked ? unlimitedStarts : 200))} />{translateUi("No limit")}</Label>}
               <p className={secondary}>{translateUi("Each run and each question to an agent counts as one start. Raising this limit can increase costs.")}</p>
             </div>}
+            {credits && <WorkspaceSpendLimits values={amounts} checks={spend} maximum={refused ?? spending}
+              seconds={workspace?.limits?.period_seconds} disabled={submit.isPending}
+              change={value => {
+                form.setValue("spending", value);
+                if (submit.isError) submit.reset();
+              }} />}
           </div>
           {workspace && picker && <div className="space-y-2">
             <Label className="block space-y-2"><span>{translateUi("Coordinator")}</span>
@@ -1268,7 +1300,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
             : submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error, workspace ? undefined : "new_workspace")}</p>}
           <DialogFooter>
             <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
-            <Button variant="primary" type="submit" disabled={!name.trim() || submit.isPending || changed || appoint?.blocked}>{workspace ? translateUi("Save") : title}</Button>
+            <Button variant="primary" type="submit" disabled={!name.trim() || submit.isPending || changed || appoint?.blocked || spend.invalid}>{workspace ? translateUi("Save") : title}</Button>
           </DialogFooter>
         </form>}
         {children}

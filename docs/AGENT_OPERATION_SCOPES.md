@@ -344,6 +344,16 @@ example, the multi-segment `ref` on `get_commit` also matches a concrete
 `/commits/{sha}/status` or `/commits/{sha}/check-runs` path on the proxy.
 For access to a single commit, add an exact `ref` limit for that SHA.
 
+**Publish one commit for multiple files.** Select `get_ref`, `get_git_commit`,
+`create_tree`, `create_commit` and `update_ref`. Include `create_blob` for
+binary data. Apply the same owner and repository limits to every selection.
+The typed ref update and the scoped HTTP route accept only a JSON object
+containing `sha` and no query parameters. The shared path limit evaluator
+does not accept a slash in an exact value, so it cannot pin
+`ref` to `heads/feature/x`. An exact SHA body limit can pin the target commit.
+Chat can check branch protection only with permission for `get_repo` and
+`list_branches`. Without those reads the update asks like a merge.
+
 **Start only one workflow.** For a separate key select only the endpoint ID
 for `POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches`.
 This example permits only `ci.yml` in `octo/example` with `ref` equal to
