@@ -1,7 +1,8 @@
 import { expect, test } from "@playwright/test";
 
-for (const nested of [false, true]) {
-  test(`four products fit across the team map (${nested ? "28 agents with branches" : "27 direct agents"})`, async ({ page }) => {
+for (const levels of [1, 2, 3]) {
+  const nested = levels > 1;
+  test(`four products fit across the team map (${levels} levels)`, async ({ page }) => {
     const workspace = "wsp_00000000000000000000000000";
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.route(/^https?:\/\/(?!localhost:)/, route => route.abort());
@@ -11,7 +12,7 @@ for (const nested of [false, true]) {
     });
     await page.goto(`/assistant/workspaces?mock=1&workspace=${workspace}&map=team`, { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => window.__nyxApp?.authStore.getState().user && !!globalThis.__nyxidAssistantHttpMock);
-    await page.evaluate(({ workspace, nested }) => {
+    await page.evaluate(({ workspace, nested, levels }) => {
       const { authStore } = window.__nyxApp!;
       const user = authStore.getState().user!;
       const original = globalThis.__nyxidAssistantHttpMock!;
@@ -22,15 +23,16 @@ for (const nested of [false, true]) {
       const as_of = "0000000000000000001";
       const products = ["North", "East", "South", "West"];
       const departments = products.flatMap((name, i) =>
-        (nested ? ["", " Engineering", " Review", " Delivery"] : [""]).map((suffix, j) => ({
+        (nested ? ["", " Engineering", levels === 3 ? " Engineering QA" : " Review", " Delivery"] : [""]).map((suffix, j) => ({
           name: name + suffix, id: id("dep", i * 4 + j), leader: id("agt", i * 7 + j * 2), person: false,
         })));
       const agents = Array.from({ length: nested ? 29 : 28 }, (_, i) => {
         const main = Math.floor(i / 7) * 4;
         const child = Math.floor(i % 7 / 2);
         const chief = i === (nested ? 28 : 27);
+        const parent = levels === 3 && child === 2 ? main + 1 : main;
         const department_ids = chief ? [] : nested && child
-          ? [id("dep", main + child), ...(i % 7 % 2 ? [] : [id("dep", main)])] : [id("dep", main)];
+          ? [id("dep", main + child), ...(i % 7 % 2 ? [] : [id("dep", parent)])] : [id("dep", main)];
         return {
           id: id("agt", i), name: "Agent " + i, description: chief ? "" : i ? "Builder." : "Coordinates work across the entire product engineering department.",
           department_ids, department_count: department_ids.length, active_runs: 0, enabled: true, connected: true,
@@ -59,21 +61,54 @@ for (const nested of [false, true]) {
       authStore.setState({ user: { ...user, capabilities: {
         ...user.capabilities, enabled_features: [...(user.capabilities?.enabled_features ?? []), "assistant:workspaces"],
       } } });
-    }, { workspace, nested });
+    }, { workspace, nested, levels });
     const map = page.getByRole("region", { name: "Map", exact: true });
     await expect(map.getByRole("article")).toHaveCount(nested ? 29 : 28);
     await expect(map).toBeVisible();
     await expect(page.getByText(/map is incomplete|Load more/)).toHaveCount(0);
     expect(parseInt(await page.locator("output").innerText())).toBeGreaterThanOrEqual(80);
     expect(await map.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
-    const boxes = await map.locator("section[aria-label]").evaluateAll(elements =>
-      elements.filter(el => !el.parentElement?.closest("section[aria-label]")).map(el => el.getBoundingClientRect()));
+    const boxes = await map.locator("section[aria-label]:not([aria-describedby])").evaluateAll(elements =>
+      elements.map(el => el.getBoundingClientRect()));
     expect(boxes).toHaveLength(4);
     for (const [i, box] of boxes.entries()) {
       expect(box.y).toEqual(boxes[0]!.y);
       expect(box.bottom).toBeLessThanOrEqual(900);
       if (i) expect(box.x).toBeGreaterThan(boxes[i - 1]!.right);
     }
+    // Follow each rail from its parent's bottom, through the preceding
+    // sibling's full subtree, to the heading of the box it connects.
+    const links = await map.locator("section[aria-describedby]").evaluateAll(sections => sections.map(box => {
+      const item = box.parentElement!;
+      const parent = item.parentElement!.previousElementSibling!;
+      const rail = box.previousElementSibling!;
+      const arm = rail.firstElementChild ?? rail;
+      const edge = arm.getBoundingClientRect();
+      const turn = arm === rail ? edge.bottom : edge.top;
+      const heading = box.querySelector("button")!.getBoundingClientRect();
+      return {
+        name: box.getAttribute("aria-label"), parent: parent.getAttribute("aria-label"),
+        description: document.getElementById(box.getAttribute("aria-describedby")!)?.textContent,
+        top: rail.getBoundingClientRect().top, start: (item.previousElementSibling ?? parent).getBoundingClientRect().bottom,
+        right: edge.right, turn, heading, parentBox: parent.getBoundingClientRect(),
+        line: parseFloat(getComputedStyle(rail).borderLeftWidth),
+        arm: parseFloat(arm === rail ? getComputedStyle(arm).borderBottomWidth : getComputedStyle(arm).borderTopWidth),
+      };
+    }));
+    expect(links).toHaveLength(nested ? 12 : 0);
+    for (const link of links) {
+      expect(link.description).toBe("Part of " + link.parent);
+      expect(link.line).toBeGreaterThan(0);
+      expect(link.arm).toBeGreaterThan(0);
+      expect(link.top).toBeCloseTo(link.start, 0);
+      expect(Math.abs(link.right - link.heading.left)).toBeLessThan(2);
+      expect(link.turn).toBeGreaterThan(link.heading.top);
+      expect(link.turn).toBeLessThan(link.heading.bottom);
+      expect(link.heading.top).toBeGreaterThan(link.parentBox.bottom);
+      expect(link.heading.left).toBeGreaterThan(link.parentBox.left);
+      expect(link.heading.right).toBeLessThanOrEqual(link.parentBox.right);
+    }
+    if (levels === 3) expect(links[1]).toMatchObject({ name: "North Engineering QA", parent: "North Engineering" });
     const role = map.getByText(/^Coordinates work/);
     expect(await role.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
     await role.hover();

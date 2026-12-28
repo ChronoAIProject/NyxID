@@ -3243,6 +3243,46 @@ it("nests three levels across pages, folds the branch and labels names and roles
   expect(screen.queryByTitle(engineering.name)).toBeNull();
 });
 
+it.each([2, 3])("connects separate department boxes in parent-first keyboard order at %i levels", async levels => {
+  location.map = "team";
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  try {
+    const first = { ...chief, department_ids: [product.id], department_count: 1 };
+    const groups = [product, engineering, testing].slice(0, levels);
+    mapResponses(view => view === "team" ? { ...mapTeam, coordinator: null,
+      departments: [...groups].reverse(), agents: [first, builder, tester].slice(0, levels) } : undefined);
+    show();
+    const map = await screen.findByRole("region", { name: "Map" });
+    const boxes = within(map).getAllByRole("region");
+    expect(boxes.map(box => box.getAttribute("aria-label"))).toEqual(groups.map(d => d.name));
+    const buttons = boxes.map(box => within(box).getByRole("button", { expanded: true }));
+    for (const [i, box] of boxes.entries()) {
+      expect(within(box).getAllByRole("article")).toHaveLength(1);
+      expect(within(box).getByRole("article")).toHaveTextContent(["Atlas", "Felix", "Iris"][i]!);
+      if (i) {
+        const description = "Part of " + groups[i - 1]!.name;
+        expect(box).toHaveAccessibleDescription(description);
+        expect(buttons[i]).toHaveAccessibleDescription(description);
+        expect(box.previousElementSibling).toHaveAttribute("aria-hidden", "true");
+      }
+    }
+    const user = userEvent.setup();
+    buttons[0]!.focus();
+    for (const button of buttons.slice(1)) {
+      await user.tab();
+      expect(button).toHaveFocus();
+    }
+    buttons[0]!.focus();
+    await user.keyboard("{Enter}");
+    expect(within(map).getAllByRole("region")).toHaveLength(1);
+    expect(buttons[0]).toHaveFocus();
+    await user.keyboard(" ");
+    expect(within(map).getAllByRole("region")).toHaveLength(levels);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("chooses the first parent and keeps only the extra membership on the lead", async () => {
   location.map = "team";
   location.tree = true;
