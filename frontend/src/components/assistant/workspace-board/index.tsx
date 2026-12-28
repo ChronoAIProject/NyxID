@@ -5,6 +5,7 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useWorkspacePages, useWorkspaceSnapshot, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
+import { ApiError } from "@/lib/api-error";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { formatRelativeTime } from "@/lib/utils";
 import { page, workItem, type Actor, type Agent, type Department, type Item } from "@/schemas/assistant_workspaces";
@@ -58,8 +59,9 @@ function Filter({ title, all, choices, value, change }: {
 }) {
   if (choices.length < 2 && !value) return null;
   return <NativeSelect aria-label={title} value={value} onChange={e => change(e.target.value)}
-    className="assistant-ui max-w-52 truncate rounded-full border-none bg-quiet type-secondary-emphasis">
+    className={`assistant-ui max-w-52 truncate rounded-full border-none bg-quiet type-secondary-emphasis focus-visible:outline-solid ${focus}`}>
     <option value="">{all}</option>
+    {value && !choices.some(([id]) => id === value) && <option value={value} disabled>{t("Unavailable")}</option>}
     {choices.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
   </NativeSelect>;
 }
@@ -74,30 +76,36 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
     useWork(board, openStatuses[0]), useWork(board, openStatuses[1]), useWork(board, openStatuses[2]),
     useWork(board, openStatuses[3]), useWork(board, openStatuses[4]),
   ];
-  const [completed, failed] = [useWork(board, "completed"), useWork(board, "failed")];
+  const finished = [useWork(board, "completed"), useWork(board, "failed"), useWork(board, "canceled"), useWork(board, "rejected")];
   const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, page(wait));
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, true, { staleTime: 0 });
   const open = [backlog, queued, working, paused, review];
   const limits = new Map<unknown, number>([...open.map(q => [q, openPages] as const), [waits, askPages], [groups, teamPages]]);
-  const queries = [...open, completed, failed, waits, groups];
+  const queries = [...open, ...finished, waits, groups];
   const errors = queries.filter(q => q.isError);
+  const denied = errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
   const continued = [...open, waits, groups].filter(q => q.hasNextPage && !q.isError &&
     (q.data?.pages.length ?? 0) < limits.get(q)!);
-  // Each cursor needs the page before it. Never read more than three lists at once.
+  // Each cursor needs the page before it. Limit concurrent continuations to three.
   useEffect(() => {
+    if (denied) return;
     const slots = Math.max(0, 3 - queries.filter(q => q.isFetching).length);
     for (const query of continued.filter(q => !q.isFetching).slice(0, slots)) {
       void query.fetchNextPage({ cancelRefetch: false });
     }
   });
 
-  const items = latest([...work.rows, ...open.flatMap(q => q.rows), ...completed.rows, ...failed.rows]);
+  if (denied) return <p role="alert">{problem(denied.error)}</p>;
+  const items = latest([...work.rows, ...open.flatMap(q => q.rows), ...finished.flatMap(q => q.rows)]);
   const asks = asksByItem(waits.data?.pages.flatMap(p => p.items) ?? []);
   const teams = groups.data?.pages ?? [];
   const held = claims(teams);
-  const kinds = new Map(teams.flatMap(p => p.agents).map(a => [a.id, a.chat?.kind]));
-  const names = new Map(departments.rows.map(d => [d.id, d.name]));
-  const holder = (item: Item) => held.get(item.id) ?? (item.assignee?.type === "agent" ? item.assignee.id : undefined);
+  const roster = new Map(teams.flatMap(p => p.agents).map(a => [a.id, a]));
+  const names = new Map([...teams.flatMap(p => p.departments), ...departments.rows].map(d => [d.id, d.name]));
+  const agentNames = new Map([...roster].map(([id, a]) => [id, a.name]));
+  for (const a of agents.rows) agentNames.set(a.id, who({ type: "agent", id: a.id }));
+  const holder = (item: Item) => item.service_wait?.agent ?? held.get(item.id) ??
+    (item.assignee?.type === "agent" ? item.assignee.id : undefined);
   const group = (item: Item) => item.department_id ?? (item.assignee?.type === "department" ? item.assignee.id : undefined);
   const goal = (item: Item) => item.root_id ?? item.id;
   const mine = (item: Item) => approves(item) || item.local_wait?.reason === "review" ||
@@ -116,23 +124,27 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
   const byName = (a: [string, string], b: [string, string]) => a[1].localeCompare(b[1]);
   const groupChoices = [...new Set(every.map(group))].filter(id => id !== undefined)
     .map((id): [string, string] => [id, names.get(id) ?? t("Department")]).sort(byName);
-  const agentChoices = agents.rows.map((a): [string, string] => [a.id, who({ type: "agent", id: a.id })]).sort(byName);
-  const goalChoices = every.filter(item => !item.parent_id).sort((a, b) => a.id < b.id ? 1 : -1)
-    .map((item): [string, string] => [item.id, item.key + " · " + item.title]);
+  const agentChoices = [...agentNames].sort(byName);
+  const goals = new Map<string, string>();
+  for (const item of every) {
+    if (!item.parent_id) goals.set(item.id, item.key + " · " + item.title);
+    else if (item.root_id && !goals.has(item.root_id)) goals.set(item.root_id, t("Goal of {{key}}", { key: item.key }));
+  }
+  const goalChoices = [...goals].sort(([a], [b]) => a < b ? 1 : -1);
 
-  // Finished work is long. Every other column says when it could not read all of it.
-  const more = { todo: [backlog, queued], working: [working], waiting: [paused], you: [waits], review: [review], done: [completed, failed] };
+  // A question or approval can refer to work beyond any open list’s last loaded page.
+  const more = { todo: [backlog, queued], working: [working], waiting: [paused], you: [waits, ...open], review: [review], done: finished };
   const unread = (column: Column) => more[column].some(q => q.hasNextPage || q.isError || q.interrupted);
 
   function person(item: Item) {
     const agent = holder(item);
-    const name = agent ? who({ type: "agent", id: agent }) : item.assignee?.type === "department" ? undefined : who(item.assignee);
+    const name = agent ? agentNames.get(agent) ?? who({ type: "agent", id: agent }) : item.assignee?.type === "department" ? undefined : who(item.assignee);
     const department = names.get(group(item) ?? "");
     return <div className="flex min-w-0 items-center gap-2">
-      {agent && <Avatar small agent={{ id: agent, name: name!, kind: kinds.get(agent) }} />}
+      {agent && <Avatar small agent={{ id: agent, name: name!, kind: roster.get(agent)?.chat?.kind }} />}
       <div className="min-w-0">
-        {name && <bdi className="block truncate type-secondary-emphasis" title={name}>{name}</bdi>}
-        {department && <bdi className={`block truncate ${secondary}`} title={department}>{department}</bdi>}
+        {name && <bdi className="block type-secondary-emphasis">{name}</bdi>}
+        {department && <bdi className={`block ${secondary}`}>{department}</bdi>}
       </div>
     </div>;
   }
@@ -142,12 +154,14 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
     const questions = asks.get(item.id) ?? [];
     const answers = waiting(questions, me, actor => who(actor));
     const topics = [...new Set(questions.map(ask => label(ask.kind)))];
-    const lines = column === "done" ? [] : [...new Set([reason(item), answers, ...(answers ? topics : [])].filter(Boolean))];
+    const unfamiliar = !openStatuses.some(status => status === item.status);
+    const lines = column === "done" ? [] : [...new Set([unfamiliar && label("unknown"), reason(item), answers, ...(answers ? topics : [])].filter(Boolean))];
     const ended = column === "done" && item.status !== "completed";
     const time = item.closed_at ?? item.updated_at;
     return <li key={item.id} className={`${card} min-w-0 space-y-2 p-3`}>
       <div className="min-w-0">
-        <span className={`block truncate ${secondary}`}>{item.key}{parent && " · " + t("Part of {{key}}", { key: parent.key })}</span>
+        <span className={`block ${secondary}`}>{item.key}{item.parent_id && " · " +
+          (parent ? t("Part of {{key}}", { key: parent.key }) : t("Part of a goal"))}</span>
         <Link to={route} search={{ workspace: board.workspace, item: item.id, board: 1 }}
           className={`${focus} line-clamp-3 type-secondary-emphasis [overflow-wrap:anywhere] hover:text-violet-deep after:absolute after:inset-0 after:rounded-[14px]`}>
           {item.title}
@@ -175,7 +189,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
     let body: ReactNode = null;
     if (rows.length) body = <ul className="space-y-2">{visibleRows.map(item => entry(item, column))}</ul>;
     else if (loading) body = <p role="status" className={`px-1 ${secondary}`}>{t("Loading…")}</p>;
-    else if (!next.length) body = <p className={`px-1 ${secondary}`}>{t("Nothing here")}</p>;
+    else if (!unread(column)) body = <p className={`px-1 ${secondary}`}>{t("Nothing here")}</p>;
     return <section key={column} aria-labelledby={headings + column}
       className="flex min-w-0 flex-col gap-2 rounded-[18px] bg-quiet p-2 md:w-64 md:shrink-0">
       <h2 id={headings + column} className="flex items-center gap-2 px-1 pt-1 type-section-heading">
@@ -215,7 +229,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
     {!desktop && <nav aria-label={t("Columns")} className="flex gap-1 overflow-x-auto pb-1">
       {columns.map(column => <button key={column} type="button" aria-pressed={column === current} onClick={() => choose(column)}
         className={`${focus} shrink-0 rounded-full px-3 py-1.5 type-secondary-emphasis ${column === current ? "bg-lilac-soft text-violet-deep" : "bg-quiet text-muted-foreground"}`}>
-        {heading(column).title} {lanes.get(column)!.length}
+        {heading(column).title} {lanes.get(column)!.length}{unread(column) && "+"}
       </button>)}
     </nav>}
     {desktop ? <div tabIndex={0} role="group" aria-label={t("Board")} className={`${focus} flex items-start gap-3 overflow-x-auto pb-3`}>

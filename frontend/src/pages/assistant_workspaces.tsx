@@ -429,7 +429,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   const writable = participant && !workspace.stopped;
   const setupEnabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP) && writable;
   const computers = setupEnabled ? workspace.computer_runtimes : undefined;
-  const live = useWorkspaceStream(board, initial);
+  const live = useWorkspaceStream(board, initial, tasks && !item);
   const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
   // Keep the full directory for names and sharing. Only assignment options
   // use the service's decision for this person and the exact work item.
@@ -441,7 +441,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   const connect = useWorkspaceChange(board);
   const [q, search] = useState("");
   const matches = useWorkspacePages({ ...board, view: "work", filters: { q } }, schema.workItem,
-    { enabled: !!q && !item && !activity });
+    { enabled: !!q && !item && !activity && !tasks });
   const visible = q ? matches : work;
   const noAgents = agents.isSuccess && !agents.hasNextPage && !agents.rows.length;
   const empty = noAgents && !work.rows.length && !work.hasNextPage;

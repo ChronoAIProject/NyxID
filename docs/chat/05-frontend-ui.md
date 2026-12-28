@@ -998,7 +998,8 @@ The organization pays for its own agents, and an
 agent's personal owner pays for theirs. The page never displays platform
 administrator controls. Text is plain, including results and comments. Each
 account and login has its own queries. A single stream invalidates views
-without polling. Work events coalesce for 200 ms. A directory refresh triggered
+without polling. Work events coalesce for 200 ms. The [Board](#board) also
+limits repeated refreshes while work keeps changing. A directory refresh triggered
 by those events waits until the last directory snapshot is ten seconds old.
 A gap requests both immediately. Each connection has 15 seconds to receive
 its first live notice. A silent stream closes and shows Reconnecting while
@@ -1204,11 +1205,19 @@ given to a department. It shows the department, the item that it is a part
 of, what it waits for and when it last changed. A card opens the usual
 details, and the way back leads to the Board.
 
-The Board reads each open status on its own (`view=work&status=…`), so that
+The Board reads each status on its own (`view=work&status=…`), so that
 finished work never hides older work that is still open. It reads up to four
-pages of each status and up to five pages of open questions. A **+** beside
-the number of a column says that not all of it was read. The reads refresh
-through the board stream, so work moves by itself.
+pages per open status, one per finished status and five of open questions
+automatically. A **+** beside a count indicates a partial column. **Load
+more** continues the relevant lists. When two lists contain the same item,
+the higher revision wins. A part whose parent is outside the loaded pages
+still shows as a part. Its goal filter names a visible part until the goal
+itself loads. A job running in NyxID counts as in progress even while the
+workspace waits for its result. Only its owner sees the service details.
+
+The stream refreshes the Board after the first 200 ms. During continuous
+changes, start at most one refresh every three seconds and include the
+last change. A stream gap bypasses this delay.
 
 Filters by department, agent and goal apply to every column. **Goals only**
 hides the parts of a goal. On a narrow screen one column shows at a time and

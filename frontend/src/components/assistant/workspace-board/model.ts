@@ -21,6 +21,7 @@ export function latest(rows: Item[]) {
 export function columnOf(item: Item, needsMe: boolean): Column {
   if (closed.has(item.status)) return "done";
   if (needsMe) return "you";
+  if (item.local_working) return "working";
   switch (item.status) {
     case "working": return "working";
     case "in_review": return "review";
