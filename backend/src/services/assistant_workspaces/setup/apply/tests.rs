@@ -641,6 +641,7 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
         assert!(agent.get("model").is_none());
     }
     assert_eq!(data.agents[2]["key_ids"], json!([key]));
+    assert_eq!(data.agents[2]["name"], "ci-bot");
     assert_eq!(data.departments.len(), 1);
     assert_eq!(data.goals.len(), 1);
     assert_eq!(data.goals[0]["assignee"]["id"], data.place["coordinator"]);

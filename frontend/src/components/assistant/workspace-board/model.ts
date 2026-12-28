@@ -1,0 +1,56 @@
+import type { Item } from "@/schemas/assistant_workspaces";
+import type { Team, Wait } from "@/schemas/workspace-map";
+
+export const columns = ["todo", "working", "waiting", "you", "review", "done"] as const;
+export type Column = (typeof columns)[number];
+
+/** Read one by one, so that finished work never hides older work that is still open. */
+export const openStatuses = ["backlog", "queued", "working", "waiting", "in_review"] as const;
+const closed = new Set(["completed", "failed", "canceled", "rejected"]);
+
+/** The same work can be in two lists while they refresh. The later revision is the current one. */
+export function latest(rows: Item[]) {
+  const items = new Map<string, Item>();
+  for (const row of rows) {
+    const known = items.get(row.id);
+    if (!known || (row.revision ?? 0) > (known.revision ?? 0)) items.set(row.id, row);
+  }
+  return items;
+}
+
+export function columnOf(item: Item, needsMe: boolean): Column {
+  if (closed.has(item.status)) return "done";
+  if (needsMe) return "you";
+  if (item.local_working) return "working";
+  switch (item.status) {
+    case "working": return "working";
+    case "in_review": return "review";
+    case "backlog":
+    case "queued": return "todo";
+    default: return "waiting";
+  }
+}
+
+export function asksByItem(waits: Wait[]) {
+  const asks = new Map<string, Wait[]>();
+  for (const wait of waits) asks.set(wait.item, [...asks.get(wait.item) ?? [], wait]);
+  return asks;
+}
+
+/** Who has claimed what. Work for a department names only the department as its assignee. */
+export function claims(pages: Team[]) {
+  const held = new Map<string, string>();
+  for (const agent of pages.flatMap(page => page.agents)) {
+    for (const work of agent.work ?? []) held.set(work.id, agent.id);
+  }
+  return held;
+}
+
+const instant = (item: Item) => Date.parse(item.closed_at ?? item.updated_at ?? "") || 0;
+
+/** The oldest goal waits longest, so it is first. Everywhere else the last change is first. */
+export function sorted(column: Column, items: Item[]) {
+  return [...items].sort((a, b) => column === "todo"
+    ? (a.id < b.id ? -1 : 1)
+    : instant(b) - instant(a) || (a.id < b.id ? 1 : -1));
+}

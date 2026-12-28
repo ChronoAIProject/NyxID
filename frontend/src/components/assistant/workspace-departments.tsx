@@ -3,7 +3,7 @@ import { appointment } from "@/lib/assistant/workspace-labels";
 import { CreationNotice } from "./workspace-leadership";
 import { WorkspaceAgentChat } from "./workspace-chat";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { ChevronDown, Folder } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -49,7 +49,7 @@ function problem(error: unknown) {
     if (error.errorResponse.error === "person_required") return t("Sign in again to continue.");
     if (error.errorResponse.error === "idempotency_in_flight") return t("This request is still in progress.");
     if (error.errorResponse.error === "limit_reached") return t("This workspace has reached a limit.");
-    if (error.status === 400) return t("Check the department name, lead and agents.");
+    if (error.status === 400) return t("Check the department name, instructions, lead and agents.");
     if (error.status === 403) return t("You don’t have access to this workspace or action.");
     if (error.status === 404 || error.status === 409 || error.status === 412) return t("This department changed. Reopen it to review the latest version.");
     if (error.status === 429) return t("Too many requests. Wait a moment and try again.");
@@ -100,6 +100,10 @@ export function Departments(props: Props) {
       </summary>
       <div className="space-y-2 pb-3">
         {d.description && <p className="whitespace-pre-wrap type-secondary">{d.description}</p>}
+        {d.instructions && <div className="space-y-1">
+          <p className="type-secondary-emphasis">{t("Instructions")}</p>
+          <p className="whitespace-pre-wrap type-secondary [overflow-wrap:anywhere]">{d.instructions}</p>
+        </div>}
         {d.state === "archived" && <p className={secondary}>{lead}</p>}
         <p className={secondary}>{routingLabel(d.routing)}</p>
         <div className={secondary}>
@@ -140,13 +144,15 @@ export function DepartmentDialog({ board, original, archive, departments, agents
     (submit.error instanceof ApiError && submit.error.status === 412);
   const title = archive ? t("Archive department") : original ? t("Edit department") : t("Create department");
   const legacy = original && (original.leader?.type === "member" || original.members.some((p) => p.type === "member"));
+  const instructionsHint = useId();
   const initial = original ? departmentAgents(original) : [];
   const form = useAppForm({ defaultValues: {
-    name: original?.name ?? "", description: original?.description ?? "",
+    name: original?.name ?? "", description: original?.description ?? "", instructions: original?.instructions ?? "",
     leader: original?.leader?.type === "agent" ? original.leader.id : "",
     members: initial, routing: original?.routing ?? "leader", replacePeople: false,
   } });
-  const { name, leader, members: selected, description, routing, replacePeople } = form.watch();
+  const { name, leader, members: selected, description, instructions, routing, replacePeople } = form.watch();
+  const tooLong = Array.from(instructions).length > 20_000;
   const { dirtyFields } = form.formState;
   // Keep the opening selection even when another directory page has not loaded.
   const choices = new Set(initial);
@@ -172,14 +178,15 @@ export function DepartmentDialog({ board, original, archive, departments, agents
     ? appointment(agents.rows.find(a => a.id === leader)) : undefined;
   function change(): Action | undefined {
     if (archive && original) return { kind: "archive_department", department: original.id, revision: original.revision };
-    if (appoint?.blocked || !name.trim() || routing === "unknown" || tooMany || missing) return;
+    if (appoint?.blocked || !name.trim() || routing === "unknown" || tooMany || tooLong || missing) return;
     if (changingTeam && (!leader || (legacy && !replacePeople))) return;
     if (!original) return { kind: "create_department", grant: appoint?.grant, fields: {
-      name: name.trim(), description, leader, routing, members: others,
+      name: name.trim(), description, ...(instructions && { instructions }), leader, routing, members: others,
     } };
     const edits = {
       ...(dirtyFields.name && name.trim() !== original.name && { name: name.trim() }),
       ...(dirtyFields.description && { description }),
+      ...(dirtyFields.instructions && { instructions }),
       ...(dirtyFields.leader && { leader }),
       ...(dirtyFields.routing && { routing }),
       ...((dirtyFields.members || replacePeople) && { members: others }),
@@ -210,6 +217,14 @@ export function DepartmentDialog({ board, original, archive, departments, agents
           <Label className="block space-y-2"><span>{t("Description (optional)")}</span>
             <Textarea rows={2} maxLength={2000} className="min-h-16" {...form.register("description")} />
           </Label>
+          <div className="space-y-1">
+            <Label className="block space-y-2"><span>{t("Instructions")}</span>
+              <Textarea rows={4} aria-describedby={instructionsHint} aria-invalid={tooLong}
+                aria-errormessage={tooLong ? instructionsHint + "-error" : undefined} {...form.register("instructions")} />
+            </Label>
+            <p className={secondary} id={instructionsHint}>{t("What every agent of this department gets with its work")}</p>
+            {tooLong && <p role="alert" id={instructionsHint + "-error"} className="type-secondary text-destructive">{t("Use at most 20,000 characters.")}</p>}
+          </div>
           {legacy && <div className="space-y-2 rounded-lg bg-overlay p-3">
             {original.leader?.type === "member" && <p className={secondary}>{t("Lead · A person")}</p>}
             <Label className="flex items-start gap-2">

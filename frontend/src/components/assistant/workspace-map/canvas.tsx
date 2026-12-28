@@ -117,7 +117,7 @@ export function MapViewport({ size, outline, embedded, toolbar, children, action
     {outline ? body : <div ref={viewport} tabIndex={0} aria-label={t("Map")} role="region"
       className="max-h-[760px] cursor-grab overflow-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep active:cursor-grabbing"
       onPointerDown={e => {
-        if (e.pointerType !== "mouse" || e.button !== 0 || (e.target as Element).closest("a,button,span[tabindex]")) return;
+        if (e.pointerType !== "mouse" || e.button !== 0 || (e.target as Element).closest("a,button,summary,span[tabindex]")) return;
         const el = e.currentTarget;
         drag.current = { x: e.clientX + el.scrollLeft, y: e.clientY + el.scrollTop };
         el.setPointerCapture(e.pointerId);

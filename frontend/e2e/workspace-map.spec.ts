@@ -17,7 +17,7 @@ for (const levels of [1, 2, 3]) {
       const user = authStore.getState().user!;
       const original = globalThis.__nyxidAssistantHttpMock!;
       const place = { id: workspace, name: "Release room", state: "active", role: "owner", entered: true,
-        revision: 1, owner: { type: "person", id: user.id } };
+        revision: 1, nyxid_runtime: "rtm_00000000000000000000000000", owner: { type: "person", id: user.id } };
       const id = (kind: string, n: number) => kind + "_" + String(n).padStart(26, "0");
       const member = id("mem", 1);
       const as_of = "0000000000000000001";
@@ -37,7 +37,7 @@ for (const levels of [1, 2, 3]) {
           id: id("agt", i), name: "Agent " + i, description: chief ? "" : i ? "Builder." : "Coordinates work across the entire product engineering department.",
           department_ids, department_count: department_ids.length, active_runs: 0, enabled: true, connected: true,
           state: "active", capabilities: [], owner: { type: "member", id: member },
-          runtime_id: id("rtm", 1),
+          runtime_id: id("rtm", chief ? 0 : 1), computer: chief ? undefined : i < 7 ? "Studio" : "Office",
         };
       });
       globalThis.__nyxidAssistantHttpMock = request => {
@@ -51,6 +51,14 @@ for (const levels of [1, 2, 3]) {
           case "workspace": return Response.json(place);
           case "identity": return Response.json(member);
           case "agents": return Response.json({ items: agents });
+          case "work": return Response.json({ as_of, items: levels !== 3 ? [] : [1, 2].map(n => ({
+            id: id("wrk", n), key: "QA-" + n, title: "Check release " + n, status: "waiting", goal: "",
+            assignee: { type: "agent", id: id("agt", 5) }, department_id: id("dep", 2),
+            waiting_for: { type: "decision" }, holds: [], blocked_by: [], acceptance_criteria: [],
+          })) });
+          case "waits": return Response.json({ as_of, items: levels !== 3 ? [] : [1, 2].map(n => ({
+            item: id("wrk", n), to: { type: "member", id: member }, kind: "decision",
+          })) });
           case "team": return Response.json({
             agents: agents.slice(start, end), as_of, coordinator: agents.at(-1)!.id, partial: false,
             departments: start ? [] : departments, next_cursor: end < agents.length ? String(end) : null,
@@ -66,6 +74,8 @@ for (const levels of [1, 2, 3]) {
     await expect(map.getByRole("article")).toHaveCount(nested ? 29 : 28);
     await expect(map).toBeVisible();
     await expect(page.getByText(/map is incomplete|Load more/)).toHaveCount(0);
+    await expect(map.getByText("Studio", { exact: true })).toHaveCount(1);
+    await expect(map.getByText("Office", { exact: true })).toHaveCount(3);
     expect(parseInt(await page.locator("output").innerText())).toBeGreaterThanOrEqual(80);
     expect(await map.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     const boxes = await map.locator("section[aria-label]:not([aria-describedby])").evaluateAll(elements =>
@@ -118,7 +128,23 @@ for (const levels of [1, 2, 3]) {
     await role.focus();
     await expect(page.getByRole("tooltip")).toContainText("engineering department");
     await page.keyboard.press("Escape");
-    await map.getByRole("button", { name: /^North 7/ }).press("Enter");
+    if (levels === 3) {
+      const qa = map.getByRole("region", { name: "North Engineering QA" });
+      await expect(qa.getByRole("button", { name: /Needs a person/ })).toBeVisible();
+      const lead = qa.getByRole("article").filter({ hasText: "Agent 4" });
+      await expect(qa.getByRole("article").filter({ hasText: "Agent 5" })).not.toContainText(/Waiting for you|Decision needed/);
+      const requests = lead.getByRole("link", { name: /Waiting for you/ });
+      await expect(requests).toHaveCount(1);
+      await lead.getByText("and 1 more").click();
+      await expect(requests).toHaveCount(2);
+      await expect(requests.first()).toHaveAttribute("href", /item=wrk_/);
+      await lead.locator("summary").focus();
+      await page.keyboard.press("Tab");
+      await expect(requests.last()).toBeFocused();
+    }
+    const north = map.getByRole("button", { name: /^North 7/ });
+    await north.press("Enter");
     await expect(map.getByText("Agent 2", { exact: true })).toHaveCount(0);
+    if (levels === 3) await expect(map.getByRole("button", { name: /^North Needs a person/ })).toBeVisible();
   });
 }

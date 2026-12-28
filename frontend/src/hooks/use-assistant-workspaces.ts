@@ -1,6 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { z } from "zod";
 import { ApiError } from "@/lib/api-error";
@@ -17,7 +17,7 @@ type View = "roles" | "workspace_action" | "agent_keys" | "github_issues" | "git
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; cacheScope?: "team"; filters?: Partial<
-  Record<"q" | "ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
+  Record<"q" | "status" | "ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
 > };
 
 export function accountKey({ user, revision }: Session) {
@@ -332,7 +332,9 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
 }
 
 type LiveState = "connecting" | "live" | "reconnecting" | "limited" | "refused";
-export function useWorkspaceStream({ user, revision, workspace }: Board, initial?: string | null) {
+export function useWorkspaceStream({ user, revision, workspace }: Board, initial?: string | null, columns = false) {
+  // Navigating to details changes the read budget without reopening the stream.
+  const refreshInterval = useEffectEvent(() => columns ? 3000 : 0);
   const client = useQueryClient();
   const [state, setState] = useState<LiveState>("connecting");
   const [start] = useState(initial);
@@ -343,6 +345,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
     const { signal } = controller;
     let retry: number | undefined;
     let refresh: number | undefined;
+    let progress: number | undefined;
     let after = start;
     let missedCapacity = false;
     let limited = false;
@@ -364,16 +367,39 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
     // Coalesce bursts and finish the in-flight read before invalidating again.
     let running = false;
     let dirty = false;
-    const refreshBoard = () => {
-      if (running) { dirty = true; return; }
+    // The columns replay every loaded page of nine status lists. Keep the
+    // first refresh prompt and coalesce further events without losing the last.
+    let lastRefresh = -Infinity;
+    let gapPending = false;
+    const refreshBoard = (gap = false) => {
+      if (running) { dirty = true; gapPending ||= gap; return; }
+      if (gap) {
+        window.clearTimeout(refresh);
+        refresh = undefined;
+      }
       refresh ??= window.setTimeout(() => {
         refresh = undefined;
+        lastRefresh = performance.now();
         running = true;
         void client.invalidateQueries({ queryKey: [...accountKey(session), workspace] }).finally(() => {
           running = false;
-          if (!signal.aborted && dirty) { dirty = false; refreshBoard(); }
+          if (!signal.aborted && dirty) {
+            dirty = false;
+            refreshBoard(gapPending);
+            gapPending = false;
+          }
         });
-      }, 200);
+      }, gap ? 0 : Math.max(200, lastRefresh + refreshInterval() - performance.now()));
+    };
+    // Every working agent reports progress, and only the runs of an open item
+    // show it. Reading all lists again for each report would never stop.
+    const refreshProgress = () => {
+      progress ??= window.setTimeout(() => {
+        progress = undefined;
+        void client.invalidateQueries({
+          queryKey: [...accountKey(session), workspace, "runs"],
+        }, { cancelRefetch: false });
+      }, 1000);
     };
     function visibilityChanged() {
       if (!limited || signal.aborted) return;
@@ -433,7 +459,10 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
               } else if (frame.event === "changed" || frame.event === "gap") {
                 after = frame.data === "none" ? undefined : position.parse(frame.data);
                 refreshDirectory(frame.event === "gap");
-                refreshBoard();
+                refreshBoard(frame.event === "gap");
+              } else if (frame.event === "progress") {
+                after = position.parse(frame.data);
+                refreshProgress();
               }
             }
           }
@@ -476,6 +505,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
       controller.abort();
       window.clearTimeout(retry);
       window.clearTimeout(refresh);
+      window.clearTimeout(progress);
       window.clearTimeout(directoryTimer);
     };
   }, [client, user, revision, workspace, start]);

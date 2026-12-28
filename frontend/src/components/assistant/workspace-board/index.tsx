@@ -1,0 +1,239 @@
+import { useEffect, useId, useState, type ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
+import { CheckCircle2, CircleAlert, CircleDashed, CircleDot, CircleSlash2, Clock3, FileCheck2, Hand } from "lucide-react";
+import { NativeSelect } from "@/components/ui/native-select";
+import { useMediaQuery } from "@/hooks/use-media-query";
+import { useWorkspacePages, useWorkspaceSnapshot, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
+import { translateUi as t } from "@/i18n/use-ui-translation";
+import { ApiError } from "@/lib/api-error";
+import { getFormattingLocale } from "@/lib/formatting-locale";
+import { formatRelativeTime } from "@/lib/utils";
+import { page, workItem, type Actor, type Agent, type Department, type Item } from "@/schemas/assistant_workspaces";
+import { team, wait } from "@/schemas/workspace-map";
+import { AssistantButton as Button } from "../ui/button";
+import { Capacity, ServiceWait } from "../workspace-capacity";
+import { card, focus } from "../workspace-map/canvas";
+import { waiting } from "../workspace-map/model";
+import { Avatar } from "../workspace-map/team";
+import { asksByItem, claims, columnOf, columns, latest, openStatuses, sorted, type Column } from "./model";
+
+const route = "/assistant/workspaces";
+const secondary = "type-secondary text-text-tertiary";
+const openPages = 4;
+const askPages = 5;
+const teamPages = 7;
+const doneAtFirst = 20;
+
+type Props = {
+  board: Board;
+  work: WorkspacePages & { rows: Item[] };
+  agents: { rows: Agent[] };
+  departments: { rows: Department[] };
+  me: string | null;
+  who: (actor?: Actor | null) => string;
+  label: (code: string) => string;
+  /** What this work waits for, in words. */
+  reason: (item: Item) => string;
+  /** An approval in NyxID that only this person can give. */
+  approves: (item: Item) => boolean;
+  problem: (error: unknown) => string;
+};
+
+function heading(column: Column) {
+  switch (column) {
+    case "todo": return { title: t("To do"), Icon: CircleDashed, tone: "text-text-tertiary" };
+    case "working": return { title: t("In progress"), Icon: CircleDot, tone: "text-primary-text" };
+    case "waiting": return { title: t("Waiting"), Icon: Clock3, tone: "text-text-tertiary" };
+    case "you": return { title: t("Needs you"), Icon: Hand, tone: "text-warning" };
+    case "review": return { title: t("In review"), Icon: FileCheck2, tone: "text-primary-text" };
+    case "done": return { title: t("Done"), Icon: CheckCircle2, tone: "text-success" };
+  }
+}
+
+function useWork(board: Board, status: string) {
+  return useWorkspacePages({ ...board, view: "work", filters: { status } }, workItem);
+}
+
+function Filter({ title, all, choices, value, change }: {
+  title: string; all: string; choices: [string, string][]; value: string; change: (next: string) => void;
+}) {
+  if (choices.length < 2 && !value) return null;
+  return <NativeSelect aria-label={title} value={value} onChange={e => change(e.target.value)}
+    className={`assistant-ui max-w-52 truncate rounded-full border-none bg-quiet type-secondary-emphasis focus-visible:outline-solid ${focus}`}>
+    <option value="">{all}</option>
+    {value && !choices.some(([id]) => id === value) && <option value={value} disabled>{t("Unavailable")}</option>}
+    {choices.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+  </NativeSelect>;
+}
+
+export default function WorkspaceBoard({ board, work, agents, departments, me, who, label, reason, approves, problem }: Props) {
+  const desktop = useMediaQuery("(min-width: 768px)");
+  const [filters, setFilters] = useState({ department: "", agent: "", goal: "", goals: false });
+  const [chosen, choose] = useState<Column>();
+  const [shown, show] = useState(doneAtFirst);
+  const headings = useId();
+  const [backlog, queued, working, paused, review] = [
+    useWork(board, openStatuses[0]), useWork(board, openStatuses[1]), useWork(board, openStatuses[2]),
+    useWork(board, openStatuses[3]), useWork(board, openStatuses[4]),
+  ];
+  const finished = [useWork(board, "completed"), useWork(board, "failed"), useWork(board, "canceled"), useWork(board, "rejected")];
+  const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, page(wait));
+  const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, true, { staleTime: 0 });
+  const open = [backlog, queued, working, paused, review];
+  const limits = new Map<unknown, number>([...open.map(q => [q, openPages] as const), [waits, askPages], [groups, teamPages]]);
+  const queries = [...open, ...finished, waits, groups];
+  const errors = queries.filter(q => q.isError);
+  const denied = errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
+  const continued = [...open, waits, groups].filter(q => q.hasNextPage && !q.isError &&
+    (q.data?.pages.length ?? 0) < limits.get(q)!);
+  // Each cursor needs the page before it. Limit concurrent continuations to three.
+  useEffect(() => {
+    if (denied) return;
+    const slots = Math.max(0, 3 - queries.filter(q => q.isFetching).length);
+    for (const query of continued.filter(q => !q.isFetching).slice(0, slots)) {
+      void query.fetchNextPage({ cancelRefetch: false });
+    }
+  });
+
+  if (denied) return <p role="alert">{problem(denied.error)}</p>;
+  const items = latest([...work.rows, ...open.flatMap(q => q.rows), ...finished.flatMap(q => q.rows)]);
+  const asks = asksByItem(waits.data?.pages.flatMap(p => p.items) ?? []);
+  const teams = groups.data?.pages ?? [];
+  const held = claims(teams);
+  const roster = new Map(teams.flatMap(p => p.agents).map(a => [a.id, a]));
+  const names = new Map([...teams.flatMap(p => p.departments), ...departments.rows].map(d => [d.id, d.name]));
+  const agentNames = new Map([...roster].map(([id, a]) => [id, a.name]));
+  for (const a of agents.rows) agentNames.set(a.id, who({ type: "agent", id: a.id }));
+  const holder = (item: Item) => item.service_wait?.agent ?? held.get(item.id) ??
+    (item.assignee?.type === "agent" ? item.assignee.id : undefined);
+  const group = (item: Item) => item.department_id ?? (item.assignee?.type === "department" ? item.assignee.id : undefined);
+  const goal = (item: Item) => item.root_id ?? item.id;
+  const mine = (item: Item) => approves(item) || item.local_wait?.reason === "review" ||
+    !!me && !!asks.get(item.id)?.some(ask => ask.to.type === "member" && ask.to.id === me);
+
+  const every = [...items.values()];
+  const visible = every.filter(item =>
+    (!filters.department || group(item) === filters.department) &&
+    (!filters.agent || holder(item) === filters.agent) &&
+    (!filters.goal || goal(item) === filters.goal) &&
+    (!filters.goals || !item.parent_id));
+  const filtered = !!(filters.department || filters.agent || filters.goal || filters.goals);
+  const lanes = new Map<Column, Item[]>(columns.map(column => [column, []]));
+  for (const item of visible) lanes.get(columnOf(item, mine(item)))!.push(item);
+
+  const byName = (a: [string, string], b: [string, string]) => a[1].localeCompare(b[1]);
+  const groupChoices = [...new Set(every.map(group))].filter(id => id !== undefined)
+    .map((id): [string, string] => [id, names.get(id) ?? t("Department")]).sort(byName);
+  const agentChoices = [...agentNames].sort(byName);
+  const goals = new Map<string, string>();
+  for (const item of every) {
+    if (!item.parent_id) goals.set(item.id, item.key + " · " + item.title);
+    else if (item.root_id && !goals.has(item.root_id)) goals.set(item.root_id, t("Goal of {{key}}", { key: item.key }));
+  }
+  const goalChoices = [...goals].sort(([a], [b]) => a < b ? 1 : -1);
+
+  // A question or approval can refer to work beyond any open list’s last loaded page.
+  const more = { todo: [backlog, queued], working: [working], waiting: [paused], you: [waits, ...open], review: [review], done: finished };
+  const unread = (column: Column) => more[column].some(q => q.hasNextPage || q.isError || q.interrupted);
+
+  function person(item: Item) {
+    const agent = holder(item);
+    const name = agent ? agentNames.get(agent) ?? who({ type: "agent", id: agent }) : item.assignee?.type === "department" ? undefined : who(item.assignee);
+    const department = names.get(group(item) ?? "");
+    return <div className="flex min-w-0 items-center gap-2">
+      {agent && <Avatar small agent={{ id: agent, name: name!, kind: roster.get(agent)?.chat?.kind }} />}
+      <div className="min-w-0">
+        {name && <bdi className="block type-secondary-emphasis">{name}</bdi>}
+        {department && <bdi className={`block ${secondary}`}>{department}</bdi>}
+      </div>
+    </div>;
+  }
+
+  function entry(item: Item, column: Column) {
+    const parent = item.parent_id ? items.get(item.parent_id) : undefined;
+    const questions = asks.get(item.id) ?? [];
+    const answers = waiting(questions, me, actor => who(actor));
+    const topics = [...new Set(questions.map(ask => label(ask.kind)))];
+    const unfamiliar = !openStatuses.some(status => status === item.status);
+    const lines = column === "done" ? [] : [...new Set([unfamiliar && label("unknown"), reason(item), answers, ...(answers ? topics : [])].filter(Boolean))];
+    const ended = column === "done" && item.status !== "completed";
+    const time = item.closed_at ?? item.updated_at;
+    return <li key={item.id} className={`${card} min-w-0 space-y-2 p-3`}>
+      <div className="min-w-0">
+        <span className={`block ${secondary}`}>{item.key}{item.parent_id && " · " +
+          (parent ? t("Part of {{key}}", { key: parent.key }) : t("Part of a goal"))}</span>
+        <Link to={route} search={{ workspace: board.workspace, item: item.id, board: 1 }}
+          className={`${focus} line-clamp-3 type-secondary-emphasis [overflow-wrap:anywhere] hover:text-violet-deep after:absolute after:inset-0 after:rounded-[14px]`}>
+          {item.title}
+        </Link>
+      </div>
+      {person(item)}
+      {ended && <p className={`flex items-center gap-1.5 type-secondary ${item.status === "failed" ? "text-stop" : "text-text-tertiary"}`}>
+        {item.status === "failed" ? <CircleAlert aria-hidden className="size-3.5" /> : <CircleSlash2 aria-hidden className="size-3.5" />}{label(item.status)}
+      </p>}
+      {!!lines.length && <p className={`type-secondary ${column === "you" ? "text-warning" : "text-text-secondary"}`}>{lines.join(" · ")}</p>}
+      {column !== "done" && <><Capacity wait={item.local_wait} /><ServiceWait job={item.service_wait} /></>}
+      {time && <time dateTime={time} title={new Date(time).toLocaleString(getFormattingLocale())} className={`block ${secondary}`}>
+        {column === "done" ? t("Finished {{time}}", { time: formatRelativeTime(time) }) : t("Updated {{time}}", { time: formatRelativeTime(time) })}
+      </time>}
+    </li>;
+  }
+
+  function lane(column: Column) {
+    const { title, Icon, tone } = heading(column);
+    const rows = sorted(column, lanes.get(column)!);
+    const visibleRows = column === "done" ? rows.slice(0, shown) : rows;
+    const next = more[column].filter(q => q.hasNextPage && !q.isError);
+    const hidden = rows.length > visibleRows.length;
+    const loading = more[column].some(q => q.isPending);
+    let body: ReactNode = null;
+    if (rows.length) body = <ul className="space-y-2">{visibleRows.map(item => entry(item, column))}</ul>;
+    else if (loading) body = <p role="status" className={`px-1 ${secondary}`}>{t("Loading…")}</p>;
+    else if (!unread(column)) body = <p className={`px-1 ${secondary}`}>{t("Nothing here")}</p>;
+    return <section key={column} aria-labelledby={headings + column}
+      className="flex min-w-0 flex-col gap-2 rounded-[18px] bg-quiet p-2 md:w-64 md:shrink-0">
+      <h2 id={headings + column} className="flex items-center gap-2 px-1 pt-1 type-section-heading">
+        <Icon aria-hidden className={`size-4 ${tone}`} />{title}
+        <span className={secondary}>{rows.length}{unread(column) && "+"}</span>
+      </h2>
+      {body}
+      {(hidden || (!!next.length && (column === "done" || !continued.length))) && <Button variant="quiet"
+        disabled={next.some(q => q.isFetchingNextPage)}
+        onClick={() => {
+          if (column === "done") show(shown + doneAtFirst);
+          if (!hidden) next.forEach(q => void q.fetchNextPage());
+        }}>{t("Load more")}</Button>}
+    </section>;
+  }
+
+  if (queries.every(q => q.isError && !q.data)) return <p role="alert" className="flex flex-wrap items-center gap-2 type-secondary">
+    {problem(errors[0]!.error)}<Button variant="quiet" onClick={() => queries.forEach(q => void q.refetch())}>{t("Retry")}</Button>
+  </p>;
+  const current = chosen ?? columns.find(c => c !== "todo" && lanes.get(c)!.length && c !== "done") ?? "todo";
+  return <div className="min-w-0 space-y-4">
+    <div className="flex flex-wrap items-center gap-2">
+      <Filter title={t("Department")} all={t("All departments")} choices={groupChoices} value={filters.department}
+        change={department => setFilters({ ...filters, department })} />
+      <Filter title={t("Agent")} all={t("All agents")} choices={agentChoices} value={filters.agent}
+        change={agent => setFilters({ ...filters, agent })} />
+      <Filter title={t("Goal")} all={t("All goals")} choices={goalChoices} value={filters.goal}
+        change={next => setFilters({ ...filters, goal: next })} />
+      <Button variant={filters.goals ? "tint" : "quiet"} aria-pressed={filters.goals}
+        onClick={() => setFilters({ ...filters, goals: !filters.goals })}>{t("Goals only")}</Button>
+      {filtered && <Button variant="text" onClick={() => setFilters({ department: "", agent: "", goal: "", goals: false })}>{t("Clear filters")}</Button>}
+    </div>
+    {!!errors.length && <p role="alert" className="flex flex-wrap items-center gap-2 type-secondary">
+      {t("Some work couldn’t be loaded.")}
+      <Button variant="quiet" onClick={() => errors.forEach(q => void (q.isFetchNextPageError ? q.fetchNextPage() : q.refetch()))}>{t("Retry")}</Button>
+    </p>}
+    {!desktop && <nav aria-label={t("Columns")} className="flex gap-1 overflow-x-auto pb-1">
+      {columns.map(column => <button key={column} type="button" aria-pressed={column === current} onClick={() => choose(column)}
+        className={`${focus} shrink-0 rounded-full px-3 py-1.5 type-secondary-emphasis ${column === current ? "bg-lilac-soft text-violet-deep" : "bg-quiet text-muted-foreground"}`}>
+        {heading(column).title} {lanes.get(column)!.length}{unread(column) && "+"}
+      </button>)}
+    </nav>}
+    {desktop ? <div tabIndex={0} role="group" aria-label={t("Board")} className={`${focus} flex items-start gap-3 overflow-x-auto pb-3`}>
+      {columns.map(lane)}
+    </div> : lane(current)}
+  </div>;
+}

@@ -152,6 +152,18 @@ fn label(text: &str, max: usize) -> bool {
         && guild_client::contract::common::name_problem(text).is_none()
 }
 
+pub(in crate::services::assistant_workspaces) fn valid_department_text(
+    text: &str,
+    max: usize,
+) -> bool {
+    text.chars().count() <= max
+        && !team::looks_secret(text)
+        && !text.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
 fn distinct(items: &[String]) -> bool {
     let mut seen = HashSet::new();
     items.iter().all(|id| label(id, 256) && seen.insert(id))
@@ -527,10 +539,7 @@ impl Plan {
                 ("description", &d.description, 2000),
                 ("instructions", &d.instructions, 20000),
             ] {
-                if text.chars().count() > max || team::looks_secret(text)
-                    || text.chars().any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-                {
+                if !valid_department_text(text, max) {
                     return Err(issue(format!("departments[{i}].{field}"), "invalid_value"));
                 }
             }

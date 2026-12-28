@@ -47,6 +47,7 @@ export const localWait = z.object({
 }).optional();
 export type LocalWait = NonNullable<z.infer<typeof localWait>>;
 export const agent = z.object({
+  computer: z.string().optional(), cma: z.boolean().optional(),
   supports_expected_values: z.boolean().optional(),
   leadership: z.union([
     z.object({ status: z.enum(["ready", "owner", "administrator", "unavailable", "saving"]) }),
@@ -69,7 +70,7 @@ const party = z.discriminatedUnion("type", [
   z.object({ type: z.literal("agent"), id: id("agt") }),
 ]);
 export const department = z.object({
-  limits,
+  limits, instructions: z.string().optional(),
   id: id("dep"), name: z.string(), description: z.string(), revision: z.number().int().positive(),
   leader: party.or(z.object({ type: z.literal("unknown") })).nullish(), members: z.array(party), routing: z.enum(["leader", "open", "unknown"]),
   state: z.string(),
@@ -78,6 +79,7 @@ export type Department = z.infer<typeof department>;
 type DepartmentFields = {
   name: string;
   description: string;
+  instructions?: string;
   leader: string;
   members: string[];
   routing: "leader" | "open";
@@ -104,6 +106,8 @@ export const workItem = z.object({
   ...serviceWork,
   revision: z.number().int().positive().optional(),
   due_at: z.string().nullish(),
+  updated_at: z.string().nullish(),
+  closed_at: z.string().nullish(),
   started_from: z.object({ id: itemId, key: z.string() }).optional(),
   cost: z.object({ item: cost, parts: cost.nullish() }).optional(),
   local_wait: localWait,

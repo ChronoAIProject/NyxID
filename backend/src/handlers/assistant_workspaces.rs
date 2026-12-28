@@ -404,6 +404,7 @@ fn frame(
         Notice::Live => ("live", None),
         Notice::Capacity => ("capacity", None),
         Notice::Changed(seq) => ("changed", Some(seq)),
+        Notice::Progress(seq) => ("progress", Some(seq)),
         Notice::Gap(seq) => ("gap", seq),
         Notice::Refused => ("refused", None),
         Notice::Retry(Some(delay)) => {
@@ -500,6 +501,7 @@ mod tests {
             Notice::Live,
             Notice::Capacity,
             Notice::Changed(Sequence::new(5).unwrap()),
+            Notice::Progress(Sequence::new(6).unwrap()),
             Notice::Gap(Sequence::new(8)),
             Notice::Gap(None),
             Notice::Refused,
@@ -515,6 +517,7 @@ mod tests {
             "event: live\ndata: none\n\n\
              event: capacity\ndata: none\n\n\
              event: changed\ndata: 0000000000000000005\n\n\
+             event: progress\ndata: 0000000000000000006\n\n\
              event: gap\ndata: 0000000000000000008\n\n\
              event: gap\ndata: none\n\n\
              event: refused\ndata: none\n\n\
