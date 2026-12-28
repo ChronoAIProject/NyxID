@@ -6,8 +6,10 @@ import { period } from "@/schemas/workspace-activity";
 
 type Workspace = ReturnType<typeof workspace.parse>;
 const day = 86_400;
-// Guild's default runs_per_day before a workspace exists.
-export const dailyStarts = 5_000;
+// The most that a person can enter.
+export const dailyStarts = 100_000;
+// The highest number that Guild takes. No workspace can use it up, so it means no limit.
+export const unlimitedStarts = 4_294_967_295;
 
 export function startsRange(maximum: number) {
   return translateUi("Enter a whole number from 1 to {{maximum}}.", { maximum: maximum.toLocaleString(getFormattingLocale()) });
@@ -19,5 +21,6 @@ export function useStartsMaximum(session: Session, place: Workspace | undefined,
   const daily = usage.data?.limits.find(m => m.metric === "runs" && m.daily)?.limit;
   const seconds = place?.limits?.period_seconds ?? day;
   // Guild scales the deployment cap only for windows longer than a day.
-  return Math.min(100_000, Math.floor(Number(daily ?? dailyStarts) * Math.max(seconds, day) / day));
+  const cap = Math.floor(Number(daily ?? unlimitedStarts) * Math.max(seconds, day) / day);
+  return { maximum: Math.min(dailyStarts, cap), unlimited: cap >= unlimitedStarts };
 }

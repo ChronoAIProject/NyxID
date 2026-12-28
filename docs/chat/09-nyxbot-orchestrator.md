@@ -258,6 +258,8 @@ visible to the live owner. A stopped workspace returns its status and reason
 as untrusted data. Explain the administrator stop and reason to the owner.
 Do not retry or propose changes. A sharing request with a confirmed stop
 returns that status without preparing a draft.
+With only `team: "engineering"` it returns the
+[development team](14-guild.md#development-team) to adapt.
 Only a person can save the choice. The tool cannot publish,
 revoke or change tool access. The proposal job supplies the public description
 when planning a new workspace.

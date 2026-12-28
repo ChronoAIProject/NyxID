@@ -112,6 +112,55 @@ fn workspace_setup_creation_requires_an_explicit_start_choice() {
 }
 
 #[test]
+fn workspace_setup_engineering_team_is_a_plan_that_a_chat_can_draft() {
+    crate::services::assistant_team_tools::validate(
+        "inspect_workspace_setup",
+        &json!({"team":"engineering"}),
+    )
+    .unwrap();
+    assert!(
+        crate::services::assistant_team_tools::validate(
+            "inspect_workspace_setup",
+            &json!({"team":"sales"}),
+        )
+        .is_err()
+    );
+    let team = engineering_team().unwrap();
+    // The assistant cuts a longer tool result.
+    assert!(team.to_string().chars().count() < 9_500);
+    let args = json!({"plan":team["plan"],"daily_starts":team["daily_starts"]});
+    crate::services::assistant_team_tools::validate("draft_workspace", &args).unwrap();
+    assert_eq!(
+        schema::starts(&args["daily_starts"]),
+        Some(schema::NO_LIMIT)
+    );
+    for wrong in [
+        json!(0),
+        json!(100_001),
+        json!("none"),
+        json!(1.5),
+        json!(null),
+    ] {
+        assert_eq!(schema::starts(&wrong), None, "{wrong}");
+    }
+    let mut plan: Plan = serde_json::from_value(args["plan"].clone()).unwrap();
+    plan.default_nyxbot(&uuid::Uuid::new_v4().to_string());
+    plan.validate(false).unwrap();
+    // Every role has a place, and nobody reviews in the department that builds.
+    for agent in team["plan"]["agents"].as_array().unwrap().iter().skip(1) {
+        let places = team["plan"]["departments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| {
+                d["lead"] == agent["ref"] || d["agents"].as_array().unwrap().contains(&agent["ref"])
+            })
+            .count();
+        assert_eq!(places, 1, "{agent}");
+    }
+}
+
+#[test]
 fn workspace_setup_closed_shape_tree_modes_and_bounds() {
     let valid = plan("own");
     let check = |p: Value, human| {

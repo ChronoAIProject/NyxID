@@ -6,6 +6,7 @@ use crate::services::{
     assistant_workspaces::setup::{
         Actor as SetupActor,
         intent::{self, Kind},
+        schema,
     },
 };
 
@@ -15,7 +16,7 @@ pub(super) fn deployment(state: &AppState) -> Result<String> {
 }
 
 pub(super) fn update(starts: u32) -> Result<UpdateWorkspaceLimits> {
-    if !(1..=100_000).contains(&starts) {
+    if !schema::valid_starts(starts) {
         return Err(Error::Invalid);
     }
     Ok(UpdateWorkspaceLimits {
@@ -45,7 +46,7 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
 ) -> Result<Value> {
     let ws: WorkspaceId =
         serde_json::from_value(args["workspace_id"].clone()).map_err(|_| Error::Invalid)?;
-    let starts = serde_json::from_value(args["starts"].clone()).map_err(|_| Error::Invalid)?;
+    let starts = schema::starts(&args["starts"]).ok_or(Error::Invalid)?;
     update(starts)?;
     let source = delegated::source(&state.db, chat)
         .await?

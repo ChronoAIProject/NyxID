@@ -1001,7 +1001,7 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         let first=c.ok("guild_list_open_work",&read).await;
         let item=&first["items"][0];
         assert_eq!(item["waiting_for"]["reason"],"Confirm access");
-        assert_eq!(item["local_wait"],json!({"work":"question","reason":"hour","limit":240,"resumes_at":until.to_chrono()}));
+        assert_eq!(item["local_wait"],json!({"work":"question","reason":"hour","limit":4_000,"resumes_at":until.to_chrono()}));
         assert_eq!(item["assigned_to"]["name"],"Ada");
         assert_eq!(item["assigned_to"]["belongs_to"],"you");
         assert_eq!(c.remote.team_reads.load(SeqCst),1);

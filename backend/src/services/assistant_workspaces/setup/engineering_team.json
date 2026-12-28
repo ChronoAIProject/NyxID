@@ -1,0 +1,60 @@
+{
+  "how": [
+    "Adapt this plan to the owner's project. Leave out roles they do not need. Then call draft_workspace with plan and daily_starts, or for an existing workspace create the missing departments there and add the agents.",
+    "Who fills a role: first an agent the owner already has that fits, as specialist or as connected with its key id. Otherwise connected with name on the owner's computer, as written here. A role that writes or runs code needs a computer or a CMA agent with the repository. A new_specialist can lead, plan, investigate or review what it can read through its services.",
+    "Models: the strongest for architect and bug-fixer, a fast one for verifier. The reviewer and the author of a change use different model families. If the owner has a list of models for these roles, use it. You choose the model only for a new_specialist, from inventory models. The app that shares a connected agent sets its model.",
+    "daily_starts \"unlimited\" sets no limit on runs. Use a number if the owner wants one."
+  ],
+  "coordinating": [
+    "The coordinator decides who does each piece of work and checks what comes back. It writes no code.",
+    "One pull request has one owner. Its reviewer is never its author. A verdict counts for one commit, a new commit needs a new one.",
+    "Start with one piece of work through all departments. Then run independent pieces at the same time, each on its own branch.",
+    "Each piece of work names the goal, the place it may change and the evidence that proves it is done, for example a command and its output.",
+    "Read the change, not only the report. Send back work that grew past the request. After two failed tries make it smaller or give it to an agent with another model.",
+    "Ask the owner only for a decision nobody else can make: access, money, deleting data, releases, or a choice of taste."
+  ],
+  "daily_starts": "unlimited",
+  "plan": {
+    "name": "Development",
+    "key_prefix": "DEV",
+    "coordinator": "nyxbot",
+    "agents": [
+      {"ref": "nyxbot", "kind": "nyxbot", "job": "Leads the team and writes no code. Unclear faults go to Investigation, risky work to Design, building to Engineering with a reviewer, finished changes to Verification. Asks the owner only for real decisions."},
+      {"ref": "investigator", "kind": "connected", "name": "investigator", "program": "claude", "repository_access": "read", "job": "Finds the cause of a fault and answers questions about the code. Changes nothing."},
+      {"ref": "architect", "kind": "connected", "name": "architect", "program": "claude", "repository_access": "read", "job": "Plans large or risky changes before anybody writes code."},
+      {"ref": "second-architect", "kind": "connected", "name": "second-architect", "program": "codex", "repository_access": "read", "job": "Designs the same change on its own when the choice is hard, so that two plans can be compared."},
+      {"ref": "feature-coder", "kind": "connected", "name": "feature-coder", "program": "claude", "repository_access": "edit", "job": "Builds new behaviour and cleans up code. Opens draft pull requests."},
+      {"ref": "bug-fixer", "kind": "connected", "name": "bug-fixer", "program": "codex", "repository_access": "edit", "job": "Repairs faults and slowness, starting from a run that shows them. Opens draft pull requests."},
+      {"ref": "reviewer", "kind": "connected", "name": "reviewer", "program": "codex", "repository_access": "read", "job": "Reads the changes of feature-coder and answers Right or Needs changes."},
+      {"ref": "second-reviewer", "kind": "connected", "name": "second-reviewer", "program": "claude", "repository_access": "read", "job": "Reads the changes of bug-fixer, and tries to break risky changes of others."},
+      {"ref": "verifier", "kind": "connected", "name": "verifier", "program": "codex", "repository_access": "edit", "job": "Runs the checks on the exact commit and tries the change in the real program."}
+    ],
+    "departments": [
+      {
+        "name": "Investigation", "lead": "investigator", "agents": [],
+        "description": "Read-only. For a fault nobody understands yet, or a question about how or why the code works. Give its result to Engineering or Design with the evidence.",
+        "instructions": "Make the fault happen in the real program first. List the possible causes and rule them out one by one with something you ran. Name the cause with file and line, the command and what it printed. Say what you measured, what you conclude and what you guess. Change nothing. End with the smallest repair that the evidence supports."
+      },
+      {
+        "name": "Design", "lead": "architect", "agents": ["second-architect"],
+        "description": "Plans before code. For work that touches stored data, sign-in, permissions, money or a contract, or that needs more than one pull request. For a hard choice give the same question to both architects as separate work and compare the plans. Give each part of the plan to Engineering with the plan in it.",
+        "instructions": "Read the code and the documents that govern it before you plan. Name the data and its shape first, then who may change it, then the functions. Prefer what is already there and prefer removing over adding. Compare at least two different designs and say why you chose one. Split the work into parts that each end in a check. For each part write what changes, which tests prove it and what could break outside it. Change no file."
+      },
+      {
+        "name": "Engineering", "lead": "feature-coder", "agents": ["bug-fixer"],
+        "description": "Builds. feature-coder for new behaviour and cleanup, bug-fixer for faults and slowness. One piece of work is one pull request. Set a reviewer from Review with another model family and three rounds. Independent pieces can run at the same time.",
+        "instructions": "Say in one sentence what the person gets. For a fault, first write a test or a command that shows it. Make the smallest change that repairs the cause, not the symptom. Test what a user can see, not how the code does it. Run the checks of the project and paste what they printed. Read your whole change before you finish and remove comments and code that explain nothing. Push your own branch early and open a draft pull request. Never merge. Report the address, the commit and what you did not check."
+      },
+      {
+        "name": "Review", "lead": "reviewer", "agents": ["second-reviewer"],
+        "description": "Reads every change before it goes in. reviewer reads the work of feature-coder, second-reviewer that of bug-fixer. For a risky change ask the other one as well to break it. Nobody reviews their own work.",
+        "instructions": "First say in one sentence what the change is for. Then try to break it. Look for what it breaks elsewhere: other callers, stored data, old versions that still run, who is allowed to do it, two things at once, a repeated call. Report only a fault that you can show, with file and line, how to repeat it and what should happen instead. Leave out taste and risks that need a future change. Start the answer with Right or Needs changes and name the commit you read. No findings is a good answer."
+      },
+      {
+        "name": "Verification", "lead": "verifier", "agents": [],
+        "description": "Last step before a change goes in. Give it the pull request and its commit after the reviewer said Right. A new commit needs a new check.",
+        "instructions": "Check out the exact commit. Run the checks of the project yourself. Do not trust a report. Then use the change the way a person does, in the running program, and repeat the original fault if there was one. Report each command, what it printed, and Proven or Not proven. An unclear result is Not proven. Change nothing in the pull request."
+      }
+    ]
+  }
+}

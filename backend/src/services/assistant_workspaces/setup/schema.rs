@@ -78,6 +78,40 @@ pub(in crate::services::assistant_workspaces) struct Service {
     pub endpoint_ids: Option<Vec<String>>,
 }
 
+/// Guild's highest number. A workspace can never use it up, so it means no limit.
+pub(crate) const NO_LIMIT: u32 = u32::MAX;
+
+/// Daily starts as people and apps write them: a number, or "unlimited".
+pub(crate) fn starts(value: &Value) -> Option<u32> {
+    let count = match value.as_str() {
+        Some("unlimited") => NO_LIMIT,
+        _ => value.as_u64()?.try_into().ok()?,
+    };
+    valid_starts(count).then_some(count)
+}
+
+pub(crate) fn valid_starts(count: u32) -> bool {
+    (1..=100_000).contains(&count) || count == NO_LIMIT
+}
+
+pub(super) fn optional_starts<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> std::result::Result<Option<u32>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(from)? else {
+        return Ok(None);
+    };
+    starts(&value)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("invalid starts"))
+}
+
+fn starts_spec() -> Value {
+    json!({"oneOf":[
+        {"type":"integer","minimum":1,"maximum":100000},
+        {"type":"string","enum":["unlimited"]},
+    ]})
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Edit {
@@ -250,7 +284,7 @@ impl Edit {
             let mut spec = tool_schema("revise_workspace");
             let fields = &mut spec["properties"];
             fields.as_object_mut().unwrap().remove("proposal_id");
-            fields["daily_starts"] = json!({"type":"integer","minimum":1,"maximum":100000});
+            fields["daily_starts"] = starts_spec();
             fields["plan"]["properties"]["agents"]["items"]["properties"]["mode"]["enum"] =
                 json!(["nyxmode", "ask_every_time", "autopilot"]);
             spec["required"] = json!(["version", "digest", "plan"]);
@@ -589,7 +623,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
     if name == "workspace_settings" {
         return object(
-            json!({"workspace_id":string(30),"starts":{"type":"integer","minimum":1,"maximum":100000}}),
+            json!({"workspace_id":string(30),"starts":starts_spec()}),
             json!(["workspace_id", "starts"]),
         );
     }
@@ -606,7 +640,8 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
     if name == "inspect_workspace_setup" {
         return object(
-            json!({"proposal_id":string(36),"workspace_id":string(30),"include_archived":{"type":"boolean","description":"Only when asked to include archived workspaces."}}),
+            json!({"proposal_id":string(36),"workspace_id":string(30),"include_archived":{"type":"boolean","description":"Only when asked to include archived workspaces."},
+                "team":{"type":"string","enum":["engineering"],"description":"Use alone. Returns a ready development team to adapt."}}),
             json!([]),
         );
     }
@@ -650,8 +685,10 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         }),
         json!(["name", "key_prefix", "coordinator", "agents", "departments"]),
     );
-    let starts = json!({"type":"integer","minimum":1,"maximum":100000,
-        "description":"Starts per rolling 24 hours for the whole workspace, counting runs and questions to agents. Default 200. Omit to preserve an existing draft."});
+    let mut starts = starts_spec();
+    starts["description"] = json!(
+        "Starts per rolling 24 hours for the whole workspace, counting runs and questions to agents, or unlimited. Default 200. Omit to preserve an existing draft."
+    );
     if name == "draft_workspace" {
         object(json!({"plan":plan,"daily_starts":starts}), json!(["plan"]))
     } else {

@@ -1201,6 +1201,12 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
         human(&f.state, person, id, limit(0)).await.unwrap_err(),
         schema::issue("daily_starts", "invalid_count")
     );
+    assert_eq!(
+        human(&f.state, person, id, limit(100_001))
+            .await
+            .unwrap_err(),
+        schema::issue("daily_starts", "invalid_count")
+    );
     let edited = human(&f.state, person, id, limit(17)).await.unwrap();
     assert_eq!(edited["confirmed_agents"], json!([]));
     p["goal"] = json!("Updated goal");

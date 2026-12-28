@@ -2,6 +2,7 @@ import { useState } from "react";
 import { NativeSelect } from "@/components/ui/native-select";
 import type { Item } from "@/schemas/assistant_workspaces";
 import { useWorkspaceRead } from "@/hooks/use-assistant-workspaces";
+import { unlimitedStarts } from "@/hooks/use-workspace-starts";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { period, type Meter } from "@/schemas/workspace-activity";
 import { type Context, Feedback } from "./common";
@@ -12,14 +13,15 @@ function Limit({ meter, label, unit }: { meter: Meter; label: string; unit?: str
   const format = (v: string) => money ? spend(v, unit)
     : meter.metric === "runs" ? t("{{value}} starts", { value: number(v) }) : number(v);
   const visible = meter.used != null && meter.left != null;
-  const percent = visible && meter.limit !== "0" ? Math.min(100, 100 * Number(meter.used) / Number(meter.limit)) : undefined;
+  const endless = meter.metric === "runs" && Number(meter.limit) >= unlimitedStarts;
+  const percent = visible && !endless && meter.limit !== "0" ? Math.min(100, 100 * Number(meter.used) / Number(meter.limit)) : undefined;
   const when = meter.used_up
     ? meter.resets_at ? t("Room again {{time}}", { time: localTime(meter.resets_at) }) : t("Waiting won’t free up room.")
     : meter.next_room_at ? t("More room {{time}}", { time: localTime(meter.next_room_at) }) : null;
   return <div className="space-y-1.5 tabular-nums">
     <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
       <span>{label} · {windowLength(meter.seconds)}</span>
-      <span>{t("Limit")} · {meter.metric === "unknown" && t("Unknown") + " · "}{format(meter.limit)}</span>
+      <span>{t("Limit")} · {meter.metric === "unknown" && t("Unknown") + " · "}{endless ? t("No limit") : format(meter.limit)}</span>
     </div>
     {visible && percent != null && <div aria-hidden className="h-1.5 overflow-hidden rounded-full bg-quiet">
       <div className={`h-full rounded-full ${meter.used_up ? "bg-warning" : "bg-violet-deep"}`} style={{ width: percent + "%" }} />
@@ -28,7 +30,7 @@ function Limit({ meter, label, unit }: { meter: Meter; label: string; unit?: str
       {visible ? <>
         <span>{money && meter.used === "0" ? t("No spend reported") :
           <>{money ? t("Reported spend") : t("Used")} · {format(meter.used!)}</>}</span>
-        <span className="type-secondary-emphasis text-foreground">{t("{{value}} left", { value: format(meter.left!) })}</span>
+        {!endless && <span className="type-secondary-emphasis text-foreground">{t("{{value}} left", { value: format(meter.left!) })}</span>}
       </> : <span>{t("Used and left")} · {t("Not visible to you")}</span>}
     </div>
     {(when || meter.used_up) && <p className={meter.used_up ? "text-warning" : "text-muted-foreground"}>

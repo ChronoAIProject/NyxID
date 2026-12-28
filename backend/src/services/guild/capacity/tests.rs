@@ -29,7 +29,7 @@ async fn wait_details_are_private_and_only_annotate_visible_rows_in_the_same_wor
                 .unwrap();
             for viewer in [Some(owner.as_str()), Some("other"), None] {
                 let expected = if viewer == Some(owner.as_str()) {
-                    json!({"work":"start","reason":"day","limit":1000,"resumes_at":at.to_chrono()})
+                    json!({"work":"start","reason":"day","limit":20_000,"resumes_at":at.to_chrono()})
                 } else {
                     json!({"work":"start","reason":"owner_limit"})
                 };

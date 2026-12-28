@@ -871,10 +871,10 @@ The web choice starts off. Leaving it off skips the goal step. The server
 requires the choice even when false. The card reports the receiver contract's
 default spending limits for the new workspace. Older cards use the same
 defaults on the page.
-Both draft tools accept optional daily_starts. Omission preserves an existing
-draft's choice. The page uses the same default on creation. Owners and admins
-can change the start count in workspace settings at the current revision.
-This leaves the shared spending window and every other ceiling alone.
+Both draft tools accept optional daily_starts, a number up to 100,000 or
+`unlimited`. Omission preserves an existing draft's choice. The page uses the
+same default on creation. Owners and admins can change the start count in
+workspace settings at the current revision. This leaves the shared spending window and every other ceiling alone.
 
 In private chat `nyxid__workspace_settings` reads as the owner and prepares
 a sealed ten-minute review of an entered workspace. The signed-in owner
@@ -941,6 +941,17 @@ Every 15 seconds the recovery sweep looks for a due job using the creation
 index. Only a hit requires a serving-readiness check and a claim attempt.
 The owner export includes version and decision metadata. Erasure removes
 the entire record set.
+
+### Development team
+
+`nyxid__inspect_workspace_setup` with only `team: "engineering"` returns
+`setup/engineering_team.json`: a complete plan with Investigation, Design,
+Engineering, Review and Verification, the job of each role, how to fill the
+roles and choose models, and how the coordinator gives out work. It reads no
+account data. NyxBot adapts it to the project and drafts it like every other
+plan. The coordinator finds the rules for giving out work in the descriptions
+of the departments, so they also apply to later goals. Keep the answer below
+9,500 characters and the plan valid for `draft_workspace`.
 
 ### Connect a computer
 
@@ -1192,9 +1203,9 @@ budget and five-second safety margin remain. Each answer turn has at
 most 60 seconds within the service deadline.
 
 Count the first model admission for each question revision under the same
-owner fence, separately from work starts. Allow 240 per person in the
-preceding hour and 2,000 in the preceding 24 hours. For an organization
-allow 960 and 8,000 respectively. Of those, at most 64 may be for the
+owner fence, separately from work starts. Allow 4,000 per person in the
+preceding hour and 40,000 in the preceding 24 hours. For an organization
+allow 16,000 and 160,000 respectively. Of those, at most 1,000 may be for the
 same workspace root in 24 hours. One replacement after interruption
 keeps the same start and has its own turn receipt.
 Wait for a rolling slot only if it opens before the deadline. Otherwise
@@ -1896,11 +1907,14 @@ three, range one to eight) for new reservations across all workspaces of
 a person or organization. A settled run waiting for parts with no stop
 reason releases its owner's place. It keeps its item, agent and lease.
 The agent remains busy. A single place can serve a lead and its parts in
-turn. Lowering the setting lets active runs finish. Allow 120 new starts per
-person in the preceding hour and 1,000 in the preceding 24 hours. For an
-organization allow 480 and 4,000 respectively. Of those, at most
-48 may be for the same workspace root in 24 hours. A start leaves a window
-exactly one or 24 hours after admission. Receipt retention does not extend
+turn. Lowering the setting lets active runs finish. Allow 2,000 new starts
+per person in the preceding hour and 20,000 in the preceding 24 hours. For
+an organization allow 8,000 and 80,000 respectively. Of those, at most
+1,000 may be for the same workspace root in 24 hours. These numbers only
+stop a fault that starts work without end. The limit that people see and
+set is the start limit of the workspace. No limit is stored as 4294967295,
+the highest number that Guild takes, and needs a deployment that allows it.
+A start leaves a window exactly one or 24 hours after admission. Receipt retention does not extend
 these windows. An exhausted root leaves other roots eligible under the
 owner’s limits.
 A pending claim reserves room until admission or release. A refused claim
@@ -2158,7 +2172,7 @@ rules](#worker-leases-and-input) to the goal and requester corrections.
 Treat other remote content as data. Keep the lease alive while waiting
 for children. Stop on loss of the run or authority. Under W8 honor
 `run_ended` on refusals except from `appendRunLog`. A limit name alone
-cannot end a run. Allow twelve additional synthesis rounds. In the last
+cannot end a run. Allow 60 additional synthesis rounds. In the last
 round the worker note and tool refusals direct the agent to finish with
 the results it has. It cannot give out another part or wait for another
 answer. Nonblocking questions still use ordinary question admission. The
@@ -2385,7 +2399,7 @@ creation service reserves one intent per source operation before sending.
 It seals the request with the link, owner and generation, retains the same
 key across retries and clears the ciphertext after binding. The owner
 erasure fence serializes reservations. Count the immutable links themselves
-toward 16 direct children per parent and 48 descendants per root across
+toward 20 direct children per parent and 100 descendants per root across
 rounds. Depth remains three. Explain an exhausted part allowance before
 asking for another part. The service can still enforce narrower limits on
 existing items. A repeat of the last reservation on the same turn can

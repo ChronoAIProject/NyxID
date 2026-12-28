@@ -643,7 +643,7 @@ async fn hourly_daily_and_root_limits_include_private_turns_but_not_direct_answe
 }
 
 #[tokio::test]
-async fn question_goal_waits_for_the_64th_newest_start_only_before_its_deadline() {
+async fn question_goal_waits_for_its_oldest_counted_start_only_before_its_deadline() {
     scenario(async |c| {
         let db = &c.state.db;
         c.push(1).await;
@@ -652,7 +652,8 @@ async fn question_goal_waits_for_the_64th_newest_start_only_before_its_deadline(
         let now = Utc::now();
         let day = chrono::TimeDelta::days(1);
         let release = DateTime::from_chrono(now + chrono::TimeDelta::minutes(15));
-        let mut stamps = vec![DateTime::now(); 63];
+        let last = limits::ANSWERS_PER_ROOT as usize - 1;
+        let mut stamps = vec![DateTime::now(); last];
         stamps.push(DateTime::from_chrono(release.to_chrono()-day));
         stamps.push(DateTime::from_chrono(now-day+chrono::TimeDelta::minutes(8)));
         rows.insert_one(doc! {
@@ -670,7 +671,7 @@ async fn question_goal_waits_for_the_64th_newest_start_only_before_its_deadline(
         assert_eq!(next, release);
         assert_eq!(rows.count_documents(doc! {"_id":&job.id,"local_wait.reason":"root","local_wait.until":release,"due_at":release}).await.unwrap(),1);
         rows.update_one(doc! {"ask":"past"},doc! {"$set":{
-            "starts.63":DateTime::from_chrono(now-day), "starts.64":DateTime::from_chrono(now-day)
+            format!("starts.{last}"):DateTime::from_chrono(now-day), format!("starts.{}",last+1):DateTime::from_chrono(now-day)
         }}).await.unwrap();
         c.expire(&job).await;
         let row = c.take().await.unwrap();

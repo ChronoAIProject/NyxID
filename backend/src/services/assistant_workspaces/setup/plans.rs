@@ -89,6 +89,7 @@ async fn caller(state: &AppState, auth: &AuthUser) -> Result<Caller> {
 #[serde(deny_unknown_fields)]
 struct Submission {
     plan: Plan,
+    #[serde(default, deserialize_with = "schema::optional_starts")]
     daily_starts: Option<u32>,
 }
 
