@@ -9,6 +9,8 @@ mod departure_tests;
 pub(super) mod intent;
 pub(super) mod inventory;
 pub(super) mod leave;
+#[cfg(test)]
+mod living_tests;
 pub(crate) mod reconnect;
 pub(super) mod recurring;
 #[cfg(test)]
@@ -69,18 +71,20 @@ pub(crate) fn runner_client(state: &AppState) -> Result<&str> {
         .ok_or(Error::Refused)
 }
 pub(crate) const ADD_COMPUTER: &str = "nyxid__workspace_add_computer";
+pub(crate) const ACTION: &str = "nyxid__workspace_action";
 pub(crate) const SETTINGS: &str = "nyxid__workspace_settings";
 pub(crate) const LEAVE: &str = "nyxid__workspace_leave";
 pub(crate) fn signed_card_tool(name: Option<&str>) -> bool {
     matches!(
         name,
-        Some(cma::LINK | cma::END | LEAVE | ADD_COMPUTER | SETTINGS)
+        Some(cma::LINK | cma::END | LEAVE | ADD_COMPUTER | SETTINGS | ACTION)
     )
 }
 pub(crate) const TOOLS: &[&str] = &[
     "workspace_recurring",
     "workspace_answer",
     "workspace_settings",
+    "workspace_action",
     "workspace_leave",
     "workspace_computer",
     "workspace_add_computer",
@@ -341,6 +345,11 @@ pub(crate) async fn human(
                     intent::button(&state.db, &owner, &conversation, intent::Kind::Computer).await?
             {
                 list["computer_button"] = json!(button);
+            }
+            if let Some(button) =
+                intent::button(&state.db, &owner, &conversation, intent::Kind::Action).await?
+            {
+                list["action_button"] = json!(button);
             }
             if let Some(button) =
                 intent::button(&state.db, &owner, &conversation, intent::Kind::Settings).await?
@@ -676,6 +685,9 @@ async fn propose(
     actor.check(state, true).await?;
     if matches!(name, "workspace_computer" | "workspace_add_computer") {
         return Box::pin(computer::prepare(state, chat, name, args)).await;
+    }
+    if name == "workspace_action" {
+        return Box::pin(super::operations::actions::prepare(state, chat, args)).await;
     }
     if name == "workspace_settings" {
         return Box::pin(super::operations::starts::prepare(state, chat, args)).await;

@@ -910,6 +910,13 @@ organization access as **Unknown**. Missing access on an existing organization
 workspace means **Invitation only**. A rename leaves access unchanged unless the
 administrator explicitly selects another setting.
 
+Only owners see **Archive workspace** in settings and **Restore workspace**
+in the archived list or on an archived board. Read the revision only
+when a list row is opened. Explain what continues, which questions and invitations
+end, and how to stop open work first. Explain what to check after restore.
+Show the same consequences and the one signed action in private chat.
+See [workspace actions](14-guild.md#assistant-workspaces).
+
 In Ask every time, the [workspace approval](14-guild.md#review-rounds)
 shows the title, goal and criteria or the exact question as plain text.
 Show the recipient, workspace and any reviewer and revision limit. A long
@@ -924,7 +931,8 @@ values on the single signed-in chat action. For work held by a limit,
 show the full meters and their reset times in Activity and work details.
 Offer settings only to people who can change the workspace start limit.
 When adding agents to an existing runner file, copy only the `[[agents]]`
-sections and restart the runner.
+sections and restart the runner. For an existing agent, explain how
+to edit `name`, `description` and `offered_by` while keeping its ID.
 
 Workspace settings let an administrator or owner choose a coordinator.
 Explain its workspace-wide read access before saving. Both the coordinator
@@ -1226,6 +1234,11 @@ The originator, department leader or a workspace administrator can start
 backlog work or restart failed work with no closed parent. Start again and
 Resume both warn that actions the agent already took may repeat. An open decision
 offers only its supplied choices. Reassignment and routing require a worker.
+**Use as new work** on a closed item shows the goal, criteria, review
+and expected values. Choose a fresh recipient and optional due date.
+The new item links to its source when that reference can be read.
+The private chat review uses the same form or offers **Start again**
+for eligible failures.
 [Planning and invitation rules](14-guild.md#planning-and-invitations) apply.
 
 Invitation links put the invitation in a fragment. The app strips it

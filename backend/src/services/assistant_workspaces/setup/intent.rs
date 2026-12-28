@@ -13,6 +13,8 @@ use crate::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::services::assistant_workspaces) enum Kind {
     Settings,
+    Action,
+    Archive,
     Link,
     End,
     Leave,
@@ -25,6 +27,7 @@ impl Kind {
             Self::Link => cma::LINK,
             Self::End => cma::END,
             Self::Settings => SETTINGS,
+            Self::Action | Self::Archive => ACTION,
             Self::Leave => LEAVE,
             Self::Computer => "nyxid__workspace_computer",
             Self::AddComputer => ADD_COMPUTER,
@@ -34,6 +37,8 @@ impl Kind {
         match self {
             Self::Link => "Review permission for a CMA agent in a workspace",
             Self::End => "Review ending a CMA agent’s workspace permission",
+            Self::Action => "Review a workspace change",
+            Self::Archive => "Archive a workspace",
             Self::Settings => "Change the workspace start limit",
             Self::Leave => "Review leaving a workspace",
             Self::Computer => "Connect your computer",
@@ -43,6 +48,8 @@ impl Kind {
     fn prefix(self) -> &'static str {
         if matches!(self, Self::Computer | Self::AddComputer) {
             "computer-"
+        } else if matches!(self, Self::Action | Self::Archive) {
+            "action-"
         } else if self == Self::Settings {
             "settings-"
         } else if self == Self::Leave {
@@ -55,8 +62,8 @@ impl Kind {
         match self {
             Self::Computer => false,
             Self::Link | Self::AddComputer => true,
-            Self::End | Self::Settings => mode == AccessMode::AskEveryTime,
-            Self::Leave => {
+            Self::End | Self::Settings | Self::Action => mode == AccessMode::AskEveryTime,
+            Self::Leave | Self::Archive => {
                 acks::owner_confirmation_required(mode, acks::OwnerActionClass::Destructive)
             }
         }
@@ -105,7 +112,12 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     let mut payload = json!({"args":args,"deployment":target});
     if matches!(
         action,
-        Kind::Leave | Kind::Computer | Kind::AddComputer | Kind::Settings
+        Kind::Leave
+            | Kind::Computer
+            | Kind::AddComputer
+            | Kind::Settings
+            | Kind::Action
+            | Kind::Archive
     ) {
         payload["tool"] = json!(action.tool());
     }
@@ -170,6 +182,8 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
                     &stored,
                     if matches!(action, Kind::Computer | Kind::AddComputer) {
                         "workspace_computer_requested"
+                    } else if matches!(action, Kind::Action | Kind::Archive) {
+                        "workspace_action_requested"
                     } else if action == Kind::Settings {
                         "workspace_settings_requested"
                     } else if action == Kind::Leave {
@@ -197,12 +211,18 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
         return Ok(json!({"acknowledgement_id":id,"status":"pending",
             "instructions":"Ask the owner to confirm the card. In Heca open Settings and Share an agent, then select its key on the card. Keep Heca open. For Claude Code or Codex use the settings file after adding. Agents on this computer can also give work. Never request a key value or claim completion. End the turn."}));
     }
-    if matches!(action, Kind::Leave | Kind::Settings) {
+    if matches!(
+        action,
+        Kind::Leave | Kind::Settings | Kind::Action | Kind::Archive
+    ) {
         let mut response = if card {
             json!({"acknowledgement_id":id,"status":"pending"})
         } else {
             json!({"button_id":id,"status":"owner_click_required"})
         };
+        if matches!(action, Kind::Action | Kind::Archive) {
+            return Ok(response);
+        }
         if action == Kind::Settings {
             response["instructions"] = json!(
                 "Explain the old and proposed start limit. The owner or administrator clicks once to apply it. End the turn. Do not claim the change has happened."
@@ -272,6 +292,13 @@ pub(in crate::services::assistant_workspaces) async fn open_for(
     let action = match payload["args"].get("action").and_then(Value::as_str) {
         Some("link" | "renew") if kind == Kind::End => Kind::Link,
         Some("stop" | "unlink") if kind == Kind::End => Kind::End,
+        None if kind == Kind::Action && payload["tool"] == ACTION => {
+            if payload["args"]["operation"] == "archive" {
+                Kind::Archive
+            } else {
+                Kind::Action
+            }
+        }
         None if kind == Kind::Settings && payload["tool"] == SETTINGS => Kind::Settings,
         None if kind == Kind::Leave && payload["tool"] == LEAVE => Kind::Leave,
         None if kind == Kind::Computer && button && payload["tool"] == Kind::Computer.tool() => {
@@ -332,6 +359,8 @@ impl Intent {
         let button = self.button;
         let event = if self.action == Kind::AddComputer {
             "workspace_computer_confirmed"
+        } else if matches!(self.action, Kind::Action | Kind::Archive) {
+            "workspace_action_confirmed"
         } else if self.action == Kind::Settings {
             "workspace_settings_confirmed"
         } else if self.action == Kind::Leave {

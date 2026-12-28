@@ -971,6 +971,7 @@
   "Workflow queued": "工作流程已排入佇列",
   "Working on your workflow…": "正在處理你的工作流程…",
   "Workspace ID": "工作區 ID",
+  "Workspace action": "工作區操作",
   "Workspace approval behavior is unavailable. Retry to see the effective setting.": "無法取得工作區核准方式。請重試以檢視生效設定。",
   "Workspace description": "工作區描述",
   "Workspace members will see this description. The model and skill names stay private.": "工作區成員可以看到此描述。模型和技能名稱保持私密。",

@@ -1274,6 +1274,7 @@
   "Start immediately for {{authors}}": "立即啟動以下作者的工作：{{authors}}",
   "Start voice": "開始語音",
   "Start work": "開始工作",
+  "Started from {{key}}": "源自 {{key}}",
   "Status recorded": "已記錄狀態",
   "Status refreshes for up to one minute while this page is active. Use Refresh machine status for a later check.": "此頁面處於使用中狀態時，狀態最多會重新整理一分鐘。之後如需檢查，請使用「重新整理機器狀態」。",
   "Status stream {{value1}}": "狀態串流 {{value1}}",

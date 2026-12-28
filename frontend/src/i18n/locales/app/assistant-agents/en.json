@@ -971,6 +971,7 @@
   "Workflow queued": "Workflow queued",
   "Working on your workflow…": "Working on your workflow…",
   "Workspace ID": "Workspace ID",
+  "Workspace action": "Workspace action",
   "Workspace approval behavior is unavailable. Retry to see the effective setting.": "Workspace approval behavior is unavailable. Retry to see the effective setting.",
   "Workspace description": "Workspace description",
   "Workspace members will see this description. The model and skill names stay private.": "Workspace members will see this description. The model and skill names stay private.",

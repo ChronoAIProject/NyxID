@@ -1,3 +1,4 @@
+import { WorkspaceDecision } from "./workspace-action";
 import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { useCardTranslation } from "@/components/assistant/card-language";
 import type { translateUi as translate } from "@/i18n/use-ui-translation";
@@ -116,6 +117,10 @@ export function NyxAgentAcknowledgementCard({
     return <ComputerDecision proposal={acknowledgement.id} key={acknowledgement.id}
       disabled={deciding} deny={() => onDecision("deny")} />;
   }
+  if (!expired && acknowledgement.status === "pending" && acknowledgement.tool_name === "nyxid__workspace_action") {
+    return <WorkspaceDecision proposal={acknowledgement.id} key={acknowledgement.id}
+      disabled={deciding} deny={() => onDecision("deny")} />;
+  }
   if (!expired && acknowledgement.status === "pending" && acknowledgement.tool_name === "nyxid__workspace_settings") {
     return <StartLimitDecision proposal={acknowledgement.id} key={acknowledgement.id}
       disabled={deciding} deny={() => onDecision("deny")} />;
@@ -151,6 +156,7 @@ export function NyxAgentAcknowledgementCard({
   if (acknowledgement.status !== "pending" || confirmationsBypassed || expired) {
     const row = expired && !confirmationsBypassed ? { ...acknowledgement, status: "expired" as const } : acknowledgement;
     const receiptSummary = row.tool_name === "nyxid__workspace_settings" ? translateUi("Change start limit")
+      : row.tool_name === "nyxid__workspace_action" ? translateUi("Workspace action")
       : row.tool_name === "nyxid__workspace_leave" ? translateUi("Leave workspace")
       : row.tool_name === "nyxid__workspace_add_computer" ? translateUi("Add an agent from your computer")
       : row.automation_update

@@ -13,7 +13,7 @@ import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { agent, id, memberId, message, page, position, itemId, workspaceId, type Action, type Agent, type WorkspaceMessage } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
@@ -173,7 +173,7 @@ function saveWork(rows: Receipt[]) {
   } catch { /* Keep the in-memory key if the tab blocks storage. */ }
 }
 
-function createDigest(board: Session & { workspace?: string }, action: Extract<Action, { kind: "create" }>) {
+function createDigest(board: Session & { workspace?: string }, action: Extract<Action, { kind: "create" | "copy" }>) {
   return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([board.user, board.workspace, action]))));
 }
 
@@ -263,7 +263,8 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
           z.union([z.object({ deleted: z.literal(true) }), z.object({ enabled: z.boolean(), revision: z.number().positive() })]).parse(response);
         }
         if (action.kind === "confirm_answer") return z.object({ outcome: z.enum(["sent", "settled", "changed", "refused"]) }).parse(response).outcome;
-        if (action.kind === "leave" || action.kind === "start_limit") z.object({ ok: z.literal(true) }).parse(response);
+        if (action.kind === "leave" || action.kind === "start_limit" || action.kind === "archive" ||
+          action.kind === "restore" || (action.kind === "workspace_action" && action.expected !== "copy")) z.object({ ok: z.literal(true) }).parse(response);
       } catch (error) {
         // A lost browser reply needs a read, never a second submission.
         // The server already checked an explicitly unconfirmed outcome.
@@ -291,9 +292,9 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
           })) }),
         );
       }
-      return action.kind === "create" ? z.object({ id: itemId }).parse(response).id
+      return action.kind === "create" || action.kind === "copy" || (action.kind === "workspace_action" && action.expected === "copy") ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
-    }, action.kind === "create" ? createDigest(board, action) : undefined),
+    }, action.kind === "create" || action.kind === "copy" ? createDigest(board, action) : undefined),
     onSuccess: (value, action) => {
       onConfirmed?.(value);
       if (action.kind === "link_agent_key" || action.kind === "remove_agent_key") {
@@ -303,7 +304,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
         void refresh();
         return;
       }
-      if (action.kind === "recurring" && "proposal" in action) {
+      if (action.kind === "workspace_action" || (action.kind === "recurring" && "proposal" in action)) {
         // The review page already shows the result. Refresh the board, excluding the link itself.
         return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey.at(-1) === undefined });
       }

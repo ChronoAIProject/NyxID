@@ -116,6 +116,39 @@ existing organization workspace means `invite_only`. Work is open unless
 its status is completed, failed, canceled or rejected. Apply this rule to a
 parent when deciding whether a failed part can start again.
 
+Members can use closed work as new work. Read the source item again as
+the person and match workspace, ID, terminal status and revision. Start
+an independent root with the original title, goal, acceptance criteria,
+expected values, review and revision limit. Keep a lead review in the
+department of the new recipient or, for a direct assignment, the original
+department. Disclose an unknown review type and omit it. Require a new
+recipient and accept only a fresh, future due date or none. Leave out
+inputs, participants, comments, results, dependencies and parts. Store
+only the source ID in `extensions["nyxid.ai/started_from"]`. Resolve that
+reference as the current reader in the same workspace before showing
+the original key. Never trust an extension as a grant.
+
+Only an owner can archive or restore. Check live membership before
+reading the workspace and send only the new state under `If-Match`.
+Read back an uncertain reply. Archiving ends invitations and withdraws
+open workspace questions. Work item questions stay open. Running and
+queued work can continue. Leave computer connections in place. NyxID
+sharing needs an active workspace and may require renewed confirmation.
+Schedules skip missed times and resume at their next occurrence. Webhook
+messages during the archive are lost. Restore can reach the owner's
+active workspace limit.
+
+In a private chat, `nyxid__workspace_action` prepares archive, restore
+or repeat. Repeat takes the work key or ID. A failed item restarts when
+the member can plan it and its parent is open or absent. Warn that
+actions can repeat. Otherwise offer a new assignment from closed work.
+Use a ten-minute sealed proposal bound to the person, conversation,
+deployment, membership and workspace and item revisions. The signed-in
+review and submission both check those facts and the operation. Consume
+once before sending. Archive is destructive. Restore and repeat are
+changes. The approval itself sends the request when the mode calls for
+approval. In other modes the person uses a single action button.
+
 An interrupted assignment with a local restart pause offers **Resume work**
 on its detail page. Match the current authorization wait to the workspace,
 item and latest claim fence. Return only the paused run ID. On confirmation,
@@ -832,6 +865,11 @@ recorded contact. For an explicit request for settings, `owner_requested_setting
 also includes agents seen before. The picker belongs to that turn. It uses
 the same private runtimes and ownership checks in either case. Last contact
 does not expire and says nothing about whether the agent can work now.
+With `agent_id` the tool instead prepares three quoted replacement lines
+for an existing keyless computer agent. Verify ownership and the private
+runtime through the delegated GET reader. Keep unspecified settings and
+return only `name`, `description` and `offered_by` as data. The person keeps
+the same agent ID and restarts the runner.
 `workspace_add_computer` prepares a one-use confirmation in every access mode.
 Only a signed-in owner can read the settings or confirm an addition. No model
 call receives a person token or writes a registration.

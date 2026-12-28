@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { WorkspaceDecision } from "../workspace-action";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, CheckCircle2, ChevronRight, Coins, Pencil, ShieldCheck, Users } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
@@ -22,7 +23,7 @@ import { AnswerCard } from "./answer";
 import { StartLimitDecision } from "../workspace-start-limit";
 import { SharingDraft } from "./sharing";
 
-type Receipt = { id: string; message?: string; text: string };
+type Receipt = { id: string; message?: string; text: ReactNode };
 
 export default function WorkspaceProposals({ replyTurn, messageKey, ...scope }: Scope & { replyTurn?: string; messageKey?: string }) {
   useUiTranslation();
@@ -31,13 +32,13 @@ export default function WorkspaceProposals({ replyTurn, messageKey, ...scope }: 
   // A live refresh can retire a button before its mutation returns. Only a
   // confirmed response may replace it with a result in this conversation.
   const [receipts, save] = useState<Receipt[]>([]);
-  const result = (id: string) => (text: string) => save(previous => [
+  const result = (id: string) => (text: ReactNode) => save(previous => [
     ...previous.filter(item => item.id !== id && item.message === messageKey),
     { id, message: messageKey, text },
   ]);
   const pending = (id: string) => !receipts.some(item => item.id === id);
   const { proposals: rows = [], sharing, cma_button: cma, leave_button: leave, computer_button: computer,
-    settings_button: settings, answers } = list.error ? {} : list.data ?? {};
+    settings_button: settings, action_button: action, answers } = list.error ? {} : list.data ?? {};
   const current = rows.find(row => row.proposal_id === selected) ?? rows[0];
   return <>
     {list.error && <Problem error={list.error} retry={() => void list.refetch()} />}
@@ -51,10 +52,11 @@ export default function WorkspaceProposals({ replyTurn, messageKey, ...scope }: 
       <Current key={current.proposal_id} reference={current} scope={scope} reload={() => void list.refetch()} />
     </div>}
     {receipts.map(item => item.message === messageKey &&
-      <p key={item.id} role="status" className="type-body">{item.text}</p>)}
+      <div key={item.id} role="status" className="type-body">{item.text}</div>)}
     {computer && <ComputerDecision key={computer} proposal={computer} conversation={scope.conversation} replyTurn={replyTurn} />}
     {answers?.map(answer => pending(answer.code) &&
       <AnswerCard key={answer.code} answer={answer} scope={scope} onResult={result(answer.code)} />)}
+    {action && pending(action) && <WorkspaceDecision key={action} proposal={action} conversation={scope.conversation} onResult={result(action)} />}
     {settings && pending(settings) && <StartLimitDecision key={settings} proposal={settings} conversation={scope.conversation} onResult={result(settings)} />}
     {leave && pending(leave) && <LeaveDecision key={leave} proposal={leave} conversation={scope.conversation} onResult={result(leave)} />}
     {cma && pending(cma) && <CmaDecision key={cma} id={cma} conversation={scope.conversation} onResult={result(cma)} />}

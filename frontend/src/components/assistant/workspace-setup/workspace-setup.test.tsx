@@ -957,3 +957,31 @@ it("keeps the confirmed result when the list retires the button during submissio
   expect(screen.queryByText("Start limit changed.")).toBeNull();
   expect(details).toBeVisible();
 });
+
+it.each(["archive", "restore"])("applies %s once in the private chat with a signed click", async operation => {
+  const proposal = "action-" + id;
+  let reads = 0;
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true });
+    }
+    if (endpoint.startsWith(base)) return Response.json({ proposals: [], action_button: proposal });
+    const url = new URL(endpoint, "http://localhost");
+    expect(url.searchParams.get("view")).toBe("workspace_action");
+    expect(url.searchParams.get("proposal")).toBe(proposal);
+    reads++;
+    return Response.json({ workspace: "wsp_00000000000000000000000000", name: "Studio", conversation,
+      button: true, operation, member: "mem_00000000000000000000000000" });
+  };
+  const actor = mount();
+  expect(await screen.findByText("Studio")).toBeVisible();
+  if (operation === "archive") expect(screen.getByText(/Close open work first/)).toBeVisible();
+  else expect(screen.getByText(/Send new invitations/)).toBeVisible();
+  expect(writes).toHaveLength(0);
+  await actor.click(click(operation === "archive" ? "Confirm archive" : "Restore workspace"));
+  expect(await screen.findByText(operation === "archive" ? "Workspace archived." : "Workspace restored.")).toBeVisible();
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.data.action).toEqual({ kind: "workspace_action", proposal, expected: operation });
+  expect(reads).toBe(1);
+});

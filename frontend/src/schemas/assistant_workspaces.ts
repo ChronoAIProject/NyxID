@@ -47,6 +47,7 @@ export const localWait = z.object({
 }).optional();
 export type LocalWait = NonNullable<z.infer<typeof localWait>>;
 export const agent = z.object({
+  supports_expected_values: z.boolean().optional(),
   leadership: z.union([
     z.object({ status: z.enum(["ready", "owner", "administrator", "unavailable", "saving"]) }),
     z.object({ status: z.literal("grant"), review: z.string().min(1), restricted_chat: z.boolean().optional() }),
@@ -93,6 +94,9 @@ const cost = z.object({
   spend_micros: counter.nullish(),
 });
 export const workItem = z.object({
+  revision: z.number().int().positive().optional(),
+  due_at: z.string().nullish(),
+  started_from: z.object({ id: itemId, key: z.string() }).optional(),
   cost: z.object({ item: cost, parts: cost.nullish() }).optional(),
   local_wait: localWait,
   limits,
@@ -202,6 +206,9 @@ type RecurringCommand = {
   assignee?: string; expected_lead?: string; cron?: string; time_zone?: string; missed?: string; overlap?: string;
 };
 export type Action =
+  | { kind: "copy"; item: string; revision: number; assignee: string; due_at?: string }
+  | { kind: "archive" | "restore"; revision: number }
+  | { kind: "workspace_action"; proposal: string; expected: "archive" | "restore" | "restart" | "copy"; assignee?: string; due_at?: string }
   | { kind: "recurring"; command: RecurringCommand }
   | { kind: "recurring"; proposal: string; review: string }
   | { kind: "switch_agent"; agent: string; revision: number; enabled: boolean }

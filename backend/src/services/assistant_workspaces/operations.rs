@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use super::{AppState, Person, Uuid};
 use crate::errors::AppError;
 
+pub(super) mod actions;
 mod activity;
 pub(crate) mod cma;
 mod computer;
@@ -150,6 +151,7 @@ enum View {
     GithubIssues,
     GithubConnections,
     StartLimit,
+    WorkspaceAction,
     Leave,
     Activity,
     Usage,
@@ -234,6 +236,25 @@ enum Action {
     ConfirmAnswer {
         conversation: String,
         code: String,
+    },
+    #[serde(rename = "workspace_action")]
+    ReviewProposal {
+        proposal: String,
+        expected: String,
+        assignee: Option<Assignment>,
+        due_at: Option<Timestamp>,
+    },
+    Copy {
+        item: WorkItemId,
+        revision: Revision,
+        assignee: Assignment,
+        due_at: Option<Timestamp>,
+    },
+    Archive {
+        revision: Revision,
+    },
+    Restore {
+        revision: Revision,
     },
     StartLimit {
         proposal: String,
@@ -571,6 +592,12 @@ struct Connection {
 
 #[derive(Deserialize, Serialize)]
 struct Item {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<Revision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due_at: Option<Timestamp>,
+    #[serde(default, skip_serializing)]
+    extensions: std::collections::BTreeMap<String, Value>,
     #[serde(skip_serializing)]
     usage: Option<guild_client::contract::common::Used>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1194,7 +1221,10 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Box::pin(computer::read(state, person, query)).await;
     }
     if query.proposal.is_some()
-        && !matches!(query.view, View::Leave | View::Recurring | View::StartLimit)
+        && !matches!(
+            query.view,
+            View::Leave | View::Recurring | View::StartLimit | View::WorkspaceAction
+        )
     {
         return Err(Error::Invalid);
     }
@@ -1278,6 +1308,18 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 cursor,
                 proposal,
                 matches!(view, View::GithubIssues),
+            ))
+            .await;
+        }
+        View::WorkspaceAction => {
+            if workspace.is_some() || item.is_some() || cursor.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(actions::review(
+                state,
+                person,
+                &proposal.ok_or(Error::Invalid)?,
+                None,
             ))
             .await;
         }
@@ -1393,6 +1435,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         | View::GithubIssues
         | View::GithubConnections
         | View::StartLimit
+        | View::WorkspaceAction
         | View::Leave => Err(Error::Invalid),
         View::Identity => {
             let me: Me = parse(&bytes)?;
@@ -1522,6 +1565,16 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 .ok();
             }
             let mut row = value(&detail)?;
+            if let Some(link) = Box::pin(actions::source_link(
+                state,
+                person,
+                workspace.as_ref().ok_or(Error::Invalid)?,
+                &detail,
+            ))
+            .await
+            {
+                row["started_from"] = link;
+            }
             if let (Some(usage), Some(root)) = (detail.usage, detail.root_id.as_ref()) {
                 row["cost"] = Box::pin(cost::Reader::Page(state, person).detail(
                     workspace.as_ref().ok_or(Error::Invalid)?,
@@ -1626,6 +1679,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         Action::Leave { .. }
             | Action::AddComputer { .. }
             | Action::StartLimit { .. }
+            | Action::ReviewProposal { .. }
             | Action::ConfirmAnswer { .. }
     ) && new_workspace != ws.is_none()
     {
@@ -1684,6 +1738,56 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 person,
                 &conversation,
                 &code,
+            ))
+            .await;
+        }
+        Action::ReviewProposal {
+            proposal,
+            expected,
+            assignee,
+            due_at,
+        } => {
+            if ws.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(actions::review(
+                state,
+                person,
+                &proposal,
+                Some(actions::Decision {
+                    key,
+                    expected,
+                    assignee,
+                    due_at,
+                }),
+            ))
+            .await;
+        }
+        Action::Copy {
+            item,
+            revision,
+            assignee,
+            due_at,
+        } => {
+            return Box::pin(actions::copy(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                item,
+                revision,
+                actions::NewWork { assignee, due_at },
+                key,
+            ))
+            .await;
+        }
+        Action::Archive { revision } | Action::Restore { revision } => {
+            return Box::pin(actions::lifecycle(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                revision,
+                matches!(action, Action::Archive { .. }),
+                key,
             ))
             .await;
         }

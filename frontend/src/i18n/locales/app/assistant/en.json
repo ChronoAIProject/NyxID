@@ -1274,6 +1274,7 @@
   "Start immediately for {{authors}}": "Start immediately for {{authors}}",
   "Start voice": "Start voice",
   "Start work": "Start work",
+  "Started from {{key}}": "Started from {{key}}",
   "Status recorded": "Status recorded",
   "Status refreshes for up to one minute while this page is active. Use Refresh machine status for a later check.": "Status refreshes for up to one minute while this page is active. Use Refresh machine status for a later check.",
   "Status stream {{value1}}": "Status stream {{value1}}",

@@ -1274,6 +1274,7 @@
   "Start immediately for {{authors}}": "立即启动以下作者的工作：{{authors}}",
   "Start voice": "开始语音",
   "Start work": "开始工作",
+  "Started from {{key}}": "源自 {{key}}",
   "Status recorded": "已记录状态",
   "Status refreshes for up to one minute while this page is active. Use Refresh machine status for a later check.": "此页面处于活动状态时，状态最多会刷新一分钟。之后如需检查，请使用“刷新机器状态”。",
   "Status stream {{value1}}": "状态流 {{value1}}",

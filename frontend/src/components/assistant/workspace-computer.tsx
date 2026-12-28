@@ -83,6 +83,8 @@ function Settings({ board, agent, proposal }: { board: Board } & Destination) {
       <li className="space-y-2">
         <p>{proposal ? t("Save this as guild-runner.toml. Set the repository path for each agent and keep every agent ID unchanged.") : t("Save this as guild-runner.toml. Replace the repository path with the path to your Git repository. Keep the agent ID unchanged.")}</p>
         <p>{t("Already have a guild-runner.toml here? Copy only the [[agents]] parts into it and restart the runner.")}</p>
+        <p>{t("To change an existing agent, edit name, description and offered_by in its [[agents]] section. Keep id unchanged and restart the runner.")}</p>
+        <p>{t("Use owner for only you, department for people in the same department, or workspace for everyone here. This controls who can assign work.")}</p>
         {agents.map(row => {
           const { program, access } = choices[row.id] ?? defaults(row);
           const change = (value: Runner) => setChoices(previous => ({ ...previous, [row.id]: value }));

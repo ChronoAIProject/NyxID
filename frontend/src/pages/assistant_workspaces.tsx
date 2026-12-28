@@ -2,6 +2,7 @@ import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
 import { useStartsMaximum } from "@/hooks/use-workspace-starts";
 import { WorkspaceCosts } from "@/components/assistant/workspace-costs";
+import { CopyWork, WorkspaceLifecycle } from "@/components/assistant/workspace-action";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
@@ -344,7 +345,7 @@ function Directory({ session }: { session: Session }) {
       {!!active.length && <WorkspaceList places={active} organizations={places.data.organizations} />}
       {!!archived.length && <details className="border-t border-hairline">
         <summary className="cursor-pointer py-3 type-section-heading">{translateUi("Archived")} ({archived.length})</summary>
-        <WorkspaceList places={archived} organizations={places.data.organizations} />
+        <WorkspaceList session={session} places={archived} organizations={places.data.organizations} />
       </details>}
     </> : <div className="py-16 text-center">
       <Layers3 className="mx-auto mb-3 size-7 text-text-tertiary" />
@@ -359,19 +360,23 @@ function Directory({ session }: { session: Session }) {
   </>;
 }
 
-function WorkspaceList({ places, organizations }: { places: Membership[]; organizations: Record<string, string> }) {
+function WorkspaceList({ places, organizations, session }: { session?: Session; places: Membership[]; organizations: Record<string, string> }) {
   const [limit, setLimit] = useState(30);
   return <div>
     {places.slice(0, limit).map((place) => {
       const Icon = place.owner.type === "organization" ? Building2 : UserRound;
-      return <Link key={place.id} to={route} search={{ workspace: place.id }} className={`${row} group hover:bg-overlay`}>
+      return <div key={place.id} className="flex flex-wrap items-center gap-2">
+      <Link to={route} search={{ workspace: place.id }} className={`${row} min-w-0 flex-1 group hover:bg-overlay`}>
         <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-overlay text-primary-text"><Icon className="size-5" /></span>
         <span className="min-w-0 flex-1"><span className="block type-card-title">{place.name}</span>
           <span className={secondary}>{ownerLabel(place.owner)}
             {place.owner.id && organizations[place.owner.id] && ` · ${organizations[place.owner.id]}`}
             {!place.entered && ` · ${translateUi("Open to members")}`}{place.state !== "active" && ` · ${label(place.state)}`}</span></span>
         <span className="type-secondary">{label(place.role)}</span><ChevronRight className="size-4 shrink-0 text-text-tertiary group-hover:text-foreground" />
-      </Link>;
+      </Link>
+      {session && place.state === "archived" && place.role === "owner" && place.entered &&
+        <WorkspaceLifecycle board={{ ...session, workspace: place.id }} workspace={place} />}
+      </div>;
     })}
     {limit < places.length && <Button className="mt-4" onClick={() => setLimit(limit + 30)}>{translateUi("Load more")}</Button>}
   </div>;
@@ -475,6 +480,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           <BoardSwitch workspace={board.workspace} activity={activity} />
           {!activity && <>
           {manage && <WorkspaceForm session={board} workspace={workspace} picker={picker}>
+            {role === "owner" && writable && <WorkspaceLifecycle board={board} workspace={workspace} />}
             <section className="border-t border-hairline pb-4 pt-4 [overflow-wrap:anywhere] md:pb-0">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <h3 className="type-section-heading">{translateUi("People with access")}</h3>
@@ -488,6 +494,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
               <More query={members} />
             </section>
           </WorkspaceForm>}
+          {role === "owner" && workspace.state === "archived" && !workspace.stopped &&
+            <WorkspaceLifecycle board={board} workspace={workspace} />}
           {picker.member && <LeaveWorkspace board={board} />}
           {writable && <Change board={board} kind="create" picker={picker} />}
           </>}
@@ -783,6 +791,10 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         to={route} search={{ workspace: board.workspace, item: item.id, map: "work" }}>
         <Network className="size-4" />{translateUi("Show on map")}
       </Link>
+      {item.started_from && <Link className="mt-2 block type-action-link text-primary-text"
+        to={route} search={{ workspace: board.workspace, item: item.started_from.id }}>
+        {translateUi("Started from {{key}}", { key: item.started_from.key })}
+      </Link>}
       {waitFor(item, picker) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item, picker)}</p>}
       {item.holds.includes("limit") && <LimitHold board={board} item={item} unit={picker.workspace.spend_unit}
         settings={picker.manage && writable && <WorkspaceForm session={board} workspace={picker.workspace} picker={picker} />} />}
@@ -797,6 +809,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       <Capacity wait={item.local_wait} />
       <WorkCost cost={item.cost} unit={picker.workspace.spend_unit} />
       {away && <OfflineWork label={away} />}
+      {writable && !open && item.revision && <CopyWork board={board} item={item} member={member} />}
       {canPlan && <div className="mt-3 flex flex-wrap gap-2">
         {canStart && <Change board={board} kind="start" item={item} target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
         {["queued", "backlog", "working"].includes(item.status) &&

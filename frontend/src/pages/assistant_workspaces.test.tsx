@@ -151,7 +151,7 @@ beforeEach(() => {
       if (sent.action.kind === "create" && response === 0) throw new TypeError("Lost reply");
       if (sent.action.kind === "recurring") return Response.json(response === 200 ?
         sent.action.command?.action === "delete" ? { deleted: true } : { id: schedule.id, enabled: true, revision: 4 } : { error: refusal }, { status: response });
-      if (sent.action.kind === "leave" && response === 200) return Response.json({ ok: true });
+      if (["archive", "restore", "leave"].includes(sent.action.kind) && response === 200) return Response.json({ ok: true });
       if (sent.action.kind === "switch_agent" && response === 200) {
         return Response.json({ ...agent, revision: sent.action.revision + 1, enabled: sent.action.enabled });
       }
@@ -3651,6 +3651,7 @@ it("shows settings only for my agent, opens read only and copies the selected fi
   const dialog = within(screen.getByRole("dialog"));
   expect(await dialog.findByText("Not connected yet")).toBeVisible();
   expect(dialog.getByLabelText("guild-runner.toml")).toHaveTextContent("claude-read");
+  expect(dialog.getByText(/name, description and offered_by/)).toHaveTextContent(/restart/i);
   expect(dialog.getByRole("link", { name: "Get the runner" })).toHaveAttribute("href", expect.stringContaining("docs/runner.md#get-the-runner"));
   expect(dialog.queryByRole("option", { name: "Full access" })).toBeNull();
   await u.selectOptions(dialog.getByRole("combobox", { name: "Coding tool" }), "codex");
@@ -3800,4 +3801,109 @@ it("separates the cost of the item from incomplete parts without displaying a fa
   expect(await screen.findByText(/0\.000001 credits/)).toBeVisible();
   expect(screen.getByText(/All parts · Unknown/)).toBeVisible();
   expect(screen.queryByText(/All parts · 0 credits/)).toBeNull();
+});
+
+it.each(["canceled", "completed", "rejected", "failed"])("offers %s work as a new item, with a fresh assignee", async state => {
+  location.item = item;
+  status = state;
+  const mock = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = request => request.endpoint.includes("view=agents")
+    ? Response.json({ items: [{ ...agent, supports_expected_values: true }, pixel] }) : mock(request);
+  planning = { revision: 12, parent_id: item, due_at: "2020-01-01T00:00:00Z", parent_open: false, assignee: editor,
+    acceptance_criteria: ["Keep the notes"], expected_values: [{ name: "count", type: "number", required: true }] };
+  const u = userEvent.setup();
+  show();
+  await u.click(await screen.findByRole("button", { name: "Use as new work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(await dialog.findByText(entry.goal)).toBeVisible();
+  expect(dialog.getByText("Keep the notes")).toBeVisible();
+  expect(dialog.getByText(/count/)).toBeVisible();
+  expect(dialog.queryByRole("option", { name: /Pixel/ })).toBeNull();
+  expect(dialog.getByLabelText(/New due date/)).toHaveValue("");
+  const button = dialog.getByRole("button", { name: "Create work" });
+  expect(button).toBeDisabled();
+  await u.selectOptions(dialog.getByRole("combobox"), agent.id);
+  const date = dialog.getByLabelText(/New due date/);
+  if (state === "completed") {
+    await u.type(date, "2021-02-03T12:00");
+    await u.click(button);
+    expect(await dialog.findByText("Choose a future date or leave it blank.")).toBeVisible();
+    expect(actions).toEqual([]);
+    await u.clear(date);
+  }
+  await u.click(button);
+  await waitFor(() => expect(actions).toEqual([{ kind: "copy", item, revision: 12, assignee: agent.id }]));
+});
+
+it("shows what archive ends before an owner confirms, with no action for an administrator", async () => {
+  const u = userEvent.setup();
+  for (role of ["admin", "owner"]) {
+    show();
+    await u.click(await screen.findByRole("button", { name: "Workspace settings" }));
+    const dialog = within(screen.getByRole("dialog"));
+    if (role === "admin") {
+      expect(dialog.queryByText("Archive workspace")).toBeNull();
+      cleanup();
+      continue;
+    }
+    await u.click(dialog.getByRole("button", { name:"Archive workspace" }));
+    expect(await screen.findByText(/Open invitations end/)).toBeVisible();
+    expect(screen.getByText(/Running and queued work/)).toBeVisible();
+    expect(actions).toEqual([]);
+    await u.click(screen.getByRole("button",{name:"Confirm archive"}));
+    await waitFor(() => expect(actions[0]).toMatchObject({kind:"archive"}));
+  }
+});
+
+it("shows the source key as a link without including the original work", async () => {
+  location.item = item;
+  const original = item.slice(0, -1) + "2";
+  planning = { started_from: { id: original, key: "PR-12" } };
+  show();
+  expect(await screen.findByRole("link", { name: "Started from PR-12" })).toBeVisible();
+});
+
+it("explains the active workspace limit on restore", async () => {
+  role = "owner";
+  response = 409;
+  refusal = "limit_workspaces_per_owner";
+  const mock = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = request => request.endpoint.includes("view=workspace")
+    ? Response.json({ ...place, state: "archived" }) : mock(request);
+  const u = userEvent.setup();
+  show();
+  await u.click(await screen.findByRole("button", { name: "Restore workspace" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText(/Send new invitations/)).toBeVisible();
+  await u.click(dialog.getByRole("button", { name: "Restore workspace" }));
+  expect(await dialog.findByText(/Archive one first/)).toBeVisible();
+  expect(actions).toEqual([{ kind: "restore", revision: 5 }]);
+});
+
+it("loads the current revision for the selected archived workspace only", async () => {
+  delete location.workspace;
+  const row = { ...place, state: "archived", role: "owner", entered: true };
+  let reads = 0;
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      actions.push(JSON.parse(String(init.body)).action);
+      return Response.json({ ok: true });
+    }
+    if (endpoint.includes("view=mine")) return Response.json({
+      workspaces: [row, { ...row, id: workspace.slice(0, -1) + "2", role: "admin" }],
+      organizations: {}, can_create_for: [],
+    });
+    reads++;
+    return Response.json({ ...row, revision: 27 });
+  };
+  const u = userEvent.setup();
+  show();
+  await u.click(await screen.findByText("Archived (2)"));
+  expect(reads).toBe(0);
+  await u.click(screen.getByRole("button", { name: "Restore workspace" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const submit = await dialog.findByRole("button", { name: "Restore workspace" });
+  expect(reads).toBe(1);
+  await u.click(submit);
+  await waitFor(() => expect(actions).toEqual([{ kind: "restore", revision: 27 }]));
 });

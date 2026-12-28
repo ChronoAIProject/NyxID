@@ -89,6 +89,12 @@ shared.
 workspace keeps its work history. Wait for removal to finish before sharing
 the agent elsewhere.
 
+For an agent on your computer, open **Connect your computer**. In its
+`[[agents]]` section of `guild-runner.toml`, change `name`, `description`
+or `offered_by`. Use `owner` for just you, `department` for your agent’s
+department or `workspace` for everyone in the workspace. Keep `id` and
+restart the runner. NyxBot can write those three lines for you.
+
 ## Choose a coordinator or department lead
 
 An owner or administrator can choose a **Coordinator** in **Workspace
@@ -152,6 +158,18 @@ message goes to the coordinator. The agent can receive it while working
 or on its next turn. A message grants no new access and never restarts
 work. In **Ask every time**, check the recipient and the exact text before
 you allow the send.
+
+## Do the work again
+
+Open a finished or canceled item and choose **Use as new work**.
+Pick who gets it and set a new due date if you need one. Check the
+goal, criteria, reviewer and required results. Comments, results and
+parts stay with the original. **Started from** takes you back to it.
+
+You can also tell NyxBot “Do OPS-42 again.” For a failed item you
+can restart, check what the agent already did before choosing
+**Start again**. Those actions may happen again. Otherwise NyxBot
+prepares a new item for you.
 
 ## Start work on a schedule
 
@@ -234,6 +252,21 @@ limits is left. Open an item to see its own cost and the cost of all
 its parts separately. Ask NyxBot for this month’s total, or for costs by
 goal or agent. Months use UTC. A hidden or unknown cost does not mean
 the work was free. Some agents report no cost, so totals can be low.
+
+## Archive and restore
+
+As an owner, choose **Archive workspace** in **Workspace settings**
+or ask NyxBot. Running and queued work can continue. Close open work
+first if you want it to stop. Computers stay connected. Agents shared
+through NyxID lose access. Invitations expire and workspace questions
+are withdrawn. Questions on individual items stay open. Schedules
+skip missed times and webhook messages are lost while archived.
+
+Open **Archived**, select the workspace and choose **Restore workspace**,
+or ask NyxBot to restore it. If you’ve reached the active workspace limit,
+archive another one first. Send new invitations, ask withdrawn questions
+again and check which agents need new sharing permission. Schedules
+resume at the next scheduled time.
 
 ## Open settings from another product
 
