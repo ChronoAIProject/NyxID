@@ -104,7 +104,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
   const names = new Map([...teams.flatMap(p => p.departments), ...departments.rows].map(d => [d.id, d.name]));
   const agentNames = new Map([...roster].map(([id, a]) => [id, a.name]));
   for (const a of agents.rows) agentNames.set(a.id, who({ type: "agent", id: a.id }));
-  const holder = (item: Item) => item.service_wait?.agent ?? held.get(item.id) ??
+  const holder = (item: Item) => item.service_wait?.agent ?? item.approval_agent ?? held.get(item.id) ??
     (item.assignee?.type === "agent" ? item.assignee.id : undefined);
   const group = (item: Item) => item.department_id ?? (item.assignee?.type === "department" ? item.assignee.id : undefined);
   const goal = (item: Item) => item.root_id ?? item.id;
@@ -132,8 +132,9 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
   }
   const goalChoices = [...goals].sort(([a], [b]) => a < b ? 1 : -1);
 
-  // A question or approval can refer to work beyond any open list’s last loaded page.
-  const more = { todo: [backlog, queued], working: [working], waiting: [paused], you: [waits, ...open], review: [review], done: finished };
+  // Waiting items with live jobs can appear in progress. A question or
+  // approval can refer to work beyond any open list’s last loaded page.
+  const more = { todo: [backlog, queued], working: [working, paused], waiting: [paused], you: [waits, ...open], review: [review], done: finished };
   const unread = (column: Column) => more[column].some(q => q.hasNextPage || q.isError || q.interrupted);
 
   function person(item: Item) {

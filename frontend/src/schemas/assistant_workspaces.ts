@@ -110,7 +110,7 @@ export const workItem = z.object({
   closed_at: z.string().nullish(),
   started_from: z.object({ id: itemId, key: z.string() }).optional(),
   cost: z.object({ item: cost, parts: cost.nullish() }).optional(),
-  local_wait: localWait,
+  local_wait: localWait, approval_agent: id("agt").optional(),
   limits,
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
   assignee: actor.nullish(), result, failure,
