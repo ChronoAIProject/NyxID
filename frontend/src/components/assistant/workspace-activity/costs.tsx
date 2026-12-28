@@ -11,7 +11,7 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getCalendarDateFormatter } from "@/lib/formatting-locale";
 import { report, type Group, type Usage } from "@/schemas/workspace-activity";
 import { type Context, Feedback, More } from "./common";
-import { dateRange, localTime, number, reported, spend } from "./format";
+import { creditHelp, creditNote, dateRange, localTime, number, reported, spend } from "./format";
 import { Room } from "./room";
 
 function useReport(board: Board, by: Group, dates: ReturnType<typeof dateRange>) {
@@ -49,7 +49,16 @@ function ceiling(ctx: Context, row: Usage, group: Group) {
     {goal == null && limits.period == null && t("Shared limits")}</>;
 }
 
-function Amount({ row, unit }: { row: Usage; unit?: string | null }) {
+function Amount({ row, unit, agent }: { row: Usage; unit?: string | null; agent?: boolean }) {
+  if (unit === "credit") {
+    if (row.spend_micros == null) return <span>{t("Not visible to you")}</span>;
+    const source = agent ? row.credit_source : undefined;
+    const note = creditNote(row.runs_of_unknown_cost, source, row.tokens);
+    return <>
+      {!(source && note && row.spend_micros === "0") && <span className="tabular-nums">{spend(row.spend_micros, unit)}</span>}
+      {note && <span className="block type-secondary text-muted-foreground">{note}</span>}
+    </>;
+  }
   return <>
     <span className="tabular-nums">{reported(row, unit)}</span>
     {row.runs_of_unknown_cost !== "0" && <span className="block type-secondary text-warning">
@@ -79,14 +88,14 @@ function Breakdown({ ctx, data, group, label, chats }: {
       </div>
       <div className="flex justify-between gap-2 md:block md:text-right">
         <span className="text-muted-foreground md:sr-only">{t("Spent")}</span>
-        <span className="text-right"><Amount row={row} unit={ctx.workspace.spend_unit} /></span>
+        <span className="text-right"><Amount row={row} unit={ctx.workspace.spend_unit} agent={group === "agent"} /></span>
       </div>
       <div className="flex justify-between gap-2 md:block md:text-right">
         <span className="text-muted-foreground md:sr-only">{t("Configured limit")}</span>
         <span className="text-right tabular-nums">{ceiling(ctx, row, group)}</span>
       </div>
       <div className="flex justify-between gap-2 md:block md:text-right">
-        <span className="text-muted-foreground md:sr-only">{t("Who pays")}</span>
+        <span className="text-muted-foreground md:sr-only">{t("Who pays today")}</span>
         <span className="text-right">{payer(ctx, row, group)}</span>
       </div>
     </div>)}
@@ -152,9 +161,10 @@ export function Costs(ctx: Context) {
       <strong className="type-section-heading"><Amount row={total} unit={ctx.workspace.spend_unit} /></strong>
     </div>}
     <More query={summary} label={t("Load more · {{group}}", { group: t("Workspace spend") })} />
-    {available && <p className="type-secondary text-warning">
-      {t("Incomplete · counting began {{time}}.", { time: localTime(available) })}
-    </p>}
+    {ctx.workspace.spend_unit === "credit" && <p className="type-secondary text-muted-foreground">{creditHelp()}</p>}
+    {available && (ctx.workspace.spend_unit === "credit"
+      ? <p className="type-secondary text-muted-foreground">{t("For these dates, counting began {{time}}.", { time: localTime(available) })}</p>
+      : <p className="type-secondary text-warning">{t("Incomplete · counting began {{time}}.", { time: localTime(available) })}</p>)}
     {!loading && !failed.length && !queries.some(q => q.rows.length || q.hasNextPage) &&
       <p className="type-secondary text-muted-foreground">{t("No use reported for these dates.")}</p>}
     <p className="type-secondary text-muted-foreground">
@@ -164,7 +174,7 @@ export function Costs(ctx: Context) {
       <div className="divide-y divide-hairline rounded-2xl border border-hairline px-4 type-secondary md:px-5">
         <div aria-hidden className="hidden grid-cols-[2fr_1fr_1fr_1fr] gap-4 py-2.5 text-right text-muted-foreground md:grid">
           <span className="text-left">{t("Goal, department or agent")}</span>
-          <span>{t("Spent")}</span><span>{t("Configured limit")}</span><span>{t("Who pays")}</span>
+          <span>{t("Spent")}</span><span>{t("Configured limit")}</span><span>{t("Who pays today")}</span>
         </div>
         <Breakdown ctx={ctx} data={roots} group="root" label={t("Goals")} />
         <Breakdown ctx={ctx} data={departments} group="department" label={t("Departments")} />

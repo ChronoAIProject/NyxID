@@ -553,12 +553,13 @@ failure or missing figure leaves the amount hidden. Never infer totals.
   all its descendants. Follow creation order within the root and verify each
   parent before including a part. Never add a sibling. Hide the combined
   amount if any included spend is private. Missing run counts or unpriced
-  runs make positive spend incomplete and zero unknown. A missing page,
-  invalid tree or read beyond 16 pages or four seconds leaves parts unknown.
+  runs keep positive spend `incomplete` and zero `unknown` for older readers.
+  A missing page, invalid tree or read beyond 16 pages or four seconds
+  leaves parts unknown.
   Omit the parts figure for a verified leaf.
 - In a private chat, `guild_list_open_work` with `month` (YYYY-MM UTC)
   reads the workspace total or one breakdown (`by=root` or `by=agent`)
-  through today. Apply the same visibility and counting warnings. A held
+  through today. Apply the same visibility rules and cost notes. A held
   agent has no monthly or item cost view through these tools.
 - `period_use` calls `getPeriodUse` for the workspace and deployment,
   optionally including one `department`. Current rolling run and spend
@@ -579,6 +580,25 @@ Amounts and counters use decimal integer strings. Spend is in millionths
 of the workspace unit. The workspace, department and work reads also expose
 configured spend ceilings. They do not establish the effective balance
 of a goal. No reported total is reconstructed from other rows.
+
+In a credit workspace, show the reported amount and a neutral note for
+`runs_of_unknown_cost` (“2 runs used no NyxID credits”). Explain once
+that agents on their own AI plan use no credits and a pending NyxID
+charge can appear later. A positive incomplete amount without a count
+gets “Some runs may not be counted”. Qualify the item and its parts
+independently, including on the Work map, in private NyxBot answers
+and when reviewing a decision to continue. Keep hidden amounts private.
+Never infer the composition of a total from other rows or another read.
+
+Only a visible agent row with unpriced runs can have `credit_source`.
+Use the person's `listAgents` result for that agent ID. The configured
+NyxID runtime means `pending` (“2 runs not charged yet”). A different
+runtime means `own_plan` (“Own AI plan · 2 runs”), with `tokens` for
+positive input plus output in that period. An unavailable or incomplete
+lookup falls back to the neutral note. Keep any positive reported spend.
+The Costs column identifies who pays today. A dated report does not
+identify historical payers. Other units retain their unknown amounts
+and incomplete-cost warnings.
 
 ### Map reads
 
@@ -1086,9 +1106,10 @@ For a proposed answer to a question, review, routing or decision ask,
 `nyxid__workspace_answer` reads the open ask for the member and prepares
 a private review. Show who asked, the whole question and the exact proposed
 answer. For a decision show the consequences, including the limit and
-reported cost for continuing. Distinguish hidden spend from zero and flag
-potentially incomplete totals when Guild cannot account for the cost of
-every run. If it cannot fit, use the workspace page.
+reported cost for continuing. Distinguish hidden spend from zero and use
+the [same cost notes](#activity-and-costs). Show the continuation and
+credit cost in the conversation’s notice language. If it cannot fit, use
+the workspace page.
 Draft codes (D) last ten minutes. Only the dedicated button or a new
 owner message of the form `yes CODE` can confirm. Ignore case in both
 kinds of code and in `yes`, and allow trailing spaces on confirmations.

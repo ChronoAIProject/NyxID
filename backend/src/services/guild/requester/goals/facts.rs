@@ -478,7 +478,6 @@ pub(super) async fn read(
             return Err(unavailable());
         };
         let (data, cursor) = Box::pin(monthly::read(
-            state,
             c,
             m,
             month,
@@ -735,7 +734,7 @@ pub(super) async fn read(
         if detail && let View::Member(m, _) = &view {
             page["items"][0]["cost"] = Box::pin(m.cost(&items[0])).await;
             page["spend_unit"] = json!(text(&view.info().spend_unit, 32));
-            page["cost_note"] = json!(monthly::NOTE);
+            page["cost_note"] = json!(monthly::note(&view.info().spend_unit));
         }
         // A worker can submit its answer to everyone in the workspace.
         let viewer = c.guild.is_none().then_some(c.user_id.as_str());

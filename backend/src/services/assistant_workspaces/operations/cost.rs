@@ -3,13 +3,46 @@ use super::*;
 use guild_client::contract::{common::Used, work::WorkItemQuery};
 use std::collections::{HashMap, HashSet};
 
-pub(crate) fn amount(spend: Option<u64>, unknown: Option<u64>) -> Value {
+mod agents;
+pub(super) use agents::AgentRuntime;
+
+fn amount(spend: Option<u64>, unknown: Option<u64>) -> Value {
     match (spend, unknown) {
         (None, _) => json!({"status":"hidden"}),
         (Some(v), Some(0)) => json!({"status":"reported", "spend_micros":v.to_string()}),
         (Some(0), _) => json!({"status":"unknown"}),
         (Some(v), _) => json!({"status":"incomplete","spend_micros":v.to_string()}),
     }
+}
+
+// Preserve the legacy status, including "unknown" for an unpriced zero.
+// A credit reader can show the reported portion with the count beside it.
+fn with_count(spend: Option<u64>, unknown: Option<u64>) -> Value {
+    let mut cost = amount(spend, unknown);
+    if let (Some(value), Some(n @ 1..)) = (spend, unknown) {
+        cost["spend_micros"] = json!(value.to_string());
+        cost["runs_of_unknown_cost"] = json!(n.to_string());
+    }
+    cost
+}
+
+pub(crate) fn monthly(row: &Value, unit: &str) -> Value {
+    let parse = |key: &str| row[key].as_str().and_then(|v| v.parse().ok());
+    let spend = parse("spend_micros");
+    let unknown = parse("runs_of_unknown_cost");
+    if unit != "credit" {
+        return amount(spend, unknown);
+    }
+    let mut cost = with_count(spend, unknown);
+    if spend.is_some()
+        && let Some(source) = row.get("credit_source")
+    {
+        cost["credit_source"] = source.clone();
+        if let Some(tokens) = row.get("tokens") {
+            cost["tokens"] = tokens.clone();
+        }
+    }
+    cost
 }
 
 #[derive(Deserialize)]
@@ -82,7 +115,7 @@ impl Reader<'_> {
                     };
                     unknown = unknown
                         .zip(node.usage.runs_of_unknown_cost)
-                        .map(|(s, n)| s.saturating_add(n));
+                        .and_then(|(s, n)| s.checked_add(n));
                 }
                 let included = below || node.id == *id;
                 seen.insert(node.id, included);
@@ -91,7 +124,7 @@ impl Reader<'_> {
                 if !seen.contains_key(id) {
                     return Err(Error::Unavailable);
                 }
-                return Ok((count != 0).then(|| amount(spend, unknown)));
+                return Ok((count != 0).then(|| with_count(spend, unknown)));
             };
             if !cursors.insert(next.clone()) {
                 break;
@@ -115,7 +148,7 @@ impl Reader<'_> {
                 Ok(Ok(v)) => v,
                 _ => Some(json!({"status":"unknown"})),
             };
-        json!({"item":amount(usage.spend_micros,usage.runs_of_unknown_cost),"parts":parts})
+        json!({"item":with_count(usage.spend_micros,usage.runs_of_unknown_cost),"parts":parts})
     }
 }
 
@@ -129,4 +162,24 @@ fn spend_requires_a_visible_amount_and_complete_counts_to_claim_zero() {
         json!({"status":"reported","spend_micros":"0"})
     );
     assert_eq!(amount(Some(1), None)["status"], "incomplete");
+}
+
+#[test]
+fn credit_notes_preserve_status_and_never_supply_a_hidden_or_inferred_zero() {
+    assert_eq!(with_count(None, Some(2)), json!({"status":"hidden"}));
+    assert_eq!(with_count(Some(0), None), json!({"status":"unknown"}));
+    assert_eq!(
+        with_count(Some(1), None),
+        json!({"status":"incomplete","spend_micros":"1"})
+    );
+    assert_eq!(
+        with_count(Some(257000), Some(2)),
+        json!({"status":"incomplete","spend_micros":"257000","runs_of_unknown_cost":"2"})
+    );
+    let row = json!({"spend_micros":"0","runs_of_unknown_cost":"2","credit_source":"own_plan","tokens":"1200000"});
+    assert_eq!(
+        monthly(&row, "credit"),
+        json!({"status":"unknown","spend_micros":"0","runs_of_unknown_cost":"2","credit_source":"own_plan","tokens":"1200000"})
+    );
+    assert_eq!(monthly(&row, "USD"), json!({"status":"unknown"}));
 }

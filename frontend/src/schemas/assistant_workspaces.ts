@@ -90,6 +90,7 @@ const expectedValue = z.object({
 });
 const failure = z.object({ code: z.string().optional(), message: z.string() }).nullish();
 const cost = z.object({
+  runs_of_unknown_cost: counter.optional(),
   status: z.enum(["hidden", "unknown", "reported", "incomplete"]),
   spend_micros: counter.nullish(),
 });

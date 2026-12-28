@@ -340,6 +340,15 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
         ok(live.lock().unwrap().clone())
     }).mount(&server).await;
 
+    f.state
+        .db
+        .collection::<Document>(crate::models::assistant_conversation::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{"workspace_notice_language":"zh-TW"}},
+        )
+        .await
+        .unwrap();
     for (body, mut args, words) in [
         (
             json!({"kind":"review","round":2,"run_id":"run_00000000000000000000000001"}),
@@ -356,6 +365,11 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
             json!({"choice":"cancel"}),
             "Cancel and end this work.",
         ),
+        (
+            json!({"kind":"decision","reason":"attempts","options":["cancel","continue"]}),
+            json!({"choice":"continue"}),
+            "允許這項工作這次超出限制，繼續執行。目前無法查看這項工作的費用。",
+        ),
     ] {
         args["kind"] = body["kind"].clone();
         args["ask_id"] = json!(ASK);
@@ -365,7 +379,12 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
         assert_eq!(result["status"], "owner_confirmation_required");
         let shown = cards(&f.state, &f.owner, &f.row.id).await.unwrap();
         assert_eq!(shown.len(), 1);
-        assert!(shown[0]["text"].as_str().unwrap().contains(words));
+        let text = shown[0]["text"].as_str().unwrap();
+        assert!(text.contains(words));
+        if args["choice"] == "continue" {
+            assert!(text.contains("已達嘗試次數上限。接下來怎麼做？"));
+            assert!(!text.contains("Workspace") && !text.contains("proposed answer"));
+        }
         let id = shown[0]["code"].as_str().unwrap();
         let status = button(&f.state, person, &f.row.id, id).await.unwrap();
         assert_eq!(status["outcome"], "changed");
@@ -383,7 +402,7 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
         .into_iter()
         .filter(|r| r.method == "POST")
         .count();
-    assert_eq!(posts, 3);
+    assert_eq!(posts, 4);
     f.state.db.drop().await.unwrap();
 }
 

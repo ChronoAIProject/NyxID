@@ -1157,9 +1157,10 @@ a page with no matching entries. Work links open the ordinary detail page.
 Costs separate dated spending from live rolling limits. Changing the date
 range leaves current room and event history alone. Department meters load
 on request. Show an unfamiliar meter as **Unknown** alongside the known
-limits, without guessing its unit. A hidden amount says **Not visible to you**. A missing report
-is unknown and a partial report identifies incomplete costs. The page
-identifies who pays by agent ownership. Group rows describe the rule
+limits, without guessing its unit. A hidden amount says **Not visible to you**.
+Apply the [workspace cost notes](14-guild.md#activity-and-costs) to the
+Costs page, selected work on the Map and item detail. Show the current
+payment rule by agent ownership. Group rows describe the rule
 without inferring a payer split. Goal ceilings and shared limits do not
 imply an individual balance or a reset date.
 

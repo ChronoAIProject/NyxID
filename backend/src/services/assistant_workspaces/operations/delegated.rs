@@ -346,11 +346,18 @@ impl WorkspaceFacts<'_> {
             .detail(&self.info.id, &w.root_id, &w.id, w.usage)
             .await
     }
+    pub(super) async fn cost_agents(&self, q: &AgentQuery) -> Result<Page<cost::AgentRuntime>> {
+        self.page("listAgents", q).await
+    }
     pub(crate) async fn usage(
         &self,
+        actor: &str,
         q: &guild_client::contract::usage::UsageQuery,
     ) -> Result<Value> {
-        activity::usage(&self.info.id, q, self.page("getUsage", q).await?)
+        let page = self.page("getUsage", q).await?;
+        cost::Reader::Chat(self)
+            .report(self.state, actor, &self.info.id, q, &page)
+            .await
     }
     pub(crate) async fn item(&self, key: &str) -> Result<WorkItem> {
         Facts::get(

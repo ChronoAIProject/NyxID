@@ -3270,6 +3270,67 @@ it("keeps all three filters across an empty history page and resets its cursor o
   expect(screen.queryByText(/Asked you for a response/)).toBeNull();
 });
 
+it("keeps a mixed goal and all credit totals neutral and labels only the individual agents", async () => {
+  const row = { name: "Example", spend_micros: "257000", runs: "5", runs_of_unknown_cost: "4" };
+  const items = {
+    workspace: [{ ...row, id: workspace }],
+    root: [{ ...row, id: item }],
+    department: [{ ...row, id: department.id }],
+    agent: [
+      { ...row, id: agent.id, runs: "2", spend_micros: "0", runs_of_unknown_cost: "2", credit_source: "own_plan", tokens: "1200000" },
+      { ...row, id: pixel.id, runs: "3", runs_of_unknown_cost: "2", credit_source: "pending" },
+    ],
+  };
+  activityPage((view, params) => view === "usage" ? Response.json({
+    counted_since: "2026-01-01T00:00:00Z", items: items[params.get("by") as keyof typeof items],
+  }) : undefined);
+  expect(await screen.findByText("Own AI plan · 2 runs · 1.2M tokens")).toHaveClass("text-muted-foreground");
+  expect(screen.getAllByText("0.257 credits")).toHaveLength(4);
+  expect(screen.getAllByText("4 runs used no NyxID credits")).toHaveLength(3);
+  expect(screen.getByText("2 runs not charged yet").parentElement).toHaveTextContent("0.257 credits");
+  expect(screen.getByText("Agents that run on their own AI plan use no credits. A charge that NyxID still has to count appears here a little later.")).toBeVisible();
+  expect(screen.getAllByText("Who pays today").length).toBeGreaterThan(0);
+  expect(screen.queryByText(/Incomplete · cost missing/)).toBeNull();
+});
+
+it.each([
+  ["en", "Own AI plan · 1 run", "1 run not charged yet", "2 runs used no NyxID credits"],
+  ["zh-CN", "自有 AI 套餐 · 1 次运行", "1 次运行尚未扣费", "2 次运行未使用 NyxID 额度"],
+  ["zh-TW", "自有 AI 方案 · 1 次執行", "1 次執行尚未扣款", "2 次執行未使用 NyxID 額度"],
+])("shows a neutral credit note with an older reader and exact agent notes in %s", async (language, own, pending, neutral) => {
+  await appI18n.changeLanguage(language);
+  try {
+    const row = { name: "Example", spend_micros: "0", runs: "2", runs_of_unknown_cost: "1" };
+    activityPage((view, params) => {
+      if (view !== "usage") return;
+      const by = params.get("by");
+      return Response.json({ counted_since: new Date().toISOString(), items: by === "root"
+        ? [{ ...row, id: item, runs_of_unknown_cost: "2" }] : by === "agent"
+        ? [{ ...row, id: agent.id, credit_source: "own_plan" }, { ...row, id: pixel.id, credit_source: "pending" }] : [] });
+    });
+    expect(await screen.findByText(own!)).toBeVisible();
+    expect(screen.getByText(pending!)).toBeVisible();
+    expect(screen.getByText(neutral!)).toHaveClass("text-muted-foreground");
+    expect(document.getElementById("cost-heading")!.closest("section")!.querySelector(".text-warning")).toBeNull();
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
+});
+
+it("keeps the unknown amount and warning for dollar costs", async () => {
+  activityPage((view, params) => {
+    if (view === "workspace") return Response.json({ ...place, spend_unit: "USD" });
+    if (view === "usage" && params.get("by") === "workspace") return Response.json({
+      counted_since: "2026-01-01T00:00:00Z",
+      items: [{ id: workspace, name: "Example", spend_micros: "0", runs: "2", runs_of_unknown_cost: "2" }],
+    });
+  });
+  expect(await screen.findByText("Incomplete · cost missing for 2 runs")).toHaveClass("text-warning");
+  expect(screen.getByText("Unknown", { selector: ".tabular-nums" })).toBeVisible();
+  expect(screen.queryByText(/Agents that run on their own/)).toBeNull();
+});
+
 it("renders private, incomplete, unknown and exact spend independently of rolling room", async () => {
   const u = userEvent.setup();
   const row = { runs: "2", runs_of_unknown_cost: "0", name: "Example" };
@@ -3292,9 +3353,9 @@ it("renders private, incomplete, unknown and exact spend independently of rollin
   });
   expect(await screen.findByText("10,000,000,000,000.000001 credits")).toBeVisible();
   expect(screen.getAllByText(/Not visible to you/)).toHaveLength(2);
-  expect(screen.getAllByText("0 credits")).toHaveLength(1);
-  expect(screen.getByText("Unknown", { selector: '[class="tabular-nums"]' })).toBeVisible();
-  expect(screen.getByText("Incomplete · cost missing for one run")).toBeVisible();
+  expect(screen.getAllByText("0 credits")).toHaveLength(2);
+  expect(screen.getByText("2 runs used no NyxID credits")).toBeVisible();
+  expect(screen.getByText("1 run used no NyxID credits")).toBeVisible();
   expect(screen.getByText("<img src=x>")).toBeVisible();
   expect(document.querySelector('img[src="x"]')).toBeNull();
   expect(screen.getAllByText("North").length).toBeGreaterThan(0);
@@ -3929,6 +3990,54 @@ it("labels an offline computer on the list and offers reassignment beside its qu
   await userEvent.click(screen.getByRole("button", { name: "Reassign work" }));
   expect(await screen.findByRole("dialog", { name: "Reassign work" })).toBeVisible();
   expect(actions).toEqual([]);
+});
+
+it.each(["detail", "map"])("qualifies the item and parts separately in the %s", async view => {
+  location.item = item;
+  planning = { cost: {
+    item: { status: "unknown", spend_micros: "0", runs_of_unknown_cost: "2" },
+    parts: { status: "incomplete", spend_micros: "257000" },
+  } };
+  if (view === "map") {
+    location.map = "work";
+    mapResponses(v => v === "work_tree" ? { as_of: position, partial: false, left_out: 0, root_id: item,
+      agents: [], outside: [], items: [{ ...entry, asks: [], handoffs: 0 }] } : undefined);
+  }
+  show();
+  const own = await screen.findByText("2 runs used no NyxID credits");
+  expect(own.parentElement).toHaveTextContent("This item · 0 credits");
+  const parts = screen.getByText("Some runs may not be counted");
+  expect(parts.parentElement).toHaveTextContent("All parts · 0.257 credits");
+  expect(own).toHaveClass("text-muted-foreground");
+  expect(parts).toHaveClass("text-muted-foreground");
+  expect(screen.getByText(/Agents that run on their own AI plan/)).toBeVisible();
+  expect(screen.queryByText(/total may be higher/)).toBeNull();
+});
+
+it("keeps a partial credit amount from an older replica qualified and hides private parts", async () => {
+  location.item = item;
+  planning = { cost: { item: { status: "incomplete", spend_micros: "257000" },
+    parts: { status: "hidden", runs_of_unknown_cost: "3" } } };
+  show();
+  expect((await screen.findByText("Some runs may not be counted")).parentElement).toHaveTextContent("This item · 0.257 credits");
+  expect(screen.getByText("All parts · Not visible to you")).toBeVisible();
+  expect(screen.queryByText("3 runs used no NyxID credits")).toBeNull();
+});
+
+it("retries the selected item cost when the Map tree succeeded", async () => {
+  location.item = item;
+  location.map = "work";
+  let reads = 0;
+  mapResponses(v => {
+    if (v === "work_tree") return { as_of: position, partial: false, left_out: 0, root_id: item,
+      agents: [], outside: [], items: [{ ...entry, asks: [], handoffs: 0 }] };
+    if (v === "item") return ++reads === 1 ? Response.json({ detail: "private" }, { status: 500 })
+      : { ...entry, cost: { item: { status: "incomplete", spend_micros: "257000", runs_of_unknown_cost: "1" } } };
+  });
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("1 run used no NyxID credits")).toBeVisible();
+  expect(reads).toBe(2);
 });
 
 it("separates the cost of the item from incomplete parts without displaying a false zero", async () => {
