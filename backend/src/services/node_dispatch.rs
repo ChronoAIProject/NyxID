@@ -67,6 +67,16 @@ impl NodeHandover {
         manager: &NodeWsManager,
         node_id: &str,
     ) -> bool {
+        Self::try_wait_recent_release(db, manager, node_id)
+            .await
+            .unwrap_or(false)
+    }
+
+    pub(crate) async fn try_wait_recent_release(
+        db: &mongodb::Database,
+        manager: &NodeWsManager,
+        node_id: &str,
+    ) -> AppResult<bool> {
         let recent =
             chrono::Utc::now() - chrono::TimeDelta::seconds(HANDOVER_WAIT.as_secs() as i64);
         tokio::time::timeout(HANDOVER_WAIT, async {
@@ -77,11 +87,11 @@ impl NodeHandover {
                     {"connection_owner.claimed_at": {"$gt": mongodb::bson::DateTime::from_chrono(recent)}},
                 ]
             };
-            if !db.collection::<Node>(NODES).find_one(filter).await.is_ok_and(|node| node.is_some()) {
-                return false;
+            if db.collection::<Node>(NODES).find_one(filter).await?.is_none() {
+                return Ok(false);
             }
-            Self { previous: None }.wait(db, manager, node_id).await
-        }).await.unwrap_or(false)
+            Self { previous: None }.try_wait(db, manager, node_id).await
+        }).await.unwrap_or(Ok(false))
     }
 
     /// Only a failed operation pays for polling. A live legacy lease cannot
@@ -92,17 +102,26 @@ impl NodeHandover {
         manager: &NodeWsManager,
         node_id: &str,
     ) -> bool {
+        self.try_wait(db, manager, node_id).await.unwrap_or(false)
+    }
+
+    async fn try_wait(
+        &self,
+        db: &mongodb::Database,
+        manager: &NodeWsManager,
+        node_id: &str,
+    ) -> AppResult<bool> {
         tokio::time::timeout(HANDOVER_WAIT, async {
             loop {
-                let Ok(Some(node)) = db
+                let Some(node) = db
                     .collection::<Node>(NODES)
                     .find_one(mongodb::bson::doc! {"_id": node_id})
-                    .await
+                    .await?
                 else {
-                    return false;
+                    return Ok(false);
                 };
                 if !node.is_active {
-                    return false;
+                    return Ok(false);
                 }
                 let now = chrono::Utc::now();
                 match crate::services::node_owner_service::live_owner(&node, now) {
@@ -112,19 +131,19 @@ impl NodeHandover {
                         if owner.capabilities_resolved
                             || manager.has_connection(node_id, &owner.connection_id)
                         {
-                            return true;
+                            return Ok(true);
                         }
                     }
                     Some(owner)
                         if owner.retirement_hash_v1.is_none() && !owner.handover_pending =>
                     {
-                        return false;
+                        return Ok(false);
                     }
                     None if node.connected_at.is_none()
                         || node.updated_at
                             < now - chrono::TimeDelta::seconds(HANDOVER_WAIT.as_secs() as i64) =>
                     {
-                        return false;
+                        return Ok(false);
                     }
                     _ => {}
                 }
@@ -134,7 +153,7 @@ impl NodeHandover {
             }
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or(Ok(false))
     }
 }
 

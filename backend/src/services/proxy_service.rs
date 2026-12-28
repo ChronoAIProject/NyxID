@@ -2998,6 +2998,25 @@ pub async fn find_effective_service_owner(
     slug: Option<&str>,
     catalog_service_id: Option<&str>,
 ) -> AppResult<Option<String>> {
+    find_service_owner_inner(db, actor_user_id, slug, catalog_service_id, true).await
+}
+
+/// SSH cannot treat a failed membership read as proof that a direct route is safe.
+pub(crate) async fn ssh_service_owner(
+    db: &mongodb::Database,
+    actor: &str,
+    catalog: &str,
+) -> AppResult<Option<String>> {
+    find_service_owner_inner(db, actor, None, Some(catalog), false).await
+}
+
+async fn find_service_owner_inner(
+    db: &mongodb::Database,
+    actor_user_id: &str,
+    slug: Option<&str>,
+    catalog_service_id: Option<&str>,
+    tolerate_membership_timeout: bool,
+) -> AppResult<Option<String>> {
     // 1. Personal lookup (short-circuit).
     if let Some(svc) = lookup_user_service(db, actor_user_id, slug, catalog_service_id).await? {
         return Ok(Some(svc.user_id));
@@ -3020,16 +3039,15 @@ pub async fn find_effective_service_owner(
 
     // 3. Org fallback in priority order. Use the same timeout-bounded
     //    membership lookup as the proxy resolver so the priority moves
-    //    `primary_org_id` to the front. We swallow `OrgQueryTimeout`
-    //    because this is called outside the proxy hot path -- the
-    //    caller still gets a deterministic answer (None) and the proxy
-    //    will surface the timeout itself if it bites later.
+    //    `primary_org_id` to the front. SSH propagates a timeout to the caller.
     let memberships =
         match crate::services::org_service::find_active_memberships_with_timeout(db, actor_user_id)
             .await
         {
             Ok(rows) => rows,
-            Err(crate::errors::AppError::OrgQueryTimeout) => return Ok(None),
+            Err(crate::errors::AppError::OrgQueryTimeout) if tolerate_membership_timeout => {
+                return Ok(None);
+            }
             Err(crate::errors::AppError::NotFound(_)) => {
                 tracing::debug!(
                     actor_user_id = %actor_user_id,

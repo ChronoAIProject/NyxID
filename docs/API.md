@@ -2317,6 +2317,13 @@ revocation checks; it does not represent per-frame approval. See
 
 SSH configuration is embedded directly in the service object under `ssh_config` when `service_type` is `"ssh"`. Create SSH services with `POST /api/v1/services` and update them with `PUT /api/v1/services/{service_id}` instead of calling separate SSH-specific CRUD endpoints.
 
+#### POST /api/v1/ssh/{service_id}/exec
+
+[Run a command](SSH_REMOTE_EXEC.md#1-rest-api) through the configured node.
+An unbound service returns 400 (1000). If no configured node is connected,
+the response is 503 (8001, `node_offline`) with advice to start the node and
+retry. A database read failure returns 500 (1007).
+
 #### POST /api/v1/ssh/{service_id}/certificate
 
 Issue a short-lived OpenSSH user certificate for the authenticated caller.

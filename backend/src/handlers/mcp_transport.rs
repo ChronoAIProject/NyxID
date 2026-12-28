@@ -8776,7 +8776,8 @@ async fn handle_mcp_ssh_exec(
         match user_service_service::find_by_catalog_service_id(&state.db, &auth.user_id, &id).await
         {
             Ok(Some(row)) => row,
-            _ => return tool_result(request_id, "SSH service unavailable", true),
+            Ok(None) => return tool_result(request_id, "SSH service unavailable", true),
+            Err(error) => return tool_result(request_id, &error.public_message(), true),
         }
     };
     let Some(service_id) = connection.catalog_service_id.clone() else {
@@ -9158,18 +9159,16 @@ async fn execute_ssh_command_internal(
     super::ssh_exec::check_dangerous_command(command)?;
 
     // Require a node agent for SSH execution
-    let node_route = if auth.chat.is_some() {
-        crate::services::assistant_native_execution::ssh_route(state, connection).await?
-    } else {
-        crate::services::node_routing_service::resolve_node_route(
-            &state.db,
-            user_id,
-            service_id,
-            &state.node_ws_manager,
-        )
-        .await?
-        .ok_or_else(|| AppError::NodeOffline("SSH has no credential node".into()))?
-    };
+    let node_route = Box::pin(crate::services::node_routing_service::resolve_ssh_route(
+        &state.db,
+        user_id,
+        service_id,
+        &state.node_ws_manager,
+        auth.chat.as_ref().map(|_| connection),
+        (!auth.allow_all_nodes).then_some(auth.allowed_node_ids.as_slice()),
+    ))
+    .await?
+    .ok_or_else(crate::services::node_routing_service::unbound_ssh_exec)?;
     let user_service = connection.clone();
     let credential_class = CredentialClass::NodeManaged;
     let billing_owner = state

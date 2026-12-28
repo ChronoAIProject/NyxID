@@ -4,6 +4,7 @@ pub(crate) mod hold_release;
 mod invoice_fx_pdf_tests;
 mod operations;
 mod org_wallet;
+mod ssh_routes;
 mod stripe_purchases;
 mod taxes;
 mod usage;
