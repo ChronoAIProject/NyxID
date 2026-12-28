@@ -63,6 +63,12 @@ In the selected agent's owner chat, give the machine name and a page-specific re
 
 The **Saved logins** tab in Machines manages website credentials. Agent Details may also expose a particular agent's machine membership, capabilities and login grants. Provisioning, owner settings and lifecycle operations belong in Machines.
 
+For a site that uses an authenticator app, open **Machines → Saved logins** and
+add or replace the login. Paste the site's setup key or `otpauth://` address in
+the optional two-factor setup field. You can leave spaces, dashes and trailing
+`=` signs in the key. Use the setup key from the site, never a temporary code
+or a recovery code. Keep it out of chat.
+
 ## What the user asked for
 
 > extend the credential node that we have, such that user can install it easily
@@ -1225,6 +1231,17 @@ machine's disk. Owner takeover (D15) stays available for everything else.
   - the username, password and optional TOTP secret (entered raw or as an
     `otpauth://` URI), all envelope-encrypted with `EncryptionKeys`;
   - timestamps and last use.
+- **Website two-factor setup.** Saved logins accept a Base32 setup key or a
+  TOTP `otpauth://` address up to 4,096 bytes before normalization. The server
+  ignores spaces, dashes, letter case and trailing `=` in the key, including
+  the decoded `secret` query value. It encrypts uppercase unpadded Base32,
+  preserving the address's other parameters. Reads accept both forms.
+  Raw keys use SHA-1, six digits and a 30-second period. Addresses retain
+  their algorithm, digit count, period and issuer checks.
+  A site's key must decode to at least 10 bytes. NyxID's own MFA still
+  requires at least 16 bytes. During rollout older replicas can generate
+  codes from normalized keys of 16 bytes or longer. For shorter keys they
+  return a validation error before sending a code to the machine.
 - **Management.**
   - Owner CRUD on a new **Saved logins** page, through human-only routes.
   - Secrets are write-only: the API never returns them, only the label,

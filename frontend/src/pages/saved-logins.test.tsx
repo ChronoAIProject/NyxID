@@ -70,6 +70,29 @@ it("shows metadata only, replaces write-only secrets and clears the form after s
     "synthetic-test-password",
   );
 });
+it("bounds setup text by bytes and never displays a replacement error containing it", async () => {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <SavedLoginsPage />
+    </QueryClientProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: /Website/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Replace details" }));
+  fireEvent.change(screen.getByLabelText("Username"), { target: { value: "owner" } });
+  const field = screen.getByLabelText("Two-factor setup key (optional)");
+  const save = screen.getByRole("button", { name: "Save login" });
+  fireEvent.change(field, { target: { value: "界".repeat(1400) } });
+  fireEvent.click(save);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Paste the setup key");
+  expect(mock.save).not.toHaveBeenCalled();
+  const uri = "otpauth://totp/test?secret=gezd+gnbv-gy3t%20qojq";
+  mock.save.mockRejectedValueOnce(new Error(uri));
+  fireEvent.change(field, { target: { value: uri } });
+  fireEvent.click(save);
+  await screen.findByText("Could not save login");
+  expect(screen.getByRole("dialog")).not.toHaveTextContent(uri);
+});
+
 it("requires a delete confirmation before removing a login and its grants", async () => {
   mock.remove.mockResolvedValue({});
   render(

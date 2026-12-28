@@ -1,4 +1,6 @@
 import { z } from "zod";
+export const SAVED_LOGIN_SETUP_ERROR =
+  "Paste the setup key or the otpauth:// address that the site shows.";
 export const SAVED_LOGIN_RESIDUAL =
   "A website that deliberately writes a password back into its page as ordinary text could make it visible on screen; use owner takeover for your most sensitive accounts.";
 export const exactHttpsOrigin = z.string().refine((value) => {
@@ -20,7 +22,11 @@ export const savedLoginSchema = z.object({
   allowed_origins: z.array(exactHttpsOrigin).min(1).max(16),
   username: z.string().min(1).max(1024),
   password: z.string().max(16384),
-  totp_secret: z.string().max(4096),
+  // Keep the exact paste for retries. The server parses and normalizes the key.
+  totp_secret: z.string().refine(
+    (value) => value.length <= 4096 && new TextEncoder().encode(value).length <= 4096,
+    SAVED_LOGIN_SETUP_ERROR,
+  ),
   confirm_each_sign_in: z.boolean(),
 });
 export type SavedLoginInput = z.infer<typeof savedLoginSchema>;

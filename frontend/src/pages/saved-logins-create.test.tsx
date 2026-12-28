@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { appI18n } from "@/i18n";
 import { advanceAuthRevision } from "@/lib/auth-revision";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useAuthStore } from "@/stores/auth-store";
@@ -26,10 +27,11 @@ const actor: User = {
 
 beforeEach(() => useAuthStore.setState({ user: actor }));
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   useAuthStore.setState({ user: null });
   vi.unstubAllGlobals();
+  await appI18n.changeLanguage("en");
 });
 
 it("allows recovery after a profile refresh disables new creates", async () => {
@@ -105,6 +107,50 @@ const metadata = (id: string) => ({
   allowed_origins: ["https://example.test"], username_hint: "••••••",
   has_password: true, has_totp: false, confirm_each_sign_in: false,
   created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", last_used_at: null,
+});
+
+it("explains a refused setup key in the selected language and retries the corrected paste", async () => {
+  const ids: string[] = [];
+  const grouped = "gezd gnbv gy3t qojq";
+  let sentAsPasted = false;
+  vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json([]);
+    const { request_id, login } = JSON.parse(String(init.body));
+    ids.push(request_id);
+    if (ids.length === 1) return Response.json({
+      error: "validation_error", error_code: 1008,
+      message: "Validation error: Paste the setup key or the otpauth:// address that the site shows.",
+    }, { status: 400 });
+    sentAsPasted = login.totp_secret === grouped;
+    return Response.json({ ...metadata(request_id), has_totp: true }, { status: 201 });
+  });
+  const query = renderPage();
+  await openForm();
+  const field = screen.getByLabelText("Two-factor setup key (optional)");
+  expect(field).toHaveAttribute("type", "password");
+  expect(field).toHaveAccessibleDescription(/Spaces and dashes are fine/);
+  fireEvent.change(field, { target: { value: "invalid-private-value!" } });
+  save();
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(/^Paste the setup key or the otpauth:\/\/ address that the site shows\.$/);
+  expect(field).toHaveFocus();
+  expect(field).toHaveAttribute("aria-invalid", "true");
+  for (const [language, message] of [
+    ["zh-CN", "请粘贴网站显示的设置密钥或 otpauth:// 地址。"],
+    ["zh-TW", "請貼上網站顯示的設定金鑰或 otpauth:// 位址。"],
+  ] as const) {
+    await act(async () => { await appI18n.changeLanguage(language); });
+    expect(alert).toHaveTextContent(message);
+    expect(field).toHaveValue("invalid-private-value!");
+  }
+  await act(async () => { await appI18n.changeLanguage("en"); });
+  fireEvent.change(field, { target: { value: grouped } });
+  save();
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(sentAsPasted).toBe(true);
+  expect(ids).toEqual([ids[0], ids[0]]);
+  expect(query.getMutationCache().getAll()).toHaveLength(0);
+  expect(JSON.stringify(query.getQueryData(["saved-logins", null]))).not.toContain(grouped);
 });
 
 it("recovers a committed create after the original response is lost", async () => {

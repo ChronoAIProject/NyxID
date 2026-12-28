@@ -13,14 +13,14 @@ import {
   DialogDescription,
   DialogFooter,
 } from "@/components/ui/dialog";
-import { Form, FormField, FormItem, FormControl, FormLabel, FormMessage, useAppForm } from "@/components/ui/form";
+import { Form, FormField, FormItem, FormControl, FormDescription, FormLabel, FormMessage, useAppForm } from "@/components/ui/form";
 import { createSavedLogin, replaceSavedLogin } from "@/hooks/use-saved-logins";
 import { ApiError } from "@/lib/api-client";
 import { getAuthRevision } from "@/lib/auth-revision";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { useAuthStore } from "@/stores/auth-store";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
-import { savedLoginSchema, type SavedLogin, type SavedLoginInput } from "@/schemas/saved-logins";
+import { SAVED_LOGIN_SETUP_ERROR, savedLoginSchema, type SavedLogin, type SavedLoginInput } from "@/schemas/saved-logins";
 
 export function LoginEditor({
   login,
@@ -115,7 +115,12 @@ export function LoginEditor({
         return;
       }
       const code = cause instanceof ApiError ? cause.errorResponse.error : undefined;
-      if (!login && code === "saved_login_create_conflict") {
+      if (cause instanceof ApiError && cause.status === 400 && code === "validation_error" &&
+        cause.message === `Validation error: ${SAVED_LOGIN_SETUP_ERROR}`) {
+        form.setError("totp_secret", {
+          type: "server", message: SAVED_LOGIN_SETUP_ERROR,
+        }, { shouldFocus: true });
+      } else if (!login && code === "saved_login_create_conflict") {
         setError(translateUi("This attempt already saved a login with different details. Close the form and refresh the list to review it."));
       } else if (!login && code === "saved_login_create_unavailable") {
         setExpired(true);
@@ -123,7 +128,8 @@ export function LoginEditor({
       } else if (!login && (!(cause instanceof ApiError) || cause.status >= 500 || [404, 405].includes(cause.status) || cause.status < 300)) {
         setError(translateUi("The save result could not be confirmed. Retry Save login in this form to recover it."));
       } else {
-        setError(cause instanceof Error ? cause.message : translateUi("Could not save login"));
+        // An unexpected response could contain part of the submitted credentials.
+        setError(translateUi("Could not save login"));
       }
     } finally {
       values.username = "";
@@ -222,7 +228,7 @@ export function LoginEditor({
                         ? translateUi("Username")
                         : name === "password"
                           ? translateUi("Password (optional)")
-                          : translateUi("TOTP secret or otpauth URI (optional)")}
+                          : translateUi("Two-factor setup key (optional)")}
                     </FormLabel>
                     <FormControl>
                       <Input
@@ -234,7 +240,12 @@ export function LoginEditor({
                         spellCheck={false}
                       />
                     </FormControl>
-                    <FormMessage />
+                    {name === "totp_secret" && (
+                      <FormDescription>
+                        {translateUi("Use the key or otpauth:// address from the site's two-factor setup. Spaces and dashes are fine.")}
+                      </FormDescription>
+                    )}
+                    <FormMessage role="alert" />
                   </FormItem>
                 )}
               />

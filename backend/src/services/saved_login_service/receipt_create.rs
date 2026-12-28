@@ -90,7 +90,7 @@ async fn create(
     receipt_authority::authorize(&db, actor_id, owner).await?;
     let request = RequestId::parse(request_id)?;
     request.eligible(receipt_authority::database_now(&db, actor_id, None).await?)?;
-    validate(&input)?;
+    let normalized_totp = validate(&input)?;
     let fingerprint = fingerprint(actor_id, owner, &request, &input)?;
     let operation = Operation {
         db,
@@ -105,6 +105,9 @@ async fn create(
     }
 
     operation.require_authoring().await?;
+    // Bind replays to the exact submitted credentials, normalize only for storage.
+    let mut input = input;
+    input.totp_secret = normalized_totp;
     let login = prepare_login(keys, Uuid::new_v4().to_string(), owner, None, input).await?;
     let intent = write_intent(actor, &login, false)?;
     let receipt = SavedLoginCreateReceipt {

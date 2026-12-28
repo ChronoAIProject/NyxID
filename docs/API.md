@@ -10285,6 +10285,12 @@ The login object is the same write-only input used by
 minutes ahead of database time. See [D16](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password)
 for retry lifetime and form behavior.
 
+On create and replacement, optional `totp_secret` accepts the site's
+[setup key or TOTP address](MACHINE_NODES.md#d16-saved-logins-agents-sign-in-without-ever-seeing-the-password).
+Omit it or send `null` for a login without one-time codes. Invalid setup
+text returns HTTP 400 (`validation_error`, 1008) without echoing the input.
+Keyed retries must repeat the submitted text exactly, including formatting.
+
 | Status | Meaning |
 | --- | --- |
 | 201 | Created. Returns saved-login metadata. |
