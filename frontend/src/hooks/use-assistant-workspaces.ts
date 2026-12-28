@@ -343,6 +343,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
     const { signal } = controller;
     let retry: number | undefined;
     let refresh: number | undefined;
+    let progress: number | undefined;
     let after = start;
     let missedCapacity = false;
     let limited = false;
@@ -374,6 +375,16 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
           if (!signal.aborted && dirty) { dirty = false; refreshBoard(); }
         });
       }, 200);
+    };
+    // Every working agent reports progress, and only the runs of an open item
+    // show it. Reading all lists again for each report would never stop.
+    const refreshProgress = () => {
+      progress ??= window.setTimeout(() => {
+        progress = undefined;
+        void client.invalidateQueries({
+          queryKey: [...accountKey(session), workspace, "runs"],
+        }, { cancelRefetch: false });
+      }, 1000);
     };
     function visibilityChanged() {
       if (!limited || signal.aborted) return;
@@ -434,6 +445,9 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
                 after = frame.data === "none" ? undefined : position.parse(frame.data);
                 refreshDirectory(frame.event === "gap");
                 refreshBoard();
+              } else if (frame.event === "progress") {
+                after = position.parse(frame.data);
+                refreshProgress();
               }
             }
           }
@@ -476,6 +490,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
       controller.abort();
       window.clearTimeout(retry);
       window.clearTimeout(refresh);
+      window.clearTimeout(progress);
       window.clearTimeout(directoryTimer);
     };
   }, [client, user, revision, workspace, start]);

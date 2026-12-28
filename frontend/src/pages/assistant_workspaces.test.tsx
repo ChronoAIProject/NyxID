@@ -1089,6 +1089,27 @@ it("reconnects after a draining server returns 503 and keeps the snapshot cursor
   expect(attempts[1]).toBe(attempts[0]);
 });
 
+it("reads only the runs of the open item again when an agent reports progress", async () => {
+  location.item = item;
+  const view = show();
+  expect(await screen.findByText("Live")).toBeVisible();
+  const runs = () => seen.filter(url => url.includes("view=runs")).length;
+  await waitFor(() => expect(runs()).toBe(1));
+  // Let the opening reads finish before counting what progress causes.
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const others = () => seen.filter(url => !url.includes("view=runs") && !url.includes("/events?")).length;
+  const before = others();
+  event("progress", next);
+  event("progress", "0000000000000000003");
+  await waitFor(() => expect(runs()).toBe(2), { timeout: 3000 });
+  expect(others()).toBe(before);
+  stream.close();
+  const streams = () => seen.filter(url => url.includes("/events?"));
+  await waitFor(() => expect(streams()).toHaveLength(2), { timeout: 3000 });
+  expect(streams()[1]).toContain("after=0000000000000000003");
+  view.unmount();
+});
+
 it("starts at the snapshot, refreshes on gaps and resumes a single stream until refused", async () => {
   const view = show();
   expect(await screen.findByText("Live")).toBeVisible();
