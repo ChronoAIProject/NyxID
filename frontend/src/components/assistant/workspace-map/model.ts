@@ -2,7 +2,7 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { Actor, Agent, Item } from "@/schemas/assistant_workspaces";
 import type { Ask, Team, TreeItem, Wait } from "@/schemas/workspace-map";
-import type { TeamAgent } from "./team";
+import type { PersonRequest, TeamAgent } from "./team";
 
 // Only call for an explicit offline obstacle. The timestamp is display data.
 export function offlineLabel(lastSeen?: string | null) {
@@ -37,7 +37,7 @@ export function passReason(code?: string | null) {
 
 export function waiting(asks: Ask[], me: string | null | undefined, who: (a: Actor) => string) {
   if (!asks.length) return undefined;
-  const mine = asks.filter(a => a.to.type === "member" && a.to.id === me);
+  const mine = asks.filter(a => me && a.to.type === "member" && a.to.id === me);
   const names = [...new Set(asks.map(a => who(a.to)))];
   const person = mine.length ? t("Waiting for you") : t("Waiting for {{name}}", { name: names.join(", ") });
   const reasons = new Set((mine.length ? mine : asks).map(a => passReason(a.pass_reason)).filter(Boolean));
@@ -73,21 +73,43 @@ function roleFromDescription(name: string, description?: string) {
 }
 
 export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits: Wait[], me: string | null | undefined,
-  who: (actor: Actor) => string, label: (code: string) => string) {
+  who: (actor: Actor) => string, label: (code: string) => string, nyxidRuntime?: string | null) {
   const coordinator = pages[0]?.coordinator;
   const departments = new Map(pages.flatMap(p => p.departments).map(d =>
-    [d.id, { ...d, lead: d.leader, agents: [] as string[] }]));
+    [d.id, { ...d, lead: d.leader, agents: [] as string[], requests: [] as PersonRequest[] }]));
   const agents = new Map(pages.flatMap(p => p.agents).map(a => [a.id, a]));
   const records = new Map(directory.map(a => [a.id, a]));
+  const hasComputers = directory.some(a => agents.has(a.id) && a.computer);
+  const items = new Map(work.map(i => [i.id, i]));
   const asks = new Map<string, Wait[]>();
   const reviews = new Map<string, string>();
   for (const wait of waits) {
+    const item = items.get(wait.item);
+    if (item && (done.has(item.status) || item.status === "failed")) continue;
     if (wait.kind === "review" && wait.to.type === "agent" && wait.to.id) reviews.set(wait.to.id, wait.item);
     const list = asks.get(wait.item) ?? [];
     list.push(wait);
     asks.set(wait.item, list);
   }
-  const items = new Map(work.map(i => [i.id, i]));
+  // An open ask can outlive the three pages of recent work. Only an
+  // explicit department on the item can place it in a particular branch.
+  const requests: PersonRequest[] = [];
+  const mine = new Set(waits.filter(a => me && a.to.type === "member" && a.to.id === me).map(a => a.item));
+  // Keep the viewer's items first, preserving service order within each group.
+  for (const id of new Set([...mine, ...asks.keys(), ...items.keys()])) {
+    const item = items.get(id);
+    const open = asks.get(id) ?? [];
+    const members = open.filter(a => a.to.type === "member");
+    const decision = item?.status === "waiting" && item.waiting_for?.type === "decision" &&
+      !open.some(a => a.kind === "decision" && a.to.type === "agent");
+    if (!members.length && !decision) continue;
+    const text = waiting(members, me, who) ?? t("Decision needed");
+    const request = { item: id, key: item?.key, text };
+    const department = item?.department_id ?? (item?.assignee?.type === "department" ? item.assignee.id : undefined);
+    const group = department ? departments.get(department) : undefined;
+    group?.requests.push(request);
+    if (!group?.lead || !agents.has(group.lead)) requests.push(request);
+  }
   // Guild can omit work from the team page. Use only an explicit
   // server-projected wait on an item already visible to this viewer.
   const jobs = new Map(work.flatMap(i => i.service_wait ? [[i.service_wait.agent, i] as const] : []));
@@ -115,16 +137,23 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     const review = reviews.get(agent.id);
     const task = assigned ?? (review ? items.get(review) : undefined);
     const item = assigned && items.get(assigned.id);
-    const pending = assigned && waiting(asks.get(assigned.id) ?? [], me, who);
+    const open = assigned && asks.get(assigned.id);
+    const pending = open && waiting(open.filter(a => a.to.type !== "member"), me, who);
     const reviewing = review || agent.asks?.some(a => a.kind === "review" && a.count > 0);
     const row = records.get(agent.id);
     const role = roleFromDescription(agent.name, row?.description);
+    const product = hasComputers && row && !row.computer
+      ? row.runtime_id === nyxidRuntime ? t("NyxID") : row.cma ? t("CMA") : undefined
+      : undefined;
     let activity: TeamAgent["activity"];
     if (agent.local_working || job) activity = { text: t("In progress"), tone: "working" };
     else if (!agent.connected) activity = { text: t("Disconnected"), tone: "offline" };
     else if (!agent.enabled || agent.state !== "active") activity = { text: agent.enabled ? label(agent.state) : t("Disabled"), tone: "paused" };
     else if (agent.offline) activity = { text: offlineLabel(agent.last_seen_at), tone: "offline" };
-    else if (pending || item?.waiting_for || item?.status === "in_review" || item?.status === "waiting") activity = {
+    else if (!pending && item?.status === "waiting" &&
+      (item.waiting_for?.type === "decision" || (open?.length && (!item.waiting_for || item.waiting_for.type === "asks")))) {
+      activity = { text: t("Waiting"), tone: "paused" };
+    } else if (pending || item?.waiting_for || item?.status === "in_review" || item?.status === "waiting") activity = {
       text: pending ?? label(item?.waiting_for?.type ?? item?.status ?? "waiting"), tone: "waiting",
     };
     else if (agent.active_runs) activity = { text: t("In progress"), tone: "working" };
@@ -133,7 +162,10 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     else activity = { text: t("Idle"), tone: "idle" };
     if (task) tasks.set(agent.id, task.id);
     const more = agent.active_runs > 1 ? " +" + (agent.active_runs - 1) : "";
-    rows.push({ id: agent.id, name: agent.name, kind: agent.chat?.kind, role, task: task && (jobItem ? task.key + " · " : "") + task.title + more, activity, job, wait: agent.local_wait });
+    rows.push({
+      id: agent.id, name: agent.name, kind: agent.chat?.kind, role, computer: row?.computer, product,
+      task: task && (jobItem ? task.key + " · " : "") + task.title + more, activity, job, wait: agent.local_wait,
+    });
   }
-  return { agents, tasks, incomplete, data: { coordinator, departments: [...departments.values()], agents: rows } };
+  return { agents, tasks, incomplete, data: { coordinator, requests, departments: [...departments.values()], agents: rows } };
 }

@@ -1241,10 +1241,22 @@ shown in the branch, including folded descendants.
 
 Show the first sentence of the agent description below its name, omitting
 a leading name and comma. A clipped role is readable on hover and focus.
+Show the computer supplied on an agent row as plain text with a monitor
+icon. Use one label at the department only when the whole branch shares
+that computer. Keep different or missing labels separate. With at least
+one named computer, identify agents running in NyxID or CMA without
+the icon. With none, omit all three labels. A runtime can serve several
+computers and its name never identifies the machine.
 Historical person leads have a neutral label. People with access
 stay in settings. **Chat** opens the signed-in owner's NyxBot or specialist
 in the [workspace panel](#workspaces). Other agents show when chat is unavailable here.
+On Team, mark **Needs a person** on the department for an open request
+to a member or a pending decision. Show the item link and recipient on
+that department's lead, or on the coordinator when the lead or department
+is unavailable. A folded heading includes requests in its hidden branches.
+With no coordinator, show unplaced requests above the departments.
 An open ask addressed to the signed-in person says **Waiting for you**.
+Keep the worker's own task and agent-directed waits on the worker.
 
 Work connects a goal to its parts with solid arrows. Dashed arrows point
 from waiting work to its blockers, including outside work. Cards identify
@@ -1259,9 +1271,11 @@ from an agent's name.
 ### Departments
 
 The board lists [departments](14-guild.md#departments) with their lead,
-agents and who chooses the worker. Additional directory pages load on
-request. Owners and admins in active workspaces can create, edit and
-confirm an archive. Live updates leave the draft and its original revision
+agents and who chooses the worker. Display department instructions as
+plain text with line breaks. Owners and administrators can enter up to
+20,000 characters when creating or editing a department. An empty edit
+clears the instructions. Additional directory pages load on request.
+Owners and admins in active workspaces can create, edit and confirm an archive. Live updates leave the draft and its original revision
 intact. A conflicting change blocks submission until the person reviews
 the latest version. Only workspace agents appear in the lead and agent
 pickers. Changing the lead keeps a former agent lead unless removed.

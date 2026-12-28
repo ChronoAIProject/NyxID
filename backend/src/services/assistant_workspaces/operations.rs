@@ -429,6 +429,7 @@ enum CoordinatorChange {
 #[serde(deny_unknown_fields)]
 struct DepartmentFields {
     name: Option<String>,
+    instructions: Option<String>,
     description: Option<String>,
     leader: Option<AgentId>,
     members: Option<Vec<AgentId>>,
@@ -442,6 +443,10 @@ impl DepartmentFields {
             .as_ref()
             .is_some_and(|s| s.chars().count() > 2000)
             || self
+                .instructions
+                .as_deref()
+                .is_some_and(|text| !super::setup::schema::valid_department_text(text, 20_000))
+            || self
                 .members
                 .as_ref()
                 .is_some_and(|members| members.len() > 200)
@@ -452,6 +457,7 @@ impl DepartmentFields {
         let update = UpdateDepartment {
             name: self.name.map(|name| name_text(name, 100)).transpose()?,
             description: self.description,
+            instructions: self.instructions,
             leader: self.leader.map(Leader::Agent),
             members: self
                 .members
@@ -474,7 +480,7 @@ impl DepartmentFields {
             leader: fields.leader.ok_or(Error::Invalid)?,
             members: fields.members.unwrap_or_default(),
             routing: fields.routing.ok_or(Error::Invalid)?,
-            instructions: String::new(),
+            instructions: fields.instructions.unwrap_or_default(),
             max_concurrent_runs: None,
             limits: Default::default(),
             extensions: Default::default(),
@@ -594,6 +600,8 @@ struct Agent {
 
 #[derive(Deserialize, Serialize)]
 struct Department {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    instructions: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     limits: Option<activity::Ceilings>,
     id: DepartmentId,

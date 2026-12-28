@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, Circle, CircleDot, Clock3, Folder, Link2, PauseCircle, Unplug } from "lucide-react";
+import { ChevronDown, ChevronRight, Circle, CircleDot, Clock3, Folder, Link2, Monitor, PauseCircle, Unplug, UserRound } from "lucide-react";
 import { AgentAvatar } from "../nyxbot-agent-avatar";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { AssistantButton as Button } from "../ui/button";
@@ -14,17 +14,24 @@ export type TeamAgent = {
   id: string;
   name: string;
   role: string;
+  computer?: string;
+  product?: string;
   kind?: "specialist" | "nyxbot";
   activity?: Activity;
   wait?: LocalWait;
   job?: Item["service_wait"];
   task?: string;
 };
+export type PersonRequest = { item: string; key?: string; text: string };
 export type TeamData = {
   name: string;
   coordinator?: string | null;
   agents: TeamAgent[];
-  departments: { id: string; name: string; lead?: string | null; person?: boolean; unknown_leader?: boolean; agents: string[] }[];
+  requests?: PersonRequest[];
+  departments: {
+    id: string; name: string; lead?: string | null; person?: boolean; unknown_leader?: boolean;
+    agents: string[]; requests?: PersonRequest[];
+  }[];
 };
 type Props = {
   data: TeamData;
@@ -38,6 +45,7 @@ type Props = {
   action?: (id: string) => ReactNode;
   open?: (id: string, title: ReactNode) => ReactNode;
   task?: (id: string, title: ReactNode) => ReactNode;
+  requestLink?: (item: string, title: ReactNode) => ReactNode;
 };
 
 export function Avatar({ agent, small }: { agent: Pick<TeamAgent, "name" | "id" | "kind">; small?: boolean }) {
@@ -47,7 +55,7 @@ export function Avatar({ agent, small }: { agent: Pick<TeamAgent, "name" | "id" 
 
 // The diagram also accepts local plan references. It knows nothing about
 // workspace requests, account identity, or which destinations can be opened.
-export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplete, empty, action, open, task, compactAgent }: Props) {
+export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplete, empty, action, open, task, requestLink, compactAgent }: Props) {
   const { departments, coordinator } = data;
   const agents = new Map(data.agents.map(a => [a.id, a]));
   const { roots, memberships } = departmentTree(departments, new Set(agents.keys()));
@@ -58,7 +66,24 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
   const missing = incomplete || !!(coordinator && !agents.has(coordinator)) ||
     [...memberships.keys()].some(id => !agents.has(id));
 
-  function agentRow(agent: TeamAgent, badge?: string, also?: string) {
+  function personRequests(requests?: PersonRequest[]) {
+    if (!requests?.length) return null;
+    const links = requests.map(({ item, key, text }) => {
+      const title = <span className="flex items-start gap-1.5 type-secondary-emphasis text-ask">
+        <UserRound aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+        <span className="min-w-0 [overflow-wrap:anywhere]"><span>{text}</span>{key && <> · {key}</>}</span>
+      </span>;
+      return <div key={item}>{requestLink?.(item, title) ?? title}</div>;
+    });
+    return <>{links[0]}{links.length > 1 && <details>
+      <summary className={`cursor-pointer type-secondary text-ask ${focus}`}>{t("and {{value1}} more", { value1: links.length - 1 })}</summary>
+      {links.slice(1)}
+    </details>}</>;
+  }
+
+  function agentRow(agent: TeamAgent, badge?: string, { also, sharedComputer, requests }: {
+    also?: string; sharedComputer?: boolean; requests?: PersonRequest[];
+  } = {}) {
     if (compactAgent) return compactAgent(agent, badge, also);
     const { id, name, role, activity } = agent;
     const title = <span title={name} className="block truncate type-assistant-row-title">{name}</span>;
@@ -73,7 +98,7 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
           </div>
           {owners?.has(id) && <bdi className="block truncate type-secondary text-muted-foreground" title={owners.get(id)}>{owners.get(id)}</bdi>}
         </div>
-        {activity?.tone === "idle" && <Status activity={activity} />}
+        {!requests?.length && activity?.tone === "idle" && <Status activity={activity} />}
         {action?.(id)}
       </div>
       <div className="min-w-0 pl-8">
@@ -81,6 +106,9 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
           <TooltipTrigger asChild><span tabIndex={0} className={`block truncate type-secondary text-text-secondary ${focus}`}>{role}</span></TooltipTrigger>
           <TooltipContent className="max-w-[min(22rem,85vw)] [overflow-wrap:anywhere]">{role}</TooltipContent>
         </Tooltip>}
+        {agent.computer && !sharedComputer && <Computer name={agent.computer} />}
+        {agent.product && <span className="block type-secondary text-text-tertiary">{agent.product}</span>}
+        {personRequests(requests)}
         {job && (task?.(id, job) ?? job)}
         {activity && activity.tone !== "idle" && <Status activity={activity} />}
         <ServiceWait job={agent.job} />
@@ -93,28 +121,33 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
   }
 
   type Group = Branch<TeamData["departments"][number]>;
-  // Count each agent once in a branch, even when folded.
+  // Folded descendants and members drawn under another lead still count
+  // when deciding whether a single computer describes the whole branch.
+  const summaries = new Map<Group, { count: number; computer?: string; needsPerson: boolean }>();
   function summarize(group: Group) {
     const ids = new Set(group.rows.map(row => row.id));
+    const labels = new Set(group.department.agents.map(id => agents.get(id)?.computer));
     for (const child of group.children) {
       for (const id of summarize(child)) ids.add(id);
+      labels.add(summaries.get(child)?.computer);
     }
-    counts.set(group, ids.size);
+    for (const row of group.rows) labels.add(agents.get(row.id)?.computer);
+    const needsPerson = !!group.department.requests?.length || group.children.some(child => summaries.get(child)?.needsPerson);
+    summaries.set(group, { count: ids.size, needsPerson, computer: !missing && labels.size === 1 ? labels.values().next().value : undefined });
     return ids;
   }
-  const counts = new Map<Group, number>();
   roots.forEach(summarize);
 
   const graph = !outline && !compactAgent;
   const descriptionId = useId();
-  function branch(group: Group, depth: number, parent?: string): ReactNode {
+  function branch(group: Group, depth: number, parent?: string, inherited = false): ReactNode {
     const { department: d, label, children, rows } = group;
-    const count = counts.get(group)!;
+    const { count, computer, needsPerson } = summaries.get(group)!;
     const closed = folded.has(d.id);
     const leadLabel = d.lead ? undefined : d.unknown_leader ? t("Lead · Someone else") : t("No leader");
     const belongsTo = graph && parent ? descriptionId + d.id : undefined;
     const descendants = !closed && children.map((child, i) => {
-      const next = branch(child, depth + 1, d.name);
+      const next = branch(child, depth + 1, d.name, !!computer);
       if (!graph) return next;
       // Each rail starts at the previous box or subtree. The last one ends
       // level with the child heading, even when a sibling changes height.
@@ -143,16 +176,22 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
             {label === d.name ? label : <><span aria-hidden>{label}</span><span className="sr-only">{d.name}</span></>}
           </span>
           {leadLabel && <span className="block type-secondary text-text-tertiary">{leadLabel}</span>}
+          {(closed ? needsPerson : !!d.requests?.length) && <span className="flex items-center gap-1 type-secondary-emphasis text-ask">
+            <UserRound aria-hidden className="size-3.5 shrink-0" />{t("Needs a person")}
+          </span>}
         </span>
         <span className="type-secondary tabular-nums text-text-tertiary">{count}</span>
         {closed ? <ChevronRight className="ml-auto size-4 shrink-0" /> : <ChevronDown className="ml-auto size-4 shrink-0" />}
       </button>
+      {computer && !inherited && <div className="-mt-1 px-3 pb-2 pl-9"><Computer name={computer} /></div>}
       {!closed && <>
         <div className={outline || compactAgent ? "space-y-1" : "grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))]"}>
           {rows.map(({ id, also }) => {
             const agent = agents.get(id);
             return agent && <div key={id} className="min-w-0 border-t border-line">
-              {agentRow(agent, id === d.lead ? t("Lead") : undefined, also)}
+              {agentRow(agent, id === d.lead ? t("Lead") : undefined, {
+                also, sharedComputer: !!computer, requests: id === d.lead ? d.requests : undefined,
+              })}
             </div>;
           })}
         </div>
@@ -173,8 +212,11 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
         {!outline && <div className="mb-2 text-center type-secondary text-text-tertiary">
           {compactAgent ? data.name : <>{t("Departments")} · {departments.length}<span className="ml-3">{t("Agents")} · {agents.size}{missing && "+"}</span></>}
         </div>}
-        {coordinator && <div className={`mx-auto max-w-[416px] ${compactAgent ? "" : card}`}>
-          {chief ? agentRow(chief, t("Coordinator")) : <p className="p-4 text-center type-secondary">{t("Coordinator details unavailable")}</p>}
+        {(coordinator || !!data.requests?.length) && <div className={`mx-auto max-w-[416px] ${compactAgent ? "" : card}`}>
+          {chief ? agentRow(chief, t("Coordinator"), { requests: data.requests }) : <div className="p-4">
+            {coordinator && <p className="text-center type-secondary">{t("Coordinator details unavailable")}</p>}
+            {personRequests(data.requests)}
+          </div>}
         </div>}
         {!!roots.length && <>
           {!outline && <div aria-hidden className="mx-auto h-4 w-px bg-line-strong" />}
@@ -200,6 +242,12 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
       </div>}
     </MapViewport>
   </TooltipProvider>;
+}
+
+function Computer({ name }: { name: string }) {
+  return <span className="flex min-w-0 items-center gap-1.5 type-secondary text-text-tertiary">
+    <Monitor aria-label={t("Computer")} className="size-3.5 shrink-0" /><bdi className="truncate" title={name}>{name}</bdi>
+  </span>;
 }
 
 function Status({ activity }: { activity: Activity }) {

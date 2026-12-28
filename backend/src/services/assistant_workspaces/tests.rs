@@ -1554,11 +1554,11 @@ async fn departments_page_is_bounded_and_only_projects_team_facts() {
     let person = Person::authenticated(&auth).unwrap();
     let fields = json!({
         "id":DEP,"name":"Editorial","description":"<b>Copy</b>","revision":4,
+        "instructions":"Check each line.\n逐行核对。",
         "leader":{"type":"agent","id":AGENT},"members":[{"type":"agent","id":AGENT}],
         "routing":"leader","state":"active"
     });
     let mut row = fields.clone();
-    row["instructions"] = json!("private");
     row["extensions"] = json!({"private":true});
     let cursor = "?//example.test/%2F&limit=200";
     let read = || {
@@ -1621,12 +1621,11 @@ async fn department_changes_keep_the_original_revision_and_the_person_on_retries
     let person = Person::authenticated(&auth).unwrap();
     let other = "agt_00000000000000000000000001";
     let fields = json!({"name":"Editorial","description":"Copy","leader":AGENT,
-          "members":[other],"routing":"open"});
+          "instructions":"🧪".repeat(20_000),"members":[other],"routing":"open"});
     let mut update = fields.clone();
     update["leader"] = json!({"type":"agent","id":AGENT});
     update["members"] = json!([{"type":"agent","id":other}]);
     let mut create = update.clone();
-    create["instructions"] = json!("");
     create["limits"] = json!({});
     create["extensions"] = json!({});
     let path_base = format!("/v1/workspaces/{WS}/departments");
@@ -1642,6 +1641,12 @@ async fn department_changes_keep_the_original_revision_and_the_person_on_retries
             json!({"kind":"edit_department","department":DEP,"revision":7,"fields":fields}),
             single.as_str(),
             update.clone(),
+            200,
+        ),
+        (
+            json!({"kind":"edit_department","department":DEP,"revision":7,"fields":{"instructions":""}}),
+            single.as_str(),
+            json!({"instructions":""}),
             200,
         ),
         (
@@ -1745,7 +1750,7 @@ async fn invalid_department_fields_ids_and_routing_targets_never_reach_the_recei
         json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"members":[MEMBER]}}),
         json!({"kind":"route","ask":ASK,"assignee":DEP}),
         json!({"kind":"assign","item":ITEM,"assignee":format!("{DEP}?x")}),
-        json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"instructions":"no"}}),
+        json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"instructions":false}}),
         json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"leader":{"type":"member","id":AGENT}}}),
     ] {
         assert!(
@@ -1760,6 +1765,9 @@ async fn invalid_department_fields_ids_and_routing_targets_never_reach_the_recei
         json!({"name":"  "}),
         json!({"name":"文".repeat(101)}),
         json!({"description":"x".repeat(2001)}),
+        json!({"instructions":"字".repeat(20_001)}),
+        json!({"instructions":"hidden\u{202e}order"}),
+        json!({"instructions":"api_key=private"}),
         json!({"routing":"future"}),
         json!({"members":vec![AGENT;201]}),
     ] {
@@ -2479,6 +2487,82 @@ async fn the_board_reads_one_status_and_the_times_of_each_work_item() {
         json!({"workspace":WS,"view":"computer","status":"queued"}),
     ] {
         assert!(matches!(read(query).await, Err(operations::Error::Invalid)));
+    }
+}
+
+#[tokio::test]
+async fn agent_list_projects_only_one_visible_computer_label_per_agent() {
+    let server = MockServer::start().await;
+    let (mut state, auth) = fixture(&format!("{}/api", server.uri())).await;
+    state.guild = Some(std::sync::Arc::new(crate::services::guild::configured()));
+    let person = Person::authenticated(&auth).unwrap();
+    let local = &state.guild.as_ref().unwrap().runtime_id;
+    let mut rows = Vec::new();
+    for label in [
+        json!("Mac <East>"),
+        json!("🖥".repeat(60)),
+        json!("\u{3164}"),
+        json!("\u{2800}"),
+        json!("a".repeat(61)),
+        json!("agt_00000000000000000000000007"),
+        json!("125.0.0.1:80"),
+        json!("12345678-1234-1234-1234-123456789abc"),
+        json!("   "),
+        json!("Desk\nMac"),
+        json!("Desk\tMac"),
+        json!("Desk\u{202e}Mac"),
+        json!("\u{200b}"),
+        json!("Desk\u{2028}Mac"),
+        json!("Desk\u{2069}"),
+        json!("\u{0301}"),
+        json!(["Studio"]),
+        json!("https://host.invalid"),
+        json!("127.0.0.1"),
+        json!("rtm_00000000000000000000000000"),
+        json!("api_key=private"),
+        Value::Null,
+    ] {
+        rows.push(json!({"name":"Agent","owner":{"type":"member","id":MEMBER},
+            "runtime_id":"rtm_00000000000000000000000008","access":"owner","state":"active","enabled":true,
+            "computer":"private","runtime_name":"private","extensions":{"nyxid.ai/computer":label,"another":"private"}}));
+    }
+    let mut nyxid = rows[0].clone();
+    nyxid["runtime_id"] = json!(local);
+    let mut cma = rows[0].clone();
+    cma["external_id"] = json!("gsh_11111111111111111111111111111111");
+    let mut unknown = rows[0].clone();
+    unknown["external_id"] = json!("gsh_other");
+    unknown["extensions"] = json!({"computer":"private"});
+    let mut identifier = rows[0].clone();
+    identifier["external_id"] = json!("private");
+    identifier["extensions"] = json!({"nyxid.ai/computer":"private"});
+    let end = rows.len();
+    rows.extend([nyxid, cma, unknown, identifier]);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row["id"] = json!(format!("agt_{i:026}"));
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WS}/agents")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":rows})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let query = serde_json::from_value(json!({"workspace":WS,"view":"agents"})).unwrap();
+    let result = operations::read(&state, person, query).await.unwrap();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items[0]["computer"], "Mac <East>");
+    assert_eq!(items[1]["computer"], "🖥".repeat(60));
+    assert!(items[2..].iter().all(|a| a.get("computer").is_none()));
+    assert_eq!(items[end + 1]["cma"], true);
+    assert_eq!(items.iter().filter(|a| a.get("cma").is_some()).count(), 1);
+    for key in [
+        "private",
+        "runtime_name",
+        "extensions",
+        "external_id",
+        "gsh_",
+    ] {
+        assert!(!result.to_string().contains(key));
     }
     state.db.drop().await.unwrap();
 }

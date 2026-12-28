@@ -784,9 +784,14 @@ async fn workspace_setup_personal_key_ready_cma_and_missing_keys_block() {
     // Older unbound records must never acquire a new kind of consent.
     let legacy: Plan = serde_json::from_value(p).unwrap();
     legacy.validate(true).unwrap();
-    let old = Box::pin(inventory::resolve(state, Actor::Human(person), &legacy))
-        .await
-        .unwrap();
+    let old = Box::pin(inventory::resolve(
+        state,
+        Actor::Human(person),
+        &legacy,
+        inventory::Resolution::Draft(None),
+    ))
+    .await
+    .unwrap();
     assert_eq!(old["agents"][1]["ready"], false);
     assert_eq!(old["agents"][1]["key_request"], "nyxid__create_key_request");
     state

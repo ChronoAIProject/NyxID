@@ -21,6 +21,7 @@ mod receipt;
 pub(super) use receipt::{decided, finished};
 
 pub(crate) const READY: &str = "assistant:workspace-plans-v1";
+pub(crate) const AGENT_NAMES_READY: &str = "assistant:workspace-plan-agent-names-v1";
 
 struct Caller {
     owner: String,
@@ -315,16 +316,21 @@ pub(super) async fn review(state: &AppState, person: Person, mut filter: Documen
     }
     let plan: Plan =
         serde_json::from_value(request["plan"].clone()).map_err(|_| Error::Unavailable)?;
-    let selected = Box::pin(inventory::resolve(state, actor, &plan))
-        .await
-        .and_then(|live| {
-            for (i, agent) in plan.agents.iter().enumerate() {
-                if agent.kind == Kind::Connected && live["revisions"][i]["agent_key"] != true {
-                    return Err(schema::issue(format!("agents[{i}].id"), "unknown_agent"));
-                }
+    let selected = Box::pin(inventory::resolve(
+        state,
+        actor,
+        &plan,
+        inventory::Resolution::App,
+    ))
+    .await
+    .and_then(|live| {
+        for (i, agent) in plan.agents.iter().enumerate() {
+            if agent.kind == Kind::Connected && live["revisions"][i]["agent_key"] != true {
+                return Err(schema::issue(format!("agents[{i}].id"), "unknown_agent"));
             }
-            Ok(live)
-        });
+        }
+        Ok(live)
+    });
     let resolved = match selected {
         Ok(resolved) => resolved,
         Err(e @ (Error::Invalid | Error::Plan { .. } | Error::Missing | Error::Conflict)) => {
