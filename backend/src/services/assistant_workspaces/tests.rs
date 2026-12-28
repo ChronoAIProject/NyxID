@@ -1015,17 +1015,37 @@ async fn workspace_question_link_reads_only_the_requested_ask_on_its_item() {
         })))
         .mount(&server)
         .await;
-    for item in [ITEM, "wrk_00000000000000000000000002"] {
+    for item in [Some(ITEM), Some("wrk_00000000000000000000000002"), None] {
         let read = serde_json::from_value(
             json!({"view":"questions","workspace":WS,"item":item,"ask":ASK}),
         )
         .unwrap();
         let result = operations::read(&state, person, read).await;
-        if item == ITEM {
+        if item == Some(ITEM) {
             assert_eq!(result.unwrap()["items"][0]["body"]["text"], "Proceed?");
         } else {
             assert!(result.is_err());
         }
+    }
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/workspaces/{WS}/asks/{ASK}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":ASK,"from":{"type":"agent","id":AGENT},
+            "to":{"type":"member","id":MEMBER},"state":"open",
+            "body":{"kind":"question","text":"Proceed?","choices":[]}
+        })))
+        .mount(&server)
+        .await;
+    for item in [Some(ITEM), None] {
+        let read = serde_json::from_value(
+            json!({"view":"questions","workspace":WS,"item":item,"ask":ASK}),
+        )
+        .unwrap();
+        assert_eq!(
+            operations::read(&state, person, read).await.is_ok(),
+            item.is_none()
+        );
     }
     state.db.drop().await.unwrap();
 }

@@ -209,7 +209,7 @@ export function WorkspacesPage() {
   if (!user || !enabled) return <p role="status" className={secondary}>{translateUi("Workspaces are not enabled for this account.")}</p>;
   const session = { user, revision: getAssistantIdentityRevision() };
   if ((workspace !== undefined && !schema.workspaceId.safeParse(workspace).success) ||
-      (ask !== undefined && (!item || !schema.id("ask").safeParse(ask).success)) ||
+      (ask !== undefined && (!workspace || !schema.id("ask").safeParse(ask).success)) ||
       (item !== undefined && (!workspace || !schema.itemId.safeParse(item).success))) {
     return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("This workspace or work item could not be found.")}</p></>;
   }
@@ -417,6 +417,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   workspace: WorkspaceInfo; role?: string; places: Membership[]; activity: boolean; organization?: string;
 }) {
   const { name, owner } = workspace;
+  const { ask } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const manage = role === "admin" || role === "owner";
   const participant = (manage || role === "member") && workspace.state === "active";
   const writable = participant && !workspace.stopped;
@@ -508,6 +509,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           </>}
         </div>
       </header>
+      {ask && <WorkspaceQuestion key={ask} board={board} ask={ask} picker={picker} writable={writable} />}
       {activity ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
         <Activity settings={manage && writable && <WorkspaceForm session={board} workspace={workspace} picker={picker} />}
           board={board} workspace={workspace} organization={organization} work={work} agents={agents}
@@ -746,6 +748,14 @@ function ExpectedValues({ item }: { item: Item }) {
   </>;
 }
 
+function WorkspaceQuestion({ board, ask, picker, writable }: { board: Board; ask: string; picker: Picker; writable: boolean }) {
+  const selected = useWorkspacePages({ ...board, view: "questions", filters: { ask } }, schema.question);
+  const question = selected.rows.find(q => q.id === ask && q.body.kind === "question");
+  if (!question) return <Feedback query={selected} />;
+  return <Ask linked board={board} question={question} picker={picker}
+    answerable={writable && !!picker.member && question.state === "open" && question.to.type === "member" && question.to.id === picker.member} />;
+}
+
 function Detail({ board, id, picker, writable }: { board: Board; id: string; picker: Picker; writable: boolean }) {
   const { who, member } = picker;
   const request = { ...board, item: id };
@@ -917,7 +927,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked }: 
     {q.answer && <p className={prose}>{[q.answer.verdict && label(q.answer.verdict), q.answer.text,
       q.answer.feedback, q.answer.choice && label(q.answer.choice), q.answer.note, q.answer.assignee && who(q.answer.assignee)].filter(Boolean).join(" · ")}</p>}
     {answerable && q.body.kind === "routing" && <Change board={board} kind="route" target={q.id} picker={picker} />}
-    {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options} />}
+    {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options} initialOpen={linked} />}
     {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} initialOpen={linked} question={q.body.text} />}
     {answerable && !unknownReview && q.body.kind === "review" && <div className="flex flex-wrap gap-2">
       <Change board={board} kind="accept" target={q.id} />

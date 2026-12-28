@@ -272,6 +272,9 @@ impl<'a> Facts<'a> {
     pub(crate) fn memberships(&self) -> &[Place] {
         &self.directory.memberships
     }
+    pub(crate) fn partial(&self) -> bool {
+        self.directory.partial
+    }
     // Check membership again after collecting the data. In particular, a
     // leave and rejoin is a different member even if the subject is unchanged.
     pub(crate) async fn finish(self) -> Result<()> {

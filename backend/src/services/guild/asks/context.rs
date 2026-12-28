@@ -314,7 +314,15 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
             || items.items.iter().any(|w| w.workspace_id != a.workspace);
         items.items.retain(|w| w.workspace_id == a.workspace);
         let (departments, agents) = roster(&team, &mut partial);
-        let rows = work_rows(&team, &asks.items, &items.items, None, false, &mut partial);
+        let rows = work_rows(
+            &team,
+            &asks.items,
+            &items.items,
+            None,
+            false,
+            None,
+            &mut partial,
+        );
         return input(
             Kind::Question,
             None,

@@ -1666,9 +1666,9 @@ it.each([
   await waitFor(() => expect(actions).toEqual([action]));
 });
 
-it.each(["mine", "other", "answered"])("opens the linked answer field only for an open question to me (%s)", async mode => {
+it.each(["mine", "other", "answered", "workspace"])("opens the linked answer field only for an open question to me (%s)", async mode => {
   const user = userEvent.setup();
-  location.item = item;
+  if (mode !== "workspace") location.item = item;
   location.ask = "ask_00000000000000000000000000";
   askKind = "question";
   status = "waiting";
@@ -1676,7 +1676,8 @@ it.each(["mine", "other", "answered"])("opens the linked answer field only for a
   if (mode === "answered") askState = "answered";
   show();
   await waitFor(() => expect(seen.some(url => url.includes("view=questions") && url.includes("ask=" + location.ask))).toBe(true));
-  if (mode !== "mine") {
+  if (mode === "workspace") expect(seen.some(url => url.includes("view=questions") && url.includes("item="))).toBe(false);
+  if (mode === "other" || mode === "answered") {
     expect(await screen.findByText("Ready?")).toBeVisible();
     expect(screen.queryByRole("dialog")).toBeNull();
     return;
@@ -1687,6 +1688,19 @@ it.each(["mine", "other", "answered"])("opens the linked answer field only for a
   await user.type(dialog.getByLabelText("Your answer"), "Yes");
   await user.click(dialog.getByRole("button", { name: "Answer" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "answer", ask: location.ask, text: "Yes" }]));
+});
+
+it("opens a linked decision without choosing or sending an answer", async () => {
+  location.item = item;
+  location.ask = "ask_00000000000000000000000000";
+  askKind = "decision";
+  options = ["continue", "accept"];
+  status = "waiting";
+  show();
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByLabelText("Decision")).toHaveValue("");
+  expect(dialog.getByRole("button", { name: "Make a decision" })).toBeDisabled();
+  expect(actions).toEqual([]);
 });
 
 it.each(["routing","decision"])("answers a %s ask with a worker and payer confirmation", async (kind) => {

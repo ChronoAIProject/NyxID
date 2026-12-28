@@ -14,6 +14,7 @@ pub(super) struct Directory {
     archived: bool,
     many: bool,
     crowded: bool,
+    decision: bool,
     left: bool,
     leave_on_read: bool,
     failed: bool,
@@ -176,6 +177,10 @@ impl Directory {
             {
                 ok(json!({"items":[],"next_cursor":"more"}))
             }
+            "/asks" if self.decision => ok(
+                json!({"items":[{"id":id("ask"),"revision":8,"state":"open","work_item_id":id("wrk"),"from":{"type":"system"},
+                "to":{"type":"member","id":id("mem")},"body":{"kind":"decision","reason":"revisions","options":["continue","reassign","cancel","accept"]},"created_at":now}]}),
+            ),
             "/asks" if self.crowded => {
                 let mut items:Vec<_> = (2..=12).map(|n|json!({"id":format!("ask_{n:026}"),"revision":1,
                     "state":"open","work_item_id":id("wrk"),"from":party(),"to":{"type":"member","id":id("mem")},
@@ -188,6 +193,7 @@ impl Directory {
                 json!({"items":[{"id":id("ask"),"revision":1,"state":"open","work_item_id":id("wrk"),"from":party(),
                 "to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":now}]}),
             ),
+            path if self.decision && path == format!("/work-items/{}", id("wrk")) => ok(job),
             "/work-items/T-1" => {
                 self.left = self.leave_on_read;
                 if let Some((start, wait)) = self.hold.take() {
@@ -196,6 +202,7 @@ impl Directory {
                 }
                 ok(job)
             }
+            "/work-items" if self.crowded && self.decision => ok(json!({"items":[]})),
             "/work-items" => {
                 let status = r.url.query_pairs().find(|(k, _)| k == "status").unwrap().1;
                 if self.failed {
@@ -546,4 +553,35 @@ async fn queued_work_uses_the_services_offline_obstacle() {
         );
     })
     .await
+}
+
+#[tokio::test]
+async fn owner_decision_has_the_same_target_on_and_off_the_work_page() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().decision = true;
+        let listed = c.ok(LIST, &json!({})).await;
+        let query = json!({"workspace":listed["workspaces"][0]["workspace"]});
+        let page = c.ok(OPEN, &query).await;
+        let row = &page["waiting_for_you"][0];
+        assert_eq!(row["revision"], 8);
+        assert_eq!(row["key"], "T-1");
+        assert_eq!(row["title"], "Example");
+        assert_eq!(
+            row["options"],
+            json!(["continue", "reassign", "cancel", "accept"])
+        );
+        assert!(row["answer_url"].as_str().unwrap().ends_with(&format!(
+            "?workspace={}&item={}&ask={}",
+            id("wsp"),
+            id("wrk"),
+            id("ask")
+        )));
+        assert_eq!(&page["items"][0]["asks"][0], row);
+        remote.lock().unwrap().crowded = true;
+        let other = c.ok(OPEN, &query).await;
+        assert_eq!(other["items"], json!([]));
+        assert_eq!(&other["waiting_for_you"][0], row);
+    })
+    .await;
 }

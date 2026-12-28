@@ -1,6 +1,7 @@
 //! Only public labels and visible work. Never forward a directory or work DTO.
 use super::*;
 use crate::services::assistant_workspaces::operations;
+pub(crate) mod inbox;
 mod monthly;
 use crate::crypto::aes::RecordContext;
 use crate::services::guild::owners::Names;
@@ -850,8 +851,7 @@ fn participant(team: &Team, owner: Option<&str>, party: &Party, partial: &mut bo
     }
 }
 
-fn question(team: &Team, owner: Option<&str>, ask: &Ask, partial: &mut bool) -> Value {
-    let to = participant(team, owner, &ask.to, partial);
+fn question(to: Value, ask: &Ask, partial: &mut bool) -> Value {
     let kind = match &ask.body {
         AskBody::Routing { .. } => "routing",
         AskBody::Review { .. } => "review",
@@ -914,6 +914,10 @@ async fn describe(
         items,
         Some(view.member()),
         detail,
+        match view {
+            View::Member(m, _) => Some((frontend, m)),
+            View::Agent(_) => None,
+        },
         &mut incomplete,
     );
     if items.iter().any(|w| w.holds.contains(&Hold::Limit)) {
@@ -1008,14 +1012,12 @@ async fn describe(
         incomplete = true;
     }
     let mut data = json!({"items":rows,"visibility":view.visibility()});
-    if inbox {
+    if inbox && let View::Member(m, _) = view {
         let mut pending = Vec::new();
         // Even an empty page may have a continuation. Keep the same
         // bounded inbox and flag incomplete details if there is more.
         let mut extra = Vec::new();
-        let candidates = if asks.next_cursor.is_some()
-            && let View::Member(m, _) = view
-        {
+        let candidates = if asks.next_cursor.is_some() {
             let mut targeted = AskQuery {
                 to_id: Some(view.member().to_owned()),
                 ..query
@@ -1042,20 +1044,13 @@ async fn describe(
         mine.sort_by_key(|ask| !matches!(ask.body, AskBody::Question { .. }));
         incomplete |= mine.len() > 10;
         for ask in mine.into_iter().take(10) {
-            let mut entry = question(&team, Some(view.member()), ask, &mut incomplete);
-            entry["ask_id"] = json!(ask.id);
-            entry["workspace_id"] = json!(view.info().id);
-            if let AskBody::Decision { options, .. } = &ask.body {
-                entry["options"] = json!(options);
-            }
-            entry["item"] = json!(ask.work_item_id);
-            if let Some(item) = &ask.work_item_id
-                && matches!(ask.body, AskBody::Question { .. })
+            if let Some(row) =
+                Box::pin(inbox::entry(frontend, m, ask, Some(items), &mut incomplete)).await
             {
-                entry["answer_url"] =
-                    json!(render::answer_url(frontend, &view.info().id, item, &ask.id));
+                pending.push(row);
+            } else {
+                incomplete = true;
             }
-            pending.push(entry);
         }
         data["waiting_for_you"] = json!(pending);
     }
@@ -1130,6 +1125,7 @@ pub(in crate::services::guild) fn work_rows(
     items: &[WorkItem],
     owner: Option<&str>,
     detail: bool,
+    personal: Option<(&str, &delegated::WorkspaceFacts<'_>)>,
     partial: &mut bool,
 ) -> Vec<Value> {
     let mut rows = Vec::new();
@@ -1167,7 +1163,13 @@ pub(in crate::services::guild) fn work_rows(
         };
         let questions: Vec<_> = open
             .into_iter()
-            .map(|q| question(team, owner, q, partial))
+            .map(|q| {
+                let mut row = question(participant(team, owner, &q.to, partial), q, partial);
+                if let Some((frontend, m)) = personal {
+                    inbox::on_item(&mut row, frontend, m, q, w, partial);
+                }
+                row
+            })
             .collect();
         let dependencies: Vec<_> = w
             .blocked_by

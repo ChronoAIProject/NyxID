@@ -10376,3 +10376,55 @@ async fn literal_explicit_rule_reveals_mounted_spec_operation_and_enforces_singl
     server.abort();
     f.state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn private_workspace_answer_survives_the_chat_search_budget() {
+    use crate::services::feature_flag_service as flags;
+    crate::test_utils::init_test_audit_chain_hmac_key();
+    let f = orchestrator_fixture("workspace_search").await;
+    for key in [flags::ASSISTANT_GUILD_FLAG_KEY, flags::WORKSPACES_FLAG_KEY] {
+        flags::set_platform_override(
+            &f.state.db,
+            key,
+            &flags::FlagTarget::User(f.owner.clone()),
+            true,
+            &f.owner,
+        )
+        .await
+        .unwrap();
+    }
+    let auth = authenticate(&f).await;
+    for query in [
+        "accept APP-10",
+        "accept",
+        "approve the result",
+        "cancel",
+        "continue",
+        "reassign",
+        "what do you need from me?",
+    ] {
+        let found = result(
+            Box::pin(handle_meta_search(
+                &f.state,
+                &auth,
+                None,
+                &json!({"query":query}),
+                None,
+                false,
+            ))
+            .await,
+            false,
+        )
+        .await;
+        assert!(
+            found["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == "nyxid__workspace_answer"
+                    && m["inputSchema"]["properties"]["revision"].is_object()),
+            "{query}"
+        );
+    }
+    f.state.db.drop().await.unwrap();
+}

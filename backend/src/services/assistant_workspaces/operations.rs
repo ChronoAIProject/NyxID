@@ -1331,9 +1331,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Err(Error::Invalid);
     };
     // A chat link can point past the first page. Read just that ask as
-    // the signed-in person and verify its item before showing an answer field.
+    // the signed-in person and verify the exact item or workspace scope.
     if let Some(id) = ask {
-        if cursor.is_some() || item.is_none() {
+        if cursor.is_some() || workspace.is_none() {
             return Err(Error::Invalid);
         }
         let bytes = call(
@@ -1345,13 +1345,16 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         .send(state, person)
         .await?;
         #[derive(Deserialize)]
-        struct OnItem {
-            work_item_id: WorkItemId,
+        struct Linked {
+            work_item_id: Option<WorkItemId>,
             #[serde(flatten)]
             question: Question,
         }
-        let result: OnItem = parse(&bytes)?;
-        if Some(result.work_item_id) != item || result.question.id != id {
+        let result: Linked = parse(&bytes)?;
+        if result.work_item_id != item
+            || result.question.id != id
+            || (item.is_none() && !matches!(result.question.body, AskBody::Question { .. }))
+        {
             return Err(Error::Unavailable);
         }
         return Ok(json!({"items":[result.question]}));

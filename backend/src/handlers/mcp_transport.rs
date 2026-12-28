@@ -2893,15 +2893,17 @@ pub(crate) async fn personal_catalog(
 ) -> mcp_service::McpToolService {
     use crate::services::{assistant_team_tools, assistant_workspaces::setup};
     let mut service = chat_tool_service(&state.db, chat, setup::runner_client(state).is_ok()).await;
-    if setup::answer::enabled(state)
-        && service
-            .endpoints
-            .iter()
-            .any(|e| e.name == "workspace_recurring")
+    // The private inbox and its links work without a sending client. Keep
+    // it ahead of other description matches within the chat search budget.
+    if service
+        .endpoints
+        .iter()
+        .any(|e| e.name == "workspace_recurring")
     {
-        service
-            .endpoints
-            .extend(assistant_team_tools::endpoints_for(&["workspace_answer"]));
+        service.endpoints.splice(
+            ..0,
+            assistant_team_tools::endpoints_for(&["workspace_answer"]),
+        );
     }
     service
 }

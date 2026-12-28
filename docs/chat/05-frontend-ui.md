@@ -853,7 +853,9 @@ when the [personal feature](14-guild.md#assistant-workspaces) is available.
 health. The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. A notice with an additional `ask`
 opens the answer field only for its current recipient on an open question
-on that item. Opening a link sends no answer. Links work at phone widths. This page
+on that item. A linked decision opens the current recipient’s form with
+no choice selected. A link with `workspace` and `ask` alone opens a workspace-wide
+question under the same checks. Opening a link sends no answer. Links work at phone widths. This page
 is separate from Sandbox storage.
 
 **Chat** opens a right-hand panel over the current workspace. The workspace

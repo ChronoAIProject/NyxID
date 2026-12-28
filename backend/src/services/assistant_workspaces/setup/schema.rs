@@ -600,11 +600,12 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
     if name == "workspace_answer" {
         return object(
-            json!({"workspace_id":string(30),"ask_id":string(30),
+            json!({"cursor":string(2048),"workspace_id":string(30),"ask_id":string(30),
+        "revision":{"type":"integer","minimum":1},
         "kind":{"type":"string","enum":["question","review","routing","decision"]},
         "text":string(20000),"agent_id":string(30),"verdict":{"type":"string","enum":["approve","request_changes"]},
         "choice":{"type":"string","enum":["continue","cancel","accept","reassign"]}}),
-            json!(["workspace_id", "ask_id", "kind"]),
+            json!([]),
         );
     }
     if name == "workspace_action" {
