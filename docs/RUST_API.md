@@ -5,9 +5,24 @@ connections, the catalog, hosted links, nodes, triggers, channel bots and
 conversations. [nyxid-client](RUST_CLIENT.md) handles sign-in. Applications
 that only sign people in can keep that dependency alone.
 
+## Add it to a product
+
+```toml
+[dependencies]
+nyxid-api = { git = "https://github.com/ChronoAIProject/NyxID", rev = "<full commit>" }
+nyxid-client = { git = "https://github.com/ChronoAIProject/NyxID", rev = "<the same commit>" }
+```
+
+Pin a full commit of the branch
+[`nyxid-api`](https://github.com/ChronoAIProject/NyxID/commits/nyxid-api). It
+holds both crates and nothing else. Take both from the same commit. A product
+that takes `nyxid-client` from another commit has two versions of it, and
+their `Transport` types do not match. Both crates need Rust 1.93 and are not
+on crates.io.
+
 ## Call NyxID
 
-Use both crates from the same Git revision. The management library uses
+The management library uses
 the sign-in library’s `Transport`, `Secret` and `NoAnswer`. It stores no
 sessions. Give each caller a separate client handle. Clones share the
 transport, and `with_credential` replaces the credential on that handle
@@ -150,3 +165,11 @@ diff, including changes to the contract digest for constraints or errors.
 Update the handler annotation and generator for new shapes, add representative
 transport tests and run native and WebAssembly checks. Keep the generated file
 in the same change.
+
+## Publish a change
+
+After a change to either crate is on `dev`, a maintainer runs
+`scripts/publish-nyxid-api.sh`. It adds one commit to the branch `nyxid-api`
+and never rewrites it, so commits that a product has pinned stay there.
+Products that only sign people in keep using the branch
+[`nyxid-client`](RUST_CLIENT.md#publish-a-change).
