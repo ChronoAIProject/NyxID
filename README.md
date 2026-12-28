@@ -316,3 +316,4 @@ We welcome contributions. See [CONTRIBUTING.md](CONTRIBUTING.md).
 ## License
 
 [Apache-2.0](LICENSE)
+Tested with Guild
