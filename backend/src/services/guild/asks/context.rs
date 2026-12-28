@@ -524,7 +524,10 @@ async fn route(a: &Access, w: &WorkItem) -> Facts<Plan> {
         None
     };
     let mut departments = Vec::new();
-    let mut query = page();
+    let mut query = guild_client::contract::common::ExternalIdQuery {
+        limit: page().limit,
+        ..Default::default()
+    };
     for _ in 0..16 {
         let result = a
             .client

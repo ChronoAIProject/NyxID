@@ -385,6 +385,7 @@ async fn operation(
                     &a.workspace,
                     &id,
                     &CreateAsk {
+                        extensions: Default::default(),
                         to: Party::Agent(target.ok_or_else(invalid)?),
                         text,
                         choices: vec![],
@@ -401,7 +402,14 @@ async fn operation(
             }
             store::dispatch(db, row).await?;
             a.client
-                .ask_coordinator(&a.workspace, &AskCoordinator { text }, &row.id)
+                .ask_coordinator(
+                    &a.workspace,
+                    &AskCoordinator {
+                        text,
+                        extensions: Default::default(),
+                    },
+                    &row.id,
+                )
                 .await
                 .map(Some)
         }

@@ -327,9 +327,9 @@ Browser SSO stores, crash reports, `billing_wallet_setups`,
 `billing_country_tax_states`, `billing_lago_customer_claims` and
 `saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
 acting person's `user_id` using the owner-first unique index. Account exports
-exclude these private provider signatures as secret material. The effective revision is 17. It includes personal
-`zoho_lark_transfers` receipts, `workspace_cma_links`, `workspace_proposals`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
-revision 17 receive combined local inventory repair under their surviving
+exclude these private provider signatures as secret material. The effective revision is 18. It includes personal
+`zoho_lark_transfers` receipts, `workspace_github_hooks`, `workspace_cma_links`, `workspace_proposals`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
+revision 18 receive combined local inventory repair under their surviving
 admission barrier. Removing a Lark transfer receipt leaves the external Drive
 file with its owner.
 
@@ -468,6 +468,7 @@ or authority for blanket deletion.
 | Group | Ownership / action | Retained or shared state |
 | --- | --- | --- |
 | Personal CMA workspace links | `workspace_cma_links` has a unique owner-first `(user_id, share_id)` index. | Erasure fences receipt writes and removes the grant reference and time. Short-lived encrypted card and button requests expire after ten minutes in `workspace_proposals` and follow its erasure path. CMA controls the external grant. |
+| GitHub issue webhook references | `workspace_github_hooks` has a unique owner-first `(user_id, scope, trigger_id)` index. | Erasure fences reference creation and removes the local workspace and trigger references. The repository owner controls external webhooks. |
 | Workspace setup proposals | `workspace_proposals` uses the person's `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences edits and decisions and removes the pointer and every encrypted revision and sharing draft. Drafts expire after seven days. Creation keeps the approved version and receipts through interruptions and for seven days after completion or an owner stop. A recurring work review expires after ten minutes, or seven days after its owner confirms it. |
 | Workspace action reviews | `guild_reviews` belongs to the organization. | Decisions remove sealed requests. A live membership reference can validate only one approval. It cannot resolve after erasure. Organization deletion clears reviews. |
 | Workspace answers | `guild_answers` uses the agent owner’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences admission and removes the sealed reply and retry state. Finished answers expire after 90 days. |
@@ -638,6 +639,7 @@ nyxid-core/src/models/assistant_action_receipt.rs: COLLECTION_NAME=assistant_act
 nyxid-core/src/models/guild_answer.rs: COLLECTION_NAME=guild_answers | user_id
 nyxid-core/src/models/guild_link.rs: COLLECTION_NAME=guild_links | user_id
 nyxid-core/src/models/workspace_cma_link.rs: COLLECTION_NAME=workspace_cma_links | user_id
+nyxid-core/src/models/workspace_github_hook.rs: COLLECTION_NAME=workspace_github_hooks | user_id
 nyxid-core/src/models/workspace_proposal.rs: COLLECTION_NAME=workspace_proposals | user_id
 nyxid-core/src/models/guild_run.rs: COLLECTION_NAME=guild_runs | user_id
 nyxid-core/src/models/guild_share.rs: COLLECTION_NAME=guild_shares | user_id

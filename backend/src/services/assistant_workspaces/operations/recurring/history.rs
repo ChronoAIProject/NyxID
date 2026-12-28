@@ -45,13 +45,16 @@ async fn fired(
             }
             last = Some(event.sequence);
             if let EventBody::TriggerFiredEvent(f) = event.body
-                && f.outcome == FiringOutcome::Created
+                && matches!(f.outcome, FiringOutcome::Created | FiringOutcome::Started)
                 && let Some(item) = f.work_item_id
-                && rows
-                    .iter()
-                    .any(|s| s.id == f.id && s.last_fired_at == Some(f.fired_for))
+                && rows.iter().any(|s| {
+                    s.id == f.id
+                        && s.last_fired_at == Some(f.fired_for)
+                        && (f.outcome == FiringOutcome::Created
+                            || matches!(s.source, TriggerSource::Github(_)))
+                })
             {
-                result.insert(f.id, item);
+                result.entry(f.id).or_insert(item);
             }
         }
         if !page.more {
@@ -71,6 +74,7 @@ struct Last {
     status: Status,
     result: Option<Submission>,
     failure: Option<Failure>,
+    input: Option<Value>,
 }
 
 async fn last(
@@ -92,6 +96,27 @@ async fn last(
         || item.originator != s.originator
     {
         return Err(Error::Unavailable);
+    }
+    if let TriggerSource::Github(source) = &s.source {
+        let input = item.input.ok_or(Error::Unavailable)?;
+        if !input["repository"]
+            .as_str()
+            .is_some_and(|r| r.eq_ignore_ascii_case(&source.repository))
+        {
+            return Err(Error::Unavailable);
+        }
+        let number = input["number"]
+            .as_u64()
+            .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+            .ok_or(Error::Unavailable)?;
+        let outcome = if item.status == Status::Backlog {
+            "waiting"
+        } else {
+            "created"
+        };
+        return Ok(
+            json!({"id":id,"key":item.key,"status":item.status,"issue":number,"outcome":outcome}),
+        );
     }
     let summary = item
         .failure

@@ -129,6 +129,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         return Err(invalid());
     }
     Ok(CreateWorkItem {
+        participants: vec![],
         title,
         goal: request.goal.clone(),
         acceptance_criteria: request.criteria.clone(),

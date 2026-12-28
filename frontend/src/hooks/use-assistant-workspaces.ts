@@ -13,7 +13,7 @@ import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { agent, id, memberId, page, position, itemId, workspaceId, type Action, type Agent } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
@@ -131,6 +131,24 @@ export async function sendInvitation<T>(
   const parsed = schema.safeParse(raw);
   if (!parsed.success) throw new Error("Invalid invitation response");
   return parsed.data;
+}
+
+// Setup can return a one-time manual secret. Keep the response out of the
+// query and mutation caches, persisted request identities and error reports.
+const setupResult = z.union([z.object({ deleted: z.literal(true) }), z.object({
+  id: id("trg"), enabled: z.boolean(), revision: z.number().positive(),
+  manual: z.object({ url: z.string(), secret: z.string().startsWith("whsec_") }).optional(),
+})]);
+export async function sendGithubSetup(board: Board, key: string, action: {
+  kind: "recurring"; connection: string; proposal?: string; review?: string; command?: object;
+}) {
+  const authorityGuard = guard(board);
+  const raw = await assistantJson(path, { method: "POST", body: { workspace: board.workspace, key, action },
+    authorityGuard, reportErrors: false });
+  authorityGuard();
+  const result = setupResult.safeParse(raw);
+  if (!result.success) throw new Error("Invalid setup response");
+  return "manual" in result.data ? result.data.manual : undefined;
 }
 
 // A reload resets the in-memory identity revision. Bind the key to the

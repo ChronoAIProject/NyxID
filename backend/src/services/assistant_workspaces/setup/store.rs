@@ -20,6 +20,14 @@ pub(super) const MAX_LIST: i64 = 50;
 
 pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     let index = |keys| IndexModel::builder().keys(keys).build();
+    db.collection::<Document>(crate::models::workspace_github_hook::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"user_id":1,"scope":1,"trigger_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
     db.collection::<Document>(crate::models::workspace_cma_link::COLLECTION_NAME)
         .create_index(
             IndexModel::builder()

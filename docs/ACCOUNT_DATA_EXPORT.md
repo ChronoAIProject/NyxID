@@ -261,6 +261,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `oracle_sessions` | `owner_user_id`, `origin`, `tag`, `turn_count`, `last_task_id`, `chatgpt_url`, `owner_worker_label`, `closed_at`, `created_at`, `updated_at` |
 | `assistant` | `oracle_tasks` | `submitter_user_id`, `kind`, `target_url`, `prompt`, `model_label`, `project_url`, `tag`, `pdf_name`, `attachment_name`, `status`, `conversation_id`, `required_worker_label`, `phase`, `phase_detail`, `response`, `response_chars`, `chatgpt_url`, `failure_reason`, `observed_model_switcher`, `observed_model_effort`, `created_at`, `updated_at`, `completed_at`, `expires_at` |
 | `assistant` | `workspace_cma_links` | `user_id`, `share_id`, `grant_id`, `source_id`, `granted_at` |
+| `assistant` | `workspace_github_hooks` | `user_id`, `workspace_id`, `trigger_id`, `created_at` |
 | `assistant` | `workspace_proposals` | `user_id`, `proposal_id`, `phase`, `generation`, `conversation_id`, `turn_id`, `created_at`, `expires_at`, `approved_at` |
 | `billing` | `country_tax` | `owner_id`, `status`, `reason`, `country`, `evaluated_profile_version`, `managed_country`, `managed_tax_code`, `updated_at` |
 | `billing` | `credit_grants` | `recipient_user_id`, `target_kind`, `amount`, `remaining`, `reserved`, `scope`, `expires_at`, `reason`, `status`, `created_at`, `updated_at`, `consumed_at`, `expired_at`, `revoked_at` |

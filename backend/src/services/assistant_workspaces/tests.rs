@@ -111,6 +111,13 @@ async fn inspect(app: &Router, caller: &str, secret: &str, token: &str) -> Value
     body(response).await
 }
 
+fn workspace_policy()
+-> axum::Extension<crate::services::billing::route_inventory::BillingRoutePolicy> {
+    axum::Extension(
+        crate::services::billing::route_inventory::BillingRoutePolicy::Exempt("Workspace test"),
+    )
+}
+
 #[tokio::test]
 async fn drain_returns_unavailable_for_new_reads_and_writes_without_contacting_the_receiver() {
     use crate::handlers::assistant_workspaces::{change, read};
@@ -130,7 +137,7 @@ async fn drain_returns_unavailable_for_new_reads_and_writes_without_contacting_t
     .unwrap();
     for response in [
         read(State(state.clone()), auth.clone(), Ok(Query(query))).await,
-        change(State(state), auth, Ok(Json(request))).await,
+        change(workspace_policy(), State(state), auth, Ok(Json(request))).await,
     ] {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body(response).await, json!({"error":"unavailable"}));
@@ -919,6 +926,7 @@ async fn successful_echo_and_error_detail_never_reach_the_page_logs_or_audit() {
             "detail":invitation_secret
         }))).mount(&server).await;
         let response = crate::handlers::assistant_workspaces::change(
+            workspace_policy(),
             axum::extract::State(state.clone()),
             auth.clone(),
             Ok(axum::Json(request_change(
@@ -1166,6 +1174,7 @@ async fn invitation_lifecycle_keeps_secrets_out_of_paths_and_projects_only_publi
             .await;
     }
     let response = crate::handlers::assistant_workspaces::change(
+        workspace_policy(),
         axum::extract::State(state.clone()),
         auth.clone(),
         Ok(axum::Json(request_change(
@@ -1305,6 +1314,7 @@ async fn connecting_requires_worker_support_and_never_edits_a_listed_runtime() {
         "workspace":WS,"key":Uuid::new_v4(),"action":{"kind":"connect_nyxid","scopes":["workspace_read"]}
     })).is_err());
     let response = crate::handlers::assistant_workspaces::change(
+        workspace_policy(),
         axum::extract::State(state.clone()),
         auth.clone(),
         Ok(axum::Json(connect())),
@@ -1599,6 +1609,7 @@ async fn department_changes_keep_the_original_revision_and_the_person_on_retries
             .await;
         for _ in 0..2 {
             let response = crate::handlers::assistant_workspaces::change(
+                workspace_policy(),
                 axum::extract::State(state.clone()),
                 auth.clone(),
                 Ok(axum::Json(request_change(action.clone(), key))),

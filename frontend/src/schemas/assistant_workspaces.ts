@@ -154,7 +154,31 @@ export const recurring = z.object({
 export type Recurring = z.infer<typeof recurring>;
 const recurringOp = z.enum(["create", "edit", "pause", "resume", "delete"]);
 export type RecurringOp = z.infer<typeof recurringOp>;
+const github = z.object({
+  repository: z.string().regex(/^[A-Za-z0-9_-]{1,39}\/[A-Za-z0-9._-]{1,100}$/), label: z.string().optional(),
+  authors: z.enum(["owner", "member", "collaborator"]).array(), others: z.enum(["list", "ignore"]),
+  events: z.string().array(),
+});
+const issueFields = z.object({
+  github, name: z.string(), title: z.string(), goal: z.string(), assignee: actor.nullish(), department_id: id("dep").nullish(),
+});
+export const githubWork = issueFields.extend({
+  id: id("trg"), revision: z.number().int().positive(), enabled: z.boolean(), originator: memberId,
+  switched_off: recurring.shape.switched_off, last_fired_at: z.string().nullish(),
+  last: z.object({ id: itemId, key: z.string(), status: z.string(), issue: z.number().int().positive(),
+    outcome: z.enum(["waiting", "created"]) }).optional(),
+});
+export type GithubWork = z.infer<typeof githubWork>;
+export const githubConnections = z.object({ items: z.object({ name: z.string(), connection: z.string().min(1) }).array() });
+export const githubReview = issueFields.extend({
+  workspace: workspaceId, workspace_name: z.string(), member: memberId, action: recurringOp,
+  id: id("trg").optional(), revision: z.number().optional(), enabled: z.boolean().optional(),
+  target_name: z.string().optional(), department_name: z.string().optional(), agent_owner: actor.optional(),
+});
+export type GithubReview = z.infer<typeof githubReview>;
 export const recurringReview = z.union([z.object({ confirmed_at: z.string() }), z.object({
+  review: z.string().min(1), expires_at: z.string(), change: githubReview,
+}), z.object({
   review: z.string().min(1), expires_at: z.string(),
   change: z.object({
     ...scheduleFields, workspace: workspaceId, workspace_name: z.string(), member: memberId,

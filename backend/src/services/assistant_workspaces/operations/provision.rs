@@ -207,6 +207,7 @@ async fn create(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
     }
     may_write(s)?;
     let mut input = CreateWorkspace {
+        external_id: None,
         owner: owner(w),
         name: w.plan.name.clone(),
         key_prefix: w.plan.key_prefix.clone(),
@@ -255,6 +256,7 @@ async fn runtime(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
 pub(super) fn create_private(state: &AppState, owner: &str) -> Result<Call> {
     let mut req = call(state, "createRuntime", None, None)?;
     req.request = req.request.json(&CreateRuntime {
+        external_id: None,
         name: RUNTIME_NAME.into(),
         principal: Some(owner.to_string()),
         visibility: Some(RuntimeVisibility::Private),
@@ -308,6 +310,8 @@ pub(super) fn register(
         .request
         .header("Acting-As", runtime.as_str())
         .json(&PutAgent {
+            takes_work: None,
+            scopes: None,
             name,
             description,
             model: None,

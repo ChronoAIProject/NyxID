@@ -4,6 +4,8 @@ use crate::services::assistant_acknowledgement_service as acks;
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 
+mod github;
+
 const ME: &str = "mem_00000000000000000000000001";
 const SOMEONE: &str = "mem_00000000000000000000000002";
 const COORD: &str = "agt_00000000000000000000000001";
@@ -25,6 +27,7 @@ struct Service {
         std::sync::mpsc::Receiver<()>,
     )>,
     writes: usize,
+    lose_creation: bool,
 }
 
 fn schedule() -> Value {
@@ -122,6 +125,12 @@ impl Service {
                 );
             }
             if p == format!("/work-items/{ITEM}") {
+                if self.item["source"]["type"] == "github" {
+                    return ok(
+                        json!({"id":ITEM,"key":"A-2","status":"backlog","originator":ME,
+                        "created_by":{"type":"trigger","id":ID},"input":{"repository":"octo/site","number":23,"body":"issue text stays out"}}),
+                    );
+                }
                 return ok(
                     json!({"id":ITEM,"key":"A-2","status":"completed","originator":ME,
                     "created_by":{"type":"trigger","id":ID},"result":{"summary":"Checked","output":{"raw":"hidden"}}}),
@@ -130,6 +139,9 @@ impl Service {
             if p == "/triggers" {
                 let mut hook = schedule();
                 hook["source"] = json!({"type":"webhook"});
+                if self.item.is_null() {
+                    return ok(json!({"items":[]}));
+                }
                 return ok(json!({"items":[hook,self.item]}));
             }
             if p == format!("/triggers/{ID}") && !self.item.is_null() {
@@ -145,6 +157,11 @@ impl Service {
         }
         if !person {
             return ResponseTemplate::new(403).set_body_json(json!({"code":"person_required"}));
+        }
+        if p == format!("/triggers/{ID}/rotate-secret") {
+            assert_eq!(r.method, "POST");
+            self.writes += 1;
+            return ok(json!({"secret":format!("whsec_{}=","b".repeat(43))}));
         }
         if r.method == "DELETE" {
             assert_eq!(p, format!("/triggers/{ID}"));
@@ -179,7 +196,11 @@ impl Service {
                 new[k] = body[k].clone();
             }
             self.item = new;
-            json!({"trigger":self.item})
+            if self.item["source"]["type"] == "github" {
+                json!({"trigger":self.item,"signing_secret":{"secret":format!("whsec_{}=","a".repeat(43))}})
+            } else {
+                json!({"trigger":self.item})
+            }
         } else {
             assert_eq!(p, format!("/triggers/{ID}"));
             assert_eq!(r.method, "PATCH");
@@ -195,6 +216,9 @@ impl Service {
         };
         self.writes += 1;
         self.keys.insert(key.to_owned(), (body, answer.clone()));
+        if status == 201 && std::mem::take(&mut self.lose_creation) {
+            return ResponseTemplate::new(502);
+        }
         ResponseTemplate::new(status).set_body_json(answer)
     }
 }
@@ -208,6 +232,7 @@ async fn service(server: &MockServer, person: Person) -> Arc<Mutex<Service>> {
         keys: Default::default(),
         hold: None,
         writes: 0,
+        lose_creation: false,
     }));
     let remote = store.clone();
     Mock::given(any())
@@ -231,7 +256,13 @@ async fn write(state: &AppState, p: Person, mut action: Value, key: Uuid) -> Res
     operations::change(
         state,
         p,
-        serde_json::from_value(json!({"workspace":WS,"key":key,"action":action})).unwrap(),
+        serde_json::from_value::<operations::Change>(
+            json!({"workspace":WS,"key":key,"action":action}),
+        )
+        .unwrap()
+        .with_route(Some(
+            crate::services::billing::route_inventory::BillingRoutePolicy::Exempt("Workspace test"),
+        )),
     )
     .await
 }

@@ -174,6 +174,7 @@ pub mod user_provider_token;
 pub mod user_service;
 pub mod user_service_connection;
 pub mod workspace_cma_link;
+pub mod workspace_github_hook;
 pub mod workspace_proposal;
 pub mod ws_frame_injection;
 

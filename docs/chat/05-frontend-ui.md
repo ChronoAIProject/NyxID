@@ -1179,7 +1179,11 @@ in the viewer's local time. Presets cover exact intervals, hourly, daily,
 weekdays and weekly. Advanced accepts five cron fields. Default to the
 browser zone, the coordinator and skipping overlaps. Show who pays and
 when a computer must be on before saving. A private review link opens a
-read-only preview with one signed-in action. Never apply on navigation.
+preview with one signed-in action. GitHub issue proposals allow edits before
+confirmation. Show the repository, label, author policy, target, work text
+and selected personal connection. Keep manual webhook setup secrets only
+in the current result view. List the last recorded issue and link to its
+work. Explain where to find skipped deliveries. Never apply on navigation.
 After confirmation the same link says that the change was already confirmed
 and shows the workspace board with its recurring work open. An expired link
 or one of another account shows one generic unavailable message.
