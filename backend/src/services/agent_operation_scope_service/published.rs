@@ -99,13 +99,13 @@ pub(crate) async fn preview_addition(
             Binding::Stored(row)
         } else {
             mounted_contracts.push(mcp_service::endpoint_contract_digest(endpoint));
-            Binding::mounted(endpoint, rows.endpoints.iter()).ok_or_else(|| {
+            Binding::mounted(endpoint, rows.endpoints.iter()).ok_or(
                 if rows.endpoints.is_empty() {
                     Issue::Unsupported(index)
                 } else {
                     Issue::NoMatchingRow(index)
-                }
-            })?
+                },
+            )?
         };
         match binding {
             Binding::Stored(row) => {
