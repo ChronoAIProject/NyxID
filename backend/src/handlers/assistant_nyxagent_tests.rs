@@ -7598,42 +7598,97 @@ async fn first_party_turn_persists_ui_language_without_forwarding_it_to_nyxagent
 #[tokio::test]
 async fn first_text_is_scoped_to_original_post_and_absent_on_replay_or_no_text() {
     use crate::turn_trace::capture;
-    let (state, calls, server) = setup(None, Duration::from_millis(400)).await;
-    let mut auth = test_auth_user(OWNER);
-    auth.auth_method = crate::mw::auth::AuthMethod::Session;
-    let post = turns(State(state.clone()), auth.clone(), turn_request(None))
+    use futures::StreamExt;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (state, calls, upstream) = setup_stream(
+        "first_text_http",
+        Duration::ZERO,
+        vec![
+            Frame::Created,
+            Frame::Gate(gate.clone()),
+            Frame::Delta("Done"),
+            Frame::Completed,
+        ],
+    )
+    .await;
+    let token = crate::crypto::jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &Uuid::parse_str(OWNER).unwrap(),
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    // Capture each poll without draining or buffering the live SSE body. The
+    // replay receiver must be subscribed before the engine emits its delta.
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink = records.clone();
+    let (_, private) = crate::routes::build_router_with_state(state.clone());
+    let router = private.with_state(state).layer(axum::middleware::map_response(move |response: Response| {
+        let sink = sink.clone();
+        async move {
+            let (parts, body) = response.into_parts();
+            let original = parts.headers.contains_key("x-nyxid-turn-id");
+            let mut stream = body.into_data_stream();
+            let observed = async_stream::stream! {
+                loop {
+                    let (chunk, rows) = capture(stream.next()).await;
+                    sink.lock().await.extend(rows.into_iter().filter(|r| r["stage"] == "first_text").map(|r| (original, r)));
+                    let Some(chunk) = chunk else { break };
+                    yield chunk;
+                }
+            };
+            Response::from_parts(parts, Body::from_stream(observed))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "http://{}/api/v1/assistant/nyxagent",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let post = client
+        .post(format!("{base}/turns"))
+        .bearer_auth(&token)
+        .json(&json!({"text":"hello"}))
+        .send()
         .await
         .unwrap();
+    assert_eq!(post.status(), StatusCode::OK);
     let turn = post.headers()["x-nyxid-turn-id"]
         .to_str()
         .unwrap()
         .to_owned();
-    let conversation = post.headers()["x-nyxid-conversation-id"]
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let replay = resume_events(
-        State(state.clone()),
-        auth,
-        Path((conversation, turn.clone())),
-        Query(ResumeQuery { after_cursor: 0 }),
-    )
-    .await
-    .unwrap();
+    let conversation = post.headers()["x-nyxid-conversation-id"].to_str().unwrap();
+    let replay = client
+        .get(format!(
+            "{base}/conversations/{conversation}/turns/{turn}/events?after_cursor=0"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(replay.status(), StatusCode::OK);
-    let ((live, live_trace), (replayed, replay_trace)) =
-        tokio::join!(capture(drain(post)), capture(drain(replay)));
-    assert!(live.contains("block.delta") && replayed.contains("block.delta"));
-    let events: Vec<_> = live_trace
-        .iter()
-        .filter(|r| r["stage"] == "first_text")
-        .collect();
+    gate.add_permits(1);
+    let (live, replayed) = tokio::join!(post.text(), replay.text());
+    assert!(live.unwrap().contains("block.delta"));
+    assert!(replayed.unwrap().contains("block.delta"));
+    let events = records.lock().await;
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["turn_id"], turn);
-    assert!(events[0]["duration_ms"].is_u64());
-    assert!(!replay_trace.iter().any(|r| r["stage"] == "first_text"));
+    assert!(events[0].0, "only the original POST emits first_text");
+    assert_eq!(events[0].1["turn_id"], turn);
+    assert!(events[0].1["duration_ms"].is_u64());
     assert_eq!(calls.lock().await.len(), 1);
     server.abort();
+    upstream.abort();
 
     let (sender, receiver) = broadcast::channel(8);
     for event in [

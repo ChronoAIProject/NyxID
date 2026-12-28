@@ -93,9 +93,10 @@ fn classify(
         Some(("downstream" | "response_body", _)) => Kind::Downstream,
         Some(("connection_unavailable", _)) => Kind::ConnectionUnavailable,
         Some(("invalid_request", Some("invalid_tool_arguments"))) => Kind::InvalidArguments,
-        Some(("transport_unreachable", Some("provider_resolution_unavailable"))) => {
-            Kind::ProviderResolution
-        }
+        Some((
+            "transport_unreachable",
+            Some("provider_temporarily_unavailable" | "provider_connection_check_failed"),
+        )) => Kind::ProviderResolution,
         Some(("transport_unreachable" | "transport_unknown", _)) => Kind::Transport,
         Some(("turn_stopped", _)) => Kind::Stopped,
         Some(("policy_refusal", _)) => return (ResultKind::Rejected, Some(Kind::Policy)),
@@ -132,6 +133,46 @@ mod tests {
     use super::*;
     use crate::turn_trace::{self, Stage, TurnContext};
     use serde_json::json;
+
+    #[test]
+    fn provider_evidence_is_scoped_to_its_stage() {
+        use service_tool_outcome::ServiceToolStage::*;
+        for (stage, code, expected) in [
+            (
+                ConnectionUnavailable,
+                "provider_connection_required",
+                "connection_unavailable",
+            ),
+            (
+                ConnectionUnavailable,
+                "provider_connection_ended",
+                "connection_unavailable",
+            ),
+            (
+                TransportUnreachable,
+                "provider_temporarily_unavailable",
+                "provider_resolution",
+            ),
+            (
+                TransportUnreachable,
+                "provider_connection_check_failed",
+                "provider_resolution",
+            ),
+            (
+                InvalidRequest,
+                "invalid_tool_arguments",
+                "invalid_arguments",
+            ),
+            (Downstream, "provider_connection_required", "downstream"),
+        ] {
+            let response = super::super::tool_result(None, "private-canary", true);
+            let outcome = service_tool_outcome::build(stage, None, Some(code), None, None);
+            assert_eq!(
+                json!(classify(&response, Some(&outcome))),
+                json!(["failed", expected])
+            );
+        }
+    }
 
     #[tokio::test]
     async fn classification_is_closed_and_does_not_inspect_tool_text() {
