@@ -213,6 +213,79 @@ async fn header_metrics_classify_empty_responses_and_count_429_within_4xx() {
     assert!(sample(&metrics, "response_header_microseconds_total") >= 2_000);
 }
 
+#[tokio::test]
+async fn readiness_failures_log_their_reason_and_only_a_plain_drain_is_info() {
+    use axum::routing::get;
+    use tracing::instrument::WithSubscriber;
+
+    let state = crate::test_utils::test_app_state_no_db().await;
+    let metrics = Arc::new(Requests::default());
+    let app = with_request_trace(
+        Router::new()
+            .route("/ready", get(crate::handlers::health::ready))
+            .route("/other", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .with_state(state.clone()),
+        Some(metrics.clone()),
+    );
+    let failure = async |path: &str| {
+        let captured = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(captured.reopen().unwrap())
+            .finish();
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        if path == "/ready" {
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert!(response.into_body().is_end_stream());
+        }
+        let logs = std::fs::read_to_string(captured.path()).unwrap();
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(
+            logs.contains("tower_http::trace::on_failure: response failed"),
+            "{logs}"
+        );
+        logs.trim_start().to_owned()
+    };
+    let stalled = "Status code: 503 Service Unavailable (database pool is stalled)";
+    let draining = "Status code: 503 Service Unavailable (server is draining)";
+
+    state.pools.simulate_saturation(true);
+    let logs = failure("/ready").await;
+    assert!(logs.starts_with("ERROR "), "{logs}");
+    assert!(logs.contains(stalled), "{logs}");
+
+    // The stall stays an error when it has started a drain.
+    state.shutdown.begin_drain();
+    let logs = failure("/ready").await;
+    assert!(logs.starts_with("ERROR "), "{logs}");
+    assert!(logs.contains(stalled), "{logs}");
+
+    state.pools.simulate_saturation(false);
+    let logs = failure("/ready").await;
+    assert!(logs.starts_with("INFO "), "{logs}");
+    assert!(logs.contains(draining), "{logs}");
+
+    let logs = failure("/other").await;
+    assert!(logs.starts_with("ERROR "), "{logs}");
+    assert!(
+        logs.contains("classification=Status code: 503 Service Unavailable latency="),
+        "{logs}"
+    );
+
+    let mut text = String::new();
+    metrics.render(&mut text);
+    let errors = r#"nyxid_http_server_errors_total{route="/ready",service=""} 3"#;
+    assert!(text.lines().any(|line| line == errors), "{text}");
+}
+
 #[test]
 fn header_histogram_has_inclusive_cumulative_buckets_and_seconds_sum() {
     use std::time::Duration;

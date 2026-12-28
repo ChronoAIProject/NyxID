@@ -1,12 +1,13 @@
-use axum::Json;
 use axum::extract::State;
 use axum::http::{StatusCode, header::CACHE_CONTROL};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use serde::Serialize;
 
 use crate::AppState;
 use crate::crypto::aes::EncryptionDecryptStats;
 use crate::errors::AppResult;
+use crate::mw::request_metrics::NotReady;
 use crate::mw::request_trace::{Phase, PhaseTimer};
 use crate::services::feature_flag_service;
 use crate::slow_log::WarningLimiter;
@@ -81,12 +82,20 @@ pub(crate) fn worker_health_router(
 
 /// GET /ready reads only process state, including the local pool signal.
 pub async fn ready(State(state): State<AppState>) -> Response {
-    let status = if state.shutdown.is_draining() || state.pools.locally_stalled() {
-        StatusCode::SERVICE_UNAVAILABLE
+    // A stall can start a drain itself, so it is the reason to report when both hold.
+    let not_ready = if state.pools.locally_stalled() {
+        NotReady::PoolStalled
+    } else if state.shutdown.is_draining() {
+        NotReady::Draining
     } else {
-        StatusCode::OK
+        return (StatusCode::OK, [(CACHE_CONTROL, "no-store")]).into_response();
     };
-    (status, [(CACHE_CONTROL, "no-store")]).into_response()
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(CACHE_CONTROL, "no-store")],
+        Extension(not_ready),
+    )
+        .into_response()
 }
 
 /// GET /health

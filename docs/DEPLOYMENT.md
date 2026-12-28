@@ -755,6 +755,8 @@ continue. Other ordinary requests have no drain rejection. `/ready` never
 accesses the database. Readiness also returns 503 during a
 [lease-controlled withdrawal](#mongodb-pool-saturation). The staging platform,
 load balancer and chrono-probe can use the same empty-body signal.
+The request log records a readiness 503 with its reason, at `INFO` while the
+server drains and at `ERROR` while the database pool is stalled, even during a drain.
 Monitor MongoDB availability separately (see
 [Health and readiness contract](HEALTH_READINESS.md)).
 
