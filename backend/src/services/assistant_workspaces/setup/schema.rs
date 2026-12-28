@@ -105,6 +105,11 @@ pub(super) fn optional_starts<'de, D: serde::Deserializer<'de>>(
         .ok_or_else(|| serde::de::Error::custom("invalid starts"))
 }
 
+fn credits_spec(description: &str) -> Value {
+    json!({"type":"string","pattern":"^[0-9]{1,10}([.][0-9]{1,6})?$","maxLength":17,
+        "description":format!("{description} Decimal credits from 0 to 9007199254.740991. Omit to keep the current setting.")})
+}
+
 fn starts_spec() -> Value {
     json!({"oneOf":[
         {"type":"integer","minimum":1,"maximum":100000},
@@ -600,11 +605,12 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
     if name == "workspace_answer" {
         return object(
-            json!({"workspace_id":string(30),"ask_id":string(30),
+            json!({"cursor":string(2048),"workspace_id":string(30),"ask_id":string(30),
+        "revision":{"type":"integer","minimum":1},
         "kind":{"type":"string","enum":["question","review","routing","decision"]},
         "text":string(20000),"agent_id":string(30),"verdict":{"type":"string","enum":["approve","request_changes"]},
         "choice":{"type":"string","enum":["continue","cancel","accept","reassign"]}}),
-            json!(["workspace_id", "ask_id", "kind"]),
+            json!([]),
         );
     }
     if name == "workspace_action" {
@@ -623,8 +629,10 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
     if name == "workspace_settings" {
         return object(
-            json!({"workspace_id":string(30),"starts":starts_spec()}),
-            json!(["workspace_id", "starts"]),
+            json!({"workspace_id":string(30),"starts":starts_spec(),
+                "goal_credits":credits_spec("One goal and its parts."),
+                "period_credits":credits_spec("Across the workspace in its current rolling period.")}),
+            json!(["workspace_id"]),
         );
     }
     if name == "workspace_computer" {

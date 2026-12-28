@@ -4002,6 +4002,80 @@
             "description": "Branch reference deleted"
           }
         }
+      },
+      "patch": {
+        "operationId": "update_ref",
+        "summary": "Advance a Git reference without force",
+        "description": "Advance heads/feature/x to the SHA from create_commit. Updating the default or a protected branch can publish changes directly. GitHub refuses non-fast-forward updates. If the branch moved, read it again and rebuild on the new base.",
+        "x-aevatar-tool": {
+          "name": "update_ref",
+          "description": "Advance heads/feature/x to the SHA from create_commit. Updating the default or a protected branch can publish changes directly. GitHub refuses non-fast-forward updates. If the branch moved, read it again and rebuild on the new base.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ref",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Reference without the refs/ prefix, for example heads/feature/x or tags/v1.",
+            "x-nyxid-path-segments": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sha"
+                ],
+                "properties": {
+                  "sha": {
+                    "type": "string",
+                    "description": "New target commit SHA."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated Git reference with its target SHA",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/repos/{owner}/{repo}/actions/workflows": {
@@ -5565,6 +5639,327 @@
         "responses": {
           "204": {
             "description": "Delete a repository variable"
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/git/commits/{commit_sha}": {
+      "get": {
+        "operationId": "get_git_commit",
+        "summary": "Get a Git commit and its tree",
+        "description": "Use the commit SHA from get_ref to read tree.sha for create_tree. The commit SHA itself goes in parents for create_commit.",
+        "x-aevatar-tool": {
+          "name": "get_git_commit",
+          "description": "Use the commit SHA from get_ref to read tree.sha for create_tree. The commit SHA itself goes in parents for create_commit.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "commit_sha",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Commit SHA, for example object.sha from get_ref."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Git commit with its tree SHA and parent commits",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/git/blobs": {
+      "post": {
+        "operationId": "create_blob",
+        "summary": "Store file content as a Git blob",
+        "description": "Store text or base64 data and use the returned sha in create_tree. The blob is uploaded to the repository even before a branch points to it.",
+        "x-aevatar-tool": {
+          "name": "create_blob",
+          "description": "Store text or base64 data and use the returned sha in create_tree. The blob is uploaded to the repository even before a branch points to it.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "content"
+                ],
+                "properties": {
+                  "content": {
+                    "type": "string",
+                    "description": "File content in the selected encoding."
+                  },
+                  "encoding": {
+                    "type": "string",
+                    "description": "Use base64 for binary data.",
+                    "enum": [
+                      "utf-8",
+                      "base64"
+                    ],
+                    "default": "utf-8"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Stored blob SHA",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/git/trees": {
+      "post": {
+        "operationId": "create_tree",
+        "summary": "Prepare several file changes in one Git tree",
+        "description": "Use tree.sha from get_git_commit as base_tree to retain unchanged files. Include the changed paths together with inline text or object SHAs. An explicit null sha removes that path from the next commit.",
+        "x-aevatar-tool": {
+          "name": "create_tree",
+          "description": "Use tree.sha from get_git_commit as base_tree to retain unchanged files. Include the changed paths together with inline text or object SHAs. An explicit null sha removes that path from the next commit.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "base_tree",
+                  "tree"
+                ],
+                "properties": {
+                  "base_tree": {
+                    "type": "string",
+                    "description": "Base tree SHA for the snapshot to edit."
+                  },
+                  "tree": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "path",
+                        "mode",
+                        "type"
+                      ],
+                      "properties": {
+                        "path": {
+                          "type": "string",
+                          "description": "File path relative to the repository root."
+                        },
+                        "mode": {
+                          "type": "string",
+                          "description": "Use 100644 for a regular file and 100755 for an executable.",
+                          "enum": [
+                            "100644",
+                            "100755",
+                            "040000",
+                            "160000",
+                            "120000"
+                          ]
+                        },
+                        "type": {
+                          "type": "string",
+                          "description": "Git object type.",
+                          "enum": [
+                            "blob",
+                            "tree",
+                            "commit"
+                          ]
+                        },
+                        "sha": {
+                          "description": "Object SHA from create_blob, or null to delete a path from the base tree. Supply either sha or content."
+                        },
+                        "content": {
+                          "type": "string",
+                          "description": "Inline UTF-8 text for a blob. Supply either content or sha."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Prepared tree with its SHA",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/git/commits": {
+      "post": {
+        "operationId": "create_commit",
+        "summary": "Create a Git commit from a tree",
+        "description": "Use the SHA from create_tree and the current branch commit SHA as a parent. This creates one commit for all entries. Publish it with update_ref or create_ref.",
+        "x-aevatar-tool": {
+          "name": "create_commit",
+          "description": "Use the SHA from create_tree and the current branch commit SHA as a parent. This creates one commit for all entries. Publish it with update_ref or create_ref.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "message",
+                  "tree",
+                  "parents"
+                ],
+                "properties": {
+                  "message": {
+                    "type": "string",
+                    "description": "Commit message."
+                  },
+                  "tree": {
+                    "type": "string",
+                    "description": "Tree SHA from create_tree."
+                  },
+                  "parents": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "description": "Parent commit SHA, for example object.sha from get_ref."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created Git commit with its SHA",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
           }
         }
       }

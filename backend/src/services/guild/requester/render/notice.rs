@@ -238,16 +238,19 @@ async fn work(a: &Access, title: &str, data: &Value, language: Language) -> Noti
     if let Some(text) = data["message"].as_str() {
         let id = data["sender"]["id"].as_str();
         if data["sender"]["type"] == "member" {
-            notice.text.push_str(owners::MEMBER_SPEAKER);
+            notice.text.push_str(owners::member_role(language));
             if let Some(id) = id {
                 notice.labels.push(owners::member_speaker(&a.workspace, id));
             }
         } else {
-            notice.speaker(a, &agent(data["name"].as_str(), English), id);
+            notice.speaker(a, &agent(data["name"].as_str(), language), id);
         }
-        notice
-            .text
-            .push_str(&format!(" wrote about {title}. {}", quoted(text)));
+        let text = quote(text, language);
+        notice.text.push_str(&match language {
+            English => format!(" wrote about {title}. {text}"),
+            Simplified => format!("发来关于{title}的消息：{text}"),
+            Traditional => format!("傳來關於{title}的訊息：{text}"),
+        });
         return notice;
     }
     if data["question"].is_string() {
@@ -276,30 +279,49 @@ async fn work(a: &Access, title: &str, data: &Value, language: Language) -> Noti
     if let Some(reason) = data["authorization_needed"].as_str() {
         let who = sender(a, &data["assignee"], language).await;
         notice.speaker(a, &who, data["assignee"]["id"].as_str());
-        notice.text.push_str(&format!(
-            " needs approval to continue {title}. {}",
-            quoted(reason)
-        ));
+        let reason = quote(reason, language);
+        notice.text.push_str(&match language {
+            English => format!(" needs approval to continue {title}. {reason}"),
+            Simplified => format!("需要获得批准才能继续处理{title}。{reason}"),
+            Traditional => format!("需要獲得核准才能繼續處理{title}。{reason}"),
+        });
         return notice;
     }
     if data["decision_needed"] == true {
-        return format!("{title} is waiting for a decision.").into();
+        return match language {
+            English => format!("{title} is waiting for a decision."),
+            Simplified => format!("{title}正在等待决定。"),
+            Traditional => format!("{title}正在等待決定。"),
+        }
+        .into();
     }
     match data["status"].as_str() {
-        Some("failed") if language != English => {
+        Some("completed" | "failed") if language != English => {
+            let done = data["status"] == "completed";
             let workspace = quote(&a.info.name, language);
+            let status = if done { "已完成" } else { "未能完成" };
             notice.text = match language {
-                Simplified => format!("工作区{workspace}中的{title}未能完成。"),
-                Traditional => format!("工作區{workspace}中的{title}未能完成。"),
+                Simplified => format!("工作区{workspace}中的{title}{status}。"),
+                Traditional => format!("工作區{workspace}中的{title}{status}。"),
                 English => unreachable!(),
             };
-            if let Some(reason) = data["failure"].as_str() {
+            if let Some(text) = data[if done { "result" } else { "failure" }].as_str() {
                 let who = sender(a, &data["assignee"], language).await;
                 notice.speaker(a, &who, data["assignee"]["id"].as_str());
-                let reason = worker::failure_text(reason, language);
+                let text = if !done {
+                    worker::failure_text(text, language)
+                } else if data["result_missing"] == true {
+                    match language {
+                        Simplified => "没有可显示的结果。",
+                        Traditional => "沒有可顯示的結果。",
+                        English => unreachable!(),
+                    }
+                } else {
+                    text
+                };
                 notice
                     .text
-                    .push_str(&format!("：{}", quote(reason, language)));
+                    .push_str(&format!("：{}", quote(text, language)));
             }
             notice
         }
@@ -323,9 +345,22 @@ async fn work(a: &Access, title: &str, data: &Value, language: Language) -> Noti
             }
             notice
         }
-        Some("canceled") => format!("{title} was canceled.").into(),
-        Some("rejected") => format!("{title} was rejected.").into(),
-        _ => format!("There is an update about {title}.").into(),
+        Some("canceled") => match language {
+            English => format!("{title} was canceled."),
+            Simplified | Traditional => format!("{title}已取消。"),
+        }
+        .into(),
+        Some("rejected") => match language {
+            English => format!("{title} was rejected."),
+            Simplified => format!("{title}已被拒绝。"),
+            Traditional => format!("{title}已被拒絕。"),
+        }
+        .into(),
+        _ => match language {
+            English => format!("There is an update about {title}."),
+            Simplified | Traditional => format!("{title}有新消息。"),
+        }
+        .into(),
     }
 }
 
@@ -391,8 +426,7 @@ async fn answer(a: &Access, reply: &answers::Reply, topic: &str) -> Notice {
 
 impl Update {
     pub(in crate::services::guild::requester) fn localized(&self) -> bool {
-        matches!(self, Self::Work { data, .. } if data["question"].is_string()
-            || data["questions"].is_array() || data["status"] == "failed")
+        matches!(self, Self::Work { .. })
     }
 
     #[cfg(test)]

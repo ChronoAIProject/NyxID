@@ -330,6 +330,8 @@ fn reply(result: Result<Value, Error>) -> Response {
                     .into_response(),
             );
         }
+        Error::SpendCeiling(maximum) => return private((StatusCode::BAD_REQUEST,
+            Json(json!({"error":"limit_spend_ceiling", "maximum_micros":maximum.map(|n|n.to_string())}))).into_response()),
         Error::Invalid => (StatusCode::BAD_REQUEST, "invalid"),
         Error::Refused => (StatusCode::FORBIDDEN, "refused"),
         Error::Missing => (StatusCode::NOT_FOUND, "missing"),

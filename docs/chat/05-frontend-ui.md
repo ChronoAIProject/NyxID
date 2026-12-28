@@ -853,7 +853,9 @@ when the [personal feature](14-guild.md#assistant-workspaces) is available.
 health. The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. A notice with an additional `ask`
 opens the answer field only for its current recipient on an open question
-on that item. Opening a link sends no answer. Links work at phone widths. This page
+on that item. A linked decision opens the current recipient’s form with
+no choice selected. A link with `workspace` and `ask` alone opens a workspace-wide
+question under the same checks. Opening a link sends no answer. Links work at phone widths. This page
 is separate from Sandbox storage.
 
 **Chat** opens a right-hand panel over the current workspace. The workspace
@@ -952,15 +954,16 @@ both let the last owner choose **Hand over and leave**. Show a single
 successor by name and leave multiple choices unselected. If only the
 promotion succeeds, say so and require a fresh review before another try.
 
-Workspace settings let an administrator or owner edit starts for the
-existing rolling window. Use the deployment's daily start limit from the
-period meters, scaled for windows longer than one day. The default before
-creation or without a meter is 5,000 per day. Show the allowed range
-beside the input before submission, including in manual creation and
-the chat setup editor. Show the cost implication and the old and new
-values on the single signed-in chat action. For work held by a limit,
-show the full meters and their reset times in Activity and work details.
-Offer settings only to people who can change the workspace start limit.
+Workspace settings let an administrator or owner edit starts and, in a
+credit workspace, [spending limits](14-guild.md#assistant-workspaces).
+Label the actual rolling window. Show the highest allowed value from the
+deployment meter when available. Only starts offer **No limit**, where
+supported. Manual creation and the setup editor use the existing starts
+range. Show the cost implication and every old and new value on the
+signed-in chat action. Keep a spending review distinct from a start-only
+review so an older page cannot confirm a change it did not display.
+For work held by a limit, show the full meters and their reset times in
+Activity and work details. Offer settings only to workspace managers.
 When adding agents to an existing runner file, copy only the `[[agents]]`
 sections and restart the runner. For an existing agent, explain how
 to edit `name`, `description` and `offered_by` while keeping its ID.
@@ -1194,9 +1197,21 @@ The workspace opens in **List**. **Map** opens Team (`map=team`).
 selected `item`. The [Map reads](14-guild.md#map-reads) refresh through the
 board stream. The Map is read-only. Item links open the usual details.
 
-Team shows the appointed coordinator above departments, then leads and
-agents. A shared agent appears in each department with the other departments
-identified. Historical person leads have a neutral label. People with access
+Team places the appointed coordinator above one column per top-level
+department. Columns wrap on narrow screens. The graph, phone tree and
+department list nest a department under the first other department where
+its lead is a member. Sharing a lead alone does not imply a parent.
+Departments in a cycle and those without a visible lead stay at the top.
+Show a nested lead in the department they lead and identify additional
+memberships outside the parent. Other shared agents appear in each department.
+Shorten a nested heading by removing its parent's full name when a nonempty
+suffix remains. Preserve the full name for hover and assistive technology.
+Folding a department hides its entire branch. Counts cover distinct agents
+shown in the branch, including folded descendants.
+
+Show the first sentence of the agent description below its name, omitting
+a leading name and comma. A clipped role is readable on hover and focus.
+Historical person leads have a neutral label. People with access
 stay in settings. **Chat** opens the signed-in owner's NyxBot or specialist
 in the [workspace panel](#workspaces). Other agents show when chat is unavailable here.
 An open ask addressed to the signed-in person says **Waiting for you**.

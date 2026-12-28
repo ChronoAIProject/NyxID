@@ -1,7 +1,8 @@
 //! Build the text for the person from the same typed answer we serialize.
 //! The model never supplies a summary or a confirmation code.
 use super::*;
-use crate::models::nyxbot_channel::NoticeLanguage as Language;
+use crate::models::{assistant_message, nyxbot_channel::NoticeLanguage as Language};
+use guild::requester::goals::inbox;
 use guild_client::contract::{
     ask::StopReason,
     common::{Actor as Sender, Assignee, Used},
@@ -13,6 +14,7 @@ use guild_client::contract::{
 struct Request {
     workspace_id: WorkspaceId,
     ask_id: AskId,
+    revision: Option<Revision>,
     kind: String,
     text: Option<String>,
     choice: Option<Choice>,
@@ -283,7 +285,7 @@ async fn display(
             let meaning = match choice {
                 Choice::Continue => continuation(usage, &f.info().spend_unit, language),
                 Choice::Cancel => "Cancel and end this work.".into(),
-                Choice::Accept => "Complete this work with the last submitted result.".into(),
+                Choice::Accept => "Accept the last submitted result and complete this work.".into(),
                 Choice::Reassign => "Reassign this work and continue.".into(),
                 _ => return Err(Error::Invalid),
             };
@@ -303,6 +305,38 @@ async fn display(
     Ok(card)
 }
 
+// A model may choose a proposed action, but it cannot write the person's
+// decision note or take it from a previous turn or an agent event.
+async fn decision_note(db: &Database, chat: &ChatAuthority, channel: bool) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Input {
+        text: String,
+    }
+    let input = db
+        .collection::<Input>(assistant_message::COLLECTION_NAME)
+        .find_one(doc! {
+            "conversation_id":&chat.conversation_id,"user_id":&chat.user_id,
+            "turn_id":chat.turn_id.as_ref().ok_or(Error::Refused)?,
+            "role":"user","author":"owner","status":"completed",
+            "origin": if channel {"channel"} else {"user"},
+            "steering":null,"continuation_of":null,"retry_of":null,"automation_work":null,
+            "voice":null,"turn_metadata.desktop_handoff_turn_id":null,
+            "attachments.0":{"$exists":false},"media_event_ids.0":{"$exists":false}
+        })
+        .projection(doc! {"text":1})
+        .await?
+        .ok_or(Error::Refused)?;
+    let text = input.text.trim();
+    if text.is_empty()
+        || text.starts_with(['>', '"', '“', '‘', '「', '『', '`'])
+        || text.lines().any(|line| line.trim_start().starts_with('>'))
+        || team::workspace_credential(text).is_some()
+    {
+        return Err(Error::Refused);
+    }
+    Ok(input.text)
+}
+
 pub(crate) type Delivery = (AssistantConversation, ChannelOrigin, String, String);
 pub(crate) async fn prepare(
     state: &AppState,
@@ -311,17 +345,53 @@ pub(crate) async fn prepare(
 ) -> Result<(Value, Option<Box<Delivery>>)> {
     crate::services::assistant_team_tools::validate("workspace_answer", args)
         .map_err(|_| Error::Invalid)?;
-    let req: Request = serde_json::from_value(args.clone()).map_err(|_| Error::Invalid)?;
     let binding = delegated::source(&state.db, chat)
         .await?
         .ok_or(Error::Refused)?;
-    let fallback = json!({"status":"use_workspace_page","instructions":"Open the current question in Workspaces. Nothing was sent."});
-    if (binding == "owner" && !super::super::enabled(&state.db, &chat.user_id).await?)
-        || !supported(state).await
+    let channel = if binding == "owner" {
+        None
+    } else {
+        let thread =
+            assistant_nyxagent::get(&state.db, &chat.user_id, &chat.conversation_id).await?;
+        let turn = thread.active_turn.ok_or(Error::Refused)?;
+        let context = turn.channel_context.ok_or(Error::Refused)?;
+        let origin = turn.asked_from.ok_or(Error::Refused)?;
+        if Some(&turn.turn_id) != chat.turn_id.as_ref()
+            || !context.original_message
+            || context.guest
+            || context.conversation_kind != "private"
+            || context.channel_id != origin.nyxbot_channel_id
+            || context.sender_kind != crate::models::channel_thread::ThreadSenderKind::Human
+            || context.text_completeness.is_none_or(|t| t.truncated)
+            || !context.source_attachment_ids.is_empty()
+        {
+            return Err(Error::Refused);
+        }
+        Some(Destination {
+            origin,
+            binding_hash: binding.clone(),
+        })
+    };
+    let can_answer = enabled(state)
+        && (channel.is_some() || super::super::enabled(&state.db, &chat.user_id).await?);
+    let reader = Box::pin(delegated::Facts::open(state, chat, &binding)).await?;
+    if args
+        .as_object()
+        .is_some_and(|a| a.keys().all(|k| k == "cursor"))
     {
-        return Ok((fallback, None));
+        let result = Box::pin(inbox::list(
+            state,
+            chat,
+            &binding,
+            &reader,
+            args["cursor"].as_str(),
+            can_answer,
+        ))
+        .await?;
+        reader.finish().await?;
+        return Ok((result, None));
     }
-    let reader = delegated::Facts::open(state, chat, &binding).await?;
+    let mut req: Request = serde_json::from_value(args.clone()).map_err(|_| Error::Invalid)?;
     let place = reader
         .memberships()
         .iter()
@@ -331,11 +401,43 @@ pub(crate) async fn prepare(
     let ask = f.ask(&req.ask_id).await?;
     if ask.id != req.ask_id
         || ask.state != AskState::Open
+        || (ask.work_item_id.is_none() && !matches!(ask.body, AskBody::Question { .. }))
         || ask.to != Party::Member(f.member.clone())
         || f.info().state != guild_client::contract::org::Lifecycle::Active
         || f.info().stopped.is_some()
     {
         return Err(Error::Changed);
+    }
+    let url = inbox::link(
+        &state.config.frontend_url,
+        &f.info().id,
+        ask.work_item_id.as_ref(),
+        &ask.id,
+    );
+    let fallback = |reason: &str| {
+        json!({"status":"use_workspace_page","answer_url":url,
+        "message":format!("{reason}, so please answer this question at {url}"),
+        "instructions":"Give only this one sentence with the direct link in the person's language."})
+    };
+    if !can_answer || !supported(state).await {
+        reader.finish().await?;
+        return Ok((fallback("Chat answers are unavailable here"), None));
+    }
+    let decision = matches!(ask.body, AskBody::Decision { .. });
+    if (decision || req.revision.is_some()) && req.revision != Some(ask.revision) {
+        reader.finish().await?;
+        return Ok((
+            json!({"status":"refresh_required","instructions":"Read workspace_answer with {} again. The listed revision is missing or changed. Prepare a fresh review only if the owner's request still matches."}),
+            None,
+        ));
+    }
+    if decision {
+        let note = decision_note(&state.db, chat, channel.is_some()).await?;
+        if note.chars().count() > 2000 {
+            reader.finish().await?;
+            return Ok((fallback("The decision is too long for chat"), None));
+        }
+        req.text = Some(note);
     }
     let answer = req.answer(&ask.body)?;
     let language = if matches!(
@@ -364,14 +466,33 @@ pub(crate) async fn prepare(
     };
     let display = Box::pin(display(&f, &ask, &answer, language)).await?;
     if !readable(&display) || display.encode_utf16().count() > 3000 {
-        return Ok((fallback, None));
+        reader.finish().await?;
+        return Ok((
+            fallback("The review cannot be displayed safely in chat"),
+            None,
+        ));
     }
     let proposal = AnswerToConfirm::new(&f.info().id, &ask, answer);
     let mut row = start(store::initial(chat)?, true);
-    let mut offer = Offer {
+    // Retries of one owner turn share a reservation and cannot extend it,
+    // create another confirmation code or redeliver a channel review.
+    if decision {
+        row.id = format!(
+            "{PREFIX}{}",
+            canonical_digest(&json!([
+                chat.user_id,
+                chat.conversation_id,
+                row.turn_id,
+                proposal.workspace_id,
+                proposal.ask_id,
+                proposal.ask_revision
+            ]))
+        );
+    }
+    let offer = Offer {
         deployment: deployment(state)?,
         agent: chat.agent_id.clone(),
-        channel: None,
+        channel,
         workspace: proposal.workspace_id,
         member: f.member.clone(),
         ask: proposal.ask_id,
@@ -382,26 +503,32 @@ pub(crate) async fn prepare(
         decision: None,
     };
     reader.finish().await?;
-    if binding != "owner" {
-        let thread =
-            assistant_nyxagent::get(&state.db, &chat.user_id, &chat.conversation_id).await?;
-        let turn = thread.active_turn.ok_or(Error::Refused)?;
-        let context = turn.channel_context.ok_or(Error::Refused)?;
-        if !context.original_message
-            || context.guest
-            || context.conversation_kind != "private"
-            || context.sender_kind != crate::models::channel_thread::ThreadSenderKind::Human
-        {
-            return Err(Error::Refused);
-        }
-        offer.channel = Some(Destination {
-            origin: turn.asked_from.ok_or(Error::Refused)?,
-            binding_hash: binding,
-        });
-    }
     let thread = offer.live(state, &row).await?;
     offer.seal(state, &mut row).await?;
-    insert(state, &row).await?;
+    let pending = json!({"status":"owner_confirmation_required","instructions":"The owner must confirm the proposed answer in this chat. Nothing was sent to the workspace. End the turn."});
+    if let Err(error) = insert(state, &row).await {
+        if !decision {
+            return Err(error);
+        }
+        let Some(existing) = state
+            .db
+            .collection::<Proposal>(COLLECTION_NAME)
+            .find_one(doc! {"_id":&row.id,"user_id":&row.user_id,"approved_at":null})
+            .await?
+        else {
+            return Err(error);
+        };
+        let prior = Offer::open(state, &existing).await?;
+        if prior.body != offer.body
+            || prior.draft != offer.draft
+            || prior.member != offer.member
+            || prior.channel.as_ref().map(|d| &d.binding_hash)
+                != offer.channel.as_ref().map(|d| &d.binding_hash)
+        {
+            return Err(Error::Changed);
+        }
+        return Ok((pending, None));
+    }
     let delivery = if let Some(dest) = &offer.channel {
         let code = code(&row);
         let confirm = match language {
@@ -421,10 +548,7 @@ pub(crate) async fn prepare(
     } else {
         None
     };
-    Ok((
-        json!({"status":"owner_confirmation_required","instructions":"The owner must confirm the proposed answer in this chat. Nothing was sent to the workspace. End the turn."}),
-        delivery,
-    ))
+    Ok((pending, delivery))
 }
 
 #[cfg(test)]

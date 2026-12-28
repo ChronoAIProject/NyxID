@@ -1,3 +1,4 @@
+import { departmentTree, type Branch } from "@/lib/assistant/department-tree";
 import { appointment } from "@/lib/assistant/workspace-labels";
 import { CreationNotice } from "./workspace-leadership";
 import { WorkspaceAgentChat } from "./workspace-chat";
@@ -80,44 +81,53 @@ export function Departments(props: Props) {
   const [draft, setDraft] = useState<Draft>();
   const loaded = new Set(agents.rows.map((a) => a.id));
   const ready = !departments.isPending && !departments.isError;
+  const groups = departments.rows.map(source => ({
+    id: source.id, name: source.name, source,
+    lead: source.leader?.type === "agent" ? source.leader.id : undefined, agents: departmentAgents(source),
+  }));
+  const { roots } = departmentTree(groups, loaded);
+  function renderDepartment({ department: { source: d }, label, rows, children }: Branch<typeof groups[number]>, depth: number) {
+    const lead = !d.leader ? t("No leader") : d.leader.type === "unknown" ? t("Lead · Someone else")
+      : d.leader.type === "agent" ? t("Lead · {{name}}", { name: who(d.leader) }) : t("Lead · A person");
+    return <details key={d.id} className="group/department border-b border-hairline">
+      <summary className="flex cursor-pointer list-none items-center gap-2 py-3">
+        <Folder className="size-4 shrink-0 text-text-tertiary" />
+        <span className="min-w-0 flex-1">
+          <span className="block type-secondary-emphasis" title={d.name}>{label === d.name ? label : <><span aria-hidden>{label}</span><span className="sr-only">{d.name}</span></>}</span>
+          <span className={secondary}>{d.state === "archived" ? t("Archived") : lead}</span>
+        </span>
+        <ChevronDown className="size-4 shrink-0 text-text-tertiary group-open/department:rotate-180" />
+      </summary>
+      <div className="space-y-2 pb-3">
+        {d.description && <p className="whitespace-pre-wrap type-secondary">{d.description}</p>}
+        {d.state === "archived" && <p className={secondary}>{lead}</p>}
+        <p className={secondary}>{routingLabel(d.routing)}</p>
+        <div className={secondary}>
+          <p className="type-secondary-emphasis">{t("Agents")}</p>
+          {rows.length ? <ul className="mt-1 space-y-1">
+            {rows.map(({ id, also }) => {
+              const name = who({ type: "agent", id });
+              return <li key={id}>{name}<WorkspaceAgentChat id={id} name={name} />
+                {depth > 0 && d.leader?.type === "agent" && d.leader.id === id && also && <div className="text-text-tertiary">{t("Also in {{name}}", { name: also })}</div>}</li>;
+            })}
+          </ul> : <p>{t("No agents in this department.")}</p>}
+          {rows.some(({ id }) => !loaded.has(id)) && <DirectoryStatus query={agents} kind="agents" />}
+        </div>
+        {editable && ready && d.state === "active" && d.routing !== "unknown" && <div className="flex flex-wrap gap-2">
+          <Button size="sm" onClick={() => setDraft({ original: d })}>{t("Edit")}</Button>
+          <Button size="sm" variant="ghost" onClick={() => setDraft({ original: d, archive: true })}>{t("Archive")}</Button>
+        </div>}
+      </div>
+      {!!children.length && <div className={depth < 4 ? "border-l border-line pl-4" : ""}>
+        {children.map(child => renderDepartment(child, depth + 1))}
+      </div>}
+    </details>;
+  }
   return <section className="mb-6 space-y-2">
     <h2 className="type-section-heading">{t("Departments")}</h2>
     {editable && ready && <Button size="sm" onClick={() => setDraft({})}>{t("Create department")}</Button>}
     {ready && !departments.hasNextPage && !departments.rows.length && <p className={secondary}>{t("No departments yet.")}</p>}
-    {departments.rows.map((d) => {
-      const roster = departmentAgents(d);
-      const lead = !d.leader ? t("No leader") : d.leader.type === "unknown" ? t("Lead · Someone else")
-        : d.leader.type === "agent" ? t("Lead · {{name}}", { name: who(d.leader) }) : t("Lead · A person");
-      return <details key={d.id} className="group border-b border-hairline">
-        <summary className="flex cursor-pointer list-none items-center gap-2 py-3">
-          <Folder className="size-4 shrink-0 text-text-tertiary" />
-          <span className="min-w-0 flex-1">
-            <span className="block type-secondary-emphasis">{d.name}</span>
-            <span className={secondary}>{d.state === "archived" ? t("Archived") : lead}</span>
-          </span>
-          <ChevronDown className="size-4 shrink-0 text-text-tertiary group-open:rotate-180" />
-        </summary>
-        <div className="space-y-2 pb-3">
-          {d.description && <p className="whitespace-pre-wrap type-secondary">{d.description}</p>}
-          {d.state === "archived" && <p className={secondary}>{lead}</p>}
-          <p className={secondary}>{routingLabel(d.routing)}</p>
-          <div className={secondary}>
-            <p className="type-secondary-emphasis">{t("Agents")}</p>
-            {roster.length ? <ul className="mt-1 space-y-1">
-              {roster.map((id) => {
-                const name = who({ type: "agent", id });
-                return <li key={id}>{name}<WorkspaceAgentChat id={id} name={name} /></li>;
-              })}
-            </ul> : <p>{t("No agents in this department.")}</p>}
-            {roster.some((id) => !loaded.has(id)) && <DirectoryStatus query={agents} kind="agents" />}
-          </div>
-          {editable && ready && d.state === "active" && d.routing !== "unknown" && <div className="flex flex-wrap gap-2">
-            <Button size="sm" onClick={() => setDraft({ original: d })}>{t("Edit")}</Button>
-            <Button size="sm" variant="ghost" onClick={() => setDraft({ original: d, archive: true })}>{t("Archive")}</Button>
-          </div>}
-        </div>
-      </details>;
-    })}
+    {roots.map(root => renderDepartment(root, 0))}
     <DirectoryStatus query={departments} kind="departments" />
     {draft && editable && <DepartmentDialog {...props} {...draft} close={() => setDraft(undefined)} />}
   </section>;

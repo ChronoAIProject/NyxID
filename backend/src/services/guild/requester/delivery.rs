@@ -176,6 +176,18 @@ fn stale(row: &Link, d: &Delivery) -> bool {
 
 fn steering_target<'a>(row: &Link, thread: &'a AssistantConversation) -> Option<&'a str> {
     let turn = thread.active_turn.as_ref()?;
+    // Another root may finish during this response. Let it start its own
+    // report instead of giving the running turn two possible follow-up sources.
+    if row.parent.is_none()
+        && row.communication.is_none()
+        && turn
+            .events
+            .iter()
+            .filter_map(|e| e.guild_input.as_deref())
+            .any(|i| i.source_id != row.id)
+    {
+        return None;
+    }
     if turn.turn_id == row.turn_id
         || row
             .in_flight
@@ -689,9 +701,9 @@ pub(super) async fn process(
     if child && d.kind == "message" && active.is_none() {
         return Ok(None);
     }
-    // Routine progress remains visible on the Map. Never turn an idle
-    // requester's transcript into a stream of claim and heartbeat notices.
-    if !child && d.kind == "update" && target.is_none() {
+    // A claim or edit wakes the worker and advances the receipt. It has
+    // nothing for the person and must not steer a live chat onto this item.
+    if !child && d.kind == "update" {
         finish(db, row, d, false).await?;
         return Ok(None);
     }

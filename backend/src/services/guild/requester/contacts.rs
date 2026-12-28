@@ -224,7 +224,7 @@ fn selected_part(
     let edge = part(link, None)?;
     let token = key(thread, share, &edge)?;
     if extended(link, thread) {
-        let stamp = selected.get(24..44).ok_or_else(invalid)?;
+        let stamp = selected.get(24..44).ok_or_else(unavailable)?;
         if selected.starts_with(&token[..24])
             && (approved || selected == bound_key(thread, share, link, stamp)?)
         {
@@ -241,7 +241,7 @@ fn selected_part(
 pub(super) const ENDED: &str =
     "The selected run has ended. Offer to start the work again with the new instruction.";
 fn unavailable() -> AppError {
-    AppError::ValidationError("This workspace contact is no longer available. List contacts again. If the run ended, offer to start the work again with the new instruction.".into())
+    AppError::ValidationError("Use a current contact from nyxid__guild_list_contacts for this work in this chat. If the run ended, offer to start it again with the new instruction.".into())
 }
 
 // For a chat approval the new turn can use the old contact only after
@@ -254,7 +254,7 @@ pub(super) async fn select(
     args: &Value,
     approved: bool,
 ) -> AppResult<Communication> {
-    let selected = args["contact"].as_str().ok_or_else(invalid)?;
+    let selected = args["contact"].as_str().ok_or_else(unavailable)?;
     if let Some(run) = run {
         let requester = Communication::Requester {
             item: run.item.clone(),
@@ -350,7 +350,7 @@ pub(super) async fn preview(
     String,
     Option<crate::models::assistant_message::WorkspaceAgentLabel>,
 )> {
-    let selected = args["contact"].as_str().ok_or_else(invalid)?;
+    let selected = args["contact"].as_str().ok_or_else(unavailable)?;
     for link in Box::pin(parts(db, thread, share, None, personal(thread))).await? {
         if let Some(Communication::Part { assignment, .. }) =
             selected_part(thread, share, &link, selected, false)?
@@ -359,7 +359,7 @@ pub(super) async fn preview(
             check_assignment(&item, assignment.as_deref())?;
             let recipient = label(a, &link, &item, assignment.is_some())
                 .await?
-                .ok_or_else(invalid)?;
+                .ok_or_else(|| AppError::ValidationError("There is no agent to message for that assignment. Check its current assignee.".into()))?;
             let prefix = "Send a message to ";
             let label = recipient
                 .owner

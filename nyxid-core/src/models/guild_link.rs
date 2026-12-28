@@ -80,6 +80,10 @@ pub struct Link {
     pub target: String,
     pub conversation_id: String,
     pub turn_id: String,
+    /// Original input for deduplication and counting across retries and approvals.
+    /// The creating turn above remains the delivery and access binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_turn: Option<String>,
     pub credential_id: String,
     pub created_at: DateTime,
     pub phase: String,

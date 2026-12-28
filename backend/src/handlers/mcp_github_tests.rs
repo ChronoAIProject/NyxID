@@ -659,6 +659,7 @@ async fn github_sync_adds_searchable_operations_without_expanding_a_saved_key_sc
             ("commit file", COMMIT),
             ("get ref", GET),
             ("merge_pull_request", MERGE),
+            ("update_ref", UPDATE_REF),
             ("dispatch_workflow", DISPATCH),
             ("review_pending_deployments", REVIEW),
             ("get_workflow_job_log", LOG),
@@ -683,6 +684,9 @@ async fn github_sync_adds_searchable_operations_without_expanding_a_saved_key_sc
                 let properties = &entry["inputSchema"]["properties"];
                 assert_eq!(properties["tail_lines"]["type"], "integer");
                 assert_eq!(properties["contains"]["type"], "string");
+            }
+            if tool == UPDATE_REF {
+                assert!(entry["inputSchema"]["properties"].get("force").is_none());
             }
             if tool == MERGE {
                 let required = entry["inputSchema"]["required"].as_array().unwrap();
@@ -751,7 +755,7 @@ async fn github_startup_defers_only_the_file_write_until_old_readers_drain() {
         rows.count_documents(doc! {"service_id":&catalog,"is_active":true})
             .await
             .unwrap(),
-        74
+        79
     );
     assert_eq!(rows.count_documents(write.clone()).await.unwrap(), 0);
     db.collection::<security_replica::SecurityReplica>(security_replica::COLLECTION_NAME)
@@ -793,7 +797,7 @@ async fn github_startup_defers_merge_and_post_edits_until_old_readers_drain() {
         rows.count_documents(doc! {"service_id":&catalog,"is_active":true})
             .await
             .unwrap(),
-        69
+        74
     );
     db.collection::<security_replica::SecurityReplica>(security_replica::COLLECTION_NAME)
         .delete_one(doc! {"_id":old.id})
@@ -823,7 +827,7 @@ async fn github_startup_defers_merge_and_post_edits_until_old_readers_drain() {
         rows.count_documents(doc! {"service_id":&catalog})
             .await
             .unwrap(),
-        75
+        80
     );
     assert_eq!(
         rows.count_documents(doc! {"_id":id,"is_active":false})
@@ -850,6 +854,21 @@ async fn github_synced_tools_gate_branch_and_file_writes_alongside_pull_requests
             (
                 CREATE,
                 json!({"ref":"refs/heads/topic","sha":"base"}),
+                ask_change,
+            ),
+            (
+                "personal__create_blob",
+                json!({"content":"text"}),
+                ask_change,
+            ),
+            (
+                "personal__create_tree",
+                json!({"base_tree":"base","tree":[{"path":"a","mode":"100644","type":"blob","content":"text"}]}),
+                ask_change,
+            ),
+            (
+                "personal__create_commit",
+                json!({"message":"test","tree":"tree","parents":["parent"]}),
                 ask_change,
             ),
             (
@@ -890,7 +909,7 @@ async fn github_synced_tools_gate_branch_and_file_writes_alongside_pull_requests
         }
     }
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 9);
+    assert_eq!(requests.len(), 15);
     let writes: Vec<_> = requests
         .iter()
         .filter(|req| req.url.path().contains("/contents/"))
@@ -1343,7 +1362,7 @@ async fn github_actions_startup_only_defers_underclassified_operations_and_log_r
         rows.count_documents(doc! {"service_id":&catalog,"is_active":true})
             .await
             .unwrap(),
-        75 - gated.len() as u64
+        80 - gated.len() as u64
     );
     db.collection::<security_replica::SecurityReplica>(security_replica::COLLECTION_NAME)
         .delete_one(doc! {"_id":old.id})
@@ -1955,4 +1974,466 @@ async fn github_actions_http_approval_receipt_includes_ids_without_a_lookup() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].body_json::<Value>().unwrap(), body);
+}
+
+const UPDATE_REF: &str = "personal__update_ref";
+
+#[tokio::test]
+async fn github_git_data_publishes_twelve_files_in_one_commit() {
+    for slug in ["api-github", "api-github-pat"] {
+        let (f, server, auth) = Box::pin(github(slug)).await;
+        Mock::given(any())
+            .respond_with(|req: &wiremock::Request| {
+                let (status, body) = match req.url.path() {
+                    "/repos/octo/example/git/commits/base" => {
+                        (200, json!({"tree":{"sha":"parent-tree"}}))
+                    }
+                    "/repos/octo/example/git/blobs" => (201, json!({"sha":"blob"})),
+                    "/repos/octo/example/git/trees" => (201, json!({"sha":"tree"})),
+                    "/repos/octo/example/git/commits" => (201, json!({"sha":"commit"})),
+                    "/repos/octo/example/git/refs/heads/feature/x" => {
+                        (200, json!({"object":{"sha":"commit"}}))
+                    }
+                    _ => (404, json!({})),
+                };
+                ResponseTemplate::new(status).set_body_json(body)
+            })
+            .mount(&server)
+            .await;
+
+        let base = result(
+            call(
+                &f,
+                &auth,
+                "personal__get_git_commit",
+                repo(json!({"commit_sha":"base"})),
+            )
+            .await,
+            false,
+        )
+        .await;
+        let blob_body = json!({"content":"YWJj","encoding":"base64"});
+        let blob = result(
+            direct_call(&f, &auth, "personal__create_blob", repo(blob_body.clone())).await,
+            false,
+        )
+        .await;
+        let mut entries =
+            vec![json!({"path":"images/a.bin","mode":"100644","type":"blob","sha":blob["sha"]})];
+        entries.push(json!({"path":"obsolete.txt","mode":"100644","type":"blob","sha":null}));
+        for i in 1..11 {
+            entries.push(json!({"path":format!("src/{i}.txt"),"mode":"100644","type":"blob","content":format!("text {i}")}));
+        }
+        let tree_body = json!({"base_tree":base["tree"]["sha"],"tree":entries});
+        let tree = result(
+            call(&f, &auth, "personal__create_tree", repo(tree_body.clone())).await,
+            false,
+        )
+        .await;
+        let commit_body = json!({"message":"One commit","parents":["base"],"tree":tree["sha"]});
+        let commit = result(
+            direct_call(
+                &f,
+                &auth,
+                "personal__create_commit",
+                repo(commit_body.clone()),
+            )
+            .await,
+            false,
+        )
+        .await;
+        let update = repo(json!({"ref":"heads/feature/x","sha":commit["sha"]}));
+        let published = result(call(&f, &auth, UPDATE_REF, update).await, false).await;
+        assert_eq!(published["object"]["sha"], "commit");
+        let requests = server.received_requests().await.unwrap();
+        let git: Vec<_> = requests
+            .iter()
+            .filter(|req| req.url.path().contains("/git/"))
+            .collect();
+        assert_eq!(git.len(), 5);
+        for (req, (method, path, body)) in git.iter().zip([
+            ("GET", "commits/base", None),
+            ("POST", "blobs", Some(blob_body)),
+            ("POST", "trees", Some(tree_body)),
+            ("POST", "commits", Some(commit_body)),
+            (
+                "PATCH",
+                "refs/heads/feature/x",
+                Some(json!({"sha":"commit"})),
+            ),
+        ]) {
+            assert_eq!(req.method.as_str(), method);
+            assert_eq!(req.url.path(), format!("/repos/octo/example/git/{path}"));
+            assert!(req.url.query().is_none());
+            if let Some(body) = body {
+                assert_eq!(req.body_json::<Value>().unwrap(), body);
+            } else {
+                assert!(req.body.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn github_git_data_invalid_or_forced_writes_never_reach_github() {
+    let (f, server, auth) = Box::pin(github("api-github")).await;
+    for (name, args) in [
+        (
+            UPDATE_REF,
+            json!({"ref":"heads/main","sha":"new","force":true}),
+        ),
+        (
+            UPDATE_REF,
+            json!({"ref":"heads/main","sha":"new","force":"true"}),
+        ),
+        (
+            UPDATE_REF,
+            json!({"ref":"heads/main","sha":"new","body":{"force":true}}),
+        ),
+        (UPDATE_REF, json!({"ref":"heads/main","sha":" "})),
+        (UPDATE_REF, json!({"ref":"heads/../other","sha":"new"})),
+        (UPDATE_REF, json!({"ref":"refs/heads/main","sha":"new"})),
+        (
+            "personal__create_blob",
+            json!({"content":"data","encoding":"unsupported"}),
+        ),
+        (
+            "personal__create_tree",
+            json!({"tree":[{"path":"a","mode":"100644","type":"blob","content":"text"}]}),
+        ),
+        (
+            "personal__create_tree",
+            json!({"base_tree":"base","tree":[{"path":"a","mode":"100644","type":"blob","content":"text","sha":"old"}]}),
+        ),
+        (
+            "personal__create_tree",
+            json!({"base_tree":"base","tree":[{"path":"a","mode":"100644","type":"blob"}]}),
+        ),
+        (
+            "personal__create_tree",
+            json!({"base_tree":"base","tree":[{"path":"a","mode":"100644","type":"blob","sha":null,"content":"text"}]}),
+        ),
+        (
+            "personal__create_commit",
+            json!({"message":"test","tree":"tree","parents":[]}),
+        ),
+    ] {
+        let text = error_text(call(&f, &auth, name, repo(args)).await).await;
+        assert!(!text.is_empty());
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn github_update_ref_checks_default_and_protection_on_the_same_connection() {
+    use crate::services::mcp_service::github::job_log::MOCK_ORIGINS;
+    let (f, server, auth) = Box::pin(github("api-github-pat")).await;
+    Mock::given(any())
+        .respond_with(|r: &wiremock::Request| {
+            let data = match r.url.path() {
+                "/repos/octo/example" => json!({"default_branch":"trunk"}),
+                "/repos/octo/example/branches"
+                    if r.url.query_pairs().any(|(k, v)| k == "page" && v == "2") =>
+                {
+                    json!([{"name":"topic/x","protected":false}])
+                }
+                "/repos/octo/example/branches" => {
+                    let mut page = vec![
+                        json!({"name":"trunk","protected":false}),
+                        json!({"name":"release/x","protected":true}),
+                        json!({"name":"unknown","protected":"false"}),
+                    ];
+                    page.extend(
+                        (3..100).map(|i| json!({"name":format!("other/{i}"),"protected":false})),
+                    );
+                    json!(page)
+                }
+                _ => json!({"ok":true}),
+            };
+            ResponseTemplate::new(200).set_body_json(data)
+        })
+        .mount(&server)
+        .await;
+
+    MOCK_ORIGINS
+        .scope((server.uri(), server.uri()), async {
+            for (mode, name, reason) in [
+                (AccessMode::Nyxmode, "topic/x", None),
+                (AccessMode::Nyxmode, "trunk", Some("default branch")),
+                (AccessMode::Nyxmode, "release/x", Some("protected branch")),
+                (AccessMode::Nyxmode, "absent", Some("unverified")),
+                (AccessMode::Nyxmode, "unknown", Some("unverified")),
+                (
+                    AccessMode::AskEveryTime,
+                    "topic/x",
+                    Some("unprotected branch"),
+                ),
+                (AccessMode::Autopilot, "trunk", None),
+                (AccessMode::Autopilot, "release/x", None),
+            ] {
+                set_access_mode(&f, mode).await;
+                let reference = format!("heads/{name}");
+                let mut args = repo(json!({"ref":reference,"sha":"new"}));
+                let response = if name == "topic/x" {
+                    direct_call(&f, &auth, UPDATE_REF, args.clone()).await
+                } else {
+                    call(&f, &auth, UPDATE_REF, args.clone()).await
+                };
+                let value = result(response, reason.is_some()).await;
+                if let Some(reason) = reason {
+                    assert_eq!(value["error"], "acknowledgement_required");
+                    let summary = value["summary"].as_str().unwrap();
+                    for part in ["octo/example", &reference, reason, "new"] {
+                        assert!(summary.contains(part), "{summary}");
+                    }
+                    if name == "trunk" {
+                        let id = value["acknowledgement_id"].as_str().unwrap();
+                        acks::decide(&f.state.db, &f.owner, &f.row.id, id, true)
+                            .await
+                            .unwrap();
+                        args["acknowledgement_id"] = json!(id);
+                        args["sha"] = json!("different");
+                        let refusal =
+                            error_text(direct_call(&f, &auth, UPDATE_REF, args).await).await;
+                        assert!(refusal.contains("acknowledgement"), "{refusal}");
+                    }
+                } else {
+                    assert_eq!(value["ok"], true);
+                }
+            }
+        })
+        .await;
+    let requests = server.received_requests().await.unwrap();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "PATCH")
+        .collect();
+    assert_eq!(writes.len(), 3);
+    let history = acks::history(&f.state.db, &f.owner, &f.row.id)
+        .await
+        .unwrap();
+    for (name, reason) in [
+        ("heads/trunk", "default branch"),
+        ("heads/release/x", "protected branch"),
+    ] {
+        assert!(history.iter().any(|row| {
+            row.decided_by.as_deref() == Some("access_mode")
+                && row.summary.contains("octo/example")
+                && row.summary.contains(name)
+                && row.summary.contains(reason)
+                && row.summary.contains("new")
+        }));
+    }
+    for r in requests.iter().filter(|r| r.method.as_str() == "GET") {
+        assert!(r.body.is_empty());
+        match r.url.path() {
+            "/repos/octo/example" => assert!(r.url.query().is_none()),
+            "/repos/octo/example/branches" => assert!(
+                r.url
+                    .query_pairs()
+                    .any(|(k, v)| k == "per_page" && v == "100")
+            ),
+            _ => panic!("unexpected read"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn github_git_data_startup_defers_writes_also_on_hosted_mounts() {
+    use crate::{models::security_replica, services::security_readiness_service as readiness};
+    let f = Box::pin(orchestrator_fixture("github_git_mixed")).await;
+    let db = &f.state.db;
+    let (catalog, service) = connection(&f, "api-github", &MockServer::start().await).await;
+    let row = db
+        .collection::<bson::Document>("user_services")
+        .find_one(doc! {"_id":&service})
+        .await
+        .unwrap()
+        .unwrap();
+    db.collection::<bson::Document>("user_endpoints").update_one(
+        doc!{"_id":row.get_str("endpoint_id").unwrap()},
+        doc!{"$set":{"openapi_spec_url":"https://nyx.example/api/v1/catalog-specs/github/openapi.json"}}
+    ).await.unwrap();
+    let old = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &old, catalog_spec_sync::GITHUB_GIT_WRITE).await;
+    Box::pin(catalog_spec_sync::sync_seeded_service_endpoints(db))
+        .await
+        .unwrap();
+    let writes = ["create_blob", "create_tree", "create_commit", "update_ref"];
+    let rows = db.collection::<bson::Document>("service_endpoints");
+    let filter = doc! {"service_id":&catalog,"name":{"$in":writes.to_vec()},"is_active":true};
+    assert_eq!(rows.count_documents(filter.clone()).await.unwrap(), 0);
+    assert_eq!(
+        rows.count_documents(doc! {"service_id":&catalog,"is_active":true})
+            .await
+            .unwrap(),
+        76
+    );
+    for ready in [false, true] {
+        if ready {
+            db.collection::<security_replica::SecurityReplica>(security_replica::COLLECTION_NAME)
+                .delete_one(doc! {"_id":&old.id})
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(25), async {
+                while rows.count_documents(filter.clone()).await.unwrap() != 4 {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            })
+            .await
+            .expect("deferred writes publish without another restart");
+        }
+        let all = Box::pin(mcp_service::load_operation_catalog(
+            db,
+            &f.state.node_ws_manager,
+            &f.owner,
+            mcp_service::NodeScope::Unrestricted,
+            mcp_service::ServiceScope::Unrestricted,
+        ))
+        .await
+        .unwrap();
+        let mounted = all
+            .services
+            .iter()
+            .find(|s| s.service_id == service)
+            .unwrap();
+        assert!(
+            mounted
+                .endpoints
+                .iter()
+                .any(|e| e.name == "get_git_commit" && e.endpoint_id.starts_with("op_"))
+        );
+        for name in writes {
+            assert_eq!(
+                mounted.endpoints.iter().any(|e| e.name == name),
+                ready,
+                "{name}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn github_update_ref_scoped_key_cannot_force_on_proxy_or_borrow_reads() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let (f, server, mut auth) = Box::pin(github("api-github")).await;
+    let db = &f.state.db;
+    let service = db
+        .collection::<bson::Document>("user_services")
+        .find_one(doc! {"slug":"personal","user_id":&f.owner})
+        .await
+        .unwrap()
+        .unwrap();
+    let id = service.get_str("_id").unwrap();
+    let key = github_key(&f, id).await;
+    let options = Box::pin(scopes::key_options(db, &f.owner, &key.id))
+        .await
+        .unwrap();
+    let option = options.iter().find(|o| o.service_id == id).unwrap();
+    let patch = option
+        .operations
+        .iter()
+        .find(|op| {
+            op.method == "PATCH" && op.path == crate::services::catalog_spec_registry::GITHUB_REFS
+        })
+        .unwrap();
+    let selection = serde_json::from_value(
+        json!({"expected_revision":option.revision,"endpoint_ids":[patch.endpoint_id]}),
+    )
+    .unwrap();
+    Box::pin(scopes::set_key(db, &f.owner, &key.id, id, &selection))
+        .await
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-api-key", key.full_key.parse().unwrap());
+    auth.assistant_operation_scopes = authenticate_mcp(&f.state, &headers, false)
+        .await
+        .unwrap()
+        .assistant_operation_scopes;
+    set_access_mode(&f, AccessMode::Nyxmode).await;
+    let args = repo(json!({"sha":"new","ref":"heads/topic"}));
+    let card = crate::services::mcp_service::github::job_log::MOCK_ORIGINS
+        .scope((server.uri(), server.uri()), async {
+            result(call(&f, &auth, UPDATE_REF, args).await, true).await
+        })
+        .await;
+    assert!(card["summary"].as_str().unwrap().contains("unverified"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let (_, router) = crate::routes::build_router_with_state(f.state.clone());
+    let router = router.with_state(f.state.clone());
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
+        .mount(&server)
+        .await;
+    let path = "/api/v1/proxy/s/personal/repos/octo/example/git/refs/heads/topic";
+    for (query, body, expected) in [
+        ("", r#"{"sha":"new","force":true}"#, 400),
+        ("", r#"{"sha":"new","sha":"other"}"#, 400),
+        ("?force=true", r#"{"sha":"new"}"#, 400),
+        ("", r#"{"sha":"new"}"#, 200),
+    ] {
+        let request = Request::builder()
+            .method("PATCH")
+            .uri(format!("{path}{query}"))
+            .header("content-type", "application/json")
+            .header("x-api-key", &key.full_key)
+            .body(Body::from(body))
+            .unwrap();
+        let response = Box::pin(router.clone().oneshot(request)).await.unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method.as_str(), "PATCH");
+}
+
+#[tokio::test]
+async fn github_update_ref_unavailable_metadata_and_moved_branch_keep_the_checked_target() {
+    use crate::services::mcp_service::github::job_log::MOCK_ORIGINS;
+    let (f, server, auth) = Box::pin(github("api-github")).await;
+    set_access_mode(&f, AccessMode::Nyxmode).await;
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message":"denied"})))
+        .mount(&server)
+        .await;
+    Mock::given(wiremock::matchers::method("PATCH"))
+        .respond_with(
+            ResponseTemplate::new(422)
+                .set_body_json(json!({"message":"Update is not a fast forward"})),
+        )
+        .mount(&server)
+        .await;
+    MOCK_ORIGINS
+        .scope((server.uri(), server.uri()), async {
+            let mut args = repo(json!({"ref":"heads/topic","sha":"checked"}));
+            let card = result(call(&f, &auth, UPDATE_REF, args.clone()).await, true).await;
+            let summary = card["summary"].as_str().unwrap();
+            assert!(summary.contains("unverified") && summary.contains("heads/topic"));
+            let id = card["acknowledgement_id"].as_str().unwrap();
+            acks::decide(&f.state.db, &f.owner, &f.row.id, id, true)
+                .await
+                .unwrap();
+            args["acknowledgement_id"] = json!(id);
+            let refusal = error_text(call(&f, &auth, UPDATE_REF, args).await).await;
+            assert!(
+                refusal.contains("422") && refusal.contains("get_ref"),
+                "{refusal}"
+            );
+        })
+        .await;
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        ["GET", "GET", "PATCH"]
+    );
+    let sent = requests.last().unwrap();
+    assert_eq!(sent.url.path(), "/repos/octo/example/git/refs/heads/topic");
+    assert!(sent.url.query().is_none());
+    assert_eq!(sent.body_json::<Value>().unwrap(), json!({"sha":"checked"}));
 }

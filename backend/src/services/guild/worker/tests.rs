@@ -615,13 +615,20 @@ impl Remote {
                     item["depth"] = json!(2);
                 }
             }
+            let mut stored = self.stored.lock().unwrap();
             if request.get("parent_id").is_none_or(Value::is_null) {
+                if request["follows_id"].is_null() && !stored.is_empty() {
+                    let n = stored.len() + 1;
+                    item["id"] = json!(format!("wrk_{n:026}"));
+                    item["root_id"] = item["id"].clone();
+                    item["key"] = json!(format!("T-{n}"));
+                }
                 self.returned
                     .lock()
                     .unwrap()
                     .get_or_insert_with(|| item.clone());
             }
-            self.stored.lock().unwrap().insert(key, item.clone());
+            stored.insert(key, item.clone());
             if reply == 201 {
                 // The write committed, but the client cannot decode the response.
                 return (StatusCode::CREATED, "{").into_response();

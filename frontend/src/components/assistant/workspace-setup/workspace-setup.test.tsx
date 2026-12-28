@@ -866,6 +866,30 @@ it.each([
   expect(screen.queryByText(/no computer agents/)).toBeNull();
 });
 
+it("shows every limit on a mixed review and submits only the signed choice", async () => {
+  const proposalId = "settings-" + id;
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true });
+    }
+    if (endpoint.startsWith(base)) return Response.json({ proposals: [], settings_button: proposalId });
+    return Response.json({
+      workspace: "wsp_00000000000000000000000000", name: "Studio", conversation, button: true,
+      before: { starts: 30, spend: { goal: "20", period: "100" } },
+      after: { starts: 300, spend: { goal: "0", period: "125.000001" } }, seconds: 7200,
+    });
+  };
+  const actor = mount();
+  expect(await screen.findByText(/Credits per goal · 20 → 0/)).toBeVisible();
+  expect(screen.getByText(/Credits in 7200 seconds · 100 → 125.000001/)).toBeVisible();
+  expect(screen.getByText(/Starts in 7200 seconds · 30 → 300/)).toBeVisible();
+  expect(writes).toHaveLength(0);
+  await actor.click(click("Change workspace limits"));
+  expect(await screen.findByText("Workspace limits changed.")).toBeVisible();
+  expect(writes[0]!.data.action).toEqual({ kind: "start_limit", proposal: proposalId });
+});
+
 it("applies the chat start limit with one signed action and no editable arguments", async () => {
   const proposalId = "settings-" + id;
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {

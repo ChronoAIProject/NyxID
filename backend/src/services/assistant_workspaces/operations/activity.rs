@@ -30,13 +30,13 @@ pub(super) struct Ceilings {
         rename(deserialize = "max_spend_micros_per_period"),
         serialize_with = "decimal"
     )]
-    period: Option<u64>,
+    pub(super) period: Option<u64>,
     #[serde(
         default,
         rename(deserialize = "max_spend_micros_per_root"),
         serialize_with = "decimal"
     )]
-    goal: Option<u64>,
+    pub(super) goal: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]

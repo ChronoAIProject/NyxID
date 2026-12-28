@@ -310,7 +310,9 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
     f.state.workspaces = Some(workspaces::Config::for_test(&server.uri()).with_answers());
     let subject = f.owner.clone();
     let target = "agt_00000000000000000000000001";
-    let current = Arc::new(Mutex::new(ask()));
+    let mut on_work = ask();
+    on_work["work_item_id"] = json!(decisions::ITEM);
+    let current = Arc::new(Mutex::new(on_work));
     let live = current.clone();
     Mock::given(any()).respond_with(move |r: &wiremock::Request| {
         let ok = |body| ResponseTemplate::new(200).set_body_json(body);
@@ -332,6 +334,9 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
             return ok(json!({"id":WS,"name":"Studio","owner":{"type":"person","id":subject},"state":"active",
                 "key_prefix":"ST","revision":7,"escalation_contact":MEMBER,"spend_unit":"credit","limits":{},
                 "created_at":Utc::now(),"updated_at":Utc::now()}));
+        }
+        if path.ends_with(decisions::ITEM) {
+            return ok(decisions::work(WS, decisions::ITEM));
         }
         if path.ends_with("/answer") {
             return ResponseTemplate::new(412).set_body_json(json!({"code":"revision_mismatch"}))
@@ -373,6 +378,7 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
     ] {
         args["kind"] = body["kind"].clone();
         args["ask_id"] = json!(ASK);
+        args["revision"] = json!(3);
         args["workspace_id"] = json!(WS);
         current.lock().unwrap()["body"] = body;
         let (result, _) = Box::pin(prepare(&f.state, &f.chat, &args)).await.unwrap();
@@ -390,7 +396,8 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
         assert_eq!(status["outcome"], "changed");
         assert!(button(&f.state, person, &f.row.id, id).await.is_err());
     }
-    let invalid = json!({"kind":"decision","choice":"accept","ask_id":ASK,"workspace_id":WS});
+    let invalid =
+        json!({"kind":"decision","choice":"accept","ask_id":ASK,"workspace_id":WS,"revision":3});
     assert!(matches!(
         Box::pin(prepare(&f.state, &f.chat, &invalid)).await,
         Err(Error::Invalid)
@@ -407,11 +414,11 @@ async fn review_routing_and_decision_need_the_exact_choice_and_current_revision(
 }
 
 #[tokio::test]
-async fn answers_are_discoverable_only_with_the_switch_in_a_personal_chat() {
+async fn the_inbox_is_private_and_discoverable_even_without_an_answer_client() {
     use crate::handlers::mcp_transport::personal_catalog;
     let (mut f, _) = fixture().await;
     for (enabled, guest, visible) in [
-        (false, false, false),
+        (false, false, true),
         (true, false, true),
         (true, true, false),
     ] {
@@ -428,3 +435,5 @@ async fn answers_are_discoverable_only_with_the_switch_in_a_personal_chat() {
     }
     f.state.db.drop().await.unwrap();
 }
+
+mod decisions;

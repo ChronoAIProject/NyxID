@@ -25,6 +25,7 @@ pub(super) struct Context {
     pub origin: Box<CardOrigin>,
     pub message_card: Option<String>,
     pub prior: Option<Box<Link>>,
+    pub previous_turn: Option<String>,
 }
 
 /// Only the exact write being prepared or consumed can retain a card's
@@ -262,6 +263,10 @@ pub(super) async fn resolve(
         .as_ref()
         .zip(action.as_ref())
         .is_some_and(|(card, a)| a.matches(card));
+    let previous_turn = match &card {
+        Some(card) => Some(card.creation_turn_id.clone().ok_or_else(invalid)?),
+        None => retry_of.clone(),
+    };
     let mut current = Box::pin(current_line(db, thread, steered)).await?;
     let mut message_card = None;
     let mut prior = None;
@@ -362,7 +367,7 @@ pub(super) async fn resolve(
             Box::pin(execution_permission_channel::check(db, task)).await?;
         }
     }
-    if let Some(line) = current {
+    if let Some(mut line) = current {
         if let CardOrigin::Channel { destination } = origin.as_ref()
             && line
                 .prior
@@ -373,6 +378,7 @@ pub(super) async fn resolve(
             return Err(invalid());
         }
         if !exact {
+            line.previous_turn = previous_turn;
             return Ok(line);
         }
     }
@@ -380,6 +386,7 @@ pub(super) async fn resolve(
         origin,
         message_card,
         prior,
+        previous_turn,
     })
 }
 
@@ -414,6 +421,7 @@ async fn current_line(
         origin,
         prior: Some(row),
         message_card: None,
+        previous_turn: None,
     }))
 }
 
@@ -457,4 +465,42 @@ async fn recorded_line(
     }
     access::local(db, &row, thread).await?;
     Ok(Box::new(row))
+}
+
+// Only for grouping creates. Authority, delivery and Stop still use the
+// live turn. A card may itself have been issued on an approval or Retry.
+pub(super) async fn request_turn(
+    db: &Database,
+    c: &ChatAuthority,
+    mut turn: String,
+) -> AppResult<String> {
+    // Never turn a missing or excessively long chain into a fresh allowance.
+    for _ in 0..64 {
+        let input = db
+            .collection::<retry::Request>(assistant_message::COLLECTION_NAME)
+            .find_one(
+                doc! {"user_id":&c.user_id, "conversation_id":&c.conversation_id,
+                "turn_id":&turn, "steering":null,"role":{"$in":["user","event"]}},
+            )
+            .sort(doc! {"seq":1})
+            .projection(doc! {"continuation_of":1,"retry_of":1})
+            .await?
+            .ok_or_else(invalid)?;
+        turn = match (input.retry_of, input.continuation_of) {
+            (None, None) => return Ok(turn),
+            (Some(previous), None) => previous,
+            (None, Some(id)) => db
+                .collection::<Document>(ACKS)
+                .find_one(
+                    doc! {"_id":id,"user_id":&c.user_id,"conversation_id":&c.conversation_id,
+                    "api_key_id":&c.api_key_id,"requester_agent_id":&c.agent_id},
+                )
+                .projection(doc! {"creation_turn_id":1})
+                .await?
+                .and_then(|row| row.get_str("creation_turn_id").ok().map(str::to_owned))
+                .ok_or_else(invalid)?,
+            _ => return Err(invalid()),
+        };
+    }
+    Err(invalid())
 }

@@ -33,10 +33,27 @@ pub(crate) const GITHUB_FILE_WRITE: &str = "catalog:github-file-write-v1";
 pub(crate) const GITHUB_PR_WRITE: &str = "catalog:github-pr-write-v1";
 pub(crate) const GITHUB_ACTIONS_WRITE: &str = "catalog:github-actions-write-v1";
 
+pub(crate) const GITHUB_GIT_WRITE: &str = "catalog:github-git-write-v1";
+
+pub(super) fn github_git_write(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        (
+            "POST",
+            "/repos/{owner}/{repo}/git/blobs"
+                | "/repos/{owner}/{repo}/git/trees"
+                | "/repos/{owner}/{repo}/git/commits"
+        ) | ("PATCH", catalog_spec_registry::GITHUB_REFS)
+    )
+}
+
 // Old readers have the stored risk and HTTP method but look up destructive
 // and changes-existing marks in their own compiled overlay. They also lack
 // the required branch and checked-head guards for the two PUTs.
 fn github_capability(slug: &str, op: &EndpointInput) -> Option<&'static str> {
+    if github_git_write(&op.method, &op.path) {
+        return Some(GITHUB_GIT_WRITE);
+    }
     match (op.method.as_str(), op.path.as_str()) {
         ("PUT", catalog_spec_registry::GITHUB_CONTENTS) => Some(GITHUB_FILE_WRITE),
         ("PUT", catalog_spec_registry::GITHUB_MERGE) => Some(GITHUB_PR_WRITE),
@@ -200,7 +217,12 @@ async fn sync_seeded_slugs(
         if let Some(capability) = retry {
             inputs.retain(|op| github_capability(slug, op) == Some(capability));
         } else if catalog_spec_registry::spec_key_for_slug(slug) == Some("github") {
-            for capability in [GITHUB_FILE_WRITE, GITHUB_PR_WRITE, GITHUB_ACTIONS_WRITE] {
+            for capability in [
+                GITHUB_FILE_WRITE,
+                GITHUB_PR_WRITE,
+                GITHUB_ACTIONS_WRITE,
+                GITHUB_GIT_WRITE,
+            ] {
                 if super::security_readiness_service::require_serving(db, capability)
                     .await
                     .is_err()

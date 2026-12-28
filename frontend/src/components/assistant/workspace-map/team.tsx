@@ -1,12 +1,13 @@
 import { useState, type ReactNode } from "react";
-import { Building2, ChevronDown, ChevronRight, Circle, CircleDot, Clock3, Folder, Link2, PauseCircle, Unplug } from "lucide-react";
+import { ChevronDown, ChevronRight, Circle, CircleDot, Clock3, Folder, Link2, PauseCircle, Unplug } from "lucide-react";
 import { AgentAvatar } from "../nyxbot-agent-avatar";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { AssistantButton as Button } from "../ui/button";
 import type { Item, LocalWait } from "@/schemas/assistant_workspaces";
 import { Capacity, ServiceWait } from "../workspace-capacity";
-import { Canvas, card, focus } from "./canvas";
-import type { Vertex } from "./layout";
+import { MapViewport, card, focus } from "./canvas";
+import { departmentTree, type Branch } from "@/lib/assistant/department-tree";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
 type Activity = { text: string; tone: "working" | "waiting" | "idle" | "paused" | "offline" };
 export type TeamAgent = {
@@ -48,118 +49,138 @@ export function Avatar({ agent, small }: { agent: Pick<TeamAgent, "name" | "id" 
 // workspace requests, account identity, or which destinations can be opened.
 export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplete, empty, action, open, task, compactAgent }: Props) {
   const { departments, coordinator } = data;
-  const [chosen, setFolded] = useState<Set<string>>();
-  const folded = chosen ?? new Set(outline && !compactAgent ? departments.slice(1).map(d => d.id) : []);
   const agents = new Map(data.agents.map(a => [a.id, a]));
-  const memberships = new Map<string, typeof departments>();
-  const groups = departments.map(d => {
-    const ids = new Set(d.agents);
-    if (d.lead) ids.add(d.lead);
-    for (const id of ids) {
-      const list = memberships.get(id) ?? [];
-      list.push(d);
-      memberships.set(id, list);
-    }
-    return { ...d, ids: [...ids] };
-  });
+  const { roots, memberships } = departmentTree(departments, new Set(agents.keys()));
   const other = data.agents.filter(a => !memberships.has(a.id) && coordinator !== a.id);
-  const nodes: Vertex[] = [];
-  const cards = new Map<string, ReactNode>();
-  const add = (node: Vertex, content: ReactNode) => {
-    nodes.push(node);
-    cards.set(node.id, content);
-  };
-  function agentCard(agent: TeamAgent, badge?: string, also?: string, chief = false) {
+  const [chosen, setFolded] = useState<Set<string>>();
+  const folded = chosen ?? new Set(outline && !compactAgent ? roots.slice(1).map(r => r.department.id) : []);
+  const collapsed = departments.every(d => folded.has(d.id));
+  const missing = incomplete || !!(coordinator && !agents.has(coordinator)) ||
+    [...memberships.keys()].some(id => !agents.has(id));
+
+  function agentRow(agent: TeamAgent, badge?: string, also?: string) {
     if (compactAgent) return compactAgent(agent, badge, also);
     const { id, name, role, activity } = agent;
-    const title = <span title={name} className={outline ? "block type-body-strong" : "block truncate type-body-strong"}>{name}</span>;
+    const title = <span title={name} className="block truncate type-assistant-row-title">{name}</span>;
     const job = agent.task && <span title={agent.task} className={`block type-secondary text-muted-foreground ${outline ? "" : "truncate"}`}>{agent.task}</span>;
-    const info = <>
-      {job && (task?.(id, job) ?? job)}
-      <div className="flex min-w-0 items-center justify-between gap-1">
-        {activity && <Status activity={activity} />}{!chief && !outline && action?.(id)}
-      </div>
-    </>;
-    return <article className={`${card} flex h-full min-w-0 flex-col justify-center gap-1.5 px-3.5 py-2.5`}>
-      <div className="flex min-w-0 items-center gap-2.5">
-        <Avatar agent={agent} />
+    return <article className="min-w-0 px-3 py-2">
+      <div className="flex min-w-0 items-center gap-2">
+        <Avatar agent={agent} small />
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-1.5">
             {open?.(id, title) ?? title}
             {badge && <span className="shrink-0 rounded-md bg-lilac-soft px-1.5 type-group-label text-violet-deep">{badge}</span>}
           </div>
           {owners?.has(id) && <bdi className="block truncate type-secondary text-muted-foreground" title={owners.get(id)}>{owners.get(id)}</bdi>}
-          {chief && !outline ? info : role && <div title={role} className={`type-secondary text-text-tertiary ${outline ? "" : "truncate"}`}>{role}</div>}
         </div>
-        {(chief || outline) && action?.(id)}
+        {activity?.tone === "idle" && <Status activity={activity} />}
+        {action?.(id)}
       </div>
-      {(!chief || outline) && <div className={outline ? "pl-10" : ""}>{info}</div>}
-      <ServiceWait job={agent.job} />
-      <Capacity wait={agent.wait} />
-      {also && <div className="flex items-center gap-1.5 border-t border-line pt-1.5 type-secondary text-text-tertiary">
-        <Link2 className="size-3.5 shrink-0" /><span title={also} className={outline ? "" : "truncate"}>{t("Also in {{name}}", { name: also })}</span>
-      </div>}
+      <div className="min-w-0 pl-8">
+        {role && <Tooltip>
+          <TooltipTrigger asChild><span tabIndex={0} className={`block truncate type-secondary text-text-secondary ${focus}`}>{role}</span></TooltipTrigger>
+          <TooltipContent className="max-w-[min(22rem,85vw)] [overflow-wrap:anywhere]">{role}</TooltipContent>
+        </Tooltip>}
+        {job && (task?.(id, job) ?? job)}
+        {activity && activity.tone !== "idle" && <Status activity={activity} />}
+        <ServiceWait job={agent.job} />
+        <Capacity wait={agent.wait} />
+        {also && <div className="flex items-center gap-1.5 type-secondary text-text-tertiary">
+          <Link2 className="size-3.5 shrink-0" /><span>{t("Also in {{name}}", { name: also })}</span>
+        </div>}
+      </div>
     </article>;
   }
-  let missing = !!incomplete;
-  const root = outline ? undefined : "workspace";
-  if (root) add({ id: root, width: compactAgent ? 224 : 282, height: compactAgent ? 42 : 64 },
-    <div className={`${card} flex h-full items-center justify-center gap-3 px-4`}>
-      <Building2 className="size-5 shrink-0 text-text-tertiary" /><div className="min-w-0"><div title={data.name} className="truncate type-body-strong">{data.name}</div>
-        {!compactAgent && <p className="type-secondary text-text-tertiary">{t("Departments")} · {groups.length}<span className="ml-3">{t("Agents")} · {agents.size}{missing && "+"}</span></p>}</div>
-    </div>);
-  if (coordinator) {
-    const agent = agents.get(coordinator);
-    if (!agent) missing = true;
-    add({ id: "coordinator", width: 416, height: compactAgent ? 68 : (agent?.wait ? 162 : 94) + (agent?.job ? 46 : 0) + (owners?.has(coordinator) ? 22 : 0), parent: root },
-      agent ? agentCard(agent, t("Coordinator"), undefined, true)
-        : <p className={`${card} p-4 text-center type-secondary`}>{t("Coordinator details unavailable")}</p>);
+
+  type Group = Branch<TeamData["departments"][number]>;
+  // Count each agent once in a branch, even when folded.
+  function summarize(group: Group) {
+    const ids = new Set(group.rows.map(row => row.id));
+    for (const child of group.children) {
+      for (const id of summarize(child)) ids.add(id);
+    }
+    counts.set(group, ids.size);
+    return ids;
   }
-  for (const d of groups) {
+  const counts = new Map<Group, number>();
+  roots.forEach(summarize);
+
+  function branch(group: Group, depth: number): ReactNode {
+    const { department: d, label, children, rows } = group;
+    const count = counts.get(group)!;
     const closed = folded.has(d.id);
-    const parent = "dept/" + d.id;
     const leadLabel = d.lead ? undefined : d.unknown_leader ? t("Lead · Someone else") : t("No leader");
-    add({ id: parent, parent: coordinator ? "coordinator" : root, width: 224, height: leadLabel ? 66 : compactAgent ? 38 : 46 },
-      <button type="button" aria-expanded={!closed} className={`assistant-ui ${focus} flex h-full w-full cursor-pointer items-center gap-2.5 text-left ${outline ? "border-t border-line py-3" : card + " px-4"}`}
+    return <section key={d.id} aria-label={d.name} className={depth
+      ? `min-w-0 border-t border-line ${depth <= 4 ? "ml-3 border-l" : ""}`
+      : `${card} min-w-0`}>
+      <button type="button" aria-expanded={!closed}
+        className="assistant-ui flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-[10px] px-3 py-2 text-left hover:bg-overlay focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-deep"
         onClick={() => {
           const next = new Set(folded);
           if (closed) next.delete(d.id); else next.add(d.id);
           setFolded(next);
         }}>
         <Folder className="size-4 shrink-0 text-text-tertiary" />
-        <span className="min-w-0"><span className="block truncate type-body-strong" title={d.name}>{d.name}</span>
-          {leadLabel && <span className="block type-secondary text-text-tertiary">{leadLabel}</span>}</span>
-        <span className="rounded-md bg-quiet px-1.5 type-secondary text-muted-foreground">{d.ids.length}{incomplete && "+"}</span>
+        <span className="min-w-0">
+          <span className={`block ${depth ? "type-body-strong" : "type-assistant-row-title"}`} title={d.name}>
+            {label === d.name ? label : <><span aria-hidden>{label}</span><span className="sr-only">{d.name}</span></>}
+          </span>
+          {leadLabel && <span className="block type-secondary text-text-tertiary">{leadLabel}</span>}
+        </span>
+        <span className="type-secondary tabular-nums text-text-tertiary">{count}</span>
         {closed ? <ChevronRight className="ml-auto size-4 shrink-0" /> : <ChevronDown className="ml-auto size-4 shrink-0" />}
-      </button>);
-    for (const id of d.ids) {
-      const agent = agents.get(id);
-      if (!agent) { missing = true; continue; }
-      const lead = id === d.lead;
-      const also = memberships.get(id)?.filter(group => group.id !== d.id).map(group => group.name).join(", ");
-      add({ id: parent + "/" + id, parent: lead || !d.lead ? parent : parent + "/" + d.lead,
-        width: compactAgent ? 334 : lead ? 270 : 222, height: compactAgent ? (also ? 90 : 68) : (also ? 154 : 122) + (agent.wait ? 100 : 0) + (agent.job ? 46 : 0) + (owners?.has(id) ? 22 : 0) },
-      agentCard(agent, lead ? t("Lead") : undefined, also));
-    }
+      </button>
+      {!closed && <>
+        <div className={outline || compactAgent ? "space-y-1" : "grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))]"}>
+          {rows.map(({ id, also }) => {
+            const agent = agents.get(id);
+            return agent && <div key={id} className="min-w-0 border-t border-line">
+              {agentRow(agent, id === d.lead ? t("Lead") : undefined, also)}
+            </div>;
+          })}
+        </div>
+        {children.map(child => branch(child, depth + 1))}
+      </>}
+    </section>;
   }
-  const collapsed = new Set([...folded].map(id => "dept/" + id));
-  return <>
-    <Canvas team embedded={!!compactAgent} outline={outline} nodes={nodes} folded={collapsed} toolbar={toolbar} incomplete={missing}
+
+  const chief = coordinator && agents.get(coordinator);
+  return <TooltipProvider>
+    <MapViewport outline={outline} embedded={!!compactAgent} columns={roots.length} toolbar={toolbar} incomplete={missing}
       actions={<>{(outline || departments.length > 3) && departments.length > 0 && <Button variant="text" onClick={() => setFolded(
-        folded.size === departments.length ? new Set() : new Set(departments.map(d => d.id)))}>
-        {folded.size === departments.length ? t("Expand all") : t("Collapse all")}</Button>}{actions}</>}
-      render={box => cards.get(box.id)} />
-    {!departments.length && empty}
-    {!!other.length && <section className={compactAgent ? "flex flex-wrap items-center gap-2 p-3" : "flex flex-wrap items-center gap-3 border-t border-line py-4 md:gap-6 md:bg-slab md:px-6"}>
-      <h3 className="type-secondary-emphasis text-text-tertiary">{t("No department")}</h3>
-      {other.map(a => outline || a.task || a.wait || a.job || owners?.has(a.id) || !departments.length
-        ? <div key={a.id} className={compactAgent ? "w-full" : "w-full md:w-60"}>{agentCard(a)}</div>
-        : <div key={a.id} className="flex min-w-0 items-center gap-2 type-secondary-emphasis">
-          <Avatar agent={a} small /><span className="truncate" title={a.role}>{a.name}{a.role && <span className="text-text-tertiary"> · {a.role}</span>}</span>
-          {a.activity && <Status activity={a.activity} />}{action?.(a.id)}
-        </div>)}
-    </section>}
-  </>;
+        collapsed ? new Set() : new Set(departments.map(d => d.id)))}>
+        {collapsed ? t("Expand all") : t("Collapse all")}</Button>}{actions}</>}>
+      {across => <div className={outline ? "space-y-3 py-3 md:px-4" : "p-4"}>
+        {!outline && <div className="mb-2 text-center type-secondary text-text-tertiary">
+          {compactAgent ? data.name : <>{t("Departments")} · {departments.length}<span className="ml-3">{t("Agents")} · {agents.size}{missing && "+"}</span></>}
+        </div>}
+        {coordinator && <div className={`mx-auto max-w-[416px] ${compactAgent ? "" : card}`}>
+          {chief ? agentRow(chief, t("Coordinator")) : <p className="p-4 text-center type-secondary">{t("Coordinator details unavailable")}</p>}
+        </div>}
+        {!!roots.length && <>
+          {!outline && <div aria-hidden className="mx-auto h-4 w-px bg-line-strong" />}
+          <div className={outline ? "space-y-3" : "relative grid items-start gap-3"}
+            style={{ gridTemplateColumns: `repeat(${across}, minmax(0, 1fr))` }}>
+            {roots.map((root, index) => <div key={root.department.id} className="relative min-w-0">
+              {!outline && index < across && <div aria-hidden className="relative h-4">
+                <div className="mx-auto h-full w-px bg-line-strong" />
+                <div className="absolute top-0 border-t border-line-strong"
+                  style={{ left: index === 0 ? "50%" : -6, right: index === across - 1 ? "50%" : -6 }} />
+              </div>}
+              {branch(root, 0)}
+            </div>)}
+          </div>
+        </>}
+        {!departments.length && empty}
+        {!!other.length && <section className="mt-4 space-y-2">
+          <h3 className="type-secondary-emphasis text-text-tertiary">{t("No department")}</h3>
+          <div className={outline ? "space-y-2" : "grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))] gap-3"}>
+            {other.map(a => <div key={a.id} className={compactAgent ? "" : card}>{agentRow(a)}</div>)}
+          </div>
+        </section>}
+      </div>}
+    </MapViewport>
+  </TooltipProvider>;
 }
 
 function Status({ activity }: { activity: Activity }) {

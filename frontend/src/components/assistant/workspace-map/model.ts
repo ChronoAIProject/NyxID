@@ -1,6 +1,6 @@
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
-import type { Actor, Item } from "@/schemas/assistant_workspaces";
+import type { Actor, Agent, Item } from "@/schemas/assistant_workspaces";
 import type { Ask, Team, TreeItem, Wait } from "@/schemas/workspace-map";
 import type { TeamAgent } from "./team";
 
@@ -66,13 +66,19 @@ export function finishedParts(items: TreeItem[]) {
   return finished;
 }
 
-export function teamModel(pages: Team[], work: Item[], waits: Wait[], me: string | null | undefined,
+function roleFromDescription(name: string, description?: string) {
+  let text = description?.trim() ?? "";
+  if (text.startsWith(name + ", ") || text.startsWith(name + "，")) text = text.slice(name.length + 1).trimStart();
+  return text.split(/[。！？]|[.!?](?=\s|$)|[\r\n]/u, 1)[0]!.trim();
+}
+
+export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits: Wait[], me: string | null | undefined,
   who: (actor: Actor) => string, label: (code: string) => string) {
   const coordinator = pages[0]?.coordinator;
   const departments = new Map(pages.flatMap(p => p.departments).map(d =>
     [d.id, { ...d, lead: d.leader, agents: [] as string[] }]));
   const agents = new Map(pages.flatMap(p => p.agents).map(a => [a.id, a]));
-  const split = new Set(work.map(item => item.parent_id));
+  const records = new Map(directory.map(a => [a.id, a]));
   const asks = new Map<string, Wait[]>();
   const reviews = new Map<string, string>();
   for (const wait of waits) {
@@ -111,12 +117,8 @@ export function teamModel(pages: Team[], work: Item[], waits: Wait[], me: string
     const item = assigned && items.get(assigned.id);
     const pending = assigned && waiting(asks.get(assigned.id) ?? [], me, who);
     const reviewing = review || agent.asks?.some(a => a.kind === "review" && a.count > 0);
-    // Only a verified holder of split work earns the derived role.
-    const coordinates = active.some(i => split.has(i.id));
-    const role = [
-      coordinates && agent.id !== coordinator && t("Coordinator"),
-      reviewing && t("Reviewer"), ...agent.capabilities,
-    ].filter(Boolean).join(" · ");
+    const row = records.get(agent.id);
+    const role = roleFromDescription(agent.name, row?.description);
     let activity: TeamAgent["activity"];
     if (agent.local_working || job) activity = { text: t("In progress"), tone: "working" };
     else if (!agent.connected) activity = { text: t("Disconnected"), tone: "offline" };

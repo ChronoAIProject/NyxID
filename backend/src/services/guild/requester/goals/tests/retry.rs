@@ -692,3 +692,41 @@ async fn an_owner_channel_reply_can_read_its_result_until_the_binding_changes() 
     })
     .await
 }
+
+#[tokio::test]
+async fn retry_of_a_retry_reuses_the_goals_and_the_original_allowance() {
+    owner_scenario("Fix the issues", true, async |c| {
+        let args = c.goal().await;
+        let first = c.ok(CREATE, &args).await;
+        c.fail_and_retry(true).await;
+        let mut next = args.clone();
+        next["goal"] = json!("Check the docs");
+        let second = c.ok(CREATE, &next).await;
+        c.set(
+            &format!("work-items/{}", second["id"].as_str().unwrap()),
+            c.remote
+                .stored
+                .lock()
+                .unwrap()
+                .values()
+                .find(|v| v["id"] == second["id"])
+                .unwrap()
+                .clone(),
+        );
+        c.fail_and_retry(true).await;
+        assert_eq!(c.ok(CREATE, &args).await["id"], first["id"]);
+        assert_eq!(c.ok(CREATE, &next).await["id"], second["id"]);
+        for i in 2..10 {
+            next["goal"] = json!(format!("Fix issue {i}"));
+            c.ok(CREATE, &next).await;
+        }
+        next["goal"] = json!("Add another page");
+        let (error, failed) = c.call(CREATE, &next).await;
+        assert!(
+            failed && error["message"].as_str().unwrap().contains("10 goals"),
+            "{error}"
+        );
+        assert_eq!(c.remote.created.lock().unwrap().len(), 10);
+    })
+    .await;
+}

@@ -5376,7 +5376,26 @@ async fn execute_resolved_proxy_inner<'a>(
                 method_override,
             )
         });
-    let effects = if let Some(destructive) = compiled.filter(|effects| effects.destructive) {
+    // A scoped key must not turn the selected fast-forward operation into
+    // a force push via raw HTTP. Chat has no verified branch metadata here.
+    let ref_update = method == Method::PATCH
+        && (operation_scoped || auth_user.assistant_chat.is_some())
+        && matches!(
+            catalog_service_slug.as_deref(),
+            Some("api-github" | "api-github-pat")
+        )
+        && operation_path.as_ref().is_some_and(|path| {
+            crate::services::catalog_spec_registry::matched_template("api-github", "PATCH", path)
+                == Some(crate::services::catalog_spec_registry::GITHUB_REFS)
+        });
+    let effects = if ref_update {
+        crate::services::mcp_service::github::validate_ref_body(query.as_deref(), &body_bytes)?;
+        crate::services::mcp_service::OperationEffects {
+            reads: false,
+            uses: false,
+            destructive: true,
+        }
+    } else if let Some(destructive) = compiled.filter(|effects| effects.destructive) {
         destructive
     } else if method == reqwest::Method::POST {
         crate::services::agent_operation_scope_service::unscoped_effects(

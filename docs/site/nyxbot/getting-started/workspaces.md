@@ -274,6 +274,17 @@ or 100 credits across the workspace in 24 hours. Costs can arrive after
 work finishes, so the total can be higher. Check the amounts in the review
 before starting. The number of starts is a separate limit.
 
+An owner or administrator can open **Workspace settings** to change
+**Credits per goal** and **Credits in 24 hours**. Enter a whole number or up to six decimal
+places. Zero pauses new starts at that limit. **No limit** applies only to
+starts. The service can also set a daily cap. If the workspace uses a
+different time window, the form shows its length and the maximum allowed
+for that period. Dollar workspaces keep their current spending limits.
+
+You can also ask NyxBot “What are the limits for Studio?” or “Raise Studio’s
+daily limit to 150 credits.” Review the old and new amounts and click
+**Change workspace limits** to apply them, even in Full access.
+
 **Activity** shows what happened, what it cost and how much of the
 limits is left. Open an item to see its own cost and the cost of all
 its parts separately. Ask NyxBot for this month’s total, or for costs by

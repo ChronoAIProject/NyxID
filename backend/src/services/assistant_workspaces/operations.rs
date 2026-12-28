@@ -25,7 +25,10 @@ use reqwest::{RequestBuilder, StatusCode, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{AppState, Person, Uuid};
+use super::{
+    AppState, Person, Uuid,
+    spending::{Credits, Spend},
+};
 use crate::errors::AppError;
 
 pub(super) mod actions;
@@ -56,6 +59,7 @@ pub(crate) enum Error {
     Reason(StatusCode, &'static str),
     RetryAfter(StatusCode, &'static str, Duration),
     Invalid,
+    SpendCeiling(Option<u64>),
     Plan { path: String, reason: &'static str },
     Refused,
     Missing,
@@ -91,6 +95,24 @@ impl Error {
         let Ok(problem) = parse::<Problem>(bytes) else {
             return fallback;
         };
+        if matches!(status.as_u16(), 400 | 422)
+            && let Some(e) = problem
+                .errors
+                .iter()
+                .find(|e| e.field == "/limits/max_spend_micros_per_period")
+        {
+            // Guild supplies no structured maximum on refusal. Accept only
+            // its bounded integer suffix, never forward arbitrary field text.
+            let maximum = e
+                .message
+                .strip_prefix(
+                    "is over what this deployment allows a workspace in this period, which is ",
+                )
+                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|n| *n <= guild_client::contract::common::HIGHEST);
+            return Self::SpendCeiling(maximum);
+        }
         let reason = match (status.as_u16(), problem.code.as_str()) {
             (400 | 422, _) if problem.errors.iter().any(|e| e.field == "/source/cron") => {
                 "schedule_cron"
@@ -287,6 +309,10 @@ enum Action {
     Settings {
         coordinator: Option<CoordinatorChange>,
         starts: Option<u32>,
+        #[serde(default)]
+        goal_credits: Credits,
+        #[serde(default)]
+        period_credits: Credits,
         name: String,
         revision: Revision,
         access: Option<Access>,
@@ -1331,9 +1357,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Err(Error::Invalid);
     };
     // A chat link can point past the first page. Read just that ask as
-    // the signed-in person and verify its item before showing an answer field.
+    // the signed-in person and verify the exact item or workspace scope.
     if let Some(id) = ask {
-        if cursor.is_some() || item.is_none() {
+        if cursor.is_some() || workspace.is_none() {
             return Err(Error::Invalid);
         }
         let bytes = call(
@@ -1345,13 +1371,16 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         .send(state, person)
         .await?;
         #[derive(Deserialize)]
-        struct OnItem {
-            work_item_id: WorkItemId,
+        struct Linked {
+            work_item_id: Option<WorkItemId>,
             #[serde(flatten)]
             question: Question,
         }
-        let result: OnItem = parse(&bytes)?;
-        if Some(result.work_item_id) != item || result.question.id != id {
+        let result: Linked = parse(&bytes)?;
+        if result.work_item_id != item
+            || result.question.id != id
+            || (item.is_none() && !matches!(result.question.body, AskBody::Question { .. }))
+        {
             return Err(Error::Unavailable);
         }
         return Ok(json!({"items":[result.question]}));
@@ -1539,6 +1568,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 return Err(Error::Unavailable);
             }
             if let Some(limits) = &mut place.limits {
+                let spend = Spend::effective(limits.goal, limits.period);
+                limits.goal = spend.goal.0;
+                limits.period = spend.period.0;
                 limits.max_runs_per_period = limits
                     .max_runs_per_period
                     .or(WorkspaceLimits::DEFAULTS.ceilings.max_runs_per_period);
@@ -2093,6 +2125,8 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             (call(state, "createWorkspace", None, None)?, body)
         }
         Action::Settings {
+            goal_credits,
+            period_credits,
             name,
             starts,
             revision,
@@ -2101,6 +2135,26 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         } => {
             let request = call(state, "updateWorkspace", ws, None)?.at_revision(revision)?;
             let name = name_text(name, 100)?;
+            let spend = Spend {
+                goal: goal_credits,
+                period: period_credits,
+            };
+            let limits = starts::update(starts, spend)?;
+            if spend != Spend::default() {
+                let info = Box::pin(starts::current(
+                    state,
+                    person,
+                    ws.ok_or(Error::Invalid)?,
+                    None,
+                ))
+                .await?;
+                if info.revision != revision {
+                    return Err(Error::Changed);
+                }
+                if info.spend_unit.as_deref() != Some("credit") {
+                    return Err(Error::Invalid);
+                }
+            }
             let coordinator = match coordinator {
                 Some(CoordinatorChange::Appoint {
                     agent,
@@ -2122,7 +2176,6 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 Some(CoordinatorChange::Remove {}) => Some(None),
                 None => None,
             };
-            let limits = starts.map(starts::update).transpose()?;
             let body = value(UpdateWorkspace {
                 coordinator_reads_all: matches!(coordinator, Some(Some(_))),
                 coordinator,
@@ -2279,6 +2332,26 @@ mod contract_tests {
                 .contains("50")
         );
         assert!(name_text("A\u{2028}B".into(), 100).is_err());
+    }
+
+    #[test]
+    fn spending_refusals_only_project_a_bounded_maximum() {
+        for (suffix, expected) in [
+            ("0", Some(0)),
+            ("120000001", Some(120000001)),
+            ("1200 secret", None),
+            ("9007199254740992", None),
+        ] {
+            let problem = json!({"code":"invalid","errors":[{"field":"/limits/max_spend_micros_per_period",
+                "message":format!("is over what this deployment allows a workspace in this period, which is {suffix}")}]});
+            assert_eq!(
+                Error::problem(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::to_vec(&problem).unwrap()
+                ),
+                Error::SpendCeiling(expected)
+            );
+        }
     }
 
     #[test]

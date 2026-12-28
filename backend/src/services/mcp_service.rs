@@ -1933,6 +1933,21 @@ async fn load_user_tools_with_grants(
             }
         }
         if let Some(catalog) = catalog_policy {
+            // A hosted mount can see the new overlay before the fleet has
+            // published its guarded operations. Keep the mount's own IDs.
+            if matches!(catalog.slug.as_str(), "api-github" | "api-github-pat")
+                && user_spec_url.is_some_and(hosted_catalog_spec_url)
+            {
+                let rows = eps_by_svc
+                    .get(catalog.id.as_str())
+                    .into_iter()
+                    .flatten()
+                    .copied();
+                published.endpoints.retain(|ep| {
+                    !super::catalog_spec_sync::github_git_write(&ep.method, &ep.path)
+                        || stored_operation_for_route(ep, rows.clone()).is_some()
+                });
+            }
             mark_catalog_operations(&mut published, &catalog.slug);
         }
 
@@ -4637,7 +4652,7 @@ impl PreparedProxyCall {
         endpoint: &McpToolEndpoint,
         operation: &operation_descriptor::OperationDescriptor,
     ) -> String {
-        if endpoint.name == "review_pending_deployments"
+        if (endpoint.name == "review_pending_deployments" || self.operation.git_ref.is_some())
             && let Some(review) = self.confirmation_summary(endpoint, &serde_json::Value::Null)
         {
             return format!("{review} on {}", service.service_slug);
@@ -4654,6 +4669,9 @@ impl PreparedProxyCall {
         endpoint: &McpToolEndpoint,
         args: &serde_json::Value,
     ) -> Option<String> {
+        if let Some(update) = &self.operation.git_ref {
+            return Some(update.summary());
+        }
         if endpoint.name == "review_pending_deployments"
             && let Some(summary) = github::review_summary(
                 self.method.as_str(),
@@ -4805,7 +4823,11 @@ impl PreparedProxyCall {
                 destructive: false,
             };
         }
-        let metadata = self.approval_metadata;
+        let mut metadata = self.approval_metadata;
+        if let Some(update) = &self.operation.git_ref {
+            metadata.destructive |= update.ask_like_merge();
+            metadata.changes_existing = Some(true);
+        }
         let method_override = (metadata.append_only || metadata.generic_spec_key.is_some())
             && self.carries_method_override();
         let effects = request_effects(&self.method, metadata, self.query(), method_override);
@@ -5127,6 +5149,16 @@ fn prepare_proxy_tool_call_inner(
     let mut body = body;
     let mut operation = published::prepare(endpoint, &mut body)?;
     operation.job_log = job_log;
+    if method == reqwest::Method::PATCH
+        && endpoint.name == "update_ref"
+        && endpoint.path == super::catalog_spec_registry::GITHUB_REFS
+    {
+        operation.git_ref = Some(Box::new(github::RefUpdate::parse(
+            &path,
+            query.as_deref(),
+            body.as_deref().unwrap_or_default(),
+        )?));
+    }
     Ok(PreparedProxyCall {
         operation,
         resource_source: None,
@@ -7191,6 +7223,37 @@ async fn execute_tool_resolved_inner(
         &target,
     );
     prepared.validate_destination(&target)?;
+    // A response from a custom destination or a node cannot lower risk.
+    let github_origin = matches!(catalog_service_slug, Some("api-github" | "api-github-pat"))
+        && github::job_log::api_origin(&target.base_url)
+        && target.target_id.is_none()
+        && node_route.is_none();
+    if !github_origin {
+        if prepared.operation.git_branch_read {
+            return Err(AppError::BadRequest(
+                "GitHub branch information is unavailable.".into(),
+            ));
+        }
+        if let Some(update) = prepared.git_ref_update() {
+            update.status = github::Branch::Unverified;
+        }
+    }
+    // A generic or differently named mounted operation has no branch lookup.
+    if prepared.method == reqwest::Method::PATCH
+        && matches!(catalog_service_slug, Some("api-github" | "api-github-pat"))
+        && super::catalog_spec_registry::matched_template(
+            "api-github",
+            "PATCH",
+            &prepared.canonical_path()?,
+        ) == Some(super::catalog_spec_registry::GITHUB_REFS)
+        && prepared.operation.git_ref.is_none()
+    {
+        github::validate_ref_body(
+            prepared.query(),
+            prepared.body.as_deref().unwrap_or_default(),
+        )?;
+        prepared.approval_metadata.destructive = true;
+    }
     if prepared.operation.job_log.is_some() {
         if !github::job_log::enabled(endpoint)
             || !matches!(catalog_service_slug, Some("api-github" | "api-github-pat"))
@@ -12784,6 +12847,11 @@ mod tests {
             for (name, read, destructive, changes_existing) in [
                 ("get_ref", true, false, None),
                 ("create_ref", false, false, Some(false)),
+                ("get_git_commit", true, false, Some(false)),
+                ("create_blob", false, false, Some(false)),
+                ("create_tree", false, false, Some(false)),
+                ("create_commit", false, false, Some(false)),
+                ("update_ref", false, false, Some(true)),
                 ("create_or_update_file", false, true, Some(true)),
                 ("create_pull_request", false, false, None),
                 ("list_issue_comments", true, false, Some(false)),
