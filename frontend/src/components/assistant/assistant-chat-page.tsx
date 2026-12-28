@@ -941,6 +941,7 @@ function NyxAgentThreadPage() {
     ...chat.session,
     messages: mergeVoiceCaptions(chat.session.messages, liveCaptions),
   };
+  const lastMessage = chat.session.messages.at(-1);
   const lastReply = chat.isStreaming
     ? undefined
     : [...chat.session.messages]
@@ -1272,7 +1273,8 @@ function NyxAgentThreadPage() {
                 !selectedAgent?.share_role && conversation?.id === selectedId &&
                 workspaceSetupEnabled(user, conversation) ? (
                   <Suspense fallback={null}>
-                    <WorkspaceProposals key={`${setupIdentityRevision}:${selectedId}`} replyTurn={lastReply?.turnId ?? undefined}
+                    <WorkspaceProposals key={`${user.id}:${setupIdentityRevision}:${selectedId}`} replyTurn={lastReply?.turnId ?? undefined}
+                      messageKey={lastMessage?.renderKey ?? lastMessage?.id}
                       owner={user.id} conversation={selectedId} revision={setupIdentityRevision} />
                   </Suspense>
                 ) : undefined}

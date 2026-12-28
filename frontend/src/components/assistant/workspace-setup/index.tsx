@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, CheckCircle2, ChevronRight, Coins, Pencil, ShieldCheck, Users } from "lucide-react";
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
@@ -11,7 +12,7 @@ import { draft, payerName } from "./labels";
 import { Blocked, Problem } from "./common";
 import { Changes, Diagram } from "./diagram";
 import { Editor } from "./edit";
-import { Progress } from "./progress";
+import { ComputerLinks, Progress } from "./progress";
 import { Review } from "./review";
 import { ComputerDecision } from "../workspace-computer";
 import { LeaveDecision } from "../workspace-leave";
@@ -20,38 +21,47 @@ import { AnswerCard } from "./answer";
 import { StartLimitDecision } from "../workspace-start-limit";
 import { SharingDraft } from "./sharing";
 
-export default function WorkspaceProposals({ replyTurn, ...scope }: Scope & { replyTurn?: string }) {
+type Receipt = { id: string; message?: string; text: string };
+
+export default function WorkspaceProposals({ replyTurn, messageKey, ...scope }: Scope & { replyTurn?: string; messageKey?: string }) {
   useUiTranslation();
   const list = useProposals(scope);
   const [selected, select] = useState<string>();
-  if (list.error) return <Problem error={list.error} retry={() => void list.refetch()} />;
-  const rows = list.data?.proposals ?? [];
-  const draftShare = list.data?.sharing;
-  const button = list.data?.cma_button;
-  const leave = list.data?.leave_button;
-  const sharing = <>
-    {list.data?.answers?.map(answer => <AnswerCard key={answer.code} answer={answer} scope={scope} />)}
-    {list.data?.computer_button && <ComputerDecision key={list.data.computer_button} proposal={list.data.computer_button} conversation={scope.conversation} replyTurn={replyTurn} />}
-    {list.data?.settings_button && <StartLimitDecision key={list.data.settings_button} proposal={list.data.settings_button} conversation={scope.conversation} />}
-    {leave && <LeaveDecision key={leave} proposal={leave} conversation={scope.conversation} />}
-    {button && <CmaDecision key={button} id={button} conversation={scope.conversation} />}
-    {draftShare && <SharingDraft key={draftShare.id} draft={draftShare} scope={scope} />}
-  </>;
+  // A live refresh can retire a button before its mutation returns. Only a
+  // confirmed response may replace it with a result in this conversation.
+  const [receipts, save] = useState<Receipt[]>([]);
+  const result = (id: string) => (text: string) => save(previous => [
+    ...previous.filter(item => item.id !== id && item.message === messageKey),
+    { id, message: messageKey, text },
+  ]);
+  const pending = (id: string) => !receipts.some(item => item.id === id);
+  const { proposals: rows = [], sharing, cma_button: cma, leave_button: leave, computer_button: computer,
+    settings_button: settings, answers } = list.error ? {} : list.data ?? {};
   const current = rows.find(row => row.proposal_id === selected) ?? rows[0];
-  if (!current) return sharing ?? null;
-  return <div className="shrink-0 space-y-2 [overflow-wrap:anywhere]">
-    {sharing}
-    {rows.length > 1 && <NativeSelect aria-label={t("Workspace proposals")} className="rounded-xl border-line bg-box"
-      value={current.proposal_id} onChange={e => select(e.target.value)}>
-      {rows.map((row, i) => <option key={row.proposal_id} value={row.proposal_id}>
-        {t("Proposal {{number}}", { number: rows.length - i })} · {draft(row.version)}
-      </option>)}
-    </NativeSelect>}
-    <Current key={current.proposal_id} reference={current} scope={scope} reload={() => void list.refetch()} />
-  </div>;
+  return <>
+    {list.error && <Problem error={list.error} retry={() => void list.refetch()} />}
+    {current && <div className="shrink-0 space-y-2 [overflow-wrap:anywhere]">
+      {rows.length > 1 && <NativeSelect aria-label={t("Workspace proposals")} className="rounded-xl border-line bg-box"
+        value={current.proposal_id} onChange={e => select(e.target.value)}>
+        {rows.map((row, i) => <option key={row.proposal_id} value={row.proposal_id}>
+          {t("Proposal {{number}}", { number: rows.length - i })} · {draft(row.version)}
+        </option>)}
+      </NativeSelect>}
+      <Current key={current.proposal_id} reference={current} scope={scope} reload={() => void list.refetch()} />
+    </div>}
+    {receipts.map(item => item.message === messageKey &&
+      <p key={item.id} role="status" className="type-body">{item.text}</p>)}
+    {computer && <ComputerDecision key={computer} proposal={computer} conversation={scope.conversation} replyTurn={replyTurn} />}
+    {answers?.map(answer => pending(answer.code) &&
+      <AnswerCard key={answer.code} answer={answer} scope={scope} onResult={result(answer.code)} />)}
+    {settings && pending(settings) && <StartLimitDecision key={settings} proposal={settings} conversation={scope.conversation} onResult={result(settings)} />}
+    {leave && pending(leave) && <LeaveDecision key={leave} proposal={leave} conversation={scope.conversation} onResult={result(leave)} />}
+    {cma && pending(cma) && <CmaDecision key={cma} id={cma} conversation={scope.conversation} onResult={result(cma)} />}
+    {sharing && pending(sharing.id) && <SharingDraft key={sharing.id} draft={sharing} scope={scope} onResult={result(sharing.id)} />}
+  </>;
 }
 
-function Current({ reference, scope, reload }: { reference: Reference; scope: Scope; reload: () => void }) {
+function Current({ reference, scope, reload, full }: { reference: Reference; scope: Scope; reload: () => void; full?: boolean }) {
   const [version, view] = useState<number>();
   const query = useProposal(scope, reference, version);
   const expires = Date.parse(query.data?.expires_at ?? reference.expires_at);
@@ -78,6 +88,26 @@ function Current({ reference, scope, reload }: { reference: Reference; scope: Sc
     {version && <Button variant="quiet" onClick={() => view(undefined)}>{t("Latest draft")}</Button>}
   </>;
   if (reloading || !query.data) return <p role="status" className="type-secondary">{t("Loading proposal…")}</p>;
+  const card = query.data;
+  if (!full && !version && card.status === "approved" && card.progress?.status === "complete") {
+    const workspace = card.progress.workspace_id;
+    return <article aria-label={t("Workspace proposal")} className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-2xl border border-line bg-box px-4 py-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        <CheckCircle2 aria-hidden className="size-4 shrink-0 text-done" />
+        <bdi className="type-body-strong">{card.plan.name}</bdi>
+        <span role="status" className="type-secondary text-muted-foreground">{t("Workspace created")}</span>
+      </div>
+      {workspace && <a className="type-action-link text-violet-deep" href={"/assistant/workspaces?workspace=" + workspace + "&map=team"}>{t("Open workspace")}</a>}
+      <ComputerLinks card={card} scope={scope} compact />
+      <Dialog>
+        <DialogTrigger asChild><Button variant="text">{t("View setup")}<ChevronRight /></Button></DialogTrigger>
+        <DialogContent aria-describedby={undefined} className="md:max-w-3xl [overflow-wrap:anywhere]">
+          <DialogTitle className="pr-8">{t("Workspace proposal")}</DialogTitle>
+          <Current full reference={reference} scope={scope} reload={reload} />
+        </DialogContent>
+      </Dialog>
+    </article>;
+  }
   return <Card key={query.data.version + query.data.status} card={query.data} scope={scope} view={view} refresh={refresh} />;
 }
 

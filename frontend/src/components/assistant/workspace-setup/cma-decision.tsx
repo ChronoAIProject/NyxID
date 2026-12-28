@@ -24,13 +24,22 @@ const preview = z.object({
   review: z.string().length(64), button: z.boolean(), can_confirm: z.boolean(),
 });
 
+function outcome(data: z.infer<typeof result>) {
+  return data.share?.state === "cancelled" ? t("Not linked")
+    : data.grant?.state === "ended" && data.grant.end?.phase === "stopping" ? t("Being stopped")
+    : data.grant?.state === "ended" && data.grant.end?.phase === "done" ? ending(data) ?? t("Stopped taking work")
+    : knownLink(data) && data.grant?.state === "active" ? t("Permission ends {{date}}.", { date: when(data.grant.expires_at) })
+    : t("Unavailable");
+}
+
 type Props = {
+  onResult?: (text: string) => void;
   id: string; conversation?: string; deny?: () => Promise<unknown>; disabled?: boolean;
 };
 
 // This view is mounted only in the owner's authenticated UI. Neither the
 // chat tool nor a continuation can resolve or submit this live review.
-export function CmaDecision({ id, conversation, deny, disabled }: Props) {
+export function CmaDecision({ id, conversation, deny, disabled, onResult }: Props) {
   const owner = useAuthStore(state => state.user?.id);
   const revision = getAssistantIdentityRevision();
   const client = useQueryClient();
@@ -57,6 +66,7 @@ export function CmaDecision({ id, conversation, deny, disabled }: Props) {
     mutationFn: async (digest: string) => result.parse(await assistantJson(path, {
       method: "POST", body: { review: digest }, authorityGuard, reportErrors: false,
     })),
+    onSuccess: data => onResult?.(outcome(data)),
     onSettled: async () => {
       if (owner && deny && review.data) {
         await client.invalidateQueries({ queryKey: nyxBotQueryKeys.history(owner, review.data.conversation) });
@@ -72,11 +82,7 @@ export function CmaDecision({ id, conversation, deny, disabled }: Props) {
   }}>{t("Deny")}</Button>;
   if (submit.isError) return <p role="alert" className="type-body">{feedback(submit.error)}</p>;
   if (submit.isSuccess) return <p role="status" className="type-body">
-    {submit.data.share?.state === "cancelled" ? t("Not linked")
-      : submit.data.grant?.state === "ended" && submit.data.grant.end?.phase === "stopping" ? t("Being stopped")
-      : submit.data.grant?.state === "ended" && submit.data.grant.end?.phase === "done" ? ending(submit.data) ?? t("Stopped taking work")
-      : knownLink(submit.data) && submit.data.grant?.state === "active" ? t("Permission ends {{date}}.", { date: when(submit.data.grant.expires_at) })
-      : t("Unavailable")}
+    {outcome(submit.data)}
   </p>;
   if (review.isError || failed) return <div role="alert" className="space-y-2 type-body">
     <p>{feedback(review.error)}</p>{declineButton}

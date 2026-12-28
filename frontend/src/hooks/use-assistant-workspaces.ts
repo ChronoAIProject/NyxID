@@ -227,9 +227,10 @@ function requestIdentity(action: Action) {
 
 type LeaveReview = { workspace: string; organization: boolean };
 
-export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance }: {
+export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed }: {
   leave?: LeaveReview;
   onGuidance?: (row: WorkspaceMessage) => void;
+  onConfirmed?: (value: string | undefined) => void;
 } = {}) {
   const client = useQueryClient();
   const withKey = useWorkspaceKey();
@@ -293,7 +294,8 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
       return action.kind === "create" ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
     }, action.kind === "create" ? createDigest(board, action) : undefined),
-    onSuccess: (_, action) => {
+    onSuccess: (value, action) => {
+      onConfirmed?.(value);
       if (action.kind === "link_agent_key" || action.kind === "remove_agent_key") {
         return client.invalidateQueries({ queryKey: [...accountKey(board), board.workspace, "agent_keys"] });
       }

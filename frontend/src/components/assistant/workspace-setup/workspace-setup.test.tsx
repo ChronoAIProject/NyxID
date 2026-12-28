@@ -795,3 +795,69 @@ it("links an expired answer draft back to its question without offering to send 
   expect(screen.queryByRole("button", { name: "Send this answer" })).toBeNull();
   expect(writes).toHaveLength(0);
 });
+
+it("keeps completed setup details open across a live refresh and returns keyboard focus", async () => {
+  current.status = "approved";
+  current.progress = { status: "complete", workspace_id: "wsp_00000000000000000000000000", start_goal: false,
+    steps: [{ kind: "workspace", index: null, status: "done" }] };
+  const actor = mount();
+  const toggle = await screen.findByRole("button", { name: "View setup" });
+  expect(screen.getByText("Studio")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Open workspace" })).toHaveAttribute("href", "/assistant/workspaces?workspace=wsp_00000000000000000000000000&map=team");
+  expect(screen.queryByText("Launch")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Connect your computer/ })).toBeNull();
+  toggle.focus();
+  await actor.keyboard("{Enter}");
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  const dialog = await screen.findByRole("dialog", { name: "Workspace proposal" });
+  expect(within(dialog).getByText("Launch")).toBeVisible();
+  await act(async () => { await client.invalidateQueries(); });
+  expect(dialog).toBeVisible();
+  await actor.keyboard("{Escape}");
+  await waitFor(() => expect(toggle).toHaveFocus());
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await act(async () => { await client.invalidateQueries(); });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(writes).toEqual([]);
+});
+
+it("keeps the confirmed result when the list retires the button during submission, until a new message", async () => {
+  current.status = "approved";
+  current.progress = { status: "complete", workspace_id: "wsp_00000000000000000000000000", start_goal: true, steps: [] };
+  const original = globalThis.__nyxidAssistantHttpMock!;
+  let pending = true;
+  let resolve!: (response: Response) => void;
+  const submitted = new Promise<Response>(done => { resolve = done; });
+  globalThis.__nyxidAssistantHttpMock = request => {
+    if (request.init.method === "POST") {
+      pending = false;
+      return submitted;
+    }
+    if (request.endpoint.startsWith(base + "?")) return Response.json({ proposals: [current], settings_button: pending ? "settings-" + id : undefined });
+    if (request.endpoint.includes("view=start_limit")) return Response.json({
+      workspace: current.progress?.workspace_id, name: "Studio", conversation, button: true, previous: 30, starts: 50, seconds: 86400,
+    });
+    return original(request);
+  };
+  const page = (messageKey: string) => <QueryClientProvider client={client}>
+    <WorkspaceProposals owner={owner} conversation={conversation} revision={getAssistantIdentityRevision()} messageKey={messageKey} />
+  </QueryClientProvider>;
+  const actor = userEvent.setup();
+  const { rerender } = render(page("first"));
+  const details = await screen.findByRole("button", { name: "View setup" });
+  const change = await screen.findByRole("button", { name: "Change start limit" });
+  expect(details.compareDocumentPosition(change) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await actor.click(change);
+  await waitFor(() => expect(pending).toBe(false));
+  await act(async () => { await client.invalidateQueries(); });
+  await waitFor(() => expect(change).not.toBeInTheDocument());
+  expect(screen.queryByText("Start limit changed.")).toBeNull();
+  resolve(Response.json({ ok: true }));
+  const receipt = await screen.findByText("Start limit changed.");
+  expect(details.compareDocumentPosition(receipt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await act(async () => { await client.invalidateQueries(); });
+  expect(receipt).toBeVisible();
+  rerender(page("next"));
+  expect(screen.queryByText("Start limit changed.")).toBeNull();
+  expect(details).toBeVisible();
+});

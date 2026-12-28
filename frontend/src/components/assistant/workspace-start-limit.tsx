@@ -14,15 +14,15 @@ const preview = z.object({
   workspace: workspaceId, name: z.string(), conversation: z.string(), button: z.boolean(),
   previous: z.number().int().nonnegative(), starts: z.number().int().positive(), seconds: z.number().int().positive(),
 });
-type Props = { proposal: string; conversation?: string; disabled?: boolean; deny?: () => Promise<unknown> };
+type Props = { onResult?: (text: string) => void; proposal: string; conversation?: string; disabled?: boolean; deny?: () => Promise<unknown> };
 
-function Review({ session, proposal, conversation, deny, disabled }: Props & { session: Session }) {
+function Review({ session, proposal, conversation, deny, disabled, onResult }: Props & { session: Session }) {
   const { t } = useCardTranslation();
   const client = useQueryClient();
   const [declining, decline] = useState(false);
   const [failed, fail] = useState(false);
   const query = useWorkspaceRead({ ...session, view: "start_limit", filters: { proposal } }, preview, { staleTime: Infinity });
-  const submit = useWorkspaceChange(session);
+  const submit = useWorkspaceChange(session, { onConfirmed: () => onResult?.(t("Start limit changed.")) });
   const busy = useContext(DecisionCardInteractionBlocked) || disabled || declining || submit.isPending || query.isFetching;
   const row = query.data;
   if (submit.isSuccess) return <p role="status">{t("Start limit changed.")}</p>;

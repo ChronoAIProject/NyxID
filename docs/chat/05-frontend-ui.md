@@ -1004,6 +1004,14 @@ Only an unbound draft offers a destination picker. The owner reviews the
 same sharing dialog as the board and explicitly saves it. Chat text cannot open
 this dialog or change sharing by itself.
 
+In chat, only an approved proposal with complete setup folds into a summary
+with its name, **Workspace created**, **Open workspace** and any applicable
+computer settings. **View setup** opens the full card in a dialog. Keep its
+open or closed state through live refreshes of the same proposal. Leave
+unfinished setups fully visible. Put the workspace actions after the proposal,
+nearest the message field. Keep each confirmed result in the conversation
+until the next message, even if a refresh has removed its button.
+
 A disconnected personal agent shows the owner the reason on its workspace
 board. **Reconnect** opens the existing settings for that agent and workspace
 if the owner can publish again. For an organization specialist this action

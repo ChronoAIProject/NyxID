@@ -415,6 +415,7 @@
   "Verify MFA setup": "驗證 MFA 設定",
   "Verify my chat account": "驗證我的聊天帳號",
   "View draft {{version}}": "檢視草稿 {{version}}",
+  "View setup": "檢視設定",
   "Waiting because the agent has reached its owner’s start limit.": "正在等待。代理程式擁有者已達到工作啟動次數上限。",
   "Waiting because the agent is busy with other work.": "正在等待。代理程式正在忙其他工作。",
   "Waiting because the organization’s wallet is suspended.": "組織的錢包已暫停使用，正在等候恢復。",
