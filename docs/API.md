@@ -104,7 +104,7 @@ For existing read-only agent discovery, use `GET /api/v1/channel-relay/conversat
 
 ## Creation retries
 
-For these four POST operations a caller can supply one `Idempotency-Key`
+For these POST operations a caller can supply one `Idempotency-Key`
 header. Use a fresh random UUID for each intended creation. The header accepts
 1–128 visible ASCII characters without spaces. Multiple values or an invalid
 value return HTTP 400. A request without this header follows the original
@@ -116,6 +116,11 @@ creation path. Configured private API origins can send the header from a page.
 | `/keys` | User service | None |
 | `/triggers` | Trigger | Ingress or delivery signing secret, when issued |
 | `/nodes/register-token` | Registration token | Raw token |
+| `/assistant/nyxagent/agents` | Specialist in the personal or organization account | None |
+
+Specialist creation returns 201 on success. A completed retry identifies the
+same specialist with 409 `idempotency_completed` and its NyxID agent ID.
+Organization Admins and Members keep their existing creation rights.
 
 Keep the same operation, authenticated actor, calling app or Agent Key,
 effective owner, key and request for retries. A change of caller or owner

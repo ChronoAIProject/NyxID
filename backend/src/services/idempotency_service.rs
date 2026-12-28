@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use uuid::Uuid;
 
+pub(crate) const SPECIALIST: &str = "assistant/nyxagent/agents";
+
 pub(crate) const WINDOW_SECONDS: i64 = 24 * 60 * 60;
 
 pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
@@ -111,12 +113,24 @@ pub(crate) async fn begin(
     };
     // All contenders write the same erasure fence before reading the receipt.
     // The unique scope index additionally protects against concurrent inserts.
-    transaction_service::run_db_only(&db, &(db.clone(), row), |session, (db, row)| {
+    let specialist = operation == SPECIALIST;
+    transaction_service::run_db_only(&db, &(db.clone(), row), move |session, (db, row)| {
         Box::pin(async move {
             erasure_admission::fence_in_session(db, &row.actor_user_id, session).await?;
             if row.user_id != row.actor_user_id {
                 erasure_admission::fence_in_session(db, &row.user_id, session).await?;
-                if !org_membership_authority::fence_owner_write_in_session(
+                if specialist {
+                    // Specialist creation is also available to active Members.
+                    use super::org_agent_service::{MemberFence, eligible_membership};
+                    eligible_membership(
+                        db,
+                        session,
+                        &row.actor_user_id,
+                        &row.user_id,
+                        MemberFence::MemberAndOrg,
+                    )
+                    .await?;
+                } else if !org_membership_authority::fence_owner_write_in_session(
                     db,
                     session,
                     &row.actor_user_id,

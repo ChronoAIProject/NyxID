@@ -341,3 +341,77 @@ async fn lost_completion_stays_closed_across_callers_and_replica_handles() {
     assert_eq!(f.count(RECEIPTS).await, 3);
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn specialist_retry_identifies_one_agent_and_refuses_changed_inputs() {
+    let f = Fixture::new().await;
+    let db = &f.state.db;
+    crate::services::assistant_nyxagent::ensure_indexes(db)
+        .await
+        .unwrap();
+    let path = "/api/v1/assistant/nyxagent/agents";
+    let key = ["specialist-request"];
+    let body = json!({"name":"editor","description":"Review drafts"});
+    let (status, first) = f.post(path, &key, &body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = first["id"].as_str().unwrap();
+    let mut retry = body.clone();
+    retry["services"] = json!([]);
+    let (status, replay) = f.post(path, &key, &retry).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    completed(&replay, id, false);
+    retry["name"] = json!("author");
+    let (status, mismatch) = f.post(path, &key, &retry).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(mismatch["details"]["reason"], "idempotency_mismatch");
+    assert_eq!(f.count(RECEIPTS).await, 1);
+    assert_eq!(f.post(path, &[], &retry).await.0, StatusCode::CREATED);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn specialist_receipts_keep_member_creation_and_check_live_authority() {
+    let f = Fixture::new().await;
+    let db = &f.state.db;
+    crate::services::assistant_nyxagent::ensure_indexes(db)
+        .await
+        .unwrap();
+    use crate::services::{feature_flag_service as flags, security_readiness_service};
+    let ready = security_readiness_service::controlled_ready_test_replica(db).await;
+    flags::set_platform_override(
+        db,
+        "assistant:org-agents",
+        &flags::FlagTarget::Global,
+        true,
+        &f.actor,
+    )
+    .await
+    .unwrap();
+    let org = Uuid::new_v4().to_string();
+    db.collection::<User>(USERS)
+        .insert_one(test_user(&org, UserType::Org))
+        .await
+        .unwrap();
+    let members = db.collection::<crate::models::org_membership::OrgMembership>(MEMBERS);
+    let membership = test_membership(&org, &f.actor, OrgRole::Member, None);
+    members.insert_one(&membership).await.unwrap();
+    let path = "/api/v1/assistant/nyxagent/agents";
+    let key = ["org-specialist"];
+    let body = json!({"org":org,"name":"editor","description":"Review drafts"});
+    let (status, first) = f.post(path, &key, &body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = first["id"].as_str().unwrap();
+    completed(&f.post(path, &key, &body).await.1, id, false);
+    members
+        .delete_one(doc! {"_id":&membership.id})
+        .await
+        .unwrap();
+    let (status, rejected) = f.post(path, &key, &body).await;
+    assert!(matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+    ));
+    assert!(!rejected.to_string().contains(id));
+    ready.abort();
+    db.drop().await.unwrap();
+}
