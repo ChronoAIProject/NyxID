@@ -2,6 +2,8 @@ import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
 import { startsRange, useStartsMaximum } from "@/hooks/use-workspace-starts";
 import { WorkspaceCosts } from "@/components/assistant/workspace-costs";
+import { useOpenWorkspaceChat } from "@/components/assistant/workspace-chat-context";
+import { WorkspaceAgentChat, WorkspaceChatDirectory, WorkspaceChats } from "@/components/assistant/workspace-chat";
 import { CopyWork, WorkspaceLifecycle } from "@/components/assistant/workspace-action";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
@@ -215,15 +217,15 @@ export function WorkspacesPage() {
     if (!workspace || item || !/^recurring-[a-f0-9-]{36}$/.test(recurring)) {
       return <p role="alert">{translateUi("This workspace or work item could not be found.")}</p>;
     }
-    return <RecurringReview key={JSON.stringify([session, workspace, recurring])}
+    return <WorkspaceChats><RecurringReview key={JSON.stringify([session, workspace, recurring])}
       board={{ ...session, workspace }} proposal={recurring}>
       <Workspace board={{ ...session, workspace }} recurring />
-    </RecurringReview>;
+    </RecurringReview></WorkspaceChats>;
   }
-  return <div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
+  return <WorkspaceChats><div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
     {setup && <PendingSetups key={JSON.stringify([user,session.revision,workspace])} owner={user} revision={session.revision} workspace={workspace} />}
     {workspace ? <Workspace key={JSON.stringify([user,session.revision,workspace])} board={{ ...session, workspace }} item={item} /> : <Directory key={JSON.stringify(session)} session={session} />}
-  </div>;
+  </div></WorkspaceChats>;
 }
 
 function useReturnLink(user: string | undefined, revision: number, client_id?: string, return_to?: string) {
@@ -316,16 +318,16 @@ function ShareWorkspace({ board, local, returnLink }: { board: Board; local: boo
 }
 
 function Directory({ session }: { session: Session }) {
-  const navigate = useNavigate();
+  const openChat = useOpenWorkspaceChat();
   const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
-  const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
-  function startSetup() {
+  const engine = !!openChat;
+  function startSetup(button: HTMLElement) {
     if (useAuthStore.getState().user?.id !== session.user || getAssistantIdentityRevision() !== session.revision) return;
     const drafts = useAssistantDraftStore.getState();
     if (drafts.ownerUserId !== session.user || !drafts.getDraft(workspaceDraftKey)) {
       drafts.saveDraft(session.user, workspaceDraftKey, translateUi("Help me set up a workspace. Ask me what I want to achieve, then suggest a team and a plan for me to review."));
     }
-    void navigate({ to: "/assistant", search: { draft: true, from: "workspaces" } });
+    openChat?.("setup", button);
   }
   const places = useWorkspaceRead({ ...session, view: "mine" }, schema.directory);
   const first = places.isSuccess && !places.data.partial && !places.data.workspaces.length;
@@ -353,7 +355,8 @@ function Directory({ session }: { session: Session }) {
       <h2 className="type-section-heading">{translateUi("No workspaces yet")}</h2>
       <p className="mx-auto mt-2 max-w-md type-body text-text-secondary">{translateUi("In a workspace, your agents work together on goals and you can see who does what.")}</p>
       <div className="mt-5 flex flex-wrap justify-center gap-2">
-        {setup && engine && <Button variant="primary" onClick={startSetup}><Bot />{translateUi("Set up with NyxBot")}</Button>}
+        {setup && engine && <Button variant="primary" data-workspace-chat="setup" aria-haspopup="dialog"
+          onClick={event => startSetup(event.currentTarget)}><Bot />{translateUi("Set up with NyxBot")}</Button>}
         <WorkspaceForm session={session} organizations={places.data.can_create_for} first={setup && engine} />
       </div>
       {setup && engine && <p className={`mx-auto mt-3 max-w-sm ${secondary}`}>{translateUi("You can edit the first message in a private chat. Chatting with NyxBot may use credits.")}</p>}
@@ -474,6 +477,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     {identity.isError && <Feedback query={identity} />}
     {participant && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
       opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
+    <WorkspaceChatDirectory board={board}>
     {item ? <Detail key={item} board={board} id={item} picker={picker} writable={writable} /> : <>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0"><div className={secondary}>{(activity && organization) || ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
@@ -552,7 +556,10 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
             const coordinates = workspace.coordinator === a.id;
             return <div key={a.id} className={row}>
               <Bot className="size-4 shrink-0 text-text-tertiary" />
-              <div className="min-w-0"><p className="type-secondary-emphasis">{a.name}</p>
+              <div className="min-w-0"><div className="flex flex-wrap items-center gap-x-1">
+                <p className="type-secondary-emphasis">{a.name}</p>
+                <WorkspaceAgentChat id={a.id} name={a.name} />
+              </div>
                 {labels.lines.has(a.id) && <p className={secondary}><bdi>{labels.lines.get(a.id)}</bdi></p>}
                 <AgentSwitch problem={problem} board={board} agent={a} member={picker.member} writable={writable} admin={manage}
                   payingOwner={owner.type === "person" && owner.id === board.user} />
@@ -574,6 +581,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
         </aside>
       </div>}
     </>}
+    </WorkspaceChatDirectory>
   </>;
 }
 
@@ -785,9 +793,12 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const open = !finished.includes(item.status);
   const round = current?.body.round ?? (open && item.waiting_for?.type !== "decision" && item.revisions_requested != null
     ? item.revisions_requested + 1 : last?.body.round);
+  const shownWorker = item.service_wait ? { type: "agent" as const, id: item.service_wait.agent } : item.assignee;
   return <>
     <header>
-      <p className={secondary}>{item.key} · {label(item.local_working ? "working" : item.status)} · {who(item.service_wait ? { type: "agent", id: item.service_wait.agent } : item.assignee)}</p>
+      <p className={secondary}>{item.key} · {label(item.local_working ? "working" : item.status)} · {who(shownWorker)}{" "}
+        {shownWorker?.type === "agent" && <WorkspaceAgentChat id={shownWorker.id} name={who(shownWorker)} />}
+      </p>
       {item.assignee?.type === "department" && <DirectoryStatus query={picker.departments} kind="departments" />}
       <h1 className={`mt-1 ${heading}`}>{item.title}</h1>
       <Link className="mt-2 inline-flex items-center gap-1.5 type-action-link text-primary-text"
@@ -807,7 +818,9 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         round && translateUi("Round {{number}}", { number: round }),
         last?.answer?.verdict && translateUi("Last review (round {{number}}): {{verdict}}",
           { number: last.body.round, verdict: label(last.answer.verdict) }),
-      ].filter(Boolean).join(" · ")}</p>}
+      ].filter(Boolean).join(" · ")}{" "}
+        {reviewer?.type === "agent" && <WorkspaceAgentChat id={reviewer.id} name={who(reviewer)} />}
+      </p>}
       {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
       <ServiceWait job={item.service_wait} />
       <Capacity wait={item.local_wait} />
@@ -882,7 +895,11 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked }: 
   const previous = q.state === "canceled" && q.to.type === "agent" ? q.to : q.escalated_from;
   const options = q.body.options?.filter((v): v is Decision => !(unknownReview && v === "accept") && ["accept","cancel","continue","reassign"].includes(v));
   return <article className="space-y-2 rounded-lg border border-hairline p-4">
-    <p className={secondary}>{who(q.from)} → {who(q.to)} · {label(q.state)}
+    <p className={secondary}>{who(q.from)}{" "}
+      {q.from.type === "agent" && <WorkspaceAgentChat id={q.from.id} name={who(q.from)} />}
+      {" → "}{who(q.to)}{" "}
+      {q.to.type === "agent" && <WorkspaceAgentChat id={q.to.id} name={who(q.to)} />}
+      {" · "}{label(q.state)}
       {q.body.kind === "review" && q.body.round && <> · {translateUi("Round {{number}}", { number: q.body.round })}</>}</p>
     <Capacity wait={q.local_wait} />
     {reason && <p className="type-secondary-emphasis">{[

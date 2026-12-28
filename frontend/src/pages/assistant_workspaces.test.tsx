@@ -1135,7 +1135,7 @@ it("opens a separate editable NyxBot draft without sending or losing either draf
   await user.click(await screen.findByRole("button", { name: "Set up with NyxBot" }));
   expect(screen.getByText(/you can see who does what/)).toBeVisible();
   expect(screen.getByText(/Chatting with NyxBot may use credits/)).toBeVisible();
-  expect(navigate).toHaveBeenCalledWith({ to: "/assistant", search: { draft: true, from: "workspaces" } });
+  expectPanel("setup");
   expect(drafts.getDraft(workspaceDraftKey)).toContain("Help me set up");
   expect(drafts.getDraft("screen:nyxagent:assistant")).toBe("Unrelated draft");
   drafts.saveDraft("first", workspaceDraftKey, "My edited goal");
@@ -3033,7 +3033,8 @@ it("shows only agents below the coordinator and opens owned chats and work from 
   expect(screen.getAllByText("Also in Design")).toHaveLength(2);
   expect(screen.getByText("Review requested")).toBeVisible();
   expect(screen.getByText("Chat unavailable here").closest("a")).toBeNull();
-  expect(screen.getByText("Atlas").closest("article")?.querySelector("a")).toHaveAttribute("href", "/assistant?agent=chief");
+  await userEvent.click(screen.getByRole("button", { name: "Chat with Atlas" }));
+  expectPanel("agent:chief");
   expect(screen.getByText(mapAgent.name).closest("a")?.search).toContain("item=" + item);
   expect(screen.getByText(entry.title).closest("a")?.search).toContain("map=work");
   await userEvent.click(screen.getByRole("button", { name: /Design/ }));
@@ -3045,6 +3046,29 @@ it("shows only agents below the coordinator and opens owned chats and work from 
   expect(seen.some(u => /view=(work_tree|departments|runs)/.test(u))).toBe(false);
   expect(seen.filter(u => u.includes("view=agents"))).toHaveLength(1);
   expect(actions).toEqual([]);
+});
+
+function expectPanel(chat: string) {
+  const navigation = navigate.mock.calls.at(-1)?.[0];
+  expect(navigation).toMatchObject({ to: "/assistant/workspaces", resetScroll: false, replace: false });
+  expect(navigation.search(location)).toEqual({ ...location, chat });
+}
+
+it("opens only the signed-in person's mapped chats from Agents and Departments", async () => {
+  login("first", true, true);
+  departments = [department];
+  mapResponses(view => view === "team" ? mapTeam : undefined);
+  show();
+  await userEvent.click(await screen.findByText(department.name));
+  const buttons = await screen.findAllByRole("button", { name: /^Chat with Editor/ });
+  expect(buttons).toHaveLength(2);
+  for (const button of buttons) {
+    await userEvent.click(button);
+    expectPanel("agent:local");
+  }
+  expect(screen.queryByRole("button", { name: /^Chat with Pixel/ })).toBeNull();
+  expect(seen.filter(url => url.includes("view=team"))).toHaveLength(1);
+  expect(seen.every(url => url.startsWith("/assistant/nyxagent/workspaces"))).toBe(true);
 });
 
 it("labels both NyxBots on the team map using their current owners", async () => {
@@ -3134,6 +3158,43 @@ it.each([0, 2])("shows the newest 20 questions and counts extras with %i already
   expect(await screen.findByText(/2 more questions/)).toBeVisible();
   expect(screen.getByText(/Waiting for Pixel/)).toBeVisible();
   expect(screen.queryByText(/Waiting for you/)).toBeNull();
+});
+
+it("opens the mapped worker on Work without losing the selected goal or tree", async () => {
+  login("first", true, true);
+  location.map = "work";
+  location.item = item;
+  location.tree = true;
+  mapResponses(view => view === "work_tree" ? {
+    as_of: position, partial: false, left_out: 0, root_id: item, agents: [mapAgent], outside: [],
+    items: [{ ...entry, assignee: editor, asks: [], handoffs: 0 }],
+  } : undefined);
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: /^Chat with Writer/ }));
+  expectPanel("agent:local");
+  expect(seen.some(url => url.includes("view=team"))).toBe(false);
+});
+
+it("keeps the question and item selected when chatting with the assignee or the asker", async () => {
+  login("first", true, true);
+  location.item = item;
+  location.ask = "ask_00000000000000000000000000";
+  mapResponses(view => {
+    if (view === "team") return mapTeam;
+    if (view === "item") return { ...entry, assignee: editor, reviewer: lead };
+    if (view === "questions") return { items: [{
+      id: location.ask, state: "open", from: editor, to: lead, body: { kind: "question", text: "Ready?" },
+    }] };
+  });
+  show();
+  const chats = await screen.findAllByRole("button", { name: /^Chat with Editor/ });
+  expect(chats).toHaveLength(2);
+  for (const button of chats) {
+    await userEvent.click(button);
+    expectPanel("agent:local");
+  }
+  expect(screen.queryByRole("button", { name: /^Chat with Pixel/ })).toBeNull();
+  expect(actions).toEqual([]);
 });
 
 it("shows the goal from a child, hidden outside blockers, named waits and historical people without graph actions", async () => {
@@ -3464,11 +3525,18 @@ it("paginates cost groups independently and shows only verified agent chats", as
     return Response.json({ items: [{ ...(next ? pixel : agent), spend_micros: "37", runs: "1", runs_of_unknown_cost: "0" }],
       counted_since: "2020-01-01T00:00:00Z", next_cursor: next ? null : "a+b" });
   });
-  expect(await screen.findByRole("link", { name: "Chat with Editor" })).toHaveAttribute("href", "/assistant?agent=local");
+  const events = await screen.findByRole("region", { name: "Events" });
+  const costs = screen.getByRole("region", { name: "Costs" });
+  for (const area of [events, costs]) {
+    const button = await within(area).findByRole("button", { name: /^Chat with Editor/ });
+    await u.click(button);
+    expectPanel("agent:local");
+  }
+  expect(calls("team")).toHaveLength(1);
   expect(screen.getByText("You")).toBeVisible();
   await u.click(screen.getByRole("button", { name: "Load more · Agents" }));
   await waitFor(() => expect(screen.getAllByText("0.000037 credits")).toHaveLength(2));
-  expect(screen.queryByRole("link", { name: "Chat with Pixel" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Chat with Pixel/ })).toBeNull();
   expect(calls("usage")).toHaveLength(5);
   expect(calls("usage").at(-1)!.get("cursor")).toBe("a+b");
 });

@@ -7,7 +7,7 @@ import { conversationDisplayTitle } from "@/lib/assistant/channel-thread-present
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { NyxAgentRequestLinks } from "./nyxagent-request-links";
-import { CmaSessionIndicator } from "./cma-session-card";
+import { CmaSessionIndicator, CmaSessionObserver } from "./cma-session-card";
 import { useConnectionDown } from "@/hooks/use-connection-down";
 import { SharedConsentDecision } from "./shared-consent-decision";
 import { DecisionStack } from "./decision-stack";
@@ -379,10 +379,30 @@ export function NyxAgentAssistantChatPage() {
   if (!search.draft && search.c && orgGuestConversationId.test(search.c)) {
     return <OrgGuestConversationPage key={search.c} id={search.c} />;
   }
-  return <NyxAgentThreadPage />;
+  return <NyxAgentThread search={search} />;
 }
 
-function NyxAgentThreadPage() {
+// Workspaces already owns the shell, sidebar and document title. Use the
+// narrow chat layout for the same session cards inside its panel.
+function ThreadFrame({ embedded, ...props }: React.ComponentProps<typeof AssistantShell> & { embedded: boolean }) {
+  if (!embedded) return <AssistantShell {...props} />;
+  return (
+    <CmaSessionObserver operations={props.cmaOperations} conversationId={props.cmaConversationId}>
+      {cards => <div className="flex h-full min-h-0 flex-col">
+        {cards && <div className="mx-3 my-3 max-h-[40%] shrink-0 overflow-y-auto">{cards}</div>}
+        <div className="min-h-0 flex-1">{props.children}</div>
+      </div>}
+    </CmaSessionObserver>
+  );
+}
+
+type ThreadPanel = {
+  selectThread: (id: string) => void;
+  close: () => void;
+  flushDraft: React.RefObject<(() => void) | null>;
+};
+
+export function NyxAgentThread({ search, panel }: { search: AssistantSearch; panel?: ThreadPanel }) {
   const { i18n } = useUiTranslation();
   const voiceFlagEnabled = useFeature("assistant:voice");
   const nyxBotSettings = useNyxBotSettings();
@@ -461,9 +481,7 @@ function NyxAgentThreadPage() {
       );
   }, [user?.id, voiceView?.active]);
   const navigate = useNavigate();
-  const search = useRouterState({
-    select: (state) => parseAssistantSearch(state.location.search as Record<string, unknown>),
-  });
+  const selectThread = panel?.selectThread;
   const selectedId = search.draft ? undefined : search.c;
   const errorScope = `${user?.id}:${selectedId ?? `draft:${search.agent ?? "nyxbot"}`}`;
   const setupIdentityRevision = getAssistantIdentityRevision();
@@ -473,9 +491,10 @@ function NyxAgentThreadPage() {
   const home = !search.c && !search.draft && !search.agent;
   // Router state is global: while the sidebar navigates to another page this
   // component is still mounted and sees that page's (thread-less) URL.
-  const onChatRoute = useRouterState({
+  const onChatPage = useRouterState({
     select: (state) => state.location.pathname.replace(/\/+$/, "") === "/assistant",
   });
+  const onChatRoute = onChatPage || !!panel;
   function requestConfirmationAgain(id: string, kind: string) {
     setRequestError(undefined);
     void chat.send(`Please request a new ${kind} for expired request ${id}. Recheck the current state and permissions first; do not reuse the expired confirmation.`).catch((error: unknown) => {
@@ -544,21 +563,26 @@ function NyxAgentThreadPage() {
   const adopt = useCallback((id: string) => {
     if (selection.current !== selectedId) return;
     if (pendingSend.current) pendingSend.current.scope = `${user?.id}:${id}`;
+    if (selectThread) return selectThread(id);
     void navigate({
       to: "/assistant",
       search: (previous) => ({ ...parseAccountPanelSearch(previous), c: id, ...(search.mock ? { mock: 1 as const } : {}) }),
       replace: true,
     });
-  }, [navigate, search.mock, selectedId, user?.id]);
+  }, [navigate, search.mock, selectedId, user?.id, selectThread]);
   const agents = useNyxBotAgents();
   const rosterActivityMood = useRosterActivity(agents.dataUpdatedAt);
-  const groups = useNyxBotGroups();
+  const groups = useNyxBotGroups(!panel);
   // The agent whose details sheet was opened from the thread.
   const [detailsAgentId, setDetailsAgentId] = useState<string>();
   const [creating, setCreating] = useState<"agent" | "group">();
   // The open thread's agent, else the agent in the URL, else NyxBot.
   const threadAgent = nyxAgentTransport.getConversation(selectedId)?.agent ?? undefined;
   const selectedAgent = selectedAgentOf(agents.data?.agents, threadAgent?.id, search.agent);
+  // Never fall back to NyxBot for an unknown or withdrawn workspace agent.
+  const unavailable = Boolean(panel && !selectedId && (!selectedAgent ||
+    (search.agent && selectedAgent.id !== search.agent) || selectedAgent.share_role ||
+    selectedAgent.owner_kind === "org" || (selectedAgent.owner_id && selectedAgent.owner_id !== user?.id)));
   const voiceEnabled = voiceFlagEnabled && !selectedAgent?.share_role;
   // Names the exact linked agent even when it is not in the list.
   const linkedDetails = Boolean(search.details || search.proposal);
@@ -584,7 +608,7 @@ function NyxAgentThreadPage() {
   const destroyed = Boolean(headerAgent?.destroyed || selectedAgent?.status === "destroyed");
   const deniedUse = selectedAgent?.can_use === false && !destroyed;
   const chat = useNyxAgentAssistantChat({
-    enabled: !deniedUse,
+    enabled: !deniedUse && !unavailable,
     selectedConversationId: selectedId,
     reviewCardId: search.card,
     runId: search.run,
@@ -592,10 +616,17 @@ function NyxAgentThreadPage() {
     threadsAgentId: selectedAgent?.id,
     draftAgent,
   });
-  const restricted = deniedUse || chat.historyDenied;
+  const restricted = deniedUse || chat.historyDenied || (unavailable && agents.isSuccess);
   const restrictedAgentId = deniedUse ? selectedAgent?.id : threadAgent?.id;
   useEffect(() => {
     if (!restricted || !selectedId || !restrictedAgentId) return;
+    if (selectThread) {
+      // Keep a revoked agent's explanation in place. A denied history must
+      // not redirect to the same latest thread in a loop.
+      if (deniedUse) selectThread(`agent:${restrictedAgentId}`);
+      nyxAgentTransport.forgetAgent(restrictedAgentId);
+      return;
+    }
     void navigate({
       to: "/assistant",
       search: (previous) => ({ ...parseAccountPanelSearch(previous), agent: restrictedAgentId, details: "overview" }),
@@ -603,7 +634,7 @@ function NyxAgentThreadPage() {
     }).then(() => {
       nyxAgentTransport.forgetAgent(restrictedAgentId);
     });
-  }, [restricted, restrictedAgentId, selectedId, navigate]);
+  }, [restricted, restrictedAgentId, selectedId, navigate, selectThread, deniedUse]);
   // Keep rejected retries with the other request failures above the chat.
   const retryFailedMessage = useCallback(async (messageId: string) => {
     if (!selectedId) throw new Error("Select the conversation to retry.");
@@ -649,6 +680,7 @@ function NyxAgentThreadPage() {
     ) {
       return;
     }
+    if (selectThread) return selectThread(latestThreadId);
     void navigate({
       to: "/assistant",
       search: (previous) => ({
@@ -667,6 +699,7 @@ function NyxAgentThreadPage() {
     chat.threadsLoaded,
     restricted,
     latestThreadId,
+    selectThread,
     linkedDetails,
     navigate,
     onChatRoute,
@@ -681,11 +714,12 @@ function NyxAgentThreadPage() {
   ]);
 
   const navigateTo = useCallback((next: Pick<AssistantSearch, "c" | "draft" | "agent" | "g" | "details">) => {
+    if (selectThread && next.c) return selectThread(next.c);
     void navigateWithBuildUpdate(() => navigate({
       to: "/assistant",
       search: { ...next, ...(search.mock ? { mock: 1 } : {}) },
     }));
-  }, [navigate, search.mock]);
+  }, [navigate, search.mock, selectThread]);
 
   /**
    * Open a thread. Without one, a specialist starts a new thread and NyxBot
@@ -786,7 +820,7 @@ function NyxAgentThreadPage() {
 
   // First-run intro and next steps. A step's prompt goes to NyxBot from its
   // home, so a step started elsewhere returns home first.
-  const onboarding = useAssistantOnboarding(onChatRoute && !search.mock);
+  const onboarding = useAssistantOnboarding(onChatPage && !search.mock);
   const hideSuggestions = useHideSuggestions();
   const showSuggestions = useShowSuggestions();
   const [introOpen, setIntroOpen] = useState(false);
@@ -886,7 +920,7 @@ function NyxAgentThreadPage() {
   const machineConversation = showHome || restricted ? "" : (chat.session.conversationId ?? "");
   const desktops = useConversationDesktops(machineConversation, chat.isStreaming);
   const desktop = useMediaQuery("(min-width: 768px)");
-  const wideScreen = useMediaQuery("(min-width: 1024px)");
+  const wideScreen = useMediaQuery("(min-width: 1024px)") && !panel;
   const machineHidden = useMachinePaneStore((state) => state.hidden.includes(machineConversation));
   const setMachineHidden = useMachinePaneStore((state) => state.setHidden);
   const machinePercent = useMachinePaneStore((state) => state.percent);
@@ -1063,8 +1097,8 @@ function NyxAgentThreadPage() {
         channelPlatform={conversation?.platform_thread?.platform ?? channelPlatform}
         sourceChannel={conversation?.channel}
         onOpenDetails={headerAgent ? () => setDetailsAgentId(headerAgent.id) : undefined}
-        title={desktop ? chat.session.title : undefined}
-        displayTitle={desktop ? displayTitle : undefined}
+        title={desktop || panel ? chat.session.title : undefined}
+        displayTitle={desktop || panel ? displayTitle : undefined}
         titleKey={selectedId}
         onRenameTitle={
           selectedId && !destroyed
@@ -1098,7 +1132,7 @@ function NyxAgentThreadPage() {
     ? headerAgent?.id : undefined;
   const credit = useCreditNotice(creditAgent, chat.conversation?.id, chat.conversation?.model, chat.isStreaming);
   if (restricted) return (
-    <AssistantShell title={agentName} sidebar={sidebar}>
+    <ThreadFrame embedded={!!panel} title={agentName} sidebar={sidebar}>
       <div className="space-y-3 p-4">
         <p role="status">{translateUi("Chat access is restricted.")}</p>
         {restrictedAgentId && <Button variant="outline" onClick={() => setDetailsAgentId(restrictedAgentId)}>{translateUi("Agent details")}</Button>}
@@ -1107,11 +1141,17 @@ function NyxAgentThreadPage() {
         tab={search.details} proposalId={search.proposal} connectionId={search.connection} machineId={search.machine}
         open={Boolean(openDetailsAgentId)} onOpenChange={(next) => {
           if (!next) { setDetailsAgentId(undefined); if (linkedDetails) navigateTo({ agent: restrictedAgentId }); }
-        }} onDeleted={() => navigateTo({})} />
-    </AssistantShell>
+        }} onDeleted={() => panel ? panel.close() : navigateTo({})} />
+    </ThreadFrame>
   );
+  // Wait for the same latest-thread lookup as the page before accepting a
+  // draft. Typing into a transient draft would lose the text on redirect.
+  if (panel && (unavailable || (search.agent && (!chat.threadsLoaded || latestThreadId)))) {
+    return <p className="p-4 type-body" role="status">{chat.error
+      ? translateErrorMessage(chat.error) : translateUi("Loading conversation...")}</p>;
+  }
   return (
-    <AssistantShell
+    <ThreadFrame embedded={!!panel}
       resizableContent
       aside={machineOpen && wideScreen ? (
         <MachinePane
@@ -1143,7 +1183,9 @@ function NyxAgentThreadPage() {
           if (!target) throw new Error(translateUi("NyxBot is unavailable. Refresh your chats and try again."));
           await startNyxBotHandoff(handoff, source, (id) => {
             onAdopt(id);
-            if (selection.current === source) void navigate({
+            if (selection.current !== source) return;
+            if (selectThread) return selectThread(id);
+            void navigate({
               to: "/assistant",
               search: { c: id, ...(search.mock ? { mock: 1 as const } : {}) },
             });
@@ -1185,6 +1227,7 @@ function NyxAgentThreadPage() {
           }}
           onDeleted={() => {
             setDetailsAgentId(undefined);
+            if (panel) return panel.close();
             navigateTo({});
           }}
         />
@@ -1481,6 +1524,7 @@ function NyxAgentThreadPage() {
             voiceActive={voiceMounted && currentVoice?.active}
             voiceActivity={voiceMounted ? currentVoice?.activity : undefined}
             key={`${user?.id}:${selectedId ?? headerAgent?.id ?? "draft"}`}
+            flushDraftRef={panel?.flushDraft}
             onVoice={voiceEnabled && !destroyed && !channelPlatform ? startVoice : undefined}
             scope={composerScope}
             active={chat.isStreaming}
@@ -1509,6 +1553,6 @@ function NyxAgentThreadPage() {
       </NyxBotHandoffContext>
       </CreditContext>
       </ReviewCardNavigation>
-    </AssistantShell>
+    </ThreadFrame>
   );
 }

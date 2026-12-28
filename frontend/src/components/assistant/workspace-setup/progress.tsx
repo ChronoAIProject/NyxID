@@ -8,6 +8,8 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Proposal, Reference } from "@/schemas/workspace-setup";
 import { usePendingSetups, useProposal, useProposalChange, type Scope } from "@/hooks/use-workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
+import { useOpenWorkspaceChat } from "../workspace-chat-context";
+import { isNyxAgentConversationId } from "@/lib/assistant/conversation-ids";
 import { ConnectComputer } from "../workspace-computer";
 import { CmaSetupDecision } from "./cma-setup-decision";
 import { Problem } from "./common";
@@ -132,8 +134,14 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
 }
 
 function Summary({ scope, card, onStopped }: { scope: Scope; card: Proposal; onStopped?: OnStopped }) {
+  const open = useOpenWorkspaceChat();
   return <article className="space-y-3 rounded-2xl border border-line bg-box p-4">
-    <h2 className="type-section-heading">{card.plan.name}</h2>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="type-section-heading">{card.plan.name}</h2>
+      {open && isNyxAgentConversationId(scope.conversation) &&
+        <Button variant="text" data-workspace-chat={scope.conversation} aria-haspopup="dialog"
+          onClick={event => open(scope.conversation, event.currentTarget)}>{t("Open in chat")}</Button>}
+    </div>
     <Progress card={card} scope={scope} onStopped={onStopped} />
   </article>;
 }

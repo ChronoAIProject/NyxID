@@ -1,5 +1,6 @@
 import { appointment } from "@/lib/assistant/workspace-labels";
 import { CreationNotice } from "./workspace-leadership";
+import { WorkspaceAgentChat } from "./workspace-chat";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { useState } from "react";
 import { ChevronDown, Folder } from "lucide-react";
@@ -103,7 +104,10 @@ export function Departments(props: Props) {
           <div className={secondary}>
             <p className="type-secondary-emphasis">{t("Agents")}</p>
             {roster.length ? <ul className="mt-1 space-y-1">
-              {roster.map((id) => <li key={id}>{who({ type: "agent", id })}</li>)}
+              {roster.map((id) => {
+                const name = who({ type: "agent", id });
+                return <li key={id}>{name}<WorkspaceAgentChat id={id} name={name} /></li>;
+              })}
             </ul> : <p>{t("No agents in this department.")}</p>}
             {roster.some((id) => !loaded.has(id)) && <DirectoryStatus query={agents} kind="agents" />}
           </div>
