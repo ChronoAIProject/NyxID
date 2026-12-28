@@ -12,6 +12,7 @@ pub(crate) struct Plan {
     pub key_prefix: String,
     #[serde(default)]
     pub organization_id: Option<String>,
+    #[serde(default)]
     pub goal: String,
     pub coordinator: String,
     pub(in crate::services::assistant_workspaces) agents: Vec<Agent>,
@@ -22,6 +23,10 @@ pub(crate) struct Plan {
 #[serde(deny_unknown_fields)]
 pub(in crate::services::assistant_workspaces) struct Department {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
     pub lead: String,
     pub agents: Vec<String>,
 }
@@ -43,6 +48,10 @@ pub(in crate::services::assistant_workspaces) struct Agent {
     pub reference: String,
     pub kind: Kind,
     pub job: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_access: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,7 +222,7 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
             "Computer agents support owner or workspace access during setup. Use owner unless the person explicitly requested workspace access."
         }
         "computer_name" => {
-            "For the owner’s computer supply a name and omit id. For Heca omit name and use the chosen key id from inventory."
+            "For the owner’s computer supply a name and omit id. For a connected app omit name and use the chosen key id from inventory."
         }
         "computer_unavailable" => {
             "Computer setup is unavailable. Keep this computer in the plan and tell the owner setup must wait."
@@ -251,7 +260,7 @@ impl Edit {
     }
 }
 
-fn shape_error(args: &Value, spec: &Value) -> (String, &'static str) {
+pub(super) fn shape_error(args: &Value, spec: &Value) -> (String, &'static str) {
     fn locate(value: &Value, spec: &Value, path: &str) -> (String, &'static str) {
         use crate::services::assistant_team_tools::matches_spec;
         let field = |key: &str| {
@@ -302,6 +311,14 @@ fn shape_error(args: &Value, spec: &Value) -> (String, &'static str) {
 }
 
 impl Plan {
+    pub(super) fn default_nyxbot(&mut self, id: &str) {
+        for agent in &mut self.agents {
+            if agent.kind == Kind::Nyxbot && agent.id.is_none() {
+                agent.id = Some(id.to_owned());
+            }
+        }
+    }
+
     pub(in crate::services::assistant_workspaces) fn validate(&self, human: bool) -> Result<()> {
         if serde_json::to_vec(self).map_err(|_| Error::Invalid)?.len() > 65536 {
             return Err(issue("plan", "too_large"));
@@ -309,7 +326,7 @@ impl Plan {
         if !label(&self.name, 100) {
             return Err(issue("name", "invalid_name"));
         }
-        if !label(&self.goal, 2000) {
+        if !self.goal.is_empty() && !label(&self.goal, 2000) {
             return Err(issue("goal", "invalid_goal"));
         }
         if !(2..=10).contains(&self.key_prefix.len())
@@ -429,6 +446,17 @@ impl Plan {
             {
                 return Err(bad("id", "invalid_selection"));
             }
+            let computer = a.kind == Kind::Connected && a.id.is_none() && a.name.is_some();
+            if let Some(program) = &a.program
+                && (!computer || !matches!(program.as_str(), "codex" | "claude"))
+            {
+                return Err(bad("program", "invalid_value"));
+            }
+            if let Some(access) = &a.repository_access
+                && (!computer || !matches!(access.as_str(), "read" | "edit"))
+            {
+                return Err(bad("repository_access", "invalid_value"));
+            }
             let external = matches!(a.kind, Kind::Connected | Kind::Cma);
             for (field, present) in [
                 ("mode", external && a.mode.is_some()),
@@ -455,6 +483,17 @@ impl Plan {
         for (i, d) in self.departments.iter().enumerate() {
             if !label(&d.name, 100) || !departments.insert(d.name.to_lowercase()) {
                 return Err(issue(format!("departments[{i}].name"), "invalid_name"));
+            }
+            for (field, text, max) in [
+                ("description", &d.description, 2000),
+                ("instructions", &d.instructions, 20000),
+            ] {
+                if text.chars().count() > max || team::looks_secret(text)
+                    || text.chars().any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                {
+                    return Err(issue(format!("departments[{i}].{field}"), "invalid_value"));
+                }
             }
             let mut assigned = HashSet::new();
             for (j, r) in std::iter::once(&d.lead).chain(&d.agents).enumerate() {
@@ -525,7 +564,44 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             json!(["workspace_id"]),
         );
     }
-    if matches!(name, "workspace_leave" | "workspace_computer") {
+    if name == "workspace_answer" {
+        return object(
+            json!({"workspace_id":string(30),"ask_id":string(30),
+        "kind":{"type":"string","enum":["question","review","routing","decision"]},
+        "text":string(20000),"agent_id":string(30),"verdict":{"type":"string","enum":["approve","request_changes"]},
+        "choice":{"type":"string","enum":["continue","cancel","accept","reassign"]}}),
+            json!(["workspace_id", "ask_id", "kind"]),
+        );
+    }
+    if name == "workspace_action" {
+        return object(
+            json!({"workspace_id":string(30),
+            "operation":{"type":"string","enum":["archive","restore","repeat"]},
+            "item":string(64)}),
+            json!(["workspace_id", "operation"]),
+        );
+    }
+    if name == "workspace_role" {
+        return object(
+            json!({"workspace_id":string(30),"person":string(100),"role":{"type":"string","enum":["owner","admin","member","viewer"]}}),
+            json!(["workspace_id", "person", "role"]),
+        );
+    }
+    if name == "workspace_settings" {
+        return object(
+            json!({"workspace_id":string(30),"starts":{"type":"integer","minimum":1,"maximum":100000}}),
+            json!(["workspace_id", "starts"]),
+        );
+    }
+    if name == "workspace_computer" {
+        return object(
+            json!({"workspace_id":string(30),"owner_requested_settings":{"type":"boolean"},
+            "agent_id":string(30),"name":string(100),"description":{"type":"string","maxLength":2000},
+            "offered_by":{"type":"string","enum":["owner","department","workspace"]}}),
+            json!(["workspace_id"]),
+        );
+    }
+    if name == "workspace_leave" {
         return object(json!({"workspace_id":string(30)}), json!(["workspace_id"]));
     }
     if name == "inspect_workspace_setup" {
@@ -546,16 +622,18 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!({
             "ref":{"type":"string","minLength":1,"maxLength":40,"pattern":"^[A-Za-z0-9_-]+$","description":"Unique reference in this plan. Use it for coordinator and department assignments."},"kind":{"type":"string","enum":["nyxbot","specialist","new_specialist","connected","cma"]},
             "id":string(256),"name":string(32),"job":job,"model":string(256),
+            "program":{"type":"string","enum":["claude","codex"],"description":"Computer without key only. Use the coding tool the owner named."},
+            "repository_access":{"type":"string","enum":["read","edit"],"description":"Computer without key only. State the repository access the job needs. Only the person can enable editing."},
             "access":access,"mode":{"type":"string","enum":["nyxmode","ask_every_time"]},
             "services":{"type":"array","items":service,"maxItems":32},"skill_ids":strings,"machine_ids":strings
         }),
         json!(["ref", "kind", "job"]),
     );
     agent["description"] = json!(
-        "Use id from inventory for nyxbot, specialist and cma. Use name for new_specialist. For connected on the owner’s computer use name without id. For Heca use the chosen key id without name. For connected and cma omit model, mode, skills, services and machines."
+        "Omit id for your NyxBot. Use inventory id for specialist and cma. Use name for new_specialist. For connected on the owner’s computer use name without id. For a connected app use the chosen key id without name. For connected and cma omit model, mode, skills, services and machines."
     );
     let department = object(
-        json!({"name":string(100),"lead":{"type":"string","minLength":1,"maxLength":40,"description":"Agent ref other than the coordinator. Included automatically."},"agents":{"type":"array","items":string(40),"uniqueItems":true,"description":"Other agent refs only. Omit the lead and coordinator. Use [] for a lead alone."}}),
+        json!({"name":string(100),"description":{"type":"string","maxLength":2000},"instructions":{"type":"string","maxLength":20000},"lead":{"type":"string","minLength":1,"maxLength":40,"description":"Agent ref other than the coordinator. Included automatically."},"agents":{"type":"array","items":string(40),"uniqueItems":true,"description":"Other agent refs only. Omit the lead and coordinator. Use [] for a lead alone."}}),
         json!(["name", "lead", "agents"]),
     );
     let mut coordinator = string(40);
@@ -570,20 +648,15 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             "coordinator":coordinator,"agents":{"type":"array","minItems":1,"maxItems":32,"items":agent},
             "departments":{"type":"array","maxItems":12,"items":department}
         }),
-        json!([
-            "name",
-            "key_prefix",
-            "goal",
-            "coordinator",
-            "agents",
-            "departments"
-        ]),
+        json!(["name", "key_prefix", "coordinator", "agents", "departments"]),
     );
+    let starts = json!({"type":"integer","minimum":1,"maximum":100000,
+        "description":"Starts per rolling 24 hours for the whole workspace, counting runs and questions to agents. Default 200. Omit to preserve an existing draft."});
     if name == "draft_workspace" {
-        object(json!({"plan":plan}), json!(["plan"]))
+        object(json!({"plan":plan,"daily_starts":starts}), json!(["plan"]))
     } else {
         object(
-            json!({"proposal_id":string(36),"version":{"type":"integer","minimum":1},"digest":string(64),"plan":plan}),
+            json!({"proposal_id":string(36),"version":{"type":"integer","minimum":1},"digest":string(64),"plan":plan,"daily_starts":starts}),
             json!(["proposal_id", "version", "digest", "plan"]),
         )
     }
@@ -595,6 +668,8 @@ pub(crate) struct Create {
     pub version: i64,
     pub digest: String,
     pub confirm_coordinator: bool,
+    #[serde(default)]
+    pub confirm_team: bool,
     pub start_goal: bool,
 }
 

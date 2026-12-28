@@ -114,12 +114,16 @@ pub struct ExternalApiKeyResponse {
     pub credential_type: String,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub provider_config_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_used_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub error_message: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -184,7 +188,9 @@ pub struct ExternalApiKeyAuthorizationEvidenceResponse {
     pub id: String,
     pub credential_type: String,
     pub status: String,
+    #[schema(required)]
     pub expires_at: Option<String>,
+    #[schema(required)]
     pub last_used_at: Option<String>,
     pub updated_at: String,
 }

@@ -28,6 +28,79 @@ def read(values):
 
 
 class ReaderTests(unittest.TestCase):
+    def test_first_text_calls_are_per_turn_and_per_producer(self):
+        def at(second, stage, phase="milestone", number=1, **extra):
+            return record(stage=stage, phase=phase, timestamp=f"2026-11-07T01:00:{second:02}Z",
+                          span_id=f"{number:016x}", **extra)
+
+        peer = str(uuid.uuid4())
+        other = str(uuid.uuid4())
+        rows = [
+            at(0, "admission", "start", process_ms=100),
+            at(1, "proxy", "start", 2), at(1, "model", number=2),
+            at(1, "model", "start", 9, service="nyxagent", instance_id=peer),
+            at(2, "model", "end", 9, service="nyxagent", instance_id=peer, outcome="completed"),
+            at(2, "proxy", "end", 2, outcome="completed"),
+            at(2, "mcp", "start", 3),
+            at(3, "mcp", "end", 3, outcome="failed", tool_family="service_execution",
+               tool_outcome="failed", failure_kind="connection_unavailable", arguments="secret-canary"),
+            at(4, "mcp", "start", 4),
+            at(5, "acknowledgement_created", number=4, process_ms=5100),
+            at(6, "mcp", "end", 4, outcome="rejected", tool_family="workspace", tool_outcome="waiting"),
+            at(6, "mcp", "start", 5),
+            at(6, "acknowledgement_reused", number=5, process_ms=6100),
+            at(7, "mcp", "end", 5, outcome="rejected", tool_outcome="rejected", failure_kind="denied"),
+            at(7, "proxy", "start", 6, instance_id=peer), at(7, "model", number=6, instance_id=peer),
+            at(8, "first_text", process_ms=8100, duration_ms=8200),
+            at(9, "proxy", "end", 6, instance_id=peer, outcome="completed"),
+            at(9, "mcp", "start", 7), at(10, "mcp", "end", 7, outcome="completed", tool_outcome="success"),
+            at(11, "execution", outcome="completed"),
+            at(2, "mcp", "start", 8, turn_id=other, trace_id=other.replace("-", "")),
+            at(2, "first_text", turn_id=other, trace_id=other.replace("-", "")),
+            # Unrelated proxy with the same local span ID on another replica.
+            at(1, "proxy", "start", 6), at(2, "proxy", "end", 6, outcome="completed"),
+        ]
+        events, invalid, _ = read(list(reversed(rows)) + rows)
+        self.assertEqual(invalid, 0)
+        result = trace.report(TURN, events)
+        summary = result["iterations"]
+        self.assertEqual(summary["admission_to_card_ms"], 5000)
+        self.assertEqual(summary["card_to_first_text_ms"], 3000)
+        self.assertEqual(summary["post_to_first_text_ms"], 8200)
+        self.assertEqual(summary["calls"]["nyxid_tool"],
+                         {"observed": 4, "started_before_text": 3, "ended_before_text": 3})
+        self.assertEqual(summary["calls"]["nyxid_model"],
+                         {"observed": 2, "started_before_text": 2, "ended_before_text": 1})
+        self.assertEqual(summary["calls"]["nyxagent_model"]["observed"], 1)
+        self.assertEqual([s["tool_call_index"] for s in result["steps"] if s["stage"] == "mcp"], [1, 2, 3, 4])
+        self.assertNotIn("secret-canary", json.dumps(result))
+        self.assertIn("service_execution failed connection_unavailable", trace.render_text(result))
+
+    def test_no_tools_replay_and_missing_milestones(self):
+        admission = record(stage="admission", process_ms=30)
+        replay = record(stage="replay", phase="end", outcome="streamed", span_id="0000000000000002")
+        ended = record(stage="execution", phase="milestone", outcome="cancelled")
+        for rows in [[admission, replay, ended], [admission, ended]]:
+            summary = trace.report(TURN, read(rows)[0])["iterations"]
+            self.assertIsNone(summary["first_text"])
+            self.assertIsNone(summary["admission_to_card_ms"])
+            self.assertIsNone(summary["calls"]["nyxid_tool"]["started_before_text"])
+            self.assertIsNone(summary["calls"]["nyxagent_model"]["observed"])
+        text = record(stage="first_text", phase="milestone", process_ms=55)
+        card = record(stage="acknowledgement_created", phase="milestone", process_ms=45,
+                      instance_id=str(uuid.uuid4()))
+        summary = trace.report(TURN, read([admission, card, text, ended])[0])["iterations"]
+        self.assertEqual(summary["calls"]["nyxid_tool"]["observed"], 0)
+        self.assertIsNone(summary["admission_to_card_ms"])
+        self.assertIsNone(summary["card_to_first_text_ms"])
+
+    def test_tool_metadata_is_closed(self):
+        for field in trace.TOOL_FIELDS:
+            for invalid in [[], True, "secret-canary"]:
+                self.assertIsNone(trace.clean_record(record(stage="mcp", phase="end", **{field: invalid})))
+        self.assertIsNone(trace.clean_record(record(stage="first_text", phase="start")))
+        self.assertIsNone(trace.clean_record(record(stage="first_text", phase="milestone", process_ms=-1)))
+
     def test_identifiers(self):
         self.assertEqual(trace.identifier(TURN.replace("-", "").upper()), TURN)
         for value in ["needle", str(uuid.uuid1()), None, [], {}]:

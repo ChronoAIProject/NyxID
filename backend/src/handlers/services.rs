@@ -3462,7 +3462,9 @@ pub(crate) async fn update_service_at_revision(
         set_doc.insert("approved_private_base_url", bson::Bson::Null);
     }
 
-    if set_doc.is_empty() && !skill_update.is_present() {
+    // Addresses of API descriptions reach `set_doc` only after the refresh below.
+    let addresses = body.openapi_spec_url.is_some() || body.asyncapi_spec_url.is_some();
+    if set_doc.is_empty() && !addresses && !skill_update.is_present() {
         if body
             .credential
             .as_ref()
@@ -3762,6 +3764,11 @@ pub(crate) async fn update_service_at_revision(
         .await?
     };
 
+    crate::services::catalog_endpoint_service::propagate_spec_change(
+        &state.db,
+        &service,
+        &committed_service,
+    );
     if body.base_url.is_some()
         || body.openapi_spec_url.is_some()
         || service.base_url != committed_service.base_url
@@ -7069,6 +7076,50 @@ mod tests {
         }
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_api_description_address_can_change_alone() {
+        let db = connect_test_database("spec_address_alone")
+            .await
+            .expect("Mongo required");
+        let admin = seed_user(&db, true).await;
+        let old = "https://example.com/old.json";
+        for (field, sent, kept) in [
+            ("openapi_spec_url", "https://example.com/new.json", true),
+            ("asyncapi_spec_url", "https://example.com/new.json", true),
+            ("openapi_spec_url", old, true),
+            ("openapi_spec_url", "", false),
+        ] {
+            let mut service = dummy_service();
+            service.id = Uuid::new_v4().to_string();
+            service.slug = format!("spec-alone-{}", service.id);
+            service.created_by = admin.clone();
+            service.base_url = "http://127.0.0.1:9".into();
+            service.openapi_spec_url = Some(old.into());
+            service.asyncapi_spec_url = Some(old.into());
+            db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+                .insert_one(&service)
+                .await
+                .unwrap();
+            let _ = update_service(
+                State(test_app_state(db.clone())),
+                test_auth_user(&admin),
+                crate::telemetry::TelemetryContext::default(),
+                Path(service.id.clone()),
+                Json(serde_json::from_value(serde_json::json!({ field: sent })).unwrap()),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{field}={sent:?}: {error}"));
+            let stored = db
+                .collection::<mongodb::bson::Document>(DOWNSTREAM_SERVICES)
+                .find_one(doc! { "_id": &service.id })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.get_str(field).ok(), kept.then_some(sent), "{field}");
+        }
+        db.drop().await.unwrap();
     }
 
     #[test]

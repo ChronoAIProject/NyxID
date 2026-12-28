@@ -43,6 +43,13 @@ uses the owner erasure admission fence and local inventory cleanup, and is exclu
 from account exports as transient coordination. Its provider dispatch receipts
 remain in the existing provisioner. Financial evidence keeps its retention policy.
 
+`api_creation_receipts` coordinates [creation retries](../API.md#creation-retries).
+It stores a hashed scope, a keyed request fingerprint and minimal outcome
+metadata for 24 hours. Account exports exclude this transient coordination.
+The unique owner/actor/scope index and separate actor index support bounded
+local erasure by either person. Organization deletion removes owned receipts.
+Admission fences both parties and completion only updates an existing receipt.
+
 `saved_login_create_receipts` is transient coordination. Bounded personal erasure
 removes receipts by either `user_id` or `actor_user_id` after closing admission.
 The unique `saved_login_create_scope` index starts with `user_id` and continues
@@ -315,14 +322,14 @@ effective current revision, before continuing to source cleanup. This binary
 stamps the effective revision when its local-inventory checkpoint completes;
 its newly completed jobs need no repair scan.
 
-The base local inventory revision is 13 and includes personal group tasks,
+The base local inventory revision is 14 and includes `api_creation_receipts`, personal group tasks,
 Browser SSO stores, crash reports, `billing_wallet_setups`,
 `billing_country_tax_states`, `billing_lago_customer_claims` and
 `saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
 acting person's `user_id` using the owner-first unique index. Account exports
-exclude these private provider signatures as secret material. The effective revision is 16. It includes personal
-`zoho_lark_transfers` receipts, `workspace_cma_links`, `workspace_proposals`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
-revision 16 receive combined local inventory repair under their surviving
+exclude these private provider signatures as secret material. The effective revision is 18. It includes personal
+`zoho_lark_transfers` receipts, `workspace_github_hooks`, `workspace_cma_links`, `workspace_proposals`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
+revision 18 receive combined local inventory repair under their surviving
 admission barrier. Removing a Lark transfer receipt leaves the external Drive
 file with its owner.
 
@@ -461,7 +468,8 @@ or authority for blanket deletion.
 | Group | Ownership / action | Retained or shared state |
 | --- | --- | --- |
 | Personal CMA workspace links | `workspace_cma_links` has a unique owner-first `(user_id, share_id)` index. | Erasure fences receipt writes and removes the grant reference and time. Short-lived encrypted card and button requests expire after ten minutes in `workspace_proposals` and follow its erasure path. CMA controls the external grant. |
-| Workspace setup proposals | `workspace_proposals` uses the person's `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences edits and decisions and removes the pointer and every encrypted revision and sharing draft. Drafts expire after seven days. Creation keeps the approved version and receipts through interruptions and for seven days after completion or an owner stop. A recurring work review expires after ten minutes, or seven days after its owner confirms it. |
+| GitHub issue webhook references | `workspace_github_hooks` has a unique owner-first `(user_id, scope, trigger_id)` index. | Erasure fences reference creation and removes the local workspace and trigger references. The repository owner controls external webhooks. |
+| Workspace setup proposals | `workspace_proposals` uses the person's `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences edits and decisions and removes the pointer and every encrypted revision and sharing draft. Role changes and departures keep sealed proposals for ten minutes. Drafts expire after seven days. Erasure also removes the [connected app replay receipt](../API.md#workspace-plans-from-a-connected-app), including its sealed refs and department names and public result IDs. It survives card expiry to prevent duplicate submissions. Creation keeps the approved version and receipts through interruptions and for seven days after completion or an owner stop. A recurring work review expires after ten minutes, or seven days after its owner confirms it. |
 | Workspace action reviews | `guild_reviews` belongs to the organization. | Decisions remove sealed requests. A live membership reference can validate only one approval. It cannot resolve after erasure. Organization deletion clears reviews. |
 | Workspace answers | `guild_answers` uses the agent owner’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences admission and removes the sealed reply and retry state. Finished answers expire after 90 days. |
 | Workspace requests | `guild_links` uses the agent owner’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure closes creation and removes private routes, sealed create requests and pending input. Terminal links expire after 90 days. |
@@ -621,6 +629,7 @@ tracing and an explicit classification.
 ```text
 nyxid-core/src/models/agent_key_login_request.rs: COLLECTION_NAME=agent_key_login_requests | approved_user_id, denied_by_user_id
 nyxid-core/src/models/agent_service_binding.rs: COLLECTION_NAME=agent_service_bindings | user_id
+nyxid-core/src/models/api_creation_receipt.rs: COLLECTION_NAME=api_creation_receipts | user_id, actor_user_id
 nyxid-core/src/models/api_key.rs: COLLECTION_NAME=api_keys | assistant_agent_owner_id, user_id
 nyxid-core/src/models/api_key_credential.rs: COLLECTION_NAME=api_key_credentials | user_id
 nyxid-core/src/models/approval_grant.rs: COLLECTION_NAME=approval_grants | user_id
@@ -630,6 +639,7 @@ nyxid-core/src/models/assistant_action_receipt.rs: COLLECTION_NAME=assistant_act
 nyxid-core/src/models/guild_answer.rs: COLLECTION_NAME=guild_answers | user_id
 nyxid-core/src/models/guild_link.rs: COLLECTION_NAME=guild_links | user_id
 nyxid-core/src/models/workspace_cma_link.rs: COLLECTION_NAME=workspace_cma_links | user_id
+nyxid-core/src/models/workspace_github_hook.rs: COLLECTION_NAME=workspace_github_hooks | user_id
 nyxid-core/src/models/workspace_proposal.rs: COLLECTION_NAME=workspace_proposals | user_id
 nyxid-core/src/models/guild_run.rs: COLLECTION_NAME=guild_runs | user_id
 nyxid-core/src/models/guild_share.rs: COLLECTION_NAME=guild_shares | user_id

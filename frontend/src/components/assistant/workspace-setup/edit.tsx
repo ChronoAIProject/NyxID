@@ -1,4 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { dailyStarts, startsRange } from "@/hooks/use-workspace-starts";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { Plus, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -23,10 +24,15 @@ function toggle(ids: string[], id: string) {
   return ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id];
 }
 
-function Additions({ agent, inventory, update, problem }: {
+function Additions({ agent, inventory, update, problem: issue }: {
   problem?: PlanIssue;
   agent: PlanAgent; inventory: Inventory; update: (a: PlanAgent) => void;
 }) {
+  // An index from the last submission must not move to a different
+  // operation when the person removes the rejected one.
+  const [corrected, setCorrected] = useState<PlanIssue>();
+  const problem = issue === corrected ? undefined : issue;
+  const failed = problem?.path.match(/\.services\[(\d+)\]\.endpoint_ids\[(\d+)\]$/);
   const existing = inventory.agents.find(a => agentKey(a) === agentKey(agent))?.existing;
   const skills = inventory.skills.filter(s => !existing?.skills.some(x => x.id === s.id));
   const machines = inventory.machines.filter(m => !existing?.machines.some(x => x.id === m.id));
@@ -56,7 +62,10 @@ function Additions({ agent, inventory, update, problem }: {
       })}
       {services.map(service => {
         const grant = agent.services.find(s => s.id === service.id);
+        const rejected = failed && grant && agent.services[Number(failed[1])] === grant
+          ? grant.endpoint_ids?.[Number(failed[2])] : undefined;
         const change = (all: boolean, ids: string[] = []) => {
+          if (failed) setCorrected(problem);
           const rest = agent.services.filter(s => s.id !== service.id);
           if (all || ids.length) rest.push(all ? { id: service.id } : { id: service.id, endpoint_ids: ids });
           update({ ...agent, services: rest });
@@ -64,12 +73,14 @@ function Additions({ agent, inventory, update, problem }: {
         const all = !!grant && !grant.endpoint_ids;
         return <fieldset key={service.id} className="min-w-0 py-1">
           <Label asChild><legend>{service.name}</legend></Label>
-          {grant && hint("services[" + agent.services.indexOf(grant) + "]")}
+          {grant && !service.operations.some(op => op.id === rejected) && hint("services[" + agent.services.indexOf(grant) + "]")}
           <Label className={check}><input type="checkbox" checked={all} onChange={() => change(!all)} />{t("All operations")}</Label>
           {service.operations.map(op => <Label className={check} key={op.id}>
             <input type="checkbox" disabled={all} checked={all || !!grant?.endpoint_ids?.includes(op.id)}
               onChange={() => change(false, toggle(grant?.endpoint_ids ?? [], op.id))} />
-            {op.name} · {op.method} {op.path}
+            <span>{op.name} · {op.method} {op.path}
+              {problem && op.id === rejected && <span role="alert" className="block text-ask">{failure(problem)}</span>}
+            </span>
           </Label>)}
         </fieldset>;
       })}
@@ -107,8 +118,8 @@ function validReporting(plan: Plan) {
 }
 
 function validate(plan: Plan) {
-  if (!plan.name.trim() || !plan.goal.trim() || plan.agents.some(a => !a.job.trim()))
-    return t("Enter a name, goal and a job for each agent.");
+  if (!plan.name.trim() || plan.agents.some(a => !a.job.trim()))
+    return t("Enter a workspace name and a job for each agent.");
   if (plan.agents.some(a => a.kind === "connected" && !a.id && !a.name?.trim())) return t("Enter an agent name.");
   const handles = plan.agents.filter(a => !a.id && a.kind !== "connected").map(a => a.name?.toLowerCase() ?? "");
   if (handles.some(name => !ASSISTANT_AGENT_NAME.test(name)) || new Set(handles).size !== handles.length)
@@ -126,7 +137,8 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
   const form = useAppForm<Plan>({ defaultValues: card.plan });
   const plan = form.watch();
   const [choice, setChoice] = useState<{ ref: string; issue?: Error | null }>({ ref: initial ?? plan.coordinator });
-  const [daily, setDaily] = useState(String(card.daily_starts ?? 30));
+  const rangeId = useId();
+  const [daily, setDaily] = useState(String(card.daily_starts ?? 200));
   const invalid = issue instanceof PlanIssue ? issue : undefined;
   const badIndex = invalid?.path.match(/^agents\[(\d+)\]/)?.[1];
   const affected = badIndex === undefined ? undefined : plan.agents[Number(badIndex)]?.ref;
@@ -205,9 +217,12 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           </NativeSelect>
         </Label>}
         {hint("organization_id")}
-        {card.daily_starts !== undefined && <Label className="block">{t("Starts in 24 hours")}
-          <Input className={field} type="number" required min={1} max={100000} step={1} value={daily} onChange={e => setDaily(e.target.value)} />
-        </Label>}
+        {card.daily_starts !== undefined && <div className="space-y-1">
+          <Label className="block">{t("Starts in 24 hours")}
+            <Input className={field} aria-describedby={rangeId} type="number" required min={1} max={dailyStarts} step={1} value={daily} onChange={e => setDaily(e.target.value)} />
+          </Label>
+          <p id={rangeId} className="type-secondary text-muted-foreground">{startsRange(dailyStarts)}</p>
+        </div>}
         {hint("daily_starts")}
         <Label className="block">{t("Goal")}<Textarea className={field} maxLength={2000} {...form.register("goal")} /></Label>
         {hint("goal")}
@@ -284,6 +299,15 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           <Label className="block">{t("Department name")}<Input className={field} value={d.name} maxLength={100}
             onChange={e => changeDepartment(i, { name: e.target.value })} /></Label>
           {hint("departments["+i+"].name")}
+          {(d.description !== undefined || d.instructions !== undefined) && <details>
+            <summary className="cursor-pointer type-secondary-emphasis">{t("Department details")}</summary>
+            <Label className="block">{t("Description")}<Textarea className={field} value={d.description ?? ""}
+              onChange={e => changeDepartment(i, { description: e.target.value })} /></Label>
+            {hint("departments["+i+"].description")}
+            <Label className="block">{t("Instructions")}<Textarea className={field} value={d.instructions ?? ""}
+              onChange={e => changeDepartment(i, { instructions: e.target.value })} /></Label>
+            {hint("departments["+i+"].instructions")}
+          </details>}
           <Label className="block">{t("Lead")}
             <NativeSelect className={field} value={d.lead} onChange={e => {
               const lead = e.target.value;
@@ -309,7 +333,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
         {(!invalid || !/^(agents|departments)\[|^(name|goal|coordinator|key_prefix|organization_id|daily_starts)$/.test(invalid.path)) && error}
         {problem && <p role="alert" className="type-secondary text-ask">{problem}</p>}
         <p className="type-secondary text-muted-foreground">{t("Saving creates a new draft and clears every confirmation.")}</p>
-        <Button type="submit" disabled={!!problem || (!form.formState.isDirty && daily === String(card.daily_starts ?? 30))}>{t("Save new draft")}</Button>
+        <Button type="submit" disabled={!!problem || (!form.formState.isDirty && daily === String(card.daily_starts ?? 200))}>{t("Save new draft")}</Button>
       </fieldset>
     </form>
   </>;

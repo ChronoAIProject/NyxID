@@ -20,6 +20,8 @@ pub(super) async fn guarded(db: &Database, row: &Run) -> AppResult<Option<&'stat
     // A child reservation is itself a durable action. It can outlive the
     // turn that made it, including through later synthesis rounds.
     if row.checkpoint.is_some()
+        || row.question_pending
+        || row.question_id.is_some()
         || row.card.is_some()
         || row.has_children
         || row.finish_attempt > 0

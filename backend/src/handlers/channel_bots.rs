@@ -20,7 +20,7 @@ use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
 // Request types
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct CreateChannelBotRequest {
     pub platform: String,
     #[serde(default)]
@@ -51,9 +51,10 @@ pub struct CreateChannelBotRequest {
     pub target_org_id: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct UpdateChannelBotRequest {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     pub forward_url: Option<Zeroizing<String>>,
     #[serde(default)]
     pub x_events: Option<Vec<crate::models::channel_bot::XChannelEvent>>,
@@ -72,8 +73,9 @@ pub struct UpdateChannelBotRequest {
 }
 
 /// Body for `POST /api/v1/channel-bots/telegram/profile`.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct TelegramBotProfileRequest {
+    #[schema(value_type = String)]
     pub bot_token: Zeroizing<String>,
 }
 
@@ -85,10 +87,12 @@ impl std::fmt::Debug for TelegramBotProfileRequest {
 
 /// Public Telegram identity for a bot token. `label` is the name NyxID uses
 /// when a Telegram bot is created without one.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct TelegramBotProfileResponse {
     pub username: String,
+    #[schema(required)]
     pub display_name: Option<String>,
+    #[schema(required)]
     pub label: Option<String>,
 }
 
@@ -96,14 +100,15 @@ pub struct TelegramBotProfileResponse {
 /// list bots owned by an org (caller must be admin of the target org);
 /// use `scope=user` or omit both for personal bots. `scope=all` includes personal bots
 /// and bots owned by every org the caller administers.
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Default, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ChannelBotListQuery {
     #[serde(default)]
     pub org_id: Option<String>,
     pub scope: Option<ChannelBotListScope>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelBotListScope {
     All,
@@ -188,9 +193,10 @@ fn ensure_verify_material_present(
 // Response types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ChannelBotItem {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub credential_source: Option<String>,
     pub id: String,
     pub platform: String,
@@ -198,6 +204,7 @@ pub struct ChannelBotItem {
     pub platform_bot_username: String,
     pub webhook_registered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub gateway_state: Option<String>,
     pub status: String,
     pub is_active: bool,
@@ -209,24 +216,28 @@ pub struct ChannelBotItem {
     pub user_id: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ChannelBotListResponse {
     pub bots: Vec<ChannelBotItem>,
     pub total: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ChannelBotDetailResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub forward_url: Option<String>,
+    #[schema(required)]
     pub last_verification: Option<BotVerificationResponse>,
     #[serde(flatten)]
     pub connection: ChannelConnectionState,
     pub credential_source: String,
+    #[schema(required)]
     pub managed_setup: Option<ManagedSetupResponse>,
     #[serde(flatten)]
     pub platform_config: std::collections::BTreeMap<String, String>,
     pub webhook_url: String,
+    #[schema(required)]
     pub webhook_secret_label: Option<&'static str>,
     pub setup_instructions: &'static [&'static str],
     pub id: String,
@@ -236,6 +247,7 @@ pub struct ChannelBotDetailResponse {
     pub platform_bot_username: String,
     pub webhook_registered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub gateway_state: Option<String>,
     pub status: String,
     pub is_active: bool,
@@ -251,16 +263,18 @@ pub struct ChannelBotDetailResponse {
     /// page with the scopes NyxID's adapter needs already pre-selected.
     /// `None` for non-Lark platforms or when the bot has no `app_id`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub permission_setup_url: Option<String>,
     /// Lark/Feishu only: the scope keys encoded in `permission_setup_url`,
     /// echoed back so the UI can render the list under the link.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub permission_setup_scopes: Option<Vec<String>>,
 }
 
 /// Non-admin reads are an allowlist. New management fields cannot accidentally
 /// enter this projection through the full response's flattened provider maps.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ChannelBotMemberResponse {
     pub id: String,
     pub platform: String,
@@ -275,27 +289,32 @@ pub struct ChannelBotMemberResponse {
     pub can_manage: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(untagged)]
 pub enum ChannelBotReadResponse {
     Management(Box<ChannelBotDetailResponse>),
     Member(ChannelBotMemberResponse),
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct CreateChannelBotResponse {
     pub webhook_ingestion: bool,
+    #[schema(required)]
     pub connection_id: Option<String>,
     pub credential_source: String,
+    #[schema(required)]
     pub managed_setup: Option<ManagedSetupResponse>,
     #[serde(flatten)]
     pub platform_config: std::collections::BTreeMap<String, String>,
     pub webhook_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub webhook_secret: Option<String>,
+    #[schema(required)]
     pub webhook_secret_label: Option<&'static str>,
     pub setup_instructions: &'static [&'static str],
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub setup_warning: Option<String>,
     pub id: String,
     pub platform: String,
@@ -305,22 +324,25 @@ pub struct CreateChannelBotResponse {
     /// Lark/Feishu only: deep link to the developer console permissions
     /// page (see `ChannelBotDetailResponse::permission_setup_url`).
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub permission_setup_url: Option<String>,
     /// Lark/Feishu only: scopes pre-selected in `permission_setup_url`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub permission_setup_scopes: Option<Vec<String>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct VerifyBotResponse {
     verification_scope: VerificationScope,
+    #[schema(required)]
     pub last_verification: Option<BotVerificationResponse>,
     pub id: String,
     pub status: String,
     pub webhook_registered: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum VerificationScope {
     Credentials,
@@ -344,70 +366,93 @@ impl VerifyBotResponse {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ChannelBotErrorResponse {
     pub code: String,
     /// Stable failure code; `None` on rows written before codes existed.
+    #[schema(required)]
     pub reason: Option<String>,
     pub at: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ChannelBotSubscriptionResponse {
     pub registered: bool,
     pub checked_at: String,
+    #[schema(required)]
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DiscordGatewayStatusResponse {
     pub state: String,
+    #[schema(required)]
     pub reason: Option<String>,
     pub updated_at: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ChannelInboundOutcomeResponse {
     pub code: String,
     pub at: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ChannelInboundCounterResponse {
     pub count: i64,
     pub at: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ChannelBotDiagnosticsResponse {
+    #[schema(required)]
     pub forward_last_success_at: Option<String>,
+    #[schema(required)]
     pub forward_last_failure: Option<String>,
     pub forward_consecutive_failures: i64,
+    #[schema(required)]
     pub last_inbound_outcome: Option<ChannelInboundOutcomeResponse>,
     pub inbound_outcomes: std::collections::BTreeMap<String, ChannelInboundCounterResponse>,
+    #[schema(required)]
     pub last_callback_challenge_at: Option<String>,
+    #[schema(required)]
     pub last_route_at: Option<String>,
+    #[schema(required)]
     pub last_route_result: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub discord_gateway: Option<DiscordGatewayStatusResponse>,
+    #[schema(required)]
     pub last_inbound_at: Option<String>,
+    #[schema(required)]
     pub last_inbound_source: Option<String>,
+    #[schema(required)]
     pub last_outbound_at: Option<String>,
+    #[schema(required)]
     pub last_outbound_error: Option<ChannelBotErrorResponse>,
+    #[schema(required)]
     pub last_outbound_notice: Option<ChannelBotErrorResponse>,
+    #[schema(required)]
     pub last_webhook_at: Option<String>,
+    #[schema(required)]
     pub last_webhook_error: Option<ChannelBotErrorResponse>,
+    #[schema(required)]
     pub subscription_state: Option<ChannelBotSubscriptionResponse>,
     pub consecutive_errors: u32,
+    #[schema(required)]
     pub failure_reason: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, utoipa::ToSchema)]
 pub struct ChannelBotHealthResponse {
     /// Wire visibility is independent of permission to run owner recovery actions.
+    #[schema(ignore)]
     include_diagnostics: bool,
+    #[schema(nullable = false)]
     pub answer_delivery: Option<crate::services::channel_bot_health::answer::Delivery>,
+    #[schema(nullable = false)]
     pub discord_intake: Option<crate::services::channel_bot_health::discord::Intake>,
+    #[schema(required = false)]
     pub diagnostics: ChannelBotDiagnosticsResponse,
     pub id: String,
     pub platform: String,
@@ -417,19 +462,27 @@ pub struct ChannelBotHealthResponse {
     pub mode: &'static str,
     pub status: String,
     pub webhook_registered: bool,
+    #[schema(required = false)]
     pub poll_error_count: u32,
     pub last_polled_at: Option<String>,
     pub next_poll_at: Option<String>,
     pub error: Option<String>,
+    #[schema(required = false)]
     pub recommended_action: &'static str,
+    #[schema(required = false)]
     pub recommended_action_text: String,
+    #[schema(nullable = false)]
     pub recommendation_cause: Option<String>,
     /// Whether the caller may run the recovery action (owner write access).
     pub can_write: bool,
+    #[schema(nullable = false)]
     pub nyxbot_status: Option<String>,
+    #[schema(nullable = false)]
     pub nyxbot_setup_diagnostic:
         Option<crate::services::channel_bot_health::nyxbot::SetupDiagnostic>,
+    #[schema(nullable = false)]
     pub nyxbot_last_error: Option<String>,
+    #[schema(nullable = false)]
     pub nyxbot_restore_state: Option<String>,
 }
 
@@ -932,12 +985,14 @@ async fn nyxbot_health_org_access(
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct BotVerificationResponse {
     pub id: String,
     pub status: &'static str,
     pub started_at: String,
+    #[schema(required)]
     pub completed_at: Option<String>,
+    #[schema(required)]
     pub message: Option<String>,
 }
 
@@ -960,18 +1015,21 @@ impl From<crate::models::channel_bot::BotVerification> for BotVerificationRespon
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DeleteChannelBotResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub local_delivery_stopped: Option<bool>,
+    #[schema(required)]
     pub webhook_cleanup: Option<&'static str>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ManagedSetupResponse {
     pub subscription: String,
     pub webhook_override: String,
     pub registration: String,
+    #[schema(required)]
     pub business_id: Option<String>,
     pub coexistence: bool,
     pub coexistence_sync: std::collections::BTreeMap<String, String>,
@@ -1059,18 +1117,26 @@ impl CreateChannelBotResponse {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ChannelConnectionState {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub x_events: Option<Vec<crate::models::channel_bot::XChannelEvent>>,
     pub webhook_ingestion: bool,
+    #[schema(required)]
     pub connection_id: Option<String>,
+    #[schema(required)]
     pub poll_cursor: Option<String>,
+    #[schema(required)]
     pub last_polled_at: Option<String>,
+    #[schema(required)]
     pub next_poll_at: Option<String>,
+    #[schema(required)]
     pub poll_backoff_until: Option<String>,
     pub poll_error_count: u32,
+    #[schema(required)]
     pub last_poll_notice: Option<String>,
+    #[schema(required)]
     pub error: Option<String>,
 }
 
@@ -1249,6 +1315,14 @@ fn bot_to_item(bot: &crate::models::channel_bot::ChannelBot) -> ChannelBotItem {
 // ---------------------------------------------------------------------------
 
 /// POST /api/v1/channel-bots
+#[utoipa::path(
+    post, path = "/api/v1/channel-bots",
+    operation_id = "create_channel_bot",
+    description = "Registration uses platform-specific identity checks. Reuse returns 200. No Idempotency-Key replay or recovery of a lost webhook secret. Check the bot list before retrying.",
+    request_body = CreateChannelBotRequest,
+    responses((status = 200, body = CreateChannelBotResponse), (status = 201, description = "Created. Reused bots return 200.", body = CreateChannelBotResponse)),
+    tag = "Channel bots"
+)]
 pub async fn create_bot(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1443,6 +1517,12 @@ pub(crate) async fn create_bot_with_link(
 ///
 /// Looks up a bot token's public Telegram name so setup forms can suggest a
 /// label. The token is only sent to Telegram; it is never stored or logged.
+#[utoipa::path(
+    post, path = "/api/v1/channel-bots/telegram/profile",
+    request_body = TelegramBotProfileRequest,
+    responses((status = 200, body = TelegramBotProfileResponse)),
+    tag = "Channel bots"
+)]
 pub async fn telegram_bot_profile(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1489,6 +1569,14 @@ pub(crate) async fn telegram_bot_profile_with_adapter(
 }
 
 /// PATCH /api/v1/channel-bots/{id}
+#[utoipa::path(
+    patch, path = "/api/v1/channel-bots/{id}",
+    operation_id = "channel_update_bot",
+    params(("id" = String, Path)),
+    request_body = UpdateChannelBotRequest,
+    responses((status = 200, body = ChannelBotDetailResponse)),
+    tag = "Channel bots"
+)]
 pub async fn update_bot(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1709,6 +1797,13 @@ pub async fn update_bot(
 }
 
 /// GET /api/v1/channel-bots
+#[utoipa::path(
+    get, path = "/api/v1/channel-bots",
+    operation_id = "channel_list_bots",
+    params(ChannelBotListQuery),
+    responses((status = 200, body = ChannelBotListResponse)),
+    tag = "Channel bots"
+)]
 pub async fn list_bots(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1776,6 +1871,13 @@ pub async fn list_bots(
 }
 
 /// GET /api/v1/channel-bots/{id}
+#[utoipa::path(
+    get, path = "/api/v1/channel-bots/{id}",
+    operation_id = "channel_get_bot",
+    params(("id" = String, Path)),
+    responses((status = 200, body = ChannelBotReadResponse)),
+    tag = "Channel bots"
+)]
 pub async fn get_bot(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1870,6 +1972,13 @@ pub async fn get_bot(
 }
 
 /// DELETE /api/v1/channel-bots/{id}
+#[utoipa::path(
+    delete, path = "/api/v1/channel-bots/{id}",
+    operation_id = "delete_channel_bot",
+    params(("id" = String, Path)),
+    responses((status = 200, body = DeleteChannelBotResponse), (status = 204, description = "Deleted without a cleanup receipt")),
+    tag = "Channel bots"
+)]
 pub async fn delete_bot(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1930,6 +2039,13 @@ pub async fn delete_bot(
 }
 
 /// POST /api/v1/channel-bots/{id}/verify
+#[utoipa::path(
+    post, path = "/api/v1/channel-bots/{id}/verify",
+    operation_id = "channel_verify_bot",
+    params(("id" = String, Path)),
+    responses((status = 200, body = VerifyBotResponse)),
+    tag = "Channel bots"
+)]
 pub async fn verify_bot(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1949,6 +2065,13 @@ pub async fn verify_bot(
 }
 
 /// GET /api/v1/channel-bots/{id}/health
+#[utoipa::path(
+    get, path = "/api/v1/channel-bots/{id}/health",
+    operation_id = "channel_health",
+    params(("id" = String, Path)),
+    responses((status = 200, body = ChannelBotHealthResponse)),
+    tag = "Channel bots"
+)]
 pub async fn health(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1973,6 +2096,13 @@ pub async fn health(
 /// POST /api/v1/channel-bots/{id}/resubscribe
 ///
 /// Re-registers the platform webhook subscription, then reads it back live.
+#[utoipa::path(
+    post, path = "/api/v1/channel-bots/{id}/resubscribe",
+    operation_id = "channel_resubscribe",
+    params(("id" = String, Path)),
+    responses((status = 200, body = ChannelBotHealthResponse)),
+    tag = "Channel bots"
+)]
 pub async fn resubscribe(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -2516,6 +2646,24 @@ mod tests {
             .unwrap();
             let Json(detail) = get_bot(State(state.clone()), auth(), id()).await.unwrap();
             let Json(health) = health(State(state.clone()), auth(), id()).await.unwrap();
+            crate::api_docs::contract_tests::check_json(
+                "/api/v1/channel-bots/{id}",
+                "get",
+                "200",
+                &serde_json::to_value(&detail).unwrap(),
+            );
+            crate::api_docs::contract_tests::check_json(
+                "/api/v1/channel-bots/{id}/verify",
+                "post",
+                "200",
+                &serde_json::to_value(&verified).unwrap(),
+            );
+            crate::api_docs::contract_tests::check_json(
+                "/api/v1/channel-bots/{id}/health",
+                "get",
+                "200",
+                &serde_json::to_value(&health).unwrap(),
+            );
             let detail = match detail {
                 ChannelBotReadResponse::Management(detail) => detail,
                 _ => panic!("owner must receive management detail"),

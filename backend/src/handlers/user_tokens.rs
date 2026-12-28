@@ -8,7 +8,7 @@ use axum::{
 };
 use mongodb::bson::doc;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
@@ -71,14 +71,16 @@ pub struct UserTokenListResponse {
     pub tokens: Vec<UserTokenResponse>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct OAuthInitiateResponse {
     pub authorization_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub attempt_nonce: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Default, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct OAuthInitiateQuery {
     pub flow: Option<String>,
     pub app_return_uri: Option<String>,
@@ -381,6 +383,24 @@ async fn resolve_api_key_for_auth_flow(
     Ok(Some(key))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/providers/{provider_id}/connect/oauth",
+    params(
+        ("provider_id" = String, Path, description = "Provider configuration ID"),
+        OAuthInitiateQuery
+    ),
+    responses(
+        (status = 200, description = "Provider authorization URL", body = OAuthInitiateResponse),
+        (status = 400, description = "Invalid provider or OAuth parameters", body = crate::errors::ErrorResponse),
+        (status = 401, description = "Unauthorized", body = crate::errors::ErrorResponse),
+        (status = 403, description = "Provider connection is outside the caller's authority", body = crate::errors::ErrorResponse),
+        (status = 404, description = "Provider not found", body = crate::errors::ErrorResponse),
+        (status = 429, description = "Rate limited", body = crate::errors::ErrorResponse),
+        (status = 500, description = "Internal error", body = crate::errors::ErrorResponse)
+    ),
+    tag = "Provider Connections"
+)]
 /// GET /api/v1/providers/{provider_id}/connect/oauth
 pub async fn initiate_oauth_connect(
     State(state): State<AppState>,
@@ -2884,6 +2904,12 @@ mod tests {
         .await
         .unwrap();
 
+        crate::api_docs::contract_tests::check_json(
+            "/api/v1/providers/{provider_id}/connect/oauth",
+            "get",
+            "200",
+            &serde_json::to_value(&response).unwrap(),
+        );
         assert!(response.attempt_nonce.is_none());
         let response_json = serde_json::to_value(&response).expect("serialize initiate response");
         assert!(

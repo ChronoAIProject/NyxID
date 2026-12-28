@@ -337,6 +337,11 @@ pub fn immutable_entry_matches(left: &AuditLog, right: &AuditLog) -> bool {
         && left.created_at.timestamp_millis() == right.created_at.timestamp_millis()
 }
 
+fn pre_chain_filter() -> mongodb::bson::Document {
+    // Equality admits the partial index. Only an absent sequence predates the chain.
+    doc! { "seq": { "$eq": null, "$exists": false } }
+}
+
 pub async fn verify_chain(
     db: &mongodb::Database,
     key: &[u8],
@@ -367,9 +372,7 @@ pub async fn verify_chain(
     }
 
     let collection = db.collection::<AuditLog>(AUDIT_LOG);
-    let pre_chain_count = collection
-        .count_documents(doc! { "seq": { "$exists": false } })
-        .await?;
+    let pre_chain_count = collection.count_documents(pre_chain_filter()).await?;
     let tail = read_tail(db).await?;
     let head_seq = tail.as_ref().map(|tail| tail.seq);
     let head_hash = tail.map(|tail| tail.entry_hash);
@@ -970,6 +973,46 @@ mod tests {
         let break_info = report.break_info.expect("break");
         assert_eq!(break_info.break_seq, 2);
         assert_eq!(break_info.break_kind, AuditChainBreakKind::Gap);
+    }
+
+    #[tokio::test]
+    async fn pre_chain_count_selects_absent_sequences_from_the_partial_index() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("audit_pre_chain_count").await;
+        let rows = db.collection::<Document>(AUDIT_LOG);
+        rows.insert_many([
+            doc! {},
+            doc! {"seq":null},
+            doc! {"seq":0_i64},
+            doc! {"seq":1_i64},
+        ])
+        .await
+        .unwrap();
+        assert_eq!(rows.count_documents(pre_chain_filter()).await.unwrap(), 1);
+        rows.create_index(
+            mongodb::IndexModel::builder()
+                .keys(doc! {"seq":-1})
+                .options(
+                    mongodb::options::IndexOptions::builder()
+                        .partial_filter_expression(doc! {"seq":null})
+                        .build(),
+                )
+                .build(),
+        )
+        .await
+        .unwrap();
+        let plan = db
+            .run_command(doc! {"explain":{
+                "find":AUDIT_LOG,"filter":pre_chain_filter()
+            },"verbosity":"executionStats"})
+            .await
+            .unwrap();
+        let stats = plan.get_document("executionStats").unwrap();
+        assert_eq!(stats.get_i32("nReturned").unwrap(), 1);
+        assert_eq!(stats.get_i32("totalDocsExamined").unwrap(), 2);
+        rows.insert_one(doc! {}).await.unwrap();
+        assert_eq!(rows.count_documents(pre_chain_filter()).await.unwrap(), 2);
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

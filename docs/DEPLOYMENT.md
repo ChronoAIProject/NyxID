@@ -755,6 +755,8 @@ continue. Other ordinary requests have no drain rejection. `/ready` never
 accesses the database. Readiness also returns 503 during a
 [lease-controlled withdrawal](#mongodb-pool-saturation). The staging platform,
 load balancer and chrono-probe can use the same empty-body signal.
+The request log records a readiness 503 with its reason, at `INFO` while the
+server drains and at `ERROR` while the database pool is stalled, even during a drain.
 Monitor MongoDB availability separately (see
 [Health and readiness contract](HEALTH_READINESS.md)).
 
@@ -1086,7 +1088,14 @@ mongodb://user:pass@host1:27017,host2:27017,host3:27017/nyxid?authSource=admin&r
 
 ### Automatic Setup
 
-NyxID creates all required collections and indexes automatically on first startup via `db::ensure_indexes()`. No manual migration steps are needed for fresh installations.
+NyxID installs the startup schema with `db::ensure_indexes()` and the owner
+index helpers. Existing startup indexes stay in place. For collections listed
+in the startup index guard in `backend/src/db/index_tests/large_collections.rs`,
+register new indexes in `backend/src/db/background_indexes.rs`. A worker starts
+after both listeners serve, takes a renewable cluster lease per index, checks
+the live catalog and retries unfinished work. It stops waiting at drain.
+Readers using hints must check for the completed definition and handle its
+absence during rollout. Fresh installations require no manual steps.
 
 ### Upgrading large databases
 

@@ -75,7 +75,9 @@ escape; reduced motion changes size immediately. Accessibility focus enters the
 options and returns to the trigger on dismissal. Selected destinations wait for
 the bubble and native modal to dismiss. The Notifications row shows a single-line
 unread count capped at 99+. Android notification filters show their positive
-counts from the same summary and scroll horizontally when labels and counts
+counts from the same summary. When the [summary](../../docs/chat/12-notifications.md#http-contract)
+omits older activity, positive activity counts carry a trailing +. Needs you
+remains exact. Filters scroll horizontally when labels and counts
 exceed the available width. Thread, crew,
 channel-bot and Recents rows
 carry the unread counts the one notification summary attributes to them.

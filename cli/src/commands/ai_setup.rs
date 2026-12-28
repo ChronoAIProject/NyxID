@@ -1135,7 +1135,7 @@ fn status() -> Result<()> {
     let home_str = home.to_string_lossy();
 
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_header(["Agent", "Type", "Path", "Status"]);
 
     for tool in all_tools {

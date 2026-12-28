@@ -4303,6 +4303,13 @@ fn execute_resolved_proxy<'a>(
             None
         };
         if let Some(model_request) = &model_request {
+            // The gateway already marks its outer span for a pool callback.
+            // Keep observing each member attempt without counting it again.
+            if !model_request.is_setup()
+                && request.extensions().get::<PoolGatewayIngress>().is_none()
+            {
+                crate::turn_trace::current_milestone(Stage::Model);
+            }
             request.extensions_mut().insert(model_request.clone());
         }
         let result = crate::services::assistant_model_observer::CURRENT_MODEL
@@ -5700,6 +5707,18 @@ async fn execute_resolved_proxy_inner<'a>(
             &operation,
         );
 
+    if let Some(receipt) = assistant_approval_slot.as_mut()
+        && matches!(
+            target.catalog_slug.as_deref(),
+            Some("api-github" | "api-github-pat")
+        )
+        && method_str == "POST"
+        && path.ends_with("/pending_deployments")
+        && let Some(admission) = assistant_decision.admission.as_ref()
+    {
+        receipt.use_admission_summary(admission);
+    }
+
     if let Err(error) = crate::services::agent_operation_scope_service::check_guest_approval(
         (operation_guest || channel_guest_sheets.is_some()) && channel_guest_skill.is_none(),
         &approval_outcome,
@@ -6273,16 +6292,14 @@ async fn execute_resolved_proxy_inner<'a>(
             Err(e) if node_route.is_some() => {
                 tracing::debug!(
                     service_id = %service_id,
-                    error = %e,
+                    error_code = e.error_code(),
                     "Server-side provider credentials unavailable; \
                      node agent will inject credentials"
                 );
                 vec![]
             }
             Err(e) => {
-                return Err(AppError::BadRequest(format!(
-                    "Provider credentials not available: {e}"
-                )));
+                return Err(delegation_service::dispatch_error(e));
             }
         }
     };
@@ -17392,25 +17409,27 @@ pub(crate) mod proxy_resolution_integration_tests {
             State(state.clone()),
             crate::test_utils::test_auth_user(&user_id),
             crate::telemetry::TelemetryContext::default(),
-            axum::Json(crate::handlers::api_keys::CreateApiKeyRequest {
-                name: "scoped-proxy-key".to_string(),
-                scopes: Some("proxy".to_string()),
-                expires_at: None,
-                never_expires: false,
-                description: None,
-                allowed_service_ids: vec![allowed_service.id.clone()],
-                allowed_node_ids: vec![allowed_node.id.clone()],
-                allow_all_services: None,
-                allow_auto_connected_services: None,
-                allow_all_nodes: None,
-                rate_limit_per_second: None,
-                rate_limit_burst: None,
-                platform: Some("codex".to_string()),
-                callback_url: None,
-                target_org_id: None,
-                scope_plan_digest: None,
-                selected_operations: Vec::new(),
-            }),
+            crate::handlers::creation::Creation::unkeyed(
+                crate::handlers::api_keys::CreateApiKeyRequest {
+                    name: "scoped-proxy-key".to_string(),
+                    scopes: Some("proxy".to_string()),
+                    expires_at: None,
+                    never_expires: false,
+                    description: None,
+                    allowed_service_ids: vec![allowed_service.id.clone()],
+                    allowed_node_ids: vec![allowed_node.id.clone()],
+                    allow_all_services: None,
+                    allow_auto_connected_services: None,
+                    allow_all_nodes: None,
+                    rate_limit_per_second: None,
+                    rate_limit_burst: None,
+                    platform: Some("codex".to_string()),
+                    callback_url: None,
+                    target_org_id: None,
+                    scope_plan_digest: None,
+                    selected_operations: Vec::new(),
+                },
+            ),
         )
         .await
         .expect("create scoped key");
@@ -18969,13 +18988,26 @@ pub(crate) mod nyxbot_readiness_tests {
             "prompt_cache_key":"thread-1","text":{"verbosity":"medium"}
         })
         .to_string();
-        let response = model_call(&f.state, &auth, body)
+        let context =
+            crate::turn_trace::TurnContext::for_turn(&row.active_turn.as_ref().unwrap().turn_id);
+        let (bytes, trace) = crate::turn_trace::capture(async {
+            let response = crate::turn_trace::response(
+                context,
+                crate::turn_trace::Stage::Proxy,
+                model_call(&f.state, &auth, body),
+            )
             .await
             .expect("conversation-key model call must reach the upstream");
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+        })
+        .await;
+        let markers: Vec<_> = trace.iter().filter(|r| r["stage"] == "model").collect();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0]["span_id"], trace[0]["span_id"]);
+        assert_eq!(trace.last().unwrap()["phase"], "end");
         let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response["id"], "resp_1");
         assert_eq!(

@@ -9,6 +9,8 @@ use crate::{
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
 
+mod app_plans;
+
 const WS: &str = "wsp_00000000000000000000000000";
 const MEMBER: &str = "mem_00000000000000000000000000";
 const PRIVATE: &str = "rtm_00000000000000000000000002";
@@ -163,7 +165,19 @@ fn respond(
             r.connections.push(v.clone());
             v
         }
-        ("GET", p) if p.ends_with("/agents") => json!({"items":r.agents}),
+        ("GET", p) if p.ends_with("/agents") => {
+            let mut items = r.agents.clone();
+            if !req
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "may_start_for" && v == "new")
+            {
+                for row in &mut items {
+                    row.as_object_mut().unwrap().remove("last_seen_at");
+                }
+            }
+            json!({"items":items})
+        }
         ("GET", p) if p.contains("/agents/") => {
             let mut row = r
                 .agents
@@ -196,6 +210,32 @@ fn respond(
             r.agents.push(v.clone());
             v
         }
+        ("DELETE", p) if p.contains("/keys/") => {
+            assert!(req.headers.get("acting-as").is_none() && req.body.is_empty());
+            let agent = r
+                .agents
+                .iter_mut()
+                .find(|a| p.contains(a["id"].as_str().unwrap()))
+                .unwrap();
+            let key = p.rsplit('/').next().unwrap();
+            agent["key_ids"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|k| k != key);
+            return ResponseTemplate::new(204);
+        }
+        ("PUT", p)
+            if p.contains("/keys/")
+                && r.agents.iter().any(|a| {
+                    !p.contains(a["id"].as_str().unwrap())
+                        && a["key_ids"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!(p.rsplit('/').next().unwrap()))
+                }) =>
+        {
+            return ResponseTemplate::new(409).set_body_json(json!({"code":"already_exists"}));
+        }
         ("PUT", p) if p.contains("/agents/") => {
             assert!(req.headers.get("acting-as").is_none() && req.body.is_empty());
             let agent = r
@@ -203,7 +243,11 @@ fn respond(
                 .iter_mut()
                 .find(|a| p.contains(a["id"].as_str().unwrap()))
                 .unwrap();
-            agent["key_ids"] = json!([p.rsplit('/').next().unwrap()]);
+            let id = p.rsplit('/').next().unwrap();
+            let keys = agent["key_ids"].as_array_mut().unwrap();
+            if !keys.contains(&json!(id)) {
+                keys.push(json!(id));
+            }
             agent.clone()
         }
         ("POST", p) if p.ends_with("/departments") => {
@@ -293,6 +337,7 @@ fn creation(card: &Value, start_goal: bool) -> Request {
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
         confirm_coordinator: true,
+        confirm_team: false,
         start_goal,
     })
 }
@@ -871,12 +916,142 @@ async fn creation_recovers_a_retry_deadline_without_resending_after_expiry() {
 }
 
 #[tokio::test]
+async fn workspace_private_agent_rotates_only_owned_live_service_keys() {
+    use crate::models::{downstream_service, user_service};
+    use crate::services::assistant_workspaces::{operations, tests::client};
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let db = &f.state.db;
+    client(&f.state, "receiver").await.unwrap();
+    let mut service = downstream_service::test_helpers::dummy_service();
+    service.id = Uuid::new_v4().to_string();
+    service.is_active = true;
+    service.introspection_client_ids = Some(vec!["receiver".into()]);
+    db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&service)
+        .await
+        .unwrap();
+    let mut connection = crate::test_utils::test_user_service(
+        &Uuid::new_v4().to_string(),
+        &f.owner,
+        "resource",
+        &Uuid::new_v4().to_string(),
+        Some(&service.id),
+        None,
+    );
+    connection.source = Some("auto_provision".into());
+    db.collection::<user_service::UserService>(user_service::COLLECTION_NAME)
+        .insert_one(connection)
+        .await
+        .unwrap();
+    let old = fixtures::ordinary_key(&f).await;
+    let new = fixtures::ordinary_key(&f).await;
+    let denied = fixtures::ordinary_key(&f).await;
+    let stolen = fixtures::ordinary_key(&f).await;
+    let keys = db.collection::<Document>(api_key::COLLECTION_NAME);
+    keys.update_one(doc!{"_id":&denied},doc!{"$set":{"allow_all_services":false,"allowed_service_ids":[],"allow_auto_connected_services":false}}).await.unwrap();
+    keys.update_one(
+        doc! {"_id":&stolen},
+        doc! {"$set":{"user_id":Uuid::new_v4().to_string()}},
+    )
+    .await
+    .unwrap();
+    let agent = format!("agt_{:026}", 1);
+    {
+        let mut r = records.lock().unwrap();
+        r.member_role = Some("member".into());
+        r.place = json!({"name":"Studio","state":"active","id":WS,"owner":{"type":"person","id":f.owner},"revision":1});
+        r.runtime = json!({"id":PRIVATE,"owner_subject":f.owner,"principal":f.owner,"visibility":"private","state":"active","name":"External"});
+        r.agents.push(json!({"id":agent,"name":"Editor","runtime_id":PRIVATE,"external_id":"self-registered",
+            "owner":{"type":"member","id":MEMBER},"access":"owner","state":"active","enabled":true,"key_ids":[]}));
+        r.agents
+            .push(json!({"id":format!("agt_{:026}",2),"key_ids":[new]}));
+    }
+    let read = || {
+        operations::read(
+            &f.state,
+            person,
+            serde_json::from_value(json!({"view":"agent_keys","workspace":WS,"agent":agent}))
+                .unwrap(),
+        )
+    };
+    let change = |kind: &str, id: &str| {
+        operations::change(
+            &f.state,
+            person,
+            serde_json::from_value(json!({"workspace":WS,"key":Uuid::new_v4(),
+        "action":{"kind":kind,"agent":agent,"key_id":id}}))
+            .unwrap(),
+        )
+    };
+    let available = Box::pin(read()).await.unwrap();
+    let available = available["available"].as_array().unwrap();
+    assert!(
+        available
+            .iter()
+            .all(|v| v["id"] != stolen && v.as_object().unwrap().len() == 3)
+    );
+    assert!(
+        available
+            .iter()
+            .any(|v| v["id"] == old && v["allowed"] == true)
+    );
+    assert!(
+        available
+            .iter()
+            .any(|v| v["id"] == denied && v["allowed"] == false)
+    );
+    let link = "link_agent_key";
+    let remove = "remove_agent_key";
+    assert!(Box::pin(change(link, &stolen)).await.is_err());
+    assert!(matches!(
+        Box::pin(change(link, &denied)).await,
+        Err(Error::Reason(_, "key_service_denied"))
+    ));
+    assert!(matches!(
+        Box::pin(change(link, &new)).await,
+        Err(Error::Reason(_, "key_taken"))
+    ));
+    records.lock().unwrap().agents.pop();
+    Box::pin(change(link, &old)).await.unwrap();
+    Box::pin(change(link, &new)).await.unwrap();
+    assert_eq!(
+        records.lock().unwrap().agents[0]["key_ids"],
+        json!([old, new])
+    );
+    keys.update_one(doc! {"_id":&old}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert_eq!(
+        Box::pin(read()).await.unwrap()["linked"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    Box::pin(change(remove, &old)).await.unwrap();
+    assert_eq!(records.lock().unwrap().agents[0]["key_ids"], json!([new]));
+    assert!(matches!(
+        Box::pin(change(link, &old)).await,
+        Err(Error::Reason(_, "key_inactive"))
+    ));
+    records.lock().unwrap().runtime["visibility"] = json!("public");
+    assert!(Box::pin(read()).await.is_err());
+    assert!(Box::pin(change(remove, &new)).await.is_err());
+    records.lock().unwrap().runtime["visibility"] = json!("private");
+    records.lock().unwrap().agents[0]["owner"] = json!({"type":"workspace"});
+    assert!(Box::pin(read()).await.is_err());
+    assert!(Box::pin(change(remove, &new)).await.is_err());
+    assert_eq!(records.lock().unwrap().agents[0]["key_ids"], json!([new]));
+}
+
+#[tokio::test]
 async fn workspace_computer_draft_creates_two_agents_and_one_verified_settings_file() {
     let (mut f, person) = fixture().await;
     let (_server, records) = serve(&mut f).await;
     let mut p = plan(&f.chat.agent_id);
     p["agents"] = json!([
-        {"kind":"connected","ref":"chief","name":"Coder","job":"Write code"},
+        {"kind":"connected","ref":"chief","name":"Coder","job":"Write code","program":"codex","repository_access":"edit"},
         {"kind":"connected","ref":"review","name":"Reviewer","job":"Check code"}
     ]);
     p["departments"] = json!([]);
@@ -920,6 +1095,11 @@ async fn workspace_computer_draft_creates_two_agents_and_one_verified_settings_f
         )
     };
     let file = Box::pin(read()).await.unwrap();
+    assert_eq!(
+        file["agents"][0]["plan"],
+        json!({"program":"codex","repository_access":"edit"})
+    );
+    assert!(file["agents"][1].get("plan").is_none());
     let document = format!(
         "{}{}{}",
         file["header"].as_str().unwrap(),
@@ -1004,6 +1184,10 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
     p["departments"] = json!([]);
     let initial = reviewed(&f, person, &p).await;
     assert_eq!(initial["daily_starts"], 200);
+    assert_eq!(
+        initial["spend_limits"],
+        json!({"goal":"20000000","period":"100000000"})
+    );
     let id = proposal_id(&initial);
     let limit = |daily_starts| {
         Request::Edit(Edit {
@@ -1365,3 +1549,5 @@ async fn creation_idle_sweep_skips_readiness_and_worker_waits_for_share_without_
 
 mod computer;
 mod leadership;
+
+mod mounted;

@@ -61,7 +61,7 @@ function status(agent: Agent) {
   if (grant.used_today >= grant.daily_limit) return t("Daily limit reached. Resets {{date}}.", { date: when(grant.resets_at) });
   if (grant.used_total >= grant.total_limit) return t("No starts left");
   if (obstacles.includes("disconnected")) return t("Waiting for a workspace connection.");
-  if (obstacles.includes("offline")) return t("The agent is offline. Work will wait.");
+  if (obstacles.includes("offline")) return t("The agent is offline. Unclaimed work may be reassigned or need a decision.");
   if (obstacles.length) return t("Linked but can’t take work yet");
   return t("May start work until {{date}}", { date: when(grant.expires_at) });
 }

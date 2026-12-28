@@ -1,4 +1,4 @@
-use super::AppError;
+use super::{AppError, ProviderConnectionFailure};
 
 impl AppError {
     /// Only stable proxy refusals qualify. Keep this match exhaustive: adding an
@@ -71,12 +71,15 @@ impl AppError {
             Self::OperationScope { source, .. } | Self::InvocationDiagnostic { source, .. } => {
                 source.counts_for_refusal_throttle()
             }
+            Self::ProviderConnection { reason, .. } => matches!(reason,
+                ProviderConnectionFailure::Missing | ProviderConnectionFailure::Ended),
             Self::Unauthorized(_)
             | Self::OAuthAuthorityUnavailable
             | Self::SkillRead(_)
             | Self::AssistantMissingAccess(_)
             | Self::AssistantActionRefusal(_)
             | Self::Conflict(_)
+            | Self::CreationConflict(_)
             | Self::SkillsetConflict(_)
             | Self::CmaSandboxSlotOccupied { .. }
             | Self::SkillPublication(_)

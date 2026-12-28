@@ -481,7 +481,7 @@ struct NodeConnection {
 /// Negotiated capability flags. Default is "legacy agent": every
 /// feature disabled, preserving pre-migration behavior for nodes that
 /// haven't been upgraded yet.
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, utoipa::ToSchema)]
 pub struct NodeCapabilitiesFlags {
     pub http_cancellation: bool,
     pub http_signature_v2: bool,
@@ -490,6 +490,7 @@ pub struct NodeCapabilitiesFlags {
     pub credential_target_update_v1: bool,
     pub remote_credential_crypto_v1: bool,
     pub machine_execution_approval_v1: bool,
+    #[schema(required)]
     pub proxy_max_body_size: Option<usize>,
 }
 

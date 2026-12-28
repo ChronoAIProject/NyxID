@@ -161,6 +161,29 @@ async fn record_tool(db: &Database, row: &Run) {
     );
 }
 
+#[tokio::test]
+async fn switching_off_after_an_action_explains_the_authorization_pause() {
+    registration::TEST_READY.scope((),Box::pin(async {
+        let (state, _, stub, server) = guild::sync::tests::fixture().await;
+        let db = &state.db;
+        let (held, session) = ready(&state).await;
+        let (row, thread) = start(&state, &Driver::default(), &held, &session).await;
+        record_tool(db, &row).await;
+        refresh::complete(db, &thread).await;
+        let settled = store::owned(db, &row).await.unwrap();
+        stub.switch_off_now.store(true, SeqCst);
+        assert!(!remote::start_allowed(db, &settled, &session.directory).await.unwrap());
+        let stopped = store::owned(db, &row).await.unwrap();
+        remote::settle(&state, db, &stopped, stopped.reason.as_deref()).await.unwrap();
+        assert!(stub.finish_paths.lock().unwrap()[0].ends_with("/pause"));
+        let pause = stub.finishes.lock().unwrap()[0].1.clone();
+        assert_eq!(pause["until"]["type"], "authorization");
+        assert_eq!(pause["until"]["reason"],"agent is paused or switched off. When it is switched on again, check what happened, then resume the work.");
+        server.abort();
+        db.drop().await.unwrap();
+    })).await
+}
+
 async fn after_failure(code: &str, with_tool: bool, wrong_item: bool, expect_pause: bool) {
     let check = async {
         let (state, _, stub, server) = guild::sync::tests::fixture().await;

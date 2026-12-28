@@ -89,20 +89,24 @@ async fn source_snapshot_loaded(db: &Database, owner: &str) {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[schema(as = MachineGrantAssignment)]
 #[serde(deny_unknown_fields)]
 pub struct GrantAssignment {
+    #[schema(value_type = crate::api_docs::MachineCapabilities)]
     pub capabilities: Capabilities,
     pub file_roots: Vec<String>,
     #[serde(default)]
     pub service_ids: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[schema(as = MachineGrantSelection)]
 #[serde(deny_unknown_fields)]
 pub struct GrantSelection {
     /// Human consent only. External authority does not yet carry contexts.
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     pub separation: Option<nyxid_machine::context::Choice>,
     #[serde(default)]
     pub legacy_warning_acknowledged: bool,
@@ -114,7 +118,8 @@ pub struct GrantSelection {
 /// Stable, intentionally coarse reasons safe for owner-facing projections.
 /// These values never contain source identifiers, secrets, database errors, or
 /// token state. A missing reason on a valid value means the live check passed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[schema(as = MachineValidityReason)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidityReason {
     Missing,

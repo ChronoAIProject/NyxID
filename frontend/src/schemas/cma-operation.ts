@@ -16,6 +16,9 @@ export const cmaOperationSchema = z.object({
   monitor_name: z.string(),
   created_at: z.string(),
   checked_at: z.string().nullable(),
+  first_task: z.enum([
+    "pending", "completed", "failed", "needs_attention", "waiting_approval", "cancelled",
+  ]).optional().catch(undefined),
   setup_progress: z.enum(["pending", "created"]).optional().catch(undefined),
   setup_requirement: cmaSandboxSchema.shape.setup_requirement,
   cma_url: z.string().nullish(),

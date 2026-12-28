@@ -247,8 +247,8 @@ async fn org_deletion_request_command_counts() {
     );
     assert_eq!(
         commands.len(),
-        91,
-        "includes workspace share revocation, work and answer retirement, review deletion, thread discovery and key recheck, one identity receiver probe, the saved-login receipt delete from #3427, billing and assistant settings cleanup, pending-transfer discovery, transactional funding-link revocation, and scoped role cleanup"
+        92,
+        "includes workspace share revocation, work and answer retirement, review deletion, thread discovery and key recheck, one identity receiver probe, the saved-login and creation receipt deletes, billing and assistant settings cleanup, pending-transfer discovery, transactional funding-link revocation, and scoped role cleanup"
     );
     for (command, collection, expected) in [
         ("update", "guild_runs", 2),
@@ -360,8 +360,8 @@ async fn org_deletion_retry_reuses_relayed_marker_without_second_requested_event
     );
     assert_eq!(
         commands.len(),
-        90,
-        "retry repeats workspace revocation, retirement, review cleanup, thread discovery and key recheck, other cleanup and the receiver probe, including the saved-login receipt delete from #3427, and reuses the existing requested intent marker"
+        91,
+        "retry repeats workspace revocation, retirement, review cleanup, thread discovery and key recheck, other cleanup and the receiver probe, including the saved-login and creation receipt deletes, and reuses the existing requested intent marker"
     );
     relay_twice(&f).await;
     assert_eq!(count(&f, "audit_log", REQUESTED).await, 1);

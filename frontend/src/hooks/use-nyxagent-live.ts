@@ -4,6 +4,7 @@ import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { nyxBotGroupKeys } from "@/hooks/use-nyxbot-groups";
 import { notificationQueryKeys } from "@/hooks/use-assistant-notifications";
 import { listenNyxAgentLive, type NyxAgentLiveEvent } from "@/lib/assistant/nyxagent-live";
+import type { NyxAgentHistory } from "@/schemas/assistant-nyxagent";
 import { useAuthStore } from "@/stores/auth-store";
 
 /** The open thread or group refreshes this quickly after a change. */
@@ -53,6 +54,16 @@ export function nyxAgentLiveRefresh(
           : [],
       };
     }
+    case "workspace":
+      return {
+        now: [
+          nyxBotQueryKeys.history(userId, event.id),
+          nyxBotQueryKeys.proposals(userId, event.id),
+          [...nyxBotQueryKeys.root(userId), "workspace-card", event.id],
+          [...nyxBotQueryKeys.root(userId), "workspace-pending"],
+        ],
+        lists: [],
+      };
     case "group":
       return {
         now: [nyxBotGroupKeys.messages(userId, event.id)],
@@ -106,7 +117,16 @@ function start(client: QueryClient, userId: string) {
   let deferredActivity: Promise<unknown> | undefined;
   const deferredFetches = new WeakSet<Promise<unknown>>();
   let stopped = false;
-  const pending = { now: new Map<string, QueryKey>(), lists: new Map<string, QueryKey>() };
+  type Refresh = { key: QueryKey; skipSetup: boolean };
+  const pending = { now: new Map<string, Refresh>(), lists: new Map<string, Refresh>() };
+  // Connections can alternate between replicas. Each cursor is valid
+  // only until that replica sees another change for this owner.
+  const workspaceCursors = new Set<string>();
+  const wake = new Set<string>();
+  function queue(batch: Map<string, Refresh>, key: QueryKey, skipSetup = false) {
+    const id = JSON.stringify(key);
+    if (!skipSetup || !batch.has(id)) batch.set(id, { key, skipSetup });
+  }
   const timers: { now?: ReturnType<typeof setTimeout>; lists?: ReturnType<typeof setTimeout> } =
     {};
   const scheduleActivity = () => {
@@ -155,11 +175,12 @@ function start(client: QueryClient, userId: string) {
     timers[which] = undefined;
     const batch = [...pending[which].values()];
     pending[which].clear();
-    for (const key of batch) {
+    for (const { key, skipSetup } of batch) {
       const filters = {
         queryKey: key,
         ...(key.length === 3
-          ? { predicate: (query: { queryKey: QueryKey }) => query.queryKey[3] !== activityKey[3] }
+          ? { predicate: (query: { queryKey: QueryKey; meta?: Record<string, unknown>; state: { status: string } }) =>
+              query.queryKey[3] !== activityKey[3] && !(skipSetup && query.meta?.workspaceSetup && query.state.status === "success") }
           : {}),
       };
       // If a matching query is already mid-flight (e.g. a pre-decision history
@@ -171,7 +192,7 @@ function start(client: QueryClient, userId: string) {
             deferredFetches.add(inFlight);
             const retry = () => {
               if (stopped) return;
-              pending.now.set(JSON.stringify(key), key);
+              queue(pending.now, key, skipSetup);
               scheduleFlush("now");
             };
             void inFlight.then(retry, retry);
@@ -181,14 +202,34 @@ function start(client: QueryClient, userId: string) {
       // Never cancel a refresh already on its way: bursts would starve it.
       void client.invalidateQueries(filters, { cancelRefetch: false });
     }
+    if (which === "now") {
+      // Enable a dormant list after invalidation so a new button starts
+      // one read without waiting for the history request to settle.
+      for (const id of wake) {
+        client.setQueriesData<NyxAgentHistory>(
+          { queryKey: nyxBotQueryKeys.history(userId, id) },
+          page => page?.workspace_cards === false ? { ...page, workspace_cards: true } : page,
+        );
+      }
+      wake.clear();
+    }
   };
   const stop = listenNyxAgentLive((event) => {
+    if (event.type === "workspace") wake.add(event.id);
     const refresh = nyxAgentLiveRefresh(userId, event, seen);
     if (event.type === "ready" || event.type === "resync")
       retryUnavailable = true;
     if (refresh.activity) scheduleActivity();
-    for (const key of refresh.now) pending.now.set(JSON.stringify(key), key);
-    for (const key of refresh.lists) pending.lists.set(JSON.stringify(key), key);
+    const resumed = event.type === "ready" && !!event.workspace_cursor && workspaceCursors.has(event.workspace_cursor);
+    if (event.type === "resync" || event.type === "workspace" ||
+        (event.type === "ready" && (!event.workspace_cursor || (!resumed && workspaceCursors.size >= 16)))) {
+      workspaceCursors.clear();
+    }
+    if ((event.type === "ready" || event.type === "workspace") && event.workspace_cursor) {
+      workspaceCursors.add(event.workspace_cursor);
+    }
+    for (const key of refresh.now) queue(pending.now, key, resumed);
+    for (const key of refresh.lists) queue(pending.lists, key);
     if (pending.now.size) scheduleFlush("now");
     if (pending.lists.size) scheduleFlush("lists");
   });

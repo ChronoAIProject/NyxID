@@ -246,7 +246,7 @@ pub(super) async fn synthesis_authority(
         || claim.prior_run().is_none()
         || conversation.active_turn.is_some()
         || !conversation.automation_thread
-        || (claim.checkpoint.is_none() && claim.children.is_empty() && !claim.correction())
+        || (claim.marker.service_results.is_some() && !claim.marker.owner_kind.is_person())
     {
         return Err(AppError::AssistantTurnRequired);
     }

@@ -1,0 +1,243 @@
+import { useContext, useState, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { toast } from "sonner";
+import { z } from "zod";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useAppForm } from "@/components/ui/form";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
+import { useWorkspaceChange, useWorkspacePages, useWorkspaceRead, type Board, type Session } from "@/hooks/use-assistant-workspaces";
+import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
+import { ApiError } from "@/lib/api-error";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
+import { workspaceLabels } from "@/lib/assistant/workspace-labels";
+import { workspaceLimit } from "@/lib/assistant/workspace-limit";
+import { agent, department, mayReceiveWork, member, memberId, workItem, workspace, workspaceId, type Action, type Item } from "@/schemas/assistant_workspaces";
+import { useAuthStore } from "@/stores/auth-store";
+import { useCardTranslation } from "./card-language";
+import { DecisionCardInteractionBlocked } from "./decision-card-presentation";
+import { WorkspaceCosts } from "./workspace-costs";
+import { DirectoryStatus } from "./workspace-departments";
+import { offlineLabel } from "./workspace-map/model";
+
+const preview = z.object({
+  workspace: workspaceId, name: z.string(), conversation: z.string(), button: z.boolean(),
+  operation: z.enum(["archive", "restore", "copy", "restart"]), member: memberId, item: workItem.optional(),
+});
+type Operation = z.infer<typeof preview>["operation"];
+type Card = { proposal: string; conversation?: string; disabled?: boolean; deny?: () => Promise<unknown>; onResult?: (result: ReactNode) => void };
+
+function Outcome({ error }: { error: unknown }) {
+  const { t } = useCardTranslation();
+  const limit = error instanceof ApiError && workspaceLimit(error.errorResponse.error);
+  return <p role="alert" className="type-secondary text-destructive">
+    {limit || t("Check the current workspace and work before trying again.")}
+  </p>;
+}
+
+function Restored() {
+  const { t } = useCardTranslation();
+  return <p>{t("Check agent sharing and review any permissions that need confirmation. Send new invitations and ask withdrawn questions again. Schedules resume at the next occurrence.")}</p>;
+}
+
+function Consequences({ archive }: { archive: boolean }) {
+  const { t } = useCardTranslation();
+  if (!archive) return <Restored />;
+  return <div className="space-y-2">
+    <p>{t("Running and queued work can continue. Close open work first if you want it to stop.")}</p>
+    <p>{t("Open invitations end. Workspace questions are withdrawn. Questions on individual work items stay open.")}</p>
+    <p>{t("Computers stay connected. Agents shared through NyxID lose access and may need confirmation after restore.")}</p>
+    <p>{t("New work stops. Schedules skip missed times and webhook messages are lost while archived.")}</p>
+  </div>;
+}
+
+type Choice = { assignee?: string; due_at?: string };
+type Review = {
+  operation: Operation; item?: Item; board: Board; me?: string | null; busy: boolean;
+  send: (choice: Choice) => void; cancel?: ReactNode;
+};
+
+function WorkReview({ board, me, item, busy, send, cancel, restart }: Review & { item: Item; restart: boolean }) {
+  const { t } = useCardTranslation();
+  const [checks, setChecks] = useState(0);
+  const form = useAppForm({ defaultValues: { assignee: "", date: "" } });
+  const agents = useWorkspacePages({ ...board, view: "agents", filters: { may_start_for: "new" } }, agent, { staleTime: 0 });
+  const members = useWorkspacePages({ ...board, view: "members" }, member);
+  const departments = useWorkspacePages({ ...board, view: "departments" }, department);
+  const { names, people } = workspaceLabels(agents.rows, members.rows, me);
+  const choices = agents.rows.filter(a => a.id !== item.reviewer?.id && mayReceiveWork(a) &&
+    !(!a.supports_expected_values && item.expected_values?.some(v => v.required)))
+    .sort((a,b) => Number(!!a.may_start?.obstacles.length) - Number(!!b.may_start?.obstacles.length));
+  const teams = departments.rows.filter(d => d.state === "active" && d.routing !== "unknown");
+  const who = restart ? item.assignee?.id : form.watch("assignee");
+  const selected = (restart ? agents.rows : choices).find(a => a.id === who);
+  const team = teams.find(d => d.id === who);
+  const reviewer = item.leader_review ? t("Department lead") : item.reviewer?.id &&
+    (names.get(item.reviewer.id) ?? people.get(item.reviewer.id) ?? item.reviewer.id);
+  function submit({ date }: { date: string }) {
+    if (busy || (!restart && !selected && !team)) return;
+    const time = date ? new Date(date).getTime() : undefined;
+    if (time !== undefined && (!Number.isFinite(time) || time <= Date.now())) {
+      form.setError("date", { message: t("Choose a future date or leave it blank.") });
+      return;
+    }
+    send(restart ? {} : { assignee: who, due_at: time ? new Date(time).toISOString() : undefined });
+  }
+  return <form onSubmit={event => void form.handleSubmit(submit)(event)} className="min-w-0 space-y-3 [overflow-wrap:anywhere]">
+    <p className="type-body-strong"><bdi>{item.key} · {item.title}</bdi></p>
+    <div className="max-h-52 space-y-1 overflow-auto whitespace-pre-wrap type-secondary">
+      <p>{item.goal}</p>
+      {item.acceptance_criteria.map((criterion, index) => <p key={index}>{criterion}</p>)}
+      {reviewer && <p>{t("Reviewer: {{name}}", { name: reviewer })}</p>}
+      {item.expected_values?.map(v => <p key={v.name}>{v.name} · {v.type}{v.required && " *"} {v.choices?.join(", ")} {v.description}</p>)}
+    </div>
+    {restart ? <>
+      <p className="text-warning">{t("Check what the agent already did. Starting again may repeat those actions.")}</p>
+      <p>{selected ? names.get(selected.id) : team?.name ?? who}</p>
+    </> : <>
+      <p>{t("This creates a separate item without comments, results or parts.")}</p>
+      {item.unknown_review && <p className="text-warning">{t("This kind of review cannot be copied.")}</p>}
+      <Label className="block space-y-1"><span>{t("Assign to")}</span>
+        <NativeSelect required {...form.register("assignee")}>
+          <option value="">{t("Choose a worker")}</option>
+          {choices.map(a => <option key={a.id} value={a.id}>{names.get(a.id)}{a.may_start?.obstacles.includes("offline")
+            ? " · " + offlineLabel(a.last_seen_at) : a.may_start?.obstacles.includes("paused") ? " · " + t("Paused")
+            : a.may_start?.obstacles.includes("disconnected") ? " · " + t("Waiting for a workspace connection")
+              : a.may_start?.obstacles.length ? " · " + t("Work may have to wait") : ""}</option>)}
+          {teams.map(d => <option key={d.id} value={d.id}>{t("Department · {{name}}", {name: d.name})}</option>)}
+        </NativeSelect>
+      </Label>
+      <Label className="block space-y-1"><span>{t("New due date and time (optional)")}</span>
+        <Input type="datetime-local" {...form.register("date")} />
+      </Label>
+      {form.formState.errors.date && <p role="alert">{form.formState.errors.date.message}</p>}
+    </>}
+    <DirectoryStatus kind="agents" query={agents} />
+    <DirectoryStatus kind="departments" query={departments} />
+    {members.hasNextPage && <Button type="button" variant="ghost" onClick={() => void members.fetchNextPage()}>{t("Load more people")}</Button>}
+    <WorkspaceCosts board={board} checks={setChecks} owner={selected?.owner} member={me} department={team}
+      departmentId={restart ? item.department_id : undefined} item={restart ? item : undefined} />
+    <div className="flex flex-wrap gap-2">{cancel}
+      <Button type="submit" variant="primary" disabled={busy || checks > 0 || (!restart && !selected && !team)}>
+        {restart ? t("Start again") : t("Create work")}
+      </Button>
+    </div>
+  </form>;
+}
+
+function ReviewAction(props: Review) {
+  const { t } = useCardTranslation();
+  const { operation, item, cancel, busy, send } = props;
+  if (operation === "restart" || operation === "copy") {
+    return item ? <WorkReview {...props} item={item} restart={operation === "restart"} /> : <Outcome error={null} />;
+  }
+  const archive = operation === "archive";
+  return <>
+    <Consequences archive={archive} />
+    <div className="flex flex-wrap gap-2">{cancel}
+      <Button variant={archive ? "destructive" : "primary"} disabled={busy} onClick={() => send({})}>
+        {archive ? t("Confirm archive") : t("Restore workspace")}
+      </Button>
+    </div>
+  </>;
+}
+
+function PageAction({ board, name, operation, revision, item, me }: {
+  board: Board; name: string; operation: "archive" | "restore" | "copy"; revision?: number; item?: Item; me?: string | null;
+}) {
+  const { t } = useCardTranslation();
+  const [open, toggle] = useState(false);
+  const submit = useWorkspaceChange(board);
+  // The archived list carries no revision. Read it only for the opened row.
+  const current = useWorkspaceRead({ ...board, view: "workspace" }, workspace,
+    { enabled: open && revision === undefined, staleTime: 0 });
+  const reviewed = revision ?? (current.data?.state === "archived" && !current.data.stopped && !current.isError
+    ? current.data.revision : undefined);
+  const navigate = useNavigate();
+  const title = operation === "copy" ? t("Use as new work") : operation === "archive" ? t("Archive workspace") : t("Restore workspace");
+  return <>
+    <Button type="button" variant={operation === "archive" ? "destructive" : "default"} onClick={() => { submit.reset(); toggle(true); }}>{title}</Button>
+    <Dialog open={open} onOpenChange={next => { if (!submit.isPending) toggle(next); }}>
+      <DialogContent className="max-h-[90dvh] overflow-auto">
+        <DialogHeader><DialogTitle>{title} · <bdi>{name}</bdi></DialogTitle></DialogHeader>
+        {revision === undefined && current.isFetching ? <p role="status">{t("Loading…")}</p>
+          : !reviewed ? <Outcome error={current.error} /> : <ReviewAction operation={operation} board={board} me={me} item={item} busy={submit.isPending}
+          cancel={<Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => toggle(false)}>{t("Back")}</Button>}
+          send={({assignee, due_at}) => {
+            const action: Action | undefined = operation === "copy"
+              ? (assignee && item ? { kind: operation, item: item.id, revision: reviewed, assignee, due_at } : undefined)
+              : { kind: operation, revision: reviewed };
+            if (!action) return;
+            submit.mutate(action, { onSuccess: id => {
+                toggle(false);
+                if (operation === "copy" && id) void navigate({ to: "/assistant/workspaces", search: { workspace: board.workspace, item: id } });
+                if (operation === "restore") toast.success(t("Workspace restored."), { description: <Restored /> });
+                if (operation === "archive") toast.success(t("Workspace archived."));
+              } });
+          }} />}
+        {submit.isError && <Outcome error={submit.error} />}
+      </DialogContent>
+    </Dialog>
+  </>;
+}
+
+export function CopyWork({ board, item, member }: { board: Board; item: Item; member?: string | null }) {
+  return item.revision && <PageAction board={board} name={item.key} operation="copy" revision={item.revision} item={item} me={member} />;
+}
+
+export function WorkspaceLifecycle({ board, workspace }: { board: Board; workspace: { name: string; state: string; revision?: number } }) {
+  return <PageAction board={board} name={workspace.name} revision={workspace.revision}
+    operation={workspace.state === "archived" ? "restore" : "archive"} />;
+}
+
+function Done({ row, item }: { row: z.infer<typeof preview>; item?: string }) {
+  const { t } = useCardTranslation();
+  return row.operation === "archive" ? t("Workspace archived.")
+    : row.operation === "restore" ? <><p>{t("Workspace restored.")}</p><Restored /></>
+    : <Link to="/assistant/workspaces" search={{ workspace: row.workspace, item: item ?? row.item?.id }}>{t("Open work")}</Link>;
+}
+
+function Decision({ session, proposal, conversation, disabled, deny, onResult }: Card & { session: Session }) {
+  const { t } = useCardTranslation();
+  const query = useWorkspaceRead({ ...session, view: "workspace_action", filters: { proposal } }, preview, { staleTime: Infinity });
+  const submit = useWorkspaceChange(session, { onConfirmed: item => query.data && onResult?.(<Done row={query.data} item={item} />) });
+  const client = useQueryClient();
+  const [declining, decline] = useState(false);
+  const [failed, fail] = useState(false);
+  const busy = useContext(DecisionCardInteractionBlocked) || disabled || declining || submit.isPending || query.isFetching;
+  const cancel = deny && <Button type="button" variant="secondary" disabled={busy} onClick={async () => {
+    decline(true);
+    try { await deny(); } catch { fail(true); } finally { decline(false); }
+  }}>{t("Deny")}</Button>;
+  if (query.isPending) return <p role="status">{t("Loading…")}</p>;
+  const row = query.data;
+  if (!row || query.isError || row.button !== !deny || (row.button && row.conversation !== conversation) || submit.isError)
+    return <><Outcome error={submit.error ?? query.error} />{cancel}</>;
+  if (submit.isSuccess) return <div role="status"><Done row={row} item={submit.data} /></div>;
+  return <>
+    <p className="type-body-strong"><bdi>{row.name}</bdi></p>
+    {failed && <p role="alert">{t("Try again")}</p>}
+    <ReviewAction operation={row.operation} item={row.item} board={{ ...session, workspace: row.workspace }} me={row.member}
+      cancel={cancel} busy={busy} send={fields => submit.mutate({ kind: "workspace_action", proposal, expected: row.operation, ...fields }, {
+        onSuccess: () => {
+          if (deny) {
+            void client.invalidateQueries({ queryKey: nyxBotQueryKeys.history(session.user, row.conversation) });
+            void client.invalidateQueries({ queryKey: nyxBotQueryKeys.threads(session.user) });
+          }
+        },
+      })} />
+  </>;
+}
+
+export function WorkspaceDecision(props: Card) {
+  const { language } = useCardTranslation();
+  const user = useAuthStore(state => state.user?.id);
+  const revision = getAssistantIdentityRevision();
+  if (!user) return null;
+  return <section lang={language} className="space-y-3 rounded-xl border border-line bg-box p-4 type-body">
+    <Decision key={JSON.stringify([user, revision, props.proposal])} session={{ user, revision }} {...props} />
+  </section>;
+}

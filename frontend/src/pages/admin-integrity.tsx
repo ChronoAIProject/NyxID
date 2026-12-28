@@ -106,6 +106,16 @@ function ChainCard({ status }: { readonly status: ChainVerifyStatus }) {
             <dt className="text-muted-foreground">{translateUi("Last full pass")}</dt>
             <dd>{formatTimestamp(status.last_full_pass_at)}</dd>
           </div>
+          {status.chain === "audit_log" && status.head_seq != null ? (
+            <div>
+              <dt className="text-muted-foreground">{translateUi("Audit pass progress")}</dt>
+              <dd>
+                {status.cursor_seq === 1 && !broken && status.last_full_pass_at
+                  ? status.head_seq
+                  : Math.max(0, status.cursor_seq - 1)} / {status.head_seq}
+              </dd>
+            </div>
+          ) : null}
           <div>
             <dt className="text-muted-foreground">{translateUi("Entries last check")}</dt>
             <dd>{status.checked_entries}</dd>

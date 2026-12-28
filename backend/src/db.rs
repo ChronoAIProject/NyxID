@@ -1,3 +1,4 @@
+pub(crate) mod background_indexes;
 mod pool_monitor;
 pub(crate) use pool_monitor::{Monitor, RESTART_DRAIN, restart_exit_code};
 mod schema;
@@ -712,6 +713,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
         .await?;
 
     Box::pin(schema::ensure_agent_keys_indexes(db)).await?;
+    crate::services::idempotency_service::ensure_indexes(db).await?;
 
     // ── assistant_action_receipts ──
     // A user/action/request identity admits exactly one durable reservation.

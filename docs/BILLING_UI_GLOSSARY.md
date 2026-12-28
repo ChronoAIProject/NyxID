@@ -454,12 +454,19 @@ distinct from the history table's (`models/billing_topup_session.rs:7-13`):
 ## 5. Usage tab
 
 Backed by `GET /api/v1/billing/usage?period=`, aggregated from `usage_meter`.
-The API groups by service × layer × metric code × model × API key × ack state × billable state;
+The API groups detail by service × layer × metric code × model × API key × ack state × billable state;
 the overview compares service quantities visually, with grouped exploration available on demand.
 A service is identified by its id. Its rows can carry the catalog slug or the slug of the
 connection the call came in on, so the page shows each service under one name, category and
 filter entry, taken from the slug the catalog knows (else the alphabetically first). Services
 used, the category counts and the breakdown entries therefore reconcile.
+
+When `summarized_for_volume` is true, the time filter explains why some
+agent, API key and operation details are unavailable and suggests a shorter
+period. These rows share the service filter with retained detail. The model
+view shows the recorded rollup model and its cost. Only the agent and operation
+views use **Summarized usage**. These rows keep allowance units and have no
+acknowledgement status. Older permanent rows retain their age label.
 
 **Which rows exist:** a non-null `quantity` and a status of `finalized`, or `dead_letter`
 that was actually forwarded. Both wallet-backed and observability-only rows are included.

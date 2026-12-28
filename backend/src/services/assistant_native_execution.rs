@@ -334,29 +334,6 @@ pub async fn ssh_gate(
     Ok(decision)
 }
 
-pub async fn ssh_route(
-    state: &AppState,
-    row: &crate::models::user_service::UserService,
-) -> AppResult<super::node_routing_service::NodeRoute> {
-    let configured = super::node_routing_service::list_dispatchable_binding_node_ids(
-        &state.db,
-        &row.user_id,
-        row.catalog_service_id.as_deref().unwrap_or(&row.id),
-        &state.node_ws_manager,
-    )
-    .await?;
-    let primary = row
-        .node_id
-        .clone()
-        .filter(|id| !id.is_empty())
-        .or_else(|| configured.first().cloned())
-        .ok_or_else(|| AppError::NodeOffline("SSH has no credential node".into()))?;
-    Ok(super::node_routing_service::NodeRoute {
-        node_id: primary.clone(),
-        fallback_node_ids: configured.into_iter().filter(|id| id != &primary).collect(),
-    })
-}
-
 /// The attempted node is an execution principal. Recheck its exact configured
 /// identity and the live key's effective node grant after all intervening awaits.
 pub async fn verify_ssh_node(

@@ -356,6 +356,7 @@ fn check_mcp_allow(f: Fixture) -> futures::future::BoxFuture<'static, ()> {
         let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
         let id = connected(&f.state.db, &f.owner, "github", &address).await;
         let auto = connected(&f.state.db, &f.owner, "chrono-llm-public", &address).await;
+        let catalog = super::tests::insert_auto_connected_catalog(&f.state.db).await;
         f.state
             .db
             .collection::<mongodb::bson::Document>(crate::models::user_service::COLLECTION_NAME)
@@ -363,6 +364,7 @@ fn check_mcp_allow(f: Fixture) -> futures::future::BoxFuture<'static, ()> {
                 doc! {"_id": &auto},
                 doc! {"$set": {
                     "source": crate::models::user_service::AUTO_PROVISION_SOURCE,
+                    "catalog_service_id": catalog,
                 }},
             )
             .await
@@ -605,18 +607,29 @@ async fn chat_mcp_native_account_and_action_refusals_are_tool_results() {
     assert_eq!(list["total"], 1);
     assert_eq!(list["items"][0]["id"], target);
     // Subagents cannot change or delete account resources at all.
-    let refused = result(
-        call(
-            &f,
-            &auth,
-            "nyxid__delete_agent_key",
-            json!({"api_key_id": target}),
-        )
-        .await,
-        true,
+    let (body, trace) = crate::test_utils::traced_turn_post(
+        &f.state,
+        &f.row,
+        "/mcp",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"nyx__call_tool","arguments":{
+                "tool_name":"nyxid__delete_agent_key",
+                "arguments_json":json!({"api_key_id": target}).to_string()
+            }
+        }}),
     )
     .await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    let refused: Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(refused["error"], "orchestrator_only");
+    let end = trace
+        .iter()
+        .find(|r| r["stage"] == "mcp" && r["phase"] == "end")
+        .unwrap();
+    assert_eq!(end["outcome"], "rejected");
+    assert_eq!(end["tool_outcome"], "rejected");
+    assert_eq!(end["failure_kind"], "policy");
     // The orchestrator confirms destructive actions with the user by default.
     let auth = authenticate_id(&f, &f.nyxbot_thread).await;
     let action = result(
@@ -853,11 +866,35 @@ async fn subagents_request_platform_services_and_execute_after_allow() {
             // Both call shapes ask for the same card; nothing executes yet.
             let mut ids = Vec::new();
             for direct in [true, false] {
-                let response = if direct {
-                    direct_call(&f, &auth, name, json!({})).await
-                } else {
-                    call(&f, &auth, name, json!({})).await
-                };
+                let context =
+                    crate::turn_trace::TurnContext::for_turn(f.chat.turn_id.as_deref().unwrap());
+                let (response, trace) =
+                    crate::turn_trace::capture(crate::turn_trace::scope(context, async {
+                        if direct {
+                            direct_call(&f, &auth, name, json!({})).await
+                        } else {
+                            call(&f, &auth, name, json!({})).await
+                        }
+                    }))
+                    .await;
+                let end = trace.last().unwrap();
+                assert_eq!(end["tool_outcome"], "waiting", "{trace:?}");
+                assert_eq!(end["tool_family"], "service_execution");
+                let cards: Vec<_> = trace
+                    .iter()
+                    .filter(|r| r["stage"].as_str().unwrap().starts_with("acknowledgement_"))
+                    .collect();
+                assert_eq!(cards.len(), 1);
+                assert_eq!(
+                    cards[0]["stage"],
+                    if direct {
+                        "acknowledgement_created"
+                    } else {
+                        "acknowledgement_reused"
+                    }
+                );
+                assert_eq!(cards[0]["span_id"], end["span_id"]);
+                assert!(!json!(trace).to_string().contains(name));
                 let refusal = result(response, true).await;
                 assert_eq!(refusal["error"], "acknowledgement_required");
                 assert_eq!(refusal["kind"], "service");

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult, PENDING_CREDENTIAL_NODE_OFFLINE_CODE};
+use crate::handlers::creation::Creation;
 use crate::models::downstream_service::{
     COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService,
 };
@@ -21,6 +22,7 @@ use crate::models::node_pending_credential::{
     FanOutNodeState, InjectionMethod, NodePendingCredential, RemoteCryptoState,
 };
 use crate::mw::auth::{AuthMethod, AuthUser};
+use crate::services::idempotency_service;
 use crate::services::node_pending_credential_service::{
     IntegrityVerificationAudit, PendingCredentialIntegrityVerificationRequest,
 };
@@ -40,28 +42,30 @@ use crate::telemetry::{
 
 // --- Request types ---
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema, Serialize)]
 pub struct CreateRegistrationTokenRequest {
     pub name: String,
     pub owner_user_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[schema(as = NodeCreateBindingRequest)]
 pub struct CreateBindingRequest {
     pub service_id: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[schema(as = NodeUpdateBindingRequest)]
 pub struct UpdateBindingRequest {
     pub priority: Option<i32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct TransferNodeRequest {
     pub new_owner_user_id: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct PushPendingCredentialRequest {
     pub service_slug: String,
     pub injection_method: InjectionMethod,
@@ -71,7 +75,7 @@ pub struct PushPendingCredentialRequest {
     pub remote_crypto: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct PushPendingCredentialFanOutRequest {
     pub owner_user_id: String,
     pub service_id: String,
@@ -83,7 +87,7 @@ pub struct PushPendingCredentialFanOutRequest {
     pub remote_crypto: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct PendingCredentialCiphertextRequest {
     pub version: String,
     pub admin_pubkey: String,
@@ -93,7 +97,7 @@ pub struct PendingCredentialCiphertextRequest {
     pub integrity_verification: Option<PendingCredentialIntegrityVerificationRequest>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 pub struct PendingCredentialFanOutCiphertextItemRequest {
     pub node_id: String,
     pub generation: i64,
@@ -103,7 +107,7 @@ pub struct PendingCredentialFanOutCiphertextItemRequest {
     pub ciphertext: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct PendingCredentialFanOutCiphertextRequest {
     pub fan_out_revision: i64,
     pub items: Vec<PendingCredentialFanOutCiphertextItemRequest>,
@@ -111,12 +115,13 @@ pub struct PendingCredentialFanOutCiphertextRequest {
     pub integrity_verification: Option<PendingCredentialIntegrityVerificationRequest>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct RetryFanOutPendingCredentialRequest {
     pub fan_out_revision: i64,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Default, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct PendingCredentialListQuery {
     pub include_history: Option<bool>,
 }
@@ -129,7 +134,7 @@ enum PendingCiphertextValidation {
 
 // --- Response types ---
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct CreateRegistrationTokenResponse {
     pub token_id: String,
     pub token: String,
@@ -137,12 +142,12 @@ pub struct CreateRegistrationTokenResponse {
     pub expires_at: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NodeListResponse {
     pub nodes: Vec<NodeInfo>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NodeMetricsInfo {
     pub total_requests: u64,
     pub success_count: u64,
@@ -150,22 +155,28 @@ pub struct NodeMetricsInfo {
     pub success_rate: f64,
     pub avg_latency_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_error_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_success_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 pub struct NodeDispatchInfo {
     pub dispatchable: bool,
     pub reason: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NodeInfo {
+    #[schema(required)]
+    #[schema(value_type = Option<crate::api_docs::MachineProfile>)]
     pub machine: Option<nyxid_machine::MachineProfile>,
+    #[schema(value_type = crate::api_docs::MachineConfirmation)]
     pub machine_confirm: nyxid_machine::Confirmation,
     pub allow_single_user_saved_logins: bool,
     pub id: String,
@@ -174,12 +185,16 @@ pub struct NodeInfo {
     pub status: String,
     pub is_connected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_heartbeat_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub connected_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub metadata: Option<NodeMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub metrics: Option<NodeMetricsInfo>,
     pub capabilities: NodeCapabilitiesFlags,
     pub capabilities_resolved: bool,
@@ -190,7 +205,7 @@ pub struct NodeInfo {
 
 /// Secret-free assistant evidence. Deliberately excludes node name, metadata,
 /// metrics, owner display text, and every stored authentication field.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NodeAuthorizationEvidenceResponse {
     pub id: String,
     pub owner_user_id: String,
@@ -200,22 +215,26 @@ pub struct NodeAuthorizationEvidenceResponse {
     pub access_revision: i64,
     pub created_at: String,
     pub updated_at: String,
+    #[schema(required)]
     pub registration_expires_at: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = NodeRotateTokenResponse)]
 pub struct RotateTokenResponse {
     pub auth_token: String,
     pub signing_secret: String,
     pub message: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = NodeBindingListResponse)]
 pub struct BindingListResponse {
     pub bindings: Vec<BindingInfo>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = NodeBindingInfo)]
 pub struct BindingInfo {
     pub id: String,
     pub service_id: String,
@@ -226,7 +245,8 @@ pub struct BindingInfo {
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = NodeCreateBindingResponse)]
 pub struct CreateBindingResponse {
     pub id: String,
     pub service_id: String,
@@ -234,12 +254,12 @@ pub struct CreateBindingResponse {
     pub message: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct NodeAdminsResponse {
     pub admins: Vec<node_service::NodeAdminInfo>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct TransferNodeResponse {
     pub node_id: String,
     pub previous_owner: node_service::NodeOwnerInfo,
@@ -248,9 +268,10 @@ pub struct TransferNodeResponse {
     pub cleared_user_service_count: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PendingCredentialInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub message: Option<&'static str>,
     pub id: String,
     pub node_id: String,
@@ -258,48 +279,58 @@ pub struct PendingCredentialInfo {
     pub injection_method: String,
     pub field_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub target_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub label: Option<String>,
     pub created_by_user_id: String,
     pub owner_user_id: String,
     pub created_at: String,
     pub expires_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub consumed_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub declined_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub remote_state: Option<String>,
     pub is_active: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PendingCredentialListResponse {
     pub pending_credentials: Vec<PendingCredentialInfo>,
 }
 
 /// Secret-free pending-credential evidence. It excludes the service slug,
 /// field name, target URL, label, public-key material, and ciphertext state.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PendingCredentialAuthorizationEvidenceResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub message: Option<&'static str>,
     pub id: String,
     pub node_id: String,
     pub owner_user_id: String,
+    #[schema(required)]
     pub remote_state: Option<String>,
     pub is_active: bool,
     pub state_version: i64,
     pub created_at: String,
     pub expires_at: String,
+    #[schema(required)]
     pub consumed_at: Option<String>,
+    #[schema(required)]
     pub declined_at: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PendingCredentialPubkeyResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub message: Option<&'static str>,
     pub pending_id: String,
     pub node_id: String,
@@ -307,37 +338,45 @@ pub struct PendingCredentialPubkeyResponse {
     pub version: String,
     pub node_pubkey: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub remote_state: Option<String>,
     pub integrity_verification_opt_out: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct PendingCredentialCiphertextResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub message: Option<&'static str>,
     pub delivery_status: String,
     pub remote_state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub error_code: Option<u32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct FanOutTargetInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub message: Option<&'static str>,
     pub node_id: String,
     pub generation: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub remote_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub delivery_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub error_code: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub error_kind: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct FanOutPendingCredentialResponse {
     pub expires_at: String,
     pub fanout_id: String,
@@ -347,30 +386,37 @@ pub struct FanOutPendingCredentialResponse {
     pub injection_method: String,
     pub field_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub target_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub remote_state: Option<String>,
     pub targets: Vec<FanOutTargetInfo>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct FanOutPendingCredentialPubkeyTarget {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub message: Option<&'static str>,
     pub node_id: String,
     pub generation: i64,
     pub version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub node_pubkey: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub remote_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub error_code: Option<u32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct FanOutPendingCredentialPubkeysResponse {
     pub fanout_id: String,
     pub fan_out_revision: i64,
@@ -379,7 +425,7 @@ pub struct FanOutPendingCredentialPubkeysResponse {
     pub targets: Vec<FanOutPendingCredentialPubkeyTarget>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct FanOutPendingCredentialCiphertextResponse {
     pub fanout_id: String,
     pub fan_out_revision: i64,
@@ -998,10 +1044,19 @@ fn log_fan_out_ciphertext_audit(
 // --- Handlers ---
 
 /// POST /api/v1/nodes/register-token
+#[utoipa::path(
+    post, path = "/api/v1/nodes/register-token",
+    operation_id = "node_create_registration_token",
+    description = "With Idempotency-Key a completed retry returns 409 with the registration token ID. The raw token cannot be recovered. Explicitly request a new token if needed.",
+    request_body = CreateRegistrationTokenRequest,
+    params(("Idempotency-Key" = Option<String>, Header, description = "One unique key per creation. Retry the same request for 24 hours. See HTTP 409.")),
+    responses((status = 200, body = CreateRegistrationTokenResponse)),
+    tag = "Nodes"
+)]
 pub async fn create_registration_token(
     State(state): State<AppState>,
     auth_user: AuthUser,
-    Json(body): Json<CreateRegistrationTokenRequest>,
+    Creation(body, attempt): Creation<CreateRegistrationTokenRequest>,
 ) -> AppResult<Json<CreateRegistrationTokenResponse>> {
     ensure_registration_token_auth_allowed(&auth_user)?;
 
@@ -1021,6 +1076,14 @@ pub async fn create_registration_token(
         }
     }
 
+    let claim = Box::pin(idempotency_service::begin(
+        &state.db,
+        "nodes/register-token",
+        &auth_user,
+        owner_user_id,
+        attempt,
+    ))
+    .await?;
     let (token_id, raw_token, expires_at): (String, String, chrono::DateTime<chrono::Utc>) =
         node_service::create_registration_token_for_actor_with_audit(
             &state.db,
@@ -1035,6 +1098,9 @@ pub async fn create_registration_token(
         )
         .await?;
 
+    if let Some(claim) = claim {
+        claim.complete(&token_id, true).await;
+    }
     Ok(Json(CreateRegistrationTokenResponse {
         token_id,
         token: raw_token,
@@ -1056,6 +1122,11 @@ fn ensure_registration_token_auth_allowed(auth_user: &AuthUser) -> AppResult<()>
 }
 
 /// GET /api/v1/nodes
+#[utoipa::path(
+    get, path = "/api/v1/nodes",
+    responses((status = 200, body = NodeListResponse)),
+    tag = "Nodes"
+)]
 pub async fn list_nodes(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1115,6 +1186,12 @@ pub async fn list_nodes(
 }
 
 /// GET /api/v1/nodes/{node_id}
+#[utoipa::path(
+    get, path = "/api/v1/nodes/{node_id}",
+    params(("node_id" = String, Path)),
+    responses((status = 200, body = NodeInfo)),
+    tag = "Nodes"
+)]
 pub async fn get_node(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1139,6 +1216,12 @@ pub async fn get_node(
 }
 
 /// GET /api/v1/nodes/{node_id}/authorization
+#[utoipa::path(
+    get, path = "/api/v1/nodes/{node_id}/authorization",
+    params(("node_id" = String, Path)),
+    responses((status = 200, body = NodeAuthorizationEvidenceResponse)),
+    tag = "Nodes"
+)]
 pub async fn get_node_authorization(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1166,6 +1249,12 @@ pub async fn get_node_authorization(
 }
 
 /// DELETE /api/v1/nodes/{node_id}
+#[utoipa::path(
+    delete, path = "/api/v1/nodes/{node_id}",
+    params(("node_id" = String, Path)),
+    responses((status = 204, description = "No content")),
+    tag = "Nodes"
+)]
 pub async fn delete_node(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1209,6 +1298,14 @@ pub async fn delete_node(
 }
 
 /// POST /api/v1/nodes/{node_id}/rotate-token
+#[utoipa::path(
+    post, path = "/api/v1/nodes/{node_id}/rotate-token",
+    operation_id = "node_rotate_token",
+    description = "Idempotency-Key cannot replay the new node credentials. A second rotation replaces them again.",
+    params(("node_id" = String, Path)),
+    responses((status = 200, body = RotateTokenResponse)),
+    tag = "Nodes"
+)]
 pub async fn rotate_token(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1261,6 +1358,13 @@ pub async fn rotate_token(
 }
 
 /// GET /api/v1/nodes/{node_id}/admins
+#[utoipa::path(
+    get, path = "/api/v1/nodes/{node_id}/admins",
+    operation_id = "node_list_admins",
+    params(("node_id" = String, Path)),
+    responses((status = 200, body = NodeAdminsResponse)),
+    tag = "Nodes"
+)]
 pub async fn list_admins(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1273,6 +1377,13 @@ pub async fn list_admins(
 }
 
 /// POST /api/v1/nodes/{node_id}/transfer
+#[utoipa::path(
+    post, path = "/api/v1/nodes/{node_id}/transfer",
+    params(("node_id" = String, Path)),
+    request_body = TransferNodeRequest,
+    responses((status = 200, body = TransferNodeResponse)),
+    tag = "Nodes"
+)]
 pub async fn transfer_node(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1311,6 +1422,13 @@ pub async fn transfer_node(
 }
 
 /// POST /api/v1/nodes/{node_id}/credentials/push
+#[utoipa::path(
+    post, path = "/api/v1/nodes/{node_id}/credentials/push",
+    params(("node_id" = String, Path)),
+    request_body = PushPendingCredentialRequest,
+    responses((status = 200, body = PendingCredentialInfo)),
+    tag = "Nodes"
+)]
 pub async fn push_pending_credential(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1353,6 +1471,12 @@ pub async fn push_pending_credential(
 }
 
 /// POST /api/v1/nodes/credentials/push/fan-out
+#[utoipa::path(
+    post, path = "/api/v1/nodes/credentials/push/fan-out",
+    request_body = PushPendingCredentialFanOutRequest,
+    responses((status = 200, body = FanOutPendingCredentialResponse)),
+    tag = "Nodes"
+)]
 pub async fn push_pending_credential_fan_out(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1401,6 +1525,12 @@ pub async fn push_pending_credential_fan_out(
 }
 
 /// GET /api/v1/nodes/credentials/pending/{fanout_id}/fan-out
+#[utoipa::path(
+    get, path = "/api/v1/nodes/credentials/pending/{fanout_id}/fan-out",
+    params(("fanout_id" = String, Path)),
+    responses((status = 200, body = FanOutPendingCredentialResponse)),
+    tag = "Nodes"
+)]
 pub async fn get_fan_out_pending_credential(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1419,6 +1549,12 @@ pub async fn get_fan_out_pending_credential(
 }
 
 /// GET /api/v1/nodes/credentials/pending/{fanout_id}/fan-out/pubkeys
+#[utoipa::path(
+    get, path = "/api/v1/nodes/credentials/pending/{fanout_id}/fan-out/pubkeys",
+    params(("fanout_id" = String, Path)),
+    responses((status = 200, body = FanOutPendingCredentialPubkeysResponse)),
+    tag = "Nodes"
+)]
 pub async fn get_fan_out_pending_credential_pubkeys(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1442,6 +1578,13 @@ pub async fn get_fan_out_pending_credential_pubkeys(
 }
 
 /// POST /api/v1/nodes/credentials/pending/{fanout_id}/fan-out/ciphertexts
+#[utoipa::path(
+    post, path = "/api/v1/nodes/credentials/pending/{fanout_id}/fan-out/ciphertexts",
+    params(("fanout_id" = String, Path)),
+    request_body = PendingCredentialFanOutCiphertextRequest,
+    responses((status = 202, body = FanOutPendingCredentialCiphertextResponse)),
+    tag = "Nodes"
+)]
 pub async fn post_fan_out_pending_credential_ciphertexts(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1562,6 +1705,13 @@ pub async fn post_fan_out_pending_credential_ciphertexts(
 }
 
 /// POST /api/v1/nodes/credentials/pending/{fanout_id}/fan-out/retry-failed
+#[utoipa::path(
+    post, path = "/api/v1/nodes/credentials/pending/{fanout_id}/fan-out/retry-failed",
+    params(("fanout_id" = String, Path)),
+    request_body = RetryFanOutPendingCredentialRequest,
+    responses((status = 200, body = FanOutPendingCredentialResponse)),
+    tag = "Nodes"
+)]
 pub async fn retry_failed_fan_out_pending_credential(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1603,6 +1753,12 @@ pub async fn retry_failed_fan_out_pending_credential(
 }
 
 /// GET /api/v1/nodes/{node_id}/credentials/pending
+#[utoipa::path(
+    get, path = "/api/v1/nodes/{node_id}/credentials/pending",
+    params(("node_id" = String, Path), PendingCredentialListQuery),
+    responses((status = 200, body = PendingCredentialListResponse)),
+    tag = "Nodes"
+)]
 pub async fn list_pending_credentials(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1624,6 +1780,12 @@ pub async fn list_pending_credentials(
 }
 
 /// GET /api/v1/nodes/{node_id}/credentials/pending/{pending_id}/authorization
+#[utoipa::path(
+    get, path = "/api/v1/nodes/{node_id}/credentials/pending/{pending_id}/authorization",
+    params(("node_id" = String, Path), ("pending_id" = String, Path)),
+    responses((status = 200, body = PendingCredentialAuthorizationEvidenceResponse)),
+    tag = "Nodes"
+)]
 pub async fn get_pending_credential_authorization(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1656,6 +1818,12 @@ pub async fn get_pending_credential_authorization(
 }
 
 /// GET /api/v1/nodes/{node_id}/credentials/pending/{pending_id}
+#[utoipa::path(
+    get, path = "/api/v1/nodes/{node_id}/credentials/pending/{pending_id}",
+    params(("node_id" = String, Path), ("pending_id" = String, Path)),
+    responses((status = 200, body = PendingCredentialPubkeyResponse)),
+    tag = "Nodes"
+)]
 pub async fn get_pending_credential_pubkey(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1679,6 +1847,12 @@ pub async fn get_pending_credential_pubkey(
 }
 
 /// POST /api/v1/nodes/{node_id}/credentials/pending/{pending_id}/remote-crypto
+#[utoipa::path(
+    post, path = "/api/v1/nodes/{node_id}/credentials/pending/{pending_id}/remote-crypto",
+    params(("node_id" = String, Path), ("pending_id" = String, Path)),
+    responses((status = 200, body = PendingCredentialInfo)),
+    tag = "Nodes"
+)]
 pub async fn init_pending_credential_remote_crypto(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1710,6 +1884,13 @@ pub async fn init_pending_credential_remote_crypto(
 }
 
 /// POST /api/v1/nodes/{node_id}/credentials/pending/{pending_id}/ciphertext
+#[utoipa::path(
+    post, path = "/api/v1/nodes/{node_id}/credentials/pending/{pending_id}/ciphertext",
+    params(("node_id" = String, Path), ("pending_id" = String, Path)),
+    request_body = PendingCredentialCiphertextRequest,
+    responses((status = 202, body = PendingCredentialCiphertextResponse)),
+    tag = "Nodes"
+)]
 pub async fn post_pending_credential_ciphertext(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1904,6 +2085,12 @@ pub async fn post_pending_credential_ciphertext(
 }
 
 /// DELETE /api/v1/nodes/{node_id}/credentials/pending/{pending_id}
+#[utoipa::path(
+    delete, path = "/api/v1/nodes/{node_id}/credentials/pending/{pending_id}",
+    params(("node_id" = String, Path), ("pending_id" = String, Path)),
+    responses((status = 204, description = "No content")),
+    tag = "Nodes"
+)]
 pub async fn cancel_pending_credential(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1927,6 +2114,13 @@ pub async fn cancel_pending_credential(
 }
 
 /// GET /api/v1/nodes/{node_id}/bindings
+#[utoipa::path(
+    get, path = "/api/v1/nodes/{node_id}/bindings",
+    operation_id = "node_list_bindings",
+    params(("node_id" = String, Path)),
+    responses((status = 200, body = BindingListResponse)),
+    tag = "Nodes"
+)]
 pub async fn list_bindings(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1982,6 +2176,14 @@ pub async fn list_bindings(
 }
 
 /// POST /api/v1/nodes/{node_id}/bindings
+#[utoipa::path(
+    post, path = "/api/v1/nodes/{node_id}/bindings",
+    operation_id = "node_create_binding",
+    params(("node_id" = String, Path)),
+    request_body = CreateBindingRequest,
+    responses((status = 200, body = CreateBindingResponse)),
+    tag = "Nodes"
+)]
 pub async fn create_binding(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -2018,6 +2220,14 @@ pub async fn create_binding(
 }
 
 /// PATCH /api/v1/nodes/{node_id}/bindings/{binding_id}
+#[utoipa::path(
+    patch, path = "/api/v1/nodes/{node_id}/bindings/{binding_id}",
+    operation_id = "node_update_binding",
+    params(("node_id" = String, Path), ("binding_id" = String, Path)),
+    request_body = UpdateBindingRequest,
+    responses((status = 204, description = "No content")),
+    tag = "Nodes"
+)]
 pub async fn update_binding(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -2040,6 +2250,13 @@ pub async fn update_binding(
 }
 
 /// DELETE /api/v1/nodes/{node_id}/bindings/{binding_id}
+#[utoipa::path(
+    delete, path = "/api/v1/nodes/{node_id}/bindings/{binding_id}",
+    operation_id = "node_delete_binding",
+    params(("node_id" = String, Path), ("binding_id" = String, Path)),
+    responses((status = 204, description = "No content")),
+    tag = "Nodes"
+)]
 pub async fn delete_binding(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -2061,7 +2278,7 @@ pub async fn delete_binding(
 
 // --- My Bindings ---
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct MyBoundServicesResponse {
     pub service_ids: Vec<String>,
 }
@@ -2069,6 +2286,11 @@ pub struct MyBoundServicesResponse {
 /// GET /api/v1/nodes/my-bindings
 ///
 /// List all service IDs for which the authenticated user currently has a dispatchable node route.
+#[utoipa::path(
+    get, path = "/api/v1/nodes/my-bindings",
+    responses((status = 200, body = MyBoundServicesResponse)),
+    tag = "Nodes"
+)]
 pub async fn list_my_bound_services(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -4637,7 +4859,7 @@ mod tests {
         let Json(response) = create_registration_token(
             State(state),
             test_auth_user(&actor_id),
-            Json(CreateRegistrationTokenRequest {
+            crate::handlers::creation::Creation::unkeyed(CreateRegistrationTokenRequest {
                 name: "direct-node".to_string(),
                 owner_user_id: Some(actor_id.clone()),
             }),
@@ -4682,6 +4904,12 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::OK);
+        crate::api_docs::contract_tests::check_json(
+            "/api/v1/nodes/register-token",
+            "post",
+            "200",
+            &body,
+        );
         let token_id = body["token_id"].as_str().expect("token id");
         assert!(
             body["token"]
@@ -4810,6 +5038,12 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::FORBIDDEN);
+        crate::api_docs::contract_tests::check_json(
+            "/api/v1/nodes/register-token",
+            "post",
+            "403",
+            &body,
+        );
         assert_eq!(body["error"], "api_key_scope_forbidden");
         assert_eq!(body["error_code"], 9000);
         assert_ne!(
@@ -4843,7 +5077,7 @@ mod tests {
         let Json(response) = create_registration_token(
             State(state),
             test_auth_user(&admin_id),
-            Json(CreateRegistrationTokenRequest {
+            crate::handlers::creation::Creation::unkeyed(CreateRegistrationTokenRequest {
                 name: "org-node".to_string(),
                 owner_user_id: Some(org_id.clone()),
             }),
@@ -4886,7 +5120,7 @@ mod tests {
         let err = create_registration_token(
             State(state),
             test_auth_user(&member_id),
-            Json(CreateRegistrationTokenRequest {
+            crate::handlers::creation::Creation::unkeyed(CreateRegistrationTokenRequest {
                 name: "org-node".to_string(),
                 owner_user_id: Some(org_id),
             }),
@@ -4930,7 +5164,7 @@ mod tests {
         let Json(response) = create_registration_token(
             State(state),
             test_auth_user(&admin_id),
-            Json(CreateRegistrationTokenRequest {
+            crate::handlers::creation::Creation::unkeyed(CreateRegistrationTokenRequest {
                 name: "org-node".to_string(),
                 owner_user_id: Some(org_id.clone()),
             }),
@@ -4980,6 +5214,12 @@ mod tests {
             .await
             .expect("list nodes");
 
+        crate::api_docs::contract_tests::check_json(
+            "/api/v1/nodes",
+            "get",
+            "200",
+            &serde_json::to_value(&response).unwrap(),
+        );
         let personal = response
             .nodes
             .iter()
@@ -6602,15 +6842,23 @@ mod tests {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MachineSettingsRequest {
+    #[schema(value_type = crate::api_docs::MachineConfirmation)]
     machine_confirm: nyxid_machine::Confirmation,
     allow_single_user_saved_logins: bool,
     #[serde(default)]
     acknowledge_single_user_risk: bool,
 }
 
+#[utoipa::path(
+    put, path = "/api/v1/nodes/{node_id}/machine-settings",
+    params(("node_id" = String, Path)),
+    request_body = MachineSettingsRequest,
+    responses((status = 204, description = "No content")),
+    tag = "Nodes"
+)]
 pub async fn machine_settings(
     State(state): State<AppState>,
     auth: AuthUser,

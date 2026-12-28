@@ -162,7 +162,7 @@ pub struct LinkListResponse {
     pub wallet_transfer_supported: bool,
 }
 
-#[utoipa::path(get,path="/api/v1/billing/funding-links",tag="Billing",
+#[utoipa::path(get, operation_id = "billing_funding_links_list",path="/api/v1/billing/funding-links",tag="Billing",
     params(("owner_id"=Option<String>,Query,description="Organization view requires administrator authority"),
         ("include_revoked"=Option<bool>,Query,description="Include revoked links")),
     responses((status=200,body=LinkListResponse)),security(("bearer_auth"=[])))]
@@ -191,7 +191,7 @@ pub async fn list(
     }))
 }
 
-#[utoipa::path(post,path="/api/v1/billing/funding-links",tag="Billing",request_body=CreateLinkRequest,responses((status=200,body=FundingLinkResponse)),security(("bearer_auth"=[])))]
+#[utoipa::path(post, operation_id = "billing_funding_links_create",path="/api/v1/billing/funding-links",tag="Billing",request_body=CreateLinkRequest,responses((status=200,body=FundingLinkResponse)),security(("bearer_auth"=[])))]
 pub async fn create(
     State(state): State<AppState>,
     auth: AuthUser,

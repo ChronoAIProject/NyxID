@@ -7,6 +7,7 @@ use crate::models::assistant_settings::AccessMode;
 use crate::services::{audit_service, security_effect_service};
 use access::Access;
 use guild_client::contract::common::Limits;
+use guild_client::contract::ids::WorkItemId;
 use guild_client::contract::values::{ExpectedValue, ValueType};
 use zeroize::Zeroizing;
 
@@ -57,6 +58,8 @@ pub(crate) struct Request {
     pub workspace: Option<WorkspaceId>,
     pub operation: Uuid,
     pub target: AgentId,
+    pub department: Option<guild_client::contract::ids::DepartmentId>,
+    pub predecessor: Option<WorkItemId>,
     pub title: String,
     pub goal: String,
     pub reviewer: Option<AgentId>,
@@ -104,7 +107,7 @@ fn valid_values(entries: &[ExpectedValue]) -> bool {
                 && v.description.chars().count() <= 500
         })
         && serde_json::to_string(entries)
-            .is_ok_and(|s| s.len() <= 64 * 1024 && !team::looks_secret(&s))
+            .is_ok_and(|s| s.len() <= 64 * 1024 && team::workspace_credential(&s).is_none())
 }
 
 pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
@@ -124,11 +127,12 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         || std::iter::once(&title)
             .chain([&request.goal])
             .chain(&request.criteria)
-            .any(|s| team::looks_secret(s))
+            .any(|s| team::workspace_credential(s).is_some())
     {
         return Err(invalid());
     }
     Ok(CreateWorkItem {
+        participants: vec![],
         title,
         goal: request.goal.clone(),
         acceptance_criteria: request.criteria.clone(),
@@ -145,10 +149,10 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         },
         priority: Default::default(),
         labels: vec![],
-        department_id: None,
+        department_id: request.department.clone(),
         project_id: None,
         parent_id: None,
-        blocked_by: vec![],
+        blocked_by: request.predecessor.iter().cloned().collect(),
         originator_subject: None,
         creator_ref: None,
         follows_id: None,
@@ -190,6 +194,35 @@ pub(super) async fn check_parts(
         }
     }
     Ok(())
+}
+
+// Resolve the reviewed key to an immutable ID. Visibility alone does not
+// make another goal's result a valid input to this part.
+pub(super) async fn predecessor(
+    access: &Access,
+    run: &Run,
+    key: &str,
+) -> AppResult<(WorkItemId, String)> {
+    let item = access
+        .client
+        .during(&worker::held(run)?)
+        .get_work_item(&access.workspace, key)
+        .await
+        .map_err(|e| access.error(e))?;
+    if item.workspace_id != access.workspace
+        || (item.id.as_str() != key && item.key != key)
+        || item.parent_id.as_ref().map(|id| id.as_str()) != Some(run.item.as_str())
+        || item.root_id.as_str() != run.root
+        || item.id.as_str() == run.item
+        || run.originator_hash.as_ref() != Some(&digest(item.originator.as_str()))
+        || item.status != guild_client::contract::lifecycle::Status::Completed
+        || item.result.is_none()
+    {
+        return Err(AppError::ValidationError(
+            "Choose a completed part of this assignment with a result.".into(),
+        ));
+    }
+    Ok((item.id, item.key))
 }
 
 async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<(u32, String)> {
@@ -289,6 +322,7 @@ pub(super) async fn reserve_for(
         || turn.automation_work.is_some()
         || turn.report_to.is_some()
         || !turn.also_deliver.is_empty()
+        || ((request.department.is_some() || request.predecessor.is_some()) && turn.guild.is_none())
         || request.coordination != (remote == request.target.as_str())
     {
         return Err(invalid());
@@ -632,6 +666,17 @@ async fn attempt(
         .decrypt_record(&row.sealed.as_ref().ok_or_else(invalid)?.bytes, &context)
         .await?;
     let body: CreateWorkItem = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    // Replay an uncertain send exactly, even if membership has changed.
+    if let (Some(target), Some(id)) = (&target, &body.department_id) {
+        match access.department(id, &target.agent.id).await {
+            Ok(_) => {}
+            Err(access::TargetError::Retry(after)) => return Ok((Some(after), None)),
+            Err(access::TargetError::Refused(_)) => {
+                store::refuse(db, row, "target_unavailable", inline).await?;
+                return Ok((None, None));
+            }
+        }
+    }
     if !body.expected_values.is_empty() {
         if !registration::capability_ready(db, super::super::VALUES_READINESS).await? {
             return Ok((Some(retry(row, Duration::ZERO)), None));
@@ -655,6 +700,14 @@ async fn attempt(
             return Err(invalid());
         }
         ancestry(&access, row, &run).await?;
+        if !row.dispatched
+            && let Some(id) = body.blocked_by.first()
+        {
+            let (current, _) = Box::pin(predecessor(&access, &run, id.as_str())).await?;
+            if current != *id {
+                return Err(invalid());
+            }
+        }
         client = client.during(&worker::held(&run)?);
         parent = Some(run);
     } else if access

@@ -258,6 +258,14 @@ understands the destructive action and the explicit branch requirement.
 until every serving reader enforces the merge preconditions and destructive
 classification and recognizes the POST operations that require guest `all`.
 
+`catalog:github-actions-write-v1` gates the [GitHub Actions tools](API_DISCOVERY.md#hosted-catalog-overlay-specs)
+that need a compiled reader or stronger checks than the stored method and
+risk provide. It covers job logs, dispatch, full and single-job reruns,
+normal and forced cancellation, fork approval, deployment review and
+disabling workflows. The other reads, creating and updating variables,
+enabling workflows and both deletes publish immediately. Before rollback,
+drain new writers and deactivate the nine gated rows on both GitHub catalogs.
+
 ### Saved-login create receipts
 
 `machine:saved-login-create-receipts-v1` covers keyed saved-login creation
@@ -286,6 +294,7 @@ feature flags requires deployment readiness:
 | `approval:org-service-named-approvers-v1` | Organization service approver authoring. Effective enables, clear-that-enables and every approver-list PUT require activation and support from every live generation. |
 | `assistant:skillset-templates-v1` | Native skillset template Start and attachment writes; read-only overviews remain available. |
 | `assistant:model-policy` | Scoped model-policy writes, cohort activation and admitted model choices. See [NyxBot model policy](chat/14-model-policy.md). |
+| `assistant:workspace-plans-v1` | Require all replicas before accepting [connected app plans](API.md#workspace-plans-from-a-connected-app) or writing reviews with department text or an empty goal. Drain active app drafts and jobs before rollback. |
 | `assistant:workspace-create-v1` | Require fleet readiness to prepare creation versions and start or resume workspace creation under the existing setup flag. Drain before rollback. |
 | `assistant:workspace-setup-v1` | [Workspace proposals](chat/14-guild.md#workspace-setup-in-chat). Advertise reader support on every replica. Require serving readiness for enabling `assistant:workspace-setup`, clearing a deny that restores it, and all writes. Drain before rollback. |
 | `assistant:workspace-multi-share-v1` | [Personal sharing](chat/14-guild.md#personal-sharing-and-consent). Startup adds a unique `(agent_id, workspace_id)` index. Keep the older unique `agent_id_1` while versions overlap. The first additional workspace requires live serving support and activation before removing that index and checks support again before writing. Earlier binaries require the single index on startup and cannot rebuild it over duplicate agent IDs. Before rollback drain writers, withdraw and finish archiving additional registrations, retire their local rows only after cleanup, verify at most one row per agent including archived records and restore the single unique index. |
@@ -293,6 +302,8 @@ feature flags requires deployment readiness:
 | `assistant:workspace-cma-agents-v1` | Require all serving replicas before exposing [private CMA link tools and decisions](chat/14-guild.md#personal-cma-agents). Keep the separate switch off until the receiver accepts principal claims. Disable the switch and let ten-minute requests expire before rolling back. Owner stop and unlink remain available on the page. |
 | `assistant:workspace-agent-card-v1` | [Personal sharing](chat/14-guild.md#personal-sharing-and-consent). Require all serving replicas before editing disclosure, publishing name-only skills or sending model labels, including on retry. Upgrade the receiver and all readers first. Earlier writers can reset choices to private. |
 | `assistant:workspace-replay-v1` | [Workspace submissions](chat/14-guild.md#personal-sharing-and-consent) seal a label or its omission once all serving replicas support replay. Earlier seals keep their original disclosure checks. Drain fixed submissions before downgrading. |
+| `assistant:workspace-service-jobs-v1` | Require serving support before binding [personal service jobs](chat/14-guild.md#connected-service-jobs) to a held run. Older workers require child links for synthesis. Drain these waits before downgrading. |
+| `assistant:workspace-result-correction-v1` | Require serving support before sealing a [length or credential correction](chat/14-guild.md#expected-values). Older workers require structured values and copy the prior reply into the correction. Drain pending corrections before downgrading. |
 | `assistant:guild-v1` | [Workspace registration and assigned work](chat/14-guild.md#availability). All supporting replicas advertise protocol support, including those without local configuration. Enabling `assistant:guild` or clearing a deny that restores access requires serving readiness. Configuration, personal flags and owner consent remain separate gates. Requester delivery and sending require separate capabilities. |
 | `assistant:guild-requester-v1` | [Workspace creation and returns](chat/14-guild.md#work-and-return-routing). Require fleet support before reserving creation, delivering into the creating conversation or resuming a parent. This does not enable tools or sending. Drain pending creates, returns and held parents before downgrading. |
 | `assistant:workspace-live-v1` | Require fleet support for [messages, questions and follow-ups](chat/14-guild.md#work-and-return-routing). Require the service’s `may_start_for` query on individual agents and lists first. This capability also enables department sharing. Narrow those shares and drain outstanding sends, questions and continuations before reverting. |
@@ -304,6 +315,7 @@ feature flags requires deployment readiness:
 | `assistant:guild-answers-v1` | [Workspace answers](chat/14-guild.md#answering-workspace-asks). Gate agent answers and shared start accounting on fleet support. Drain open answers before reverting to a worker that ignores them. |
 | `assistant:guild-action-arguments-v1` | [Workspace action arguments](chat/14-guild.md#permission-modes-and-waiting-for-a-person). Seal new paused calls only after all serving replicas can restore and clear them. Drain pending decisions before rollback. |
 | `assistant:guild-modes-v1` | [Workspace permission modes](chat/14-guild.md#permission-modes-and-waiting-for-a-person). Require serving readiness before writing authorization checkpoints and resuming work. Drain pending decisions and resumed turns before reverting to earlier workers. |
+| `assistant:guild-person-question-v1` | Require serving support before queuing a [question for the person](chat/14-guild.md#work-and-return-routing) or pausing for it. Drain pending sends, waits and continuations before rollback. |
 | `assistant:guild-recovery-v1` | [Workspace interruption recovery](chat/14-guild.md#worker-leases-and-input). Require fleet support before admitting a repeat or writing a restart pause. Drain pending pauses and recovery work before reverting to workers without these readers. |
 | `assistant:org-agents` | Creation/configuration and use-oriented organization-agent discovery gate (`delegation_summaries`); direct use retains live membership/resource ACLs. |
 | `assistant:org-agent-access-lists-v1` | Organization specialist access-list authoring. Effective flag enables, clearing an override that enables authoring, and each policy PUT require durable activation and live fleet support. |

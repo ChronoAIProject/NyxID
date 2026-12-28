@@ -355,6 +355,23 @@ describe("CMA submission card", () => {
     expect(screen.queryByText("Completed")).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["pending", null, "Awaiting status"],
+    ["waiting_approval", null, "Needs approval"],
+    ["completed", "completed", "Completed"],
+    ["failed", "operation_failed", "Failed"],
+    ["cancelled", "operation_cancelled", "Cancelled"],
+    ["needs_attention", "operation_failed", "Needs attention"],
+  ] as const)("shows the watch's %s first task even without a mounted session", (first_task, reason, label) => {
+    const receipt = cmaOperationSchema.parse({
+      ...operation, kind: "cma_provisioning", status: "succeeded",
+      state: reason ? "delivered" : "waiting", first_task, reason,
+    });
+    render(<CmaOperationCard operation={receipt} />);
+    expect(screen.getByRole("status")).toHaveTextContent(label);
+    expect(screen.queryByText("Ready")).toBeNull();
+  });
+
   it("does not claim that stopping the tracker cancelled CMA", () => {
     render(
       <CmaOperationCard operation={{ ...operation, state: "cancelled" }} />,

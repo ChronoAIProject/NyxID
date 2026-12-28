@@ -1002,7 +1002,7 @@ pub(crate) async fn api_key_auth_user(
     ip_address: Option<String>,
     user_agent: Option<String>,
 ) -> Result<AuthUser, AppError> {
-    api_key_auth_user_inner(db, key, credential_id, ip_address, user_agent, false).await
+    api_key_auth_user_inner(db, key, credential_id, ip_address, user_agent, false, None).await
 }
 
 /// Server-only authentication for one leased watch. Never reachable from a
@@ -1030,7 +1030,16 @@ pub(crate) async fn api_key_auth_user_for_watch(
     } else {
         false
     };
-    let mut auth = api_key_auth_user_inner(db, key, None, None, None, shared_resume).await?;
+    let mut auth = api_key_auth_user_inner(
+        db,
+        key,
+        None,
+        None,
+        None,
+        shared_resume,
+        watch.workspace_run_id.as_ref().map(|_| watch),
+    )
+    .await?;
     if watch.execution_task.is_some() {
         crate::services::execution_permission_dispatch::descendants::attach(
             &mut auth,
@@ -1060,7 +1069,8 @@ pub(crate) async fn api_key_auth_user_for_voice(
     )
     .await?;
     let mut auth =
-        api_key_auth_user_inner(db, &key, None, None, None, thread.shared_agent_thread).await?;
+        api_key_auth_user_inner(db, &key, None, None, None, thread.shared_agent_thread, None)
+            .await?;
     crate::services::execution_permission_dispatch::exclude(&mut auth);
     if auth.assistant_chat.as_ref().is_none_or(|chat| {
         chat.conversation_id != thread.id || chat.user_id != thread.user_id || chat.guest
@@ -1077,6 +1087,7 @@ async fn api_key_auth_user_inner(
     ip_address: Option<String>,
     user_agent: Option<String>,
     shared_resume: bool,
+    workspace_watch: Option<&crate::models::async_service_operation::AsyncServiceOperation>,
 ) -> Result<AuthUser, AppError> {
     crate::services::key_service::require_ordinary_purpose(key.purpose)?;
     if !key.is_active || key.expires_at.is_some_and(|at| at <= chrono::Utc::now()) {
@@ -1093,8 +1104,13 @@ async fn api_key_auth_user_inner(
     if !user.as_ref().is_some_and(|user| user.is_active) {
         return Err(AppError::Unauthorized("User account is inactive".into()));
     }
-    let org_agent_access =
-        crate::services::org_agent_service::resolve_credential_access(db, key).await?;
+    // A personal watch resolves its exact private thread below. The normal
+    // workspace lookup requires a live foreground turn.
+    let org_agent_access = if workspace_watch.is_some() {
+        None
+    } else {
+        crate::services::org_agent_service::resolve_credential_access(db, key).await?
+    };
     crate::services::org_group_service::validate_key(db, key, org_agent_access.as_ref()).await?;
     let (allow_all_nodes, allowed_node_ids) =
         crate::services::org_agent_service::key_nodes(db, key, org_agent_access.as_deref()).await?;
@@ -1102,7 +1118,21 @@ async fn api_key_auth_user_inner(
     // in assistant_agent_credentials, so this lookup cleanly distinguishes
     // them from real per-thread conversation credentials. The ordinary-key
     // path does not read this collection.
-    let mut assistant_chat = if is_assistant_conversation_key_candidate(key) {
+    let mut assistant_chat = if let Some(watch) = workspace_watch {
+        if !is_assistant_conversation_key_candidate(key)
+            || !user.as_ref().is_some_and(|u| u.user_type.is_person())
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        Some(std::sync::Arc::new(
+            Box::pin(
+                crate::services::assistant_acknowledgement_service::workspace_watch_chat(
+                    db, key, watch,
+                ),
+            )
+            .await?,
+        ))
+    } else if is_assistant_conversation_key_candidate(key) {
         crate::services::assistant_acknowledgement_service::chat_for_authenticated_key(
             db,
             key,

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
-    feature_flag_service, oauth_token_authority_service::AuthorityReads, session_authority,
+    feature_flag_service, oauth_token_authority_service::AUTHORITY_READ_BUDGET, session_authority,
 };
 use crate::{
     AppState,
@@ -42,21 +42,37 @@ pub struct Config {
     base: String,
     client_id: String,
     introspector: String,
+    answer_client: Option<String>,
     http: reqwest::Client,
 }
 
 impl Config {
     pub fn from_env(worker: Option<&super::guild::Config>) -> Option<Self> {
-        Self::new(
+        let mut config = Self::new(
             worker?.url.as_str(),
             std::env::var("GUILD_WORKSPACES_CLIENT_ID").ok()?,
             std::env::var("GUILD_INTROSPECTION_CLIENT_ID").ok()?,
-        )
+        )?;
+        config.answer_client = std::env::var("GUILD_ANSWER_CLIENT_ID").ok().filter(|id| {
+            id != &config.client_id
+                && id.strip_prefix(PREFIX).is_some_and(|s| {
+                    (1..=64).contains(&s.len())
+                        && s.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                })
+        });
+        Some(config)
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(base: &str) -> Self {
         Self::new(base, "nyxid-workspaces-web".into(), "receiver".into()).unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_answers(mut self) -> Self {
+        self.answer_client = Some("nyxid-workspaces-answers".into());
+        self
     }
 
     fn new(base: &str, client_id: String, introspector: String) -> Option<Self> {
@@ -74,6 +90,7 @@ impl Config {
             base: base.trim_end_matches('/').to_owned(),
             client_id,
             introspector,
+            answer_client: None,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
@@ -104,6 +121,8 @@ pub(crate) struct Claims {
     jti: Uuid,
     pub token_type: String,
     purpose: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) authorization_details: Option<[setup::answer::Details; 1]>,
 }
 
 #[derive(Clone, Copy)]
@@ -138,31 +157,75 @@ impl Person {
         Ok(())
     }
 
-    async fn live_session(self, state: &AppState) -> AppResult<Option<DisplayName>> {
+    async fn live(
+        self,
+        state: &AppState,
+        require_workspaces: bool,
+    ) -> AppResult<Option<DisplayName>> {
+        use futures::TryStreamExt;
+        use mongodb::options::{ReadConcern, ReadPreference, SelectionCriteria};
+        #[derive(Deserialize)]
+        struct Authority {
+            person: user::User,
+            session: session::Session,
+            #[serde(default)]
+            flags: Vec<feature_flag_service::ScopedOverride>,
+        }
+
+        if require_workspaces && state.workspaces.is_none() {
+            return Ok(None);
+        }
         let id = self.user.to_string();
-        let mut reads = AuthorityReads::new(&state.db);
-        let person = reads
-            .read::<user::User>(
-                user::COLLECTION_NAME,
-                doc! {"_id": &id, "is_active": true, "platform_personal_deleting": {"$ne": true}},
-            )
-            .await?;
-        let Some(person) = person.filter(|p| p.user_type.is_person()) else {
+        let session = session_authority::authenticated(doc! {
+            "_id": self.sid.to_string(), "user_id": &id, "revoked": false,
+            "expires_at": {"$gt": bson::DateTime::now()},
+        });
+        // Anchor the linearizable read on a unique person. Keep the session
+        // purpose and assurance checks shared with browser authentication.
+        let mut pipeline = vec![
+            doc! {"$match":{"_id":&id,"is_active":true,"platform_personal_deleting":{"$ne":true}}},
+            doc! {"$project":{"person":"$$ROOT"}},
+            doc! {"$lookup":{"from":session::COLLECTION_NAME,"pipeline":[{"$match":session}],"as":"session"}},
+            doc! {"$unwind":"$session"},
+        ];
+        let keys = &[feature_flag_service::WORKSPACES_FLAG_KEY];
+        if require_workspaces {
+            pipeline.push(doc! {"$lookup":{
+                "from":crate::models::feature_flag_override::COLLECTION_NAME,
+                "pipeline":feature_flag_service::scoped_overrides(&id,keys)?,
+                "as":"flags"
+            }});
+        }
+        let read = async {
+            state
+                .db
+                .collection::<user::User>(user::COLLECTION_NAME)
+                .aggregate(pipeline)
+                .read_concern(ReadConcern::linearizable())
+                .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+                .max_time(AUTHORITY_READ_BUDGET)
+                .with_type::<Authority>()
+                .await?
+                .try_next()
+                .await
+        };
+        let Some(Authority {
+            person,
+            session,
+            flags,
+        }) = tokio::time::timeout(AUTHORITY_READ_BUDGET + Duration::from_millis(250), read)
+            .await
+            .map_err(|_| AppError::OAuthAuthorityUnavailable)?
+            .map_err(|_| AppError::OAuthAuthorityUnavailable)?
+        else {
             return Ok(None);
         };
-        let live = reads
-            .read::<session::Session>(
-                session::COLLECTION_NAME,
-                session_authority::authenticated(doc! {
-                    "_id": self.sid.to_string(), "user_id": &id, "revoked": false,
-                    "expires_at": {"$gt": bson::DateTime::now()},
-                }),
-            )
-            .await?;
-        if !live.is_some_and(|s| {
-            s.expires_at > Utc::now()
-                && (!person.mfa_enabled || session_authority::satisfies_mfa(&s))
-        }) {
+        if !person.user_type.is_person()
+            || session.expires_at <= Utc::now()
+            || (person.mfa_enabled && !session_authority::satisfies_mfa(&session))
+            || (require_workspaces
+                && feature_flag_service::resolve_scoped_overrides(&id, keys, flags).is_empty())
+        {
             return Ok(None);
         }
         Ok(Some(DisplayName(
@@ -170,27 +233,8 @@ impl Person {
         )))
     }
 
-    async fn live(self, state: &AppState) -> AppResult<Option<DisplayName>> {
-        if state.workspaces.is_none() {
-            return Ok(None);
-        }
-        let Some(name) = self.live_session(state).await? else {
-            return Ok(None);
-        };
-        if !feature_flag_service::personal_flag_enabled(
-            &state.db,
-            &self.user.to_string(),
-            feature_flag_service::WORKSPACES_FLAG_KEY,
-        )
-        .await?
-        {
-            return Ok(None);
-        }
-        Ok(Some(name))
-    }
-
     async fn check(self, state: &AppState) -> AppResult<DisplayName> {
-        tokio::time::timeout(Duration::from_secs(5), self.live(state))
+        tokio::time::timeout(Duration::from_secs(5), self.live(state, true))
             .await
             .map_err(|_| AppError::OAuthAuthorityUnavailable)??
             .ok_or_else(refused)
@@ -217,6 +261,7 @@ impl Person {
             jti: Uuid::new_v4(),
             token_type: "access".into(),
             purpose: PURPOSE.into(),
+            authorization_details: None,
         };
         sign(state, &claims)
     }
@@ -269,7 +314,7 @@ pub(crate) async fn share_return(
     if !limit.check_shared(&person.user.to_string()).await? {
         return Err(Error::Busy);
     }
-    if person.live_session(state).await?.is_none() {
+    if person.live(state, false).await?.is_none() {
         return Err(Error::Refused);
     }
     let Some(ShareReturn {
@@ -347,12 +392,29 @@ pub(crate) async fn introspect(
     };
     let now = Utc::now().timestamp();
     if data.header.typ.as_deref() != Some(TOKEN_TYPE)
-        || c.client_id != config.client_id
         || c.token_type != "access"
         || c.iat > now
         || c.exp <= now
         || c.exp.saturating_sub(c.iat) > LIFETIME
     {
+        return Ok(None);
+    }
+    if c.purpose == setup::answer::PURPOSE {
+        if config.answer_client.as_ref() != Some(&c.client_id)
+            || c.delegated != Some(true)
+            || c.sid.is_some()
+            || c.name.is_some()
+            || c.exp.saturating_sub(c.iat) > 60
+            || !Box::pin(setup::answer::confirmed(state, &c)).await?
+        {
+            return Ok(None);
+        }
+        if state.shutdown.is_draining() {
+            return Err(AppError::OAuthAuthorityUnavailable);
+        }
+        return Ok((c.exp > Utc::now().timestamp()).then_some(c));
+    }
+    if c.client_id != config.client_id || c.authorization_details.is_some() {
         return Ok(None);
     }
     // A delegated read has no human session. Never accept either profile

@@ -1289,6 +1289,8 @@ pub async fn list(
 
 #[derive(Serialize)]
 pub struct HistoryResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_cards: Option<bool>,
     cma_operations: Vec<CmaOperationResponse>,
     conversation: ConversationResponse,
     messages: Vec<MessageResponse>,
@@ -1312,6 +1314,8 @@ pub struct CmaOperationResponse {
         Option<crate::services::assistant_cma_sandbox_service::SandboxSetupRequirement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     setup_progress: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_task: Option<String>,
     id: String,
     turn_id: String,
     service_id: String,
@@ -1442,8 +1446,9 @@ async fn history_page(
         conversation.pending_acknowledgements = u32::from(card.status == "pending");
         conversation.project_model(&state.db, &user_id).await?;
         return Ok(Json(HistoryResponse {
+            workspace_cards: None,
             conversation,
-            acknowledgements: vec![card.into()],
+            acknowledgements: vec![AcknowledgementResponse::for_history(card, &auth, language)],
             messages: vec![],
             cma_operations: vec![],
             approval_history: vec![],
@@ -1452,8 +1457,12 @@ async fn history_page(
             before_seq: None,
         }));
     }
-    let (mut conversation, mut rows) =
-        engine::history_page(&state.db, &user_id, &id, limit + 1, query.before_seq).await?;
+    let setup = query.before_seq.is_none()
+        && crate::services::assistant_workspaces::setup::features_enabled(&features)
+        && super::login_client_context::require_first_party_human(&auth).is_ok();
+    let (mut conversation, mut rows, workspace_cards) =
+        engine::history_with_cards(&state.db, &user_id, &id, limit + 1, query.before_seq, setup)
+            .await?;
     let more = rows.len() > limit as usize;
     if more {
         rows.remove(0);
@@ -1574,6 +1583,7 @@ async fn history_page(
                 setup_requirement: setup.and_then(|s| s.requirement.clone()),
                 setup_progress: setup.and_then(|s| s.progress),
                 cma_url: crate::services::cma_operation::card_url(&cma),
+                first_task: cma.first_task,
                 id: row.id,
                 turn_id: row.turn_id,
                 service_id: row.service_id,
@@ -1735,13 +1745,15 @@ async fn history_page(
     let approval_history: Vec<ChatApprovalResponse> =
         approvals.into_iter().map(Into::into).collect();
     Ok(Json(HistoryResponse {
+        workspace_cards: query.before_seq.is_none().then_some(workspace_cards),
         cma_operations,
         conversation,
         acknowledgements: acknowledgements
             .into_iter()
             .map(|row| {
                 let stale = stale_updates.get(&row.id).copied().unwrap_or(false);
-                AcknowledgementResponse::from(row).with_automation_stale(stale)
+                AcknowledgementResponse::for_history(row, &auth, language)
+                    .with_automation_stale(stale)
             })
             .collect(),
         approvals: approval_history
@@ -2202,7 +2214,42 @@ pub struct AcknowledgementResponse {
     decided_at: Option<DateTime<Utc>>,
     expires_at: DateTime<Utc>,
 }
+// Installed phone apps discard the private preview. Use the authenticated
+// session and stored tool, even for older cards with no preview fields.
+fn needs_web_review(
+    card: &crate::models::assistant_acknowledgement::AssistantAcknowledgement,
+    auth: &AuthUser,
+) -> bool {
+    auth.auth_method != crate::mw::auth::AuthMethod::Session
+        && card.kind == "action"
+        && acknowledgements::presentation_status(card) == "pending"
+        && card
+            .tool_name
+            .as_deref()
+            .and_then(|tool| tool.strip_prefix("nyxid__"))
+            .is_some_and(crate::services::guild::requester::goals::writes)
+}
+
+const OPEN_IN_BROWSER: &str = "Open NyxID in a browser to read the whole request.";
+
 impl AcknowledgementResponse {
+    fn for_history(
+        mut card: crate::models::assistant_acknowledgement::AssistantAcknowledgement,
+        auth: &AuthUser,
+        language: &str,
+    ) -> Self {
+        if needs_web_review(&card, auth) {
+            let instruction = match language {
+                "zh-TW" | "zh-Hant" | "zh-HK" => "請在瀏覽器中開啟 NyxID，閱讀完整請求。",
+                _ if language.starts_with("zh") => "请在浏览器中打开 NyxID，阅读完整请求。",
+                _ => OPEN_IN_BROWSER,
+            };
+            card.summary = format!("{instruction} {}", card.summary);
+            card.tool_name = None;
+        }
+        card.into()
+    }
+
     fn with_automation_stale(mut self, stale: bool) -> Self {
         if let Some(review) = self.automation_update.as_mut() {
             review.stale = stale;
@@ -2282,14 +2329,18 @@ pub async fn decide_acknowledgement(
     engine::require_public_conversation(&id)?;
     let user = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user).await?;
-    if let Some(card) = state
-        .db
-        .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
-            crate::models::assistant_acknowledgement::COLLECTION_NAME,
-        )
-        .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id})
-        .await?
     {
+        let card = state
+            .db
+            .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
+                crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":&ack_id,"user_id":&user,"conversation_id":&id})
+            .await?
+            .ok_or_else(|| AppError::NotFound("Acknowledgement not found".into()))?;
+        if matches!(body.decision, Decision::Allow) && needs_web_review(&card, &auth) {
+            return Err(AppError::Forbidden(OPEN_IN_BROWSER.into()));
+        }
         if card.authored_skill.is_some()
             || card.continuation_receipt_id.is_some()
             || card.machine_context.is_some()
@@ -3555,6 +3606,34 @@ async fn turns_inner(
     } else {
         None
     };
+    if let Some((id, reply)) =
+        crate::services::assistant_workspaces::setup::answer::parse(&input.text)
+    {
+        use crate::services::assistant_workspaces::{Person, setup::answer};
+        let person = Person::authenticated(&auth)?;
+        let Some(conversation) = input.conversation_id.as_deref().filter(|_| {
+            org_access.is_none()
+                && input.attachment_ids.is_empty()
+                && input.retry_of.is_none()
+                && input.acknowledgement_id.is_none()
+        }) else {
+            return Err(AppError::BadRequest(
+                "Use the original private chat to answer.".into(),
+            ));
+        };
+        let turn = Box::pin(answer::web(&state, person, conversation, id, reply)).await?;
+        let frames = [
+            json!({"event":"turn.status","cursor":1,"conversation_id":conversation,"turn_id":turn,"status":"running"}),
+            json!({"event":"turn.completed","cursor":2,"turn_id":turn,"status":"completed","error":null}),
+        ];
+        return Ok(sse_response(futures::stream::iter(frames.into_iter().map(
+            |event| {
+                Ok(Event::default()
+                    .event(event["event"].as_str().unwrap_or("error"))
+                    .data(event.to_string()))
+            },
+        ))));
+    }
     // A full set of running replies queues the turn rather than refusing it.
     let permit = state.direct_chat_limiter.admit(&user_id).await?;
     let policy = parts.extensions.get::<BillingRoutePolicy>().copied();
@@ -3614,6 +3693,7 @@ async fn turns_inner(
     let mut response = subscribe_events(
         receiver,
         LiveReply::new(state.jobs.assistant.clone()),
+        row.active_turn.as_ref().map(|turn| turn.turn_id.clone()),
         started,
     );
     if first_party
@@ -3972,7 +4052,12 @@ pub(super) async fn restart_metadata(
 
 #[cfg(test)]
 pub(crate) fn subscribe_events_for_test(receiver: broadcast::Receiver<Value>) -> Response {
-    subscribe_events(receiver, LiveReply::new(Default::default()), Instant::now())
+    subscribe_events(
+        receiver,
+        LiveReply::new(Default::default()),
+        None,
+        Instant::now(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -4030,6 +4115,7 @@ pub async fn resume_events(
 fn subscribe_events(
     mut receiver: broadcast::Receiver<Value>,
     mut timing: LiveReply,
+    turn: Option<String>,
     started: Instant,
 ) -> Response {
     let stream = async_stream::stream! {
@@ -4039,7 +4125,10 @@ fn subscribe_events(
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
-            timing.event(&event, started.elapsed());
+            let elapsed = started.elapsed();
+            if timing.event(&event, elapsed) && let Some(turn) = &turn {
+                crate::turn_trace::milestone(turn, crate::turn_trace::Stage::FirstText, Some(elapsed.as_millis() as u64), None);
+            }
             let terminal = event["event"] == "turn.completed";
             yield Ok::<_, Infallible>(
                 Event::default()
@@ -4084,7 +4173,10 @@ const LIVE_STREAM_SECS: u64 = 280;
 pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Response> {
     use crate::services::assistant_live::LiveEvent;
     let user_id = auth.user_id.to_string();
-    engine::require_enabled(&state.db, &user_id).await?;
+    let features = engine::require_enabled_features(&state.db, &user_id).await?;
+    let workspace_updates =
+        crate::services::assistant_workspaces::setup::features_enabled(&features)
+            && super::login_client_context::require_first_party_human(&auth).is_ok();
     // Promise live updates only while this replica's change stream delivers;
     // otherwise the browser keeps polling and retries shortly.
     let mut open = state.assistant_live.watch_open();
@@ -4108,7 +4200,11 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
     let deadline = tokio::time::Instant::now() + lifetime;
     let stream = async_stream::stream! {
         yield Ok::<_, Infallible>(
-            Event::default().event("ready").data(json!({"type": "ready"}).to_string()),
+            Event::default().event("ready").data(if workspace_updates {
+                json!({"type":"ready","workspace_cursor":subscription.workspace_cursor}).to_string()
+            } else {
+                json!({"type":"ready"}).to_string()
+            }),
         );
         loop {
             let event = tokio::select! {
@@ -4122,6 +4218,9 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
                 {
                     ("conversation", json!({"type": "conversation", "id": id,
                         "group_id": group_id, "turn_id": turn_id, "messages": messages, "title_changed": title_changed}))
+                }
+                Ok(LiveEvent::Workspace { id, user_id: owner, cursor }) if workspace_updates && owner == user_id => {
+                    ("workspace", json!({"type":"workspace","id":id,"workspace_cursor":cursor}))
                 }
                 Ok(LiveEvent::OrgGroup { id, user_id: owner }) if owner == user_id => {
                     // The channel routes candidates; authority is live again at delivery,

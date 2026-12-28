@@ -184,7 +184,7 @@ pub async fn run(command: ApiKeyCommands) -> Result<()> {
                         }
 
                         let mut table = Table::new();
-                        table.load_preset(UTF8_FULL_CONDENSED);
+                        table.load_style(UTF8_FULL_CONDENSED);
                         table.set_header([
                             "ID",
                             "Name",
@@ -727,7 +727,7 @@ fn print_operations(services: &[Value]) {
         );
         let limited = |id: &str| service["inputs"].get(id).is_some();
         let mut table = Table::new();
-        table.load_preset(UTF8_FULL_CONDENSED);
+        table.load_style(UTF8_FULL_CONDENSED);
         table.set_header(vec![
             "Allowed",
             "Operation ID",

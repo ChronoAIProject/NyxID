@@ -33,6 +33,44 @@ pub struct Version {
     version: Option<i64>,
 }
 
+pub async fn post_plan(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: axum::http::HeaderMap,
+    payload: Result<Json<Box<serde_json::value::RawValue>>, JsonRejection>,
+) -> Response {
+    let values = headers.get_all("idempotency-key");
+    let mut keys = values.iter();
+    let key = keys
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .filter(|_| keys.next().is_none());
+    let body = payload.as_ref().ok().map(|Json(raw)| raw.as_ref());
+    let problem = |path: &str, reason: &str| {
+        private(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(setup::plans::diagnostic(path, reason)),
+            )
+                .into_response(),
+        )
+    };
+    match Box::pin(setup::plans::post(&state, &auth, key, body)).await {
+        Ok(value) => private((StatusCode::CREATED, Json(value)).into_response()),
+        Err(Error::Plan { path, reason }) => problem(&path, reason),
+        Err(Error::Invalid) => problem("plan", "invalid_value"),
+        Err(e) => reply(Err(e)),
+    }
+}
+
+pub async fn get_plan(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    reply(Box::pin(setup::plans::get(&state, &auth, &id)).await)
+}
+
 async fn proposal(
     state: AppState,
     auth: AuthUser,
@@ -269,12 +307,25 @@ fn reply(result: Result<Value, Error>) -> Response {
         Err(error) => error,
     };
     let (status, key) = match error {
+        Error::RetryAfter(status, reason, delay) if !delay.is_zero() => {
+            let seconds = delay
+                .as_secs()
+                .saturating_add(u64::from(delay.subsec_nanos() > 0));
+            return private(
+                (
+                    status,
+                    [(header::RETRY_AFTER, seconds.to_string())],
+                    Json(json!({"error":reason})),
+                )
+                    .into_response(),
+            );
+        }
         Error::Reason(status, reason) | Error::RetryAfter(status, reason, _) => (status, reason),
         Error::Plan { path, reason } => {
             return private(
                 (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({"error":"invalid","path":path,"reason":reason})),
+                    Json(setup::plan_issue("edit", &path, reason)),
                 )
                     .into_response(),
             );
@@ -326,6 +377,9 @@ pub async fn read(
 }
 
 pub async fn change(
+    axum::Extension(policy): axum::Extension<
+        crate::services::billing::route_inventory::BillingRoutePolicy,
+    >,
     State(state): State<AppState>,
     auth: AuthUser,
     payload: Result<Json<Change>, JsonRejection>,
@@ -336,7 +390,7 @@ pub async fn change(
     let Ok(Json(change)) = payload else {
         return reply(Err(Error::Invalid));
     };
-    reply(operations::change(&state, person, change).await)
+    reply(operations::change(&state, person, change.with_route(Some(policy))).await)
 }
 
 /// Browsers drop an event without data, so one without a position says `none`.
@@ -350,7 +404,12 @@ fn frame(
         Notice::Changed(seq) => ("changed", Some(seq)),
         Notice::Gap(seq) => ("gap", seq),
         Notice::Refused => ("refused", None),
-        Notice::Retry => ("retry", None),
+        Notice::Retry(Some(delay)) => {
+            return axum::response::sse::Event::default()
+                .event("retry")
+                .data(delay.as_millis().to_string());
+        }
+        Notice::Retry(None) => ("retry", None),
     };
     axum::response::sse::Event::default()
         .event(name)
@@ -424,10 +483,12 @@ mod tests {
             let bytes = axum::body::to_bytes(response.into_body(), 4096)
                 .await
                 .unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&bytes).unwrap(),
-                json!({"error":"invalid","path":path,"reason":reason})
-            );
+            let mut expected = json!({"error":"invalid","path":path,"reason":reason});
+            if reason == "unknown_service" {
+                expected["fix"] = setup::plan_issue("draft_workspace", path, reason)["fix"].clone();
+                assert!(expected["fix"].as_str().unwrap().contains("not connected"));
+            }
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
         }
     }
 
@@ -440,7 +501,8 @@ mod tests {
             Notice::Gap(Sequence::new(8)),
             Notice::Gap(None),
             Notice::Refused,
-            Notice::Retry,
+            Notice::Retry(None),
+            Notice::Retry(Some(std::time::Duration::from_secs(7))),
         ];
         let frames =
             futures::stream::iter(notices.map(|n| Ok::<_, std::convert::Infallible>(frame(n))));
@@ -454,7 +516,8 @@ mod tests {
              event: gap\ndata: 0000000000000000008\n\n\
              event: gap\ndata: none\n\n\
              event: refused\ndata: none\n\n\
-             event: retry\ndata: none\n\n"
+             event: retry\ndata: none\n\n\
+             event: retry\ndata: 7000\n\n"
         );
     }
 }

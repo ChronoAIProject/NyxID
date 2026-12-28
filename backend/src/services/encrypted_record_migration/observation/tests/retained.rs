@@ -179,6 +179,31 @@ pub(super) async fn check(
 }
 
 #[tokio::test]
+async fn workspace_question_keeps_its_record_purpose_through_settlement() {
+    let f = family("guild_runs", "sealed");
+    assert!(f.source_companions.contains(&"question_pending"));
+    let keys = test_encryption_keys();
+    let parents = parent_rows();
+    let data = seal(
+        &keys,
+        f.collection(),
+        "row",
+        "owner",
+        &["sealed", "question", "1"],
+        b"{}",
+    )
+    .await;
+    let mut row = doc! {"_id":"row","user_id":"owner","generation":1_i64,
+    "question_pending":true,"sealed":bin(data)};
+    for phase in ["running", "settled"] {
+        row.insert("phase", phase);
+        let result = check(&keys, &f, &row, &parents).await;
+        assert!(result.findings.is_empty());
+        assert_eq!(materials(&result).count(), 1);
+    }
+}
+
+#[tokio::test]
 async fn retained_storage_registry_matrix() {
     let mut reader = test_encryption_keys();
     reader.set_allow_legacy_record_reads(false);

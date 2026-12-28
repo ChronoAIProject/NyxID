@@ -31,6 +31,7 @@ use crate::services::{catalog_spec_registry, openapi_parser};
 
 pub(crate) const GITHUB_FILE_WRITE: &str = "catalog:github-file-write-v1";
 pub(crate) const GITHUB_PR_WRITE: &str = "catalog:github-pr-write-v1";
+pub(crate) const GITHUB_ACTIONS_WRITE: &str = "catalog:github-actions-write-v1";
 
 // Old readers have the stored risk and HTTP method but look up destructive
 // and changes-existing marks in their own compiled overlay. They also lack
@@ -39,13 +40,76 @@ fn github_capability(slug: &str, op: &EndpointInput) -> Option<&'static str> {
     match (op.method.as_str(), op.path.as_str()) {
         ("PUT", catalog_spec_registry::GITHUB_CONTENTS) => Some(GITHUB_FILE_WRITE),
         ("PUT", catalog_spec_registry::GITHUB_MERGE) => Some(GITHUB_PR_WRITE),
+        ("GET", catalog_spec_registry::GITHUB_JOB_LOG) => Some(GITHUB_ACTIONS_WRITE),
+        // DELETE is already destructive. PATCH and enabling a workflow
+        // already require guest all. Creating a new variable is a create.
+        ("PUT", "/repos/{owner}/{repo}/actions/workflows/{workflow_id}/disable") => {
+            Some(GITHUB_ACTIONS_WRITE)
+        }
         ("POST", _) => {
             let marks =
                 catalog_spec_registry::operation_marks(slug, &op.method, &op.path, &op.name);
-            (marks.changes_existing == Some(true)).then_some(GITHUB_PR_WRITE)
+            (marks.changes_existing == Some(true)).then_some(
+                if op.path.starts_with("/repos/{owner}/{repo}/actions/")
+                    && op.name != "rerun_failed_jobs"
+                {
+                    GITHUB_ACTIONS_WRITE
+                } else {
+                    GITHUB_PR_WRITE
+                },
+            )
         }
         _ => None,
     }
+}
+
+// ServiceEndpoint has no field-level edit history. Match the complete
+// stock summary and description from #4038, including the parser's separator.
+// An administrator's different text (including a cleared field) wins.
+pub(super) fn github_stock_description(name: &str, description: Option<&str>) -> bool {
+    let stock = match name {
+        "list_issue_comments" => {
+            "List conversation comments on an issue or pull request\n\nRead the discussion before replying. For comments on diff lines use list_pull_request_review_comments."
+        }
+        "create_ref" => {
+            "Create a Git branch or tag from a SHA\n\nCreate a new reference without changing existing refs. For a branch use refs/heads/feature/x and the base branch commit SHA from get_ref. If the ref already exists, check it before continuing."
+        }
+        "create_or_update_file" => {
+            "Commit a file to a named branch\n\nCreate or replace one file in a GitHub repository. Only write to the default branch if the owner explicitly names it. To replace a file, first call get_file_contents with ref set to the target branch for its blob SHA."
+        }
+        "list_labels" => {
+            "List repository labels\n\nFind the label names available for issues and pull requests before using add_labels."
+        }
+        "list_pull_request_files" => {
+            "List changed files in a pull request\n\nInspect file changes and available diff patches before reviewing. Page through large changes and check the head SHA again before submitting."
+        }
+        "list_pull_request_reviews" => {
+            "List submitted and pending pull request reviews\n\nCheck reviewer decisions and their commit IDs against the current head. Read inline feedback separately with list_pull_request_review_comments."
+        }
+        "get_combined_status" => {
+            "Get combined commit status for a ref\n\nCheck the combined state of commit status contexts for the reviewed head. Also inspect check runs with list_check_runs_for_ref."
+        }
+        "get_workflow_run" => {
+            "Get a GitHub Actions workflow run\n\nCheck the status, conclusion, head SHA and attempt of one workflow run before acting on it."
+        }
+        "compare_commits" => {
+            "Compare two commits or branches\n\nInspect the commits and changed files between a base and a head before opening or reviewing a pull request."
+        }
+        "update_pull_request_branch" => {
+            "Update a pull request branch from its base\n\nMerge the latest base into the pull request branch. Pass its current head SHA and recheck the resulting head, reviews and CI before merging."
+        }
+        "rerun_failed_jobs" => {
+            "Rerun failed GitHub Actions jobs\n\nRetry failed jobs and their dependent jobs in the selected run after inspecting failures. This can repeat workflow side effects."
+        }
+        "merge_pull_request" => {
+            "Merge a pull request at the checked head SHA\n\nMerge only after verifying reviews and checks for head.sha. GitHub refuses a changed head. A draft must be marked ready on GitHub first."
+        }
+        "delete_ref" => {
+            "Delete a Git branch reference\n\nDelete only a branch whose work is merged or that the owner explicitly names for deletion. Verify the repository and exact ref with get_ref first."
+        }
+        _ => return false,
+    };
+    description == Some(stock)
 }
 
 type DeferredCatalogs = std::collections::BTreeMap<&'static str, Vec<&'static str>>;
@@ -136,7 +200,7 @@ async fn sync_seeded_slugs(
         if let Some(capability) = retry {
             inputs.retain(|op| github_capability(slug, op) == Some(capability));
         } else if catalog_spec_registry::spec_key_for_slug(slug) == Some("github") {
-            for capability in [GITHUB_FILE_WRITE, GITHUB_PR_WRITE] {
+            for capability in [GITHUB_FILE_WRITE, GITHUB_PR_WRITE, GITHUB_ACTIONS_WRITE] {
                 if super::security_readiness_service::require_serving(db, capability)
                     .await
                     .is_err()

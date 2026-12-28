@@ -19,18 +19,22 @@ import { translateUi } from "@/i18n/use-ui-translation";
 /** Keep exact counts through 99, then bound the bell's compact pill. */
 export const NOTIFICATION_BADGE_CAP = 99;
 
-export function notificationBadgeText(unread: number): string {
-  return unread > NOTIFICATION_BADGE_CAP
-    ? `${String(NOTIFICATION_BADGE_CAP)}+`
-    : String(unread);
+export function notificationBadgeText(unread: number, truncated = false): string {
+  if (unread > NOTIFICATION_BADGE_CAP) return `${NOTIFICATION_BADGE_CAP}+`;
+  return truncated && unread > 0 ? `${unread}+` : String(unread);
 }
 
 export function notificationBellLabel(
   unread: number,
   needsDecision: number,
+  truncated = false,
 ): string {
   if (unread <= 0 && needsDecision <= 0) return translateUi("Notifications");
-  const parts = [translateUi("{{count}} unread", { count: unread })];
+  const parts = [
+    truncated
+      ? translateUi("{{count}}+ unread", { count: unread })
+      : translateUi("{{count}} unread", { count: unread }),
+  ];
   if (needsDecision > 0) {
     parts.push(
       needsDecision === 1
@@ -260,15 +264,18 @@ export function notificationContextLabel(
 export function notificationFilterCount(
   summary: NotificationSummary | undefined,
   filter: NotificationFilter,
-): number {
-  if (filter === "all") return summary?.unread_count ?? 0;
+): number | string {
   if (filter === "needs_you") return summary?.needs_decision_count ?? 0;
+  const display = (count: number) =>
+    summary?.unread_count_truncated ? (count > 0 ? `${count}+` : "") : count;
+  if (filter === "all") return display(summary?.unread_count ?? 0);
   const kinds: NotificationKind[] =
     filter === "automations"
       ? ["automation_result", "automation_problem"]
       : ["agent_update", "chat_update", "group_mention"];
-  return kinds.reduce(
-    (total, kind) => total + (summary?.by_kind?.[kind] ?? 0),
+  const total = kinds.reduce(
+    (sum, kind) => sum + (summary?.by_kind?.[kind] ?? 0),
     0,
   );
+  return display(total);
 }

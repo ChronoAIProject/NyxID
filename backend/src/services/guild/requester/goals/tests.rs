@@ -22,6 +22,7 @@ struct Case {
     server: tokio::task::JoinHandle<()>,
 }
 
+mod guidance;
 mod owner;
 mod reconnect;
 mod retry;
@@ -171,7 +172,7 @@ impl Case {
         self.set("team",json!({"coordinator":self.remote.coordinator.lock().unwrap().clone(),"agents":[agent],"departments":[],
             "as_of":"0000000000000000001","partial":false}));
         self.set("asks",json!({"items":[{"id":id("ask"),"work_item_id":id("wrk"),"revision":1,"state":"open","from":party(),
-            "to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":Utc::now().to_rfc3339()}]}));
+            "to":{"type":"member","id":id("mem")},"pass_reason":"not_independent","body":{"kind":"question","text":"Which option?","choices":[]},"created_at":Utc::now().to_rfc3339()}]}));
     }
 }
 
@@ -184,7 +185,7 @@ fn workspace_tool_contract_is_closed_and_records_communication_writes() {
     for name in TOOLS {
         let full = format!("nyxid__{name}");
         assert!(tools::is_team_tool(&full) && tools::is_agent_tool(name));
-        let read = !matches!(*name, CREATE | SEND | ASK | COORDINATOR);
+        let read = !matches!(*name, CREATE | SEND | ASK | PERSON | COORDINATOR);
         assert_eq!(
             acks::known_action_class(&full, &json!({})),
             Some(if read { Read } else { Change })
@@ -203,6 +204,13 @@ fn workspace_tool_contract_is_closed_and_records_communication_writes() {
     }
     let base = json!({"workspace":"a".repeat(64),"title":"One","goal":"A goal"});
     tools::validate(CREATE, &base).unwrap();
+    let mut ask = json!({"workspace":base["workspace"],"text":"Which branch?"});
+    tools::validate(PERSON, &ask).unwrap();
+    for key in ["to", "agent_id", "member_id", "item", "run_id", "wait"] {
+        ask[key] = json!("outside");
+        assert!(tools::validate(PERSON, &ask).is_err());
+        ask.as_object_mut().unwrap().remove(key);
+    }
     for key in [
         "workspace_id",
         "creator_ref",
@@ -376,9 +384,65 @@ async fn expected_values_require_a_capable_target_before_any_write() {
 }
 
 #[tokio::test]
+async fn work_approval_displays_the_sent_title_full_goal_and_review_terms() {
+    scenario(async |c| {
+        c.mode("ask_every_time").await;
+        let mut args = c.goal().await;
+        args["title"] = json!("Compare\nreports");
+        args["goal"] = json!("Check  both.\n".repeat(50));
+        args["reviewer"] = json!(other());
+        args["max_revisions"] = json!(0);
+        let (reply, _) = c.call(CREATE, &args).await;
+        assert_eq!(reply["error"], "acknowledgement_required");
+        assert!(!reply.to_string().contains("Check  both."));
+        let card = c
+            .state
+            .db
+            .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
+                crate::models::assistant_acknowledgement::COLLECTION_NAME,
+            )
+            .find_one(doc! {"conversation_id":&c.thread.id,"status":"pending"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(card.summary.contains("Reviewer:") && card.summary.contains("Revision limit: 0."));
+        let review = card.confirmation.unwrap().workspace_request.unwrap();
+        assert_eq!(review.title.as_deref(), Some("Compare reports"));
+        assert_eq!(args["goal"], review.text);
+        assert!(c.remote.created.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+#[test]
+fn question_reviews_keep_exact_text_separate_from_messages() {
+    let text = "Which report?\nKeep  both.";
+    for name in [ASK, PERSON, COORDINATOR] {
+        let tool = format!("nyxid__{name}");
+        let review = request_review(&tool, &json!({"text":text}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(review.text, text);
+        assert!(review.title.is_none());
+        assert!(request_review(&tool, &json!({"text":" "})).is_err());
+    }
+    assert!(
+        request_review("nyxid__guild_send_message", &json!({"text":text}))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn workspace_goal_sets_an_independent_reviewer_and_revision_limit() {
     scenario(async |c| {
         let mut args = c.goal().await;
+        args["department_id"] = json!(id("dep"));
+        assert!(c.call(CREATE, &args).await.1);
+        args.as_object_mut().unwrap().remove("department_id");
+        args["predecessor"] = json!("T-1");
+        assert!(c.call(CREATE, &args).await.1);
+        args.as_object_mut().unwrap().remove("predecessor");
         args["reviewer"] = json!(id("agt"));
         args["max_revisions"] = json!(2);
         assert!(c.call(CREATE, &args).await.1);
@@ -494,6 +558,12 @@ async fn only_an_explicit_offline_obstacle_makes_a_connected_coordinator_wait() 
         let result = c.ok(CREATE, &args).await;
         assert_eq!(result["created"], true);
         assert_eq!(result["waiting_for_agent"], true);
+        assert!(
+            !result["availability"]
+                .as_str()
+                .unwrap()
+                .contains("waits for it to come back")
+        );
         assert!(
             result["availability"]
                 .as_str()
@@ -612,6 +682,42 @@ async fn external_coordinator_requires_access_and_never_receives_private_chat_or
                 !body.contains(&c.chat.conversation_id)
                     && !body.contains("Private request")
                     && !body.contains(&c.chat.user_id)
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn workspace_goal_preserves_the_request_and_only_its_stated_limits() {
+    let schema = tools::schema(CREATE);
+    let advice = schema["properties"]["goal"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(advice.contains("stated limits") && advice.contains("workspace instructions"));
+    assert!(advice.contains("verbatim once") && advice.contains("Add no conditions"));
+    assert!(advice.contains("Never infer a project from a workspace or department"));
+    assert!(advice.contains("the repository you work in"));
+    for goal in [
+        "In Cedar ask Documentation to change the export command. No review. Do not push.",
+        "Fix the export in Example/Maps. No pull request.",
+        "Fix the export in the repository you work in. Do not push.",
+        "Give nyxid-coder issue 3889 of ChronoAIProject/NyxID.",
+        "Let nyxid-coder write a haiku.",
+        "Let nyxid-coder fix this and open a pull request.\nDo not merge.",
+    ] {
+        scenario_with(goal, async |c| {
+            let mut args = c.goal().await;
+            args["goal"] = json!(goal);
+            args.as_object_mut().unwrap().remove("criteria");
+            c.ok(CREATE, &args).await;
+            let calls = c.remote.created.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].1["goal"] == goal);
+            assert!(
+                calls[0].1["acceptance_criteria"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
             );
         })
         .await;
@@ -849,6 +955,25 @@ async fn pending_receipt_survives_lost_reply_without_a_second_intent() {
 }
 
 #[tokio::test]
+async fn history_requires_the_exact_revision_even_after_an_empty_page() {
+    scenario(async |c| {
+        c.team();
+        let args = c.goal().await;
+        let mut w = work();
+        w["assignee"] = Value::Null;
+        c.set("work-items/T-1", w.clone());
+        let query = json!({"workspace":args["workspace"],"item":"T-1"});
+        c.set("work-items/involved", json!({"items":[w]}));
+        let detail = c.ok("guild_get_work", &query).await;
+        assert_eq!(detail["items"][0]["goal"], w["goal"]);
+        w["revision"] = json!(99);
+        c.set("work-items/involved", json!({"items":[w]}));
+        assert!(c.call("guild_get_work", &query).await.1);
+    })
+    .await
+}
+
+#[tokio::test]
 async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
     scenario(async |c|{
         c.team();
@@ -868,6 +993,10 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         let mut q=work();q["status"]=json!("queued");q["id"]=json!(format!("wrk_{:026}",2));
         q["holds"]=json!(["blocked","unrouted","limit"]);q["key"]=json!("T-2");
         c.set("work-items/queued",json!({"items":[q]}));
+        c.set("period-use",json!({"used_up":true,"limits":[
+            {"reason":"runs_per_period","period_seconds":86400,"limit":30,"used":30,"used_up":true,
+             "resets_at":"2026-12-28T01:00:00Z"}
+        ]}));
         let mut read=json!({"workspace":args["workspace"],"limit":1});
         let first=c.ok("guild_list_open_work",&read).await;
         let item=&first["items"][0];
@@ -879,6 +1008,8 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         assert!(c.remote.start_queries.lock().unwrap().is_empty());
         assert_eq!(item["asks"][0]["waiting_for"],"you");
         assert_eq!(item["asks"][0]["question"],"Which option?");
+        assert_eq!(item["asks"][0]["pass_reason"],"not_independent");
+        assert_eq!(item["asks"][0]["previous_recipient"],"worked on the result and could not review it");
         assert_eq!(first["partial"],true);
         assert_eq!(first["visibility"],"only this agent's visible work");
         for key in ["creator_ref","private.invalid","run_id","external_id","fence"]{assert!(!first.to_string().contains(key));}
@@ -886,6 +1017,10 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         assert!(read["cursor"].is_string());
         let next=c.ok("guild_list_open_work",&read).await;
         assert_eq!(next["items"][0]["holds"],q["holds"]);
+        assert_eq!(next["items"][0]["waiting_for_limit"],true);
+        let limit=&next["items"][0]["limits_reached"][0];
+        assert_eq!(limit["maximum"],30);
+        assert!(limit.get("workspace_settings").is_none());
         assert!(c.remote.work_queries.lock().unwrap().iter().all(|v|v.contains("involves_id=agt_")));
         assert!(c.call("guild_list_agents",&read).await.1);
         let detail=c.ok("guild_get_work",&json!({"workspace":args["workspace"],"item":"T-1"})).await;
@@ -1019,7 +1154,7 @@ async fn discovery_and_calls_reject_revocation_foreign_assignment_and_other_thre
         for name in TOOLS {
             assert_eq!(
                 inventory.endpoints.iter().any(|e| e.name == *name),
-                *name != ASK
+                !matches!(*name, ASK | PERSON)
             );
         }
         for i in 0..9 {
@@ -1408,6 +1543,22 @@ async fn approved_coordinator_question_in_a_specialists_own_chat_runs_once() {
         c.mode("ask_every_time").await;
         let mut args = json!({"workspace":c.goal().await["workspace"],"text":"What is waiting?"});
         let card = c.pending(COORDINATOR, &args).await;
+        let saved = db
+            .collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
+            .find_one(doc! {"_id":&card})
+            .await
+            .unwrap()
+            .unwrap();
+        let confirmation = saved.get_document("confirmation").unwrap();
+        assert_eq!(
+            confirmation
+                .get_document("workspace_request")
+                .unwrap()
+                .get_str("text")
+                .unwrap(),
+            "What is waiting?"
+        );
+        assert!(!confirmation.contains_key("workspace_message"));
         c.resume(&card, true, false).await;
         assert!(!c.chat.is_orchestrator());
         assert!(!visible(&c.state.db, &c.chat).await.unwrap().contains(&ASK));
@@ -1438,12 +1589,23 @@ async fn approved_channel_goal_keeps_its_private_route_and_rechecks_the_binding(
         c.chat = acks::chat_for_conversation(db,&c.thread).await.unwrap().unwrap();
         c.mode("ask_every_time").await;
         let mut args = c.goal().await;
+        args["goal"] = json!(format!("{}tail","字".repeat(300)));
         let card = c.pending(CREATE,&args).await;
+        let original = c.thread.clone();
+        let origin = original.reply_channel.as_ref().unwrap();
+        let turn = c.chat.turn_id.clone().unwrap();
+        let text = decision::channel_reviews(&c.state,&original,&turn,origin).await.unwrap();
+        assert!(text.contains("Compare") && text.contains(&format!("{}…","字".repeat(300))));
+        assert!(!text.contains("tail"));
+        assert!(text.contains(&format!("/assistant?c={}&card={card}", original.id)));
+        assert!(decision::channel_reviews(&c.state,&original,"other",origin).await.unwrap().is_empty());
         c.resume(&card,true,false).await;
         assert!(c.thread.reply_channel.is_none());
+        assert_eq!(decision::channel_reviews(&c.state,&original,&turn,origin).await.unwrap(),text);
         assert!(!decision::private_setup(&c.state.db,&c.chat).await.unwrap());
         args["acknowledgement_id"] = json!(card);
         channels.update_one(doc!{"_id":"bot"},doc!{"$set":{"binding_id":"new"}}).await.unwrap();
+        assert!(decision::channel_reviews(&c.state,&original,&turn,origin).await.unwrap().is_empty());
         assert!(c.call(CREATE,&args).await.1);
         channels.update_one(doc!{"_id":"bot"},doc!{"$set":{"binding_id":"route"}}).await.unwrap();
         assert_eq!(c.ok(CREATE,&args).await["created"],true);
@@ -1556,6 +1718,13 @@ async fn approved_goal_for(enrolled: bool, report: bool, organization: bool) {
         }
         assert!(card.summary.contains("Test"));
         assert!(!card.summary.contains("Compare"));
+        let review = card.confirmation.as_ref().unwrap();
+        assert!(!format!("{review:?}").contains("Compare"));
+        let request = review.workspace_request.as_ref().unwrap();
+        assert_eq!(request.title.as_deref(), Some("Compare"));
+        assert_eq!(request.text, "Compare both approaches");
+        assert_eq!(request.criteria, ["Give evidence"]);
+        assert!(review.workspace_message.is_none());
         assert_eq!(c.remote.created.lock().unwrap().len(), usize::from(report));
         let turn = c.chat.turn_id.clone();
         c.resume(&card.id, true, enrolled).await;
@@ -1694,7 +1863,9 @@ async fn roster_redacts_capabilities_and_a_guessed_unrelated_key_fails_closed() 
         unseen["assignee"]["id"]=json!(other());
         c.set("work-items/T-1",unseen);
         assert!(c.call("guild_get_work",&json!({"workspace":args["workspace"],"item":"T-1"})).await.1);
-        assert_eq!(facts::text("Bearer nyxid_ag_example",3),"[withheld]");
+        let token = format!("Bearer nyxid_ag_{}", Uuid::new_v4().simple());
+        assert_eq!(facts::text(&token,3),"[withheld]");
+        assert_eq!(facts::text("Bearer nyxid_ag_example",3),"Bea…");
     }).await
 }
 
@@ -2285,6 +2456,43 @@ async fn two_agents_exchanging_messages_stop_at_the_chat_limit_with_a_visible_re
 }
 
 #[tokio::test]
+async fn a_paused_question_target_is_named_before_send_and_on_a_racing_refusal() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        let args = c.goal().await;
+        let request = json!({"workspace":args["workspace"],"text":"What is waiting?"});
+        c.remote.paused_target.store(true, SeqCst);
+        let (result, error) = c.call(COORDINATOR, &request).await;
+        assert!(
+            error
+                && result
+                    .to_string()
+                    .contains("agent is paused. Give it work instead, or ask somebody else."),
+            "{result}"
+        );
+        assert!(c.remote.messages.lock().unwrap().is_empty());
+        c.remote.paused_target.store(false, SeqCst);
+        c.remote.paused_question.store(true, SeqCst);
+        let (result, error) = c.call(COORDINATOR, &request).await;
+        assert!(error);
+        assert_eq!(result["error"], "agent_paused");
+        assert_eq!(
+            result["message"],
+            "agent is paused. Give it work instead, or ask somebody else."
+        );
+        assert_eq!(c.remote.messages.lock().unwrap().len(), 1);
+        assert!(
+            links(&c.state.db)
+                .find_one(doc! {"phase":"ended","reason":"agent_paused"})
+                .await
+                .unwrap()
+                .is_some()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn coordinator_questions_use_the_agent_and_answer_by_signed_push_after_restart() {
     scenario(async |c|{
         *c.remote.coordinator.lock().unwrap()=Some(other());
@@ -2337,7 +2545,7 @@ async fn coordinator_questions_use_the_agent_and_answer_by_signed_push_after_res
         assert_eq!(driver.starts.load(SeqCst),0);
         let notices=db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME);
         for text in [
-            "Your question about the workspace “Test” was passed on. Workspace agent “agent” did not answer.",
+            "Your question about the workspace “Test” was passed on.",
             "A workspace member answered your question about the workspace “Test”. “One review remains.\n  - Read prices_1.md\n  - Reply here.”",
         ]{
             assert_eq!(notices.count_documents(doc!{"conversation_id":&c.thread.id,"text":text,"role":"event"}).await.unwrap(),1);
@@ -2353,6 +2561,7 @@ fn workspace_return_only_accepts_exact_workspace_operations() {
         "nyxid__guild_list_workspaces",
         "nyxid__guild_ask_coordinator",
         "nyxid__guild_ask_agent",
+        "nyxid__guild_ask_person",
         "nyxid__guild_list_contacts",
         "nyxid__machine_command",
         "nyxid__guild_unlisted",

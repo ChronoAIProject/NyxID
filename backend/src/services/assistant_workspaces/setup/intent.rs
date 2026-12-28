@@ -11,7 +11,11 @@ use crate::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(in crate::services::assistant_workspaces) enum Kind {
+    Role,
+    Settings,
+    Action,
+    Archive,
     Link,
     End,
     Leave,
@@ -23,6 +27,9 @@ impl Kind {
         match self {
             Self::Link => cma::LINK,
             Self::End => cma::END,
+            Self::Role => ROLE,
+            Self::Settings => SETTINGS,
+            Self::Action | Self::Archive => ACTION,
             Self::Leave => LEAVE,
             Self::Computer => "nyxid__workspace_computer",
             Self::AddComputer => ADD_COMPUTER,
@@ -32,6 +39,10 @@ impl Kind {
         match self {
             Self::Link => "Review permission for a CMA agent in a workspace",
             Self::End => "Review ending a CMA agent’s workspace permission",
+            Self::Action => "Review a workspace change",
+            Self::Archive => "Archive a workspace",
+            Self::Role => "Change a workspace role",
+            Self::Settings => "Change the workspace start limit",
             Self::Leave => "Review leaving a workspace",
             Self::Computer => "Connect your computer",
             Self::AddComputer => "Add an agent from your computer",
@@ -40,6 +51,12 @@ impl Kind {
     fn prefix(self) -> &'static str {
         if matches!(self, Self::Computer | Self::AddComputer) {
             "computer-"
+        } else if matches!(self, Self::Action | Self::Archive) {
+            "action-"
+        } else if self == Self::Role {
+            "role-"
+        } else if self == Self::Settings {
+            "settings-"
         } else if self == Self::Leave {
             "leave-"
         } else {
@@ -50,8 +67,10 @@ impl Kind {
         match self {
             Self::Computer => false,
             Self::Link | Self::AddComputer => true,
-            Self::End => mode == AccessMode::AskEveryTime,
-            Self::Leave => {
+            Self::End | Self::Settings | Self::Action | Self::Role => {
+                mode == AccessMode::AskEveryTime
+            }
+            Self::Leave | Self::Archive => {
                 acks::owner_confirmation_required(mode, acks::OwnerActionClass::Destructive)
             }
         }
@@ -83,7 +102,7 @@ pub(super) async fn button(
     Ok(row.map(|r| r.id))
 }
 
-pub(super) async fn prepare(
+pub(in crate::services::assistant_workspaces) async fn prepare(
     state: &AppState,
     chat: &ChatAuthority,
     args: &Value,
@@ -98,7 +117,16 @@ pub(super) async fn prepare(
     row.generation = 1;
     row.expires_at = row.created_at + chrono::Duration::minutes(10);
     let mut payload = json!({"args":args,"deployment":target});
-    if matches!(action, Kind::Leave | Kind::Computer | Kind::AddComputer) {
+    if matches!(
+        action,
+        Kind::Leave
+            | Kind::Computer
+            | Kind::AddComputer
+            | Kind::Settings
+            | Kind::Role
+            | Kind::Action
+            | Kind::Archive
+    ) {
         payload["tool"] = json!(action.tool());
     }
     // Encrypt outside the retryable transaction. Only the proposal ID depends
@@ -162,6 +190,12 @@ pub(super) async fn prepare(
                     &stored,
                     if matches!(action, Kind::Computer | Kind::AddComputer) {
                         "workspace_computer_requested"
+                    } else if matches!(action, Kind::Action | Kind::Archive) {
+                        "workspace_action_requested"
+                    } else if action == Kind::Role {
+                        "workspace_role_requested"
+                    } else if action == Kind::Settings {
+                        "workspace_settings_requested"
                     } else if action == Kind::Leave {
                         "workspace_leave_requested"
                     } else {
@@ -179,21 +213,40 @@ pub(super) async fn prepare(
     }
     if action == Kind::Computer {
         return Ok(json!({"button_id":id,"status":"settings_card",
+            "agents":if args["owner_requested_settings"] == true {"all_owned"} else {"never_connected_only"},
             "guide":"https://github.com/ChronoAIProject/chrono-guild/blob/main/docs/runner.md#get-the-runner",
-            "instructions":"The signed-in owner can choose their agent in the chat card. For Heca, open Settings, Share an agent and pick its key on the card when adding. Keep Heca open. For Claude Code or Codex get the runner, copy guild-runner.toml there, replace the repository path, then run guild-runner sign-in, guild-runner --check and guild-runner. Never guess a file, an ID or a key."}));
+            "instructions":"For Heca, open Settings, Share an agent and pick its key on the card when adding. Keep Heca open. For Claude Code or Codex get the runner, copy guild-runner.toml there, replace the repository path, then run guild-runner sign-in, guild-runner --check and guild-runner. Never guess a file, an ID or a key."}));
     }
     if action == Kind::AddComputer {
         return Ok(json!({"acknowledgement_id":id,"status":"pending",
             "instructions":"Ask the owner to confirm the card. In Heca open Settings and Share an agent, then select its key on the card. Keep Heca open. For Claude Code or Codex use the settings file after adding. Agents on this computer can also give work. Never request a key value or claim completion. End the turn."}));
     }
-    if action == Kind::Leave {
+    if matches!(
+        action,
+        Kind::Leave | Kind::Settings | Kind::Role | Kind::Action | Kind::Archive
+    ) {
         let mut response = if card {
             json!({"acknowledgement_id":id,"status":"pending"})
         } else {
             json!({"button_id":id,"status":"owner_click_required"})
         };
+        if action == Kind::Role {
+            response["instructions"] = json!(
+                "Ask the person to review the role and confirm in chat. Nothing has changed yet. End the turn."
+            );
+            return Ok(response);
+        }
+        if matches!(action, Kind::Action | Kind::Archive) {
+            return Ok(response);
+        }
+        if action == Kind::Settings {
+            response["instructions"] = json!(
+                "Explain the old and proposed start limit. The owner or administrator clicks once to apply it. End the turn. Do not claim the change has happened."
+            );
+            return Ok(response);
+        }
         response["instructions"] = json!(
-            "Say in one line that clicking Leave workspace ends membership, stops your agents and running work here and disables your triggers. The owner chooses a successor on the card if needed. The last owner needs to make another member an owner first. End the turn. Do not retry, redirect to a page or claim that you have left."
+            "Say in one line that clicking Leave workspace ends membership, stops your agents and running work here and disables your triggers. The owner chooses a successor on the card if needed. The last owner can hand over to an eligible member in the same step. End the turn. Do not retry, redirect to a page or claim that you have left."
         );
         return Ok(response);
     }
@@ -226,7 +279,7 @@ pub(super) async fn open(
     .await
 }
 
-pub(super) async fn open_for(
+pub(in crate::services::assistant_workspaces) async fn open_for(
     state: &AppState,
     person: Person,
     id: &str,
@@ -255,6 +308,15 @@ pub(super) async fn open_for(
     let action = match payload["args"].get("action").and_then(Value::as_str) {
         Some("link" | "renew") if kind == Kind::End => Kind::Link,
         Some("stop" | "unlink") if kind == Kind::End => Kind::End,
+        None if kind == Kind::Action && payload["tool"] == ACTION => {
+            if payload["args"]["operation"] == "archive" {
+                Kind::Archive
+            } else {
+                Kind::Action
+            }
+        }
+        None if kind == Kind::Role && payload["tool"] == ROLE => Kind::Role,
+        None if kind == Kind::Settings && payload["tool"] == SETTINGS => Kind::Settings,
         None if kind == Kind::Leave && payload["tool"] == LEAVE => Kind::Leave,
         None if kind == Kind::Computer && button && payload["tool"] == Kind::Computer.tool() => {
             Kind::Computer
@@ -314,6 +376,12 @@ impl Intent {
         let button = self.button;
         let event = if self.action == Kind::AddComputer {
             "workspace_computer_confirmed"
+        } else if matches!(self.action, Kind::Action | Kind::Archive) {
+            "workspace_action_confirmed"
+        } else if self.action == Kind::Role {
+            "workspace_role_confirmed"
+        } else if self.action == Kind::Settings {
+            "workspace_settings_confirmed"
         } else if self.action == Kind::Leave {
             "workspace_leave_confirmed"
         } else {

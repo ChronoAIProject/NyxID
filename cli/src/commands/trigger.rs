@@ -296,7 +296,7 @@ fn print_list(output: OutputFormat, result: &Value) -> Result<()> {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_header(["ID", "Label", "Status", "Verification", "Delivery"]);
     for trigger in items {
         table.add_row([
@@ -334,7 +334,7 @@ fn print_deliveries(output: OutputFormat, result: &Value) -> Result<()> {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_header([
         "Event ID", "Status", "Attempts", "HTTP", "Replay", "Created",
     ]);

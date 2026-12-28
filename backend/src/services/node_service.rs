@@ -146,14 +146,14 @@ async fn decrypt_signing_secret(
     .await
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum NodeOwnerKind {
     User,
     Org,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct NodeOwnerInfo {
     pub kind: NodeOwnerKind,
     pub id: String,
@@ -166,17 +166,19 @@ pub struct NodeWithOwner {
     pub owner: NodeOwnerInfo,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum NodeAdminRole {
     Owner,
     Admin,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct NodeAdminInfo {
     pub user_id: String,
+    #[schema(required)]
     pub display_name: Option<String>,
+    #[schema(required)]
     pub email: Option<String>,
     pub role: NodeAdminRole,
 }
@@ -974,12 +976,7 @@ pub async fn ensure_node_writable_by_actor(
     Ok(node)
 }
 
-/// List all active nodes reachable by a user, including org-owned nodes for
-/// orgs where the actor is an admin or member.
-pub async fn list_user_nodes(
-    db: &mongodb::Database,
-    user_id: &str,
-) -> AppResult<Vec<NodeWithOwner>> {
+async fn listed_nodes_filter(db: &mongodb::Database, user_id: &str) -> AppResult<bson::Document> {
     let memberships = org_service::list_memberships_for_member(db, user_id, false).await?;
     let mut owner_ids = vec![user_id.to_string()];
     for membership in memberships {
@@ -993,13 +990,42 @@ pub async fn list_user_nodes(
         .iter()
         .map(|id| bson::Bson::String(id.clone()))
         .collect();
+    Ok(doc! {
+        "user_id": { "$in": owner_id_array },
+        "is_active": true,
+        "metadata.provisioning_source": { "$nin": HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice() },
+    })
+}
+
+/// Use the listing policy for the caller, even when routing uses an organization owner.
+pub(super) async fn listed_node_name(
+    db: &mongodb::Database,
+    actor: &str,
+    node_id: &str,
+) -> AppResult<Option<String>> {
+    #[derive(Deserialize)]
+    struct Name {
+        name: String,
+    }
+    let mut filter = listed_nodes_filter(db, actor).await?;
+    filter.insert("_id", node_id);
+    Ok(db
+        .collection::<Name>(NODES)
+        .find_one(filter)
+        .projection(doc! { "name": 1, "_id": 0 })
+        .await?
+        .map(|node| node.name))
+}
+
+/// List all active nodes reachable by a user, including org-owned nodes for
+/// orgs where the actor is an admin or member.
+pub async fn list_user_nodes(
+    db: &mongodb::Database,
+    user_id: &str,
+) -> AppResult<Vec<NodeWithOwner>> {
     let nodes: Vec<Node> = db
         .collection::<Node>(NODES)
-        .find(doc! {
-            "user_id": { "$in": owner_id_array },
-            "is_active": true,
-            "metadata.provisioning_source": { "$nin": HOSTED_MACHINE_PROVISIONING_SOURCES.as_slice() },
-        })
+        .find(listed_nodes_filter(db, user_id).await?)
         .sort(doc! { "created_at": -1 })
         .await?
         .try_collect()

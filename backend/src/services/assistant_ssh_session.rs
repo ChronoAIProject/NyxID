@@ -205,61 +205,6 @@ pub(crate) fn admit<'a>(
     })
 }
 
-pub(crate) fn route<'a>(
-    state: &'a AppState,
-    admission: Option<&'a SessionAdmission>,
-    actor: &'a str,
-    catalog: &'a str,
-) -> futures::future::BoxFuture<'a, AppResult<Option<super::node_routing_service::NodeRoute>>> {
-    Box::pin(async move {
-        if let Some(row) = admission.and_then(SessionAdmission::connection) {
-            let configured = super::node_routing_service::list_configured_binding_node_ids(
-                &state.db,
-                &row.user_id,
-                row.catalog_service_id.as_deref().unwrap_or(&row.id),
-            )
-            .await?;
-            if row.node_id.as_ref().is_none_or(|id| id.is_empty()) && configured.is_empty() {
-                return Ok(None);
-            }
-            return super::assistant_native_execution::ssh_route(state, row)
-                .await
-                .map(Some);
-        }
-        let route = super::node_routing_service::resolve_node_route(
-            &state.db,
-            actor,
-            catalog,
-            &state.node_ws_manager,
-        )
-        .await?;
-        if admission.is_some() && route.is_none() {
-            // Catalog-only assistant sessions may use direct TCP only when no
-            // credential-node route is configured. An offline route is not direct.
-            let owner = super::proxy_service::find_effective_service_owner(
-                &state.db,
-                actor,
-                None,
-                Some(catalog),
-            )
-            .await?;
-            if !super::node_routing_service::list_configured_binding_node_ids(
-                &state.db,
-                owner.as_deref().unwrap_or(actor),
-                catalog,
-            )
-            .await?
-            .is_empty()
-            {
-                return Err(AppError::NodeOffline(
-                    "Configured SSH credential nodes are offline".into(),
-                ));
-            }
-        }
-        Ok(route)
-    })
-}
-
 /// Existing sessions stop on elapsed consent or revoked live authority. Ordinary
 /// client sessions retain their existing lifetime and supervision contract.
 pub(crate) async fn monitor(

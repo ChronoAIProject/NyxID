@@ -296,6 +296,7 @@ async fn chatgpt_subscription_models_only_respects_catalog_edits() {
         .unwrap();
     let (status, page) = get(&f, "/api/v1/catalog?models_only=true", &auth).await;
     assert_eq!(status, StatusCode::OK);
+    crate::api_docs::contract_tests::check_json("/api/v1/catalog", "get", "200", &page);
     let entry = &page["entries"][0];
     assert_eq!(entry["slug"], service.slug);
     assert_eq!(entry["inference"]["binding"], "user");
@@ -864,6 +865,9 @@ async fn service_accounts_retain_rejection_because_detail_requires_a_user_actor(
     for path in paths("public") {
         let (status, body) = get(&f, &path, &h).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        if path == "/api/v1/catalog" {
+            crate::api_docs::contract_tests::check_json(&path, "get", "403", &body);
+        }
         assert!(
             body["message"]
                 .as_str()

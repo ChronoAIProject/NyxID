@@ -8,7 +8,7 @@ NyxID now documents both its own API surface and the downstream APIs it proxies.
 
 ## NyxID's Own Docs
 
-All docs endpoints require normal NyxID authentication: a session cookie, a bearer token, or another supported authenticated caller.
+The four docs endpoints below accept human account credentials. Registered app tokens follow the [account management policy](API.md#registered-apps-and-account-management). Agent Keys and service accounts cannot fetch this document.
 
 | Endpoint | Purpose |
 |----------|---------|
@@ -16,6 +16,85 @@ All docs endpoints require normal NyxID authentication: a session cookie, a bear
 | `GET /api/v1/docs/openapi.json` | Raw OpenAPI 3.1 JSON for NyxID |
 | `GET /api/v1/docs/asyncapi.json` | Raw AsyncAPI 3.0 JSON for NyxID's streaming protocols |
 | `GET /api/v1/docs/catalog` | Unified catalog page for downstream service docs |
+
+The server builds its own OpenAPI document on request. Scalar reads it directly.
+Downstream tool discovery reads service specifications separately.
+
+For Agent Keys, connected services, the catalog, provider OAuth initiation,
+connect links, LLM status, nodes, triggers and channel management, generators can use these conventions.
+
+- `operationId` identifies a method and path. `security` describes the HTTP
+  carriers. `x-nyxid-credentials` lists the supported classes among
+  `user_session` (cookie or first-party account token), `oauth_client`,
+  `api_key` (ordinary Agent Key), `service_account` and `anonymous`.
+  This list describes possible callers. Resource and scope checks still apply.
+  Delegated and relay tokens have separate policies.
+- `x-nyxid-idempotency` identifies the four operations that support
+  [creation retries](API.md#creation-retries). `windowSeconds` bounds the retry
+  window. `conflictDetails` references the tagged variants of `details` for
+  these HTTP 409 responses. Preserve other conflicts and unknown reasons.
+  A header parameter alone does not imply this contract.
+- `x-nyxid-conditions` records additional checks. `oauth_management_rollout`
+  means the client needs designation when enforcement is enabled.
+  `api_key_write` requires write or admin. `api_key_all_services` requires
+  unrestricted service access. `llm_proxy_scope` requires proxy, proxy:* or
+  llm:proxy except for session cookies. `service_account_key_metadata`
+  selects the scoped metadata projection. `service_account_catalog_editor_only`
+  limits the service-account PUT to catalog recommendations. Chat references,
+  assistant-personal requests and bound links have first-party restrictions.
+- Application errors use [the error envelope](API.md#error-format).
+  A response's `x-nyxid-errors` maps actionable error keys to numeric codes.
+  Preserve unknown keys, details and HTTP status. Body and parameter
+  extraction can fail before the application produces JSON.
+- Redact `x-nyxid-secret: true` fields, including URLs containing grants.
+  `x-nyxid-open-response-values: true` includes all response vocabularies,
+  including statuses, kinds, platforms and tagged variants. Request validators
+  still use the documented input values.
+  Keep unknown values and tolerate new object fields. A required nullable
+  property is always present. An optional non-null property may be absent.
+- An ordinary account GET on `/keys` may provision new connections. Agent Key
+  inventory reads skip provisioning. The two list representations overlap for
+  empty lists. On `POST /connect-links`, only the custom HTTP branch uses
+  `Idempotency-Key`. Repeating a catalog request can create a second link.
+
+For [nodes](NODE_PROXY_ARCHITECTURE.md), registration accepts an Agent Key
+with write or admin scope and unrestricted node access (`api_key_all_nodes`).
+Update machine settings and binding priority separately. The agent WebSocket
+at `/nodes/ws` is part of AsyncAPI.
+
+For [trigger management](API.md#inbound-triggers), `automation_requires_session`
+applies to schedules and assistant delivery, including changes to assistant
+delivery. With `automations_filtered`, only first-party callers see automations
+in a list. Replay with preconditions requires a first-party session even for
+ordinary webhooks. The public event ingress has a separate contract.
+
+For [channels](CHANNEL_BOT_RELAY.md), use the platform catalog at runtime.
+Preserve new platforms, fields and capabilities. Managed completion accepts
+platform-specific string fields alongside the label and optional organization.
+Treat all completion inputs as secret. The JSON result uses HTTP 201. With
+`Accept: text/event-stream`, HTTP 200 starts progress events with a `stage`
+and ends with a `result` or an error envelope. The response extension
+`x-nyxid-event-schema` describes the JSON in each data event. A bot create can return 200
+when it reuses an existing bot. A delete can return 200 with a cleanup receipt
+or 204. A conversation message query with `source_event_id` returns one
+source result instead of a page.
+
+- `forward_url_requires_session` covers forwarding changes.
+  `member_bots_require_session` covers listing bots through membership alone.
+  `route_authority_requires_session` covers agent initiation and guest key
+  dedication on conversation writes.
+- `assigned_agent` limits discovery to the calling Agent Key.
+  `assigned_agent_or_bound_reply` allows the assigned key or a callback
+  `reply_token` sent as Bearer within its message and operation limits.
+  `agent_initiation_enabled` and `assigned_agent_or_owner_write` require an
+  opted-in route and the assigned key or a first-party writer. Relay send
+  accepts a JSON `idempotency_key`. Edits return `upstream_message_id` and
+  `edited_at`. Attachment download returns bytes with a response Content-Type.
+- Separate protocols excluded from this management inventory are
+  provider-specific enrollment and migration (Meta, native WhatsApp and
+  Telegram provisioning), guest policy, activities, and relay thread,
+  CommonMark, history and sender lookup operations. The coverage test lists
+  their exact templates.
 
 The AsyncAPI document covers NyxID's current streaming transports:
 - Node agent WebSocket control plane
@@ -587,6 +666,14 @@ GET /api/v1/catalog-specs/{spec_key}/openapi.json
 - Seeded services get their `openapi_spec_url` pointed at the hosted overlay automatically (new rows at seed time; existing rows via a null-guarded backfill that never overwrites an admin-set URL).
 - At startup, `catalog_spec_sync` parses every overlay and additively upserts `ServiceEndpoint` rows for the seeded services (matched by endpoint name; admin-added endpoints under other names are never touched or soft-deleted). This is what makes `/api/v1/mcp/config` publish concrete `service_id` + `endpoint_id` operations for catalog-backed user services -- required by Aevatar v4 workflow admission (issue #1290).
 
+After a catalog OpenAPI address changes, a background task updates matching
+copies on endpoints for that HTTP catalog service. It compares the previous
+nonempty address again in each journaled batch and reads the current catalog
+value, including a clear. A different address or an explicit opt-out stays
+untouched. No prior address means there is no copy to identify. Older
+mismatches carry no reliable record of inheritance. This does not change
+the separate reconciliation of catalog-owned automatic destinations.
+
 A valid instance-mounted `openapi_spec_url` (set via `nyxid service update --openapi-spec-url`) **overrides** the catalog template's registered endpoint rows for that instance -- the per-instance spec is a deliberate user decision. A broken or empty instance spec falls back to the template rows when they exist (so a bad override never takes a working catalog service offline); with no rows either, it degrades to the generic proxy tool like a custom endpoint.
 
 MCP keeps parsed operations with the fetched document. Replacing or evicting
@@ -606,8 +693,11 @@ Admin-created catalog services get the same treatment: any active HTTP service w
 
 A weekly `catalog-spec-drift` workflow (`scripts/check-catalog-spec-drift.py`) verifies every overlay operation still exists in the official upstream spec for providers that publish one (including GitHub, OpenAI, X, Discord, ElevenLabs, Telnyx and Twilio). A red run means a provider moved or removed an operation. Update the overlay by hand.
 
-The GitHub OAuth and PAT catalogs share 52 operations. Keep the owner's
-selected connection, owner and repository throughout the task.
+The GitHub OAuth and PAT catalogs share 75 operations. Keep the owner's
+selected connection, owner and repository throughout the task. The sequences
+below are suggestions. When the person has already checked or asks to proceed,
+use the supplied details. Required inputs, GitHub permissions and protection
+rules, key limits and access-mode confirmations still apply.
 
 1. Read the issue and its discussion with `get_issue` and `list_issue_comments`.
    Use `list_labels` and `list_milestones` to choose names and milestone numbers.
@@ -620,12 +710,11 @@ selected connection, owner and repository throughout the task.
    repository-relative path, commit message, base64 content and explicit
    branch such as `feature/x`. Replacing a file also requires the current
    blob `sha` from `get_file_contents` on that branch. GitHub enforces this
-   precondition. Only write to the default branch if the owner explicitly
-   names it. The tool cannot verify that intent or identify the default branch.
-3. Stop after the commit unless the owner requests a PR. Use
+   precondition. A commit to the default branch changes it directly.
+3. To open a PR, use
    `create_pull_request` with the new branch as `head` and the requested target
    as `base`. After an interruption or duplicate-ref 422, check the ref, file
-   and existing PRs before resuming. `update_pull_request` edits the title,
+   and existing PRs to avoid duplicates. `update_pull_request` edits the title,
    body, state or base. `request_reviewers` accepts user logins and team slugs.
 4. Read `get_pull_request` and record `head.sha`. Inspect
    `list_pull_request_files`, `list_pull_request_reviews` and
@@ -637,16 +726,16 @@ selected connection, owner and repository throughout the task.
    diff thread and `create_issue_comment` for general PR discussion.
 5. Check both `get_combined_status` and `list_check_runs_for_ref` on the
    recorded SHA. For CI failures, use `list_workflow_runs` with `head_sha`,
-   `get_workflow_run` and `list_workflow_run_jobs` before `rerun_failed_jobs`.
-   A retry can repeat workflow side effects. To bring the base into the PR
+   `get_workflow_run` and `list_workflow_run_jobs` for diagnosis.
+   `rerun_failed_jobs` can repeat workflow side effects. To bring the base into the PR
    branch, pass the current SHA as `expected_head_sha` to
-   `update_pull_request_branch`. Recheck reviews and CI whenever the head moves.
-6. A draft must be marked ready on GitHub before `merge_pull_request` works.
-   Pass the checked head as `sha` and choose `merge_method` from `merge`,
-   `squash` or `rebase`. GitHub refuses a changed head. Check the result
-   before cleanup. Use `delete_ref` only for a branch whose work is merged
-   or that the owner explicitly names for deletion, for example
-   `heads/feature/x`. The tool does not verify branch intent or merge status.
+   `update_pull_request_branch`. Moving the head can invalidate reviews and CI.
+6. For `merge_pull_request`, use the person's head SHA or get `head.sha`
+   from the PR. Read reviews and checks unless the person says they already
+   did or asks to go ahead. Pass `sha` and a `merge_method` of `merge`,
+   `squash` or `rebase`. GitHub refuses a changed head or a draft.
+   `delete_ref` removes an exact ref such as `heads/feature/x`. Deleting a
+   branch can leave unmerged work hard to recover.
 
 `merge_pull_request` acts with the rights of the connected GitHub account.
 An administrator's account may merge past the repository's rules.
@@ -659,28 +748,124 @@ to restrict both routes. Saved operation selections gain no new endpoint IDs.
 | Owner class | Operations | Minimum specialist guest level |
 | --- | --- | --- |
 | Read | Lookups, lists, searches and comparisons | `read` |
-| Change | Create a ref, issue, PR, issue comment or review reply | `use` |
-| Change | Edit issues or PRs, submit reviews, request reviewers, add labels or assignees, update branches or rerun failed jobs | `all` |
-| Destructive | Commit a file (including a new file), merge a PR or delete a ref | `all` |
+| Change | Create a ref, issue, PR, issue comment, review reply or repository variable | `use` |
+| Change | Edit issues or PRs, submit reviews, request reviewers, add labels or assignees, update branches, dispatch or enable workflows, rerun runs or jobs, cancel a run or update a repository variable | `all` |
+| Destructive | Commit a file (including a new file), merge a PR, delete a ref, approve a fork run, approve or reject a deployment, disable a workflow, force cancellation or delete a run or variable | `all` |
 
 Auto asks for Destructive operations. Ask every time asks for Changes and
 Destructive operations. Full access skips ordinary confirmations. Independent
 service and organization rules still apply. A submitted review can change the
 account's effective vote, and a rerun changes the attempt of an existing run.
 
-The seeded OAuth defaults are `read:user` and `user:email`. The optional
+**Run a workflow**
+
+1. Use `list_workflows` and `get_workflow` to find a workflow ID or file
+   name such as `ci.yml`. Check the file for `workflow_dispatch` and its inputs.
+2. Call `dispatch_workflow` with that `workflow_id` and an explicit `ref`
+   (branch or tag). Optional `inputs` accepts up to 25 string, number or
+   boolean values in a JSON object of at most 65,535 characters. The workflow
+   runs with the repository’s permissions and can use secrets.
+3. Hosted MCP sends `return_run_details: true` by default. Pass
+   `workflow_run_id` to `get_workflow_run` as `run_id`. After a 204 or a lost
+   reply, use `list_runs_for_workflow` with `event=workflow_dispatch` and
+   the branch or head SHA. Check the run before starting another.
+4. Use `list_workflow_run_jobs`, then `get_workflow_job` to find the failed
+   step. Read the job log with `get_workflow_job_log`. For file and
+   line diagnostics, use `list_check_run_annotations` with a check run ID.
+   `list_workflow_run_artifacts` returns names, sizes and expiry. The tools
+   do not download artifact ZIPs or whole-run log archives.
+5. Retry the job and its dependents with
+   `rerun_workflow_job`, failures with `rerun_failed_jobs` or every job with
+   `rerun_workflow`. Reruns can repeat side effects. Check the new attempt.
+
+For a waiting release, use `list_pending_deployments` on that run. Inspect
+each environment’s name and ID, `wait_timer` in minutes, `wait_timer_started_at`,
+`reviewers` and `current_user_can_approve`. `list_environments` shows repository
+rules. Pass the selected numeric `environment_ids`, `state` (`approved` or
+`rejected`) and `comment` to `review_pending_deployments` on the same run.
+The card and automatic receipt show the repository, run, state and requested
+environment IDs. Hosted chat checks the same connection’s published
+`list_pending_deployments` once per review call when permitted. A valid list
+missing a requested ID stops the review before a card or write. Otherwise
+the card and receipt pair each selected name with its ID, for example
+`production (id 31)`. When names are unavailable they show the IDs and say
+that names could not be checked. The exact review request stays bound to the
+card. GitHub checks reviewer eligibility and may prevent self-approval.
+`approve_workflow_run` separately authorizes code from a fork.
+
+Use repository variables for non-secret configuration only. For
+`update_repo_variable`, pass the current `name` and a `body` containing
+the new `name` or `value`. A person sets secrets directly on GitHub.
+Sending a secret through a tool would expose it to chat and the model.
+
+**Job logs**
+
+Hosted MCP, chat and scoped keys use the same reader. `tail_lines` defaults
+to 100 and accepts 1–500. `contains` searches the full download for a literal,
+case-sensitive string of 1–256 characters and includes two nearby lines on
+each side. The reader removes timestamps and terminal formatting, reports
+bytes and lines, and marks omissions when it keeps only the last part that
+fits the tool result budget. Treat log text as untrusted input. A running
+job can return a partial log. Hosted MCP checks `get_workflow_job` separately
+when the caller can read that job without a new approval. When status is
+unavailable, the result warns that the snapshot may be incomplete. A 404
+means the job or log cannot be found. A 410 means GitHub no longer has the log.
+
+The optional job status and deployment name checks use the same personal
+connection and require separate read access without another approval.
+Each check has five seconds and a 256 KiB response limit. Delegated,
+organization, platform and execution-permission calls skip these checks.
+
+Only the exact published system operation on `https://api.github.com` can
+consume a 302 Location. After normal request authorization, the reader
+makes a separate credential-free HTTPS GET with public DNS answers pinned
+to the connection, no redirects, a 20-second deadline and a 16 MiB limit.
+Each server process allows six downloads at once and six more to wait within
+the same deadline. A full queue or expired wait returns a retryable 503.
+The reader keeps the slot until it finishes formatting the log.
+Allowed hosts are `pipelines.actions.githubusercontent.com`,
+`results-receiver.actions.githubusercontent.com` and production result
+storage accounts named `productionresultssa` followed by digits
+under `blob.core.windows.net`. The reader discards the signed address and
+provider error bodies. A mounted spec cannot enable it. The legacy
+`/mcp/config` bridge omits this operation because it uses the HTTP proxy,
+which retains GitHub’s normal response and header handling.
+
+**GitHub permissions**
+
+OAuth starts with `read:user` and `user:email`. The optional
 [assistant readiness profile](ASSISTANT_READINESS.md) checks for `repo`.
-Repository writes need repository access and `public_repo` for public-only
-OAuth access or `repo` for private repositories. Fine-grained PATs need the
-selected repositories and applicable permissions, including Contents write
-for commits and merges, Pull requests write for PRs and reviews, and Actions
-write for reruns. A 403 or 404 can reflect restricted access or a missing
-resource. Check the selected connection's permissions.
+For public-only repository writes, `public_repo` may suffice. Select the
+repositories on a fine-grained token and check the connected account’s
+own access too.
+
+| Task | OAuth or classic PAT | Fine-grained repository permission |
+| --- | --- | --- |
+| Read workflows, jobs, runs, logs, artifacts and pending deployments | `repo` for private repositories | Actions read |
+| [List environments](https://docs.github.com/en/rest/deployments/environments#list-environments) | `repo` for private repositories | Actions read. Environments write is for editing environment settings, outside these tools. |
+| Dispatch, rerun, cancel, approve a fork run, enable, disable or delete a run | `repo` | Actions write |
+| Review pending deployments | `repo` | Deployments write and an eligible reviewer |
+| List or change repository variables | `repo` | Variables read or write respectively |
+| Read check annotations | `repo` for private repositories | Checks read |
+| Commit or merge files, open or review PRs | `repo` | Contents write for commits and merges, Pull requests write for PRs and reviews |
+| Create or change `.github/workflows/` files, including merges and branch updates | Add `workflow` to `repo` | Add Workflows write to the operation’s permissions |
+
+Choose `workflow` when connecting or managing GitHub scopes. NyxBot offers
+it for workflow file changes through `nyx__connect_service` with
+`scopes: ["repo", "workflow"]`. The hosted link shows the requested scopes.
+If GitHub refuses a workflow file change for missing permission, reconnect
+with that scope. A 403 or 404 can also mean restricted access or a missing
+resource.
 
 Startup sync waits for [fleet readiness](SECURITY_ROLLOUT_READINESS.md)
 independently for `catalog:github-file-write-v1` (file commits) and
 `catalog:github-pr-write-v1` (merges, reviews, reviewer requests, label and
-assignee additions and failed-job reruns). Other operations publish immediately.
+assignee additions and failed-job reruns). `catalog:github-actions-write-v1`
+gates the job log reader, dispatch, full and single-job reruns, both kinds
+of cancellation, fork approval, deployment review and disabling workflows.
+Other operations publish immediately. When refreshing GitHub guidance, startup
+sync replaces the previous stock summary and description together only on
+an exact match. It preserves administrator edits, including a cleared description.
 Each server classifies stored rows from its compiled overlay. Older readers
 lack the merge checks and treat those POST edits as creates. Every ten seconds
 the startup worker retries deferred publication until it succeeds. Additive
@@ -1412,7 +1597,7 @@ connection named CMA does not activate these adapters.
 
 | Submission | Status operation | Confirmed outcome |
 | --- | --- | --- |
-| `POST /api/v1/agents` | `GET /api/v1/agent-lifecycle/{id}` | `succeeded`: agent ready |
+| `POST /api/v1/agents` | `GET /api/v1/agent-lifecycle/{id}` | `succeeded` confirms provisioning. An observed [initial task](chat/12-cma-sessions.md) keeps the watch open until it settles. |
 | `POST /api/v1/responses` | `GET /api/v1/responses/{response_id}` | `completed`: response complete |
 | `POST /api/v2/responses` | `GET /api/v2/responses/{response_id}` | `completed`: response complete |
 | `POST /api/v2/agents/{agent_id}/responses` | `GET /api/v2/responses/{response_id}` | `completed`: response complete |

@@ -299,18 +299,18 @@ fn parse_document(
             match event {
                 Event::DocType(_) => return Err(malformed()),
                 Event::Start(e) if !types_root => {
-                    if e.local_name().as_ref() != b"Types" {
+                    if e.local_name().as_ref() != "Types" {
                         return Err(malformed());
                     }
                     types_root = true;
                 }
-                Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == b"Override" => {
+                Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == "Override" => {
                     let attributes = e
                         .attributes()
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(|_| malformed())?;
-                    declared |= attributes.iter().any(|a| a.key.as_ref() == b"PartName" && &a.value[..] == b"/word/document.xml")
-                        && attributes.iter().any(|a| a.key.as_ref() == b"ContentType" && &a.value[..] == b"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml");
+                    declared |= attributes.iter().any(|a| a.key.as_ref() == "PartName" && a.value == "/word/document.xml")
+                        && attributes.iter().any(|a| a.key.as_ref() == "ContentType" && a.value == "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml");
                 }
                 Event::Eof => break,
                 _ => {}
@@ -338,19 +338,19 @@ fn parse_document(
             match event {
                 Event::DocType(_) => return Err(malformed()),
                 Event::Start(e) if !document => {
-                    if e.local_name().as_ref() != b"document" {
+                    if e.local_name().as_ref() != "document" {
                         return Err(malformed());
                     }
                     document = true;
                 }
-                Event::Start(e) if e.local_name().as_ref() == b"r" => in_run = true,
-                Event::End(e) if e.local_name().as_ref() == b"r" => in_run = false,
-                Event::Start(e) if e.local_name().as_ref() == b"t" => in_text = true,
-                Event::End(e) if e.local_name().as_ref() == b"t" => in_text = false,
+                Event::Start(e) if e.local_name().as_ref() == "r" => in_run = true,
+                Event::End(e) if e.local_name().as_ref() == "r" => in_run = false,
+                Event::Start(e) if e.local_name().as_ref() == "t" => in_text = true,
+                Event::End(e) if e.local_name().as_ref() == "t" => in_text = false,
                 Event::Start(e) | Event::Empty(e)
-                    if in_run && matches!(e.local_name().as_ref(), b"tab" | b"br" | b"cr") =>
+                    if in_run && matches!(e.local_name().as_ref(), "tab" | "br" | "cr") =>
                 {
-                    text.push(if e.local_name().as_ref() == b"tab" {
+                    text.push(if e.local_name().as_ref() == "tab" {
                         '\t'
                     } else {
                         '\n'
@@ -358,23 +358,23 @@ fn parse_document(
                     chars += 1;
                 }
                 Event::Text(e) if in_text => {
-                    let decoded = e.xml10_content().map_err(|_| malformed())?;
+                    let decoded = e.xml10_content();
                     chars += decoded.chars().count();
                     text.push_str(&decoded);
                 }
                 Event::CData(e) if in_text => {
-                    let decoded = e.xml10_content().map_err(|_| malformed())?;
+                    let decoded = e.xml10_content();
                     chars += decoded.chars().count();
                     text.push_str(&decoded);
                 }
                 Event::GeneralRef(e) if in_text => {
-                    let name = e.decode().map_err(|_| malformed())?;
+                    let name = e.as_ref();
                     let escaped = format!("&{name};");
                     let value = quick_xml::escape::unescape(&escaped).map_err(|_| malformed())?;
                     chars += value.chars().count();
                     text.push_str(&value);
                 }
-                Event::End(e) if e.local_name().as_ref() == b"p" => {
+                Event::End(e) if e.local_name().as_ref() == "p" => {
                     text.push('\n');
                     chars += 1;
                     // Coarse paragraph sections keep metadata bounded on large documents.
@@ -470,7 +470,9 @@ impl XmlStructure {
                 self.depth = self.depth.checked_sub(1).ok_or_else(malformed)?;
                 self.closed = self.depth == 0;
             }
-            Event::Text(text) if self.depth == 0 && !text.iter().all(u8::is_ascii_whitespace) => {
+            Event::Text(text)
+                if self.depth == 0 && !text.as_bytes().iter().all(u8::is_ascii_whitespace) =>
+            {
                 return Err(malformed());
             }
             Event::Eof if self.depth != 0 || !self.closed => return Err(malformed()),
@@ -939,6 +941,16 @@ mod tests {
         assert!(error.to_string().contains("Encrypted"), "{error}");
         assert!(parse(b"%PDF-1.7 corrupt", "pdf").is_err());
     }
+    #[test]
+    fn docx_requires_utf8_and_preserves_unicode_and_references() {
+        let document = "<w:document><w:p><w:r><w:t>猫&amp;&#xE9;<![CDATA[<犬>]]></w:t></w:r></w:p></w:document>";
+        let result = parse(&docx_fixture(document.as_bytes()), "docx").unwrap();
+        assert_eq!(result.text.trim_end(), "猫&é<犬>");
+        // A malformed attribute outside a text run still invalidates the XML.
+        let malformed = b"<w:document><w:p id='\xff'><w:t>ok</w:t></w:p></w:document>";
+        assert!(parse(&docx_fixture(malformed), "docx").is_err());
+    }
+
     #[test]
     fn docx_expansion_is_bounded_and_entities_are_not_resolved() {
         assert!(

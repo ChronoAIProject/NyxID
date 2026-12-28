@@ -2,6 +2,7 @@ pub mod agent_key_login_request;
 pub mod agent_operation_scope;
 pub mod agent_service_binding;
 pub mod anonymous_endpoint_usage;
+pub mod api_creation_receipt;
 pub mod api_key;
 pub mod api_key_credential;
 pub mod approval_grant;
@@ -173,6 +174,7 @@ pub mod user_provider_token;
 pub mod user_service;
 pub mod user_service_connection;
 pub mod workspace_cma_link;
+pub mod workspace_github_hook;
 pub mod workspace_proposal;
 pub mod ws_frame_injection;
 

@@ -2806,6 +2806,137 @@ async fn invalid_and_wrong_owner_turns_do_not_consume_rate_limit() {
 }
 
 #[tokio::test]
+async fn phone_workspace_review_requires_web_for_allow_but_not_deny() {
+    use crate::models::assistant_acknowledgement::COLLECTION_NAME;
+    use crate::mw::auth::AuthMethod;
+    let f =
+        crate::services::assistant_authority_tests::orchestrator_fixture("phone_workspace").await;
+    let web = test_auth_user(&f.owner);
+    let mut phone = web.clone();
+    phone.auth_method = AuthMethod::AccessToken;
+    let cards = f.state.db.collection::<bson::Document>(COLLECTION_NAME);
+    let decide = |auth, id: &str, decision| {
+        Box::pin(decide_acknowledgement(
+            State(f.state.clone()),
+            auth,
+            Path((f.row.id.clone(), id.to_owned())),
+            Json(AcknowledgementDecision {
+                decision,
+                accept_reduced_scope: false,
+            }),
+        ))
+    };
+    let read = async |auth, language: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept-language", language.parse().unwrap());
+        Box::pin(localized_history(
+            State(f.state.clone()),
+            auth,
+            Path(f.row.id.clone()),
+            Query(HistoryQuery::default()),
+            headers,
+        ))
+        .await
+        .unwrap()
+        .0
+        .acknowledgements
+        .into_iter()
+        .find(|c| c.status == "pending")
+        .unwrap()
+    };
+    for tool in [
+        "guild_create_work",
+        "guild_send_message",
+        "guild_ask_person",
+        "guild_ask_agent",
+        "guild_ask_coordinator",
+        "delete_node",
+    ] {
+        let card = Box::pin(acknowledgements::request(
+            &f.state.db,
+            &f.chat,
+            acknowledgements::Request {
+                kind: "action",
+                service: None,
+                tool: Some("nyxid__delete_node"),
+                arguments: Some(&json!({"node_id":tool})),
+                summary: "Review",
+                platform: false,
+            },
+        ))
+        .await
+        .unwrap();
+        let id = &card.id;
+        if tool == "delete_node" {
+            assert_eq!(read(phone.clone(), "en").await.summary, "Review");
+            assert_eq!(
+                decide(phone.clone(), id, Decision::Allow)
+                    .await
+                    .unwrap()
+                    .0
+                    .status,
+                "allowed"
+            );
+            continue;
+        }
+        // Exercise persisted cards, including a request predating private previews.
+        let mut fields = doc! {"tool_name":format!("nyxid__{tool}")};
+        if tool != "guild_ask_coordinator" {
+            let mut confirmation = doc! {"risk":"change", "reason":"access_mode"};
+            if tool == "guild_send_message" {
+                confirmation.insert("workspace_message", doc! {"text":"private"});
+            } else {
+                confirmation.insert(
+                    "workspace_request",
+                    doc! {"text":"private","criteria":["exact"]},
+                );
+            }
+            fields.insert("confirmation", confirmation);
+        }
+        cards
+            .update_one(doc! {"_id":id}, doc! {"$set":fields})
+            .await
+            .unwrap();
+        assert!(
+            matches!(decide(phone.clone(), id, Decision::Allow).await, Err(AppError::Forbidden(message)) if message == OPEN_IN_BROWSER)
+        );
+        for (language, prompt) in [
+            ("en", OPEN_IN_BROWSER),
+            ("zh-CN", "请在浏览器中打开 NyxID，阅读完整请求。"),
+            ("zh-TW", "請在瀏覽器中開啟 NyxID，閱讀完整請求。"),
+        ] {
+            let pending = read(phone.clone(), language).await;
+            assert_eq!(&pending.id, id);
+            assert!(pending.summary == format!("{prompt} Review"));
+            assert!(pending.tool_name.is_none());
+        }
+        let pending = read(web.clone(), "en").await;
+        assert_eq!(pending.summary, "Review");
+        assert_eq!(pending.tool_name.unwrap(), format!("nyxid__{tool}"));
+        if tool == "guild_create_work" {
+            assert!(pending.confirmation.unwrap().workspace_request.is_some());
+            assert_eq!(
+                decide(web.clone(), id, Decision::Allow)
+                    .await
+                    .unwrap()
+                    .0
+                    .status,
+                "allowed"
+            );
+        } else {
+            assert_eq!(
+                decide(phone.clone(), id, Decision::Deny)
+                    .await
+                    .unwrap()
+                    .0
+                    .status,
+                "denied"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn acknowledgements_are_owner_scoped_sanitized_decided_once_and_audited() {
     use crate::services::assistant_authority_tests::fixture;
     let f = fixture("ack_route").await;
@@ -7463,4 +7594,118 @@ async fn first_party_turn_persists_ui_language_without_forwarding_it_to_nyxagent
         }
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn first_text_is_scoped_to_original_post_and_absent_on_replay_or_no_text() {
+    use crate::turn_trace::capture;
+    use futures::StreamExt;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (state, calls, upstream) = setup_stream(
+        "first_text_http",
+        Duration::ZERO,
+        vec![
+            Frame::Created,
+            Frame::Gate(gate.clone()),
+            Frame::Delta("Done"),
+            Frame::Completed,
+        ],
+    )
+    .await;
+    let token = crate::crypto::jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &Uuid::parse_str(OWNER).unwrap(),
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    // Capture each poll without draining or buffering the live SSE body. The
+    // replay receiver must be subscribed before the engine emits its delta.
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let sink = records.clone();
+    let (_, private) = crate::routes::build_router_with_state(state.clone());
+    let router = private.with_state(state).layer(axum::middleware::map_response(move |response: Response| {
+        let sink = sink.clone();
+        async move {
+            let (parts, body) = response.into_parts();
+            let original = parts.headers.contains_key("x-nyxid-turn-id");
+            let mut stream = body.into_data_stream();
+            let observed = async_stream::stream! {
+                loop {
+                    let (chunk, rows) = capture(stream.next()).await;
+                    sink.lock().await.extend(rows.into_iter().filter(|r| r["stage"] == "first_text").map(|r| (original, r)));
+                    let Some(chunk) = chunk else { break };
+                    yield chunk;
+                }
+            };
+            Response::from_parts(parts, Body::from_stream(observed))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!(
+        "http://{}/api/v1/assistant/nyxagent",
+        listener.local_addr().unwrap()
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let post = client
+        .post(format!("{base}/turns"))
+        .bearer_auth(&token)
+        .json(&json!({"text":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status(), StatusCode::OK);
+    let turn = post.headers()["x-nyxid-turn-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let conversation = post.headers()["x-nyxid-conversation-id"].to_str().unwrap();
+    let replay = client
+        .get(format!(
+            "{base}/conversations/{conversation}/turns/{turn}/events?after_cursor=0"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    gate.add_permits(1);
+    let (live, replayed) = tokio::join!(post.text(), replay.text());
+    assert!(live.unwrap().contains("block.delta"));
+    assert!(replayed.unwrap().contains("block.delta"));
+    let events = records.lock().await;
+    assert_eq!(events.len(), 1);
+    assert!(events[0].0, "only the original POST emits first_text");
+    assert_eq!(events[0].1["turn_id"], turn);
+    assert!(events[0].1["duration_ms"].is_u64());
+    assert_eq!(calls.lock().await.len(), 1);
+    server.abort();
+    upstream.abort();
+
+    let (sender, receiver) = broadcast::channel(8);
+    for event in [
+        "tool.output",
+        "reasoning.delta",
+        "block.delta",
+        "turn.completed",
+    ] {
+        sender.send(json!({"event":event,"text":if event=="block.delta" {" \n"} else {"private-canary"}})).unwrap();
+    }
+    let (_, trace) = capture(drain(subscribe_events(
+        receiver,
+        LiveReply::new(Default::default()),
+        Some(turn),
+        Instant::now(),
+    )))
+    .await;
+    assert!(trace.is_empty());
 }

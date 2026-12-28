@@ -10,7 +10,7 @@ const PAGE: i64 = 32;
 
 /// Bump only when the local inventory gains coverage. `INVENTORY_VERSION` is
 /// the durable domain shape and intentionally remains unchanged for old jobs.
-pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 13;
+pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 14;
 
 pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     use crate::models as m;
@@ -230,6 +230,14 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         ),
         (m::generated_artifact::DELIVERIES, doc! {"user_id":owner}),
         (m::generated_artifact::SERIES, doc! {"user_id":owner}),
+        (
+            m::api_creation_receipt::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
+            m::api_creation_receipt::COLLECTION_NAME,
+            doc! {"actor_user_id":owner},
+        ),
         (m::saved_login::COLLECTION_NAME, doc! {"user_id":owner}),
         (
             m::saved_login_create_receipt::COLLECTION_NAME,
@@ -383,6 +391,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
         ),
         (
             m::workspace_cma_link::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
+            m::workspace_github_hook::COLLECTION_NAME,
             doc! {"user_id":owner},
         ),
         (m::guild_answer::COLLECTION_NAME, doc! {"user_id":owner}),
@@ -573,8 +585,8 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     rows
 }
 
-// Transfer receipts, Guild registration and work attempts each require inventory repair.
-pub(crate) const EFFECTIVE_LOCAL_INVENTORY_REVISION: u32 = LOCAL_INVENTORY_REVISION + 3;
+// Transfer receipts, Guild registration, work attempts and GitHub hook references each require inventory repair.
+pub(crate) const EFFECTIVE_LOCAL_INVENTORY_REVISION: u32 = LOCAL_INVENTORY_REVISION + 4;
 
 /// Return the owner field paths used by the inventory filters. This is kept
 /// next to the filters so registry drift cannot silently change the orphan

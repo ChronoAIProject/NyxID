@@ -13,7 +13,7 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { AssistantButton as Button } from "../ui/button";
 import { WorkspaceAgentPicker } from "../workspace-agents";
 
-export function SharingDraft({ draft, scope }: { draft: Sharing; scope: Scope }) {
+export function SharingDraft({ draft, scope, onResult }: { draft: Sharing; scope: Scope; onResult: (text: string) => void }) {
   const org = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_ORG_AGENTS);
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD) && (!draft.organization_id || org);
   const [selected, select] = useState(draft.workspace_id ?? "");
@@ -61,6 +61,6 @@ export function SharingDraft({ draft, scope }: { draft: Sharing; scope: Scope })
     <Button disabled={!!stopped || !workspace || !list.isSuccess} aria-haspopup="dialog" onClick={event => open(event.currentTarget)}>{draft.reconnect ? t("Review reconnection") : t("Review sharing")}</Button>
     {!stopped && opener && workspace && <WorkspaceAgentPicker board={{ ...session, workspace: workspace.id }}
       workspace={workspace} places={places} opener={opener} suggestion={draft}
-      close={done => { open(undefined); setSaved(!!done); }} />}
+      close={done => { open(undefined); setSaved(!!done); if (done) onResult(t("Sharing settings saved.")); }} />}
   </section>;
 }

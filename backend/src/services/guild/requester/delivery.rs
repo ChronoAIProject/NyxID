@@ -402,10 +402,20 @@ async fn finish(db: &Database, row: &Link, d: &Delivery, taken: bool) -> AppResu
     .await
 }
 
-async fn notice(db: &Database, row: &Link, d: &Delivery, text: &render::Notice) -> AppResult<()> {
-    transaction_service::run_db_only(db, &(db, row, d, text), |tx, (db, row, d, text)| {
-        Box::pin(write_notice(db, tx, row, d, text))
-    })
+use crate::{models::workspace_proposal, services::assistant_workspaces::setup::answer};
+
+async fn notice(
+    db: &Database,
+    row: &Link,
+    d: &Delivery,
+    text: &render::Notice,
+    offer: Option<&workspace_proposal::Proposal>,
+) -> AppResult<()> {
+    transaction_service::run_db_only(
+        db,
+        &(db, row, d, text, offer),
+        |tx, (db, row, d, text, offer)| Box::pin(write_notice(db, tx, row, d, text, *offer)),
+    )
     .await
 }
 
@@ -415,8 +425,16 @@ async fn write_notice(
     row: &Link,
     d: &Delivery,
     text: &render::Notice,
+    offer: Option<&workspace_proposal::Proposal>,
 ) -> AppResult<()> {
-    let idle = !part_question(row, d);
+    if let Some(p) = offer {
+        erasure_admission::fence_in_session(db, &row.user_id, tx).await?;
+        db.collection::<workspace_proposal::Proposal>(workspace_proposal::COLLECTION_NAME)
+            .insert_one(p)
+            .session(&mut *tx)
+            .await?;
+    }
+    let idle = !(part_question(row, d) || d.kind == "question" && row.parent.is_none());
     append_notice(db, tx, row, &text.text, idle, text.metadata()).await?;
     complete(db, tx, row, d, true).await
 }
@@ -442,7 +460,7 @@ pub(super) async fn append_notice(
         .session(&mut *tx)
         .await?
         .ok_or_else(deferred)?;
-    access::fence(db, tx, row, &thread).await?;
+    access::fence_for(db, tx, row, &thread, access::Usage::delivery(row)).await?;
     let mut message = doc! {
         "_id":Uuid::new_v4().to_string(),"user_id":&row.user_id,"conversation_id":&thread.id,
         "turn_id":&row.turn_id,"seq":thread.message_count+1,"role":"event","text":text,"status":"completed",
@@ -492,6 +510,91 @@ async fn resolve_steering(db: &Database, row: &Link, d: &Delivery) -> AppResult<
     finish(db, row, d, outcome == Some("applied")).await
 }
 
+// An ask and the move to waiting can be delivered in either order.
+// Expand the wait into the same per-ask receipts as the individual events.
+// A replay cannot offer a second code or start a model for a coded question.
+async fn waiting_questions(db: &Database, row: &Link, d: &Delivery, a: &Access) -> AppResult<bool> {
+    let item = a.read(row).await?;
+    let Some(WaitFor::Asks { ask_ids }) = &item.waiting_for else {
+        return Ok(false);
+    };
+    if item.status != guild_client::contract::lifecycle::Status::Waiting
+        || i64::try_from(item.revision.0).ok() != d.revision
+        || ask_ids.is_empty()
+        || ask_ids.len() > 20
+    {
+        return Ok(false);
+    }
+    let mut pending = row.pending[1..].to_vec();
+    for id in ask_ids {
+        let receipt = digest(&format!("{}:{}:{id}", row.id, d.item));
+        if row.consumed.contains(&receipt) || pending.iter().any(|p| p.receipt == receipt) {
+            continue;
+        }
+        // Waiting on an agent must not consume a future escalation to the owner.
+        let ask = match a.client.get_ask(&a.workspace, id).await {
+            Ok(ask) => ask,
+            Err(e) if worker::denied(&e) => continue,
+            Err(e) => return Err(a.error(e)),
+        };
+        if ask.id != *id
+            || ask.work_item_id.as_ref() != Some(&item.id)
+            || ask.to != Party::Member(item.originator.clone())
+            || ask.state != guild_client::contract::ask::AskState::Open
+            || !matches!(
+                ask.body,
+                guild_client::contract::ask::AskBody::Question { .. }
+            )
+        {
+            continue;
+        }
+        pending.push(Delivery {
+            receipt,
+            ask: Some(id.to_string()),
+            kind: "question".into(),
+            revision: None,
+            status: None,
+            ..d.clone()
+        });
+    }
+    if pending.len() > limits::MAX_PENDING {
+        return Ok(false);
+    }
+    let mut filter = owned(row);
+    filter.extend(doc! {"pending.0.receipt":&d.receipt,"signals":0_i64});
+    let result = links(db)
+        .update_one(
+            filter,
+            doc! {
+                "$set":{"pending":bson::to_bson(&pending).map_err(|_|invalid())?},
+                "$max":{"revision":d.revision},"$addToSet":{"consumed":&d.receipt}
+            },
+        )
+        .await?;
+    if result.matched_count != 1 {
+        return Err(deferred());
+    }
+    Ok(true)
+}
+
+async fn notice_language(
+    db: &Database,
+    row: &Link,
+    thread: &AssistantConversation,
+) -> AppResult<crate::models::nyxbot_channel::NoticeLanguage> {
+    if let Some(destination) = &row.destination {
+        let origin = &destination.origin;
+        return Ok(crate::services::channel_notices::chat_language(
+            db,
+            &origin.nyxbot_channel_id,
+            &origin.partition,
+        )
+        .await?
+        .unwrap_or_default());
+    }
+    Ok(thread.workspace_notice_language.unwrap_or_default())
+}
+
 pub(super) async fn process(
     state: &AppState,
     db: &Database,
@@ -499,9 +602,9 @@ pub(super) async fn process(
     engine: &dyn worker::Engine,
 ) -> AppResult<Option<Duration>> {
     let thread = access::thread(db, row).await?;
-    access::local(db, row, &thread).await?;
+    access::local_for(db, row, &thread, access::Usage::delivery(row)).await?;
     if let Some(id) = row.ack.first() {
-        render::acknowledge(&Access::load(state, row).await?, row, id).await?;
+        render::acknowledge(&Access::delivery(state, row, false).await?, row, id).await?;
         links(db)
             .update_one(owned(row), doc! {"$pull":{"ack":id}})
             .await?;
@@ -523,18 +626,48 @@ pub(super) async fn process(
     // This is a notice for a person, never a turn input or a new
     // follow-up authority. Keep the signed part ID out of chat history
     // markers and leave the normal root-item checks below unchanged.
-    if part_question(row, d) {
-        let a = Access::read_link(state, row, true).await?;
-        let Some(text) = Box::pin(render::part_question(state, &a, row, d)).await? else {
+    if d.kind == "wait"
+        && !d.queued
+        && !stale(row, d)
+        && row.parent.is_none()
+        && row.communication.is_none()
+        && answer::enabled(state)
+        && waiting_questions(db, row, d, &Access::delivery(state, row, false).await?).await?
+    {
+        return Ok(Some(Duration::ZERO));
+    }
+    if part_question(row, d)
+        || (d.kind == "question"
+            && row.parent.is_none()
+            && row.communication.is_none()
+            && answer::enabled(state))
+    {
+        let a = Access::delivery(state, row, true).await?;
+        let language = notice_language(db, row, &thread).await?;
+        let Some((mut text, ask, url)) =
+            Box::pin(render::owner_question(state, &a, row, d, language)).await?
+        else {
             finish(db, row, d, false).await?;
             return Ok(None);
         };
-        notice(db, row, d, &text).await?;
+        let offer = if render::answerable(&text, &ask, &url, language) {
+            Box::pin(answer::question(state, row, &ask)).await.ok()
+        } else {
+            None
+        };
+        text.reply_instructions(language, offer.as_ref().map(answer::code), &url);
+        notice(db, row, d, &text, offer.as_ref()).await?;
         // Commit the transcript and receipt together before best-effort
         // external delivery. Never repeat an uncertain send on replay.
         if let Some(destination) = &row.destination {
             engine
-                .question(state, &thread, &destination.origin, &text.text, &d.receipt)
+                .question(
+                    state,
+                    &thread,
+                    &destination.origin,
+                    &text.text,
+                    offer.as_ref().map_or(&d.receipt, |p| &p.id),
+                )
                 .await;
         }
         return Ok(None);
@@ -565,7 +698,7 @@ pub(super) async fn process(
     if target.is_none() && active.is_some() && !(child && d.kind == "terminal") {
         return Ok(Some(limits::RETURN_RETRY));
     }
-    let a = Access::read_link(state, row, true).await?;
+    let a = Access::delivery(state, row, true).await?;
     if d.kind == "answer" && d.revision != Some(row.revision) {
         finish(db, row, d, false).await?;
         return Ok(None);
@@ -579,12 +712,22 @@ pub(super) async fn process(
         finish(db, row, d, false).await?;
         return Ok(None);
     };
+    let language = if update.localized() {
+        notice_language(db, row, &thread).await?
+    } else {
+        Default::default()
+    };
     let follow_up = row.communication.is_none() && !child && live(db).await?;
+    if a.notice_only {
+        let text = Box::pin(update.display(&a, row, false, language)).await;
+        notice(db, row, d, &text, None).await?;
+        return Ok(None);
+    }
     if let Some(turn) = target {
         let admission = Admission {
             input: input(row, d),
             epoch: row.epoch,
-            notice: Box::pin(update.display(&a, row, false)).await,
+            notice: Box::pin(update.display(&a, row, false, language)).await,
         };
         let result = Box::pin(engine.guide(
             state,
@@ -621,8 +764,8 @@ pub(super) async fn process(
         return Ok(None);
     }
     if !wakes || at_limit(db, &thread).await? {
-        let text = Box::pin(update.display(&a, row, wakes)).await;
-        notice(db, row, d, &text).await?;
+        let text = Box::pin(update.display(&a, row, wakes, language)).await;
+        notice(db, row, d, &text, None).await?;
         return Ok(None);
     }
     if !d.queued {
@@ -631,8 +774,16 @@ pub(super) async fn process(
     let admission = Admission {
         input: input(row, d),
         epoch: row.epoch,
-        notice: Box::pin(update.display(&a, row, false)).await,
+        notice: Box::pin(update.display(&a, row, false, language)).await,
     };
+    // W19. Fetching results, labels and queueing can take time. A switch
+    // since the first check leaves a notice and consumes the queued receipt.
+    if !a.creator_active().await? {
+        let mut queued = d.clone();
+        queued.queued = true;
+        notice(db, row, &queued, &admission.notice, None).await?;
+        return Ok(None);
+    }
     match Box::pin(engine.deliver(state, row, admission, update.attributed(&a, row, follow_up)))
         .await
     {
@@ -640,8 +791,8 @@ pub(super) async fn process(
         Err(AppError::RateLimited) => {
             let mut d = d.clone();
             d.queued = true;
-            let text = Box::pin(update.display(&a, row, true)).await;
-            notice(db, row, &d, &text).await?;
+            let text = Box::pin(update.display(&a, row, true, language)).await;
+            notice(db, row, &d, &text, None).await?;
             Ok(None)
         }
         _ => Ok(Some(limits::RETURN_RETRY)),

@@ -1081,7 +1081,7 @@ pub async fn run(command: ServiceCommands) -> Result<()> {
                         }
 
                         let mut table = Table::new();
-                        table.load_preset(UTF8_FULL_CONDENSED);
+                        table.load_style(UTF8_FULL_CONDENSED);
                         table.set_header([
                             "ID", "Slug", "Label", "Endpoint", "Status", "Access", "Node", "Key",
                             "Pref",
@@ -4947,7 +4947,7 @@ fn print_preference(output: &OutputFormat, result: &Value, items: &[Value]) -> R
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&result)?),
         OutputFormat::Table => {
             let mut table = Table::new();
-            table.load_preset(UTF8_FULL_CONDENSED).set_header([
+            table.load_style(UTF8_FULL_CONDENSED).set_header([
                 "Group",
                 "Position",
                 "Discovery",

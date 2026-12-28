@@ -233,8 +233,11 @@ skipped it. The revised PR conditions require all four builds to execute.
 
 Both archive modes use 19 isolated Ubuntu runners with nextest
 `--partition hash:N/19`. Each has its own MongoDB replica set. New tests
-participate automatically. The ordinary lane also runs billing smoke. The
-report downloads only its lane's shard artifacts into separate directories
+participate automatically. The ordinary lane runs billing smoke and the
+[Rust management API generation check](RUST_API.md#when-the-server-changes)
+alongside the shards. Each needs only the archive build. A stale client fails
+the ordinary suite after the report collects shard results. The report
+downloads only its lane's shard artifacts into separate directories
 so pooled LLVM filenames cannot overwrite each other. A lone artifact extracts
 directly into the download directory. Its `shard-number` restores the directory
 name for diagnostics. The report requires a successful download, checks every job,

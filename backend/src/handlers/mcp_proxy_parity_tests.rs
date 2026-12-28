@@ -783,3 +783,62 @@ async fn mcp_proxy_legacy_provider_effective_owner_matches_rest() {
     }
     f.state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn missing_provider_connection_keeps_rest_contract_and_node_fallback() {
+    let f = Box::pin(legacy_fixture()).await;
+    Box::pin(provider_requirement(
+        &f,
+        &f.owner,
+        "header",
+        "X-Provider-Key",
+    ))
+    .await;
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::user_provider_token::COLLECTION_NAME)
+        .delete_one(doc! {"user_id": &f.owner})
+        .await
+        .unwrap();
+    let response = Box::pin(f.call_service_response(
+        "chrono-sandbox",
+        false,
+        false,
+        &f.key_headers(),
+        json!({}),
+    ))
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body["error"], "bad_request");
+    assert_eq!(body["error_code"], 1000);
+    assert_eq!(
+        body["message"],
+        "Provider 'Parity provider' is not connected. Connect it before trying again."
+    );
+    assert!(f.headers.lock().unwrap().is_empty());
+
+    bind_node(&f, &f.owner).await;
+    let responder = node_responder(&f, 2).await;
+    for mcp in [false, true] {
+        Box::pin(f.call_service(
+            "chrono-sandbox",
+            mcp,
+            mcp,
+            &f.key_headers(),
+            json!({"body":{}}),
+        ))
+        .await;
+        assert!(
+            !f.headers
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap()
+                .contains_key("x-provider-key")
+        );
+    }
+    responder.await.unwrap();
+    f.state.db.drop().await.unwrap();
+}

@@ -220,6 +220,9 @@ fn config_services(tool_services: &[mcp_service::McpToolService]) -> Vec<McpServ
             let endpoints = svc
                 .endpoints
                 .iter()
+                // The HTTP bridge cannot privately consume a signed 302.
+                // Keep the broad catalog digest shared with exact approvals.
+                .filter(|ep| !mcp_service::github::job_log::candidate(ep))
                 .map(|ep| {
                     let mut legacy = ep.clone();
                     crate::services::lark_im_tool::legacy_message_contract(&mut legacy);

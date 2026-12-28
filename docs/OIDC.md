@@ -587,9 +587,21 @@ and Workspaces flag at introspection. Replicas reject unknown purposes.
 The signed marker excludes person authority at the receiver. Introspection
 does not see the requested operation. NyxID confines the bearer to the
 first-party GET reader for that purpose. The facts reader allows only
-`getMe`, `getWorkspace`, `listMembers`, `listAgents`, `getTeam`,
-`listWorkItems`, `getWorkItem` and `listAsks`. Neither reader gives the
+`getMe`, `getWorkspace`, `getPeriodUse`, `getUsage`, `listMembers`, `listAgents`, `getTeam`,
+`listWorkItems`, `getWorkItem`, `getAsk`, `listAsks` and `getRuntime`.
+Use `getRuntime` only to verify the private runtime of the person's own
+computer agent before preparing settings lines. Neither reader gives the
 credential to an agent or accepts a destination from chat.
+
+A [private chat answer](chat/14-guild.md#answers-from-a-private-chat) uses
+a separate reserved client, purpose `guild_answer`, delegated true and a
+60-second maximum. It has no session, name or scope. Its sole RFC 9396
+`authorization_details` entry has type `guild_answer`, `workspace_id`,
+`ask_id`, `ask_revision`, `body_sha256` (lowercase SHA-256 of the exact
+request bytes), `confirmed_by` equal to `private_chat` and an opaque
+`confirmation_id`. Only this profile carries details. Verify the live
+owner, private chat and sealed user decision on every introspection.
+Return the identical entry to Guild. The token is only for answerAsk.
 
 ## Token Revocation
 
@@ -881,9 +893,13 @@ NyxID requires PKCE with S256 for all authorization code flows. Ensure:
 
 ### CORS issues
 
-If your frontend makes direct requests to NyxID's OAuth endpoints, ensure
-`FRONTEND_URL` is set to your frontend's origin. NyxID only allows CORS
-from the configured `FRONTEND_URL`.
+The routes under `/oauth` and `/.well-known` allow any origin for GET and POST
+without browser credentials. Cross-origin JavaScript can send `Authorization`,
+`DPoP`, `Content-Type` and `Accept`. Use `credentials: "omit"`. The browser still
+navigates to the authorization page for sign-in and consent.
+
+The private API, including device sign-in under `/api/v1/auth`, allows
+`FRONTEND_URL`, configured frontend aliases and `CORS_ALLOWED_ORIGINS`.
 
 ---
 

@@ -1,4 +1,3 @@
-import { Instagram } from "lucide-react";
 import { AUTH_PROVIDER_ICONS } from "@/components/auth/provider-icons";
 import { ServiceIcon } from "@/components/service-icon";
 import { TelegramGlyph } from "@/components/service-icons/_shared";
@@ -28,7 +27,11 @@ export function BrandIcon({ brand }: { readonly brand: string }) {
   if (brand === "instagram")
     return (
       <span className="nb-brand-icon nb-instagram">
-        <Instagram />
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+          <rect x="2" y="2" width="20" height="20" rx="5" />
+          <circle cx="12" cy="12" r="4" />
+          <circle cx="17.5" cy="6.5" r="1" fill="currentColor" stroke="none" />
+        </svg>
       </span>
     );
   if (brand === "notion")

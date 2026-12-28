@@ -5,7 +5,7 @@ use guild_client::{
     Client,
     contract::{
         ids::{AgentId, WorkspaceId},
-        runtime::{Agent, AgentAccess, AgentQuery, StartFor, StartObstacle},
+        runtime::{Agent, AgentAccess, AgentQuery, AgentState, StartFor, StartObstacle},
     },
 };
 
@@ -48,7 +48,18 @@ pub(super) fn check(agent: &Agent) -> Result<(), Refusal> {
     let Some(start) = &agent.may_start else {
         return Err(Refusal::Unavailable);
     };
-    if start.allowed && !start.obstacles.iter().any(|o| o.refuses()) {
+    match agent.state {
+        AgentState::Active | AgentState::Paused => {}
+        AgentState::Archived => return Err(Refusal::Stopped),
+        _ => return Err(Refusal::Unavailable),
+    }
+    // Only the service knows whether an unfamiliar obstacle makes work wait.
+    if start.allowed
+        && !start
+            .obstacles
+            .iter()
+            .any(|o| *o != StartObstacle::Unknown && o.refuses())
+    {
         return Ok(());
     }
     Err(start
@@ -69,6 +80,15 @@ pub(super) fn check(agent: &Agent) -> Result<(), Refusal> {
         .unwrap_or(Refusal::Unavailable))
 }
 
+pub(super) fn paused(agent: &Agent) -> bool {
+    !agent.enabled
+        || agent.state == AgentState::Paused
+        || agent
+            .may_start
+            .as_ref()
+            .is_some_and(|s| s.obstacles.contains(&StartObstacle::Paused))
+}
+
 pub(super) fn connected(agent: &Agent) -> bool {
     agent
         .may_start
@@ -76,17 +96,21 @@ pub(super) fn connected(agent: &Agent) -> bool {
         .is_some_and(|s| !s.obstacles.contains(&StartObstacle::Disconnected))
 }
 
+pub(super) const OFFLINE: &str = "The agent's computer is offline. Unclaimed work may be reassigned after about an hour by default. The department lead or coordinator chooses another agent. If neither can, the person who started the work decides.";
+
 pub(super) fn wait(agent: &Agent) -> Option<&'static str> {
     let s = agent.may_start.as_ref()?;
     if check(agent).is_err() {
         return None;
     }
     if s.obstacles.contains(&StartObstacle::Paused) {
-        Some("This agent is paused. Work waits until it resumes.")
+        Some("This agent is paused. Unclaimed work may be reassigned or need a person to decide.")
     } else if s.obstacles.contains(&StartObstacle::Offline) {
-        Some("The agent's computer is offline. Work waits for it to come back.")
+        Some(OFFLINE)
     } else if !connected(agent) {
-        Some("Work waits for a workspace connection that can run this agent.")
+        Some(
+            "This agent needs a workspace connection. Unclaimed work may be reassigned or need a person to decide.",
+        )
     } else if !s.obstacles.is_empty() {
         Some("This agent can take the work, but it may have to wait.")
     } else {
@@ -160,6 +184,8 @@ mod tests {
             (true, "paused"),
             (true, "disconnected"),
             (true, "offline"),
+            (false, "takes_no_work"),
+            (false, "not_listening"),
             (false, "owner"),
             (false, "values"),
             (false, "reviewer"),
@@ -173,14 +199,18 @@ mod tests {
             agent.may_start = Some(
                 serde_json::from_value(json!({"allowed":allowed,"obstacles":[obstacle]})).unwrap(),
             );
-            let eligible = allowed && obstacle != "future";
-            assert_eq!(check(&agent).is_ok(), eligible);
-            assert_eq!(wait(&agent).is_some(), eligible);
+            assert_eq!(check(&agent).is_ok(), allowed);
+            assert_eq!(wait(&agent).is_some(), allowed);
             assert_eq!(
                 wait(&agent).is_some_and(|s| s.contains("offline")),
                 obstacle == "offline"
             );
             assert_eq!(connected(&agent), obstacle != "disconnected");
         }
+        agent.may_start.as_mut().unwrap().allowed = true;
+        agent.state = AgentState::Unknown;
+        assert!(matches!(check(&agent), Err(Refusal::Unavailable)));
+        agent.state = AgentState::Archived;
+        assert!(matches!(check(&agent), Err(Refusal::Stopped)));
     }
 }

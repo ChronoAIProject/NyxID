@@ -10,7 +10,7 @@ import type { User } from "@/types/api";
 import { nyxBotQueryKeys } from "./use-nyxbot-agents";
 
 export type Scope = { owner: string; conversation: string; revision: number };
-export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; publication_version?: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean } | { resume: true; key_prefix?: string } | { stop: true };
+export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; publication_version?: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean; confirm_team?: true } | { resume: true; key_prefix?: string } | { stop: true };
 
 export class PlanIssue extends Error {
   readonly path: string;
@@ -25,7 +25,7 @@ function planIssue(body: unknown) {
   if (!body || typeof body !== "object") return;
   const { path, reason, error } = body as Record<string, unknown>;
   if (error !== "invalid" || typeof path !== "string" || typeof reason !== "string") return;
-  if (!/^(plan|version|name|goal|coordinator|key_prefix|organization_id|daily_starts|agents|departments)(\[\d{1,5}\](\.(ref|kind|name|job|id|mode|model|services|skill_ids|machine_ids|lead|agents)(\[\d{1,5}\](\.(id|endpoint_ids)(\[\d{1,5}\])?)?)?)?)?$/.test(path)) return;
+  if (!/^(plan|version|name|goal|coordinator|key_prefix|organization_id|daily_starts|agents|departments)(\[\d{1,5}\](\.(ref|kind|name|job|id|mode|model|services|skill_ids|machine_ids|lead|agents|description|instructions)(\[\d{1,5}\](\.(id|endpoint_ids)(\[\d{1,5}\])?)?)?)?)?$/.test(path)) return;
   if (/^[a-z_]{1,36}$/.test(reason)) return new PlanIssue(path, reason);
 }
 
@@ -40,7 +40,7 @@ export function workspaceSetupEnabled(user: User, thread: NyxAgentConversation) 
 }
 
 const base = "/assistant/nyxagent/workspaces/proposals";
-const options = { retry: false, staleTime: Infinity, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
+const options = { meta: { workspaceSetup: true }, retry: false, staleTime: Infinity, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 const listKey = (s: Scope) => [...nyxBotQueryKeys.proposals(s.owner, s.conversation), s.revision];
 export const pendingKey = (s: Scope) => [...nyxBotQueryKeys.root(s.owner), "workspace-pending", s.revision];
 export const cardKey = (s: Scope, id: string, version?: number) =>
@@ -69,15 +69,18 @@ async function request(scope: Scope, path: string, signal?: AbortSignal, body?: 
   }
 }
 
-export function useProposals(scope: Scope) {
-  return useQuery({
-    ...options, queryKey: listKey(scope),
+export function useProposals(scope: Scope, available: boolean) {
+  const query = useQuery({
+    ...options, queryKey: listKey(scope), enabled: available,
+    // A thread can go from no cards to a new one between snapshots.
+    staleTime: 0,
     queryFn: async ({ signal }) => {
       const data = proposalList.safeParse(await request(scope, "?conversation_id=" + encodeURIComponent(scope.conversation), signal));
       if (!data.success || data.data.proposals.some(p => p.conversation_id !== scope.conversation)) throw new Error("unavailable");
       return data.data;
     },
   });
+  return available ? query : { data: undefined, error: null, refetch: query.refetch };
 }
 
 export function useInventory(scope: Scope) {

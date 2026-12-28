@@ -1,3 +1,5 @@
+mod guidance;
+
 use super::*;
 use crate::{
     crypto::jwt,
@@ -111,6 +113,13 @@ async fn inspect(app: &Router, caller: &str, secret: &str, token: &str) -> Value
     body(response).await
 }
 
+fn workspace_policy()
+-> axum::Extension<crate::services::billing::route_inventory::BillingRoutePolicy> {
+    axum::Extension(
+        crate::services::billing::route_inventory::BillingRoutePolicy::Exempt("Workspace test"),
+    )
+}
+
 #[tokio::test]
 async fn drain_returns_unavailable_for_new_reads_and_writes_without_contacting_the_receiver() {
     use crate::handlers::assistant_workspaces::{change, read};
@@ -130,7 +139,7 @@ async fn drain_returns_unavailable_for_new_reads_and_writes_without_contacting_t
     .unwrap();
     for response in [
         read(State(state.clone()), auth.clone(), Ok(Query(query))).await,
-        change(State(state), auth, Ok(Json(request))).await,
+        change(workspace_policy(), State(state), auth, Ok(Json(request))).await,
     ] {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body(response).await, json!({"error":"unavailable"}));
@@ -661,6 +670,7 @@ async fn directory_uses_only_active_session_memberships_and_its_own_principal() 
     .await
     .unwrap();
     let mut config = guild::configured();
+    config.url = server.uri().parse().unwrap();
     config.service_account_id = sa.client_id;
     let hash = crate::crypto::token::hash_token(config.service_account_secret.expose());
     state
@@ -825,6 +835,8 @@ async fn workspace_creation_and_settings_use_the_person_and_revision() {
             "settings",
             json!({"revision":7,"access":"invite_only"}),
         ),
+        (Some(WS), "settings", json!({"revision":7,"starts":300})),
+        (Some(WS), "settings", json!({"revision":7,"starts":12})),
     ] {
         server.reset().await;
         let mut action = fields;
@@ -855,7 +867,19 @@ async fn workspace_creation_and_settings_use_the_person_and_revision() {
             &call.headers["authorization"].to_str().unwrap()[7..]
         ));
         let body: Value = call.body_json().unwrap();
-        if workspace.is_some() {
+        if workspace.is_none() {
+            assert_eq!(
+                body["limits"],
+                json!({"period_seconds":86400,"max_runs_per_period":200})
+            );
+        }
+        if action.get("starts").is_some() {
+            assert_eq!(call.headers["if-match"], r#""7""#);
+            assert_eq!(
+                body,
+                json!({"name":"Studio","limits":{"max_runs_per_period":action["starts"]}})
+            );
+        } else if workspace.is_some() {
             assert_eq!(call.headers["if-match"], r#""7""#);
             assert_eq!(
                 body,
@@ -905,6 +929,7 @@ async fn successful_echo_and_error_detail_never_reach_the_page_logs_or_audit() {
             "detail":invitation_secret
         }))).mount(&server).await;
         let response = crate::handlers::assistant_workspaces::change(
+            workspace_policy(),
             axum::extract::State(state.clone()),
             auth.clone(),
             Ok(axum::Json(request_change(
@@ -1152,6 +1177,7 @@ async fn invitation_lifecycle_keeps_secrets_out_of_paths_and_projects_only_publi
             .await;
     }
     let response = crate::handlers::assistant_workspaces::change(
+        workspace_policy(),
         axum::extract::State(state.clone()),
         auth.clone(),
         Ok(axum::Json(request_change(
@@ -1291,6 +1317,7 @@ async fn connecting_requires_worker_support_and_never_edits_a_listed_runtime() {
         "workspace":WS,"key":Uuid::new_v4(),"action":{"kind":"connect_nyxid","scopes":["workspace_read"]}
     })).is_err());
     let response = crate::handlers::assistant_workspaces::change(
+        workspace_policy(),
         axum::extract::State(state.clone()),
         auth.clone(),
         Ok(axum::Json(connect())),
@@ -1585,6 +1612,7 @@ async fn department_changes_keep_the_original_revision_and_the_person_on_retries
             .await;
         for _ in 0..2 {
             let response = crate::handlers::assistant_workspaces::change(
+                workspace_policy(),
                 axum::extract::State(state.clone()),
                 auth.clone(),
                 Ok(axum::Json(request_change(action.clone(), key))),
@@ -1923,6 +1951,94 @@ async fn activity_filters_newest_and_only_links_visible_items() {
         empty,
         json!({"items":[],"next_cursor":"0000000000000000005"})
     );
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn credit_costs_only_identify_agent_rows_and_never_join_totals() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let (mut state, auth) = fixture(&server.uri()).await;
+    let config = crate::services::guild::configured();
+    let local = config.runtime_id.clone();
+    state.guild = Some(std::sync::Arc::new(config));
+    let person = Person::authenticated(&auth).unwrap();
+    let second = "agt_00000000000000000000000001";
+    let remote = "rtm_00000000000000000000000000";
+    let base = format!("/v1/workspaces/{WS}");
+    let row = |id: &str, n: u64, spend: u64| {
+        json!({"id":id,"name":"Same name","runs":n+u64::from(spend>0),
+        "runs_of_unknown_cost":n,"spend_micros":spend,"input_tokens":1100000,"output_tokens":100000})
+    };
+    let query = |by: &str| {
+        serde_json::from_value(json!({"view":"usage","workspace":WS,"by":by,
+            "from":"2026-12-01","to":"2026-12-20"}))
+        .unwrap()
+    };
+    for (by, id) in [("root", ITEM), ("department", DEP), ("workspace", WS)] {
+        Mock::given(path(format!("{base}/usage")))
+            .and(query_param("by", by))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items":[row(id,3,257000)],"counted_since":"2026-11-01T00:00:00Z"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let page = operations::read(&state, person, query(by)).await.unwrap();
+        let total = &page["items"][0];
+        assert_eq!(total["spend_micros"], "257000");
+        assert_eq!(total["runs_of_unknown_cost"], "3");
+        assert!(total.get("credit_source").is_none() && total.get("tokens").is_none());
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.path() == base || r.url.path().ends_with("/agents"))
+    );
+
+    Mock::given(path(format!("{base}/usage")))
+        .and(query_param("by", "agent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items":[row(AGENT,2,0),row(second,1,257000)],"counted_since":"2026-11-01T00:00:00Z"
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
+    for unit in ["credit", "USD"] {
+        let _place = Mock::given(path(base.clone())).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":WS,"name":"Example","owner":{"type":"person","id":"user"},"state":"active","revision":1,"spend_unit":unit
+        }))).mount_as_scoped(&server).await;
+        if unit == "credit" {
+            let page = operations::read(&state, person, query("agent"))
+                .await
+                .unwrap();
+            assert_eq!(page["items"][0]["runs_of_unknown_cost"], "2");
+            assert!(page["items"][0].get("credit_source").is_none());
+        }
+        let _agents = Mock::given(path(format!("{base}/agents")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
+                {"id":AGENT,"runtime_id":remote,"name":"NyxID"},
+                {"id":second,"runtime_id":local,"name":"Own AI plan"}
+            ]})))
+            .expect(u64::from(unit == "credit"))
+            .mount_as_scoped(&server)
+            .await;
+        let page = operations::read(&state, person, query("agent"))
+            .await
+            .unwrap();
+        let rows = &page["items"];
+        assert_eq!(rows[1]["spend_micros"], "257000");
+        if unit == "credit" {
+            assert_eq!(rows[0]["credit_source"], "own_plan");
+            assert_eq!(rows[0]["tokens"], "1200000");
+            assert_eq!(rows[1]["credit_source"], "pending");
+            assert!(rows[1].get("tokens").is_none());
+        } else {
+            assert!(rows[0].get("credit_source").is_none() && rows[0].get("tokens").is_none());
+        }
+        assert!(!page.to_string().contains("rtm_"));
+    }
     state.db.drop().await.unwrap();
 }
 
@@ -2334,3 +2450,121 @@ async fn workspace_stop_exposes_only_time_and_reason_and_classifies_a_racing_wri
     );
     state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn oversized_success_shrinks_only_the_page_and_keeps_the_cursor() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for limit in ["30", "15"] {
+        let response = if limit == "30" {
+            ResponseTemplate::new(200).set_body_bytes(vec![b' '; (2 << 20) + 1])
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({"items":[],"next_cursor":"next"}))
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/workspaces/{WS}/work-items")))
+            .and(query_param("order", "newest"))
+            .and(query_param("cursor", "a+b/="))
+            .and(query_param("limit", limit))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let read =
+        serde_json::from_value(json!({"view":"work","workspace":WS,"cursor":"a+b/="})).unwrap();
+    let page = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(page["next_cursor"], "next");
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn board_search_forwards_the_key_and_cursor_only_for_work() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/workspaces/{WS}/work-items")))
+        .and(wiremock::matchers::query_param("q", "FIX-32"))
+        .and(wiremock::matchers::query_param("cursor", "more"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let query =
+        serde_json::from_value(json!({"view":"work","workspace":WS,"q":"fix-32","cursor":"more"}))
+            .unwrap();
+    operations::read(&state, person, query).await.unwrap();
+    for args in [
+        json!({"view":"item","workspace":WS,"item":ITEM,"q":"FIX-32"}),
+        json!({"view":"work","workspace":WS,"q":"a".repeat(201)}),
+    ] {
+        assert!(matches!(
+            operations::read(&state, person, serde_json::from_value(args).unwrap()).await,
+            Err(operations::Error::Invalid)
+        ));
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn board_costs_exclude_siblings_and_do_not_total_a_hidden_part() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let root = "wrk_00000000000000000000000001";
+    let item = json!({"id":ITEM,"workspace_id":WS,"root_id":root,"parent_id":root,"key":"EX-4","title":"Work","goal":"Goal","status":"completed",
+        "originator":MEMBER,"holds":[],"blocked_by":[],"acceptance_criteria":[],"usage":{"spend_micros":1,"runs_of_unknown_cost":0}});
+    Mock::given(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(item.clone()))
+        .mount(&server)
+        .await;
+    let path_items = format!("/v1/workspaces/{WS}/work-items");
+    let row = |n, parent: Option<&str>, usage: Value| json!({"workspace_id":WS,"id":format!("wrk_{n:026}"),"root_id":root,"parent_id":parent,"usage":usage});
+    let spend = json!({"spend_micros":14,"runs_of_unknown_cost":0});
+    let child = row(2, Some(ITEM), spend.clone());
+    let first = json!({"items":[row(1,None,spend.clone()),item,row(3,Some(root),spend.clone()),child],"next_cursor":"next"});
+    for hidden in [true, false] {
+        let last = if hidden {
+            json!({"runs_of_unknown_cost":0})
+        } else {
+            spend.clone()
+        };
+        let next = json!({"items":[row(4,child["id"].as_str(),last)]});
+        let data = first.clone();
+        let guard = Mock::given(path(path_items.clone()))
+            .and(wiremock::matchers::query_param("root_id", root))
+            .respond_with(move |request: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(
+                    if request
+                        .url
+                        .query_pairs()
+                        .any(|(k, v)| k == "cursor" && v == "next")
+                    {
+                        &next
+                    } else {
+                        &data
+                    },
+                )
+            })
+            .expect(2)
+            .mount_as_scoped(&server)
+            .await;
+        let query =
+            serde_json::from_value(json!({"view":"item","workspace":WS,"item":ITEM})).unwrap();
+        let detail = operations::read(&state, person, query).await.unwrap();
+        let cost = &detail["cost"];
+        assert_eq!(cost["item"]["spend_micros"], "1");
+        if hidden {
+            assert_eq!(cost["parts"]["status"], "hidden");
+            assert!(cost["parts"]["spend_micros"].is_null());
+        } else {
+            assert_eq!(cost["parts"]["spend_micros"], "28");
+        }
+        drop(guard);
+    }
+    state.db.drop().await.unwrap();
+}
+mod page_reads;

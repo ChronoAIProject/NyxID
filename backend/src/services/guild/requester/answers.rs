@@ -3,7 +3,7 @@
 use super::*;
 use access::Access;
 use guild_client::contract::{
-    ask::{Answer, Ask, AskState},
+    ask::{Answer, Ask, AskState, PassReason},
     event::AskChanged,
     ids::AskId,
 };
@@ -41,6 +41,29 @@ async fn read(a: &Access, row: &Link) -> AppResult<Ask> {
     Ok(ask)
 }
 
+// Only project contract facts. A future reason says that the question
+// moved, never why. Do not repeat the agent's free-form pass note.
+pub(super) fn reason(reason: PassReason) -> Option<&'static str> {
+    use PassReason::*;
+    Some(match reason {
+        NoCredit => "had no credit available",
+        AgentStopped => "was unavailable for work",
+        NoModel => "had no model available",
+        LimitReached => "reached a limit",
+        TookTooLong => "ran out of time",
+        NeedsPerson => "needed a person to answer",
+        CannotJudge => "could not judge the result",
+        Other => "could not answer",
+        NoAnswerInTime => "did not answer in time",
+        Gone => "was no longer available",
+        NoAccess => "did not have permission to answer",
+        Disconnected => "was offline or had no working workspace connection",
+        NotIndependent => "worked on the result and could not review it",
+        NotCoordinator => "was no longer the coordinator",
+        Unknown => return None,
+    })
+}
+
 pub(super) struct Reply {
     pub data: Value,
     // Keep the authenticated party distinct from its untrusted display name.
@@ -72,10 +95,18 @@ pub(super) async fn result(a: &Access, row: &Link) -> AppResult<Reply> {
     let projected = answer
         .as_deref()
         .map(|text| goals::facts::text(text, limits::MAX_SUMMARY_CHARS));
+    let mut data = json!({"state":ask.state,"from":name,"answer":projected,"passed_on":ask.escalated_from.is_some()});
+    if let Some(code) = ask.pass_reason
+        && let Some(why) = reason(code)
+    {
+        data["reason"] = json!(code);
+        data["previous_recipient"] = json!(why);
+    }
     Ok(Reply {
-        data: json!({"state":ask.state,"from":name,"answer":projected,"passed_on":ask.escalated_from.is_some(),"reason":ask.pass_reason}),
+        data,
         notice_text: answer.filter(|text| {
-            text.chars().count() <= limits::MAX_SUMMARY_CHARS && !team::looks_secret(text)
+            text.chars().count() <= limits::MAX_SUMMARY_CHARS
+                && team::workspace_credential(text).is_none()
         }),
         by: if ask.state == AskState::Answered {
             ask.answered_by
@@ -91,18 +122,19 @@ pub(super) async fn refresh(
     row: &Link,
 ) -> AppResult<Option<Duration>> {
     let thread = access::thread(db, row).await?;
-    access::local(db, row, &thread).await?;
-    let a = Access::load(state, row).await?;
+    access::local_for(db, row, &thread, access::Usage::delivery(row)).await?;
+    let a = Access::delivery(state, row, false).await?;
     if a.info.stopped.is_some() {
         return Err(deferred());
     }
     let ask = read(&a, row).await?;
     let revision = i64::try_from(ask.revision.0).map_err(|_| invalid())?;
-    let final_answer = matches!(ask.state, AskState::Answered | AskState::Canceled);
+    let final_answer = ask.state != AskState::Open;
     let edge = row.communication.as_ref().ok_or_else(invalid)?;
     let mut update =
         doc! {"$set":{"check_answer":false,"revision":revision,"terminal":final_answer}};
-    let notify = revision > row.revision
+    let notify = ask.state != AskState::Unknown
+        && revision > row.revision
         && (final_answer || ask.escalated_from.is_some())
         && !edge.waiting();
     if notify {

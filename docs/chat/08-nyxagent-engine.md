@@ -919,6 +919,14 @@ non-pending decisions return 409. Each successful decision audits
 `assistant_acknowledgement_decided` with conversation, kind, service/tool and decision;
 arguments, summaries, secrets and ciphertext are excluded from audit data.
 
+For pending workspace work, messages and questions to an agent, coordinator or person,
+Allow requires the web session. Installed phone clients omit the full preview.
+Token-authenticated history points the person to a browser in the localized summary
+and hides the tool name. Allow returns 403 and leaves the card pending, even
+for a cached card. Deny stays available. This check uses the stored action
+and authenticated session, independent of client headers and preview fields.
+Drain old decision handlers before relying on the restriction.
+
 History includes all pending and the last 20 decided records, exposing only
 `id,kind,status,summary,service_slug,service_name,tool_name,created_at,decided_at,
 expires_at`. The conversation index includes `pending_acknowledgements`. Pending
@@ -3486,6 +3494,17 @@ on `TurnActivity`, `AssistantToolResult` (outside `data_encrypted`), and history
 - `error_code` uses a closed server-owned allowlist. Downstream product codes are
   parsed only from non-2xx, non-HTML JSON bodies of at most 64 KiB; unknown
   provider codes yield no `error_code` while retaining `downstream_status`.
+- A missing or ended required provider connection fails before dispatch with
+  `connection_unavailable` and `provider_connection_required` or
+  `provider_connection_ended`. A temporary provider failure or an inconclusive
+  check also prevents dispatch. These use `transport_unreachable` with
+  `provider_temporarily_unavailable` or `provider_connection_check_failed`.
+  Only a missing or ended connection prompts the person to connect. This
+  includes managed APEX sign-in and [terminal refresh refusals](../AI_SERVICES_ARCHITECTURE.md#legacy-provider-credentials).
+  The text uses the public provider name when available. The name has no
+  effect on the stage or error code and stays out of the structured outcome.
+  Argument validation keeps `invalid_request` and `invalid_tool_arguments`.
+  None of these failures has a downstream status.
 - `operation` is the resolved published operation name (or `request` for generic
   proxy tools), subject to credential-shaped redaction and the 120-scalar
   activity-label cap.
@@ -3522,8 +3541,11 @@ suggestion prompt so NyxBot can guide setup.
 
 First-party turn requests may send `Accept-Language`, a bounded language tag.
 Web reads the active UI locale from the shared i18next instance, including live
-language switches; native sends its device locale. Only the first owner input
-captures it as the optional
+language switches; native sends its device locale. A first-party owner message also
+updates the optional `workspace_notice_language` in the same transaction for
+[workspace question and failure notices](14-guild.md#answers-from-a-private-chat).
+This display preference never enters agent instructions. Only the first owner input
+captures the title hint as the optional
 `AssistantConversation.title_language`, in the turn-admission transaction. It is
 not forwarded to NyxAgent or included in executable instructions. The isolated,
 tool-free utility title request has a separate `ui_language` fallback hint.

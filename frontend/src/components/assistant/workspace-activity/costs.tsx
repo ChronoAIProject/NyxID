@@ -1,17 +1,15 @@
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { ArrowDown, Bot, CalendarDays, Folder, MessageCircle, Target } from "lucide-react";
+import { ArrowDown, Bot, CalendarDays, Folder, Target } from "lucide-react";
 import { AssistantButton as Button } from "../ui/button";
-import { useFeature } from "@/hooks/use-feature-flag";
-import { FEATURE_FLAG } from "@/lib/feature-flags";
-import { team } from "@/schemas/workspace-map";
+import { WorkspaceAgentChat } from "../workspace-chat";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useWorkspaceSnapshot, type Board } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getCalendarDateFormatter } from "@/lib/formatting-locale";
 import { report, type Group, type Usage } from "@/schemas/workspace-activity";
 import { type Context, Feedback, More } from "./common";
-import { dateRange, localTime, number, reported, spend } from "./format";
+import { creditHelp, creditNote, dateRange, localTime, number, reported, spend } from "./format";
 import { Room } from "./room";
 
 function useReport(board: Board, by: Group, dates: ReturnType<typeof dateRange>) {
@@ -49,7 +47,16 @@ function ceiling(ctx: Context, row: Usage, group: Group) {
     {goal == null && limits.period == null && t("Shared limits")}</>;
 }
 
-function Amount({ row, unit }: { row: Usage; unit?: string | null }) {
+function Amount({ row, unit, agent }: { row: Usage; unit?: string | null; agent?: boolean }) {
+  if (unit === "credit") {
+    if (row.spend_micros == null) return <span>{t("Not visible to you")}</span>;
+    const source = agent ? row.credit_source : undefined;
+    const note = creditNote(row.runs_of_unknown_cost, source, row.tokens);
+    return <>
+      {!(source && note && row.spend_micros === "0") && <span className="tabular-nums">{spend(row.spend_micros, unit)}</span>}
+      {note && <span className="block type-secondary text-muted-foreground">{note}</span>}
+    </>;
+  }
   return <>
     <span className="tabular-nums">{reported(row, unit)}</span>
     {row.runs_of_unknown_cost !== "0" && <span className="block type-secondary text-warning">
@@ -58,8 +65,7 @@ function Amount({ row, unit }: { row: Usage; unit?: string | null }) {
   </>;
 }
 
-function Breakdown({ ctx, data, group, label, chats }: {
-  chats?: Map<string, string>;
+function Breakdown({ ctx, data, group, label }: {
   ctx: Context; data: ReturnType<typeof useReport>; group: Group; label: string;
 }) {
   const Glyph = group === "root" ? Target : group === "department" ? Folder : Bot;
@@ -71,22 +77,18 @@ function Breakdown({ ctx, data, group, label, chats }: {
         {group === "root" ? <Link className="hover:underline focus-visible:outline-2 focus-visible:outline-violet-deep"
           to="/assistant/workspaces" search={{ workspace: ctx.board.workspace, item: row.id }}>
           {row.key && row.key + " · "}{row.name || t("Goal")}</Link> : <span>{row.name || label}</span>}
-        {chats?.has(row.id) && <Link to="/assistant" search={{ agent: chats.get(row.id) }}
-          className="assistant-ui inline-flex min-h-6 shrink-0 items-center gap-1 rounded-lg px-1 text-violet-deep hover:bg-overlay focus-visible:outline-2"
-          aria-label={t("Chat with {{name}}", { name: row.name })}>
-          <MessageCircle className="size-3.5" aria-hidden />{t("Chat")}
-        </Link>}
+        {group === "agent" && <WorkspaceAgentChat id={row.id} name={row.name || label} />}
       </div>
       <div className="flex justify-between gap-2 md:block md:text-right">
         <span className="text-muted-foreground md:sr-only">{t("Spent")}</span>
-        <span className="text-right"><Amount row={row} unit={ctx.workspace.spend_unit} /></span>
+        <span className="text-right"><Amount row={row} unit={ctx.workspace.spend_unit} agent={group === "agent"} /></span>
       </div>
       <div className="flex justify-between gap-2 md:block md:text-right">
         <span className="text-muted-foreground md:sr-only">{t("Configured limit")}</span>
         <span className="text-right tabular-nums">{ceiling(ctx, row, group)}</span>
       </div>
       <div className="flex justify-between gap-2 md:block md:text-right">
-        <span className="text-muted-foreground md:sr-only">{t("Who pays")}</span>
+        <span className="text-muted-foreground md:sr-only">{t("Who pays today")}</span>
         <span className="text-right">{payer(ctx, row, group)}</span>
       </div>
     </div>)}
@@ -103,14 +105,6 @@ export function Costs(ctx: Context) {
   const roots = useReport(ctx.board, "root", dates);
   const departments = useReport(ctx.board, "department", dates);
   const agents = useReport(ctx.board, "agent", dates);
-  const canChat = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
-  const teamPage = useWorkspaceSnapshot({ ...ctx.board, view: "team" }, team, canChat && !!agents.rows.length);
-  const chats = new Map<string, string>();
-  if (canChat && teamPage.isSuccess) {
-    for (const page of teamPage.data.pages) {
-      for (const agent of page.agents) if (agent.chat) chats.set(agent.id, agent.chat.agent);
-    }
-  }
   const queries = [summary, roots, departments, agents];
   const groups = new Map(ctx.departments.rows.map(d => [d.id, d.name]));
   for (const row of departments.rows) groups.set(row.id, row.name);
@@ -151,9 +145,11 @@ export function Costs(ctx: Context) {
       <span className="type-secondary text-muted-foreground">{t("Workspace spend")}</span>
       <strong className="type-section-heading"><Amount row={total} unit={ctx.workspace.spend_unit} /></strong>
     </div>}
-    {available && <p className="type-secondary text-warning">
-      {t("Incomplete · counting began {{time}}.", { time: localTime(available) })}
-    </p>}
+    <More query={summary} label={t("Load more · {{group}}", { group: t("Workspace spend") })} />
+    {ctx.workspace.spend_unit === "credit" && <p className="type-secondary text-muted-foreground">{creditHelp()}</p>}
+    {available && (ctx.workspace.spend_unit === "credit"
+      ? <p className="type-secondary text-muted-foreground">{t("For these dates, counting began {{time}}.", { time: localTime(available) })}</p>
+      : <p className="type-secondary text-warning">{t("Incomplete · counting began {{time}}.", { time: localTime(available) })}</p>)}
     {!loading && !failed.length && !queries.some(q => q.rows.length || q.hasNextPage) &&
       <p className="type-secondary text-muted-foreground">{t("No use reported for these dates.")}</p>}
     <p className="type-secondary text-muted-foreground">
@@ -163,13 +159,12 @@ export function Costs(ctx: Context) {
       <div className="divide-y divide-hairline rounded-2xl border border-hairline px-4 type-secondary md:px-5">
         <div aria-hidden className="hidden grid-cols-[2fr_1fr_1fr_1fr] gap-4 py-2.5 text-right text-muted-foreground md:grid">
           <span className="text-left">{t("Goal, department or agent")}</span>
-          <span>{t("Spent")}</span><span>{t("Configured limit")}</span><span>{t("Who pays")}</span>
+          <span>{t("Spent")}</span><span>{t("Configured limit")}</span><span>{t("Who pays today")}</span>
         </div>
         <Breakdown ctx={ctx} data={roots} group="root" label={t("Goals")} />
         <Breakdown ctx={ctx} data={departments} group="department" label={t("Departments")} />
-        <Breakdown ctx={ctx} chats={chats} data={agents} group="agent" label={t("Agents")} />
+        <Breakdown ctx={ctx} data={agents} group="agent" label={t("Agents")} />
       </div>
-      {canChat && <More query={teamPage} label={t("Load more chat links")} />}
       <p className="type-secondary text-muted-foreground">{t("These groups overlap. Goal limits cover the whole plan. Check current limits for department balances.")}</p>
     </>}
   </section>;

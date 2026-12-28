@@ -55,6 +55,7 @@ pub(super) fn source_companions(entry: &Entry) -> Option<&'static [&'static str]
         Adapter::GuildRun if entry.collection == "guild_runs" => &[
             "user_id",
             "phase",
+            "question_pending",
             "generation",
             "record_generation",
             "card",

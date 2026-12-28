@@ -1924,6 +1924,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         gallery_skillset: None,
         meta_grant: None,
         title_language: None,
+        workspace_notice_language: None,
         automation_v2: false,
         artifact_head: None,
         collaboration: None,
@@ -7333,6 +7334,8 @@ fn async_delivery_keeps_original_platform_proof_and_fresh_execution_origin_separ
         report_provenance: crate::models::assistant_conversation::REPORT_PROVENANCE_V1,
     };
     let watch = AsyncServiceOperation {
+        workspace_run_id: None,
+        workspace_service: None,
         cma_signin_notified: false,
         meta_contexts: Vec::new(),
         artifact_catalog_service_id: None,

@@ -337,6 +337,23 @@ pub async fn register_live(
     remote_id: &str,
     source: Option<&AgentSource>,
 ) -> AppResult<AssistantCmaAgent> {
+    register_live_with_task(db, gateway, owner, remote_id, source)
+        .await
+        .map(|observed| observed.reference)
+}
+
+pub(super) struct ObservedAgent {
+    pub reference: AssistantCmaAgent,
+    pub first_task: Option<super::cma_operation::first_task::Evidence>,
+}
+
+pub(super) async fn register_live_with_task(
+    db: &Database,
+    gateway: &dyn CmaGateway,
+    owner: &str,
+    remote_id: &str,
+    source: Option<&AgentSource>,
+) -> AppResult<ObservedAgent> {
     validate_remote_id(remote_id)?;
     let service_id = gateway.service_id(owner).await?;
     let remote = gateway
@@ -380,6 +397,7 @@ pub async fn register_live(
             }
         }
     }
+    let first_task = remote.first_task.clone();
     let context = (
         db.clone(),
         owner.to_owned(),
@@ -389,7 +407,7 @@ pub async fn register_live(
         Uuid::new_v4().to_string(),
         now,
     );
-    super::transaction_service::run_db_only(&db,&context,|tx,(db,owner,service,remote,set,local_id,now)| {
+    let reference = super::transaction_service::run_db_only(&db,&context,|tx,(db,owner,service,remote,set,local_id,now)| {
         Box::pin(async move {
             super::erasure_admission::fence_in_session(db,owner,tx).await?;
             let parent_id=remote.sandbox_id.as_deref().ok_or_else(||AppError::Conflict("cma_agent_parent_unavailable".into()))?;
@@ -427,7 +445,11 @@ pub async fn register_live(
                 .upsert(true).return_document(ReturnDocument::After).session(tx).await?
                 .ok_or_else(||AppError::Conflict("cma_agent_registration_changed".into()))
         })
-    }).await
+    }).await?;
+    Ok(ObservedAgent {
+        reference,
+        first_task,
+    })
 }
 
 pub async fn detail(
@@ -667,6 +689,7 @@ mod tests {
     use super::*;
     fn remote() -> CmaAgent {
         CmaAgent {
+            first_task: None,
             id: "agent".into(),
             owner_id: Some("owner".into()),
             sandbox_id: Some("sandbox".into()),
@@ -866,6 +889,7 @@ mod stream_authority_tests {
         fn new() -> Self {
             Self {
                 agent: CmaAgent {
+                    first_task: None,
                     id: "agent".into(),
                     owner_id: Some("owner".into()),
                     sandbox_id: Some("sandbox".into()),

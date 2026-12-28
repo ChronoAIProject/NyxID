@@ -88,6 +88,8 @@ pub const MAX_READ_IDS: usize = 100;
 pub const PREVIEW_CHARS: usize = 200;
 /// Bounded per-source aggregate on the summary.
 pub const SUMMARY_SOURCES: usize = 200;
+/// Activity candidates across both feeds. Pending decisions are independent.
+const SUMMARY_ACTIVITY: i64 = 1_000;
 /// Per-process flag cache: admin flips apply within this window.
 const FLAG_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 const FLAG_CACHE_CAPACITY: usize = 4096;
@@ -3010,6 +3012,7 @@ pub struct SourceUnread {
 #[derive(Clone, Debug, Serialize)]
 pub struct Summary {
     pub unread_count: i64,
+    pub unread_count_truncated: bool,
     pub needs_decision_count: i64,
     pub by_kind: BTreeMap<String, i64>,
     pub by_source: Vec<SourceUnread>,
@@ -3034,6 +3037,81 @@ fn public_notification_sources() -> Document {
         fields::SOURCE_CONVERSATION_ID: super::channel_guest_access::exclude_hosted_conversations(),
         fields::SOURCE_ID: super::channel_guest_access::exclude_hosted_conversations(),
     }
+}
+
+/// Keep the order of the feed index on each side of the union. Only the
+/// combined newest activity enters the access checks. The overflow marker
+/// carries no source data and contributes no weight to visible counts.
+fn summary_inputs(user_id: &str, now: bson::DateTime, include_agent_grants: bool) -> Vec<Document> {
+    let mut unread = public_notification_sources();
+    unread.extend(doc! {fields::USER_ID: user_id, "unread": true, "resolved_at": bson::Bson::Null});
+    let mut activity = unread.clone();
+    let decision = NotificationKind::NeedsDecision.as_str();
+    activity.insert(fields::KIND, doc! {"$ne": decision});
+    let sort = doc! {"$sort": {"updated_at": -1, "_id": -1}};
+    let limit = doc! {"$limit": SUMMARY_ACTIVITY + 1};
+    let mut stages = vec![doc! {"$match": activity}, sort.clone(), limit.clone()];
+    if include_agent_grants {
+        let mut grants = stages.clone();
+        grants.push(doc! {"$set":{"grant_agent":"$source.agent_id"}});
+        stages.extend([
+            doc! {"$unionWith": {"coll": GUEST_NOTIFICATIONS, "pipeline": grants}},
+            sort,
+            limit,
+        ]);
+    }
+
+    // A run has its own TTL. Check every run, including its owner and
+    // trigger, before sharing a trigger check across different run threads.
+    let automation = doc! {"$in": ["$kind", [
+        NotificationKind::AutomationResult.as_str(),
+        NotificationKind::AutomationProblem.as_str(),
+    ]]};
+    let valid_run = doc! {"$cond": [
+        {"$gt": [{"$size": "$run"}, 0]},
+        {"$and": [
+            {"$eq": [{"$first": "$run.user_id"}, user_id]},
+            {"$eq": [{"$first": "$run.trigger_id"}, "$source.trigger_id"]},
+        ]},
+        {"$eq": ["$outcome", "paused"]},
+    ]};
+    let trigger = doc! {
+        "type":"$source.type", "id":"$source.id", "trigger_id":"$source.trigger_id",
+        "channel_id":"$source.channel_id", "channel_epoch":"$source.channel_epoch",
+    };
+    unread.extend(doc! {fields::KIND: decision, "card_expires_at":{"$gt":now}});
+    stages.extend([
+        doc! {"$facet": {
+            "activity": [
+                {"$limit": SUMMARY_ACTIVITY},
+                lookup_by_id(RUNS, fields::SOURCE_RUN_ID, "run", doc! {"user_id": 1, "trigger_id": 1}),
+                {"$match":{"$expr":{"$cond":[&automation, valid_run, true]}}},
+                {"$group":{
+                    "_id":{"$cond":[automation, trigger, {"kind":"$kind", "source":"$source"}]},
+                    "kind":{"$first":"$kind"}, "source":{"$first":"$source"},
+                    "grant_agent":{"$first":"$grant_agent"}, "kinds":{"$push":"$kind"},
+                    "weight":{"$sum":1},
+                }},
+            ],
+            "overflow": [{"$skip": SUMMARY_ACTIVITY}, {"$count":"overflow"}],
+        }},
+        doc! {"$project":{"rows":{"$concatArrays":["$activity","$overflow"]}}},
+        doc! {"$unwind":"$rows"},
+        doc! {"$replaceWith":"$rows"},
+        doc! {"$unionWith":{"coll":COLLECTION_NAME,"pipeline":[
+            {"$match":unread}, {"$set":{"weight":1,"kinds":["$kind"]}}
+        ]}},
+    ]);
+    if include_agent_grants {
+        stages.push(lookup_by_id(
+            AGENTS,
+            "grant_agent",
+            "specialist",
+            doc! {"user_id":1,"destroyed_at":1,"grants":1,"guest_approval_refusals":1},
+        ));
+        stages.push(doc! {"$set":{"specialist0":{"$first":"$specialist"}}});
+    }
+    stages
 }
 
 /// The summary's live access check, mirroring [`Lookups`] inside the single
@@ -3115,15 +3193,9 @@ fn summary_pipeline(
              "then": {"$and": [{"$eq": ["$chan0.user_id", user_id]}, org_active.clone(), admin_ok.clone()]}},
         ], "default": conv_ok.clone()}},
     ]};
-    let run_ok = doc! {"$and": [
-        present("$run"),
-        {"$eq": ["$run0.user_id", user_id]},
-        {"$eq": ["$run0.trigger_id", "$source.trigger_id"]},
-    ]};
     let trig_ok = doc! {"$and": [
         present("$trig"),
         {"$eq": ["$trig0.user_id", user_id]},
-        {"$or": [run_ok, {"$eq": ["$outcome", "paused"]}]},
     ]};
     let chan_live = doc! {"$and": [
         channel_stamp_ok.clone(),
@@ -3158,24 +3230,9 @@ fn summary_pipeline(
     ], "default": {"$cond": [missing_or_null("$source.group_id"), conv_ok, grp_ok]}}};
     let org_of = doc! {"$ifNull": [
         "$specialist0.user_id", "$conv0.agent_owner_id",
-        {"$ifNull": ["$grp0.user_id", "$chan0.org_specialist.org_id"]},
+        "$grp0.user_id", "$chan0.org_specialist.org_id", bson::Bson::Null,
     ]};
-    let mut filter = public_notification_sources();
-    filter.extend(doc! {
-        fields::USER_ID: user_id, "unread": true, "resolved_at": bson::Bson::Null,
-        "$or": [
-            {fields::KIND: {"$ne": needs_decision}},
-            {"card_expires_at": {"$gt": now}},
-        ],
-    });
-    let mut pipeline = vec![doc! {"$match": &filter}];
-    if include_agent_grants {
-        pipeline.push(doc! {"$unionWith": {"coll": GUEST_NOTIFICATIONS, "pipeline": [
-            {"$match": filter},
-            lookup_by_id(AGENTS, fields::SOURCE_AGENT_ID, "specialist", doc! {"user_id":1,"destroyed_at":1,"grants":1,"guest_approval_refusals":1}),
-            {"$set":{"specialist0":{"$first":"$specialist"}}}
-        ]}});
-    }
+    let mut pipeline = summary_inputs(user_id, now, include_agent_grants);
     pipeline.extend([
         lookup_by_id(
             CONVERSATIONS,
@@ -3211,12 +3268,6 @@ fn summary_pipeline(
             doc! {"user_id": 1},
         ),
         lookup_by_id(
-            RUNS,
-            fields::SOURCE_RUN_ID,
-            "run",
-            doc! {"user_id": 1, "trigger_id": 1},
-        ),
-        lookup_by_id(
             ACKS,
             fields::SOURCE_CARD_ID,
             "card",
@@ -3234,7 +3285,6 @@ fn summary_pipeline(
             "grp0": {"$arrayElemAt": ["$grp", 0]},
             "chan0": {"$arrayElemAt": ["$chan", 0]},
             "trig0": {"$arrayElemAt": ["$trig", 0]},
-            "run0": {"$arrayElemAt": ["$run", 0]},
             "card0": {"$arrayElemAt": ["$card", 0]},
         }},
         doc! {"$addFields": {"org_of": org_of}},
@@ -3267,19 +3317,24 @@ fn summary_pipeline(
             missing_or_null("$source.channel_id"),
             {"$and": [present("$chan"), channel_stamp_ok]},
         ]}]}}},
-        doc! {"$match": {"visible": true}},
+        doc! {"$match": {"$or":[{"visible":true},{"overflow":1}]}},
         doc! {"$facet": {
-            "by_kind": [{"$group": {"_id": "$kind", "unread": {"$sum": 1}}}],
+            "by_kind": [
+                {"$unwind":"$kinds"},
+                {"$group": {"_id": "$kinds", "unread": {"$sum": 1}}},
+            ],
             "totals": [{"$group": {
                 "_id": bson::Bson::Null,
-                "unread": {"$sum": 1},
+                "unread": {"$sum": "$weight"},
+                "overflow": {"$sum": "$overflow"},
                 "needs_decision": {"$sum": {"$cond": [{"$eq": ["$kind", needs_decision]}, 1, 0]}},
             }}],
             "by_source": [
+                {"$match":{"visible":true}},
                 {"$group": {
                     "_id": {"type": "$source.type", "id": "$source.id"},
                     "conversation_id": {"$first": "$source.conversation_id"},
-                    "unread": {"$sum": 1},
+                    "unread": {"$sum": "$weight"},
                 }},
                 {"$sort": {"unread": -1, "_id.id": 1}},
                 {"$limit": SUMMARY_SOURCES as i64 + 1},
@@ -3309,6 +3364,7 @@ pub async fn summary(
     let Some(result) = cursor.try_next().await? else {
         return Ok(Summary {
             unread_count: 0,
+            unread_count_truncated: false,
             needs_decision_count: 0,
             by_kind,
             by_source: Vec::new(),
@@ -3347,10 +3403,12 @@ pub async fn summary(
                 .collect()
         })
         .unwrap_or_default();
-    let by_source_truncated = by_source.len() > SUMMARY_SOURCES;
+    let unread_count_truncated = totals.is_some_and(|doc| count_of(doc, "overflow") > 0);
+    let by_source_truncated = unread_count_truncated || by_source.len() > SUMMARY_SOURCES;
     by_source.truncate(SUMMARY_SOURCES);
     Ok(Summary {
         unread_count: totals.map_or(0, |doc| count_of(doc, "unread")),
+        unread_count_truncated,
         needs_decision_count: totals.map_or(0, |doc| count_of(doc, "needs_decision")),
         by_kind,
         by_source,

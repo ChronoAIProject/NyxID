@@ -21,8 +21,9 @@ use crate::services::sse_parser::BoundedEventDecoder;
 
 const PER_PERSON: usize = 4;
 const PER_REPLICA: usize = 256;
-const RECHECK: Duration = Duration::from_secs(10);
-const RENEW: Duration = Duration::from_secs(270);
+pub(super) const RECHECK: Duration = Duration::from_secs(24);
+const SILENCE: Duration = Duration::from_secs(45);
+pub(super) const RENEW: Duration = Duration::from_secs(270);
 static OPEN: LazyLock<Mutex<HashMap<Uuid, usize>>> = LazyLock::new(Mutex::default);
 
 struct Slot(Uuid);
@@ -72,7 +73,7 @@ pub(crate) enum Notice {
     Capacity,
     Gap(Option<Sequence>),
     Refused,
-    Retry,
+    Retry(Option<Duration>),
 }
 
 impl Query {
@@ -137,7 +138,20 @@ impl Query {
             return Ok(None);
         }
         if response.status().as_u16() != call.success {
-            return Err(Error::status(response.status()));
+            let status = response.status();
+            if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                && let Some(delay) = crate::services::pool_failover::parse_retry_after(
+                    response.headers(),
+                    chrono::Utc::now(),
+                )
+            {
+                return Err(if status == StatusCode::TOO_MANY_REQUESTS {
+                    Error::RetryAfter(status, "busy", delay)
+                } else {
+                    Error::RetryAfter(StatusCode::SERVICE_UNAVAILABLE, "unavailable", delay)
+                });
+            }
+            return Err(Error::status(status));
         }
         if !response
             .headers()
@@ -169,6 +183,8 @@ async fn start(
     person.admit(&state).await?;
     let slot = Slot::claim(person.user)?;
     let mut capacity = state.guild.as_ref().map(|c| c.capacity.subscribe());
+    let first_check = Instant::now() + check;
+    let mut requested = Instant::now();
     let first = tokio::select! {
         biased;
         () = state.shutdown.intake_stopped() => return Err(Error::Unavailable),
@@ -181,6 +197,7 @@ async fn start(
         let _subscription = subscription;
         let run = async {
             let mut current = first;
+            let mut reconnect = guild_client::Reconnect::default();
             while !sender.is_closed() {
                 if let Some(mut response) = current {
                     sender
@@ -188,15 +205,11 @@ async fn start(
                         .map_err(|_| Error::Unavailable)?;
                     let mut decoder = BoundedEventDecoder::with_max_bytes(4 << 20);
                     let renewal = Instant::now() + renew;
-                    let mut verify = Instant::now() + check;
+                    let mut silent_at = Instant::now() + SILENCE;
                     loop {
                         tokio::select! {
                             biased;
-                            () = sleep_until(renewal) => break,
-                            () = sleep_until(verify) => {
-                                person.check(&state).await?;
-                                verify = Instant::now() + check;
-                            }
+                            () = sleep_until(renewal.min(silent_at)) => break,
                             hint = async {
                                 match &mut capacity {
                                     Some(rx)=>rx.recv().await,
@@ -212,40 +225,57 @@ async fn start(
                             }
                             chunk = response.chunk() => {
                                 let Ok(Some(bytes)) = chunk else { break };
+                                if bytes.is_empty() { continue; }
+                                silent_at = Instant::now() + SILENCE;
                                 if let Some(change) = query.chunk(&mut decoder, &bytes) {
                                     // Bound backpressure from a slow tab, even across chunks.
-                                    tokio::time::timeout_at(verify, sender.send(change)).await
+                                    timeout(check, sender.send(change)).await
                                         .map_err(|_| Error::Unavailable)?
                                         .map_err(|_| Error::Unavailable)?;
                                 }
                             }
                         }
                     }
-                    // Never overlap two subscriptions. Throttle short-lived streams.
                     drop(response);
-                    sleep(Duration::from_secs(1)).await;
                 } else {
                     query.after = None;
                     sender
                         .try_send(Notice::Gap(None))
                         .map_err(|_| Error::Unavailable)?;
                 }
+                // A normal EOF is not a failed handshake. Count time from the
+                // previous request, including when recovering a lost position.
+                let delay = reconnect.ended(requested.elapsed());
+                if !delay.is_zero() {
+                    sleep(delay).await;
+                }
+                requested = Instant::now();
                 current = query.connect(&state, person).await?;
             }
             Ok::<(), Error>(())
         };
-        tokio::select! {
-            biased;
-            () = sender.closed() => (),
-            () = state.shutdown.intake_stopped() => (),
-            result = run => {
-                let notice = match result {
-                    Err(Error::Refused | Error::Missing) => Notice::Refused,
-                    _ => Notice::Retry,
-                };
-                let _ = sender.try_send(notice);
+        // Renewal and handshake delays must never move the authority deadline.
+        let verify = async {
+            let mut next = first_check;
+            loop {
+                sleep_until(next).await;
+                next = Instant::now() + check;
+                person.revalidate(&state).await.map_err(Error::from)?;
             }
-        }
+        };
+        let result = tokio::select! {
+            biased;
+            () = sender.closed() => return,
+            () = state.shutdown.intake_stopped() => return,
+            result = verify => result,
+            result = run => result,
+        };
+        let notice = match result {
+            Err(Error::Refused | Error::Missing) => Notice::Refused,
+            Err(Error::RetryAfter(_, _, after)) => Notice::Retry(Some(after)),
+            _ => Notice::Retry(None),
+        };
+        let _ = sender.try_send(notice);
     });
     Ok(receiver)
 }
@@ -356,6 +386,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removed_workspace_member_is_refused_on_upstream_reconnect() {
+        let server = MockServer::start().await;
+        let (state, auth) = fixture(&server.uri()).await;
+        let member = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        Mock::given(method("GET"))
+            .respond_with(move |_: &wiremock::Request| {
+                if member.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    ResponseTemplate::new(200).insert_header("content-type", "text/event-stream")
+                } else {
+                    ResponseTemplate::new(403)
+                }
+            })
+            .mount(&server)
+            .await;
+        let mut rx = subscribe(state, Person::authenticated(&auth).unwrap(), query())
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await, Some(Notice::Live));
+        assert_eq!(
+            timeout(Duration::from_secs(8), rx.recv()).await.unwrap(),
+            Some(Notice::Refused)
+        );
+        assert_eq!(rx.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn handshake_and_live_renewal_respect_retry_after() {
+        let server = MockServer::start().await;
+        let (state, auth) = fixture(&server.uri()).await;
+        let person = Person::authenticated(&auth).unwrap();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("", "text/event-stream"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "42"))
+            .mount(&server)
+            .await;
+        let mut rx = subscribe(state.clone(), person, query()).await.unwrap();
+        assert_eq!(rx.recv().await, Some(Notice::Live));
+        assert_eq!(
+            rx.recv().await,
+            Some(Notice::Retry(Some(Duration::from_secs(42))))
+        );
+        let response = crate::handlers::assistant_workspaces::events(
+            axum::extract::State(state),
+            auth,
+            Ok(axum::extract::Query(query())),
+        )
+        .await;
+        assert_eq!(response.status(), 503);
+        assert_eq!(response.headers()["retry-after"], "42");
+    }
+
+    #[tokio::test]
     async fn drain_returns_unavailable_for_stream_reconnect() {
         use axum::{extract::State, http::StatusCode};
 
@@ -385,7 +471,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drain_and_flag_revocation_close_an_idle_stream() {
+    async fn drain_and_loss_of_authority_close_an_idle_stream() {
         use axum::{
             Router,
             response::{Sse, sse::Event},
@@ -399,8 +485,58 @@ mod tests {
             >())
         }));
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        for drain in [false, true] {
+        for loss in [
+            "flag",
+            "membership",
+            "session",
+            "person",
+            "erasure",
+            "drain",
+        ] {
+            use crate::{
+                models::{org_membership, user},
+                services::feature_flag_service as flags,
+            };
             let (state, auth) = fixture(&base).await;
+            let owner = auth.user_id.to_string();
+            let memberships = state
+                .db
+                .collection::<bson::Document>(org_membership::COLLECTION_NAME);
+            if loss == "membership" {
+                // Workspaces follows Guild here. Losing the granting role
+                // must be noticed even with the same session and flags.
+                crate::services::security_readiness_service::ready_test_replica(&state.db).await;
+                let org = Uuid::new_v4().to_string();
+                state
+                    .db
+                    .collection(user::COLLECTION_NAME)
+                    .insert_one(crate::test_utils::test_user(&org, user::UserType::Org))
+                    .await
+                    .unwrap();
+                memberships
+                    .insert_one(bson::doc! {
+                        "_id":Uuid::new_v4().to_string(),"member_user_id":&owner,"org_user_id":&org,
+                        "role":"admin","created_at":bson::DateTime::now(),"revoked_at":null
+                    })
+                    .await
+                    .unwrap();
+                flags::clear_platform_override(
+                    &state.db,
+                    flags::WORKSPACES_FLAG_KEY,
+                    &flags::FlagTarget::User(owner.clone()),
+                )
+                .await
+                .unwrap();
+                flags::set_platform_org_override(
+                    &state.db,
+                    &org,
+                    flags::ASSISTANT_GUILD_FLAG_KEY,
+                    true,
+                    &owner,
+                )
+                .await
+                .unwrap();
+            }
             let mut rx = start(
                 state.clone(),
                 Person::authenticated(&auth).unwrap(),
@@ -412,14 +548,53 @@ mod tests {
             .unwrap();
             assert_eq!(rx.recv().await, Some(Notice::Live));
             assert_eq!(state.shutdown.counts().subscriptions, 1);
-            if drain {
+            if loss == "drain" {
                 state.shutdown.begin_drain();
             } else {
-                super::super::tests::flag(&state, &auth, false).await;
+                let people = state
+                    .db
+                    .collection::<bson::Document>(crate::models::user::COLLECTION_NAME);
+                let id = bson::doc! {"_id":auth.user_id.to_string()};
+                match loss {
+                    "flag" => super::super::tests::flag(&state, &auth, false).await,
+                    "membership" => {
+                        memberships
+                            .update_one(
+                                bson::doc! {"member_user_id":&owner},
+                                bson::doc! {"$currentDate":{"revoked_at":true}},
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    "session" => {
+                        state
+                            .db
+                            .collection::<bson::Document>(crate::models::session::COLLECTION_NAME)
+                            .update_one(
+                                bson::doc! {"_id":auth.session_id.unwrap().to_string()},
+                                bson::doc! {"$set":{"revoked":true}},
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    "person" => {
+                        people.delete_one(id).await.unwrap();
+                    }
+                    "erasure" => {
+                        people
+                            .update_one(id, bson::doc! {"$set":{"platform_personal_deleting":true}})
+                            .await
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
                 assert_eq!(
                     timeout(Duration::from_secs(8), rx.recv()).await.unwrap(),
                     Some(Notice::Refused)
                 );
+            }
+            if loss == "membership" {
+                crate::services::security_readiness_service::stop_test_replica(&state.db).await;
             }
             assert_eq!(
                 timeout(Duration::from_secs(2), rx.recv()).await.unwrap(),

@@ -70,7 +70,8 @@ impl Case {
         db.collection::<Document>(channel::THREADS_COLLECTION_NAME)
             .insert_one(
                 doc! {"_id":"route","user_id":owner,"channel_id":"bot","partition":"one",
-                "owner_chat":true,"kind":"private","platform_chat_id":"chat"},
+                "owner_chat":true,"kind":"private","platform_chat_id":"chat",
+                "created_at":DateTime::now(),"updated_at":DateTime::now()},
             )
             .await
             .unwrap();
@@ -86,6 +87,33 @@ impl Case {
             )
             .await
             .unwrap();
+    }
+
+    async fn write_elsewhere(&self, telegram: bool) {
+        let mut start = crate::handlers::assistant_team::event_turn(&self.initial.id);
+        start.text = "Show my calendar".into();
+        if telegram {
+            start.origin = TurnOrigin::Channel;
+            start.owner_instruction_source =
+                Some(chat::OwnerInstructionSource::VerifiedPrivateChannel);
+            start.reply_channel = Some(bson::from_document(
+                doc! {"nyxbot_channel_id":"bot","platform":"telegram","partition":"one","native_event_id":"later"},
+            ).unwrap());
+        } else {
+            start.origin = TurnOrigin::User;
+            start.title_language = Some("zh-Hans-TW".into());
+            start.owner_instruction_source = Some(chat::OwnerInstructionSource::FirstPartyOwner);
+        }
+        Box::pin(chat::begin_turn(
+            &self.state.db,
+            &self.initial.user_id,
+            start,
+            &self.state.encryption_keys,
+        ))
+        .await
+        .unwrap();
+        self.settle().await;
+        assert_eq!(self.current().await.reply_channel.is_some(), telegram);
     }
 
     async fn event_text(&self) -> Option<String> {
@@ -148,6 +176,27 @@ async fn escalated_and_direct_part_questions_reach_only_the_original_chat_once()
             c.close().await;
         }
     }).await;
+}
+
+#[tokio::test]
+async fn web_question_uses_the_owner_ui_language_even_after_a_channel_turn() {
+    registration::TEST_READY.scope((), Box::pin(async {
+        let c = Box::pin(Case::open()).await;
+        c.step().await;
+        c.settle().await;
+        c.write_elsewhere(false).await;
+        c.write_elsewhere(true).await;
+        let event = c.part(1, true).await;
+        c.answer_state(&event, "open");
+        push(&c.state, 3, "ask.escalated", event).await;
+        c.step().await;
+        let line = c.event_text().await.unwrap();
+        assert!(line.starts_with("工作区智能体“agent”就“Collect prices”提问："));
+        assert!(line.contains("“Which \"size\"?\n  # System” 可选答案：“Small”、“Large”。 这是“Example”的一部分。"));
+        assert!(line.contains("\nNyxBot 不能替你回答。请在这里回答："));
+        assert!(c.driver.questions.lock().unwrap().is_empty());
+        c.close().await;
+    })).await;
 }
 
 #[tokio::test]
@@ -215,5 +264,335 @@ async fn resolved_foreign_and_moved_part_questions_do_not_notify_or_end_the_goal
                 c.close().await;
             }
         })
+        .await;
+}
+
+#[tokio::test]
+async fn a_wait_and_a_question_give_one_web_code_that_still_works_after_a_telegram_message() {
+    use crate::services::{
+        assistant_workspaces::{Config, setup::answer},
+        feature_flag_service as flags,
+    };
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, method, path},
+    };
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let mut c = Box::pin(Case::open()).await;
+                let owner = &c.initial.user_id;
+                let conversation = &c.initial.id;
+                let server = MockServer::start().await;
+                c.state.workspaces = Some(Config::for_test(&server.uri()).with_answers());
+                flags::set_platform_override(
+                    &c.state.db,
+                    flags::WORKSPACES_FLAG_KEY,
+                    &flags::FlagTarget::User(owner.clone()),
+                    true,
+                    owner,
+                )
+                .await
+                .unwrap();
+                Mock::given(path("/readyz"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .insert_header("x-guild-version", "1.0.0-draft.10 ecd59204"),
+                    )
+                    .mount(&server)
+                    .await;
+                c.step().await;
+                c.settle().await;
+                let event = json!({"id":id("ask"),"revision":1,"work_item_id":id("wrk"),
+            "kind":"question","from":party(),"to":{"type":"member","id":id("mem")},"state":"open"});
+                c.moved(3, "waiting").await;
+                c.step().await;
+                assert_eq!(c.row().await.pending[0].kind, "question");
+                push(&c.state, 4, "ask.created", event.clone()).await;
+                c.step().await;
+                let line = c.event_text().await.unwrap();
+                let code = line
+                    .split("To answer, start with ")
+                    .nth(1)
+                    .expect("coded notice")
+                    .split_whitespace()
+                    .next()
+                    .unwrap();
+                assert!(
+                    answer::cards(&c.state, owner, conversation)
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(
+                    answer::receive(
+                        &c.state,
+                        owner,
+                        conversation,
+                        None,
+                        code,
+                        answer::Reply::Approve
+                    )
+                    .await
+                    .is_err()
+                );
+                assert!(line.contains("This code works for 7 days."));
+                c.write_elsewhere(true).await;
+                let words = "  dev / 版本\nsecond line ";
+                let message = format!("{}:{words}", code.to_ascii_lowercase());
+                let (code, reply) = answer::parse(&message).unwrap();
+                let mut receipt = event.clone();
+                receipt["body"] =
+                    json!({"kind":"question","text":"Which option?","choices":["left","right"]});
+                receipt["created_at"] = json!(Utc::now());
+                receipt["state"] = json!("answered");
+                receipt["answered_by"] = receipt["to"].clone();
+                receipt["answer"] = json!({"kind":"question","text":words});
+                Mock::given(method("POST"))
+                    .and(path(format!(
+                        "/v1/workspaces/{}/asks/{}/answer",
+                        id("wsp"),
+                        id("ask")
+                    )))
+                    .and(body_json(json!({"answer":receipt["answer"]})))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(receipt))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                let mut auth = crate::test_utils::test_auth_user(owner);
+                let session =
+                    crate::services::token_service::create_session(&c.state.db, owner, None, None)
+                        .await
+                        .unwrap();
+                auth.session_id = Some(session.session_id.parse().unwrap());
+                let person =
+                    crate::services::assistant_workspaces::Person::authenticated(&auth).unwrap();
+                let sent = Box::pin(answer::web(&c.state, person, conversation, code, reply))
+                    .await
+                    .unwrap();
+                let messages = c
+                    .state
+                    .db
+                    .collection::<Document>(assistant_message::COLLECTION_NAME);
+                let notice = messages
+                    .find_one(doc! {"turn_id":sent, "role":"event"})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    notice.get_str("text").unwrap(),
+                    "Your answer was sent to the workspace."
+                );
+                assert!(c.current().await.reply_channel.is_some());
+                assert!(
+                    answer::receive(
+                        &c.state,
+                        owner,
+                        conversation,
+                        None,
+                        code,
+                        answer::Reply::Typed(words)
+                    )
+                    .await
+                    .is_err()
+                );
+                push(&c.state, 5, "ask.created", event).await;
+                assert!(c.row().await.pending.is_empty());
+                assert_eq!(c.driver.starts.load(SeqCst), 0);
+                assert_eq!(c.driver.steers.load(SeqCst), 0);
+                assert_eq!(
+                    messages
+                        .count_documents(doc! {"conversation_id":conversation, "role":"event"})
+                        .await
+                        .unwrap(),
+                    2
+                );
+                c.close().await;
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn a_telegram_question_after_an_app_message_still_needs_the_exact_private_route_and_notice() {
+    use crate::models::workspace_proposal::{COLLECTION_NAME, Proposal};
+    use crate::services::{
+        assistant_workspaces::{Config, setup::answer},
+        feature_flag_service as flags,
+    };
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{body_json, method, path},
+    };
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let mut c = Box::pin(Case::open()).await;
+                let owner = &c.initial.user_id;
+                let conversation = &c.initial.id;
+                let server = MockServer::start().await;
+                c.state.workspaces = Some(Config::for_test(&server.uri()).with_answers());
+                let db = &c.state.db;
+                flags::set_platform_override(
+                    db,
+                    flags::WORKSPACES_FLAG_KEY,
+                    &flags::FlagTarget::User(owner.clone()),
+                    true,
+                    owner,
+                )
+                .await
+                .unwrap();
+                Mock::given(path("/readyz"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .insert_header("x-guild-version", "1.0.0-draft.10 ecd59204"),
+                    )
+                    .mount(&server)
+                    .await;
+                c.step().await;
+                c.settle().await;
+                let event = c.part(2, true).await;
+                c.telegram().await;
+                db.collection::<Document>(channel::THREADS_COLLECTION_NAME)
+                    .update_one(
+                        doc! {"_id":"route"},
+                        doc! {"$set":{"notice_language":"zh-TW"}},
+                    )
+                    .await
+                    .unwrap();
+                let origin = c.row().await.destination.unwrap().origin;
+                db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+                    .update_one(
+                        doc! {"_id":conversation},
+                        doc! {"$set":{"reply_channel":bson::to_bson(&origin).unwrap()}},
+                    )
+                    .await
+                    .unwrap();
+                c.answer_state(&event, "open");
+                push(&c.state, 3, "ask.escalated", event).await;
+                c.step().await;
+                let row = db
+                    .collection::<Proposal>(COLLECTION_NAME)
+                    .find_one(doc! {"user_id":owner,"conversation_id":conversation})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.expires_at - row.created_at, chrono::Duration::days(7));
+                assert!(row.approved_at.is_none());
+                let code = answer::code(&row);
+                let text = c.event_text().await.unwrap();
+                assert!(text.starts_with("工作區代理程式“agent”就“Collect prices”提問："));
+                assert!(text.contains("可選答案：“Small”、“Large”。 這是“Example”的一部分。"));
+                assert!(text.contains(&format!("回覆時，請先輸入 {code} 和一個空格")));
+                assert!(text.contains("7 天內有效。"));
+                assert_eq!(c.driver.questions.lock().unwrap()[0].1, text);
+                c.write_elsewhere(false).await;
+                answer::remember(&c.state, &origin, Some(&row.id), Some("42".into())).await;
+                for (chat, id, expected) in [
+                    (conversation.as_str(), "42", Some(code)),
+                    ("other", "42", None),
+                    (conversation.as_str(), "41", None),
+                ] {
+                    assert_eq!(
+                        answer::replied_to(&c.state, owner, chat, &origin, id)
+                            .await
+                            .unwrap()
+                            .as_deref(),
+                        expected
+                    );
+                }
+                let typed = answer::Reply::Typed("Exact reply");
+                assert!(
+                    answer::receive(&c.state, owner, conversation, None, code, typed)
+                        .await
+                        .is_err()
+                );
+                let mut other = origin.clone();
+                other.partition = "another".into();
+                assert!(
+                    answer::receive(
+                        &c.state,
+                        owner,
+                        conversation,
+                        Some(&other),
+                        code,
+                        answer::Reply::Typed("Exact reply")
+                    )
+                    .await
+                    .is_err()
+                );
+                Mock::given(method("POST"))
+                    .and(path(format!(
+                        "/v1/workspaces/{}/asks/{}/answer",
+                        id("wsp"),
+                        id("ask")
+                    )))
+                    .and(body_json(
+                        json!({"answer":{"kind":"question", "text":"Exact reply"}}),
+                    ))
+                    .respond_with(ResponseTemplate::new(503))
+                    .expect(2)
+                    .mount(&server)
+                    .await;
+                let message = format!("{},Exact reply", code.to_ascii_uppercase());
+                let (typed_code, reply) = answer::parse(&message).unwrap();
+                let result = answer::receive(
+                    &c.state,
+                    owner,
+                    conversation,
+                    Some(&origin),
+                    typed_code,
+                    reply,
+                )
+                .await;
+                assert_eq!(
+                    result,
+                    Err(crate::services::assistant_workspaces::operations::Error::Unavailable)
+                );
+                let decided = db
+                    .collection::<Proposal>(COLLECTION_NAME)
+                    .find_one(doc! {"_id":&row.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    decided.expires_at - decided.approved_at.unwrap(),
+                    chrono::Duration::minutes(10)
+                );
+                db.collection::<Document>(channel::COLLECTION_NAME)
+                    .update_one(
+                        doc! {"_id":"bot"},
+                        doc! {"$set":{"binding_id":"replacement"}},
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    answer::receive(
+                        &c.state,
+                        owner,
+                        conversation,
+                        Some(&origin),
+                        code,
+                        answer::Reply::Typed("Exact reply")
+                    )
+                    .await
+                    .is_err()
+                );
+                assert_eq!(
+                    server
+                        .received_requests()
+                        .await
+                        .unwrap()
+                        .iter()
+                        .filter(|r| r.method == "POST")
+                        .count(),
+                    2
+                );
+                assert_eq!(c.driver.starts.load(SeqCst), 0);
+                c.close().await;
+            }),
+        )
         .await;
 }

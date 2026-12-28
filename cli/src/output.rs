@@ -17,7 +17,7 @@ pub fn print_rows(
     let singleton = vec![rows.clone()];
     let rows = rows.as_array().unwrap_or(&singleton);
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_header(columns.iter().map(|(label, _)| *label));
     for row in rows {
         table.add_row(

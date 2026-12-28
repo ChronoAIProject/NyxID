@@ -1458,24 +1458,13 @@ mod tests {
                     let setup = mfa_service::setup_totp(&db, &state.encryption_keys, &id, &email)
                         .await
                         .unwrap();
-                    let totp = totp_rs::TOTP::new(
-                        totp_rs::Algorithm::SHA1,
-                        6,
-                        1,
-                        30,
-                        totp_rs::Secret::Encoded(setup.secret.to_string())
-                            .to_bytes()
-                            .unwrap(),
-                        Some("NyxID".into()),
-                        email.clone(),
-                    )
-                    .unwrap();
+                    let totp = totp_rs::Totp::from_url(setup.qr_code_url).unwrap();
                     let codes = mfa_service::verify_totp_setup(
                         &db,
                         &state.encryption_keys,
                         &setup.factor_id,
                         &id,
-                        &totp.generate_current().unwrap(),
+                        &totp.generate_current().to_string(),
                         None,
                         None,
                     )

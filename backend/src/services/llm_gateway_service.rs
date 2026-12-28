@@ -52,7 +52,7 @@ pub(crate) fn credential_class(
 
 const LLM_SERVICE_SLUG_PREFIX: &str = "llm-";
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct LlmProviderStatus {
     pub provider_slug: String,
     pub provider_name: String,
@@ -60,7 +60,7 @@ pub struct LlmProviderStatus {
     pub proxy_url: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct LlmStatusResponse {
     pub providers: Vec<LlmProviderStatus>,
     pub gateway_url: String,

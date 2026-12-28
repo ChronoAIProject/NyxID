@@ -115,6 +115,10 @@ outcome and the exact Response or transcript before claiming that a file was wri
 an approval was resolved, or a task stopped. incomplete with interrupted denotes a
 cancelled CMA response; ordinary incomplete is not proof of cancellation. A NyxID
 tracking timeout only ends tracking: query the live task before describing its outcome.
+For a late first task, GET /api/v1/agent-lifecycle/{id} with the original operation ID.
+Use its agent_id to GET /api/v1/agents/{id} and /api/v1/agents/{id}/transcript.
+For first_message.purpose=task, match first_message.turn_sequence and relay only
+that completed turn's last assistant message.
 A completed response that asks a question in plain text is not a native pending
 approval. When its Agent is ready and the user answers, forward the answer with
 the currently discovered `POST /api/v2/agents/{agent_id}/responses` operation on

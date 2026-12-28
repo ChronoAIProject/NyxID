@@ -8,6 +8,8 @@ use std::sync::{Arc, atomic::Ordering::SeqCst};
 
 fn task(operation: Uuid) -> create::Request {
     create::Request {
+        department: None,
+        predecessor: None,
         reviewer: None,
         max_revisions: None,
         expected_values: vec![],
@@ -18,6 +20,23 @@ fn task(operation: Uuid) -> create::Request {
         goal: "Prepare a report".into(),
         criteria: vec![],
         coordination: true,
+    }
+}
+
+#[test]
+fn goals_questions_and_guidance_share_the_result_credential_check() {
+    let token = format!("xoxb-{}", Uuid::new_v4().simple());
+    for (text, allowed) in [
+        ("Document nyxid_ag_, password: and xoxb-.", true),
+        (token.as_str(), false),
+    ] {
+        let mut request = task(Uuid::new_v4());
+        request.goal = text.into();
+        assert_eq!(create::body(&request).is_ok(), allowed);
+        assert_eq!(
+            outgoing::message_text(&json!({"text":text})).is_ok(),
+            allowed
+        );
     }
 }
 
@@ -309,6 +328,44 @@ async fn question_and_wait_notices_include_the_sender_choices_and_required_decis
 }
 
 #[tokio::test]
+async fn localized_questions_and_failures_keep_external_text_and_model_input() {
+    use crate::{
+        models::nyxbot_channel::NoticeLanguage::*, services::channel_notices::ui_language,
+    };
+    assert_eq!(ui_language("zh-hant-CN"), Traditional);
+    assert_eq!(ui_language("zh-HK"), Traditional);
+    assert_eq!(ui_language("zh-SG"), Simplified);
+    assert_eq!(ui_language("fr"), English);
+    with_notice(async |a, row| {
+        for (language, member, pause, timeout, instructions, fallback) in [
+            (Simplified, "一位工作区成员", "请在这里发一条消息", "时间上限", "请先输入 QABC", "请在这里回答"),
+            (Traditional, "一位工作區成員", "請在這裡傳送一則訊息", "時間上限", "請先輸入 QABC", "請在這裡回答"),
+        ] {
+            let q = update(json!({"questions":[{"sender":{"type":"member","id":id("mem")},"question":"Keep #1?"}]}));
+            let mut notice = q.display(a, &row, true, language).await;
+            assert!(notice.text.starts_with(member));
+            assert!(notice.text.contains("“Keep #1?”"));
+            assert!(notice.text.contains(pause));
+            assert_eq!(notice.labels.len(), 1);
+            notice.reply_instructions(language, Some("QABC"), "https://example.test");
+            assert!(notice.text.contains(instructions));
+            notice.reply_instructions(language, None, "https://example.test");
+            assert!(notice.text.contains(fallback));
+            for (message, expected) in [
+                ("This work reached its time limit.", timeout),
+                ("No stock [item_2]", "No stock [item_2]"),
+            ] {
+                let failed = update(json!({"status":"failed","assignee":party(),"failure":message}));
+                let notice = failed.display(a, &row, false, language).await;
+                assert!(notice.text.contains(expected));
+                assert!(!notice.text.contains(" failed in "));
+                assert!(failed.for_turn(false).contains(message));
+            }
+        }
+    }).await
+}
+
+#[tokio::test]
 async fn reply_notices_label_the_actual_agent_and_explain_a_pass_or_cancellation() {
     with_notice(async |a, mut row| {
         row.communication = Some(guild_link::Communication::Coordinator { agent: id("agt") });
@@ -335,13 +392,18 @@ async fn reply_notices_label_the_actual_agent_and_explain_a_pass_or_cancellation
                 "no_credit",
                 "was canceled. Workspace agent “agent” had no credit available.",
             ),
-            (
-                "canceled",
-                "unknown",
-                "was canceled. Workspace agent “agent” could not answer.",
-            ),
+            ("open", "agent_stopped", "was passed on. Workspace agent “agent” was unavailable for work."),
+            ("open", "no_answer_in_time", "was passed on. Workspace agent “agent” did not answer in time."),
+            ("open", "gone", "was passed on. Workspace agent “agent” was no longer available."),
+            ("open", "no_access", "was passed on. Workspace agent “agent” did not have permission to answer."),
+            ("open", "disconnected", "was passed on. Workspace agent “agent” was offline or had no working workspace connection."),
+            ("open", "not_independent", "was passed on. Workspace agent “agent” worked on the result and could not review it."),
+            ("open", "not_coordinator", "was passed on. Workspace agent “agent” was no longer the coordinator."),
+            ("open", "future_reason", "was passed on."),
+            ("canceled", "unknown", "was canceled."),
         ] {
-            let change = reply(json!({"state":state,"reason":reason}));
+            let code = serde_json::from_value(json!(reason)).unwrap();
+            let change = reply(json!({"state":state,"previous_recipient":answers::reason(code)}));
             assert_eq!(
                 change.notice(a, &row, false).await,
                 format!("Your question about the workspace “Test” {expected}")
@@ -368,11 +430,16 @@ async fn notices_apply_the_secret_check_and_bound_before_and_after_formatting() 
     with_notice(async |a, row| {
         let max = limits::MAX_SUMMARY_CHARS + 4096;
         let data = json!({"message":"hello","name":"agent"});
+        let example = "Describe password: and api_key=example in nyxid_ag_ docs.";
+        let message = update(json!({"message":example,"name":"agent"}));
+        assert!(message.notice(a, &row, false).await.contains(example));
+        assert!(message.for_turn(false).contains(example));
+        let key = format!("api_key=example{}", 123);
         for message in [
-            update(json!({"message":"api_key=example"})),
+            update(json!({"message":key})),
             update(json!({"message":"x".repeat(max)})),
             render::Update::Work {
-                title: "api_key=example".into(),
+                title: key,
                 data: data.clone(),
             },
             render::Update::Work {
@@ -1319,4 +1386,42 @@ async fn workspace_refresh_delays_the_same_return_until_reactivation() {
             }),
         )
         .await
+}
+
+#[tokio::test]
+async fn stopped_chat_creator_only_gets_a_notice_even_when_switched_after_the_result_read() {
+    registration::TEST_READY.scope((), Box::pin(async {
+        for when in ["before_sync", "after_sync", "before_admission", "paused", "archived"] {
+            let c = Case::open().await;
+            c.step().await;
+            c.settle().await;
+            c.moved(3, "completed").await;
+            match when {
+                "before_sync" => c.remote.switch_off_now.store(true,SeqCst),
+                "after_sync" => {
+                    c.remote.switch_off_now.store(true,SeqCst);
+                    c.state.db.collection::<Share>(guild_share::COLLECTION_NAME)
+                        .update_one(doc!{},doc!{"$set":{"status":"disabled"}}).await.unwrap();
+                }
+                "before_admission" => c.remote.switch_after_read.store(true,SeqCst),
+                "paused" => c.remote.paused_creator.store(true,SeqCst),
+                _ => c.remote.archived_agent.store(true,SeqCst),
+            }
+            c.step().await;
+            assert_eq!(c.driver.starts.load(SeqCst),0, "{when}");
+            assert!(c.driver.reports.lock().unwrap().is_empty());
+            let thread=c.current().await;
+            assert!(thread.pending_events.is_empty() && thread.active_turn.is_none());
+            assert!(thread.guild_continuation.is_none());
+            assert_eq!(c.state.db.collection::<Document>(assistant_message::COLLECTION_NAME)
+                .count_documents(doc!{"conversation_id":&c.initial.id,"text":{"$regex":"Verified result"},"role":"event"}).await.unwrap(),
+                u64::from(when!="archived"), "{when}");
+            if when == "archived" {
+                assert_eq!(c.row().await.reason.as_deref(), Some("access_lost"));
+            } else {
+                assert!(c.row().await.terminal);
+            }
+            c.close().await;
+        }
+    })).await
 }

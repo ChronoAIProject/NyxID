@@ -31,7 +31,10 @@ pub(super) async fn call(
         "x-api-key",
         credential.raw_key.as_str().parse().map_err(|_| denied())?,
     );
-    let mut auth = if watch.shared_execution.is_some() || watch.execution_task.is_some() {
+    let mut auth = if watch.workspace_run_id.is_some()
+        || watch.shared_execution.is_some()
+        || watch.execution_task.is_some()
+    {
         let key =
             crate::services::key_service::get_api_key(&state.db, &watch.user_id, &watch.api_key_id)
                 .await?;
@@ -607,6 +610,16 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
     let observation = crate::services::cma_operation::record_observation(state, w, &parsed).await?;
     if observation.wake_enqueued {
         crate::handlers::assistant_team::wake(state, &w.user_id, &w.conversation_id).await;
+    }
+    if let Some(task) = observation.first_task {
+        return watches::ready(
+            &state.db,
+            w,
+            Some(&state.encryption_keys),
+            task.reason,
+            task.answer.as_ref().map(|text| text.as_str()),
+        )
+        .await;
     }
     if crate::services::cma_operation::response_cancelled(
         w.cma.as_ref(),

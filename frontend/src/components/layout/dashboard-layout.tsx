@@ -14,6 +14,7 @@ import { useLogout, useUser } from "@/hooks/use-auth";
 import { useShouldShowOnboarding } from "@/hooks/use-onboarding";
 import { useApplyTheme } from "@/hooks/use-theme";
 import { normalizeScreenKey } from "@/lib/assistant/screen-context";
+import { GithubGlyph } from "@/components/service-icons/_shared";
 import { NyxidLogo } from "@/components/brand/nyxid-logo";
 import { OnboardingTakeover } from "@/components/dashboard/onboarding-takeover";
 import { ThemeToggle } from "@/components/dashboard/theme-toggle";
@@ -30,7 +31,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { ChevronLeft, LogOut, Menu, Search, Settings, User, Github, X } from "lucide-react";
+import { ChevronLeft, LogOut, Menu, Search, Settings, User, X } from "lucide-react";
 
 type RightPanelContextType = {
   setRightPanel: (node: React.ReactNode) => void;
@@ -318,7 +319,7 @@ function TopBar({
           className="hidden md:flex h-8 items-center gap-1.5 rounded-lg border border-hairline px-3 type-row-title text-text-tertiary transition-colors duration-300 hover:border-hairline-strong hover:text-muted-foreground"
         >
           <span className="flex h-[18px] w-[18px] items-center justify-center rounded-[4px] border border-hairline bg-overlay-strong">
-            <Github className="h-3 w-3" />
+            <GithubGlyph className="h-3 w-3" />
           </span>
           <span>{translateUi("GitHub")}</span>
         </a>
@@ -360,7 +361,7 @@ function TopBar({
           className="flex md:hidden h-8 w-8 items-center justify-center rounded-lg border border-hairline text-text-tertiary transition-colors duration-300 hover:border-hairline-strong hover:text-muted-foreground"
           aria-label={translateUi("GitHub")}
         >
-          <Github className="h-[14px] w-[14px]" />
+          <GithubGlyph className="h-[14px] w-[14px]" />
         </a>
 
         {onMobileMenu && (

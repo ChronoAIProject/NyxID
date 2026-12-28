@@ -81,7 +81,7 @@ pub struct StatusResponse {
 }
 
 #[tracing::instrument(skip_all)]
-#[utoipa::path(post, path = "/api/v1/auth/login-code/options",
+#[utoipa::path(post, operation_id = "login_code_options", path = "/api/v1/auth/login-code/options",
     responses((status = 200, body = agent::LoginOptions), (status = 403, body = crate::errors::ErrorResponse),
         (status = 429, body = crate::errors::ErrorResponse)), security(("bearer_auth" = [])), tag = "Login Codes")]
 pub async fn options(
@@ -185,7 +185,7 @@ pub async fn redeem(
 }
 
 #[tracing::instrument(skip_all)]
-#[utoipa::path(get, path = "/api/v1/auth/login-code/{id}", params(("id" = String, Path)),
+#[utoipa::path(get, operation_id = "login_code_status", path = "/api/v1/auth/login-code/{id}", params(("id" = String, Path)),
     responses((status = 200, body = StatusResponse), (status = 403, body = crate::errors::ErrorResponse),
         (status = 400, body = crate::errors::ErrorResponse)), security(("bearer_auth" = [])), tag = "Login Codes")]
 pub async fn status(
@@ -222,7 +222,7 @@ pub async fn status(
 }
 
 #[tracing::instrument(skip_all)]
-#[utoipa::path(delete, path = "/api/v1/auth/login-code/{id}", params(("id" = String, Path)),
+#[utoipa::path(delete, operation_id = "login_code_cancel", path = "/api/v1/auth/login-code/{id}", params(("id" = String, Path)),
     responses((status = 200, body = super::auth_device::AuthDeviceDecisionResponse), (status = 403, body = crate::errors::ErrorResponse),
         (status = 410, body = crate::errors::ErrorResponse)), security(("bearer_auth" = [])), tag = "Login Codes")]
 pub async fn cancel(

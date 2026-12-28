@@ -352,7 +352,7 @@ In that mode NyxID only carries the TCP stream. OpenSSH and the downstream host 
 
 ## 6. Node Agent (Required for Web Terminal and Exec)
 
-A NyxID node agent is **required** for web terminal sessions and command execution (REST API and MCP). For CLI SSH tunneling (`nyxid ssh proxy`), the node agent is optional but recommended. The NyxID server never makes direct SSH connections -- all SSH operations run on the node agent for security.
+A NyxID node agent is **required** for web terminal sessions and command execution (REST API and MCP). For CLI SSH tunneling (`nyxid ssh proxy`), the node agent is optional but recommended. Only a tunnel without a configured node uses direct TCP. If all configured nodes are offline, the tunnel closes with code 1011 and asks the caller to start the node and try again.
 
 Deploy a node agent on a machine that can reach the SSH target. The node agent connects outbound to NyxID via WebSocket -- no inbound ports required on the target network.
 

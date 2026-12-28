@@ -110,6 +110,8 @@ export const notificationSummarySchema = z.object({
   by_kind: z
     .partialRecord(notificationKindSchema, z.number().int().nonnegative())
     .optional(),
+  /** Older activity can be omitted. The decision count remains exact. */
+  unread_count_truncated: z.boolean().optional(),
   unread_count: z.number().int().min(0).default(0),
   needs_decision_count: z.number().int().min(0).default(0),
   /** Bounded (200 entries); `by_source_truncated` says more sources exist. */

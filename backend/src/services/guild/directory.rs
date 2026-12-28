@@ -1,5 +1,8 @@
 //! The configured service account authenticates the runtime. Only the
 //! workspace directory can establish membership for the consenting person.
+#[cfg(test)]
+mod kit;
+
 use guild_client::{
     Client, Credential,
     contract::{
@@ -57,14 +60,6 @@ pub(super) fn stopped_conflict(error: &guild_client::Error) -> bool {
             && super::stopped(r.problem.conflict.as_ref(),r.problem.current.as_ref()))
 }
 
-fn unauthorized(error: &guild_client::Error) -> bool {
-    match error {
-        guild_client::Error::Refused(r) => r.problem.status == 401,
-        guild_client::Error::Status { status, .. } => status.as_u16() == 401,
-        _ => false,
-    }
-}
-
 #[derive(Clone)]
 pub(super) struct Directory {
     pub(super) client: Client,
@@ -96,64 +91,88 @@ impl Binding {
     }
 }
 
+async fn credential(
+    state: &AppState,
+) -> Result<tokio::sync::MutexGuard<'_, Option<Token>>, DirectoryError> {
+    let config = state.guild.as_ref().ok_or(Unavailable)?;
+    let runtime = RuntimeId::try_from(config.runtime_id.clone()).map_err(|_| Unavailable)?;
+    // Keep one connection pool across token renewals for this exact
+    // configuration. Never send an existing bearer to a new address.
+    let mut slot = config.token.lock().await;
+    if slot.as_ref().is_some_and(|t| {
+        t.account != config.service_account_id
+            || t.secret.as_str() != config.service_account_secret.expose()
+            || t.address != config.url
+            || t.runtime != runtime
+    }) {
+        *slot = None;
+    }
+    if slot.as_ref().is_none_or(|t| {
+        t.expires <= chrono::Utc::now().timestamp() + super::limits::TOKEN_MARGIN_SECONDS
+            || t.invalid.load(Ordering::Acquire)
+    }) {
+        let base = match slot.take() {
+            Some(t) => t.base,
+            None => {
+                let http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(DIRECTORY_TIMEOUT)
+                    .build()
+                    .map_err(|_| Unavailable)?;
+                Client::new(http, config.url.as_str(), None)
+            }
+        };
+        let mut retries = 0;
+        let bearer = loop {
+            match service_account_service::authenticate_client_credentials(
+                &state.db,
+                &state.config,
+                &state.jwt_keys,
+                &config.service_account_id,
+                config.service_account_secret.expose(),
+                None,
+            )
+            .await
+            {
+                Ok(issued) => break Zeroizing::new(issued.access_token),
+                Err(crate::errors::AppError::Conflict(_)) if retries < 2 => {
+                    let delay = (50 + u64::from(rand::random::<u8>())) << retries;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    retries += 1;
+                }
+                Err(_) => return Err(Unavailable),
+            }
+        };
+        let claims =
+            jwt::verify_token(&state.jwt_keys, &state.config, &bearer).map_err(|_| Unavailable)?;
+        *slot = Some(Token {
+            account: config.service_account_id.clone(),
+            secret: Zeroizing::new(config.service_account_secret.expose().to_owned()),
+            address: config.url.clone(),
+            runtime: runtime.clone(),
+            base,
+            verified: Default::default(),
+            principal: claims.sub,
+            expires: claims.exp - i64::from(rand::random::<u8>() % 15),
+            bearer,
+            invalid: Default::default(),
+        });
+    }
+    Ok(slot)
+}
+
+pub(in crate::services) async fn directory_credential(
+    state: &AppState,
+) -> Option<(Zeroizing<String>, Arc<AtomicBool>)> {
+    let slot = credential(state).await.ok()?;
+    let token = slot.as_ref()?;
+    Some((token.bearer.clone(), token.invalid.clone()))
+}
+
 impl Directory {
     pub async fn connect(state: &AppState) -> Result<Self, DirectoryError> {
-        let config = state.guild.as_ref().ok_or(Unavailable)?;
-        let runtime = RuntimeId::try_from(config.runtime_id.clone()).map_err(|_| Unavailable)?;
-        // Keep one connection pool across token renewals for this exact
-        // configuration. Never send an existing bearer to a new address.
-        let mut slot = config.token.lock().await;
-        if slot.as_ref().is_some_and(|t| {
-            t.account != config.service_account_id
-                || t.secret.as_str() != config.service_account_secret.expose()
-                || t.address != config.url
-                || t.runtime != runtime
-        }) {
-            *slot = None;
-        }
-        if slot.as_ref().is_none_or(|t| {
-            t.expires <= chrono::Utc::now().timestamp() + super::limits::TOKEN_MARGIN_SECONDS
-                || t.invalid.load(Ordering::Acquire)
-        }) {
-            let base = match slot.take() {
-                Some(t) => t.base,
-                None => {
-                    let http = reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .timeout(DIRECTORY_TIMEOUT)
-                        .build()
-                        .map_err(|_| Unavailable)?;
-                    Client::new(http, config.url.as_str(), None)
-                }
-            };
-            let bearer = Zeroizing::new(
-                service_account_service::authenticate_client_credentials(
-                    &state.db,
-                    &state.config,
-                    &state.jwt_keys,
-                    &config.service_account_id,
-                    config.service_account_secret.expose(),
-                    None,
-                )
-                .await
-                .map_err(|_| Unavailable)?
-                .access_token,
-            );
-            let claims = jwt::verify_token(&state.jwt_keys, &state.config, &bearer)
-                .map_err(|_| Unavailable)?;
-            *slot = Some(Token {
-                account: config.service_account_id.clone(),
-                secret: Zeroizing::new(config.service_account_secret.expose().to_owned()),
-                address: config.url.clone(),
-                runtime: runtime.clone(),
-                base,
-                verified: Default::default(),
-                principal: claims.sub,
-                expires: claims.exp,
-                bearer,
-                invalid: Default::default(),
-            });
-        }
+        let mut slot = credential(state).await?;
+        let runtime = slot.as_ref().ok_or(Unavailable)?.runtime.clone();
         let token = slot.as_mut().ok_or(Unavailable)?;
         if token
             .verified
@@ -251,7 +270,7 @@ impl Directory {
     /// can resolve a 401. An unreadable success may already have committed.
     /// The caller adds backoff and keeps the original idempotency key.
     pub(super) fn retry_after(&self, error: &guild_client::Error) -> Option<std::time::Duration> {
-        if unauthorized(error) {
+        if error.signed_out() {
             self.invalid.store(true, Ordering::Release);
             return Some(std::time::Duration::ZERO);
         }
@@ -446,13 +465,14 @@ impl Directory {
         workspace: &WorkspaceId,
         actor: &str,
     ) -> Result<Option<String>, DirectoryError> {
-        self.membership(workspace, actor, false).await
+        self.membership(workspace, |m| m.subject == actor, false)
+            .await
     }
 
-    async fn membership(
+    pub(super) async fn membership(
         &self,
         workspace: &WorkspaceId,
-        actor: &str,
+        matches: impl Fn(&guild_client::contract::org::Member) -> bool,
         read_only: bool,
     ) -> Result<Option<String>, DirectoryError> {
         let mut query = PageQuery {
@@ -465,11 +485,7 @@ impl Directory {
                 .list_members(workspace, &query)
                 .await
                 .map_err(|e| self.rejected(&e))?;
-            if let Some(row) = page
-                .items
-                .into_iter()
-                .find(|m| m.subject == actor && m.active)
-            {
+            if let Some(row) = page.items.into_iter().find(|m| m.active && matches(m)) {
                 if row.effective_role.is_none_or(|role| {
                     !read_only && role == guild_client::contract::org::Role::Viewer
                 }) {
@@ -583,6 +599,8 @@ impl Directory {
             AgentState::Archived
         };
         let request = PutAgent {
+            takes_work: None,
+            scopes: None,
             name: card.map_or("Archived agent", |c| &c.name).to_owned(),
             description: card.map_or_else(String::new, |c| c.description.clone()),
             owner: match binding.owner {
@@ -728,7 +746,10 @@ pub(crate) async fn agent_spend(
             if !binding.matches(&share) {
                 return None;
             }
-            directory.membership(workspace, actor, true).await.ok()??;
+            directory
+                .membership(workspace, |m| m.subject == actor, true)
+                .await
+                .ok()??;
             let current = directory
                 .client
                 .get_agent(workspace, &agent, &Default::default())
@@ -741,25 +762,40 @@ pub(crate) async fn agent_spend(
             {
                 return None;
             }
-            let exact = guild_client::contract::usage::UsageQuery {
+            let mut exact = guild_client::contract::usage::UsageQuery {
                 id: Some(remote.clone()),
                 cursor: None,
                 limit: Some(1),
                 ..query.clone()
             };
-            let page = directory.client.get_usage(workspace, &exact).await.ok()?;
-            let [one] = page.items.as_slice() else {
-                return None;
-            };
-            if page.next_cursor.is_some()
-                || one.id != *remote
+            let mut result = None;
+            let mut positions = std::collections::HashSet::new();
+            loop {
+                let mut page = directory.client.get_usage(workspace, &exact).await.ok()?;
+                if !page.items.is_empty() {
+                    if result.is_some() || page.items.len() != 1 {
+                        return None;
+                    }
+                    result = page.items.pop();
+                }
+                let Some(next) = page.next_cursor else { break };
+                if next.is_empty() || next.len() > 512 || !positions.insert(next.clone()) {
+                    return None;
+                }
+                exact.cursor = Some(next);
+            }
+            let one = result?;
+            if one.id != *remote
                 || row["runs"].as_str()?.parse().ok() != Some(one.runs)
                 || row["runs_of_unknown_cost"].as_str()?.parse().ok()
                     != Some(one.runs_of_unknown_cost)
             {
                 return None;
             }
-            directory.membership(workspace, actor, true).await.ok()??;
+            directory
+                .membership(workspace, |m| m.subject == actor, true)
+                .await
+                .ok()??;
             one.spend_micros
         };
         if let Ok(Some(amount)) = tokio::time::timeout_at(deadline, Box::pin(read)).await

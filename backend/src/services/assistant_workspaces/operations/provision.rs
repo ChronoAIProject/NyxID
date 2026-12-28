@@ -95,11 +95,24 @@ pub(super) async fn person_pages(
     name: &'static str,
     ws: Option<&WorkspaceId>,
 ) -> Result<Vec<Value>> {
+    person_pages_for(state, person, name, ws, None).await
+}
+
+pub(super) async fn person_pages_for(
+    state: &AppState,
+    person: Person,
+    name: &'static str,
+    ws: Option<&WorkspaceId>,
+    may_start_for: Option<StartFor>,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..100 {
         let mut req = call(state, name, ws, None)?;
         req.request = req.request.query(&[("limit", PAGE_SIZE)]);
+        if let Some(work) = &may_start_for {
+            req.request = req.request.query(&[("may_start_for", work)]);
+        }
         if let Some(after) = &cursor {
             req.request = req.request.query(&[("cursor", after)]);
         }
@@ -194,6 +207,7 @@ async fn create(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
     }
     may_write(s)?;
     let mut input = CreateWorkspace {
+        external_id: None,
         owner: owner(w),
         name: w.plan.name.clone(),
         key_prefix: w.plan.key_prefix.clone(),
@@ -242,6 +256,7 @@ async fn runtime(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
 pub(super) fn create_private(state: &AppState, owner: &str) -> Result<Call> {
     let mut req = call(state, "createRuntime", None, None)?;
     req.request = req.request.json(&CreateRuntime {
+        external_id: None,
         name: RUNTIME_NAME.into(),
         principal: Some(owner.to_string()),
         visibility: Some(RuntimeVisibility::Private),
@@ -295,6 +310,8 @@ pub(super) fn register(
         .request
         .header("Acting-As", runtime.as_str())
         .json(&PutAgent {
+            takes_work: None,
+            scopes: None,
             name,
             description,
             model: None,
@@ -429,9 +446,10 @@ fn department_input(w: &Work<'_>, s: &Step) -> Result<CreateDepartment> {
                 .collect::<Result<_>>()?,
         ),
         routing: Some(Routing::Leader),
-        description: None,
+        description: Some(d.description.clone()),
     };
     let mut input = fields.create()?;
+    input.instructions = d.instructions.clone();
     input.extensions = id(&json!({(MARKER):s.key}))?;
     Ok(input)
 }
@@ -445,6 +463,8 @@ fn department_id(v: &Value, input: &CreateDepartment, s: &Step) -> Result<Depart
             && v["state"] == "active"
             && v["leader"] == json!(input.leader)
             && v["name"] == input.name
+            && v["description"].as_str().unwrap_or_default() == input.description
+            && v["instructions"].as_str().unwrap_or_default() == input.instructions
             && v["routing"] == json!(input.routing)
             && actual.len() == members.len()
             && members.iter().all(|m| actual.contains(m)),

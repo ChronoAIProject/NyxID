@@ -11,6 +11,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
+use crate::handlers::creation::Creation;
 use crate::models::agent_service_binding::{
     AgentServiceBinding, COLLECTION_NAME as AGENT_SERVICE_BINDINGS,
 };
@@ -28,6 +29,7 @@ use crate::models::user_endpoint::{COLLECTION_NAME as USER_ENDPOINTS, UserEndpoi
 use crate::models::user_service::{COLLECTION_NAME as USER_SERVICES, UserService};
 use crate::mw::auth::AuthUser;
 use crate::services::api_key_validation::{parse_expires_at, resolve_create_allow_all};
+use crate::services::idempotency_service;
 use crate::services::{
     api_key_scope_service, audit_service, durable_operation_grant_service, key_service, org_service,
 };
@@ -94,7 +96,7 @@ async fn resolve_api_key_read_owner(
     Ok(key.user_id)
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, ToSchema, Serialize)]
 pub struct CreateApiKeyRequest {
     pub name: String,
     pub scopes: Option<String>,
@@ -196,10 +198,12 @@ pub struct ApiKeyScopePlanRequest {
     pub key_expires_at: Option<String>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+crate::errors::redacted_debug!(CreateApiKeyResponse);
+#[derive(Serialize, ToSchema)]
 pub struct CreateApiKeyResponse {
     pub id: String,
     pub name: String,
+    #[schema(required)]
     pub description: Option<String>,
     pub key_prefix: String,
     /// The full API key. Shown only once at creation time.
@@ -207,7 +211,9 @@ pub struct CreateApiKeyResponse {
     pub scopes: String,
     pub created_at: String,
     /// Authoritative stored expiry, including the resolved default.
+    #[schema(required)]
     pub expires_at: Option<String>,
+    #[schema(required)]
     pub rotation_predecessor_id: Option<String>,
     pub state_version: i64,
     pub updated_at: String,
@@ -217,14 +223,18 @@ pub struct CreateApiKeyResponse {
     pub allow_auto_connected_services: bool,
     pub allow_all_nodes: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub rate_limit_per_second: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub rate_limit_burst: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub platform: Option<String>,
     pub purpose: ApiKeyPurpose,
     pub scheduled_write_enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(required = false)]
     pub durable_grants: Vec<DurableGrantReceipt>,
 }
 
@@ -243,15 +253,19 @@ pub struct DurableGrantReceipt {
     pub total_limit: i64,
     pub total_used: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub window: Option<DurableUsageWindow>,
     pub window_used: i64,
     pub replay_policy: DurableReplayPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub client_audit_binding: Option<DurableClientAuditBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub revoked_at: Option<String>,
     pub state_version: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub reauthorized_from: Option<String>,
     pub created_at: String,
 }
@@ -306,6 +320,7 @@ pub struct AllowedServiceInfo {
     pub slug: String,
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub catalog_service_name: Option<String>,
     pub auto_connected: bool,
 }
@@ -322,19 +337,25 @@ pub struct ApiKeyResponse {
     pub id: String,
     /// Conversation metadata only; never encrypted or raw credential material.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub assistant_conversation_id: Option<String>,
     pub name: String,
+    #[schema(required)]
     pub description: Option<String>,
     pub key_prefix: String,
     pub scopes: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_used_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub expires_at: Option<String>,
     pub is_active: bool,
     pub created_at: String,
+    #[schema(required)]
     pub rotation_predecessor_id: Option<String>,
     pub state_version: i64,
+    #[schema(required)]
     pub updated_at: Option<String>,
     pub allowed_service_ids: Vec<String>,
     pub allowed_node_ids: Vec<String>,
@@ -344,16 +365,21 @@ pub struct ApiKeyResponse {
     pub allowed_services: Vec<AllowedServiceInfo>,
     pub allowed_nodes: Vec<AllowedNodeInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub rate_limit_per_second: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub rate_limit_burst: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub platform: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub callback_url: Option<String>,
     pub purpose: ApiKeyPurpose,
     pub scheduled_write_enabled: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
+    #[schema(required = false)]
     pub bindings_count: u64,
     /// Provenance: whether this key is owned directly by the caller or
     /// inherited from an org the caller is a member of. Mirrors the
@@ -387,6 +413,7 @@ pub struct ApiKeyAuthorizationEvidenceResponse {
     pub name: String,
     pub scopes: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub platform: Option<String>,
     pub is_active: bool,
     pub allowed_service_ids: Vec<String>,
@@ -401,10 +428,13 @@ pub struct ApiKeyAuthorizationEvidenceResponse {
     /// (`state_version` 0) therefore have to omit the trio rather than
     /// serialize a zero.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub rotation_predecessor_id: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub state_version: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub updated_at: Option<Option<String>>,
 }
 
@@ -479,6 +509,7 @@ pub struct ApiKeyListQuery {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ApiKeyServiceUsage {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub service_id: Option<String>,
     pub service_slug: String,
     pub service_label: String,
@@ -498,12 +529,14 @@ pub struct ApiKeyUsageResponse {
     pub api_key_id: String,
     pub api_key_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub platform: Option<String>,
     pub request_count: u64,
     pub success_count: u64,
     pub error_count: u64,
     pub error_rate: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_used_at: Option<String>,
     pub top_services: Vec<ApiKeyServiceUsage>,
     pub daily_buckets: Vec<ApiKeyUsageBucket>,
@@ -1166,8 +1199,9 @@ async fn build_api_key_usage(
 // --- Handlers ---
 
 #[utoipa::path(
-    get,
+    get, operation_id = "list_api_keys",
     path = "/api/v1/api-keys",
+    params(("org_id" = Option<String>, Query, description = "List keys as an organization administrator")),
     responses(
         (status = 200, description = "List of NyxID API keys", body = ApiKeyListResponse),
         (status = 401, description = "Unauthorized", body = crate::errors::ErrorResponse)
@@ -1201,7 +1235,7 @@ pub async fn list_keys(
 }
 
 #[utoipa::path(
-    get,
+    get, operation_id = "get_api_key",
     path = "/api/v1/api-keys/{key_id}",
     params(
         ("key_id" = String, Path, description = "API key ID")
@@ -1226,10 +1260,10 @@ pub async fn get_key(
 }
 
 #[utoipa::path(
-    get,
+    get, operation_id = "get_api_key_authorization",
     path = "/api/v1/api-keys/{key_id}/authorization",
     params(
-        ("key_id" = String, Path, description = "API key ID or name")
+        ("key_id" = String, Path, description = "API key ID")
     ),
     responses(
         (status = 200, description = "Authorization evidence", body = ApiKeyAuthorizationEvidenceResponse),
@@ -1411,9 +1445,11 @@ pub async fn plan_key_scope(
 }
 
 #[utoipa::path(
-    post,
+    post, operation_id = "create_api_key",
+    description = "With Idempotency-Key a completed retry returns 409 with the original Agent Key ID. The full key is shown once. If lost, explicitly rotate or replace it.",
     path = "/api/v1/api-keys",
     request_body = CreateApiKeyRequest,
+    params(("Idempotency-Key" = Option<String>, Header, description = "One unique key per creation. Retry the same request for 24 hours. See HTTP 409.")),
     responses(
         (status = 200, description = "Created NyxID API key (full key shown once)", body = CreateApiKeyResponse),
         (status = 400, description = "Validation error", body = crate::errors::ErrorResponse),
@@ -1426,7 +1462,7 @@ pub async fn create_key(
     State(state): State<AppState>,
     auth_user: AuthUser,
     tele: TelemetryContext,
-    Json(body): Json<CreateApiKeyRequest>,
+    Creation(body, attempt): Creation<CreateApiKeyRequest>,
 ) -> AppResult<Json<CreateApiKeyResponse>> {
     auth_user.ensure_write_scope()?;
 
@@ -1483,6 +1519,14 @@ pub async fn create_key(
     )
     .await?;
 
+    let claim = Box::pin(idempotency_service::begin(
+        &state.db,
+        "api-keys",
+        &auth_user,
+        &user_id_str,
+        attempt,
+    ))
+    .await?;
     let (created, durable_grants) = if scheduled {
         if allow_all_services
             || allow_all_nodes
@@ -1551,6 +1595,10 @@ pub async fn create_key(
         (created, Vec::new())
     };
 
+    if let Some(claim) = claim {
+        claim.complete(&created.id, true).await;
+    }
+
     // Telemetry: api_key.created. `scope_mode` collapses the two
     // allow-all flags into a single enum: "all" when both are unrestricted,
     // "scoped" otherwise (either services or nodes are pinned).
@@ -1599,7 +1647,7 @@ pub async fn create_key(
 }
 
 #[utoipa::path(
-    put,
+    put, operation_id = "update_api_key",
     path = "/api/v1/api-keys/{key_id}",
     params(
         ("key_id" = String, Path, description = "API key ID")
@@ -1650,7 +1698,7 @@ pub async fn update_key(
 }
 
 #[utoipa::path(
-    delete,
+    delete, operation_id = "delete_api_key",
     path = "/api/v1/api-keys/{key_id}",
     params(
         ("key_id" = String, Path, description = "API key ID")
@@ -1710,6 +1758,7 @@ pub async fn delete_key(
 #[utoipa::path(
     post,
     path = "/api/v1/api-keys/{key_id}/rotate",
+    description = "The new full key is shown once. Idempotency-Key cannot replay it. Check the key list after a lost answer before explicitly rotating or replacing the credential.",
     params(
         ("key_id" = String, Path, description = "API key ID")
     ),
@@ -1899,6 +1948,12 @@ pub async fn reauthorize_durable_grants(
 ///
 /// Per-service operation choices for an ordinary Agent Key: every service it
 /// may use, with the current selection and revision.
+#[utoipa::path(
+    get, path = "/api/v1/api-keys/{key_id}/operations",
+    params(("key_id" = String, Path)),
+    responses((status = 200, body = [crate::services::agent_operation_scope_service::ServiceOptions])),
+    tag = "API Keys"
+)]
 pub async fn list_key_operations(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -1918,6 +1973,13 @@ pub async fn list_key_operations(
 ///
 /// Save the operations this key may call on one service. `all_operations`
 /// removes the restriction; an empty selection denies every operation.
+#[utoipa::path(
+    put, path = "/api/v1/api-keys/{key_id}/operations/{service_id}",
+    params(("key_id" = String, Path), ("service_id" = String, Path)),
+    request_body = crate::api_docs::OperationSelection,
+    responses((status = 200, body = crate::api_docs::OperationRevision), (status = 409, description = "Stale operation selection")),
+    tag = "API Keys"
+)]
 pub async fn set_key_operations_http(
     state: State<AppState>,
     auth_user: AuthUser,
@@ -2362,6 +2424,14 @@ mod tests {
                 .await
                 .expect("read create response");
             let body = serde_json::from_slice(&bytes).expect("create response is JSON");
+            if status == StatusCode::OK {
+                crate::api_docs::contract_tests::check_json(
+                    "/api/v1/api-keys",
+                    "post",
+                    "200",
+                    &body,
+                );
+            }
             (status, body)
         }
 

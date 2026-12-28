@@ -2,8 +2,11 @@ use super::*;
 pub(in crate::services::guild) mod execution;
 mod modes;
 pub(in crate::services::guild) mod organization;
+mod own_jobs;
 mod parents;
+mod questions;
 mod refresh;
+mod results;
 mod rounds;
 mod saves;
 mod scenarios;
@@ -64,6 +67,14 @@ pub(in crate::services::guild) struct Remote {
     pub returns_values: std::sync::atomic::AtomicBool,
     expected: Mutex<Vec<Value>>,
     invalid_result: std::sync::atomic::AtomicBool,
+    pub switch_off_now: std::sync::atomic::AtomicBool,
+    pub switch_after_read: std::sync::atomic::AtomicBool,
+    pub paused_creator: std::sync::atomic::AtomicBool,
+    pub move_ask_on_read: AtomicUsize,
+    pub closed_guidance: std::sync::atomic::AtomicBool,
+    pub paused_question: std::sync::atomic::AtomicBool,
+    early_answer: std::sync::atomic::AtomicBool,
+    goal_originator: Mutex<Option<String>>,
     pub paused_target: std::sync::atomic::AtomicBool,
     pub team_throttled: std::sync::atomic::AtomicBool,
     pub open_target: std::sync::atomic::AtomicBool,
@@ -138,6 +149,37 @@ pub(in crate::services::guild) fn work() -> Value {
         "revisions_requested":0,"returns":0,"handoffs":0,"usage":{},"created_at":now,"updated_at":now})
 }
 
+#[test]
+fn workspace_briefing_uses_shared_repository_names_only() {
+    let repository = |name: &str| json!({"kind":"git_repository","name":name,"uri":"https://example.org/not-for-handoff"});
+    let mut item = work();
+    item["resources"] = json!([repository("Example/Atlas"),{"kind":"document","name":"Other","uri":"https://example.org/doc"}]);
+    let mut source: Briefing = serde_json::from_value(json!({
+        "run":run(&id("rtm")),"work_item":item,"inherited_resources":[repository("Example/Atlas")],
+        "agent_resources":[repository("Private/Notes")],"skills":[],"peers":[],"related":[],"asks":[],"comments":[],
+        "guidance":[],"earlier_runs":[]
+    })).unwrap();
+    let stage = |b: &Briefing| serde_json::to_value(input::briefing(b)).unwrap();
+    let staged = stage(&source);
+    assert_eq!(staged["work"]["repository"], "Example/Atlas");
+    source.work_item.resources.clear();
+    assert_eq!(stage(&source)["work"]["repository"], "Example/Atlas");
+    source.inherited_resources.clear();
+    assert!(stage(&source)["work"]["repository"].is_null());
+    for names in [
+        json!([repository("Example/Atlas"), repository("Example/Charts")]),
+        json!([repository("https://example.org/hidden")]),
+        json!([repository("api_key=hidden")]),
+    ] {
+        source.work_item.resources = serde_json::from_value(names).unwrap();
+        assert!(stage(&source)["work"]["repository"].is_null());
+    }
+    let text = staged.to_string();
+    for private in ["Private/Notes", "https://", "hidden", "Other"] {
+        assert!(!text.contains(private));
+    }
+}
+
 impl Remote {
     pub(in crate::services::guild) fn owner_member(&self) -> String {
         if self.new_member.load(SeqCst) {
@@ -194,7 +236,13 @@ impl Remote {
         }
         let work = || {
             let mut w = work();
-            w["originator"] = json!(self.owner_member());
+            w["originator"] = json!(
+                self.goal_originator
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| self.owner_member())
+            );
             w["created_by"]["id"] = w["originator"].clone();
             if let Some(ws) = path.split('/').find(|s| s.starts_with("wsp_")) {
                 w["workspace_id"] = json!(ws);
@@ -205,6 +253,9 @@ impl Remote {
             assert!(req.uri().query().is_some_and(
                 |q| q.contains(&format!("id={}", id("agt"))) && q.contains("by=agent")
             ));
+            if !req.uri().query().is_some_and(|q| q.contains("cursor=cost")) {
+                return Json(json!({"items":[],"next_cursor":"cost","counted_since":Utc::now().to_rfc3339()})).into_response();
+            }
             return Json(json!({"items":[{"id":id("agt"),"name":"atlas","runs":3,"runs_of_unknown_cost":1,
               "input_tokens":2,"output_tokens":3,"spend_micros":77}],"counted_since":Utc::now().to_rfc3339()})).into_response();
         }
@@ -248,6 +299,17 @@ impl Remote {
         }
         if let Some(value) = self.ask_data.lock().unwrap().get(&path) {
             assert_eq!(req.headers()["acting-as"], id("agt"));
+            if path.contains("/asks/")
+                && self
+                    .move_ask_on_read
+                    .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    == Ok(1)
+            {
+                let mut moved = value.clone();
+                moved["revision"] = json!(2);
+                moved["to"] = json!({"type":"member","id":self.owner_member()});
+                return Json(moved).into_response();
+            }
             if path.ends_with("/work-items") {
                 let query = req.uri().query().unwrap_or_default();
                 self.work_queries.lock().unwrap().push(query.into());
@@ -335,11 +397,16 @@ impl Remote {
             } else {
                 json!({"type":"member","id":owner})
             };
-            let enabled = !(external && self.stopped_target.load(SeqCst));
+            let enabled =
+                !(self.switch_off_now.load(SeqCst) || external && self.stopped_target.load(SeqCst));
             let archived = !external && self.archived_agent.load(SeqCst);
+            if !external && self.switch_after_read.swap(false, SeqCst) {
+                self.switch_off_now.store(true, SeqCst);
+            }
+            let paused = !external && self.paused_creator.load(SeqCst);
             return Json(json!({"id":if path.ends_with(&other){other}else{id("agt")},"runtime_id":runtime,"revision":1,
                 "external_id":self.agent.lock().unwrap().clone(),"name":"agent","description":"",
-                "owner":owner,"access":if open {"workspace"}else{"owner"},"state":if archived {"archived"}else{"active"},"enabled":enabled,
+                "owner":owner,"access":if open {"workspace"}else{"owner"},"state":if archived {"archived"}else if paused {"paused"}else{"active"},"enabled":enabled,
                 "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})).into_response();
         }
         if path.ends_with("/resume") {
@@ -404,6 +471,16 @@ impl Remote {
                 .lock()
                 .unwrap()
                 .push((key.unwrap(), body.clone()));
+            if path.ends_with("/guidance") && self.closed_guidance.swap(false, SeqCst) {
+                return (StatusCode::CONFLICT, Json(json!({
+                    "type":"about:blank","title":"Closed","status":409,"detail":"","code":"invalid_state",
+                    "conflict":{"status":"completed"},"request_id":"test","run_ended":false}))).into_response();
+            }
+            if self.paused_question.swap(false, SeqCst) {
+                return (StatusCode::CONFLICT, Json(json!({
+                    "type":"about:blank","title":"Paused","status":409,"detail":"","code":"invalid_state",
+                    "conflict":{"status":"paused"},"request_id":"test","run_ended":false}))).into_response();
+            }
             match self.refused.swap(0,SeqCst) {
                 503=>return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 status @ (403|409)=>return (StatusCode::from_u16(status as u16).unwrap(),Json(json!({
@@ -425,8 +502,12 @@ impl Remote {
                 )
                     .into_response();
             }
+            let to = body
+                .get("to")
+                .cloned()
+                .unwrap_or_else(|| json!({"type":"agent","id":format!("agt_{:026}",2)}));
             let question = json!({"id":id("ask"),"revision":1,"work_item_id":item,"from":party(),
-                "to":{"type":"agent","id":format!("agt_{:026}",2)},"state":"open","body":{"kind":"question","text":body["text"],"choices":[]},"created_at":Utc::now().to_rfc3339()});
+                "to":to,"state":"open","body":{"kind":"question","text":body["text"],"choices":[]},"created_at":Utc::now().to_rfc3339()});
             self.ask_data.lock().unwrap().insert(
                 format!("/v1/workspaces/{}/asks/{}", id("wsp"), id("ask")),
                 question.clone(),
@@ -441,6 +522,21 @@ impl Remote {
             let query = req.uri().query().unwrap();
             if !query.contains("parent_id=") {
                 self.work_queries.lock().unwrap().push(query.into());
+                if query.contains("q=T-1")
+                    && query.contains("involves_id=")
+                    && let Some(later) = self
+                        .ask_data
+                        .lock()
+                        .unwrap()
+                        .get(&format!("{path}/involved"))
+                {
+                    return Json(if query.contains("cursor=proof") {
+                        later.clone()
+                    } else {
+                        json!({"items":[],"next_cursor":"proof"})
+                    })
+                    .into_response();
+                }
                 let status = url::form_urlencoded::parse(query.as_bytes())
                     .find(|(name, _)| name == "status")
                     .map(|(_, s)| s)
@@ -455,7 +551,9 @@ impl Remote {
                 )
                 .into_response();
             }
-            assert!(query.contains("parent_id="));
+            if !query.contains("cursor=parts") {
+                return Json(json!({"items":[],"next_cursor":"parts"})).into_response();
+            }
             let mut child = work();
             child["id"] = json!(format!("wrk_{:026}", 2));
             child["parent_id"] = json!(id("wrk"));
@@ -534,14 +632,23 @@ impl Remote {
             let (resource, action) = path.rsplit_once('/').unwrap();
             let mut ask = self.ask_data.lock().unwrap()[resource].clone();
             let rev = ask["revision"].as_u64().unwrap();
-            assert_eq!(headers["if-match"], format!("\"{rev}\""));
+            let original = if action == "answer"
+                && ask["pass_reason"] == "agent_stopped"
+                && ask["escalated_from"] == party()
+                && ask["to"]["type"] == "member"
+            {
+                rev - 1
+            } else {
+                rev
+            };
+            assert_eq!(headers["if-match"], format!("\"{original}\""));
             assert!(!headers.contains_key("acting-run"));
             let mut body: Value = serde_json::from_slice(
                 &axum::body::to_bytes(req.into_body(), 32768).await.unwrap(),
             )
             .unwrap();
             body["key"] = json!(key.unwrap());
-            body["revision"] = json!(rev);
+            body["revision"] = json!(original);
             self.ask_writes.lock().unwrap().push(body.clone());
             let status = self.ask_status.swap(0, SeqCst);
             if status == 409 {
@@ -715,6 +822,11 @@ impl Remote {
         if path.ends_with("/pause") {
             item["status"] = json!("waiting");
             item["waiting_for"] = request["until"].clone();
+            if self.early_answer.load(SeqCst) {
+                questions::answer(self);
+                item["status"] = json!("queued");
+                item.as_object_mut().unwrap().remove("waiting_for");
+            }
         }
         if self.wrong_finish_item.swap(false, SeqCst) {
             item["id"] = json!(format!("wrk_{:026}", 2));
@@ -1023,6 +1135,36 @@ pub(in crate::services::guild) async fn response(db: &Database, thread: &Assista
         .await
         .unwrap()
     );
+}
+
+#[tokio::test]
+async fn switching_off_after_claim_prevents_the_next_turn() {
+    registration::TEST_READY
+        .scope((), async {
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            let (row, session) = ready(&state).await;
+            let driver = Driver::default();
+            stub.switch_off_now.store(true, SeqCst);
+            Box::pin(input::start(&state, &state.db, &row, &session, &driver))
+                .await
+                .unwrap();
+            assert_eq!(driver.starts.load(SeqCst), 0);
+            let stopped = store::owned(&state.db, &row).await.unwrap();
+            assert_eq!(stopped.reason.as_deref(), Some("agent_stopped"));
+            remote::settle(&state, &state.db, &stopped, stopped.reason.as_deref())
+                .await
+                .unwrap();
+            assert!(stub.finish_paths.lock().unwrap()[0].ends_with("/release"));
+            let release = stub.finishes.lock().unwrap()[0].1.clone();
+            assert_eq!(release["counts"], false);
+            assert_eq!(
+                release["reason"],
+                "agent is paused or switched off. The work goes on when it is switched on again."
+            );
+            server.abort();
+            state.db.drop().await.unwrap();
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -1619,6 +1761,8 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             let operation = Uuid::new_v4();
             stub.disconnected_target.store(true, SeqCst);
             let request = || requester::create::Request {
+                department: None,
+                predecessor: None,
                 reviewer: Some(id("agt").try_into().unwrap()),
                 max_revisions: Some(4),
                 expected_values: vec![],
@@ -1993,15 +2137,13 @@ async fn correct_result(org: bool) {
 
 #[test]
 fn structured_result_requires_an_object_and_bounds_the_output() {
-    assert!(values::submission("plain text").is_none());
+    assert!(values::submission("plain text").is_err());
     for (summary, data) in [
         ("ok", json!([])),
         ("", json!({})),
         ("ok", json!({"x":"a".repeat(MAX_JSON_BYTES)})),
     ] {
-        assert!(
-            values::submission(&json!({"summary":summary,"values":data}).to_string()).is_none()
-        );
+        assert!(values::submission(&json!({"summary":summary,"values":data}).to_string()).is_err());
     }
 }
 
@@ -2063,7 +2205,7 @@ async fn open_children_reconciles_once_and_advances_key_after_signed_closure() {
             .await;
             assert!(remote::children_closed(db, &row, &current).await.unwrap());
             remote::settle(&state, db, &row, None).await.unwrap();
-            assert_eq!(stub.lists.load(SeqCst), 1);
+            assert_eq!(stub.lists.load(SeqCst), 2);
             assert_eq!(driver.starts.load(SeqCst), 1);
             {
                 let finishes = stub.finishes.lock().unwrap();
@@ -2093,6 +2235,8 @@ async fn ask_every_time_overrides_child_consent_before_dispatch() {
                 .await
                 .unwrap();
             let child = requester::create::Request {
+                department: None,
+                predecessor: None,
                 reviewer: None,
                 max_revisions: None,
                 expected_values: vec![],

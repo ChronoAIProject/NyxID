@@ -96,26 +96,33 @@ pub struct UserServiceResponse {
     /// Human-readable display name (the linked endpoint's label). Present in
     /// list responses; single-item responses omit it.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub label: Option<String>,
     /// Catalog service name when this service was provisioned from the
     /// catalog. Present in list responses; single-item responses omit it.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub catalog_service_name: Option<String>,
     /// Catalog description for explaining service access in consent screens.
     /// Present in list responses when the catalog entry has a description.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub catalog_service_description: Option<String>,
     pub resource_uri: String,
     pub endpoint_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub api_key_id: Option<String>,
     pub auth_method: String,
     pub auth_key_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub catalog_service_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub icon_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub node_id: Option<String>,
     pub node_priority: i32,
     pub ssh_auth_mode: SshAuthMode,
@@ -127,17 +134,20 @@ pub struct UserServiceResponse {
     pub identity_include_email: bool,
     pub identity_include_name: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub identity_jwt_audience: Option<String>,
     pub forward_access_token: bool,
     pub inject_delegation_token: bool,
     pub delegation_token_scope: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub custom_user_agent: Option<String>,
     /// Per-user default HTTP headers injected on every proxied request
     /// (NyxID#356). Returns the user-owned entries only; catalog-level
     /// defaults inherited from the `DownstreamService` are surfaced on
     /// the catalog response.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub default_request_headers:
         Option<Vec<crate::models::default_request_header::DefaultRequestHeader>>,
     pub ws_frame_injections: Vec<crate::models::ws_frame_injection::WsFrameInjection>,
@@ -149,6 +159,7 @@ pub struct UserServiceResponse {
     /// Credential-rotation predecessor (`UserApiKey` id). Absent when this
     /// service has never rotated its stored credential.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub rotation_predecessor_id: Option<String>,
     /// Provenance: personal credentials, or inherited from an org membership.
     /// Always present in list responses; the single-item update/delete
@@ -170,6 +181,7 @@ pub enum CredentialSourceResponse {
         /// AI Services page render the same avatar as the Organizations page
         /// for shared org sources (#545). `None` is serialized as JSON null
         /// rather than omitted so the field is structurally stable.
+        #[schema(required)]
         avatar_url: Option<String>,
         role: OrgRoleResponse,
         allowed: bool,

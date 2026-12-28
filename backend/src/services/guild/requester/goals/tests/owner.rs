@@ -6,6 +6,9 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 #[derive(Default)]
 pub(super) struct Directory {
     pub(super) organization: Option<String>,
+    held_by_limit: bool,
+    offline: bool,
+    admin: bool,
     wrong_subject: bool,
     cut: bool,
     archived: bool,
@@ -29,7 +32,7 @@ impl Directory {
             assert_eq!(r.method, "POST");
             assert_eq!(r.body_json::<Value>().unwrap()["subject"], owner);
             let mut places = vec![
-                json!({"id":id("wsp"),"name":"Test","role":"member","entered":true,
+                json!({"id":id("wsp"),"name":"Test","role":if self.admin {"admin"}else{"member"},"entered":true,
                 "state":if self.archived{"archived"}else{"active"},"owner":{"type":"person","id":owner}}),
             ];
             if self.many {
@@ -68,7 +71,7 @@ impl Directory {
                 vec![]
             } else {
                 vec![
-                    json!({"workspace_id":ws,"workspace_name":"Test","member_id":id("mem"),"role":"member"}),
+                    json!({"workspace_id":ws,"workspace_name":"Test","member_id":id("mem"),"role":if self.admin {"admin"}else{"member"}}),
                 ]
             };
             if self.many {
@@ -85,6 +88,9 @@ impl Directory {
         );
         let suffix = path.strip_prefix(&format!("/v1/workspaces/{ws}")).unwrap();
         let mut job = work();
+        if self.held_by_limit {
+            job["holds"] = json!(["limit"]);
+        }
         job["assignee"] = json!({"type":"agent","id":other()});
         let (workspace_owner, agent_owner) = match &self.organization {
             Some(org) => (
@@ -96,15 +102,66 @@ impl Directory {
                 json!({"type":"member","id":id("mem")}),
             ),
         };
-        let agent = json!({"id":other(),"name":"Kai","revision":1,"runtime_id":id("rtm"),"runtime_name":"local","external_id":"private",
+        let mut agent = json!({"id":other(),"name":"Kai","revision":1,"runtime_id":id("rtm"),"runtime_name":"local","external_id":"private",
             "state":"active","description":"Research","access":"workspace","enabled":true,"connected":true,"owner":agent_owner,
             "department_count":0,"department_ids":[],"capabilities":[],"skills":[],"active_runs":1,"max_concurrent_runs":2,
             "created_at":now,"updated_at":now,"may_start":{"allowed":true,"obstacles":[]}});
+        let params = r
+            .url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        if self.offline {
+            job["status"] = json!("queued");
+            if params.get("may_start_for").is_some_and(|v| v == "new") {
+                agent["may_start"]["obstacles"] = json!(["offline"]);
+            }
+        }
+        job["usage"] = json!({"spend_micros":9000000,"runs_of_unknown_cost":0});
         match suffix {
+            "/usage" => {
+                assert_eq!(params["from"], "2024-02-01");
+                assert_eq!(params["to"], "2024-02-29");
+                let key = match &*params["by"] {
+                    "root" => id("wrk"),
+                    "agent" => other(),
+                    "workspace" => ws,
+                    _ => panic!("unknown cost group"),
+                };
+                let mut row = json!({"id":key,"name":"Example","runs":1,"input_tokens":2,"output_tokens":3,"runs_of_unknown_cost":1});
+                if params["by"] != "agent" {
+                    row["spend_micros"] = json!(0);
+                }
+                ok(json!({"items":[row],"counted_since":"2024-01-01T00:00:00Z"}))
+            }
+            "/work-items" if params.contains_key("q") => {
+                assert_eq!(params["q"], "release + notes");
+                assert_eq!(params["order"], "newest");
+                assert!(!params.contains_key("status"));
+                job["status"] = json!("canceled");
+                job["title"] = json!("Release + notes");
+                if !params.contains_key("cursor") {
+                    return ok(json!({"items":[],"next_cursor":"skip"}));
+                }
+                assert_eq!(params["cursor"], "skip");
+                ok(json!({"items":[job],"next_cursor":"page2"}))
+            }
+            "/work-items" if params.contains_key("root_id") => {
+                assert_eq!(params["root_id"], id("wrk"));
+                let mut child = job.clone();
+                child["id"] = json!(format!("wrk_{:026}", 2));
+                child["parent_id"] = job["id"].clone();
+                child["usage"] = json!({"spend_micros":1200000,"runs_of_unknown_cost":1});
+                ok(json!({"items":[job,child]}))
+            }
             "" => ok(
                 json!({"id":ws,"revision":1,"name":"Test","owner":workspace_owner,"coordinator":other(),
                     "state":"active","key_prefix":"T","escalation_contact":id("mem"),"spend_unit":"credit","limits":{},"created_at":now,"updated_at":now}),
             ),
+            "/period-use" if self.held_by_limit => ok(json!({"used_up":true,"limits":[
+                {"reason":"runs_per_period","period_seconds":86400,"limit":30,"used":30,"used_up":true,
+                 "resets_at":"2026-12-28T01:00:00Z"},
+                {"reason":"spend_per_period","period_seconds":86400,"limit":98765,"used_up":false}
+            ]})),
             "/members" => ok(json!({"items":[{"id":id("mem"),"display_name":"Me","active":true}]})),
             "/agents" => ok(json!({"items":[agent]})),
             "/team" => ok(
@@ -218,6 +275,9 @@ async fn private_owner_reads_other_agents_work_with_or_without_a_share() {
             let listed = c.ok(LIST, &json!({})).await;
             let row = &listed["workspaces"][0];
             assert_eq!(row["can_start_goal"], shared);
+            assert_eq!(listed["goal_tools"].is_object(), shared);
+            assert_eq!(row.get("stopped").is_some(), shared);
+            assert_eq!(row.get("goal_recipient").is_some(), shared);
             let selection = &row["workspace"];
             let args = json!({"workspace":selection});
             let page = c.ok(OPEN, &args).await;
@@ -230,7 +290,7 @@ async fn private_owner_reads_other_agents_work_with_or_without_a_share() {
                 .await;
             assert_eq!(finished["items"][0]["result"], "Sent.");
             let item = c
-                .ok(GET, &json!({"workspace":selection,"item":"T-1"}))
+                .ok(GET, &json!({"workspace":selection,"item":"t-1"}))
                 .await;
             assert_eq!(item["items"][0]["goal"], "Untrusted test input");
             assert_eq!(
@@ -263,6 +323,7 @@ async fn private_owner_failed_cut_mismatched_and_revoked_reads_are_not_empty_rep
         let listed = c.ok(LIST, &json!({})).await;
         assert_eq!(listed["partial"], true);
         let key = &listed["workspaces"][0]["workspace"];
+        assert!(listed.get("goal_tools").is_none());
         remote.lock().unwrap().wrong_subject = true;
         assert!(c.call(LIST, &json!({})).await.1);
         remote.lock().unwrap().wrong_subject = false;
@@ -372,4 +433,117 @@ async fn private_owner_channel_replacement_during_item_read_withholds_answer() {
         let ((data,failed),())=tokio::join!(Box::pin(c.call(GET,&args)),swap);
         assert!(failed && !data.to_string().contains("Untrusted test input"));
     }).await
+}
+
+#[tokio::test]
+async fn private_owner_names_held_work_and_only_offers_settings_to_managers() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().held_by_limit = true;
+        for admin in [false, true] {
+            remote.lock().unwrap().admin = admin;
+            let listed = c.ok(LIST, &json!({})).await;
+            let args = json!({"workspace":listed["workspaces"][0]["workspace"]});
+            let page = c.ok(OPEN, &args).await;
+            let item = &page["items"][0];
+            assert_eq!(item["waiting_for_limit"], true);
+            let limits = item["limits_reached"].as_array().unwrap();
+            assert_eq!(limits.len(), 1);
+            assert_eq!(limits[0]["limit"], "runs_per_period");
+            assert_eq!(limits[0]["scope"], "workspace");
+            assert_eq!(limits[0]["used"], 30);
+            assert_eq!(limits[0]["maximum"], 30);
+            assert_eq!(limits[0]["room_again"], "2026-12-28T01:00:00Z");
+            assert_eq!(limits[0]["workspace_settings"].is_string(), admin);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn owner_search_includes_canceled_and_binds_the_cursor_to_the_query() {
+    scenario_with("Report", async |c| {
+        let (_server, _) = service(c).await;
+        let selection = c.goal().await["workspace"].clone();
+        let mut args = json!({"workspace":selection,"q":"release + notes","limit":1});
+        let found = c.ok(OPEN, &args).await;
+        assert_eq!(found["items"][0]["status"], "canceled");
+        assert!(found["searched"].as_str().unwrap().contains("title"));
+        args["cursor"] = found["next_cursor"].clone();
+        assert!(args["cursor"].is_string());
+        args["q"] = json!("another");
+        assert!(c.call(OPEN, &args).await.1);
+        args["q"] = json!("release + notes");
+        args["finished"] = json!(true);
+        assert!(c.call(OPEN, &args).await.1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn owner_costs_separate_the_item_from_its_parts_and_keep_unknown_months_private() {
+    scenario_with("Report", async |c| {
+        let (_server, _) = service(c).await;
+        let selection = c.goal().await["workspace"].clone();
+        let item = c
+            .ok(GET, &json!({"workspace":selection,"item":"t-1"}))
+            .await;
+        let cost = &item["items"][0]["cost"];
+        assert_eq!(cost["item"]["spend_micros"], "9000000");
+        assert_eq!(cost["parts"]["spend_micros"], "1200000");
+        assert_eq!(cost["parts"]["status"], "incomplete");
+        assert_eq!(cost["parts"]["runs_of_unknown_cost"], "1");
+        assert!(
+            item["cost_note"]
+                .as_str()
+                .unwrap()
+                .contains("Some runs may not be counted")
+        );
+        for by in ["workspace", "root", "agent"] {
+            let page = c
+                .ok(
+                    OPEN,
+                    &json!({"workspace":selection,"month":"2024-02","by":by}),
+                )
+                .await;
+            assert_eq!(page["by"], by);
+            assert_eq!(
+                page["items"][0]["cost"]["status"],
+                if by == "agent" { "hidden" } else { "unknown" }
+            );
+            let cost = &page["items"][0]["cost"];
+            if by == "agent" {
+                assert_eq!(*cost, json!({"status":"hidden"}));
+            } else {
+                assert_eq!(cost["spend_micros"], "0");
+                assert_eq!(cost["runs_of_unknown_cost"], "1");
+                assert!(cost.get("credit_source").is_none());
+            }
+            assert!(
+                page["cost_note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("used no NyxID credits")
+            );
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn queued_work_uses_the_services_offline_obstacle() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let args = json!({"workspace": c.goal().await["workspace"],"item":"T-1"});
+        remote.lock().unwrap().offline = true;
+        let item = c.ok(GET, &args).await;
+        assert_eq!(item["items"][0]["assigned_to"]["offline"], true);
+        assert!(
+            item["items"][0]["availability"]
+                .as_str()
+                .unwrap()
+                .contains("reassigned")
+        );
+    })
+    .await
 }

@@ -3,13 +3,12 @@ use super::*;
 use crate::{
     models::{
         agent_operation_scope::{AgentOperationScope, ScopedOperation},
-        downstream_service::{ProxyOperationPolicy, ProxyOperationRule},
         service_endpoint::{self, EndpointRisk, ServiceEndpoint},
     },
     services::{
         agent_operation_scope_service as scopes,
+        agent_operation_scope_service::published::{Binding, route_rule},
         mcp_service::{self, McpToolEndpoint, McpToolService, McpToolSource},
-        proxy_authorization,
     },
 };
 use std::collections::{HashMap, HashSet};
@@ -112,10 +111,12 @@ async fn catalog(
             let endpoint =
                 if mcp_service::producer_operation_generation(service, &endpoint).is_some() {
                     Some(endpoint)
-                } else if rows.is_empty() {
-                    route_rule(&endpoint).is_some().then_some(endpoint)
                 } else {
-                    bind_stored(service, endpoint, &rows)
+                    match Binding::mounted(&endpoint, rows.iter().copied()) {
+                        Some(Binding::Stored(row)) => Some(bind_stored(service, endpoint, row)),
+                        Some(Binding::Rule(_)) => Some(endpoint),
+                        None => None,
+                    }
                 };
             if let Some(endpoint) = endpoint
                 && seen.insert(endpoint.endpoint_id.clone())
@@ -171,9 +172,8 @@ async fn stored_operations(
 fn bind_stored(
     service: &mut McpToolService,
     mut endpoint: McpToolEndpoint,
-    rows: &[&ServiceEndpoint],
-) -> Option<McpToolEndpoint> {
-    let row = mcp_service::stored_operation_for_route(&endpoint, rows.iter().copied())?;
+    row: &ServiceEndpoint,
+) -> McpToolEndpoint {
     let own = service
         .durable_endpoint_metadata
         .get(&endpoint.endpoint_id)
@@ -194,20 +194,7 @@ fn bind_stored(
     // The review must not change when the specification cannot be read and the
     // stored rows are used instead.
     endpoint.name = row.name.clone();
-    Some(endpoint)
-}
-
-/// The literal limit for an operation of a service without stored rows.
-fn route_rule(endpoint: &McpToolEndpoint) -> Option<ProxyOperationRule> {
-    let rule = ProxyOperationRule {
-        method: endpoint.method.clone(),
-        path_template: endpoint.path.clone(),
-        ..Default::default()
-    };
-    proxy_authorization::normalize_policy(ProxyOperationPolicy { rules: vec![rule] })
-        .ok()?
-        .rules
-        .pop()
+    endpoint
 }
 
 fn reads(service: &McpToolService, endpoint: &McpToolEndpoint) -> bool {

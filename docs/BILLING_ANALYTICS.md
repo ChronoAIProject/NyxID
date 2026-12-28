@@ -717,6 +717,12 @@ explicit organization `owner_id` uses the existing billing administrator check.
 The billing route family excludes delegated credentials, including delegates
 with `account:read`.
 
+The page and NyxBot's `account_spending` use the same owner reader. For
+high-volume windows the reader combines summaries with retained detail
+[under the exact accounting rules](BILLING_EXACT_ACCOUNTING.md#owner-usage-windows-and-exact-group-totals).
+`bucket=day` preserves UTC day totals in this mode. `group_by`, `machine_id`
+and `job_id` never opt into volume summaries.
+
 For a schedule's daily cost, request `group_by=day,trigger` and select its
 `trigger_id` in `groups`. The CLI accepts the same dimensions and RFC3339 dates.
 
@@ -738,10 +744,13 @@ their existing dimensions. No admin key, agent or route dimension is added.
 
 Raw rows carry `conversation_id` and `model_label`. A NyxBot label comes from
 the thread selection at admission, including **Default model**, **research**
-and **channel**. Direct inference can show a caller-selected model. Legacy
-pricing keys and provider-reported identifiers are private inputs to this
-owner view. Legacy meters and permanent summaries without selection evidence
-show a null label. Old writers can produce unattributed rows during rollout.
+and **channel**. Direct inference can show a caller-selected model. Raw rows
+use this selection for `model` and never infer it from a pricing key or provider
+response. Rows marked `summarized_for_volume` group by the stored rollup
+`model` for cost reporting. This is the pricing model when present, otherwise
+the reported model for exact or metering-only usage. It does not establish a
+selection. Summaries and legacy meters without selection evidence have a null
+`model_label`. Old writers can produce unattributed rows during rollout.
 The request-time snapshot requires no transcript search or historical backfill.
 
 ## Weekly NyxBot real work

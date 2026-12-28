@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::async_service_operation::AsyncServiceOperation;
 
 /// A digest only: no key material, downstream arguments or internal authority
 /// metadata is exposed to the model or forwarded to a provider.
@@ -6,6 +7,7 @@ fn connection_projection<'a>(
     db: &'a Database,
     id: &'a str,
     api_key_id: &'a str,
+    job: Option<&'a AsyncServiceOperation>,
 ) -> futures::future::BoxFuture<'a, AppResult<Value>> {
     Box::pin(async move {
         let service =
@@ -13,7 +15,7 @@ fn connection_projection<'a>(
                 .find_one(doc! {"_id": id, "is_active": true})
                 .await?
                 .ok_or_else(|| AppError::NotFound("Service connection unavailable".into()))?;
-        projection_for_service(db, service, api_key_id).await
+        projection_for_service(db, service, api_key_id, job).await
     })
 }
 
@@ -21,6 +23,7 @@ fn projection_for_service<'a>(
     db: &'a Database,
     service: UserService,
     api_key_id: &'a str,
+    job: Option<&'a AsyncServiceOperation>,
 ) -> futures::future::BoxFuture<'a, AppResult<Value>> {
     Box::pin(async move {
         let id = service.id.as_str();
@@ -114,8 +117,25 @@ fn projection_for_service<'a>(
         if key.expires_at.is_some_and(|at| at <= Utc::now()) {
             return Err(AppError::Forbidden("Assistant credential expired".into()));
         }
-        let access =
-            crate::services::org_agent_service::resolve_credential_access(db, &key).await?;
+        let (access, mode) = if let Some(watch) = job {
+            let (_, agent) =
+                crate::services::guild::worker::service_jobs::polling_thread(db, watch, &key)
+                    .await?;
+            let mode = match agent.access_mode_override {
+                Some(mode) => mode,
+                None => {
+                    crate::services::assistant_settings_service::get(db, &key.user_id)
+                        .await?
+                        .access_mode
+                }
+            };
+            (None, mode)
+        } else {
+            (
+                crate::services::org_agent_service::resolve_credential_access(db, &key).await?,
+                acks::binding_access_mode(db, &key).await?,
+            )
+        };
         let allowed = crate::services::key_service::effective_allowed_service_ids_with_access(
             db,
             &key,
@@ -124,7 +144,6 @@ fn projection_for_service<'a>(
         .await?;
         let nodes =
             crate::services::org_agent_service::key_nodes(db, &key, access.as_deref()).await?;
-        let mode = acks::binding_access_mode(db, &key).await?;
         let shared_policy = if access.as_ref().is_some_and(|a| a.shared().is_some()) {
             let approval: Vec<Document> = db.collection("service_approval_configs")
                 .find(doc! {"user_id": {"$in": [&service.user_id, &key.user_id]}, "service_id": {"$in": [Some(service.id.as_str()), service.catalog_service_id.as_deref()]}})
@@ -179,13 +198,25 @@ fn projection_for_service<'a>(
     })
 }
 
+// Rebuild the same digest without borrowing a later model turn's authority.
+pub(crate) async fn watch_binding(db: &Database, w: &AsyncServiceOperation) -> AppResult<String> {
+    let job = w.workspace_run_id.as_ref().map(|_| w);
+    Ok(digest(
+        connection_projection(db, &w.service_id, &w.api_key_id, job).await?,
+    ))
+}
+
 /// Preserve the persisted action/consent digest for rolling compatibility.
 pub fn connection_binding<'a>(
     db: &'a Database,
     id: &'a str,
     api_key_id: &'a str,
 ) -> futures::future::BoxFuture<'a, AppResult<String>> {
-    Box::pin(async move { Ok(digest(connection_projection(db, id, api_key_id).await?)) })
+    Box::pin(async move {
+        Ok(digest(
+            connection_projection(db, id, api_key_id, None).await?,
+        ))
+    })
 }
 
 /// Identity of an organization-instruction card. It omits only the access-mode
@@ -198,7 +229,7 @@ pub fn org_card_binding<'a>(
     api_key_id: &'a str,
 ) -> futures::future::BoxFuture<'a, AppResult<String>> {
     Box::pin(async move {
-        let mut projection = connection_projection(db, id, api_key_id).await?;
+        let mut projection = connection_projection(db, id, api_key_id, None).await?;
         if let Some(authority) = projection["authority"].as_object_mut() {
             authority.remove("mode");
             authority.insert("binding_version".into(), json!(2));
@@ -216,7 +247,7 @@ pub(super) async fn model_bindings_match(
     key: &str,
     bindings: &[&str],
 ) -> AppResult<bool> {
-    let projection = connection_projection(db, id, key).await?;
+    let projection = connection_projection(db, id, key, None).await?;
     Ok(model_projection_matches(projection, bindings))
 }
 
@@ -226,7 +257,7 @@ pub(super) async fn personal_model_binding_matches(
     key: &str,
     binding: &str,
 ) -> AppResult<bool> {
-    let projection = projection_for_service(db, service, key).await?;
+    let projection = projection_for_service(db, service, key, None).await?;
     Ok(model_projection_matches(projection, &[binding]))
 }
 

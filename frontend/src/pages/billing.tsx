@@ -359,7 +359,14 @@ function BillingContent({
       return <GroupedDisclosure key={child} leading={root === "billing" || root === "usage" ? <Icon aria-hidden /> : undefined} accessory={child === "billing/benefits" ? <AvailableBenefitsCount /> : undefined} data-drawer-page-trigger={child} onClick={() => go(child)}>{translateUi(BILLING_SECTION_TITLES[child])}</GroupedDisclosure>;
     })}</GroupedList>;
   }
-  const filters = <UsageFilters services={services} values={selected} disabled={usageQuery.isLoading || usageQuery.isError} onServicesChange={values => updateSearch({ services: values })} period={period} onPeriodChange={value => updateSearch({ period: value })} />;
+  const filters = <>
+    <UsageFilters services={services} values={selected} disabled={usageQuery.isLoading || usageQuery.isError} onServicesChange={values => updateSearch({ services: values })} period={period} onPeriodChange={value => updateSearch({ period: value })} />
+    {rows.some(row => row.summarized_for_volume) && (
+      <p className="type-secondary text-muted-foreground">
+        {translateUi("This period has too many records to show all agent, API key and operation details. Choose a shorter period to see more detail.")}
+      </p>
+    )}
+  </>;
   function detailPage(value: BillingSection) {
     if (value === "billing/topup") return <><GroupedList><GroupedRow><Button disabled={!topUpReady} onClick={(event) => { topUpInvokerRef.current = event.currentTarget; setTopUpOpen(true); }}>{translateUi(BILLING_FIELD_LABELS.addCredits)}</Button></GroupedRow>{wallet?.stripe_purchase_offer && <GroupedRow><Button variant="outline" disabled={!walletReady} isLoading={portalPending} onClick={() => void handleStripePortal()}>{translateUi("Manage payment methods")}</Button></GroupedRow>}</GroupedList>{wallet?.stripe_purchase_offer && <p className="type-secondary text-muted-foreground">{translateUi("For company, address and tax details, use Billing & invoice details below. Changes in the payment portal do not update your invoice details here.")}</p>}{billingReady && <BillingProfileCard ownerId={ownerId} />}{fundingEnabled && <><FundingLinkPanel orgId={ownerId} orgNames={orgNames} /><TransferHistory orgId={ownerId} /></>}<BillingTopUpHistory ownerId={ownerId} presentation={presentation} /></>;
     if (value === "billing/benefits") return <AvailableBenefits catalog={catalog} view="details" />;

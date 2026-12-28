@@ -18,6 +18,8 @@ use tokio::sync::OnceCell;
 
 #[derive(Deserialize, Serialize)]
 struct Listing {
+    #[serde(default, skip_serializing)]
+    supports: Vec<String>,
     #[serde(skip_serializing)]
     external_id: Option<String>,
     #[serde(flatten)]
@@ -144,6 +146,15 @@ pub(super) async fn agents(
 ) -> Result<Value> {
     let page = checked_page::<Listing>(bytes)?;
     let mut output = value(&page)?;
+    for (i, row) in page.items.iter().enumerate() {
+        if row
+            .supports
+            .iter()
+            .any(|feature| feature == "expected_values")
+        {
+            output["items"][i]["supports_expected_values"] = json!(true);
+        }
+    }
     let Some(cfg) = &state.guild else {
         return Ok(output);
     };

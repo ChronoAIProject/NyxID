@@ -292,6 +292,7 @@ class GateReuseTests(unittest.TestCase):
         self.assertFalse(_has_event_sensitive_steps(workflow["jobs"]["machine-container"]))
         observed = [job(name) for spec in analysis.reusable.values() for name in spec.exact_names]
         observed.append(job("Coverage (Backend) / Billing route coverage smoke", "skipped"))
+        observed.append(job("Coverage (Backend) / Rust management API", "skipped"))
         for prefix in ("", CI_GATE_PREFIX):
             with self.subTest(prefix=prefix):
                 prefixed = [{**item, "name": prefix + item["name"]} for item in observed]
@@ -385,6 +386,31 @@ class GateReuseTests(unittest.TestCase):
                 self.assertEqual(names.count(f"{label} / Test shard {shard}"), 1)
         self.assertIn("Backend Test / Billing route coverage smoke",
                       analysis.reusable["backend-test"].exact_names)
+
+    def test_management_api_paths_and_reuse_require_the_ordinary_check(self):
+        workflows, _ = _load_workflow_bundle(Path("."), ".github/workflows/ci.yml")
+        workflow = workflows[".github/workflows/ci.yml"]
+        step = next(s for s in workflow["jobs"]["changes"]["steps"] if s.get("id") == "filter")
+        filters = strict_load_workflow(step["with"]["filters"])
+        for path in ("crates/nyxid-api/src/wire.rs", "crates/nyxid-api/generate.py"):
+            for lane in ("backend", "rust_client"):
+                self.assertTrue(any(fnmatch.fnmatchcase(path, p) for p in filters[lane]))
+        analysis = analyze_workflow(workflow, workflows)
+        names = analysis.reusable["backend-test"].exact_names
+        api = "Backend Test / Rust management API"
+        self.assertIn(api, names)
+        self.assertNotIn("Coverage (Backend) / Rust management API",
+                         analysis.reusable["coverage-backend"].exact_names)
+        for outcome in ("success", "failure", "skipped", "missing"):
+            observed = [job(name) for name in names if name != api]
+            if outcome != "missing":
+                observed.append(job(api, outcome))
+            decision = assess_tree_and_jobs(
+                workflow=workflow, reusable_workflows=workflows,
+                current_tree="tree", tested_tree="tree", jobs=observed,
+                source="pull_request", run={"id": 7},
+            )
+            self.assertEqual("backend-test" in decision.jobs, outcome == "success")
 
     def test_nested_input_condition_excludes_ordinary_only_coverage_leaf(self):
         analysis = analyze_workflow(WORKFLOW, WORKFLOWS)

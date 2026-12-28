@@ -21,6 +21,28 @@ interface TestValues {
 const defaultValues: TestValues = { enabled: false, name: "" };
 
 describe("useAppForm", () => {
+  it("validates setValue with Zod and retains touch state after correction", async () => {
+    const schema = z.object({ email: z.email() });
+    const { result } = renderHook(() => {
+      const form = useAppForm({
+        resolver: zodResolver(schema),
+        defaultValues: { email: "first@example.org" },
+      });
+      return { form, error: form.formState.errors.email };
+    });
+
+    await act(async () => { result.current.form.setValue("email", "invalid"); });
+    expect(result.current.error?.message).toBeTruthy();
+    expect(result.current.form.getFieldState("email")).toMatchObject({
+      isDirty: true, isTouched: true, invalid: true,
+    });
+    await act(async () => { result.current.form.setValue("email", "first@example.org"); });
+    expect(result.current.error).toBeUndefined();
+    expect(result.current.form.getFieldState("email")).toMatchObject({
+      isDirty: false, isTouched: true, invalid: false,
+    });
+  });
+
   it("updates existing validation in the selected language without changing the draft", async () => {
     const schema = z.object({ email: z.email(), note: z.string() });
     const { result } = renderHook(() => {

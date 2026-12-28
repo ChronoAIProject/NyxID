@@ -551,8 +551,20 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
             Sensitive
         });
     }
-    if tool == super::assistant_workspaces::setup::ADD_COMPUTER {
+    if matches!(
+        tool,
+        super::assistant_workspaces::setup::ADD_COMPUTER
+            | super::assistant_workspaces::setup::ROLE
+            | super::assistant_workspaces::setup::SETTINGS
+    ) {
         return Some(Change);
+    }
+    if tool == super::assistant_workspaces::setup::ACTION {
+        return Some(if args["operation"] == "archive" {
+            Destructive
+        } else {
+            Change
+        });
     }
     if tool == super::assistant_workspaces::setup::LEAVE {
         return Some(Destructive);
@@ -1032,6 +1044,7 @@ async fn record_auto_allowed_from_origin(
                 key_request: super::assistant_key_request::card(tool, args),
                 workspace_label,
                 workspace_message: None,
+                workspace_request: None,
                 image_publication: None,
                 risk: auto.class.as_str().into(),
                 access_mode: Some(auto.mode),
@@ -1353,6 +1366,7 @@ async fn confirm_action_inner(
                     .then_some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
                 key_request: super::assistant_key_request::card(tool, args),
                 workspace_label,
+                workspace_request: super::guild::requester::goals::request_review(tool, args)?,
                 workspace_message: if message {
                     Some(crate::models::assistant_acknowledgement::WorkspaceMessageReview {
                         text: args["text"].as_str().ok_or(AppError::AssistantTurnRequired)?.to_owned(),
@@ -2349,9 +2363,11 @@ pub(crate) async fn chat_for_key_version(
     version: i64,
     access: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
 ) -> AppResult<Option<ChatAuthority>> {
-    Ok(Box::pin(chat_with_override(db, user, key, version, access))
-        .await?
-        .map(|(chat, _)| chat))
+    Ok(
+        Box::pin(chat_with_override(db, user, key, version, access, None))
+            .await?
+            .map(|(chat, _)| chat),
+    )
 }
 
 /// Resolve the mode with the agent read for this binding. Shared agents
@@ -2365,6 +2381,7 @@ pub(super) async fn binding_access_mode(
         &key.user_id,
         Some(&key.id),
         key.state_version,
+        None,
         None,
     ))
     .await?
@@ -2381,12 +2398,47 @@ pub(super) async fn binding_access_mode(
         .access_mode)
 }
 
+pub(crate) async fn workspace_watch_chat(
+    db: &Database,
+    key: &crate::models::api_key::ApiKey,
+    watch: &crate::models::async_service_operation::AsyncServiceOperation,
+) -> AppResult<ChatAuthority> {
+    let binding = Box::pin(super::guild::worker::service_jobs::polling_thread(
+        db, watch, key,
+    ))
+    .await?;
+    let (mut chat, _) = Box::pin(chat_with_override(
+        db,
+        &key.user_id,
+        Some(&key.id),
+        key.state_version,
+        None,
+        Some(Box::new(binding)),
+    ))
+    .await?
+    .ok_or(AppError::AssistantTurnRequired)?;
+    chat.turn_usage = Some(Box::new(crate::models::usage_meter::TurnUsageIdentity {
+        conversation_id: watch.conversation_id.clone(),
+        turn_id: watch.turn_id.clone(),
+        agent_id: Some(watch.agent_id.clone()),
+        run_id: None,
+        model_label: None,
+    }));
+    Ok(chat)
+}
+
 async fn chat_with_override(
     db: &Database,
     user: &str,
     key: Option<&str>,
     version: i64,
     access: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
+    polling: Option<
+        Box<(
+            AssistantConversation,
+            crate::models::assistant_agent::AssistantAgent,
+        )>,
+    >,
 ) -> AppResult<
     Option<(
         ChatAuthority,
@@ -2394,9 +2446,11 @@ async fn chat_with_override(
     )>,
 > {
     let Some(key) = key else { return Ok(None) };
-    let Some((conversation, agent)) =
-        Box::pin(bound_thread_for_key(db, user, key, version, access)).await?
-    else {
+    let watch = polling.is_some();
+    let Some((conversation, agent)) = (match polling {
+        Some(binding) => Some(*binding),
+        None => Box::pin(bound_thread_for_key(db, user, key, version, access)).await?,
+    }) else {
         return Ok(None);
     };
     if conversation.stopped_window.is_some()
@@ -2408,7 +2462,9 @@ async fn chat_with_override(
     {
         return Err(AppError::AssistantTurnRequired);
     }
-    let resolved = if access.is_none() && super::guild::execution_thread(&conversation) {
+    let resolved = if watch {
+        None
+    } else if access.is_none() && super::guild::execution_thread(&conversation) {
         Box::pin(super::guild::organization::conversation(db, &conversation)).await?
     } else if access.is_none() {
         match super::org_channel_service::conversation_access(db, &conversation).await? {
@@ -3315,6 +3371,30 @@ pub struct RequestOrigin {
     pub routing: Option<crate::models::assistant_acknowledgement::CardRouting>,
 }
 
+/// Returned only to the transaction owner. Aborted attempts must never
+/// publish either the activity binding or a creation milestone.
+pub(crate) struct CardCommit {
+    binding: Option<super::assistant_activity_decision::ActivityBinding>,
+    pending: bool,
+    created: bool,
+}
+
+impl CardCommit {
+    pub(crate) fn publish_after_commit(self) {
+        use crate::turn_trace::{Stage, current_milestone};
+        if self.pending {
+            current_milestone(if self.created {
+                Stage::AcknowledgementCreated
+            } else {
+                Stage::AcknowledgementReused
+            });
+        }
+        if let Some(binding) = self.binding {
+            binding.publish_after_commit();
+        }
+    }
+}
+
 /// Insert or reuse a card in a caller-owned transaction. The caller must
 /// commit its claim in this same transaction; this helper performs the usual
 /// authority fence, deduplication and voice-confirmation bookkeeping.
@@ -3327,10 +3407,7 @@ pub(crate) async fn request_in_session(
     origin: Option<&RequestOrigin>,
     approval: super::approval_service::ApprovalOptions,
     session: &mut ClientSession,
-) -> AppResult<(
-    AssistantAcknowledgement,
-    Option<super::assistant_activity_decision::ActivityBinding>,
-)> {
+) -> AppResult<(AssistantAcknowledgement, Option<CardCommit>)> {
     let confirmation = if super::assistant_workspaces::setup::signed_card_tool(request.tool) {
         let link = matches!(
             request.tool,
@@ -3339,15 +3416,20 @@ pub(crate) async fn request_in_session(
                     | super::assistant_workspaces::setup::ADD_COMPUTER
             )
         );
-        let leave = request.tool == Some(super::assistant_workspaces::setup::LEAVE);
+        let destructive = request.tool == Some(super::assistant_workspaces::setup::LEAVE)
+            || (request.tool == Some(super::assistant_workspaces::setup::ACTION)
+                && request
+                    .arguments
+                    .is_some_and(|args| args["operation"] == "archive"));
         Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
                 mandatory: None,
                 key_request: None,
                 workspace_label: None,
                 workspace_message: None,
+                workspace_request: None,
                 image_publication: None,
-                risk: if leave { "destructive" } else { "change" }.into(),
+                risk: if destructive { "destructive" } else { "change" }.into(),
                 reason: if link { "delegation" } else { "access_mode" }.into(),
                 access_mode: Some(effective_access_mode(db, chat).await?),
             },
@@ -3356,9 +3438,17 @@ pub(crate) async fn request_in_session(
         None
     };
     let candidate = prepare_request_candidate(db, chat, request, None, confirmation, None).await?;
-    let (row, _, binding) =
+    let (row, created, binding) =
         request_candidate_in_session(db, chat, &candidate, origin, approval, session).await?;
-    Ok((row, binding))
+    let pending = row.status == "pending";
+    Ok((
+        row,
+        Some(CardCommit {
+            binding,
+            pending,
+            created,
+        }),
+    ))
 }
 
 async fn request_tracked_with_machine_context(
@@ -3434,9 +3524,12 @@ async fn request_tracked_with_origin(
         })
         .await
         .map_err(mutations::map_transaction_error)?;
-    if let Some(binding) = binding {
-        binding.publish_after_commit();
+    CardCommit {
+        binding,
+        pending: row.status == "pending",
+        created,
     }
+    .publish_after_commit();
     if created && row.kind != "action" {
         audit_access_requested(&audit_db, &audit_chat, &row).await;
     }
@@ -5621,7 +5714,7 @@ mod reply_selection_tests {
             if typed {
                 archive.confirmation = Some(crate::models::assistant_acknowledgement::ActionConfirmation {
                     mandatory: Some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
-                    key_request: None, workspace_message: None, workspace_label: None, image_publication: None, risk: "sensitive".into(), access_mode: None,
+                    key_request: None, workspace_message: None, workspace_request: None, workspace_label: None, image_publication: None, risk: "sensitive".into(), access_mode: None,
                     reason: "policy".into(),
                 });
             }

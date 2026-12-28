@@ -54,6 +54,14 @@ it("is absent, and reads nothing, without the Notifications feature", async () =
   expect(summaryReads).toBe(0);
 });
 
+it.each([[12, "12+"], [100, "99+"]])("shows incomplete unread totals and exact decisions for %s", async (count, badge) => {
+  signIn([FEATURE_FLAG.NYXAGENT_ENGINE, FEATURE_FLAG.ASSISTANT_NOTIFICATIONS]);
+  summary = { unread_count: count, unread_count_truncated: true, needs_decision_count: 1, by_source: [] };
+  renderBell();
+  const bell = await screen.findByRole("button", { name: `Notifications, ${count}+ unread, 1 needs you` });
+  expect(bell.querySelector("[data-notification-count]")).toHaveTextContent(String(badge));
+});
+
 it.each([[9, "9"], [10, "10"], [24, "24"], [99, "99"], [100, "99+"]])("shows %s unread as %s and uses one amber count pill", async (count, badge) => {
   signIn([FEATURE_FLAG.NYXAGENT_ENGINE, FEATURE_FLAG.ASSISTANT_NOTIFICATIONS]);
   summary = { unread_count: count, needs_decision_count: 2, by_source: [] };

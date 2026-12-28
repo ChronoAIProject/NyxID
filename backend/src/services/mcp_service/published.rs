@@ -4,6 +4,8 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Prepared {
+    pub(super) review_environments: Option<Box<str>>,
+    pub(super) job_log: Option<Box<github::job_log::Options>>,
     pub(super) lark_message: Option<crate::services::lark_im_tool::MessageMode>,
     pub(super) managed_base: Option<crate::services::lark_base_writes::Prepared>,
     pub(super) base_attachment_read: Option<crate::services::lark_base_attachment_read::Arguments>,
@@ -19,6 +21,9 @@ pub(crate) fn available_without_chat(endpoint: &McpToolEndpoint) -> bool {
 }
 
 pub(super) fn require_ordinary(endpoint: &McpToolEndpoint) -> AppResult<()> {
+    if github::job_log::candidate(endpoint) && !github::job_log::enabled(endpoint) {
+        return Err(github::job_log::refused());
+    }
     if crate::services::lark_base_attachment_read::candidate(endpoint) {
         return Err(crate::services::lark_base_attachment_read::forbidden());
     }
@@ -53,6 +58,9 @@ pub(super) fn schema(
         return crate::services::lark_attachment_tool::input_schema(endpoint);
     }
     let mut schema = generic(endpoint);
+    if github::job_log::enabled(endpoint) {
+        github::job_log::schema(&mut schema);
+    }
     if crate::services::image_publication::candidate(endpoint) {
         schema["properties"]["author"] = serde_json::json!({"type": "string", "description": "Personal profile or organization author identifier for this connection."});
         schema["properties"]["company"]["description"] =

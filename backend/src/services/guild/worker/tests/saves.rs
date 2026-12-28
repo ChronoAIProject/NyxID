@@ -228,6 +228,8 @@ async fn workspace_child_reads_ancestors_as_runtime_and_still_rejects_cycles() {
                             &state,
                             &thread,
                             requester::create::Request {
+                                department: None,
+                                predecessor: None,
                                 reviewer: None,
                                 max_revisions: None,
                                 expected_values: vec![],

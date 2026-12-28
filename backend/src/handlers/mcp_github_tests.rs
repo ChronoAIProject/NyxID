@@ -659,12 +659,19 @@ async fn github_sync_adds_searchable_operations_without_expanding_a_saved_key_sc
             ("commit file", COMMIT),
             ("get ref", GET),
             ("merge_pull_request", MERGE),
+            ("dispatch_workflow", DISPATCH),
+            ("review_pending_deployments", REVIEW),
+            ("get_workflow_job_log", LOG),
         ] {
-            let found = result(
-                direct_call(&f, &auth, "nyx__search_tools", json!({"query":query})).await,
-                false,
-            )
-            .await;
+            let found = crate::services::mcp_service::github::job_log::MOCK_ORIGINS
+                .scope((server.uri(), server.uri()), async {
+                    result(
+                        direct_call(&f, &auth, "nyx__search_tools", json!({"query":query})).await,
+                        false,
+                    )
+                    .await
+                })
+                .await;
             let entry = found["matches"]
                 .as_array()
                 .unwrap()
@@ -672,6 +679,11 @@ async fn github_sync_adds_searchable_operations_without_expanding_a_saved_key_sc
                 .find(|entry| entry["name"] == tool)
                 .expect(tool);
             assert_eq!(entry["service_id"], service);
+            if tool == LOG {
+                let properties = &entry["inputSchema"]["properties"];
+                assert_eq!(properties["tail_lines"]["type"], "integer");
+                assert_eq!(properties["contains"]["type"], "string");
+            }
             if tool == MERGE {
                 let required = entry["inputSchema"]["required"].as_array().unwrap();
                 for field in ["sha", "merge_method"] {
@@ -703,6 +715,8 @@ async fn github_sync_adds_searchable_operations_without_expanding_a_saved_key_sc
         assert_eq!(personal.endpoints[0].endpoint_id, existing.id);
         for (name, args) in [
             (GET, json!({"ref":"heads/main"})),
+            (REVIEW, deployment("rejected")),
+            (DISPATCH, json!({"workflow_id":"ci.yml","ref":"dev"})),
             (
                 MERGE,
                 json!({"pull_number":7,"sha":"checked","merge_method":"merge"}),
@@ -737,7 +751,7 @@ async fn github_startup_defers_only_the_file_write_until_old_readers_drain() {
         rows.count_documents(doc! {"service_id":&catalog,"is_active":true})
             .await
             .unwrap(),
-        51
+        74
     );
     assert_eq!(rows.count_documents(write.clone()).await.unwrap(), 0);
     db.collection::<security_replica::SecurityReplica>(security_replica::COLLECTION_NAME)
@@ -779,7 +793,7 @@ async fn github_startup_defers_merge_and_post_edits_until_old_readers_drain() {
         rows.count_documents(doc! {"service_id":&catalog,"is_active":true})
             .await
             .unwrap(),
-        46
+        69
     );
     db.collection::<security_replica::SecurityReplica>(security_replica::COLLECTION_NAME)
         .delete_one(doc! {"_id":old.id})
@@ -809,7 +823,7 @@ async fn github_startup_defers_merge_and_post_edits_until_old_readers_drain() {
         rows.count_documents(doc! {"service_id":&catalog})
             .await
             .unwrap(),
-        52
+        75
     );
     assert_eq!(
         rows.count_documents(doc! {"_id":id,"is_active":false})
@@ -883,4 +897,1062 @@ async fn github_synced_tools_gate_branch_and_file_writes_alongside_pull_requests
         .collect();
     assert_eq!(writes.len(), 1);
     assert!(writes[0].body_json::<Value>().unwrap().get("sha").is_none());
+}
+
+const DISPATCH: &str = "personal__dispatch_workflow";
+const REVIEW: &str = "personal__review_pending_deployments";
+const LOG: &str = "personal__get_workflow_job_log";
+
+fn deployment(state: &str) -> Value {
+    json!({"run_id":51,"environment_ids":[31,33],"state":state,"comment":"Review complete"})
+}
+
+#[tokio::test]
+async fn github_actions_writes_send_expected_requests() {
+    let (f, server, auth) = Box::pin(github("api-github")).await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"workflow_run_id":51})))
+        .mount(&server)
+        .await;
+    let workflow = json!({"workflow_id":"ci.yml"});
+    let run = json!({"run_id":51});
+    let variable = json!({"name":"MODE","value":"test"});
+    let debug = json!({"enable_debug_logging":true});
+    let inputs = json!({"clean":true,"count":2,"target":"linux"});
+    let cases = [
+        (
+            "dispatch_workflow",
+            "POST",
+            "workflows/ci.yml/dispatches",
+            json!({"workflow_id":"ci.yml","ref":"dev","inputs":inputs}),
+            json!({"ref":"dev","inputs":inputs,"return_run_details":true}),
+        ),
+        (
+            "dispatch_workflow",
+            "POST",
+            "workflows/7/dispatches",
+            json!({"workflow_id":7,"ref":"dev","return_run_details":false}),
+            json!({"ref":"dev","return_run_details":false}),
+        ),
+        (
+            "rerun_workflow",
+            "POST",
+            "runs/51/rerun",
+            json!({"run_id":51,"body":debug}),
+            debug,
+        ),
+        (
+            "rerun_workflow_job",
+            "POST",
+            "jobs/9/rerun",
+            json!({"job_id":9,"body":{"enable_debugger":true}}),
+            json!({"enable_debugger":true}),
+        ),
+        (
+            "cancel_workflow_run",
+            "POST",
+            "runs/51/cancel",
+            run.clone(),
+            Value::Null,
+        ),
+        (
+            "enable_workflow",
+            "PUT",
+            "workflows/ci.yml/enable",
+            workflow.clone(),
+            Value::Null,
+        ),
+        (
+            "create_repo_variable",
+            "POST",
+            "variables",
+            variable.clone(),
+            variable.clone(),
+        ),
+        (
+            "update_repo_variable",
+            "PATCH",
+            "variables/OLD",
+            json!({"name":"OLD","body":variable}),
+            variable,
+        ),
+        (
+            "review_pending_deployments",
+            "POST",
+            "runs/51/pending_deployments",
+            deployment("approved"),
+            json!({"environment_ids":[31,33],"state":"approved","comment":"Review complete"}),
+        ),
+        (
+            "review_pending_deployments",
+            "POST",
+            "runs/51/pending_deployments",
+            deployment("rejected"),
+            json!({"environment_ids":[31,33],"state":"rejected","comment":"Review complete"}),
+        ),
+        (
+            "approve_workflow_run",
+            "POST",
+            "runs/51/approve",
+            run.clone(),
+            Value::Null,
+        ),
+        (
+            "disable_workflow",
+            "PUT",
+            "workflows/ci.yml/disable",
+            workflow,
+            Value::Null,
+        ),
+        (
+            "force_cancel_workflow_run",
+            "POST",
+            "runs/51/force-cancel",
+            run.clone(),
+            Value::Null,
+        ),
+        ("delete_workflow_run", "DELETE", "runs/51", run, Value::Null),
+        (
+            "delete_repo_variable",
+            "DELETE",
+            "variables/MODE",
+            json!({"name":"MODE"}),
+            Value::Null,
+        ),
+    ];
+    for (name, method, path, args, body) in cases {
+        let value = result(
+            call(&f, &auth, &format!("personal__{name}"), repo(args)).await,
+            false,
+        )
+        .await;
+        assert_eq!(value["workflow_run_id"], 51);
+        let requests = server.received_requests().await.unwrap();
+        let req = requests.last().unwrap();
+        assert_eq!(req.method.as_str(), method, "{name}");
+        assert_eq!(
+            req.url.path(),
+            format!("/repos/octo/example/actions/{path}")
+        );
+        assert!(req.url.query().is_none());
+        if body.is_null() {
+            assert!(req.body.is_empty(), "{name}");
+        } else {
+            assert_eq!(req.body_json::<Value>().unwrap(), body, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn github_actions_validate_dispatch_and_review_before_dispatch() {
+    let (f, server, auth) = Box::pin(github("api-github-pat")).await;
+    let many: serde_json::Map<_, _> = (1..=26).map(|i| (format!("arg{i}"), json!(i))).collect();
+    for args in [
+        json!({}),
+        json!({"ref":" "}),
+        json!({"ref":42}),
+        json!({"ref":"dev","return_run_details":"false"}),
+        json!({"ref":"dev","inputs":many}),
+        json!({"ref":"dev","inputs":{"data":"x".repeat(65_536)}}),
+        json!({"ref":"dev","inputs":[]}),
+        json!({"ref":"dev","inputs":{"v":[]}}),
+        json!({"ref":"dev","inputs":{"v":null}}),
+    ] {
+        let mut args = repo(args);
+        args["workflow_id"] = json!("ci.yml");
+        let error = error_text(call(&f, &auth, DISPATCH, args).await).await;
+        assert!(
+            error.contains("ref")
+                || error.contains("inputs")
+                || error.contains("return_run_details")
+                || error.contains("body"),
+            "{error}"
+        );
+    }
+    for (field, value) in [
+        ("state", json!("approve")),
+        ("comment", Value::Null),
+        ("environment_ids", json!([])),
+        ("environment_ids", json!(["31"])),
+    ] {
+        let mut args = repo(deployment("approved"));
+        args[field] = value;
+        assert!(
+            error_text(call(&f, &auth, REVIEW, args).await)
+                .await
+                .contains(field)
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn github_actions_keys_enforce_workflow_branch_and_rejection_only_environment_ids() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let f = Box::pin(orchestrator_fixture("github_actions_key")).await;
+    let db = &f.state.db;
+    let server = MockServer::start().await;
+    let (_, service) = connection(&f, "api-github-pat", &server).await;
+    Box::pin(catalog_spec_sync::sync_seeded_service_endpoints(db))
+        .await
+        .unwrap();
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
+        .mount(&server)
+        .await;
+    let (_, router) = crate::routes::build_router_with_state(f.state.clone());
+    let router = router.with_state(f.state.clone());
+    for (tool, template, path, body, cases) in [
+        (
+            DISPATCH,
+            "workflows/{workflow_id}/dispatches",
+            json!({"workflow_id":{"type":"exact","value":"ci.yml"}}),
+            json!({"type":"object","required":["ref"],"properties":{"ref":{"type":"exact","value":"dev"},"return_run_details":{"type":"boolean"}}}),
+            vec![
+                ("example", "ci.yml", json!({"ref":"dev"}), true),
+                ("example", "other.yml", json!({"ref":"dev"}), false),
+                ("site", "ci.yml", json!({"ref":"dev"}), false),
+                ("example", "ci.yml", json!({"ref":"main"}), false),
+                (
+                    "example",
+                    "ci.yml",
+                    json!({"ref":"dev","inputs":{"extra":true}}),
+                    false,
+                ),
+            ],
+        ),
+        (
+            REVIEW,
+            "runs/{run_id}/pending_deployments",
+            json!({}),
+            json!({"type":"object","required":["state","environment_ids","comment"],"properties":{
+                "state":{"type":"exact","value":"rejected"},
+                "environment_ids":{"type":"array","max_items":2,"items":{"type":"one_of","values":[31,33]}},
+                "comment":{"type":"string","max_length":200}
+            }}),
+            vec![
+                (
+                    "example",
+                    "51",
+                    json!({"state":"rejected","environment_ids":[31,33],"comment":"Hold"}),
+                    true,
+                ),
+                (
+                    "example",
+                    "51",
+                    json!({"state":"approved","environment_ids":[31],"comment":"OK"}),
+                    false,
+                ),
+                (
+                    "site",
+                    "51",
+                    json!({"state":"rejected","environment_ids":[31],"comment":"Hold"}),
+                    false,
+                ),
+                (
+                    "example",
+                    "51",
+                    json!({"state":"rejected","environment_ids":[31,99],"comment":"Hold"}),
+                    false,
+                ),
+            ],
+        ),
+    ] {
+        let key = github_key(&f, &service).await;
+        let options = Box::pin(scopes::key_options(db, &f.owner, &key.id))
+            .await
+            .unwrap();
+        let options = options.iter().find(|s| s.service_id == service).unwrap();
+        let route = format!("/repos/{{owner}}/{{repo}}/actions/{template}");
+        let id = &options
+            .operations
+            .iter()
+            .find(|op| op.method == "POST" && op.path == route)
+            .unwrap()
+            .endpoint_id;
+        let mut limits = path;
+        limits["owner"] = json!({"type":"exact","value":"octo"});
+        limits["repo"] = json!({"type":"exact","value":"example"});
+        let selection = serde_json::from_value(
+            json!({"expected_revision":options.revision,"endpoint_ids":[id],
+            "inputs":{(id):{"path":limits,"query":{},"body":body}}}),
+        )
+        .unwrap();
+        Box::pin(scopes::set_key(db, &f.owner, &key.id, &service, &selection))
+            .await
+            .unwrap();
+        for (repository, resource, body, allowed) in cases {
+            let mut args = body.clone();
+            args["owner"] = json!("octo");
+            args["repo"] = json!(repository);
+            let path = if tool == DISPATCH {
+                args["workflow_id"] = json!(resource);
+                format!("workflows/{resource}/dispatches")
+            } else {
+                args["run_id"] = json!(51);
+                format!("runs/{resource}/pending_deployments")
+            };
+            for typed in [true, false] {
+                let before = server.received_requests().await.unwrap().len();
+                let (uri, payload) = if typed {
+                    (
+                        "/mcp".to_string(),
+                        json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":tool,"arguments":args}}),
+                    )
+                } else {
+                    (
+                        format!("/api/v1/proxy/s/personal/repos/octo/{repository}/actions/{path}"),
+                        body.clone(),
+                    )
+                };
+                let request = Request::post(uri)
+                    .header("x-api-key", &key.full_key)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                let response = Box::pin(router.clone().oneshot(request)).await.unwrap();
+                if !typed {
+                    assert_eq!(response.status(), if allowed { 200 } else { 403 });
+                } else if allowed {
+                    assert_eq!(result(response, false).await["ok"], true);
+                } else {
+                    assert!(error_text(response).await.contains("scope"));
+                }
+                assert_eq!(
+                    server.received_requests().await.unwrap().len(),
+                    before + usize::from(allowed)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn github_actions_deployment_read_card_and_provider_refusals() {
+    let (f, server, auth) = Box::pin(github("api-github")).await;
+    let waiting = json!([{"environment":{"id":31,"name":"production"},"wait_timer":10,"wait_timer_started_at":null,
+        "reviewers":[{"type":"User","reviewer":{"login":"release"}}],"current_user_can_approve":false},
+        {"environment":{"id":33,"name":"staging"}}, {"environment":{"id":44,"name":"unselected"}}]);
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(
+            "/repos/octo/example/actions/runs/51/pending_deployments",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&waiting))
+        .mount(&server)
+        .await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(|req: &wiremock::Request| {
+            let (status, message) = if req.body_json::<Value>().unwrap()["state"] == "approved" {
+                (422, "Self-reviews are not allowed")
+            } else {
+                (403, "You are not a required reviewer")
+            };
+            ResponseTemplate::new(status).set_body_json(json!({"message":message}))
+        })
+        .mount(&server)
+        .await;
+    assert_eq!(
+        result(
+            call(
+                &f,
+                &auth,
+                "personal__list_pending_deployments",
+                repo(json!({"run_id":51}))
+            )
+            .await,
+            false
+        )
+        .await,
+        waiting
+    );
+    let mut reads = 1;
+    for mode in [
+        AccessMode::Nyxmode,
+        AccessMode::AskEveryTime,
+        AccessMode::Autopilot,
+    ] {
+        set_access_mode(&f, mode).await;
+        for state in ["approved", "rejected"] {
+            let response = direct_call(&f, &auth, REVIEW, repo(deployment(state))).await;
+            reads += 1;
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|req| req.method.as_str() == "GET")
+                    .count(),
+                reads
+            );
+            if matches!(mode, AccessMode::Autopilot) {
+                let message = error_text(response).await;
+                assert!(
+                    message.contains("required reviewer")
+                        && message.contains("own run")
+                        && message.contains("current_user_can_approve"),
+                    "{message}"
+                );
+            } else {
+                let card = result(response, true).await;
+                assert_eq!(card["error"], "acknowledgement_required");
+                let summary = card["summary"].as_str().unwrap();
+                for detail in [
+                    "octo/example",
+                    "run 51",
+                    state,
+                    "production (id 31), staging (id 33)",
+                ] {
+                    assert!(summary.contains(detail), "{summary}");
+                }
+                assert!(!summary.contains("Review complete") && !summary.contains("unselected"));
+                assert_eq!(requests.len(), reads);
+            }
+        }
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), reads + 2);
+}
+
+#[tokio::test]
+async fn github_actions_startup_only_defers_underclassified_operations_and_log_reader() {
+    use crate::{models::security_replica, services::security_readiness_service as readiness};
+    let f = Box::pin(orchestrator_fixture("github_actions_mixed")).await;
+    let db = &f.state.db;
+    let server = MockServer::start().await;
+    let (catalog, _) = connection(&f, "api-github", &server).await;
+    let old = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &old, catalog_spec_sync::GITHUB_ACTIONS_WRITE)
+        .await;
+    Box::pin(catalog_spec_sync::sync_seeded_service_endpoints(db))
+        .await
+        .unwrap();
+    let rows = db.collection::<bson::Document>("service_endpoints");
+    let gated = [
+        "get_workflow_job_log",
+        "dispatch_workflow",
+        "rerun_workflow",
+        "rerun_workflow_job",
+        "cancel_workflow_run",
+        "approve_workflow_run",
+        "review_pending_deployments",
+        "force_cancel_workflow_run",
+        "disable_workflow",
+    ];
+    let filter = doc! {"service_id":&catalog,"name":{"$in":gated.to_vec()}};
+    assert_eq!(rows.count_documents(filter.clone()).await.unwrap(), 0);
+    assert_eq!(
+        rows.count_documents(doc! {"service_id":&catalog,"is_active":true})
+            .await
+            .unwrap(),
+        75 - gated.len() as u64
+    );
+    db.collection::<security_replica::SecurityReplica>(security_replica::COLLECTION_NAME)
+        .delete_one(doc! {"_id":old.id})
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        while rows.count_documents(filter.clone()).await.unwrap() != gated.len() as u64 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("deferred operations publish after drain");
+}
+
+#[tokio::test]
+async fn github_actions_workflow_scope_errors_cover_files_merges_and_branch_updates() {
+    for (slug, permission) in [
+        ("api-github", "workflow scope"),
+        ("api-github-pat", "Workflows write"),
+    ] {
+        let (f, server, auth) = Box::pin(github(slug)).await;
+        Mock::given(any()).respond_with(ResponseTemplate::new(403).set_body_json(json!({"message":"refusing to allow an OAuth App to create or update workflow without workflow scope"}))).mount(&server).await;
+        for (tool, args) in [
+            (
+                COMMIT,
+                json!({"path":".github/workflows/ci.yml","message":"Edit","content":"YQ==","branch":"dev"}),
+            ),
+            (
+                MERGE,
+                json!({"pull_number":7,"sha":"checked","merge_method":"merge"}),
+            ),
+            (
+                "personal__update_pull_request_branch",
+                json!({"pull_number":7,"expected_head_sha":"checked"}),
+            ),
+        ] {
+            let message = error_text(call(&f, &auth, tool, repo(args)).await).await;
+            assert!(
+                message.contains("403")
+                    && message.contains("reconnect")
+                    && message.contains(permission),
+                "{message}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn github_actions_log_reader_is_private_on_chat_scoped_mcp_and_unchanged_on_proxy() {
+    use crate::services::mcp_service::github::job_log::MOCK_ORIGINS;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let f = Box::pin(orchestrator_fixture("github_log")).await;
+    let db = &f.state.db;
+    let server = MockServer::start().await;
+    let storage = MockServer::start().await;
+    let (_, service) = connection(&f, "api-github-pat", &server).await;
+    Box::pin(catalog_spec_sync::sync_seeded_service_endpoints(db))
+        .await
+        .unwrap();
+    let auth = authenticate(&f).await;
+    let key = github_key(&f, &service).await;
+    let options = Box::pin(scopes::key_options(db, &f.owner, &key.id))
+        .await
+        .unwrap();
+    let options = options.iter().find(|s| s.service_id == service).unwrap();
+    let id = &options
+        .operations
+        .iter()
+        .find(|op| op.path.ends_with("/jobs/{job_id}/logs"))
+        .unwrap()
+        .endpoint_id;
+    let selection = serde_json::from_value(
+        json!({"expected_revision":options.revision,"endpoint_ids":[id],
+        "inputs":{(id):{"path":{"job_id":{"type":"exact","value":"9"}},"query":{}}}}),
+    )
+    .unwrap();
+    Box::pin(scopes::set_key(db, &f.owner, &key.id, &service, &selection))
+        .await
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-api-key", key.full_key.parse().unwrap());
+    let scoped = authenticate_mcp(&f.state, &headers, false).await.unwrap();
+    const LOCATION: &str =
+        "https://productionresultssa32.blob.core.windows.net/log?sig=private-marker";
+    const JOB: &str = "/repos/octo/example/actions/jobs/9";
+    let polls = AtomicUsize::new(0);
+    Mock::given(wiremock::matchers::path(JOB))
+        .respond_with(move |_: &wiremock::Request| {
+            let status = if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                "in_progress"
+            } else {
+                "completed"
+            };
+            ResponseTemplate::new(200).set_body_json(json!({"id":9,"status":status}))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(wiremock::matchers::path(format!("{JOB}/logs")))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("Location", LOCATION)
+                .set_body_string(LOCATION),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(
+                "initial\n2026-01-02T15:41:20.1234567Z \x1b[31merror\x1b[0m\nlast\n",
+            ),
+        )
+        .mount(&storage)
+        .await;
+    let captured = crate::slow_log::capture_warnings(MOCK_ORIGINS.scope(
+        (server.uri(), storage.uri()),
+        async {
+            for (who, via_meta, label) in [
+                (
+                    &auth,
+                    true,
+                    "This job is still running. Its log is incomplete.",
+                ),
+                (&auth, false, "Job log ("),
+                (&scoped, false, "Job log snapshot."),
+            ] {
+                let args = repo(json!({"job_id":9,"tail_lines":2}));
+                let response = if via_meta {
+                    call(&f, who, LOG, args).await
+                } else {
+                    direct_call(&f, who, LOG, args).await
+                };
+                let bytes = axum::body::to_bytes(response.into_body(), 100_000)
+                    .await
+                    .unwrap();
+                assert!(!String::from_utf8_lossy(&bytes).contains("private-marker"));
+                let reply: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(reply["result"]["isError"], false, "{reply}");
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    text.contains(label)
+                        && text.ends_with("error\nlast")
+                        && text.contains("omitted")
+                        && !text.contains("initial"),
+                    "{text}"
+                );
+            }
+            let denied =
+                error_text(direct_call(&f, &scoped, LOG, repo(json!({"job_id":10}))).await).await;
+            assert!(denied.contains("scope"));
+        },
+    ))
+    .await;
+    assert!(!captured.contains("private-marker"));
+    let calls = server.received_requests().await.unwrap();
+    assert_eq!(calls.len(), 5);
+    for (index, req) in calls.into_iter().enumerate() {
+        assert_eq!(
+            req.url.path(),
+            if index % 2 == 0 {
+                "/repos/octo/example/actions/jobs/9/logs"
+            } else {
+                JOB
+            }
+        );
+        assert!(req.url.query().is_none() && req.body.is_empty());
+    }
+    let requests = storage.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    for req in requests {
+        assert_eq!(req.method.as_str(), "GET");
+        assert!(req.url.query() == Some("sig=private-marker"));
+        for name in ["authorization", "cookie", "referer", "x-api-key"] {
+            assert!(req.headers.get(name).is_none());
+        }
+    }
+    let turn = crate::services::assistant_nyxagent::get(db, &f.owner, &f.row.id)
+        .await
+        .unwrap()
+        .active_turn
+        .unwrap();
+    assert!(!turn.activities.is_empty());
+    assert!(
+        !serde_json::to_string(&turn.activities)
+            .unwrap()
+            .contains("private-marker")
+    );
+    let audit: Vec<_> = db
+        .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
+        .find(doc! {})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|r| r.get_str("event_type").ok() == Some("assistant_mcp_tool_call"))
+    );
+    assert!(
+        audit
+            .iter()
+            .all(|r| !r.to_string().contains("private-marker"))
+    );
+    let (_, router) = crate::routes::build_router_with_state(f.state.clone());
+    let router = router.with_state(f.state.clone());
+    let config = Request::get("/api/v1/mcp/config")
+        .header("x-api-key", &key.full_key)
+        .body(Body::empty())
+        .unwrap();
+    let response = Box::pin(router.clone().oneshot(config)).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let bytes = axum::body::to_bytes(response.into_body(), 100_000)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("get_workflow_job_log"));
+    let req = Request::get("/api/v1/proxy/s/personal/repos/octo/example/actions/jobs/9/logs")
+        .header("x-api-key", key.full_key)
+        .body(Body::empty())
+        .unwrap();
+    let response = Box::pin(router.oneshot(req)).await.unwrap();
+    assert_eq!(response.status(), 302);
+    assert!(response.headers().get("location").is_some());
+    assert_eq!(storage.received_requests().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn github_sync_refreshes_stock_merge_guidance_and_preserves_admin_edits() {
+    use crate::models::service_endpoint::{COLLECTION_NAME, ServiceEndpoint};
+    const OLD_MERGE: &str = "Merge a pull request at the checked head SHA\n\nMerge only after verifying reviews and checks for head.sha. GitHub refuses a changed head. A draft must be marked ready on GitHub first.";
+    for slug in ["api-github", "api-github-pat"] {
+        let (f, server, auth) = Box::pin(github(slug)).await;
+        let db = &f.state.db;
+        let rows = db.collection::<ServiceEndpoint>(COLLECTION_NAME);
+        let filter = doc! {"name":"merge_pull_request"};
+        let original = rows.find_one(filter.clone()).await.unwrap().unwrap();
+        let expected = original.description.as_deref().unwrap();
+        assert!(expected.contains("or asks you to go ahead"));
+        rows.update_one(filter.clone(),doc! {"$set":{"description":OLD_MERGE,
+            "request_body_schema.properties.sha.description":"Exact head.sha whose reviews and checks were verified."}})
+            .await.unwrap();
+        rows.update_one(
+            doc! {"name":"rerun_failed_jobs"},
+            doc! {"$set":{"description":null,"is_active":false}},
+        )
+        .await
+        .unwrap();
+        Box::pin(catalog_spec_sync::sync_seeded_service_endpoints(db))
+            .await
+            .unwrap();
+        let updated = rows.find_one(filter.clone()).await.unwrap().unwrap();
+        assert_eq!(updated.id, original.id);
+        assert_eq!(updated.description, original.description);
+        assert_eq!(updated.request_body_schema, original.request_body_schema);
+        assert_eq!(
+            updated.operation_generation,
+            original.operation_generation + 1
+        );
+        let found = result(
+            direct_call(
+                &f,
+                &auth,
+                "nyx__search_tools",
+                json!({"query":"merge_pull_request"}),
+            )
+            .await,
+            false,
+        )
+        .await;
+        let entry = found["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == MERGE)
+            .unwrap();
+        assert!(
+            entry["description"]
+                .as_str()
+                .unwrap()
+                .contains("or asks you to go ahead"),
+            "{entry}"
+        );
+        assert!(
+            entry["inputSchema"]["properties"]["sha"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("person can supply")
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // A nearly identical human edit is not a stock description.
+        let custom = format!("{OLD_MERGE} Team guidance.");
+        rows.update_one(filter.clone(), doc! {"$set":{"description":&custom}})
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            Box::pin(catalog_spec_sync::sync_seeded_service_endpoints(db))
+                .await
+                .unwrap();
+            let edited = rows.find_one(filter.clone()).await.unwrap().unwrap();
+            assert_eq!(edited.description.as_deref(), Some(custom.as_str()));
+            assert_eq!(edited.operation_generation, updated.operation_generation);
+            let paused = rows
+                .find_one(doc! {"name":"rerun_failed_jobs"})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(paused.description.is_none() && !paused.is_active);
+        }
+    }
+}
+
+#[tokio::test]
+async fn github_actions_review_stale_ids_stop_before_card_or_write_and_names_are_escaped() {
+    let (f, server, auth) = Box::pin(github("api-github-pat")).await;
+    let hostile = format!("prod\n<@all>\u{202e}**(id 42){}", "x".repeat(500));
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(
+            "/repos/octo/example/actions/runs/51/pending_deployments",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"environment":{"id":33,"name":hostile}},
+            {"environment":{"id":31,"name":"production"}}
+        ])))
+        .mount(&server)
+        .await;
+    for mode in [AccessMode::Autopilot, AccessMode::Nyxmode] {
+        set_access_mode(&f, mode).await;
+        let mut args = repo(deployment("approved"));
+        args["environment_ids"] = json!([31, 32]);
+        let refusal = error_text(call(&f, &auth, REVIEW, args).await).await;
+        assert!(
+            refusal.contains("id 32 is not waiting on this run"),
+            "{refusal}"
+        );
+    }
+    assert!(
+        acks::history(&f.state.db, &f.owner, &f.row.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut args = repo(deployment("approved"));
+    let card = result(call(&f, &auth, REVIEW, args.clone()).await, true).await;
+    let summary = card["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("production (id 31), prod") && summary.contains("… (id 33)"),
+        "{summary}"
+    );
+    assert!(summary.len() < 300 && !summary.contains(['\n', '<', '@', '>', '\u{202e}', '*']));
+    assert!(!summary.contains("(id 42)"));
+    let id = card["acknowledgement_id"].as_str().unwrap();
+    acks::decide(&f.state.db, &f.owner, &f.row.id, id, true)
+        .await
+        .unwrap();
+    args["acknowledgement_id"] = json!(id);
+    args["environment_ids"] = json!([31]);
+    let refusal = error_text(direct_call(&f, &auth, REVIEW, args).await).await;
+    assert!(refusal.contains("acknowledgement"), "{refusal}");
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|req| req.method.as_str() == "GET"
+        && req.body.is_empty()
+        && req.url.query().is_none()));
+}
+
+fn review_policy(
+    f: &Fixture,
+    catalog: &str,
+) -> crate::models::service_approval_config::ServiceApprovalConfig {
+    use crate::models::service_approval_config::ServiceApprovalConfig;
+    let now = chrono::Utc::now();
+    ServiceApprovalConfig {
+        disabled: false,
+        grant_expiry_days: None,
+        approvers: Default::default(),
+        id: uuid::Uuid::new_v4().to_string(),
+        user_id: f.owner.clone(),
+        service_id: catalog.to_owned(),
+        service_name: "GitHub".into(),
+        approval_required: true,
+        approval_mode: Default::default(),
+        rules: vec![
+            serde_json::from_value(json!({"methods":["GET"],"effect":"auto_allow"})).unwrap(),
+        ],
+        default_effect: Some(
+            crate::models::service_approval_config::ApprovalEffect::RequireApproval,
+        ),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn github_actions_review_receipts_and_unavailable_names() {
+    use crate::models::service_approval_config::{COLLECTION_NAME, ServiceApprovalConfig};
+    let (f, server, auth) = Box::pin(github("api-github")).await;
+    let db = &f.state.db;
+    let gets = AtomicUsize::new(0);
+    Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            if gets.fetch_add(1, Ordering::SeqCst) == 0 {
+                return ResponseTemplate::new(403).set_body_json(json!({"message":"denied"}));
+            }
+            ResponseTemplate::new(200).set_body_json(json!([
+                {"environment":{"id":33,"name":"staging"}},
+                {"environment":{"id":31,"name":"production"}}
+            ]))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
+        .mount(&server)
+        .await;
+    set_access_mode(&f, AccessMode::AskEveryTime).await;
+    let card = result(
+        call(&f, &auth, REVIEW, repo(deployment("approved"))).await,
+        true,
+    )
+    .await;
+    let fallback = "IDs [31, 33]. Environment names could not be checked.";
+    assert!(
+        card["summary"].as_str().unwrap().contains(fallback),
+        "{card}"
+    );
+    set_access_mode(&f, AccessMode::Autopilot).await;
+    let named = "production (id 31), staging (id 33)";
+    let catalog = db
+        .collection::<bson::Document>("downstream_services")
+        .find_one(doc! {"slug":"api-github"})
+        .await
+        .unwrap()
+        .unwrap();
+    let config = review_policy(&f, catalog.get_str("_id").unwrap());
+    for (index, (state, reason, label)) in [
+        ("rejected", "access_mode", named),
+        ("approved", "approval", named),
+        ("rejected", "approval", fallback),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index == 1 {
+            db.collection::<ServiceApprovalConfig>(COLLECTION_NAME)
+                .insert_one(&config)
+                .await
+                .unwrap();
+        } else if index == 2 {
+            // GET would require separate service approval. It must be skipped.
+            db.collection::<bson::Document>(COLLECTION_NAME)
+                .update_one(doc! {"_id":&config.id}, doc! {"$set":{"rules":[]}})
+                .await
+                .unwrap();
+        }
+        let reply = result(
+            call(&f, &auth, REVIEW, repo(deployment(state))).await,
+            false,
+        )
+        .await;
+        assert_eq!(reply["ok"], true);
+        let rows = acks::history(db, &f.owner, &f.row.id).await.unwrap();
+        let receipts: Vec<_> = rows
+            .iter()
+            .filter(|row| row.decided_by.as_deref() == Some("access_mode"))
+            .collect();
+        assert_eq!(receipts.len(), index + 1);
+        assert!(
+            receipts.iter().any(|row| {
+                row.confirmation.as_ref().unwrap().reason == reason
+                    && row.summary.contains("octo/example, run 51")
+                    && row.summary.contains(state)
+                    && row.summary.contains(label)
+                    && !row.summary.contains("Review complete")
+            }),
+            "{:?}",
+            receipts
+                .iter()
+                .map(|row| (&row.summary, &row.confirmation.as_ref().unwrap().reason))
+                .collect::<Vec<_>>()
+        );
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        ["GET", "GET", "POST", "GET", "POST", "POST"]
+    );
+}
+
+#[tokio::test]
+async fn github_actions_platform_review_uses_ids_even_with_service_approval() {
+    let f = Box::pin(orchestrator_fixture("github_review_platform")).await;
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
+        .mount(&server)
+        .await;
+    let mut catalog = test_utils::test_auto_connected_catalog_service();
+    catalog.slug = "api-github".into();
+    catalog.base_url = server.uri();
+    catalog.service_category = "internal".into();
+    let db = &f.state.db;
+    db.collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    Box::pin(catalog_spec_sync::sync_seeded_service_endpoints(db))
+        .await
+        .unwrap();
+    let auth = authenticate(&f).await;
+    let tool = "api-github__review_pending_deployments";
+    set_access_mode(&f, AccessMode::Nyxmode).await;
+    let card = result(
+        direct_call(&f, &auth, tool, repo(deployment("approved"))).await,
+        true,
+    )
+    .await;
+    let fallback = "IDs [31, 33]. Environment names could not be checked.";
+    assert!(
+        card["summary"].as_str().unwrap().contains(fallback),
+        "{card}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    db.collection::<crate::models::service_approval_config::ServiceApprovalConfig>(
+        crate::models::service_approval_config::COLLECTION_NAME,
+    )
+    .insert_one(review_policy(&f, &catalog.id))
+    .await
+    .unwrap();
+    set_access_mode(&f, AccessMode::Autopilot).await;
+    let reply = result(
+        call(&f, &auth, tool, repo(deployment("rejected"))).await,
+        false,
+    )
+    .await;
+    assert_eq!(reply["ok"], true);
+    let rows = acks::history(db, &f.owner, &f.row.id).await.unwrap();
+    let receipt = rows.iter().find(|row| row.status == "allowed").unwrap();
+    assert_eq!(receipt.confirmation.as_ref().unwrap().reason, "approval");
+    assert!(
+        receipt.summary.contains("rejected") && receipt.summary.contains(fallback),
+        "{}",
+        receipt.summary
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method.as_str(), "POST");
+}
+
+#[tokio::test]
+async fn github_actions_http_approval_receipt_includes_ids_without_a_lookup() {
+    use crate::models::service_approval_config::{COLLECTION_NAME, ServiceApprovalConfig};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let (f, server, _) = Box::pin(github("api-github")).await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok":true})))
+        .mount(&server)
+        .await;
+    let db = &f.state.db;
+    let catalog = db
+        .collection::<bson::Document>("downstream_services")
+        .find_one(doc! {"slug":"api-github"})
+        .await
+        .unwrap()
+        .unwrap();
+    db.collection::<ServiceApprovalConfig>(COLLECTION_NAME)
+        .insert_one(review_policy(&f, catalog.get_str("_id").unwrap()))
+        .await
+        .unwrap();
+    let key = credentials::load_for_conversation(db, &f.state.encryption_keys, &f.owner, &f.row.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, router) = crate::routes::build_router_with_state(f.state.clone());
+    let router = router.with_state(f.state.clone());
+    let mut body = deployment("rejected");
+    body.as_object_mut().unwrap().remove("run_id");
+    let request = Request::post(
+        "/api/v1/proxy/s/personal/repos/octo/example/actions/runs/51/pending_deployments",
+    )
+    .header("x-api-key", key.raw_key.as_str())
+    .header("content-type", "application/json")
+    .body(Body::from(body.to_string()))
+    .unwrap();
+    let response = Box::pin(router.oneshot(request)).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let _ = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let rows = acks::history(db, &f.owner, &f.row.id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let receipt = &rows[0];
+    assert_eq!(receipt.confirmation.as_ref().unwrap().reason, "approval");
+    assert!(
+        receipt
+            .summary
+            .contains("octo/example, run 51, state rejected")
+            && receipt
+                .summary
+                .contains("IDs [31, 33]. Environment names could not be checked.")
+            && !receipt.summary.contains("Review complete"),
+        "{}",
+        receipt.summary
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body_json::<Value>().unwrap(), body);
 }

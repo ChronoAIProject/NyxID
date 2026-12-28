@@ -327,6 +327,11 @@ export const nyxAgentActionConfirmationSchema = z.object({
     services: z.array(keyServiceReviewSchema).max(8),
   }).nullish(),
   workspace_message: z.object({ text: z.string().min(1) }).nullish(),
+  workspace_request: z.object({
+    title: z.string().min(1).nullish(),
+    text: z.string().min(1),
+    criteria: z.array(z.string()).optional(),
+  }).nullish(),
   image_publication: z.object({
     draft_id: z.string().uuid(), company: z.string(), company_url: z.string().url().nullish(), caption: z.string(),
     attachment_id: z.string().uuid(), conversation_id: z.string(),
@@ -484,6 +489,7 @@ export const nyxAgentWaitingSchema = z.object({
 export type NyxAgentWaiting = z.infer<typeof nyxAgentWaitingSchema>;
 
 const historyBodySchema = z.object({
+  workspace_cards: z.boolean().optional(),
   unsupported_history_items: z.number().int().positive().optional(),
   cma_operations: z.array(cmaOperationSchema).default([]),
   conversation: nyxAgentConversationSchema,

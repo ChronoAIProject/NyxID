@@ -375,7 +375,7 @@ async fn run_pool(command: OraclePoolCommands) -> Result<()> {
                         return Ok(());
                     }
                     let mut table = Table::new();
-                    table.load_preset(UTF8_FULL_CONDENSED);
+                    table.load_style(UTF8_FULL_CONDENSED);
                     table.set_header([
                         "Slug",
                         "Name",
@@ -614,7 +614,7 @@ async fn run_login_profile(command: OracleLoginProfileCommands) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&response)?);
             } else {
                 let mut table = Table::new();
-                table.load_preset(UTF8_FULL_CONDENSED);
+                table.load_style(UTF8_FULL_CONDENSED);
                 table.set_header(["Name", "Status", "Retained Until", "Workers"]);
                 for row in response["profiles"].as_array().into_iter().flatten() {
                     let workers = row["workers"]
@@ -1008,7 +1008,7 @@ fn print_workers(output: OutputFormat, response: &Value, include_offline: bool) 
         return Ok(());
     }
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_header([
         "Label",
         "Version",
@@ -1091,7 +1091,7 @@ fn print_worker(output: OutputFormat, worker: &Value, commands: &Value) -> Resul
     let recent = commands["commands"].as_array().cloned().unwrap_or_default();
     if !recent.is_empty() {
         let mut table = Table::new();
-        table.load_preset(UTF8_FULL_CONDENSED);
+        table.load_style(UTF8_FULL_CONDENSED);
         table.set_header(["ID", "Command", "Status", "Result", "Deliveries", "Created"]);
         for command in recent.into_iter().take(10) {
             table.add_row([
@@ -1890,7 +1890,7 @@ async fn run_login(
                 );
             }
             let mut table = Table::new();
-            table.load_preset(UTF8_FULL_CONDENSED);
+            table.load_style(UTF8_FULL_CONDENSED);
             table.set_header(["Worker", "Status", "Result"]);
             for result in &outcomes {
                 table.add_row([
@@ -2130,7 +2130,7 @@ fn print_attach_submit(output: OutputFormat, submit: &Value) -> Result<()> {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(submit)?),
         OutputFormat::Table => {
             let mut table = Table::new();
-            table.load_preset(UTF8_FULL_CONDENSED);
+            table.load_style(UTF8_FULL_CONDENSED);
             table.set_header(["Conversation", "Task", "Status"]);
             table.add_row([
                 submit["conversation_id"]
@@ -2367,7 +2367,7 @@ fn print_artifact_inventory(task: &Value) {
         return;
     }
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_header(["Name", "MIME", "Bytes"]);
     for row in rows {
         table.add_row(row);
@@ -2460,7 +2460,7 @@ fn print_status(output: OutputFormat, pool: &str, status: &Value) -> Result<()> 
                 eprintln!("  Workers:    none active (open a ChatGPT tab with the userscript)");
             } else {
                 let mut table = Table::new();
-                table.load_preset(UTF8_FULL_CONDENSED);
+                table.load_style(UTF8_FULL_CONDENSED);
                 table.set_header([
                     "Worker",
                     "Seen (s ago)",
@@ -2496,7 +2496,7 @@ fn print_sessions(output: OutputFormat, resp: &Value) -> Result<()> {
                 return Ok(());
             }
             let mut table = Table::new();
-            table.load_preset(UTF8_FULL_CONDENSED);
+            table.load_style(UTF8_FULL_CONDENSED);
             table.set_header(["Conversation", "Turns", "Closed", "Updated"]);
             for s in &sessions {
                 table.add_row([

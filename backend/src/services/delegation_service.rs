@@ -4,7 +4,7 @@ use futures::TryStreamExt;
 use mongodb::bson::doc;
 
 use crate::crypto::aes::EncryptionKeys;
-use crate::errors::{AppError, AppResult};
+use crate::errors::{AppError, AppResult, ProviderConnectionFailure};
 use crate::models::provider_config::{COLLECTION_NAME as PROVIDER_CONFIGS, ProviderConfig};
 use crate::models::service_provider_requirement::{
     COLLECTION_NAME as REQUIREMENTS, ServiceProviderRequirement,
@@ -41,6 +41,42 @@ fn normalize_delegated_injection(
         });
 
     (injection_method.to_string(), key)
+}
+
+fn connection_failure(error: AppError) -> ProviderConnectionFailure {
+    match error {
+        AppError::ProviderConnection { reason, .. } => reason,
+        AppError::CredentialUnavailable(_) => ProviderConnectionFailure::Ended,
+        AppError::OAuthAuthorityUnavailable
+        | AppError::ServerBusy
+        | AppError::RateLimited
+        | AppError::RateLimitedWithRetry { .. } => ProviderConnectionFailure::Temporary,
+        _ => ProviderConnectionFailure::Unknown,
+    }
+}
+
+/// Only the public catalog name may accompany the reason.
+fn provider_error(reason: ProviderConnectionFailure, name: &str) -> AppError {
+    let name: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .skip_while(|c| c.is_whitespace())
+        .take(80)
+        .collect();
+    let name = name.trim_end();
+    AppError::ProviderConnection {
+        reason,
+        provider: (!name.is_empty()).then(|| name.to_owned()),
+    }
+}
+
+/// Preserve a named failure through dispatch. Never forward storage details
+/// or a raw provider response when the lookup itself failed.
+pub(crate) fn dispatch_error(error: AppError) -> AppError {
+    match error {
+        AppError::ProviderConnection { .. } => error,
+        other => connection_failure(other).into(),
+    }
 }
 
 /// Resolve all provider tokens needed for a downstream service.
@@ -442,21 +478,19 @@ async fn materialize_provider_requirements(
             Some(p) => *p,
             None => {
                 if req.required {
-                    return Err(AppError::BadRequest(format!(
-                        "Required provider '{}' is not found or inactive. Please contact your admin.",
-                        req.provider_config_id
-                    )));
+                    return Err(ProviderConnectionFailure::Unknown.into());
                 }
                 continue;
             }
         };
 
         // Try to get the user's active token for this provider
-        let token_result = user_token_service::get_active_token(
+        let token_result = user_token_service::provider_token_for_dispatch(
             db,
             encryption_keys,
             user_id,
             &req.provider_config_id,
+            req.required,
             connection_expiry_notifier,
         )
         .await;
@@ -465,16 +499,11 @@ async fn materialize_provider_requirements(
             Ok(t) => t,
             Err(e) => {
                 if req.required {
-                    // CR-15: Return error for required providers without tokens
-                    return Err(AppError::BadRequest(format!(
-                        "Provider '{}' connection required. Please connect your {} account first.",
-                        provider.name, provider.name
-                    )));
+                    return Err(provider_error(connection_failure(e), &provider.name));
                 }
                 tracing::debug!(
                     service_id = %service_id,
                     provider_slug = %provider.slug,
-                    error = %e,
                     "Optional provider token not available"
                 );
                 continue;
@@ -489,8 +518,14 @@ async fn materialize_provider_requirements(
         };
 
         let credential = match credential_value {
-            Some(c) => c,
-            None => continue,
+            Some(c) if !req.required || !c.trim().is_empty() => c,
+            _ if req.required => {
+                return Err(provider_error(
+                    ProviderConnectionFailure::Unknown,
+                    &provider.name,
+                ));
+            }
+            _ => continue,
         };
 
         let (injection_method, injection_key) = normalize_delegated_injection(
@@ -524,6 +559,49 @@ mod tests {
         COLLECTION_NAME as USER_PROVIDER_TOKENS, UserProviderToken,
     };
     use crate::test_utils::{connect_test_database, test_encryption_keys};
+
+    #[test]
+    fn provider_connection_uses_only_a_bounded_public_name() {
+        use crate::errors::ProviderConnectionFailure::Missing;
+        let name = "界".repeat(80);
+        let decorated = format!(" \n\t\u{0000} 界\r{name}ignored");
+        let error = super::dispatch_error(super::provider_error(Missing, &decorated));
+        assert_eq!(
+            error.public_message(),
+            format!("Provider '{name}' is not connected. Connect it before trying again.")
+        );
+        for blank in ["", "  \t\u{0000}\n "] {
+            assert_eq!(
+                super::provider_error(Missing, blank).public_message(),
+                Missing.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn provider_connection_dispatch_sanitizes_unclassified_errors() {
+        use crate::errors::{AppError, ProviderConnectionFailure};
+        for error in [
+            AppError::Internal("invalid_grant".into()),
+            AppError::BadRequest("connection required".into()),
+            AppError::NotFound("private configuration".into()),
+        ] {
+            assert!(matches!(
+                super::dispatch_error(error),
+                AppError::ProviderConnection {
+                    reason: ProviderConnectionFailure::Unknown,
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            super::dispatch_error(AppError::OAuthAuthorityUnavailable),
+            AppError::ProviderConnection {
+                reason: ProviderConnectionFailure::Temporary,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn telegram_bot_legacy_bearer_injection_is_mapped_to_path() {

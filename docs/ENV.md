@@ -214,6 +214,13 @@ for the complete limits, failure behavior and deployment contract.
 
 ### Workspaces
 
+Private chat answers are off by default. Set `GUILD_ANSWER_CLIENT_ID` to
+a distinct reserved `nyxid-workspaces-` client only after all replicas
+support confirmed answers and Guild has the confirmation check. Add that
+client to Guild’s NyxID clients and confirming clients. Keep it out of the
+people clients. Both sides use the existing confidential introspector.
+Removing the setting stops issuing and accepting these tokens.
+
 The [Workspaces page](chat/14-guild.md#assistant-workspaces) uses the HTTPS
 base URL in `GUILD_CONFIG_PATH`. Set `GUILD_WORKSPACES_CLIENT_ID` to a dedicated
 identifier in the reserved `nyxid-workspaces-` namespace (1–64 ASCII letters,
@@ -607,6 +614,10 @@ The erasure credential is a project API credential, not the ingestion DSN. Prese
 
 ## Audit Log Hash Chain (Optional)
 
+The pre-chain diagnostic counts rows with no `seq` field. The count reads
+current records, excludes explicit nulls and can use the partial index on
+rows matching `seq: null`.
+
 Broker binding/consent revocations, administrator user creation, profile/role/status changes, password resets, email verification and session revocation, role and group creation/update/deletion and membership changes, and administrator invite creation/note edits/deactivation commit metadata-only audit intents with their source writes; the relay chains each stable event UUID once. Administrator profile edits retain the prior audit facts, including submitted display names and email values; avatar URLs retain origin/path while query strings, fragments and credential-bearing userinfo are removed. Required metadata is bounded to 16 KiB before mutation commits. Required audit strings retain byte-for-byte values up to their UTF-8 byte cap (identifiers/IP/key name 256, User-Agent 1,024, email/display name 512, sanitized avatar URL 4,096), including a visible `...[truncated]` suffix when shortened; request validation and stored account values are unchanged. Invite creation retains the code identifier and usage limit but redacts the redeemable code as credential material; freeform notes remain excluded from audit metadata. Old replicas retain their existing behavior, and rollback parks intents until a compatible worker returns.
 
 Role assignment to all users, role deletion and group deletion are synchronous atomic operations. The tested operating envelope is at most 20,000 matching users (about 5 KiB each), 1,000 matching groups and 25 concurrent user updates per second across 1,000 users, with a 2 GiB WiredTiger cache and the default 60-second transaction lifetime. This is an operational recommendation, not a new API limit or a latency guarantee. Above that size or write load, use a maintenance window that pauses user mutations, or assign explicit user-id batches of at most 1,000 through the existing bulk API (each batch is a separately audited action); role and group deletion have no chunked mode. Retry a definite database-error response only after reducing contention: the transaction leaves no partial memberships or audit intent. Sustained contention at 100 updates/sec completed in local testing but caused hundreds of retries; it is outside the recommended live-write envelope.
@@ -641,9 +652,17 @@ Ledger appends are best-effort relative to billing itself: a ledger write failur
 
 Both chains are re-verified automatically by a background sweep that walks the chain in rolling 10,000-entry chunks from a persisted cursor, wrapping back to seq 1 after passing the head so old regions are continuously re-covered. Any break is written to the per-chain `chain_verify_status` document (shown on the admin Integrity page), logged at error level every run until it clears, and the billing sweep additionally cross-checks the head anchor. `GET /api/v1/admin/chain-verification` returns the latest state; `POST /api/v1/admin/chain-verification/run` runs one chunk immediately.
 
+Automatic runs share a renewable lease. Each starts with one chunk per chain.
+The audit walk may continue for up to 64 chunks in total, pausing half a
+second between chunks. It starts no extra work after three minutes or half
+the interval, whichever comes first, or while at least half the configured
+connection pool is in use. Drain, lease loss, a break or reaching the head
+ends the walk after the current chunk. The Integrity page shows the last
+full pass and the verified audit prefix relative to the observed head.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `CHAIN_VERIFY_INTERVAL_SECS` | `3600` | Interval between automatic chain-verification chunks and billing account-reconciliation passes. `0` disables both automatic runners (manual verify endpoints still work). |
+| `CHAIN_VERIFY_INTERVAL_SECS` | `3600` | Interval between automatic chain-verification runs and billing account-reconciliation passes. `0` disables both automatic runners (manual verify endpoints still work). |
 
 
 Unlike the audit chain, the billing ledger detects tail truncation: the reconcile sweep anchors the ledger head `(seq, head_hash)` into the audit chain (event `billing_ledger_head_anchored`) whenever it advances, and the verify endpoint cross-checks the newest anchor against the surviving head. Deleting ledger tail entries past an anchor reports `tail_truncated`; hiding it would additionally require truncating the audit chain back past the anchor, destroying unrelated audit history. Each anchor is also written to the server log (`billing ledger head anchored`), so shipped logs form an external anchor outside MongoDB. Entries newer than the latest anchor (up to one reconcile interval, `BILLING_RECONCILE_INTERVAL_SECS`) remain inside the undetectable window.

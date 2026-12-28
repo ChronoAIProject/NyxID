@@ -2289,6 +2289,169 @@ async fn released_clients_page_count_and_mark_only_supported_sources() {
 }
 
 #[tokio::test]
+async fn summary_bounds_activity_but_keeps_older_decisions_and_the_read_fence() {
+    let aggregates = Arc::new(AtomicUsize::new(0));
+    let updates = Arc::new(AtomicUsize::new(0));
+    let (reads, writes) = (aggregates.clone(), updates.clone());
+    let handler = EventHandler::callback(move |event| {
+        if let CommandEvent::Started(event) = event {
+            match event.command_name.as_str() {
+                "aggregate" => {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                }
+                "update" => {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    });
+    let f = fixture_with(
+        connect_transaction_test_database_with_command_handler("notif_summary_window", handler)
+            .await,
+    )
+    .await;
+    let db = &f.state.db;
+    let owner = &f.owner;
+    let trigger = Uuid::new_v4().to_string();
+    db.collection::<Document>(TRIGGERS)
+        .insert_one(doc! {"_id":&trigger,"user_id":owner})
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let count = 5_000;
+    let mut runs = Vec::new();
+    let mut rows = Vec::new();
+    for i in 0..count {
+        let id = Uuid::new_v4().to_string();
+        runs.push(doc! {"_id":&id, "user_id":owner, "trigger_id":&trigger});
+        let mut row = seeded(
+            owner,
+            NotificationKind::AutomationResult,
+            NotificationSource {
+                source_type: SourceType::Trigger,
+                id: trigger.clone(),
+                trigger_id: Some(trigger.clone()),
+                run_id: Some(id),
+                conversation_id: Some(Uuid::new_v4().to_string()),
+                ..Default::default()
+            },
+        );
+        if i == 1 {
+            row.kind = NotificationKind::AutomationProblem;
+            row.outcome = Some("failed".into());
+        }
+        row.updated_at = now - Duration::milliseconds(i);
+        rows.push(row);
+    }
+    db.collection::<Document>(RUNS)
+        .insert_many(runs)
+        .await
+        .unwrap();
+    let feed = db.collection::<AssistantNotification>(COLLECTION_NAME);
+    feed.insert_many(&rows).await.unwrap();
+    aggregates.store(0, Ordering::SeqCst);
+    let counts = summary(db, owner, true).await.unwrap();
+    assert_eq!(aggregates.swap(0, Ordering::SeqCst), 1);
+    assert!(counts.unread_count_truncated && counts.by_source_truncated);
+    assert_eq!(counts.unread_count, SUMMARY_ACTIVITY);
+    assert_eq!(counts.by_kind["automation_result"], SUMMARY_ACTIVITY - 1);
+    assert_eq!(counts.by_kind["automation_problem"], 1);
+    assert_eq!(counts.by_source.len(), 1);
+    assert_eq!(counts.by_source[0].unread, SUMMARY_ACTIVITY);
+    assert_eq!(
+        counts.by_source[0].conversation_id,
+        rows[0].source.conversation_id
+    );
+
+    let plan = db.run_command(doc! {
+        "explain":{"aggregate":COLLECTION_NAME,"pipeline":summary_pipeline(owner,bson_date(now), true),"cursor":{}},
+        "verbosity":"executionStats",
+    }).await.unwrap();
+    let input = plan.get_array("stages").unwrap()[0]
+        .as_document()
+        .unwrap()
+        .get_document("$cursor")
+        .unwrap();
+    let stats = input.get_document("executionStats").unwrap();
+    let trigger_lookup = plan
+        .get_array("stages")
+        .unwrap()
+        .iter()
+        .filter_map(bson::Bson::as_document)
+        .find(|stage| {
+            stage
+                .get_document("$lookup")
+                .and_then(|join| join.get_str("from"))
+                == Ok(TRIGGERS)
+        })
+        .unwrap();
+    assert_eq!(count_of(trigger_lookup, "totalDocsExamined"), 1);
+    assert_eq!(count_of(stats, "nReturned"), SUMMARY_ACTIVITY + 1);
+    assert!(count_of(stats, "totalDocsExamined") <= SUMMARY_ACTIVITY + 1);
+    let winning = input
+        .get_document("queryPlanner")
+        .unwrap()
+        .get_document("winningPlan")
+        .unwrap();
+    assert!(
+        winning
+            .to_string()
+            .contains("user_id_1_updated_at_-1__id_-1")
+    );
+
+    let conversation = seed_conversation(&f, owner, "Review").await;
+    let mut decision = seeded(
+        owner,
+        NotificationKind::NeedsDecision,
+        conversation_source(&conversation),
+    );
+    let card = Uuid::new_v4().to_string();
+    let expires = now + Duration::hours(1);
+    decision.source.card_id = Some(card.clone());
+    decision.card_expires_at = Some(expires);
+    decision.updated_at = now - Duration::hours(1);
+    db.collection::<Document>(ACKS)
+        .insert_one(doc! {
+            "_id":&card,"user_id":owner,"conversation_id":&conversation,
+            "status":"pending","expires_at":bson_date(expires),
+        })
+        .await
+        .unwrap();
+    insert_row(&f, &decision).await;
+    let with_card = summary(db, owner, false).await.unwrap();
+    assert_eq!(with_card.needs_decision_count, 1);
+    assert_eq!(with_card.by_kind["needs_decision"], 1);
+    assert_eq!(with_card.unread_count, SUMMARY_ACTIVITY + 1);
+    assert!(with_card.unread_count_truncated);
+
+    let mark = |before| ReadScope::All {
+        before,
+        include_agent_grants: false,
+    };
+    updates.store(0, Ordering::SeqCst);
+    let fence = now - Duration::milliseconds(SUMMARY_ACTIVITY);
+    assert_eq!(
+        mark_read(db, owner, mark(fence)).await.unwrap(),
+        (count - SUMMARY_ACTIVITY + 1) as u64
+    );
+    assert_eq!(updates.swap(0, Ordering::SeqCst), 1);
+    let rest = summary(db, owner, false).await.unwrap();
+    assert_eq!(rest.unread_count, SUMMARY_ACTIVITY);
+    assert_eq!(rest.needs_decision_count, 0);
+    assert!(!rest.unread_count_truncated && !rest.by_source_truncated);
+    assert_eq!(
+        mark_read(db, owner, mark(now)).await.unwrap(),
+        SUMMARY_ACTIVITY as u64
+    );
+    assert_eq!(updates.load(Ordering::SeqCst), 1);
+    let empty = summary(db, owner, false).await.unwrap();
+    assert_eq!(empty.unread_count, 0);
+    assert!(!empty.unread_count_truncated);
+    assert!(empty.by_source.is_empty());
+}
+
+#[tokio::test]
 async fn read_scopes_paging_pending_filter_and_summary_are_idempotent_and_fenced() {
     let f = fixture("notif_reads").await;
     let db = &f.state.db;

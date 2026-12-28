@@ -74,7 +74,9 @@ The caller must have access to the SSH service. The service must have `ssh_auth_
 | 502 | 1012 | Pinned SSH host key mismatch |
 | 502 | 1013 | Node-side SSH auth, network, KEX, or channel error |
 | 408 | 7000 | Command execution timed out (also returned in body with `timed_out: true`) |
-| 502 | 8001 | Node is offline (for node-routed targets) |
+| 400 | 1000 | No node is bound. Deploy a node agent and bind it to the service. |
+| 503 | 8001 | A node is configured but none is connected. Start the node and try again. |
+| 500 | 1007 | The server could not read the route from the database. |
 | 504 | 8002 | Node proxy timeout (for node-routed targets) |
 
 ---
@@ -200,7 +202,14 @@ All SSH command execution runs on the node agent, not the NyxID server. The NyxI
 3. NyxID sends `ssh_exec` for certificate mode or `ssh_node_exec_open` for node-key mode over the existing node WebSocket connection.
 4. The node agent executes the command locally: certificate mode writes temporary OpenSSH credential files and spawns `ssh`; node-key mode loads the encrypted local key and runs the command through `russh`.
 5. NyxID forwards the result to the caller
-6. If no node agent is bound to the service, the request is rejected with a clear error
+6. If no configured node is connected after normal fallback and handover checks, the caller receives the offline message. Only an unbound service gets setup instructions.
+
+REST, MCP, assistant commands and browser terminals use the same distinction.
+The offline message names the first configured node only when the caller can
+list it and the credential permits it. Otherwise it omits both name and ID.
+A route lookup failure produces a server error. After a WebSocket upgrade a
+terminal reports the error in its error frame and a tunnel closes with code
+1011. Only a tunnel without a configured node can use direct TCP.
 
 ### Requirements
 

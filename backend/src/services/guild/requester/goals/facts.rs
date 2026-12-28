@@ -1,5 +1,7 @@
 //! Only public labels and visible work. Never forward a directory or work DTO.
 use super::*;
+use crate::services::assistant_workspaces::operations;
+mod monthly;
 use crate::crypto::aes::RecordContext;
 use crate::services::guild::owners::Names;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -7,8 +9,10 @@ use guild_client::contract::{
     ask::{Answer, Ask, AskBody, AskQuery, AskState},
     lifecycle::Status,
     operation::EventOrder,
+    org::{PeriodUse, PeriodUseQuery},
     runtime::AgentQuery,
     view::Team,
+    work::Hold,
 };
 use guild_client::contract::{
     common::Page,
@@ -17,7 +21,7 @@ use guild_client::contract::{
 use serde::{Deserialize, Serialize};
 
 pub(in crate::services::guild) fn text(s: &str, max: usize) -> String {
-    if team::looks_secret(s) {
+    if team::workspace_credential(s).is_some() {
         return "[withheld]".into();
     }
     let mut chars = s.chars().filter(|c| !c.is_control());
@@ -68,6 +72,12 @@ impl View<'_> {
             Self::Member(m, names) => {
                 names.attach(row, &AgentOwner::Member(m.member.clone()), owner)
             }
+        }
+    }
+    async fn period(&self, q: &PeriodUseQuery) -> Option<PeriodUse> {
+        match self {
+            Self::Member(m, _) => m.period(q).await.ok(),
+            Self::Agent(a) => a.client.get_period_use(&a.workspace, q).await.ok(),
         }
     }
     async fn work(&self, q: &WorkItemQuery) -> AppResult<Page<WorkItem>> {
@@ -137,6 +147,101 @@ struct Position {
     // An older cursor belongs to the open list.
     #[serde(default)]
     finished: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_agent: Option<String>,
+    #[serde(default)]
+    departments: Departments,
+}
+
+// Only held work reads department guidance. Page it alongside the eligible
+// roster so a long instruction cannot crowd out an agent's description.
+#[derive(Default, Serialize, Deserialize)]
+struct Departments {
+    done: bool,
+    skip: usize,
+    // A changed page cannot supply the suffix of a prior instruction.
+    #[serde(default)]
+    fragment: Option<(String, u64, usize)>,
+}
+
+fn routing_text(value: &str, limit: usize) -> String {
+    text(&value.replace(['\n', '\r', '\t'], " "), limit)
+}
+
+async fn routing(
+    a: &Access,
+    agents: &[Agent],
+    pos: &mut Position,
+    budget: &mut usize,
+) -> AppResult<Vec<Value>> {
+    use guild_client::contract::{common::ExternalIdQuery, org::Lifecycle};
+    let mut rows = Vec::new();
+    let at = &mut pos.departments;
+    if at.done {
+        return Ok(rows);
+    }
+    let query = ExternalIdQuery {
+        limit: Some(10),
+        cursor: pos.cursor.clone(),
+        ..Default::default()
+    };
+    let page = a
+        .client
+        .list_departments(&a.workspace, &query)
+        .await
+        .map_err(|e| a.error(e))?;
+    let mut offset = 0;
+    if let Some((id, revision, start)) = at.fragment.take() {
+        let d = page.items.get(at.skip).ok_or_else(unavailable)?;
+        if d.id.as_str() != id || d.revision.0 != revision || d.state != Lifecycle::Active {
+            return Err(unavailable());
+        }
+        offset = start;
+    }
+    for d in page.items.iter().skip(at.skip) {
+        if d.state != Lifecycle::Active {
+            at.skip += 1;
+            continue;
+        }
+        let members: Vec<_> = agents
+            .iter()
+            .filter(|v| {
+                v.id != a.creator && a.allowed(v).is_ok() && access::department_member(d, &v.id)
+            })
+            .map(|v| &v.id)
+            .collect();
+        // Redact each field in full before splitting it across pages.
+        // Leave room even for the largest roster and four-byte characters.
+        const CHUNK: usize = 1400;
+        let description = routing_text(&d.description, 2000);
+        let instructions = routing_text(&d.instructions, 20000);
+        let boundary = description.chars().count();
+        let continued = boundary + instructions.chars().count() > offset + CHUNK;
+        let description_chars = boundary.saturating_sub(offset).min(CHUNK);
+        let row = json!({"id":d.id,"name":text(&d.name,100),"eligible_agents":members,
+            "description":description.chars().skip(offset).take(CHUNK).collect::<String>(),
+            "instructions":instructions.chars().skip(offset.saturating_sub(boundary))
+                .take(CHUNK - description_chars).collect::<String>(),
+            "offset":offset,"continued":continued});
+        let Some(remaining) = budget.checked_sub(row.to_string().len() + 1) else {
+            if rows.is_empty() {
+                return Err(unavailable());
+            }
+            return Ok(rows);
+        };
+        *budget = remaining;
+        rows.push(row);
+        if continued {
+            at.fragment = Some((d.id.to_string(), d.revision.0, offset + CHUNK));
+            return Ok(rows);
+        }
+        offset = 0;
+        at.skip += 1;
+    }
+    pos.cursor = page.next_cursor;
+    at.skip = 0;
+    at.done = pos.cursor.is_none();
+    Ok(rows)
 }
 
 /// Read a bounded part of the history from its new end and return what finished
@@ -210,21 +315,28 @@ async fn involved(
     {
         return Ok(true);
     }
-    let query = WorkItemQuery {
-        q: Some(w.key.clone()),
-        involves_id: Some(a.creator.to_string()),
-        limit: Some(25),
-        ..Default::default()
-    };
-    let page = a
-        .client
-        .list_work_items(&a.workspace, &query)
-        .await
-        .map_err(|e| a.error(e))?;
-    Ok(page
-        .items
-        .iter()
-        .any(|v| v.workspace_id == a.workspace && v.id == w.id && v.revision == w.revision))
+    let mut scan = operations::Search::new(&w.key, 25, None, Some(a.creator.to_string()))
+        .map_err(|_| unavailable())?;
+    loop {
+        let page = a
+            .client
+            .list_work_items(&a.workspace, scan.query())
+            .await
+            .map_err(|e| a.error(e))?;
+        if page
+            .items
+            .iter()
+            .any(|v| v.workspace_id == a.workspace && v.id == w.id && v.revision == w.revision)
+        {
+            return Ok(true);
+        }
+        if !scan
+            .advance(page.items.len(), page.next_cursor)
+            .map_err(|_| unavailable())?
+        {
+            return Ok(false);
+        }
+    }
 }
 
 // The holder can read a direct blocker even without workspace-wide read
@@ -263,11 +375,11 @@ async fn related_result(
         return Err(unavailable());
     }
     let result = w.result.ok_or_else(unavailable)?;
-    if team::looks_secret(&result.summary)
+    if team::workspace_credential(&result.summary).is_some()
         || result
             .output
             .as_ref()
-            .is_some_and(|v| team::looks_secret(&v.to_string()))
+            .is_some_and(|v| team::workspace_credential(&v.to_string()).is_some())
     {
         return Ok(json!({"result":"[withheld]"}));
     }
@@ -315,7 +427,27 @@ pub(super) async fn read(
         View::Agent(_) => "workspace_tool_page",
         View::Member(..) => "workspace_member_page",
     };
-    let fields = [profile, name, binding];
+    let search = args["q"].as_str().map(str::trim);
+    let month = args["month"].as_str();
+    if (search.is_some() && month.is_some())
+        || ((search.is_some() || month.is_some()) && args["finished"] == true)
+        || (month.is_none() && args.get("by").is_some())
+    {
+        return Err(invalid());
+    }
+    let mut fields = vec![profile, name, binding];
+    if name == "guild_list_agents" && matches!(c.guild, Some(Authority::Worker(_))) {
+        fields.push("routing");
+        if args["include_unavailable"] == true {
+            fields.push("include_unavailable");
+        }
+    }
+    if let Some(q) = search {
+        fields.extend(["q", q]);
+    }
+    if let Some(month) = month {
+        fields.extend(["month", month, args["by"].as_str().unwrap_or("workspace")]);
+    }
     let ctx = RecordContext::new(
         assistant_conversation::COLLECTION_NAME,
         &c.conversation_id,
@@ -341,7 +473,23 @@ pub(super) async fn read(
     pos.finished = closed;
     let mut more = false;
     let mut left_out = false;
-    let mut data = if name == "guild_list_agents" {
+    let mut data = if let Some(month) = month {
+        let View::Member(m, _) = &view else {
+            return Err(unavailable());
+        };
+        let (data, cursor) = Box::pin(monthly::read(
+            c,
+            m,
+            month,
+            args["by"].as_str().unwrap_or("workspace"),
+            limit,
+            pos.cursor.take(),
+        ))
+        .await?;
+        pos.cursor = cursor;
+        more = pos.cursor.is_some();
+        data
+    } else if name == "guild_list_agents" {
         use crate::services::guild::assignment;
         let mut agents = match view {
             View::Agent(a) => {
@@ -365,7 +513,23 @@ pub(super) async fn read(
                 page.items
             }
         };
-        agents.sort_by_key(|v| (!assignment::connected(v), assignment::wait(v).is_some()));
+        let mut budget = MAX_BYTES - 2048;
+        let departments = match view {
+            View::Agent(a) if matches!(c.guild, Some(Authority::Worker(_))) => {
+                // A change in availability must not move a worker across the cursor.
+                agents.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+                let rows = Box::pin(routing(a, &agents, &mut pos, &mut budget)).await?;
+                if let Some(after) = pos.after_agent.as_deref() {
+                    agents.retain(|v| v.id.as_str() > after);
+                }
+                Some(rows)
+            }
+            _ => {
+                agents.sort_by_key(|v| (!assignment::connected(v), assignment::wait(v).is_some()));
+                None
+            }
+        };
+        let description_limit = if departments.is_some() { 2000 } else { 200 };
         let mut candidates = agents
             .iter()
             .filter_map(|v| {
@@ -381,30 +545,57 @@ pub(super) async fn read(
             })
             .skip(pos.state);
         let mut incomplete = false;
-        let rows:Vec<_>=candidates.by_ref().take(limit as usize).map(|(v,reason)|{
-            incomplete |= v.may_start.is_none() || v.description.chars().count() > 200
+        let mut rows = Vec::new();
+        for (v, reason) in candidates.by_ref().take(limit as usize) {
+            incomplete |= v.may_start.is_none()
+                || v.description.chars().count() > description_limit
                 || v.capabilities.len() > 12
                 || v.capabilities.iter().any(|v| v.chars().count() > 48);
-            let mut row=json!({"id":v.id,"name":text(&v.name,80),"description":text(&v.description,200),
+            let description = if departments.is_some() {
+                routing_text(&v.description, description_limit)
+            } else {
+                text(&v.description, description_limit)
+            };
+            let mut row = json!({"id":v.id,"name":text(&v.name,80),"description":description,
                 "capabilities":v.capabilities.iter().take(12).map(|s|text(s,48)).collect::<Vec<_>>(),
                 "supports_expected_values":v.returns_values(),
                 "capabilities_incomplete":v.capabilities.len()>12,
                 "active_runs":v.active_runs,"capacity":v.max_concurrent_runs,"connected":assignment::connected(v),"waiting":assignment::wait(v),
                 "last_seen_at":v.last_seen_at,
-                "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason});
-            view.attach(&mut row,&v.owner);
-            row
-        }).collect();
+                "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason,
+                "paused_for_questions":assignment::paused(v)});
+            view.attach(&mut row, &v.owner);
+            if let Some(departments) = &departments {
+                let Some(remaining) = budget.checked_sub(row.to_string().len() + 1) else {
+                    // A department fragment can fill the page. Otherwise a
+                    // cursor with no progress would repeat the same agent.
+                    if rows.is_empty() && departments.is_empty() {
+                        return Err(unavailable());
+                    }
+                    more = true;
+                    break;
+                };
+                budget = remaining;
+                pos.after_agent = Some(v.id.to_string());
+            }
+            rows.push(row);
+        }
         match view {
             View::Agent(_) => {
-                pos.state += rows.len();
-                more = candidates.next().is_some();
+                more |= candidates.next().is_some();
+                if departments.is_none() {
+                    pos.state += rows.len();
+                }
             }
             View::Member(..) => {
                 more = pos.cursor.is_some();
             }
         }
         let mut data = json!({"agents":rows,"coordinator":view.info().coordinator,"details_incomplete":incomplete});
+        if let Some(departments) = departments {
+            data["departments"] = json!(departments);
+            more |= !pos.departments.done;
+        }
         if matches!(view, View::Member(..)) {
             use crate::services::guild::capacity::{Surface, annotate};
             Box::pin(annotate(
@@ -420,7 +611,9 @@ pub(super) async fn read(
     } else {
         let detail = name == "guild_get_work";
         let items = if detail {
-            let key = args["item"].as_str().ok_or_else(invalid)?;
+            let normalized =
+                operations::Search::normalized(args["item"].as_str().ok_or_else(invalid)?);
+            let key = normalized.as_str();
             if let Some(value) = args.get("result_offset") {
                 let offset = value
                     .as_u64()
@@ -458,6 +651,26 @@ pub(super) async fn read(
                 }
             };
             vec![w]
+        } else if let Some(q) = search {
+            let mut scan = operations::Search::new(q, limit, pos.cursor.take(), view.involves())
+                .map_err(|_| invalid())?;
+            let mut rows = Vec::new();
+            loop {
+                let page = view.work(scan.query()).await?;
+                if page.items.iter().any(|w| w.workspace_id != view.info().id) {
+                    return Err(unavailable());
+                }
+                let again = scan
+                    .advance(page.items.len(), page.next_cursor)
+                    .map_err(|_| unavailable())?;
+                rows.extend(page.items);
+                if !again {
+                    break;
+                }
+            }
+            pos.cursor = scan.cursor();
+            more = pos.cursor.is_some();
+            rows
         } else if closed {
             let (all, older) = Box::pin(finished(&view)).await?;
             left_out = older;
@@ -508,11 +721,21 @@ pub(super) async fn read(
             &view,
             &items,
             detail,
-            closed,
+            closed || search.is_some(),
             &state.config.frontend_url,
         ))
         .await?;
         use crate::services::guild::capacity::{Surface, annotate};
+        if search.is_some() {
+            page["searched"] = json!(
+                "All states, title words or exact key only. Goals and results were not searched."
+            );
+        }
+        if detail && let View::Member(m, _) = &view {
+            page["items"][0]["cost"] = Box::pin(m.cost(&items[0])).await;
+            page["spend_unit"] = json!(text(&view.info().spend_unit, 32));
+            page["cost_note"] = json!(monthly::note(&view.info().spend_unit));
+        }
         // A worker can submit its answer to everyone in the workspace.
         let viewer = c.guild.is_none().then_some(c.user_id.as_str());
         Box::pin(annotate(
@@ -559,7 +782,7 @@ fn fit(data: &mut Value) -> AppResult<()> {
         ][..],
         &["title", "asks", "dependencies", "waiting_for"][..],
         &["assigned_to", "not_before", "review"][..],
-        &["belongs_to"][..],
+        &["belongs_to", "limits_reached"][..],
     ] {
         if data.to_string().len() <= BUDGET {
             return Ok(());
@@ -636,7 +859,16 @@ fn question(team: &Team, owner: Option<&str>, ask: &Ask, partial: &mut bool) -> 
         AskBody::Decision { .. } => "decision",
         AskBody::Unknown => "unknown",
     };
-    let mut result = json!({"kind":kind,"waiting_for":to,"pass_reason":ask.pass_reason});
+    let mut result = json!({"kind":kind,"waiting_for":to});
+    if ask.escalated_from.is_some() || ask.pass_reason.is_some() {
+        result["passed_on"] = json!(true);
+        if let Some(reason) = ask.pass_reason
+            && let Some(why) = answers::reason(reason)
+        {
+            result["pass_reason"] = json!(reason);
+            result["previous_recipient"] = json!(why);
+        }
+    }
     if let AskBody::Review { round, .. } = &ask.body {
         result["round"] = json!(round);
     }
@@ -667,6 +899,7 @@ async fn describe(
         ..Default::default()
     };
     let page = AgentQuery {
+        may_start_for: matches!(view, View::Member(..)).then_some(StartFor::New),
         limit: Some(200),
         ..Default::default()
     };
@@ -683,6 +916,9 @@ async fn describe(
         detail,
         &mut incomplete,
     );
+    if items.iter().any(|w| w.holds.contains(&Hold::Limit)) {
+        incomplete |= Box::pin(limit_details(view, items, &mut rows, frontend)).await;
+    }
     // The open inbox omits earlier verdicts. Read one bounded page under
     // the same authority and join only to items already visible here.
     if items.iter().any(|w| {
@@ -733,14 +969,14 @@ async fn describe(
         if matches!(view, View::Member(..)) {
             incomplete |= page.next_cursor.is_some();
         }
-        let owners: std::collections::HashMap<_, _> = page
+        let roster: std::collections::HashMap<_, _> = page
             .items
             .iter()
-            .map(|agent| (agent.id.as_str(), &agent.owner))
+            .map(|agent| (agent.id.as_str(), agent))
             .collect();
         let qualify = |actor: &mut Value| {
-            if let Some(owner) = actor["agent"].as_str().and_then(|id| owners.get(id)) {
-                view.attach(actor, owner);
+            if let Some(agent) = actor["agent"].as_str().and_then(|id| roster.get(id)) {
+                view.attach(actor, &agent.owner);
             }
         };
         for row in &mut rows {
@@ -751,6 +987,19 @@ async fn describe(
                 qualify(reviewer);
             }
             qualify(&mut row["assigned_to"]);
+            if row["status"] == "queued"
+                && let Some(agent) = row["assigned_to"]["agent"]
+                    .as_str()
+                    .and_then(|id| roster.get(id))
+                && agent.may_start.as_ref().is_some_and(|d| {
+                    d.obstacles
+                        .contains(&guild_client::contract::runtime::StartObstacle::Offline)
+                })
+            {
+                row["assigned_to"]["offline"] = json!(true);
+                row["assigned_to"]["last_seen_at"] = json!(agent.last_seen_at);
+                row["availability"] = json!(crate::services::guild::assignment::OFFLINE);
+            }
             for ask in row["asks"].as_array_mut().into_iter().flatten() {
                 qualify(&mut ask["waiting_for"]);
             }
@@ -761,19 +1010,25 @@ async fn describe(
     let mut data = json!({"items":rows,"visibility":view.visibility()});
     if inbox {
         let mut pending = Vec::new();
-        // A full first page may contain only other people's questions.
-        let extra;
+        // Even an empty page may have a continuation. Keep the same
+        // bounded inbox and flag incomplete details if there is more.
+        let mut extra = Vec::new();
         let candidates = if asks.next_cursor.is_some()
             && let View::Member(m, _) = view
         {
-            extra = m
-                .asks(&AskQuery {
-                    to_id: Some(view.member().to_owned()),
-                    ..query
-                })
-                .await
-                .map_err(|_| unavailable())?;
-            &extra.items
+            let mut targeted = AskQuery {
+                to_id: Some(view.member().to_owned()),
+                ..query
+            };
+            for _ in 0..FINISHED_PAGES {
+                let page = m.asks(&targeted).await.map_err(|_| unavailable())?;
+                extra.extend(page.items);
+                targeted.cursor = page.next_cursor;
+                if targeted.cursor.is_none() || extra.len() >= 10 {
+                    break;
+                }
+            }
+            &extra
         } else {
             &asks.items
         };
@@ -788,6 +1043,11 @@ async fn describe(
         incomplete |= mine.len() > 10;
         for ask in mine.into_iter().take(10) {
             let mut entry = question(&team, Some(view.member()), ask, &mut incomplete);
+            entry["ask_id"] = json!(ask.id);
+            entry["workspace_id"] = json!(view.info().id);
+            if let AskBody::Decision { options, .. } = &ask.body {
+                entry["options"] = json!(options);
+            }
             entry["item"] = json!(ask.work_item_id);
             if let Some(item) = &ask.work_item_id
                 && matches!(ask.body, AskBody::Question { .. })
@@ -801,6 +1061,67 @@ async fn describe(
     }
     data["details_incomplete"] = json!(incomplete);
     Ok(data)
+}
+
+// A hold can also be due to a parent or a root budget. Only name exhausted
+// meters returned by Guild. One read per distinct visible department, capped.
+async fn limit_details(
+    view: &View<'_>,
+    items: &[WorkItem],
+    rows: &mut [Value],
+    frontend: &str,
+) -> bool {
+    use guild_client::contract::ask::StopReason;
+    let mut meters = std::collections::HashMap::new();
+    let mut incomplete = false;
+    for (item, row) in items.iter().zip(rows) {
+        if !item.holds.contains(&Hold::Limit) {
+            continue;
+        }
+        let department_id = item.department_id.clone();
+        row["waiting_for_limit"] = json!(true);
+        if !meters.contains_key(&department_id) && meters.len() < 4 {
+            let q = PeriodUseQuery {
+                department_id: department_id.clone(),
+            };
+            let reading = view.period(&q).await;
+            meters.insert(department_id.clone(), reading);
+        }
+        let Some(Some(page)) = meters.get(&department_id) else {
+            incomplete = true;
+            continue;
+        };
+        let mut limits = vec![];
+        for m in page.limits.iter().filter(|m| m.used_up).take(6) {
+            if m.department_id.is_some() && m.department_id != department_id {
+                incomplete = true;
+                continue;
+            }
+            let mut entry = json!({"limit":m.reason,"used":m.used,"maximum":m.limit,
+                "period_seconds":m.period_seconds,"room_again":m.resets_at,
+                "scope":if m.department_id.is_some() {"department"} else if matches!(m.reason,StopReason::RunsPerDay|StopReason::SpendPerDay) {"deployment"} else {"workspace"}});
+            if matches!(
+                m.reason,
+                StopReason::SpendPerPeriod | StopReason::SpendPerDay
+            ) {
+                entry["unit_millionths"] = json!(text(&view.info().spend_unit, 32));
+            }
+            if matches!(view,View::Member(m,_) if m.can_manage)
+                && m.department_id.is_none()
+                && m.reason == StopReason::RunsPerPeriod
+            {
+                entry["workspace_settings"] = json!(format!(
+                    "{}/assistant/workspaces?workspace={}",
+                    frontend.trim_end_matches('/'),
+                    view.info().id
+                ));
+            }
+            limits.push(entry);
+        }
+        incomplete |= limits.is_empty();
+        row["limits_reached"] = json!(limits);
+    }
+    incomplete
 }
 
 pub(in crate::services::guild) fn work_rows(
@@ -910,14 +1231,14 @@ pub(in crate::services::guild) fn work_rows(
             row["goal"] = json!(label(&w.goal, 1000, partial));
             if !w.expected_values.is_empty() {
                 let fields = json!(w.expected_values);
-                if team::looks_secret(&fields.to_string()) {
+                if team::workspace_credential(&fields.to_string()).is_some() {
                     *partial = true;
                 } else {
                     row["expected_values"] = fields;
                 }
             }
             if let Some(values) = super::super::render::result_values(w) {
-                if team::looks_secret(&values.to_string()) {
+                if team::workspace_credential(&values.to_string()).is_some() {
                     *partial = true;
                 } else {
                     row["values"] = values.clone();

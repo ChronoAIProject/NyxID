@@ -98,7 +98,7 @@ pub async fn run(command: NodeCommands) -> Result<()> {
                         }
 
                         let mut table = Table::new();
-                        table.load_preset(UTF8_FULL_CONDENSED);
+                        table.load_style(UTF8_FULL_CONDENSED);
                         table.set_header(["ID", "Name", "Owner", "Status", "Last Seen"]);
 
                         for node in items {

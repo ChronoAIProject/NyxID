@@ -974,13 +974,13 @@ async fn password_and_mfa_load_credits_only_after_successful_cookie_or_token_log
                 let setup = mfa_service::setup_totp(&db, &state.encryption_keys, &user_id, &email)
                     .await
                     .unwrap();
-                let totp = totp_rs::TOTP::from_url(setup.qr_code_url).unwrap();
+                let totp = totp_rs::Totp::from_url(setup.qr_code_url).unwrap();
                 let codes = mfa_service::verify_totp_setup(
                     &db,
                     &state.encryption_keys,
                     &setup.factor_id,
                     &user_id,
-                    &totp.generate_current().unwrap(),
+                    &totp.generate_current().to_string(),
                     None,
                     None,
                 )

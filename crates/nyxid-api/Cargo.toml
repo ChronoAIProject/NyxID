@@ -1,0 +1,43 @@
+[workspace]
+
+[package]
+name = "nyxid-api"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "Apache-2.0"
+repository = "https://github.com/ChronoAIProject/NyxID"
+description = "Typed Rust client for NyxID's management API"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[features]
+default = ["aws-lc-rs"]
+browser = ["nyxid-client/browser"]
+aws-lc-rs = ["nyxid-client/aws-lc-rs"]
+rust-crypto = ["nyxid-client/rust-crypto"]
+
+[dependencies]
+http = "1"
+nyxid-client = { path = "../nyxid-client", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+url = "2"
+serde_urlencoded = "0.7"
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+tokio = { version = "1", features = ["time"] }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+futures-util = { version = "0.3", default-features = false }
+gloo-timers = { version = "0.4", features = ["futures"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
+wasm-bindgen-test = "=0.3.80"

@@ -114,10 +114,12 @@ pub struct SshExecResponse {
     request_body = SshExecRequest,
     responses(
         (status = 200, description = "Command execution result", body = SshExecResponse),
-        (status = 400, description = "Validation error", body = crate::errors::ErrorResponse),
+        (status = 400, description = "Validation error or no node bound", body = crate::errors::ErrorResponse),
         (status = 413, description = "Request body too large", body = crate::errors::ErrorResponse),
         (status = 403, description = "Forbidden", body = crate::errors::ErrorResponse),
-        (status = 404, description = "SSH service not found", body = crate::errors::ErrorResponse)
+        (status = 404, description = "SSH service not found", body = crate::errors::ErrorResponse),
+        (status = 500, description = "SSH route lookup failed", body = crate::errors::ErrorResponse),
+        (status = 503, description = "Configured SSH node offline (8001)", body = crate::errors::ErrorResponse)
     ),
     tag = "SSH"
 )]
@@ -254,27 +256,16 @@ pub async fn ssh_exec(
 
         // -- Require a node agent --
         // SSH commands are executed on the node agent, not the NyxID server.
-        let node_route = if let Some(connection) = connection.as_ref() {
-            crate::services::assistant_native_execution::ssh_route(&state, connection).await?
-        } else {
-            let node_route = node_routing_service::resolve_node_route(
-                &state.db,
-                &user_id,
-                &service_id,
-                &state.node_ws_manager,
-            )
-            .await
-            .ok()
-            .flatten();
-
-            node_route.ok_or_else(|| {
-                AppError::BadRequest(
-                    "No node agent is bound to this SSH service. \
-             Deploy a NyxID node agent and bind it to this service to execute commands."
-                        .to_string(),
-                )
-            })?
-        };
+        let node_route = Box::pin(node_routing_service::resolve_ssh_route(
+            &state.db,
+            &user_id,
+            &service_id,
+            &state.node_ws_manager,
+            connection.as_ref(),
+            (!auth_user.allow_all_nodes).then_some(auth_user.allowed_node_ids.as_slice()),
+        ))
+        .await?
+        .ok_or_else(node_routing_service::unbound_ssh_exec)?;
         let billing_resolution_user_id = auth_user.proxy_resolution_user_id();
         let credential_class = CredentialClass::NodeManaged;
         let billing_owner = state

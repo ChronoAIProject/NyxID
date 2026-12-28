@@ -12,6 +12,9 @@ use guild_client::contract::{
     trigger::{Missed, Overlap, TriggerSource},
 };
 mod chat;
+pub(crate) mod github;
+pub(crate) use github::provider::Dispatch;
+pub(super) use github::provider::connections;
 mod history;
 pub(in crate::services::assistant_workspaces) use chat::{schema, tool};
 
@@ -22,6 +25,7 @@ enum Op {
     Edit,
     Pause,
     Resume,
+    Repair,
     Delete,
 }
 
@@ -36,6 +40,8 @@ pub(super) struct Command {
     goal: Option<String>,
     assignee: Option<String>,
     expected_lead: Option<AgentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github: Option<github::Source>,
     cron: Option<String>,
     time_zone: Option<String>,
     missed: Option<Missed>,
@@ -68,24 +74,28 @@ struct Template {
 
 impl Schedule {
     fn fields(&self) -> Result<Value> {
-        let TriggerSource::Schedule {
-            cron,
-            time_zone,
-            missed,
-            overlap,
-        } = &self.source
-        else {
-            return Err(Error::Missing);
-        };
         let t: Template =
             serde_json::from_value(self.template.clone()).map_err(|_| Error::Unavailable)?;
-        Ok(
-            json!({"id":self.id,"revision":self.revision,"name":self.name,
+        let mut row = json!({"id":self.id,"revision":self.revision,"name":self.name,
             "title":t.title,"goal":t.goal,"department_id":t.department_id,"assignee":t.assignee,"originator":self.originator,
             "enabled":self.enabled,"switched_off":self.switched_off,
-            "cron":cron,"time_zone":time_zone,"missed":missed,"overlap":overlap,
-            "next_fire_at":self.next_fire_at,"last_fired_at":self.last_fired_at}),
-        )
+            "next_fire_at":self.next_fire_at,"last_fired_at":self.last_fired_at});
+        match &self.source {
+            TriggerSource::Schedule {
+                cron,
+                time_zone,
+                missed,
+                overlap,
+            } => {
+                row["cron"] = json!(cron);
+                row["time_zone"] = json!(time_zone);
+                row["missed"] = json!(missed);
+                row["overlap"] = json!(overlap);
+            }
+            TriggerSource::Github(source) => row["github"] = value(source)?,
+            _ => return Err(Error::Missing),
+        }
+        Ok(row)
     }
 }
 
@@ -116,7 +126,13 @@ impl Reader<'_> {
         Ok(w)
     }
 
-    async fn list(&self, ws: &WorkspaceId, cursor: Option<&str>, chat: bool) -> Result<Value> {
+    async fn list(
+        &self,
+        ws: &WorkspaceId,
+        cursor: Option<&str>,
+        chat: bool,
+        issues: bool,
+    ) -> Result<Value> {
         let mut request = call(self.state, "listTriggers", Some(ws), None)?;
         // Bound even a page of long templates. Never copy webhook fields.
         request.request = request.request.query(&[("limit", 10)]);
@@ -131,7 +147,11 @@ impl Reader<'_> {
         let schedules: Vec<_> = page
             .items
             .into_iter()
-            .filter(|s| matches!(s.source, TriggerSource::Schedule { .. }))
+            .filter(|s| match s.source {
+                TriggerSource::Schedule { .. } => !issues || chat,
+                TriggerSource::Github(_) => issues,
+                _ => false,
+            })
             .collect();
         let mut rows = schedules
             .iter()
@@ -167,7 +187,10 @@ fn permitted(cmd: &Command, member: &Membership, old: Option<&Schedule>) -> Resu
     if Some(&s.id) != cmd.id.as_ref() || Some(s.revision) != cmd.revision {
         return Err(Error::Changed);
     }
-    if !matches!(s.source, TriggerSource::Schedule { .. }) {
+    if !matches!(
+        s.source,
+        TriggerSource::Schedule { .. } | TriggerSource::Github(_)
+    ) {
         return Err(Error::Missing);
     }
     let own = member.member_id == s.originator;
@@ -175,6 +198,9 @@ fn permitted(cmd: &Command, member: &Membership, old: Option<&Schedule>) -> Resu
     let allowed = match cmd.action {
         Op::Create => false,
         Op::Edit => own,
+        Op::Repair => {
+            matches!(s.source, TriggerSource::Github(_)) && (own || (!s.enabled && admin))
+        }
         Op::Delete => own || admin,
         Op::Pause => (own || admin) && s.enabled,
         Op::Resume => {
@@ -232,6 +258,10 @@ impl Reader<'_> {
         }
         let mut body = json!({});
         let edit = matches!(cmd.action, Op::Create | Op::Edit);
+        let issues = cmd.github.is_some() || preview["github"].is_object();
+        if issues {
+            github::prepare(&cmd, old.as_ref(), &mut body, &mut preview)?;
+        }
         if edit {
             let mut template = old
                 .as_ref()
@@ -300,41 +330,43 @@ impl Reader<'_> {
                 }
                 None => {}
             }
-            let cron = cmd
-                .cron
-                .as_deref()
-                .or_else(|| preview["cron"].as_str())
-                .ok_or(Error::Invalid)?;
-            if cron.split_ascii_whitespace().count() != 5 || cron.len() > 256 {
-                return Err(Error::Reason(StatusCode::BAD_REQUEST, "schedule_cron"));
-            }
-            let time_zone = cmd
-                .time_zone
-                .as_deref()
-                .or_else(|| preview["time_zone"].as_str())
-                .ok_or(Error::Invalid)?;
-            if time_zone.len() > 64 || time_zone.is_empty() {
-                return Err(Error::Reason(StatusCode::BAD_REQUEST, "schedule_zone"));
-            }
-            let (missed, overlap) = match old.as_ref().map(|s| &s.source) {
-                Some(TriggerSource::Schedule {
-                    missed, overlap, ..
-                }) => (*missed, *overlap),
-                _ => (Missed::Skip, Overlap::Skip),
-            };
-            let missed = cmd.missed.unwrap_or(missed);
-            let overlap = cmd.overlap.unwrap_or(overlap);
-            if missed == Missed::Unknown || overlap == Overlap::Unknown {
-                return Err(Error::Invalid);
-            }
-            body["source"] = value(TriggerSource::Schedule {
-                cron: cron.to_owned(),
-                time_zone: time_zone.to_owned(),
-                missed,
-                overlap,
-            })?;
-            for field in ["cron", "time_zone", "missed", "overlap"] {
-                preview[field] = body["source"][field].clone();
+            if !issues {
+                let cron = cmd
+                    .cron
+                    .as_deref()
+                    .or_else(|| preview["cron"].as_str())
+                    .ok_or(Error::Invalid)?;
+                if cron.split_ascii_whitespace().count() != 5 || cron.len() > 256 {
+                    return Err(Error::Reason(StatusCode::BAD_REQUEST, "schedule_cron"));
+                }
+                let time_zone = cmd
+                    .time_zone
+                    .as_deref()
+                    .or_else(|| preview["time_zone"].as_str())
+                    .ok_or(Error::Invalid)?;
+                if time_zone.len() > 64 || time_zone.is_empty() {
+                    return Err(Error::Reason(StatusCode::BAD_REQUEST, "schedule_zone"));
+                }
+                let (missed, overlap) = match old.as_ref().map(|s| &s.source) {
+                    Some(TriggerSource::Schedule {
+                        missed, overlap, ..
+                    }) => (*missed, *overlap),
+                    _ => (Missed::Skip, Overlap::Skip),
+                };
+                let missed = cmd.missed.unwrap_or(missed);
+                let overlap = cmd.overlap.unwrap_or(overlap);
+                if missed == Missed::Unknown || overlap == Overlap::Unknown {
+                    return Err(Error::Invalid);
+                }
+                body["source"] = value(TriggerSource::Schedule {
+                    cron: cron.to_owned(),
+                    time_zone: time_zone.to_owned(),
+                    missed,
+                    overlap,
+                })?;
+                for field in ["cron", "time_zone", "missed", "overlap"] {
+                    preview[field] = body["source"][field].clone();
+                }
             }
             for field in ["title", "goal", "assignee", "department_id"] {
                 preview[field] = template[field].clone();
@@ -355,7 +387,7 @@ impl Reader<'_> {
             {
                 return Err(Error::Invalid);
             }
-            if cmd.action != Op::Delete {
+            if !matches!(cmd.action, Op::Delete | Op::Repair) {
                 body["enabled"] = json!(cmd.action == Op::Resume);
             }
         }
@@ -372,7 +404,9 @@ impl Reader<'_> {
         for field in ["last_fired_at", "next_fire_at"] {
             preview.as_object_mut().ok_or(Error::Invalid)?.remove(field);
         }
-        let check = edit || cmd.action == Op::Resume;
+        let check = edit
+            || cmd.action == Op::Resume
+            || cmd.action == Op::Repair && preview["enabled"] == true;
         let dest: Option<Assignee> =
             serde_json::from_value(preview["assignee"].clone()).map_err(|_| Error::Invalid)?;
         match dest {
@@ -381,7 +415,10 @@ impl Reader<'_> {
                     call(self.state, "getAgent", Some(ws), Some(Resource::Agent(&id)))?;
                 request.request = request.request.query(&[("may_start_for", StartFor::New)]);
                 let a: Agent = self.get(request).await?;
-                if a.id != id || !a.may_start.ok_or(Error::Unavailable)?.allowed {
+                if a.id != id
+                    || !matches!(a.state, AgentState::Active | AgentState::Paused)
+                    || !a.may_start.ok_or(Error::Unavailable)?.allowed
+                {
                     return Err(Error::Refused);
                 }
                 preview["target_name"] = json!(a.name);
@@ -418,7 +455,14 @@ impl Prepared {
         person: Person,
         ws: &WorkspaceId,
         key: Uuid,
+        hook: Hook,
     ) -> Result<Value> {
+        if self.preview["github"].is_object() {
+            return Box::pin(github::send(state, person, ws, key, self, hook)).await;
+        }
+        if hook.connection.is_some() {
+            return Err(Error::Invalid);
+        }
         let id = self.command.id.as_ref();
         let op = self.command.action;
         let name = match op {
@@ -472,7 +516,11 @@ async fn human(
         bearer: person.bearer(state).await?,
     };
     let w = reader.workspace(ws).await?;
-    reader.prepare(&w, &member, cmd).await
+    let prepared = reader.prepare(&w, &member, cmd).await?;
+    if prepared.preview["github"].is_object() {
+        github::require(state, &person.user.to_string()).await?;
+    }
+    Ok(prepared)
 }
 
 async fn review(
@@ -480,7 +528,7 @@ async fn review(
     person: Person,
     ws: &WorkspaceId,
     id: &str,
-    decision: Option<String>,
+    decision: Option<(String, Option<Box<Command>>, Hook)>,
 ) -> Result<Value> {
     let (row, payload) = proposal::load(state, person, ws, id).await?;
     if row.approved_at.is_some() {
@@ -504,7 +552,7 @@ async fn review(
         row.digest,
         prepared.preview
     ]));
-    if let Some(sent) = decision {
+    if let Some((sent, edited, hook)) = decision {
         if sent != review {
             return Err(Error::Changed);
         }
@@ -512,8 +560,25 @@ async fn review(
             .strip_prefix("recurring-")
             .and_then(|s| Uuid::parse_str(s).ok())
             .ok_or(Error::Invalid)?;
+        let prepared = if let Some(cmd) = edited {
+            if !prepared.preview["github"].is_object()
+                || cmd.github.is_none()
+                || !matches!(cmd.action, Op::Create | Op::Edit)
+                || cmd.action != prepared.command.action
+                || cmd.id != prepared.command.id
+                || cmd.revision != prepared.command.revision
+            {
+                return Err(Error::Invalid);
+            }
+            direct(state, person, ws, *cmd).await?
+        } else {
+            prepared
+        };
+        if let Some(repo) = prepared.preview["github"]["repository"].as_str() {
+            github::provider::Hooks::open(state, person, repo, &hook).await?;
+        }
         proposal::consume(state, person, &row).await?;
-        return prepared.send(state, person, ws, key).await;
+        return prepared.send(state, person, ws, key, hook).await;
     }
     Ok(json!({"review":review,"change":prepared.preview,"expires_at":row.expires_at}))
 }
@@ -524,35 +589,63 @@ impl Prepared {
     }
 }
 
+pub(super) struct Hook {
+    pub connection: Option<String>,
+    pub permit: Option<crate::services::billing::route_inventory::BillingEgressPermit>,
+}
+
+async fn direct(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    cmd: Command,
+) -> Result<Prepared> {
+    // A live roster update must not silently substitute another department lead.
+    if cmd
+        .assignee
+        .as_deref()
+        .is_some_and(|id| id.starts_with("dep_"))
+        != cmd.expected_lead.is_some()
+    {
+        return Err(Error::Invalid);
+    }
+    human(state, person, ws, cmd).await
+}
+
 pub(super) async fn change(
     state: &AppState,
     person: Person,
     ws: &WorkspaceId,
     key: Uuid,
-    command: Option<Box<Command>>,
-    id: Option<String>,
-    decision: Option<String>,
+    change: ChangeRequest,
 ) -> Result<Value> {
-    match (command, id, decision) {
+    let hook = Hook {
+        connection: change.connection,
+        permit: change.permit,
+    };
+    match (change.command, change.proposal, change.review) {
         (Some(cmd), None, None) => {
-            // A live roster update must not silently substitute a different
-            // department lead for the one displayed on the page.
-            if cmd
-                .assignee
-                .as_deref()
-                .is_some_and(|id| id.starts_with("dep_"))
-                != cmd.expected_lead.is_some()
-            {
-                return Err(Error::Invalid);
-            }
-            human(state, person, ws, *cmd)
+            direct(state, person, ws, *cmd)
                 .await?
-                .send(state, person, ws, key)
+                .send(state, person, ws, key, hook)
                 .await
         }
-        (None, Some(id), Some(sent)) => review(state, person, ws, &id, Some(sent)).await,
+        (cmd, Some(id), Some(sent)) => {
+            review(state, person, ws, &id, Some((sent, cmd, hook))).await
+        }
         _ => Err(Error::Invalid),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ChangeRequest {
+    command: Option<Box<Command>>,
+    proposal: Option<String>,
+    review: Option<String>,
+    connection: Option<String>,
+    #[serde(skip)]
+    pub permit: Option<crate::services::billing::route_inventory::BillingEgressPermit>,
 }
 
 pub(super) async fn read(
@@ -561,7 +654,11 @@ pub(super) async fn read(
     ws: WorkspaceId,
     cursor: Option<String>,
     id: Option<String>,
+    issues: bool,
 ) -> Result<Value> {
+    if issues {
+        github::require(state, &person.user.to_string()).await?;
+    }
     if let Some(id) = id {
         if cursor.is_some() {
             return Err(Error::Invalid);
@@ -572,7 +669,7 @@ pub(super) async fn read(
         state,
         bearer: person.bearer(state).await?,
     };
-    let page = reader.list(&ws, cursor.as_deref(), false).await?;
+    let page = reader.list(&ws, cursor.as_deref(), false, issues).await?;
     person.check(state).await?;
     Ok(page)
 }

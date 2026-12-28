@@ -17,7 +17,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = MachineKeyGrantPut)]
 #[serde(deny_unknown_fields)]
 pub struct KeyGrantPut {
     /// None creates a new contract; Some edits exactly this active revision.
@@ -33,14 +34,16 @@ pub struct OAuthGrantPut {
     pub expected_grant_id: String,
     pub selection: GrantSelection,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = MachineGrantRevoke)]
 #[serde(deny_unknown_fields)]
 pub struct GrantRevoke {
     pub expected_revision: i64,
     pub expected_grant_id: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = MachineSourceResponse)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SourceResponse {
     #[serde(rename = "oauth")]
@@ -54,8 +57,10 @@ pub enum SourceResponse {
         api_key_state_version_at_approval: i64,
     },
 }
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = MachineAssignmentResponse)]
 pub struct AssignmentResponse {
+    #[schema(value_type = crate::api_docs::MachineCapabilities)]
     pub capabilities: nyxid_machine::authority::Capabilities,
     pub mode: String,
     pub revision: i64,
@@ -63,7 +68,8 @@ pub struct AssignmentResponse {
     pub file_roots: Vec<String>,
     pub service_ids: Vec<String>,
 }
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = MachineGrantResponse)]
 pub struct GrantResponse {
     pub id: String,
     pub source: SourceResponse,
@@ -73,7 +79,9 @@ pub struct GrantResponse {
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[schema(required)]
     pub revoked_at: Option<DateTime<Utc>>,
+    #[schema(required)]
     pub revoked_reason: Option<String>,
     pub assignments: BTreeMap<String, AssignmentResponse>,
 }
@@ -134,21 +142,28 @@ impl From<MachineExternalGrant> for GrantResponse {
         }
     }
 }
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = MachineGrantReadResponse)]
 pub struct GrantReadResponse {
+    #[schema(required)]
     pub grant: Option<GrantResponse>,
     /// Additive independent live checks. The combined field below remains for
     /// older consumers and is exactly `source_valid && grant_valid`.
     pub source_valid: bool,
+    #[schema(required)]
     pub source_validity_reason: Option<ValidityReason>,
     pub grant_valid: bool,
+    #[schema(required)]
     pub grant_validity_reason: Option<ValidityReason>,
     pub source_and_grant_valid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(ignore, value_type = Object)] // Only returned by the OAuth consent route.
     pub oauth_machine_status: Option<OAuthMachineStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(ignore, value_type = Object)] // Only returned by the OAuth consent route.
     pub authorization: Option<AppAuthorization>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(ignore, value_type = Object)] // Only returned by the OAuth consent route.
     pub oauth_machine_services: Option<BTreeMap<String, OAuthMachineServiceDisplay>>,
 }
 
@@ -180,6 +195,13 @@ fn changed() -> AppError {
     AppError::Conflict("Machine grant changed; reload and review the current grant".into())
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/api-keys/{key_id}/machine-grant",
+    operation_id = "get_key_machine_grant",
+    params(("key_id" = String, Path)),
+    responses((status = 200, body = GrantReadResponse)),
+    tag = "API Keys"
+)]
 pub async fn get_key(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -196,6 +218,14 @@ pub async fn get_key(
     .await?;
     Ok(Json(GrantReadResponse::new(row, validity, None)))
 }
+#[utoipa::path(
+    put, path = "/api/v1/api-keys/{key_id}/machine-grant",
+    operation_id = "put_key_machine_grant",
+    params(("key_id" = String, Path)),
+    request_body = KeyGrantPut,
+    responses((status = 200, body = GrantResponse)),
+    tag = "API Keys"
+)]
 pub async fn put_key(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -239,6 +269,14 @@ pub async fn put_key(
     };
     Ok(Json(row.into()))
 }
+#[utoipa::path(
+    delete, path = "/api/v1/api-keys/{key_id}/machine-grant",
+    operation_id = "revoke_key_machine_grant",
+    params(("key_id" = String, Path)),
+    request_body = GrantRevoke,
+    responses((status = 200, body = GrantResponse)),
+    tag = "API Keys"
+)]
 pub async fn revoke_key(
     State(state): State<AppState>,
     auth: AuthUser,

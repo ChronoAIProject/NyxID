@@ -1,3 +1,4 @@
+mod github_reads;
 #[path = "mcp_lark_diagnostics.rs"]
 mod lark_diagnostics;
 #[path = "mcp_tool_results.rs"]
@@ -2483,15 +2484,7 @@ async fn handle_public_rpc(
     }
 
     })).await;
-    operation.finish(
-        if tool_succeeded(&response) {
-            crate::turn_trace::Outcome::Completed
-        } else {
-            crate::turn_trace::Outcome::Failed
-        },
-        Some(response.status().as_u16()),
-        None,
-    );
+    tool_trace::finish(&mut operation, request, &response);
     response
 }
 
@@ -2894,6 +2887,25 @@ pub(crate) async fn chat_tool_service(
     service
 }
 
+pub(crate) async fn personal_catalog(
+    state: &AppState,
+    chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
+) -> mcp_service::McpToolService {
+    use crate::services::{assistant_team_tools, assistant_workspaces::setup};
+    let mut service = chat_tool_service(&state.db, chat, setup::runner_client(state).is_ok()).await;
+    if setup::answer::enabled(state)
+        && service
+            .endpoints
+            .iter()
+            .any(|e| e.name == "workspace_recurring")
+    {
+        service
+            .endpoints
+            .extend(assistant_team_tools::endpoints_for(&["workspace_answer"]));
+    }
+    service
+}
+
 async fn handle_tools_list(
     state: &AppState,
     auth: &McpAuthContext,
@@ -2989,14 +3001,7 @@ async fn handle_tools_list(
             return app_error_to_rpc(request.id.clone(), &error);
         }
     } else if let Some(chat) = auth.chat.as_ref() {
-        services.push(
-            chat_tool_service(
-                &state.db,
-                chat,
-                crate::services::assistant_workspaces::setup::runner_client(state).is_ok(),
-            )
-            .await,
-        );
+        services.push(personal_catalog(state, chat).await);
     }
     // Session-backed clients get meta-tools + activated service tools only.
     // Stateless (API-key) clients with no session get the full tool list up front.
@@ -3446,6 +3451,9 @@ async fn present_voice_tool_response(
     Response::from_parts(parts, axum::body::Body::from(body))
 }
 
+#[path = "mcp_tool_trace.rs"]
+mod tool_trace;
+
 async fn handle_tools_call(
     state: &AppState,
     auth: &McpAuthContext,
@@ -3503,15 +3511,7 @@ async fn handle_tools_call(
     } else {
         response
     };
-    operation.finish(
-        if tool_succeeded(&response) {
-            crate::turn_trace::Outcome::Completed
-        } else {
-            crate::turn_trace::Outcome::Failed
-        },
-        Some(response.status().as_u16()),
-        None,
-    );
+    tool_trace::finish(&mut operation, request, &response);
     response
 }
 async fn handle_tools_call_inner(
@@ -4026,13 +4026,12 @@ async fn dispatch_tools_call(
         };
         match Box::pin(gate).await {
             Ok(Some(refusal)) => {
-                return tool_result(
+                return tool_trace::native_result(
                     request.id.clone(),
                     &crate::services::assistant_access_policy::with_frontend(
                         refusal,
                         &state.config.frontend_url,
-                    )
-                    .to_string(),
+                    ),
                     true,
                 );
             }
@@ -4847,7 +4846,7 @@ fn dispatch_service_tool<'a>(
             }
         };
         let operation = prepared.operation_descriptor();
-        match box_tool_future(|| {
+        let approval = match box_tool_future(|| {
             authorize_mcp_tool_operation(
                 state,
                 auth,
@@ -4859,17 +4858,7 @@ fn dispatch_service_tool<'a>(
         })
         .await
         {
-            Ok(Some(auto)) => {
-                auto_allowed = Some((
-                    auto,
-                    format!(
-                        "{} on {}",
-                        operation.operation_summary(),
-                        service.service_name
-                    ),
-                ));
-            }
-            Ok(None) => {}
+            Ok(auto) => auto,
             Err(resp) => {
                 return attach_chat_service_outcome_response(
                     auth,
@@ -4881,6 +4870,33 @@ fn dispatch_service_tool<'a>(
                 )
                 .await;
             }
+        };
+
+        if endpoint.name == "review_pending_deployments"
+            && let Err(message) = Box::pin(github_reads::prepare_review(
+                state,
+                auth,
+                service,
+                endpoint,
+                &arguments,
+                &mut prepared,
+                billing_egress_permit,
+            ))
+            .await
+        {
+            return github_reads::invalid_review(
+                auth,
+                request.id.clone(),
+                &message,
+                visible_connection_id,
+            );
+        }
+
+        if let Some(auto) = approval {
+            auto_allowed = Some((
+                auto,
+                prepared.service_approval_summary(service, endpoint, &operation),
+            ));
         }
 
         let async_watch = if endpoint.async_operation.is_some() {
@@ -5096,6 +5112,17 @@ fn dispatch_service_tool<'a>(
             );
         }
 
+        if mcp_service::github::job_log::enabled(endpoint) {
+            Box::pin(github_reads::annotate_log(
+                state,
+                auth,
+                service,
+                &arguments,
+                &mut response,
+                billing_egress_permit,
+            ))
+            .await;
+        }
         let concurrency = response.concurrency.take();
         let provider_detail = response.provider_detail.take();
         let is_policy_refusal = response.is_policy_refusal();
@@ -6101,7 +6128,7 @@ async fn webhook_service_gate(
         "{} {} on {}",
         prepared.method(),
         prepared
-            .attachment_summary(endpoint, args)
+            .confirmation_summary(endpoint, args)
             .unwrap_or_else(|| crate::services::assistant_nyxagent::identifier(&endpoint.name)),
         crate::services::assistant_nyxagent::identifier(&service.service_slug),
     );
@@ -6278,7 +6305,7 @@ fn native_team_tool_result(
         }
         // Card outcomes carry their own state, review instructions and retry arguments.
         if refusal["acknowledgement_id"].is_string() {
-            return tool_result(request_id, &refusal.to_string(), true);
+            return tool_trace::native_result(request_id, &refusal, true);
         }
         refusal["details"]["reason"] = serde_json::json!(reason);
         let mut response = tool_result(request_id, &refusal.to_string(), true);
@@ -6291,7 +6318,7 @@ fn native_team_tool_result(
             });
         return response;
     }
-    let mut response = tool_result(request_id, &value.to_string(), is_error);
+    let mut response = tool_trace::native_result(request_id, value, is_error);
     if name == "nyxid__remember" && value["details"]["failed_activity_id"].is_string() {
         // The reference identifies this activity, so identical rejections
         // still count as the same result for continuation progress.
@@ -6460,7 +6487,7 @@ async fn handle_account_tool(
                 &state.config.frontend_url,
             )
         });
-        return tool_result(request_id, &result.value.to_string(), result.is_error);
+        return tool_trace::native_result(request_id, &result.value, result.is_error);
     }
     if crate::services::assistant_team_tools::is_team_tool(name) {
         let Some(chat) = auth.chat.as_ref() else {
@@ -6489,7 +6516,7 @@ async fn handle_account_tool(
     if let (Some(chat), Some(request)) = (auth.chat.as_ref(), result.permission_request.as_ref()) {
         super::assistant_team::permission_requested(state, chat, request).await;
     }
-    tool_result(request_id, &result.value.to_string(), result.is_error)
+    tool_trace::native_result(request_id, &result.value, result.is_error)
 }
 
 async fn handle_archive_zoho(
@@ -6580,7 +6607,7 @@ async fn handle_artifact_delivery(
             )
             .await
             {
-                Ok(Some(refusal)) => return tool_result(id, &refusal.to_string(), true),
+                Ok(Some(refusal)) => return tool_trace::native_result(id, &refusal, true),
                 Ok(None) => None,
                 Err(_) => return tool_result(id, "Confirmation could not be checked", true),
             }
@@ -7285,7 +7312,7 @@ async fn handle_meta_call_tool(
         }
     };
     let operation = prepared.operation_descriptor();
-    match box_tool_future(|| {
+    let approval = match box_tool_future(|| {
         authorize_mcp_tool_operation(
             state,
             auth,
@@ -7297,17 +7324,7 @@ async fn handle_meta_call_tool(
     })
     .await
     {
-        Ok(Some(auto)) => {
-            auto_allowed = Some((
-                auto,
-                format!(
-                    "{} on {}",
-                    operation.operation_summary(),
-                    service.service_name
-                ),
-            ));
-        }
-        Ok(None) => {}
+        Ok(auto) => auto,
         Err(resp) => {
             return attach_chat_service_outcome_response(
                 auth,
@@ -7319,6 +7336,33 @@ async fn handle_meta_call_tool(
             )
             .await;
         }
+    };
+
+    if endpoint.name == "review_pending_deployments"
+        && let Err(message) = Box::pin(github_reads::prepare_review(
+            state,
+            auth,
+            service,
+            endpoint,
+            &inner_args,
+            &mut prepared,
+            billing_egress_permit,
+        ))
+        .await
+    {
+        return github_reads::invalid_review(
+            auth,
+            request_id.clone(),
+            &message,
+            visible_connection_id,
+        );
+    }
+
+    if let Some(auto) = approval {
+        auto_allowed = Some((
+            auto,
+            prepared.service_approval_summary(service, endpoint, &operation),
+        ));
     }
 
     // Auto-activate so future tools/list responses include this service.
@@ -7520,6 +7564,17 @@ async fn handle_meta_call_tool(
         );
     }
 
+    if mcp_service::github::job_log::enabled(endpoint) {
+        Box::pin(github_reads::annotate_log(
+            state,
+            auth,
+            service,
+            &inner_args,
+            &mut response,
+            billing_egress_permit,
+        ))
+        .await;
+    }
     let concurrency = response.concurrency.take();
     let provider_detail = response.provider_detail.take();
     let is_policy_refusal = response.is_policy_refusal();
@@ -7989,14 +8044,7 @@ async fn load_all_services_for_meta_tools(
             .await?;
             return Ok(services);
         }
-        services.push(
-            chat_tool_service(
-                &state.db,
-                chat,
-                crate::services::assistant_workspaces::setup::runner_client(state).is_ok(),
-            )
-            .await,
-        );
+        services.push(personal_catalog(state, chat).await);
         Ok(services)
     } else {
         Ok(filter_services_by_scope(services, auth))
@@ -8714,7 +8762,8 @@ async fn handle_mcp_ssh_exec(
         match user_service_service::find_by_catalog_service_id(&state.db, &auth.user_id, &id).await
         {
             Ok(Some(row)) => row,
-            _ => return tool_result(request_id, "SSH service unavailable", true),
+            Ok(None) => return tool_result(request_id, "SSH service unavailable", true),
+            Err(error) => return tool_result(request_id, &error.public_message(), true),
         }
     };
     let Some(service_id) = connection.catalog_service_id.clone() else {
@@ -9096,18 +9145,16 @@ async fn execute_ssh_command_internal(
     super::ssh_exec::check_dangerous_command(command)?;
 
     // Require a node agent for SSH execution
-    let node_route = if auth.chat.is_some() {
-        crate::services::assistant_native_execution::ssh_route(state, connection).await?
-    } else {
-        crate::services::node_routing_service::resolve_node_route(
-            &state.db,
-            user_id,
-            service_id,
-            &state.node_ws_manager,
-        )
-        .await?
-        .ok_or_else(|| AppError::NodeOffline("SSH has no credential node".into()))?
-    };
+    let node_route = Box::pin(crate::services::node_routing_service::resolve_ssh_route(
+        &state.db,
+        user_id,
+        service_id,
+        &state.node_ws_manager,
+        auth.chat.as_ref().map(|_| connection),
+        (!auth.allow_all_nodes).then_some(auth.allowed_node_ids.as_slice()),
+    ))
+    .await?
+    .ok_or_else(crate::services::node_routing_service::unbound_ssh_exec)?;
     let user_service = connection.clone();
     let credential_class = CredentialClass::NodeManaged;
     let billing_owner = state
@@ -10181,6 +10228,29 @@ mod tests {
         }
     }
 
+    /// An automatic connection is listed only while its catalog service is active.
+    pub(super) async fn insert_auto_connected_catalog(db: &mongodb::Database) -> String {
+        let catalog = crate::test_utils::test_auto_connected_catalog_service();
+        db.collection::<crate::models::downstream_service::DownstreamService>(
+            crate::models::downstream_service::COLLECTION_NAME,
+        )
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+        db.collection::<crate::models::service_endpoint::ServiceEndpoint>(
+            crate::models::service_endpoint::COLLECTION_NAME,
+        )
+        .insert_one(crate::test_utils::test_service_endpoint(
+            &catalog.id,
+            "status",
+            "GET",
+            "/status",
+        ))
+        .await
+        .unwrap();
+        catalog.id
+    }
+
     #[tokio::test]
     async fn auto_connected_mcp_auth_scope_and_tool_listing_follow_live_grant() {
         let db = crate::test_utils::connect_transaction_test_database("auto_connected_mcp").await;
@@ -10193,6 +10263,7 @@ mod tests {
         let ep = uuid::Uuid::new_v4().to_string();
         let mut service = test_user_service(&id, &owner, "autoplatform", &ep, None, None);
         service.source = Some(crate::models::user_service::AUTO_PROVISION_SOURCE.into());
+        service.catalog_service_id = Some(insert_auto_connected_catalog(&db).await);
         db.collection::<UserService>(USER_SERVICES)
             .insert_one(&service)
             .await

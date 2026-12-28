@@ -3425,7 +3425,7 @@ async fn connect_openclaw_action(
         State(state.clone()),
         auth_user,
         TelemetryContext::default(),
-        Json(keys::CreateKeyRequest {
+        crate::handlers::creation::Creation::unkeyed(keys::CreateKeyRequest {
             service_slug: Some("llm-openclaw".to_string()),
             use_platform_key: false,
             credential: Some(credential),
@@ -3646,7 +3646,7 @@ mod wave4_effect_tests {
         .await
         .unwrap()
         .0;
-        let totp = totp_rs::TOTP::from_url(setup.qr_code_url.unwrap()).unwrap();
+        let totp = totp_rs::Totp::from_url(setup.qr_code_url.unwrap()).unwrap();
         let confirmed = setup_account_mfa(
             State(state.clone()),
             auth,
@@ -3655,7 +3655,7 @@ mod wave4_effect_tests {
                 action_request_id: "social-mfa-confirm".into(),
                 stage: AssistantMfaSetupStage::Confirm,
                 factor_id: setup.factor_id,
-                code: Some(totp.generate_current().unwrap().into()),
+                code: Some(totp.generate_current().to_string().into()),
             }),
         )
         .await
@@ -4136,7 +4136,7 @@ mod wave4_effect_tests {
             State(state.clone()),
             crate::test_utils::test_auth_user(&actor_id),
             TelemetryContext::default(),
-            Json(keys::CreateKeyRequest {
+            crate::handlers::creation::Creation::unkeyed(keys::CreateKeyRequest {
                 service_slug: Some("llm-openclaw".to_string()),
                 use_platform_key: false,
                 credential: Some(body.credential.clone()),

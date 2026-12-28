@@ -148,7 +148,7 @@ pub struct StoreFanOutCiphertextsInput {
     pub online_node_ids: HashSet<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, utoipa::ToSchema)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum PendingCredentialIntegrityVerificationRequest {
     AdminVerified {

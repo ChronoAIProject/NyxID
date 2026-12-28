@@ -5,6 +5,8 @@ pub(crate) mod receipt_create;
 mod receipt_identity;
 pub(crate) mod receipt_indexes;
 #[cfg(test)]
+mod setup_key_tests;
+#[cfg(test)]
 pub(crate) use receipt_authority::TEST_CLOCK as receipt_test_clock;
 
 use crate::crypto::record_field;
@@ -15,8 +17,8 @@ use mongodb::{
     bson::{self, doc},
 };
 use serde::Deserialize;
-use totp_rs::{Algorithm, Secret, TOTP};
-use zeroize::{Zeroize, Zeroizing};
+use totp_rs::{Algorithm, Builder, Secret, Totp, TotpError};
+use zeroize::Zeroizing;
 
 use crate::{
     crypto::aes::EncryptionKeys,
@@ -66,7 +68,8 @@ fn invalid() -> AppError {
     )
 }
 
-pub fn validate(input: &Input) -> AppResult<()> {
+/// Return the storage form separately. The creation receipt needs the original input.
+fn validate(input: &Input) -> AppResult<Option<Zeroizing<String>>> {
     if input.label.trim().is_empty()
         || input.label.len() > 100
         || input.allowed_origins.is_empty()
@@ -77,10 +80,6 @@ pub fn validate(input: &Input) -> AppResult<()> {
             .password
             .as_ref()
             .is_some_and(|v| v.is_empty() || v.len() > 16384)
-        || input
-            .totp_secret
-            .as_ref()
-            .is_some_and(|v| v.is_empty() || v.len() > 4096)
     {
         return Err(invalid());
     }
@@ -97,29 +96,111 @@ pub fn validate(input: &Input) -> AppResult<()> {
             return Err(invalid());
         }
     }
-    if let Some(secret) = &input.totp_secret {
-        let mut totp = parse_totp(secret)?;
-        totp.secret.zeroize();
-    }
-    Ok(())
+    input
+        .totp_secret
+        .as_ref()
+        .map(|text| parse_totp(text).map(|(_, normalized)| normalized))
+        .transpose()
 }
 
-fn parse_totp(value: &str) -> AppResult<TOTP> {
-    if value.starts_with("otpauth://") {
-        TOTP::from_url(value).map_err(|_| invalid())
-    } else {
-        let secret = Secret::Encoded(value.to_owned())
-            .to_bytes()
-            .map_err(|_| invalid())?;
-        TOTP::new(Algorithm::SHA1, 6, 1, 30, secret, None, String::new()).map_err(|_| invalid())
+const MAX_TOTP_BYTES: usize = 4096;
+
+fn invalid_totp() -> AppError {
+    AppError::ValidationError(
+        "Paste the setup key or the otpauth:// address that the site shows.".into(),
+    )
+}
+
+fn setup_key(text: &str) -> AppResult<(Secret, Zeroizing<String>)> {
+    let mut key = Zeroizing::new(String::with_capacity(text.len()));
+    key.extend(text.chars().filter(|c| !c.is_whitespace() && *c != '-'));
+    let end = key.trim_end_matches('=').len();
+    key.truncate(end);
+    key.make_ascii_uppercase();
+    let secret = Secret::try_from_base32(key.as_str()).map_err(|_| invalid_totp())?;
+    // The decoder can discard incomplete trailing bits. Keep accepting legacy
+    // keys, but require a complete Base32 encoding for newly supported sizes.
+    let bytes = secret.as_bytes().len();
+    if bytes < 10 || (bytes < 16 && Zeroizing::new(secret.to_base32()) != key) {
+        return Err(invalid_totp());
     }
+    Ok((secret, key))
+}
+
+fn parse_totp(value: &str) -> AppResult<(Totp, Zeroizing<String>)> {
+    if value.len() > MAX_TOTP_BYTES {
+        return Err(invalid_totp());
+    }
+    let value = value.trim_start();
+    if !value.starts_with("otpauth://") {
+        let (secret, normalized) = setup_key(value)?;
+        // The site controls the key length. All other parameters are fixed here.
+        let totp = Builder::new()
+            .with_algorithm(Algorithm::SHA1)
+            .with_digits(6)
+            .with_step_duration(30)
+            .with_secret(secret)
+            .build_noncompliant();
+        return Ok((totp, normalized));
+    }
+
+    // Keep every URI the previous server accepted, including its escaping.
+    if let Ok(totp) = Totp::from_url(value) {
+        return Ok((totp, Zeroizing::new(value.to_owned())));
+    }
+
+    // Rewrite only the secret. Re-encoding the label or other parameters can
+    // change the issuer or expand a previously accepted URI past the byte cap.
+    let value = value.trim_end();
+    let (address, fragment) = value.split_once('#').unwrap_or((value, ""));
+    let (prefix, query) = address.split_once('?').ok_or_else(invalid_totp)?;
+    let mut normalized = Zeroizing::new(String::with_capacity(value.len()));
+    normalized.push_str(prefix);
+    let mut found = false;
+    for (index, pair) in query.split('&').enumerate() {
+        normalized.push(if index == 0 { '?' } else { '&' });
+        if let Some((name, text)) = url::form_urlencoded::parse(pair.as_bytes()).next()
+            && name == "secret"
+        {
+            if found {
+                return Err(invalid_totp());
+            }
+            found = true;
+            let text = Zeroizing::new(text.into_owned());
+            let (_, key) = setup_key(&text)?;
+            normalized.push_str("secret=");
+            normalized.push_str(&key);
+        } else {
+            normalized.push_str(pair);
+        }
+    }
+    if !found {
+        return Err(invalid_totp());
+    }
+    if !fragment.is_empty() {
+        normalized.push('#');
+        normalized.push_str(fragment);
+    }
+    let totp = match Totp::from_url(normalized.as_str()) {
+        Ok(totp) => totp,
+        Err(TotpError::SecretTooShort { bits: 80.. }) => {
+            // totp-rs checks the period *after* key length. Never generate
+            // with a zero step, even when all the earlier URI checks passed.
+            let totp = Totp::from_url_unchecked(normalized.as_str()).map_err(|_| invalid_totp())?;
+            if totp.step() == 0 || !(6..=8).contains(&totp.digits()) {
+                return Err(invalid_totp());
+            }
+            totp
+        }
+        _ => return Err(invalid_totp()),
+    };
+    Ok((totp, normalized))
 }
 
 pub fn one_time_code(value: &str, time: u64) -> AppResult<Zeroizing<String>> {
-    let mut totp = parse_totp(value)?;
-    let code = Zeroizing::new(totp.generate(time));
-    totp.secret.zeroize();
-    Ok(code)
+    // Both Totp and Token zeroize on drop with the zeroize feature.
+    let (totp, _) = parse_totp(value)?;
+    Ok(Zeroizing::new(totp.generate(time).to_string()))
 }
 
 pub async fn list(db: &Database, actor: &str, owner: &str) -> AppResult<Vec<SavedLogin>> {
@@ -180,7 +261,8 @@ pub async fn put_for_actor(
 ) -> AppResult<SavedLogin> {
     let actor_id = actor.user_id.as_str();
     authorize(db, actor_id, owner).await?;
-    validate(&input)?;
+    let mut input = input;
+    input.totp_secret = validate(&input)?;
     let existing_source = if let Some(id) = id {
         Some(
             db.collection::<bson::Document>(COLLECTION_NAME)
@@ -407,15 +489,14 @@ pub(super) fn validate_plaintext(field: &str, value: &[u8]) -> AppResult<()> {
     let max = match field {
         "username_encrypted" => 1024,
         "password_encrypted" => 16384,
-        "totp_secret_encrypted" => 4096,
+        "totp_secret_encrypted" => MAX_TOTP_BYTES,
         _ => return Err(invalid()),
     };
     if text.is_empty() || text.len() > max {
         return Err(AppError::Internal("Saved login secret is invalid".into()));
     }
     if field == "totp_secret_encrypted" {
-        let mut totp = parse_totp(text)?;
-        totp.secret.zeroize();
+        parse_totp(text)?;
     }
     Ok(())
 }
@@ -575,7 +656,7 @@ pub async fn available(db: &Database, actor: &str) -> AppResult<Vec<SavedLogin>>
 mod tests {
     use super::*;
 
-    fn input(username: &str) -> Input {
+    pub(super) fn input(username: &str) -> Input {
         Input {
             label: "Context fixture".into(),
             allowed_origins: vec!["https://example.com".into()],

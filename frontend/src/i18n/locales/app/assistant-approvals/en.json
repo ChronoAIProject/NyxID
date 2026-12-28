@@ -3,6 +3,7 @@
   "\"{{service_name}}\"": "\"{{service_name}}\"",
   "? The requester will need to request approval again.": "? The requester will need to request approval again.",
   "A service can hold {{max}} rules. Set fewer actions individually.": "A service can hold {{max}} rules. Set fewer actions individually.",
+  "Acceptance criteria": "Acceptance criteria",
   "Across conversations with the same audience": "Across conversations with the same audience",
   "Across my private conversations": "Across my private conversations",
   "Add GCP service account": "Add GCP service account",

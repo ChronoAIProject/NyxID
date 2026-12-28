@@ -29,9 +29,10 @@ pub(super) struct Contact {
     pub edge: Communication,
     pub key: String,
     pub label: Label,
+    pub title: Option<String>,
 }
 
-// The first half identifies one local relationship in this conversation.
+// For direct contacts the first half identifies a local relationship.
 // The second binds first use to this turn, including the held lease fence.
 // Neither half is an address or authority.
 fn key(thread: &AssistantConversation, share: &Share, edge: &Communication) -> AppResult<String> {
@@ -68,36 +69,179 @@ pub(super) async fn held(
     Ok(Some(row))
 }
 
+// Only a person's own turn can cross from a root conversation to work
+// that NyxBot created in a separate execution thread.
+fn personal(thread: &AssistantConversation) -> bool {
+    thread.role == assistant_conversation::AgentRole::Orchestrator
+        && thread.guild_continuation.is_none()
+        && access::private(thread, false)
+        && thread.active_turn.as_ref().is_some_and(|t| {
+            matches!(t.origin, TurnOrigin::User | TurnOrigin::Channel) && t.events.is_empty()
+        })
+}
+
+fn scope(share: &Share) -> AppResult<Document> {
+    Ok(doc! {"communication":null,"user_id":&share.user_id,
+    "runtime_id":&share.runtime_id,"agent_id":&share.agent_id,"workspace_id":&share.workspace_id,
+    "generation":share.generation,"member_id":&share.member_id,
+    "remote_id":share.remote_id.as_deref().ok_or_else(invalid)?})
+}
+
+fn chat_root(link: &Link, thread: &AssistantConversation) -> bool {
+    link.owner_kind.is_person()
+        && link.parent.is_none()
+        && !link.source_event
+        && link.item.is_some()
+        && link.root == link.item
+        && access::matches(link, thread)
+}
+
+fn below(child: &Link, root: &Link) -> bool {
+    child.owner_kind.is_person()
+        && child.root == root.item
+        && child.item.is_some()
+        && child.item != root.item
+        && child.originator.as_deref() == Some(root.member_id.as_str())
+        && child.parent.as_ref().is_some_and(|p| {
+            p.origin_link.as_ref() == Some(&root.id)
+                && p.depth < limits::MAX_DEPTH
+                && (p.depth == 0) == (Some(&p.item) == root.item.as_ref())
+        })
+}
+
 async fn parts(
     db: &Database,
     thread: &AssistantConversation,
     share: &Share,
     run: Option<&Run>,
+    include_parts: bool,
 ) -> AppResult<Vec<Link>> {
-    let mut filter = doc! {"phase":"linked","communication":null,"terminal":false,"user_id":&share.user_id,
-    "runtime_id":&share.runtime_id,"agent_id":&share.agent_id,"workspace_id":&share.workspace_id,
-    "generation":share.generation,"conversation_id":&thread.id,"credential_id":&thread.credential_api_key_id};
+    let mut filter = scope(share)?;
+    filter.extend(doc! {"phase":"linked","terminal":false});
+    let mut direct = filter.clone();
+    direct
+        .extend(doc! {"conversation_id":&thread.id,"credential_id":&thread.credential_api_key_id});
     if let Some(run) = run {
-        filter.insert("parent.run", &run.id);
+        direct.insert("parent.run", &run.id);
     } else {
-        filter.insert("parent", bson::Bson::Null);
+        direct.insert("parent", bson::Bson::Null);
     }
     let mut rows: Vec<Link> = links(db)
-        .find(filter)
+        .find(direct)
         .sort(doc! {"created_at":-1,"_id":1})
         .limit(limits::CONTACTS as i64)
         .await?
         .try_collect()
         .await?;
-    rows.retain(|link| link.item.is_some() && access::matches(link, thread));
-    Ok(rows)
+    rows.retain(|link| {
+        link.item.is_some()
+            && link.owner_kind == share.owner_kind()
+            && access::matches(link, thread)
+    });
+    if run.is_some() || !include_parts {
+        return Ok(rows);
+    }
+
+    // The creator recorded the exact origin link while checking ancestry.
+    // The item alone is insufficient to connect two private conversations.
+    let roots: Vec<_> = rows
+        .iter()
+        .filter(|r| chat_root(r, thread))
+        .map(|r| {
+            doc! {"root":r.item.as_deref(),"parent.origin_link":&r.id}
+        })
+        .collect();
+    if roots.is_empty() {
+        return Ok(rows);
+    }
+    filter.insert("$or", roots);
+    // Keep recently finished parts after the open ones solely to explain a
+    // contact going stale between list, confirmation and dispatch.
+    filter.remove("terminal");
+    let mut children: Vec<Link> = links(db)
+        .find(filter)
+        .sort(doc! {"terminal":1,"created_at":-1,"_id":1})
+        .limit(limits::CONTACTS as i64)
+        .await?
+        .try_collect()
+        .await?;
+    children.retain(|child| {
+        rows.iter()
+            .any(|root| chat_root(root, thread) && below(child, root))
+    });
+    let ended = children.split_off(children.partition_point(|child| !child.terminal));
+    // Before delegation, guidance belongs to the goal itself. Never use
+    // that address as a substitute for a selected worker.
+    rows.retain(|root| {
+        root.target != root.remote_id
+            || (chat_root(root, thread) && !children.iter().any(|c| below(c, root)))
+    });
+    children.extend(rows);
+    children.truncate(limits::CONTACTS);
+    children.extend(ended);
+    Ok(children)
 }
 
-fn part(link: &Link) -> AppResult<Communication> {
+fn extended(link: &Link, thread: &AssistantConversation) -> bool {
+    personal(thread)
+        && (link.parent.is_some() || (chat_root(link, thread) && link.target == link.remote_id))
+}
+
+fn part(link: &Link, assignment: Option<String>) -> AppResult<Communication> {
     Ok(Communication::Part {
         item: link.item.clone().ok_or_else(invalid)?,
         link: link.id.clone(),
+        assignment,
     })
+}
+
+fn assignment(item: &WorkItem, active: bool) -> String {
+    let run = item.run_id.as_ref().filter(|_| active);
+    digest(&json!([item.id, item.assignee, run]).to_string())[..20].to_owned()
+}
+
+// Keep the 64-hex contact shape. A local prefix finds candidates without
+// looking up every worker on send. The turn comparison covers the assignment.
+// Both preview and dispatch independently compare it to the live item.
+fn bound_key(
+    thread: &AssistantConversation,
+    share: &Share,
+    link: &Link,
+    stamp: &str,
+) -> AppResult<String> {
+    let local = key(thread, share, &part(link, None)?)?;
+    let turn = digest(&json!([local, stamp]).to_string());
+    Ok(format!("{}{stamp}{}", &local[..24], &turn[..20]))
+}
+
+fn selected_part(
+    thread: &AssistantConversation,
+    share: &Share,
+    link: &Link,
+    selected: &str,
+    approved: bool,
+) -> AppResult<Option<Communication>> {
+    let edge = part(link, None)?;
+    let token = key(thread, share, &edge)?;
+    if extended(link, thread) {
+        let stamp = selected.get(24..44).ok_or_else(invalid)?;
+        if selected.starts_with(&token[..24])
+            && (approved || selected == bound_key(thread, share, link, stamp)?)
+        {
+            if link.terminal {
+                return Err(AppError::ValidationError(ENDED.into()));
+            }
+            return Ok(Some(part(link, Some(stamp.to_owned()))?));
+        }
+        return Ok(None);
+    }
+    Ok((token == selected || (approved && selected.starts_with(&token[..32]))).then_some(edge))
+}
+
+pub(super) const ENDED: &str =
+    "The selected run has ended. Offer to start the work again with the new instruction.";
+fn unavailable() -> AppError {
+    AppError::ValidationError("This workspace contact is no longer available. List contacts again. If the run ended, offer to start the work again with the new instruction.".into())
 }
 
 // For a chat approval the new turn can use the old contact only after
@@ -127,14 +271,14 @@ pub(super) async fn select(
             }
         }
     }
-    for link in parts(db, thread, share, run).await? {
-        let edge = part(&link)?;
-        let token = key(thread, share, &edge)?;
-        if token == selected || (approved && run.is_none() && selected.starts_with(&token[..32])) {
+    for link in Box::pin(parts(db, thread, share, run, personal(thread))).await? {
+        if let Some(edge) =
+            selected_part(thread, share, &link, selected, approved && run.is_none())?
+        {
             return Ok(edge);
         }
     }
-    Err(invalid())
+    Err(unavailable())
 }
 
 async fn requester(a: &Access, run: &Run) -> AppResult<Option<WorkItem>> {
@@ -165,22 +309,35 @@ async fn requester_label(a: &Access, held: &WorkItem) -> Option<Label> {
     agent_label(a, id.as_str()).await.ok()
 }
 
-async fn label(a: &Access, link: &Link) -> AppResult<Option<Label>> {
-    let item = match a.read(link).await {
-        Ok(w) if !w.status.is_terminal() => w,
-        Ok(_) | Err(AppError::AssistantTurnRequired) => return Ok(None),
-        Err(e) => return Err(e),
-    };
+async fn label(
+    a: &Access,
+    link: &Link,
+    item: &WorkItem,
+    extended: bool,
+) -> AppResult<Option<Label>> {
     let mut name = if let Some(Assignee::Agent(id)) = &item.assignee {
-        if id == &a.creator {
+        if id == &a.creator && (!extended || link.parent.is_some()) {
             return Ok(None);
         }
         agent_label(a, id.as_str()).await?
+    } else if extended {
+        return Ok(None);
     } else {
         Label::unnamed("Worker")
     };
     name.suffix = format!(" · {}", goals::facts::text(&item.key, 80));
     Ok(Some(name))
+}
+
+fn check_assignment(item: &WorkItem, stamp: Option<&str>) -> AppResult<()> {
+    // A queued goal can be claimed by the same assignee between list
+    // and send. A contact for a live run cannot move to its successor.
+    if item.status.is_terminal()
+        || stamp.is_some_and(|s| s != assignment(item, true) && s != assignment(item, false))
+    {
+        return Err(AppError::ValidationError(ENDED.into()));
+    }
+    Ok(())
 }
 
 pub(super) async fn preview(
@@ -193,9 +350,16 @@ pub(super) async fn preview(
     String,
     Option<crate::models::assistant_message::WorkspaceAgentLabel>,
 )> {
-    for link in parts(db, thread, share, None).await? {
-        if args["contact"] == key(thread, share, &part(&link)?)? {
-            let recipient = label(a, &link).await?.ok_or_else(invalid)?;
+    let selected = args["contact"].as_str().ok_or_else(invalid)?;
+    for link in Box::pin(parts(db, thread, share, None, personal(thread))).await? {
+        if let Some(Communication::Part { assignment, .. }) =
+            selected_part(thread, share, &link, selected, false)?
+        {
+            let item = a.read(&link).await?;
+            check_assignment(&item, assignment.as_deref())?;
+            let recipient = label(a, &link, &item, assignment.is_some())
+                .await?
+                .ok_or_else(invalid)?;
             let prefix = "Send a message to ";
             let label = recipient
                 .owner
@@ -211,7 +375,7 @@ pub(super) async fn preview(
             ));
         }
     }
-    Err(invalid())
+    Err(unavailable())
 }
 
 pub(super) async fn list(
@@ -230,6 +394,7 @@ pub(super) async fn list(
             contacts.push(Contact {
                 key: key(thread, share, &edge)?,
                 edge,
+                title: None,
                 label: Box::pin(requester_label(a, &held))
                     .await
                     .unwrap_or_else(|| Label::unnamed("Agent that delegated this work")),
@@ -247,6 +412,7 @@ pub(super) async fn list(
                     Ok::<_, AppError>(Contact {
                         key: key(thread, share, &edge)?,
                         edge,
+                        title: None,
                         label,
                     })
                 })
@@ -256,21 +422,35 @@ pub(super) async fn list(
             contacts.extend(peers);
         }
     }
-    let delegated: Vec<_> = stream::iter(parts(db, thread, share, run).await?)
-        .map(|link| async move {
-            let Some(label) = label(a, &link).await? else {
-                return Ok(None);
-            };
-            let edge = part(&link)?;
-            Ok::<_, AppError>(Some(Contact {
-                key: key(thread, share, &edge)?,
-                edge,
-                label,
-            }))
-        })
-        .buffered(4)
-        .try_collect()
-        .await?;
+    let delegated: Vec<_> =
+        stream::iter(Box::pin(parts(db, thread, share, run, personal(thread))).await?)
+            .filter(|link| std::future::ready(!link.terminal))
+            .map(|link| async move {
+                let item = match a.read(&link).await {
+                    Ok(w) if !w.status.is_terminal() => w,
+                    Ok(_) | Err(AppError::AssistantTurnRequired) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                let bound = extended(&link, thread);
+                let Some(label) = label(a, &link, &item, bound).await? else {
+                    return Ok(None);
+                };
+                let edge = part(&link, None)?;
+                let key = if bound {
+                    bound_key(thread, share, &link, &assignment(&item, true))?
+                } else {
+                    key(thread, share, &edge)?
+                };
+                Ok::<_, AppError>(Some(Contact {
+                    key,
+                    edge,
+                    label,
+                    title: bound.then(|| goals::facts::text(&item.title, 120)),
+                }))
+            })
+            .buffered(4)
+            .try_collect()
+            .await?;
     contacts.extend(delegated.into_iter().flatten());
     Ok(contacts)
 }
@@ -304,6 +484,7 @@ pub(super) async fn destination(
     db: &Database,
     a: &Access,
     row: &Link,
+    thread: &AssistantConversation,
     run: Option<&Run>,
     edge: &Communication,
 ) -> AppResult<(WorkItemId, Recipient)> {
@@ -319,20 +500,32 @@ pub(super) async fn destination(
         {
             (item, Recipient::Worker)
         }
-        Communication::Part { item, link } => {
-            let origin = links(db)
-                .find_one(doc! {"_id":link,"phase":"linked","user_id":&row.user_id,
-                "workspace_id":&row.workspace_id,"conversation_id":&row.conversation_id,
-                "agent_id":&row.agent_id,"generation":row.generation,"item":item,"terminal":false})
-                .await?
-                .ok_or_else(invalid)?;
-            if origin.parent.as_ref().map(|p| &p.run) != run.map(|r| &r.id) {
+        Communication::Part {
+            item,
+            link,
+            assignment,
+        } => {
+            let bound = assignment.is_some();
+            if bound
+                && (row.source_event
+                    || run.is_some()
+                    || !row.owner_kind.is_person()
+                    || thread.role != assistant_conversation::AgentRole::Orchestrator)
+            {
                 return Err(invalid());
             }
-            if !row.dispatched {
+            // The sender was fenced on the person's turn. Retries may
+            // outlive it. Resolve the same local relationship again.
+            let origin = Box::pin(parts(db, thread, &a.share, run, bound))
+                .await?
+                .into_iter()
+                .find(|l| !l.terminal && l.id == *link && l.item.as_ref() == Some(item))
+                .ok_or_else(|| AppError::ValidationError(ENDED.into()))?;
+            if !row.dispatched || bound {
                 let current = a.read(&origin).await?;
-                if current.status.is_terminal()
-                    || matches!(current.assignee, Some(Assignee::Agent(id)) if id == a.creator)
+                check_assignment(&current, assignment.as_deref())?;
+                if matches!(current.assignee, Some(Assignee::Agent(ref id)) if *id == a.creator)
+                    && !(bound && origin.parent.is_none() && origin.target == origin.remote_id)
                 {
                     return Err(invalid());
                 }

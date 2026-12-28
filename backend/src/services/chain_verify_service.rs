@@ -1,7 +1,7 @@
 //! Automatic hash-chain verification sweep.
 //!
 //! Continuously re-verifies the audit-log and billing-ledger chains in
-//! bounded rolling chunks: each run walks up to `VERIFY_CHUNK` entries
+//! bounded rolling chunks: each chunk walks up to `VERIFY_CHUNK` entries
 //! from a persisted cursor, wraps back to seq 1 after passing the head,
 //! and upserts a per-chain `ChainVerifyStatus` document that the admin
 //! integrity page reads. Any break is escalated with an error-level log
@@ -10,6 +10,8 @@
 //! A broken chain is re-checked from its break seq on subsequent runs
 //! (a restore of the original row clears it); an intact chain keeps
 //! rolling so earlier regions are periodically re-covered.
+
+mod automatic;
 
 use crate::services::job_health::mongo::DbJob;
 use chrono::Utc;
@@ -301,12 +303,23 @@ pub(crate) fn spawn_chain_verify_worker(
     ledger_key: std::sync::Arc<zeroize::Zeroizing<[u8; 32]>>,
     interval_secs: u64,
     job: crate::services::job_health::Job,
+    metrics: std::sync::Arc<crate::services::job_health::mongo::Metrics>,
+    max_connections: u32,
 ) {
     if interval_secs == 0 {
         return;
     }
 
     crate::services::shutdown::process().spawn_recurring(DbJob::ChainVerify, async move {
+        // The first timer tick is immediate. Let the catalog catch up before counting.
+        let shutdown = crate::services::shutdown::process();
+        while !crate::db::background_indexes::PRE_CHAIN.ready(&db).await {
+            job.progress();
+            tokio::select! {
+                () = shutdown.intake_stopped() => return,
+                () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
+            }
+        }
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -317,7 +330,15 @@ pub(crate) fn spawn_chain_verify_worker(
                 break;
             };
             let result = job
-                .observe(run_once(&db, audit_key.as_slice(), ledger_key.as_slice()))
+                .observe(automatic::run(
+                    &db,
+                    audit_key.as_slice(),
+                    ledger_key.as_slice(),
+                    &crate::services::shutdown::process(),
+                    &metrics,
+                    max_connections,
+                    interval.period(),
+                ))
                 .await;
             if let Err(error) = result {
                 tracing::warn!(error = %error, "chain verification sweep failed");
@@ -337,6 +358,95 @@ mod tests {
 
     const AUDIT_KEY: &[u8; 32] = &[2u8; 32];
     const LEDGER_KEY: &[u8; 32] = &[3u8; 32];
+
+    #[tokio::test]
+    async fn automatic_audit_respects_load_and_finishes_at_the_head() {
+        use crate::models::audit_log::{AuditLog, COLLECTION_NAME};
+        use crate::services::{job_health::mongo::Metrics, shutdown::Runtime};
+        use std::time::{Duration, Instant};
+
+        let db = crate::test_utils::connect_transaction_test_database("audit_auto_pass").await;
+        let rows = db.collection::<AuditLog>(COLLECTION_NAME);
+        rows.create_index(mongodb::IndexModel::builder().keys(doc! {"seq":1}).build())
+            .await
+            .unwrap();
+        let mut prev = audit_chain_service::GENESIS_PREV_HASH.to_owned();
+        let mut entries = Vec::new();
+        for seq in 1..=3 * VERIFY_CHUNK + 1 {
+            let mut entry = AuditLog {
+                id: Uuid::new_v4().to_string(),
+                user_id: None,
+                event_type: "audit_check".to_owned(),
+                event_data: None,
+                ip_address: None,
+                user_agent: None,
+                api_key_id: None,
+                api_key_name: None,
+                seq: None,
+                prev_hash: None,
+                entry_hash: None,
+                created_at: Utc::now(),
+            };
+            audit_chain_service::prepare_chained_entry(&mut entry, seq, prev, AUDIT_KEY).unwrap();
+            prev = entry.entry_hash.clone().unwrap();
+            entries.push(entry);
+            if entries.len() == 1000 {
+                rows.insert_many(entries.drain(..)).await.unwrap();
+            }
+        }
+        rows.insert_many(entries).await.unwrap();
+        let metrics = Metrics::default();
+        let runtime = Runtime::default();
+        let check =
+            |interval| automatic::run(&db, AUDIT_KEY, LEDGER_KEY, &runtime, &metrics, 8, interval);
+        let cadence = Duration::from_secs(3600);
+        let leases = crate::services::coordination_service::cluster_lease_runtime();
+        let peer = leases
+            .acquire(&db, automatic::LEASE)
+            .await
+            .unwrap()
+            .unwrap();
+        check(cadence).await.unwrap();
+        assert!(load_status(&db, CHAIN_AUDIT_LOG).await.unwrap().is_none());
+        crate::services::coordination_service::LeaseStore::release(&db, &peer)
+            .await
+            .unwrap();
+
+        metrics.set_in_use(4);
+        check(cadence).await.unwrap();
+        let audit = load_status(&db, CHAIN_AUDIT_LOG).await.unwrap().unwrap();
+        assert_eq!(audit.cursor_seq, VERIFY_CHUNK + 1);
+        assert!(audit.last_full_pass_at.is_none());
+
+        metrics.set_in_use(0);
+        check(Duration::from_secs(1)).await.unwrap();
+        let audit = load_status(&db, CHAIN_AUDIT_LOG).await.unwrap().unwrap();
+        assert_eq!(audit.cursor_seq, 2 * VERIFY_CHUNK + 1);
+        assert!(audit.last_full_pass_at.is_none());
+
+        let started = Instant::now();
+        check(cadence).await.unwrap();
+        eprintln!(
+            "audit walk including pause {:?} for {} entries",
+            started.elapsed(),
+            VERIFY_CHUNK + 1
+        );
+        let audit = load_status(&db, CHAIN_AUDIT_LOG).await.unwrap().unwrap();
+        assert_eq!(audit.outcome, ChainVerifyOutcome::Ok);
+        assert_eq!(audit.checked_entries, 1);
+        assert_eq!(audit.cursor_seq, 1);
+        assert!(audit.last_full_pass_at.is_some());
+
+        rows.delete_one(doc! {"seq":VERIFY_CHUNK + 1})
+            .await
+            .unwrap();
+        check(cadence).await.unwrap();
+        let broken = load_status(&db, CHAIN_AUDIT_LOG).await.unwrap().unwrap();
+        assert_eq!(broken.outcome, ChainVerifyOutcome::Broken);
+        assert_eq!(broken.cursor_seq, VERIFY_CHUNK + 1);
+        assert_eq!(broken.last_full_pass_at, audit.last_full_pass_at);
+        db.drop().await.unwrap();
+    }
 
     pub(super) fn ledger_entry(reference: &str) -> BillingLedgerEntry {
         BillingLedgerEntry {

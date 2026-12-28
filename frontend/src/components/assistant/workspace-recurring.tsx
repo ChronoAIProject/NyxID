@@ -1,3 +1,4 @@
+import { WorkspaceCosts } from "./workspace-costs";
 import { useId, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { CalendarClock, ChevronDown } from "lucide-react";
@@ -11,9 +12,12 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { useWorkspaceChange, useWorkspacePages, useWorkspaceRead, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
+import { useFeature } from "@/hooks/use-feature-flag";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { GithubIssues, GithubProposal } from "./workspace-github-issues";
 import { ApiError } from "@/lib/api-error";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
-import { recurring, recurringReview, type Actor, type Agent, type Department, type Recurring, type RecurringOp } from "@/schemas/assistant_workspaces";
+import { mayReceiveWork, recurring, recurringReview, type Actor, type Agent, type Department, type Recurring, type RecurringOp } from "@/schemas/assistant_workspaces";
 import { dayName, describeSchedule, expression, frequencyLabel, intervals, localStart, timing } from "./workspace-recurrence";
 
 const secondary = "type-secondary text-text-secondary";
@@ -61,13 +65,6 @@ function actionText(action: RecurringOp) {
   }
 }
 
-function Cost({ owner, member }: { owner?: Actor; member?: string | null }) {
-  return <p className={secondary}>{owner?.type === "member" && owner.id === member
-    ? t("You pay each time your agent runs. Other agents’ owners pay for their runs.")
-    : t("Each agent’s owner pays for its runs. The workspace owner pays for workspace agents.")}{" "}
-    {t("Agents on your computer can only work while it’s on.")}</p>;
-}
-
 function Details({ row }: { row: Pick<Recurring, "name" | "title" | "goal" | "cron" | "time_zone" | "overlap" | "missed"> }) {
   return <div className="space-y-2 [overflow-wrap:anywhere]">
     <p className="type-section-heading"><bdi>{row.name}</bdi></p>
@@ -91,6 +88,7 @@ function Explanation({ action }: { action: RecurringOp }) {
 export function RecurringReview({ board, proposal, children }: { board: Board; proposal: string; children: ReactNode }) {
   const review = useWorkspaceRead({ ...board, view: "recurring", filters: { proposal } }, recurringReview);
   const submit = useWorkspaceChange(board);
+  const [checks, setChecks] = useState(0);
   const pending = review.data && "change" in review.data ? review.data : undefined;
   const row = pending?.change;
   const back = <Link className="type-action-link text-violet-deep" to="/assistant/workspaces"
@@ -106,15 +104,20 @@ export function RecurringReview({ board, proposal, children }: { board: Board; p
     return <div className="space-y-4"><p role="alert">{t("This review is unavailable. It may have expired or belong to another account.")}</p>{back}</div>;
   }
   const { review: digest } = pending;
+  if ("github" in row) return <GithubProposal board={board} row={row} proposal={proposal} review={digest}
+    back={back} checking={review.isFetching} />;
   return <section className="mx-auto w-full max-w-xl space-y-4 [overflow-wrap:anywhere]">
     <h1 className="type-section-heading">{t("Recurring work")} · <bdi>{row.workspace_name}</bdi></h1>
     <p><Explanation action={row.action} /></p>
     <Details row={row} />
     {row.target_name && <p>{t("Assigned to")} · {row.department_name && <><bdi>{row.department_name}</bdi> · </>}<bdi>{row.target_name}</bdi></p>}
-    <Cost owner={row.agent_owner} member={row.member} />
+    {row.action !== "pause" && row.action !== "delete" && <>
+      <WorkspaceCosts board={board} checks={setChecks} owner={row.agent_owner} member={row.member} departmentId={row.department_id} />
+      <p className={secondary}>{t("Agents on your computer can only work while it’s on.")}</p>
+    </>}
     {submit.isError && <p role="alert">{problem(submit.error)}</p>}
     <div className="flex flex-wrap items-center gap-4">
-      <Button disabled={submit.isPending || submit.isError || review.isFetching}
+      <Button disabled={submit.isPending || submit.isError || review.isFetching || checks > 0}
         onClick={() => submit.mutate({ kind: "recurring", proposal, review: digest })}>{actionText(row.action)}</Button>
       {back}
     </div>
@@ -163,6 +166,7 @@ function Row({ row, props, open }: { row: Recurring; props: Props; open: (value:
 
 export function RecurringWork(props: Props) {
   const [open, setOpen] = useState(!!props.initialOpen);
+  const github = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const [selection, setSelection] = useState<Selection>();
   const schedules = useWorkspacePages({ ...props.board, view: "recurring" }, recurring, { enabled: open, staleTime: 0 });
   return <section className="border-b border-hairline pb-3">
@@ -179,9 +183,10 @@ export function RecurringWork(props: Props) {
       {(schedules.isError || schedules.interrupted) && <div role="alert">{t("Some entries couldn’t be loaded.")}
         <Button size="sm" onClick={() => void schedules.refetch()}>{t("Retry")}</Button></div>}
       <ul>{schedules.rows.map(row => <Row key={row.id} row={row} props={props} open={setSelection} />)}</ul>
-      {schedules.isSuccess && !schedules.rows.length && !schedules.hasNextPage && <p className={secondary}>{t("No recurring work yet.")}</p>}
+      {!github && schedules.isSuccess && !schedules.rows.length && !schedules.hasNextPage && <p className={secondary}>{t("No recurring work yet.")}</p>}
       {schedules.hasNextPage && <Button disabled={schedules.isFetchingNextPage}
         onClick={() => void schedules.fetchNextPage()}>{t("Load more")}</Button>}
+      {github && <GithubIssues {...props} />}
     </>}
     {selection && <Editor props={props} selection={selection} close={() => setSelection(undefined)} />}
   </section>;
@@ -193,6 +198,7 @@ function Editor({ props, selection: { row, action }, close }: {
   const zonesId = useId();
   const { board, member, coordinator, who, agents, departments } = props;
   const submit = useWorkspaceChange(board);
+  const [checks, setChecks] = useState(0);
   const edit = action === "edit" || action === "create";
   const initial = row ? row.department_id ?? row.assignee?.id ?? "" : coordinator ?? "";
   const form = useAppForm({ defaultValues: {
@@ -216,7 +222,7 @@ function Editor({ props, selection: { row, action }, close }: {
     };
     submit.mutate({ kind: "recurring", command }, { onSuccess: close });
   });
-  const choices = agents.rows.filter(a => a.may_start?.allowed);
+  const choices = agents.rows.filter(mayReceiveWork);
   const leads = departments.rows.flatMap(d =>
     d.state === "active" && d.leader?.type === "agent" ? [{ department: d, lead: d.leader.id }] : []);
   const lead = leads.find(d => d.department.id === fields.assignee)?.lead;
@@ -229,7 +235,7 @@ function Editor({ props, selection: { row, action }, close }: {
   const offered = (showCoordinator && initial === coordinator) || choices.some(a => a.id === initial) ||
     leads.some(d => d.department.id === initial);
   const keeping = !!row && fields.assignee === initial;
-  const canSave = action === "delete" ? props.participant : props.writable &&
+  const canSave = action === "delete" ? props.participant : props.writable && checks === 0 &&
     (!edit || keeping || !!lead || choices.some(a => a.id === fields.assignee));
   const timeInput = fields.frequency !== "advanced" && fields.frequency !== "minutes";
   return <Dialog open onOpenChange={value => { if (!value && !submit.isPending) close(); }}>
@@ -322,7 +328,11 @@ function Editor({ props, selection: { row, action }, close }: {
             <Details row={row} />
             <p>{t("Assigned to")} · <bdi>{who(row.assignee)}</bdi></p>
           </>}
-          <Cost owner={target?.owner} member={member} />
+          {action !== "pause" && action !== "delete" && <>
+            <WorkspaceCosts board={board} checks={setChecks} owner={target?.owner} member={member}
+              department={departments.rows.find(d => d.id === fields.assignee)} />
+            <p className={secondary}>{t("Agents on your computer can only work while it’s on.")}</p>
+          </>}
           {submit.isError && <p role="alert">{problem(submit.error)}</p>}
         </DialogBody>
         <DialogFooter>

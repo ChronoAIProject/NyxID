@@ -428,6 +428,7 @@ async fn claim(
     let rows: Vec<Document> = db
         .collection::<Document>(METERS)
         .find(pending_filter(cutoff))
+        .hint(mongodb::options::Hint::Name(PENDING_INDEX.into()))
         .sort(doc! { "created_at": -1 })
         .projection(doc! { "_id": 1 })
         .limit(BATCH_SIZE)
@@ -441,7 +442,8 @@ async fn claim(
             "rollup_pending": { "$in": [true, null] }, "status": { "$in": ["finalized", "dead_letter"] },
             "quantity": { "$ne": null }, "created_at": { "$lt": bson::DateTime::from_chrono(cutoff) },
             "$or": [{ "status": "finalized" }, { "forwarded": true }],
-        }).projection(doc! { "created_at": 1 }).sort(doc! { "created_at": 1 }).await?;
+        }).hint(mongodb::options::Hint::Name(PENDING_INDEX.into()))
+            .projection(doc! { "created_at": 1 }).sort(doc! { "created_at": 1 }).await?;
         let watermark = remaining
             .map(|r| {
                 r.get_datetime("created_at")
@@ -1144,6 +1146,7 @@ pub fn spawn_worker(db: Database, config: Arc<AppConfig>) -> Option<tokio::task:
     )
 }
 
+pub(crate) mod allowance_index;
 pub(super) mod retention;
 
 #[cfg(test)]

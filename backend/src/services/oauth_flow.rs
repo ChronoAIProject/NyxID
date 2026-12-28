@@ -305,14 +305,24 @@ fn provider_token_refresh_revision_filter(token: &UserProviderToken) -> bson::Do
 
 pub(crate) mod refresh;
 
-/// Refresh an OAuth2 access token using the stored refresh token.
-///
-/// Uses a dedicated no-redirect HTTP client (SEC-H2) and truncates error
-/// bodies before storing (SEC-M5).
+#[cfg(test)]
 pub async fn refresh_oauth_token(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
     token: &UserProviderToken,
+) -> AppResult<zeroize::Zeroizing<String>> {
+    refresh_provider_token(db, encryption_keys, token, false).await
+}
+
+/// Refresh an OAuth2 access token using the stored refresh token.
+///
+/// Uses a dedicated no-redirect HTTP client (SEC-H2) and truncates error
+/// bodies before storing (SEC-M5).
+pub(crate) async fn refresh_provider_token(
+    db: &mongodb::Database,
+    encryption_keys: &EncryptionKeys,
+    token: &UserProviderToken,
+    required: bool,
 ) -> AppResult<zeroize::Zeroizing<String>> {
     use super::credential_record_service as records;
     let raw = db
@@ -363,7 +373,11 @@ pub async fn refresh_oauth_token(
         .await?;
 
     use refresh::{Refresh, Reply};
-    let entry = Refresh::ProviderToken;
+    let entry = if required {
+        Refresh::RequiredProviderToken
+    } else {
+        Refresh::ProviderToken
+    };
     let request = entry.request(&provider, &resolved, token_url, &refresh_token)?;
     let lifecycle_owner = super::erasure_admission::credential_owner(db, &token.user_id).await?;
     let attempt = super::personal_erasure_service::issuance::begin(
@@ -374,7 +388,7 @@ pub async fn refresh_oauth_token(
         &provider.id,
     )
     .await?;
-    let (status, response_body) = refresh::send(request).await?;
+    let (status, response_body) = entry.send(request).await?;
     super::personal_erasure_service::issuance::observe_body(
         db,
         encryption_keys,

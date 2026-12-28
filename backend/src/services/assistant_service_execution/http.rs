@@ -88,8 +88,22 @@ pub fn verify_resolved<'a>(
     method: &'a str,
     path: &'a str,
 ) -> futures::future::BoxFuture<'a, AppResult<()>> {
+    verify_mcp_resolved(db, keys, chat, id, actual, method, path, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_mcp_resolved<'a>(
+    db: &'a Database,
+    keys: &'a crate::crypto::aes::EncryptionKeys,
+    chat: &'a acks::ChatAuthority,
+    id: &'a str,
+    actual: &'a crate::services::proxy_service::ProxyTarget,
+    method: &'a str,
+    path: &'a str,
+    continuation: Option<&'a AsyncContinuation>,
+) -> futures::future::BoxFuture<'a, AppResult<()>> {
     Box::pin(async move {
-        verify_resolved_projected(
+        verify_resolved_projected_inner(
             db,
             keys,
             chat,
@@ -98,6 +112,8 @@ pub fn verify_resolved<'a>(
             method,
             path,
             &HttpProjection::default(),
+            false,
+            continuation,
         )
         .await
     })
@@ -115,7 +131,7 @@ pub fn verify_resolved_projected<'a>(
     projection: &'a HttpProjection,
 ) -> futures::future::BoxFuture<'a, AppResult<()>> {
     Box::pin(verify_resolved_projected_inner(
-        db, keys, chat, id, actual, method, path, projection, false,
+        db, keys, chat, id, actual, method, path, projection, false, None,
     ))
 }
 
@@ -130,6 +146,7 @@ pub(super) async fn verify_resolved_projected_inner(
     path: &str,
     projection: &HttpProjection,
     model: bool,
+    continuation: Option<&AsyncContinuation>,
 ) -> AppResult<()> {
     // Keep the large resolution state off the proxy caller's debug stack.
     Box::pin(resolve_projected(
@@ -143,6 +160,7 @@ pub(super) async fn verify_resolved_projected_inner(
         projection,
         !actual.credential_deferred,
         model,
+        continuation,
     ))
     .await
     .map(|_| ())
@@ -160,6 +178,7 @@ async fn resolve_projected(
     projection: &HttpProjection,
     materialize: bool,
     model: bool,
+    continuation: Option<&AsyncContinuation>,
 ) -> AppResult<crate::services::proxy_service::ProxyTarget> {
     if let Some(binding) = &projection.skill_read {
         binding
@@ -174,7 +193,22 @@ async fn resolve_projected(
             )
             .await?;
     }
-    let before = connection_binding(db, id, &chat.api_key_id).await?;
+    // Use the same exact watch on both sides of credential resolution.
+    // A later foreground turn cannot supply either snapshot.
+    let binding = async || {
+        if let Some(w) = continuation.and_then(AsyncContinuation::workspace_watch) {
+            if w.service_id != id
+                || w.api_key_id != chat.api_key_id
+                || w.conversation_id != chat.conversation_id
+            {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            watch_binding(db, w).await
+        } else {
+            connection_binding(db, id, &chat.api_key_id).await
+        }
+    };
+    let before = binding().await?;
     let mut fresh = if materialize {
         crate::services::proxy_service::resolve_proxy_target_by_user_service_id(
             db,
@@ -246,7 +280,7 @@ async fn resolve_projected(
     let binding_matches = if model {
         super::authority::model_bindings_match(db, id, &chat.api_key_id, &[&before]).await?
     } else {
-        before == connection_binding(db, id, &chat.api_key_id).await?
+        before == binding().await?
     };
     if !binding_matches
         || execution_projection_digest(actual, !actual.credential_deferred)
@@ -622,6 +656,7 @@ async fn check_http_projected_inner(
             path,
             projection,
             !chat.guest && !is_shared_chat(chat) && generation && stateless && !method_override,
+            None,
         )
         .await?;
     }
@@ -732,7 +767,17 @@ async fn check_http_projected_inner(
             }
         }
     }
-    let summary = if raw_inference {
+    let summary = if matches!(
+        target.catalog_slug.as_deref(),
+        Some("api-github" | "api-github-pat")
+    ) && let Some(review) =
+        crate::services::mcp_service::github::review_summary(method, path, body, None)
+    {
+        format!(
+            "{review} using {}",
+            crate::services::assistant_nyxagent::identifier(&target.service.slug)
+        )
+    } else if raw_inference {
         format!(
             "Use {} / {} for this turn",
             crate::services::assistant_nyxagent::identifier(&target.service.slug),
@@ -884,6 +929,7 @@ impl Admission {
             projection,
             true,
             self.operation_identity["kind"] == "raw_inference" && !is_shared_chat(&self.chat),
+            self.async_continuation.as_ref(),
         ))
         .await?;
         self.revalidate(db, &self.connection, Some(target)).await?;

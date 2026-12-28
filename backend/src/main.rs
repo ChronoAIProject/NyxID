@@ -883,14 +883,6 @@ async fn server_run(cli: Cli) {
         config.billing_enabled,
         config.chain_verify_interval_secs,
     );
-    services::chain_verify_service::spawn_chain_verify_worker(
-        db.clone(),
-        audit_chain_hmac_key.clone(),
-        billing_ledger_hmac_key.clone(),
-        config.chain_verify_interval_secs,
-        jobs.chain_verify.clone(),
-    );
-
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("after_workers").await;
 
@@ -1242,6 +1234,16 @@ async fn server_run(cli: Cli) {
             std::time::Duration::from_secs(config.cluster_lease_renew_secs),
         ),
     );
+    services::chain_verify_service::spawn_chain_verify_worker(
+        db.clone(),
+        audit_chain_hmac_key.clone(),
+        billing_ledger_hmac_key.clone(),
+        config.chain_verify_interval_secs,
+        jobs.chain_verify.clone(),
+        pools.metrics.clone(),
+        config.database_max_connections,
+    );
+
     let cluster_slot_manager = services::cluster_slot_service::RenewableSlotManager::new(
         db.clone(),
         replica_identity.coordination_holder(),
@@ -2313,6 +2315,7 @@ async fn server_run(cli: Cli) {
         internal_app,
     );
     services::shutdown::startup::listeners_bound(&shutdown_state, listeners_bound_at);
+    db::background_indexes::start(shutdown_state.db.clone(), &shutdown_state.shutdown);
     #[cfg(all(test, unix))]
     startup_signal_tests::at_step("serving").await;
     let (signal, fresh) = tokio::select! {
@@ -3568,7 +3571,7 @@ mod tests {
                         .header("Access-Control-Request-Method", "PUT")
                         .header(
                             "Access-Control-Request-Headers",
-                            "content-type,x-nyxid-analytics,x-nyxid-analytics-account,dnt,x-nyxid-chat-capabilities",
+                            "content-type,x-nyxid-analytics,x-nyxid-analytics-account,dnt,x-nyxid-chat-capabilities,idempotency-key",
                         )
                         .body(axum::body::Body::empty())
                         .unwrap(),
@@ -3593,6 +3596,7 @@ mod tests {
                 assert!(allowed.contains("x-nyxid-analytics-account"));
                 assert!(allowed.contains("dnt"));
                 assert!(allowed.contains("x-nyxid-chat-capabilities"));
+                assert!(allowed.contains("idempotency-key"));
             } else {
                 assert!(
                     !response

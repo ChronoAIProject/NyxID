@@ -375,21 +375,28 @@ async fn handle_ssh_socket(
     let billing_resolution_user_id = auth_user.proxy_resolution_user_id();
     let session_id = uuid::Uuid::new_v4().to_string();
     let started_at = Instant::now();
-    let route_result = crate::services::assistant_ssh_session::route(
-        &state,
-        session_admission.as_ref(),
+    let route_result = Box::pin(crate::services::node_routing_service::resolve_ssh_route(
+        &state.db,
         &user_id,
         &service_id,
-    )
+        &state.node_ws_manager,
+        session_admission
+            .as_ref()
+            .and_then(|admission| admission.connection()),
+        (!auth_user.allow_all_nodes).then_some(auth_user.allowed_node_ids.as_slice()),
+    ))
     .await;
     let node_route = match route_result {
         Ok(route) => route,
         Err(error) => {
-            tracing::warn!(service_id = %service_id, error = %error, "Failed to resolve SSH node route");
+            let reason = match error {
+                AppError::NodeOffline(_) => error.public_message(),
+                _ => "Failed to resolve SSH route".to_owned(),
+            };
             let _ = socket
                 .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                     code: 1011,
-                    reason: "Failed to resolve SSH route".into(),
+                    reason: reason.into(),
                 })))
                 .await;
             return;
@@ -1318,11 +1325,10 @@ pub(crate) async fn authorize_ssh_access_for_connection(
         }
         Some(connection.user_id.clone())
     } else {
-        crate::services::proxy_service::find_effective_service_owner(
+        crate::services::proxy_service::ssh_service_owner(
             &state.db,
             &resolution_user_id,
-            None,
-            Some(service_id),
+            service_id,
         )
         .await?
     };

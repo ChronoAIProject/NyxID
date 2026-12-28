@@ -64,7 +64,8 @@ function differences(card: Proposal, previous?: Proposal) {
       for (const department of card.plan.departments) {
         const before = departments.get(department.name);
         if (!before) changes.push(t("Added {{name}}", { name: department.name }));
-        else if (before.lead !== department.lead || before.agents.join() !== department.agents.join())
+        else if (before.lead !== department.lead || before.agents.join() !== department.agents.join() ||
+          before.description !== department.description || before.instructions !== department.instructions)
           changes.push(t("Updated {{name}}", { name: department.name }));
         departments.delete(department.name);
       }

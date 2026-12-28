@@ -147,6 +147,16 @@ async fn actual_ssh_http_exact_org_connection_asks_then_dispatches_node_key_and_
 }
 
 #[tokio::test]
+async fn native_ssh_offline_pin_reports_the_node_before_dispatch() {
+    let f = orchestrator_fixture("native_ssh_offline").await;
+    mode(&f, AccessMode::Autopilot).await;
+    let (_, id, node) = ssh_fixture(&f, &f.owner).await;
+    let error = ssh(&f, &id, None).await.unwrap_err();
+    assert!(matches!(error, AppError::NodeOffline(_)));
+    assert!(error.public_message().contains(&node.name));
+}
+
+#[tokio::test]
 async fn native_ssh_held_projection_rejects_connection_replacement() {
     let f = orchestrator_fixture("native_ssh_held_projection").await;
     mode(&f, AccessMode::Autopilot).await;

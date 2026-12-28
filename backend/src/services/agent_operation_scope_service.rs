@@ -9,6 +9,7 @@ use mongodb::{
 use serde::Serialize;
 
 mod discovery;
+pub(super) mod published;
 pub(crate) use discovery::PageRequest;
 
 use crate::{
@@ -522,18 +523,6 @@ pub fn parse_selection_json(
     parse_selection_value(value)
 }
 
-/// Review a proposed first grant before a specialist or grant exists. The
-/// caller resolves the exact grant from the owner's authorization catalog.
-pub(crate) async fn preview_addition(
-    db: &Database,
-    service: &str,
-    platform: bool,
-    ids: &[String],
-) -> AppResult<String> {
-    let scope = compile_addition(db, service, platform, ids, vec![], false).await?;
-    Ok(contract_digest(Some(&scope)))
-}
-
 pub(super) async fn compile_addition(
     db: &Database,
     service: &str,
@@ -609,7 +598,24 @@ async fn compile_for(
         }
         return Ok(None);
     }
-    let catalog_service_id = if holder.platform_service_ids.iter().any(|id| id == service) {
+    let platform = holder.platform_service_ids.iter().any(|id| id == service);
+    let rows = scope_rows(db, service, platform, session).await?;
+    compile_selection(input, choice, rows).map(Some)
+}
+
+struct ScopeRows {
+    catalog_service_id: Option<String>,
+    catalog_slug: Option<String>,
+    endpoints: Vec<ServiceEndpoint>,
+}
+
+async fn scope_rows(
+    db: &Database,
+    service: &str,
+    platform: bool,
+    session: &mut ClientSession,
+) -> AppResult<ScopeRows> {
+    let catalog_service_id = if platform {
         Some(service.to_owned())
     } else {
         db.collection::<UserService>(SERVICES)
@@ -629,10 +635,6 @@ async fn compile_for(
         .session(&mut *session)
         .await?;
     let endpoints: Vec<ServiceEndpoint> = cursor.stream(&mut *session).try_collect().await?;
-    if !input.rules.is_empty() && !endpoints.is_empty() {
-        return Err(ScopeReason::RulesInvalid
-            .invalid("Select stable endpoint IDs when endpoint rows exist"));
-    }
     let catalog_slug = if let Some(id) = &catalog_service_id {
         db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
             .find_one(doc! {"_id": id})
@@ -642,6 +644,27 @@ async fn compile_for(
     } else {
         None
     };
+    Ok(ScopeRows {
+        catalog_service_id,
+        catalog_slug,
+        endpoints,
+    })
+}
+
+fn compile_selection(
+    input: &OperationSelection,
+    choice: EndpointChoice<'_>,
+    rows: ScopeRows,
+) -> AppResult<AgentOperationScope> {
+    let ScopeRows {
+        catalog_service_id,
+        catalog_slug,
+        endpoints,
+    } = rows;
+    if !input.rules.is_empty() && !endpoints.is_empty() {
+        return Err(ScopeReason::RulesInvalid
+            .invalid("Select stable endpoint IDs when endpoint rows exist"));
+    }
     let snapshot;
     let input = if let EndpointChoice::ReadOnly(previous) = choice {
         snapshot = read_only_selection(input, previous, &endpoints, catalog_slug.as_deref())?;
@@ -721,13 +744,13 @@ async fn compile_for(
             operations.push(operation);
         }
     }
-    Ok(Some(AgentOperationScope {
+    Ok(AgentOperationScope {
         revision: input.expected_revision.checked_add(1).ok_or_else(|| {
             ScopeReason::Conflict.conflict(input.expected_revision, input.expected_revision)
         })?,
         catalog_service_id,
         operations,
-    }))
+    })
 }
 
 fn published_effect_class(
@@ -893,16 +916,17 @@ pub async fn set<'a>(
     Ok(agent)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct OperationOption {
     pub endpoint_id: String,
     pub method: String,
     pub path: String,
+    #[schema(required)]
     pub summary: Option<String>,
     pub read_only: bool,
     pub changes_existing: bool,
 }
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ServiceOptions {
     pub service_id: String,
     pub service_slug: String,
@@ -913,6 +937,7 @@ pub struct ServiceOptions {
     pub endpoint_ids: Vec<String>,
     pub rules: Vec<ProxyOperationRule>,
     /// Saved value limits per selected endpoint ID; clients send them back.
+    #[schema(value_type = std::collections::BTreeMap<String, crate::api_docs::OperationInputs>)]
     pub inputs: std::collections::BTreeMap<String, nyxid_permissions::values::InputRules>,
     pub operations: Vec<OperationOption>,
 }

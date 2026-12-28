@@ -3,6 +3,7 @@
   "\"{{service_name}}\"": "“{{service_name}}”",
   "? The requester will need to request approval again.": "的授权吗？请求者需要再次申请审批。",
   "A service can hold {{max}} rules. Set fewer actions individually.": "一个服务最多可包含 {{max}} 条规则。请减少单独设置的操作。",
+  "Acceptance criteria": "验收标准",
   "Across conversations with the same audience": "具有相同受众的会话",
   "Across my private conversations": "我的所有私密会话",
   "Add GCP service account": "添加 GCP 服务账号",

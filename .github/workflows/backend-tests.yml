@@ -62,7 +62,7 @@ jobs:
           incremental: 'false'
       - name: Prepare backend memory reserve
         run: bash .github/scripts/prepare-backend-runner.sh
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: ${{ inputs.coverage && 'cargo-llvm-cov@0.9.4,cargo-nextest@0.9.146' || 'cargo-nextest@0.9.146' }}
       - name: Check RCI backend boundary
@@ -128,6 +128,35 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  management-api:
+    name: Rust management API
+    needs: build
+    if: '!inputs.coverage'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+        with:
+          tool: cargo-nextest@0.9.146
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: backend-test-build-archive
+      - name: Check the generated Rust management API against the server
+        run: |
+          export NYXID_API_OPENAPI_OUT="$RUNNER_TEMP/nyxid-openapi.json"
+          cargo nextest run --archive-file backend-tests.tar.zst \
+            --workspace-remap "$GITHUB_WORKSPACE" --profile ci \
+            --no-tests=fail -E 'test(=api_docs::contract_tests::document_size_and_build_time)'
+          if ! python3 crates/nyxid-api/generate.py --check < "$NYXID_API_OPENAPI_OUT"; then
+            echo '::error file=crates/nyxid-api/src/wire.rs::Regenerate with python3 crates/nyxid-api/generate.py < "$NYXID_API_OPENAPI_OUT" (see docs/RUST_API.md).'
+            exit 1
+          fi
+
   billing-smoke:
     name: Billing route coverage smoke
     needs: build
@@ -145,7 +174,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: '1.100.1'
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-nextest@0.9.146
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -193,7 +222,7 @@ jobs:
         with:
           toolchain: '1.100.1'
           components: ${{ inputs.coverage && 'llvm-tools-preview' || '' }}
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: ${{ inputs.coverage && 'cargo-llvm-cov@0.9.4,cargo-nextest@0.9.146' || 'cargo-nextest@0.9.146' }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -275,7 +304,7 @@ jobs:
 
   report:
     name: Verify complete suite
-    needs: [build, billing-smoke, run]
+    needs: [build, billing-smoke, management-api, run]
     if: always() && !cancelled() && needs.build.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -345,6 +374,15 @@ jobs:
       - name: Verify full ordinary test inventory
         if: '!inputs.coverage'
         run: python3 .github/scripts/backend_shards.py test-inventory.json results --count "$SHARD_COUNT"
+      - name: Require the generated management API to match
+        if: always() && !inputs.coverage
+        env:
+          API_RESULT: ${{ needs.management-api.result }}
+        run: |
+          if [[ "$API_RESULT" != success ]]; then
+            echo '::error::Rust management API check did not pass. For a stale client run python3 crates/nyxid-api/generate.py < "$NYXID_API_OPENAPI_OUT" (see docs/RUST_API.md).'
+            exit 1
+          fi
       - name: Verify inventory and stage all coverage counters
         if: inputs.coverage
         run: >-
@@ -368,7 +406,7 @@ jobs:
         with:
           toolchain: '1.100.1'
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         if: inputs.coverage
         with:
           tool: cargo-llvm-cov@0.9.4

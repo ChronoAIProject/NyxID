@@ -156,6 +156,7 @@ async fn holdless_wallet_ack_retention_and_original_day_rollup() {
 }
 async fn afterlife(wallet: bool) {
     let f = Fixture::new().await;
+    usage_rollup::ensure_indexes(&f.db).await.unwrap();
     open(&f, wallet).await;
     dead(&f).await;
     seed_terminal(&f).await;

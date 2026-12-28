@@ -43,6 +43,9 @@ pub struct Proposal {
     pub write_attempts: std::collections::BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect: Option<Reconnect>,
+    /// Present only on the pending or reviewed head of a connected app plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_plan: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

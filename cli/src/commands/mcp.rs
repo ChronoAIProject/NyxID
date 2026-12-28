@@ -231,7 +231,7 @@ async fn run_command(
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&catalog)?),
                 OutputFormat::Table => {
                     let mut table = comfy_table::Table::new();
-                    table.load_preset(comfy_table::presets::UTF8_FULL_CONDENSED);
+                    table.load_style(comfy_table::presets::UTF8_FULL_CONDENSED);
                     table.set_header(["Service", "Slug", "Operations", "Generic proxy"]);
                     if let Some(services) = catalog["services"].as_array() {
                         for service in services {

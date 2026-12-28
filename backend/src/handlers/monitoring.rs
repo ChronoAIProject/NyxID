@@ -28,6 +28,7 @@ pub struct MonitoringResponse {
     pub can_manage: bool,
     pub can_probe: bool,
     pub status: ProbeResult,
+    #[schema(required)]
     pub configuration: Option<Configuration>,
 }
 
@@ -106,7 +107,7 @@ fn audit(state: &AppState, auth: &AuthUser, service_id: &str, action: &str, revi
     );
 }
 
-#[utoipa::path(get, path = "/api/v1/keys/{id}/monitoring", params(("id" = String, Path, description = "Exact UserService UUID")), responses((status = 200, body = MonitoringResponse), (status = 404, description = "Not found or monitoring_not_configured"), (status = 503, description = "Monitoring unavailable")), tag = "Keys")]
+#[utoipa::path(get, operation_id = "monitoring_get", path = "/api/v1/keys/{key_id}/monitoring", params(("key_id" = String, Path, description = "Exact UserService UUID")), responses((status = 200, body = MonitoringResponse), (status = 404, description = "Not found or monitoring_not_configured"), (status = 503, description = "Monitoring unavailable")), tag = "Keys")]
 pub async fn get(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -134,7 +135,7 @@ pub async fn get(
     }))
 }
 
-#[utoipa::path(put, path = "/api/v1/keys/{id}/monitoring", params(("id" = String, Path)), request_body = WriteConfig, responses((status = 200, body = Configuration), (status = 409, description = "Revision conflict")), tag = "Keys")]
+#[utoipa::path(put, path = "/api/v1/keys/{key_id}/monitoring", params(("key_id" = String, Path)), request_body = WriteConfig, responses((status = 200, body = Configuration), (status = 409, description = "Revision conflict")), tag = "Keys")]
 pub async fn save(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -156,7 +157,7 @@ pub async fn save(
     Ok(Json(result))
 }
 
-#[utoipa::path(delete, path = "/api/v1/keys/{id}/monitoring", params(("id" = String, Path), ("revision" = i64, Query)), responses((status = 200, body = Configuration), (status = 409, description = "Revision conflict")), tag = "Keys")]
+#[utoipa::path(delete, path = "/api/v1/keys/{key_id}/monitoring", params(("key_id" = String, Path), ("revision" = i64, Query)), responses((status = 200, body = Configuration), (status = 409, description = "Revision conflict")), tag = "Keys")]
 pub async fn clear(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -178,7 +179,7 @@ pub async fn clear(
     Ok(Json(result))
 }
 
-#[utoipa::path(post, path = "/api/v1/keys/{id}/monitoring/validate", params(("id" = String, Path)), request_body = OwnerConfig, responses((status = 200, body = ProbeResult)), tag = "Keys")]
+#[utoipa::path(post, path = "/api/v1/keys/{key_id}/monitoring/validate", params(("key_id" = String, Path)), request_body = OwnerConfig, responses((status = 200, body = ProbeResult)), tag = "Keys")]
 pub async fn validate(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -200,7 +201,7 @@ pub async fn validate(
     Ok(Json(result))
 }
 
-#[utoipa::path(post, path = "/api/v1/keys/{id}/monitoring/probe", params(("id" = String, Path)), responses((status = 200, body = ProbeResult)), tag = "Keys")]
+#[utoipa::path(post, path = "/api/v1/keys/{key_id}/monitoring/probe", params(("key_id" = String, Path)), responses((status = 200, body = ProbeResult)), tag = "Keys")]
 pub async fn probe(
     State(state): State<AppState>,
     auth: AuthUser,

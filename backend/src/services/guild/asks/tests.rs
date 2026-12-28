@@ -710,6 +710,79 @@ async fn no_model_and_approval_needed_are_passed_on_without_a_work_run() {
 }
 
 #[tokio::test]
+async fn escalation_during_admission_never_starts_a_model() {
+    scenario(async |c| {
+        c.routing(2, false);
+        c.push(1).await;
+        c.stub.move_ask_on_read.store(3, SeqCst);
+        c.run().await;
+        assert_eq!(c.stub.move_ask_on_read.load(SeqCst), 0);
+        assert!(generated().is_empty());
+        assert!(sent(&c).is_empty());
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn switching_off_during_generation_keeps_only_the_original_conditional_answer() {
+    scenario(async |c| {
+        c.routing(2, false);
+        c.push(1).await;
+        let hold = Arc::new((Notify::new(), Notify::new()));
+        let answer = HOLD.scope(hold.clone(), Box::pin(c.run()));
+        let switch = async {
+            hold.0.notified().await;
+            c.stub.switch_off_now.store(true, SeqCst);
+            c.state
+                .db
+                .collection::<Share>(guild_share::COLLECTION_NAME)
+                .update_one(
+                    doc! {"user_id":&c.owner},
+                    doc! {"$set":{"status":"disabled"}},
+                )
+                .await
+                .unwrap();
+            let mut event = c.event.clone();
+            event["revision"] = json!(2);
+            event["to"] = json!({"type":"member","id":c.stub.owner_member()});
+            event["pass_reason"] = json!("agent_stopped");
+            event["escalated_from"] = party();
+            {
+                let mut data = c.stub.ask_data.lock().unwrap();
+                let ask = data
+                    .get_mut(&format!("/v1/workspaces/{}/asks/{}", id("wsp"), id("ask")))
+                    .unwrap();
+                for key in ["revision", "to", "pass_reason", "escalated_from"] {
+                    ask[key] = event[key].clone();
+                }
+            }
+            push(&c.state, 2, "ask.escalated", event).await;
+            c.stub.ask_status.store(503, SeqCst);
+            hold.1.notify_one();
+        };
+        tokio::join!(answer, Box::pin(switch));
+        let rows = store::jobs(&c.state.db);
+        let row = rows.find_one(doc! {}).await.unwrap().unwrap();
+        assert_eq!(row.phase, "sending");
+        assert_eq!(sent(&c).len(), 1);
+        assert_eq!(sent(&c)[0]["revision"], 1);
+        assert_eq!(sent(&c)[0]["answer"]["assignee"], party());
+        c.expire(&row).await;
+        c.run().await;
+        assert_eq!(generated().len(), 1);
+        assert_eq!(sent(&c).len(), 2);
+        assert_eq!(sent(&c)[0], sent(&c)[1]);
+        assert_eq!(
+            rows.find_one(doc! {}).await.unwrap().unwrap().phase,
+            "ended"
+        );
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn moved_answer_is_discarded_and_an_older_service_keeps_its_escalation_timer() {
     scenario(async |mut c| {
         // The service moves the ask between getAsk and answerAsk.
@@ -853,6 +926,33 @@ async fn eight_items_route_and_review_without_using_work_starts() {
         assert_eq!(store::jobs(db).count_documents(doc!{"root":id("wrk"),"phase":"ended"}).await.unwrap(),16);
         c.close().await;
     }).await;
+}
+
+#[test]
+fn answers_and_reviews_allow_code_examples_but_refuse_tokens() {
+    let key = format!("nyxid_ag_{}", uuid::Uuid::new_v4().simple());
+    for (text, allowed) in [
+        ("Check nyxid_ag_ and password: first.", true),
+        (key.as_str(), false),
+    ] {
+        for (kind, answer) in [
+            (
+                context::Kind::Question,
+                json!({"kind":"question","text":text}),
+            ),
+            (
+                context::Kind::Review,
+                json!({"kind":"review","verdict":"request_changes","feedback":text}),
+            ),
+        ] {
+            let input = context::Input {
+                kind,
+                root: None,
+                payload: Value::Null,
+            };
+            assert_eq!(turn::parse(&input, &answer.to_string()).is_ok(), allowed);
+        }
+    }
 }
 
 #[test]

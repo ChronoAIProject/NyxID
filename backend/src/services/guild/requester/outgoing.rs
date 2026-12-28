@@ -10,10 +10,32 @@ use guild_client::contract::{
 };
 use zeroize::Zeroizing;
 
+pub(super) fn paused(name: &str) -> String {
+    format!("{name} is paused. Give it work instead, or ask somebody else.")
+}
+
+pub(super) async fn paused_target(a: &Access, row: &Link) -> String {
+    let label = match row.communication.as_ref() {
+        Some(Communication::Coordinator { agent } | Communication::Question { agent, .. }) => {
+            contacts::agent_label(a, agent).await.ok()
+        }
+        _ => None,
+    };
+    paused(
+        label
+            .as_ref()
+            .map_or("This agent", |label| label.name.as_str()),
+    )
+}
+
 pub(super) fn message_text(args: &Value) -> AppResult<&str> {
     args["text"]
         .as_str()
-        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 8000 && !team::looks_secret(s))
+        .filter(|s| {
+            !s.trim().is_empty()
+                && s.chars().count() <= 8000
+                && team::workspace_credential(s).is_none()
+        })
         .ok_or_else(|| AppError::ValidationError("Use a short message without credentials.".into()))
 }
 
@@ -46,6 +68,9 @@ pub(super) async fn tool(
                     };
                     let mut row =
                         json!({"contact":c.key,"name":c.label.text(),"relationship":kind});
+                    if let Some(title) = c.title {
+                        row["title"] = json!(title);
+                    }
                     if let Some(owner) = &c.label.owner {
                         a.names.attach(&mut row, &a.giver, owner);
                     }
@@ -131,6 +156,12 @@ pub(super) async fn tool(
         .find_one(doc! {"_id":saved,"user_id":&share.user_id,"conversation_id":&thread.id})
         .await?
         .ok_or_else(invalid)?;
+    if row.reason.as_deref() == Some("agent_paused") {
+        return Ok((
+            json!({"error":"agent_paused","message":paused_target(a,&row).await}),
+            true,
+        ));
+    }
     Ok(outcome(&row))
 }
 
@@ -139,6 +170,7 @@ pub(super) const LIMIT_NOTICE: &str =
 
 fn outcome(row: &Link) -> (Value, bool) {
     match row.reason.as_deref() {
+        Some("run_ended") => (json!({"error":"run_ended","message":contacts::ENDED}), true),
         Some("sent") => (json!({"sent":true,"status":"accepted"}), false),
         Some(code) if let Some(message) = super::super::refusals::message(code) => {
             (json!({"error":"limit_reached","message":message}), true)
@@ -313,6 +345,7 @@ async fn operation(
     a: &Access,
     row: &Link,
     edge: &Communication,
+    thread: &AssistantConversation,
     run: Option<&Run>,
     text: String,
 ) -> AppResult<Result<Option<Ask>, guild_client::Error>> {
@@ -361,6 +394,7 @@ async fn operation(
                     &a.workspace,
                     &id,
                     &CreateAsk {
+                        extensions: Default::default(),
                         to: Party::Agent(target.ok_or_else(invalid)?),
                         text,
                         choices: vec![],
@@ -377,12 +411,19 @@ async fn operation(
             }
             store::dispatch(db, row).await?;
             a.client
-                .ask_coordinator(&a.workspace, &AskCoordinator { text }, &row.id)
+                .ask_coordinator(
+                    &a.workspace,
+                    &AskCoordinator {
+                        text,
+                        extensions: Default::default(),
+                    },
+                    &row.id,
+                )
                 .await
                 .map(Some)
         }
         _ => {
-            let (item, to) = Box::pin(contacts::destination(db, a, row, run, edge)).await?;
+            let (item, to) = Box::pin(contacts::destination(db, a, row, thread, run, edge)).await?;
             store::dispatch(db, row).await?;
             let result = client
                 .send_guidance(
@@ -486,10 +527,14 @@ async fn dispatch(state: &AppState, db: &Database, row: &Link) -> AppResult<Opti
     {
         return Err(invalid());
     }
-    let result = Box::pin(operation(db, &a, row, edge, parent.as_ref(), text)).await?;
+    let result = Box::pin(operation(db, &a, row, edge, &thread, parent.as_ref(), text)).await;
     let reason = match result {
-        Ok(None) => "sent",
-        Ok(Some(ask)) => {
+        Err(AppError::ValidationError(_)) if matches!(edge, Communication::Part { .. }) => {
+            "run_ended"
+        }
+        Err(e) => return Err(e),
+        Ok(Ok(None)) => "sent",
+        Ok(Ok(Some(ask))) => {
             if ask.work_item_id.as_ref().map(|id| id.as_str()) != edge.item()
                 || ask.from != Actor::Agent(a.creator.clone())
             {
@@ -506,7 +551,7 @@ async fn dispatch(state: &AppState, db: &Database, row: &Link) -> AppResult<Opti
                 .await?;
             return Ok(None);
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let retry = a.directory.retry_after(&e);
             if let Some(parent) = parent
                 && e.ends_run()
@@ -518,7 +563,18 @@ async fn dispatch(state: &AppState, db: &Database, row: &Link) -> AppResult<Opti
             if let Some(wait) = retry {
                 return Ok(Some(wait));
             }
-            if let Some(code) = super::super::refusals::remote(&e) {
+            if matches!(edge, Communication::Part { .. })
+                && matches!(&e, guild_client::Error::Refused(r)
+                if r.problem.status == 409 && r.problem.code == guild_client::contract::error::ErrorCode::InvalidState)
+            {
+                "run_ended"
+            } else if edge.question()
+                && matches!(&e, guild_client::Error::Refused(r)
+                if r.problem.status == 409 && r.problem.code == guild_client::contract::error::ErrorCode::InvalidState
+                && r.problem.conflict.as_ref().and_then(|c|c.status.as_deref())==Some("paused"))
+            {
+                "agent_paused"
+            } else if let Some(code) = super::super::refusals::remote(&e) {
                 code
             } else if matches!(edge, Communication::Coordinator { .. }) && worker::denied(&e) {
                 "coordinator_denied"
@@ -527,11 +583,12 @@ async fn dispatch(state: &AppState, db: &Database, row: &Link) -> AppResult<Opti
             }
         }
     };
-    if (reason == "limit_reached" || super::super::refusals::message(reason).is_some())
+    if (matches!(reason, "limit_reached" | "agent_paused" | "run_ended")
+        || super::super::refusals::message(reason).is_some())
         && row.epoch > 1
         && !edge.waiting()
     {
-        // The tool already returned a pending receipt. Report a later limit
+        // The tool already returned a pending receipt. Report a later refusal
         // through the exact turn or its transcript, never a new model turn.
         // A blocking question instead returns its refusal in synthesis.
         let key = digest(&format!("{}:limit", row.id));

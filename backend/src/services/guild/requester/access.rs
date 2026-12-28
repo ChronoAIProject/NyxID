@@ -83,7 +83,7 @@ pub(super) fn share_filter(row: &Link) -> Document {
 
 // Read publication state and the binding together. A refresh may finish
 // between two reads, and is never authority to deliver the pending content.
-async fn current(db: &Database, row: &Link) -> AppResult<Share> {
+async fn current(db: &Database, row: &Link, usage: Usage) -> AppResult<Share> {
     let mut filter = share_filter(row);
     filter.remove("observed_generation");
     filter.insert(
@@ -96,7 +96,11 @@ async fn current(db: &Database, row: &Link) -> AppResult<Share> {
         .find_one(filter)
         .await?
         .ok_or_else(invalid)?;
-    if share.status != guild_share::Status::Active {
+    if share.status != guild_share::Status::Active
+        && !(usage == Usage::Notice
+            && share.status == guild_share::Status::Disabled
+            && share.may_be_live)
+    {
         return Err(deferred());
     }
     if share.observed_generation != Some(row.generation) {
@@ -116,10 +120,37 @@ pub(super) async fn thread(db: &Database, row: &Link) -> AppResult<AssistantConv
     chat::get(db, &row.user_id, &row.conversation_id).await
 }
 
+// A switch stops generation. It does not withdraw the person's access
+// to an already linked result. Never use this exception for held work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Usage {
+    Act,
+    Notice,
+}
+
+impl Usage {
+    pub(super) fn delivery(row: &Link) -> Self {
+        if row.parent.is_none() && row.owner_kind.is_person() && row.phase == "linked" {
+            Self::Notice
+        } else {
+            Self::Act
+        }
+    }
+}
+
 pub(super) async fn local(
     db: &Database,
     row: &Link,
     thread: &AssistantConversation,
+) -> AppResult<()> {
+    local_for(db, row, thread, Usage::Act).await
+}
+
+pub(super) async fn local_for(
+    db: &Database,
+    row: &Link,
+    thread: &AssistantConversation,
+    usage: Usage,
 ) -> AppResult<()> {
     ready(db).await?;
     if !matches(row, thread)
@@ -131,7 +162,7 @@ pub(super) async fn local(
     {
         return Err(invalid());
     }
-    let share = current(db, row).await?;
+    let share = current(db, row, usage).await?;
     if !super::super::organization::eligible(db, &share).await? {
         return Err(invalid());
     }
@@ -178,7 +209,17 @@ pub(super) async fn fence(
     row: &Link,
     thread: &AssistantConversation,
 ) -> AppResult<()> {
-    local(db, row, thread).await?;
+    fence_for(db, tx, row, thread, Usage::Act).await
+}
+
+pub(super) async fn fence_for(
+    db: &Database,
+    tx: &mut ClientSession,
+    row: &Link,
+    thread: &AssistantConversation,
+    usage: Usage,
+) -> AppResult<()> {
+    local_for(db, row, thread, usage).await?;
     erasure_admission::fence_in_session(db, &row.user_id, tx).await?;
     if row.owner_kind.is_person() {
         crate::services::org_membership_authority::fence_live_member(db, &row.user_id, tx).await?;
@@ -197,9 +238,15 @@ pub(super) async fn fence(
     {
         return Err(invalid());
     }
+    let mut filter = share_filter(row);
+    if usage == Usage::Notice {
+        filter.insert("status", doc! {"$in":["active","disabled"]});
+        filter.insert("may_be_live", true);
+        filter.insert("ended_generation", doc! {"$ne":row.generation});
+    }
     if db
         .collection::<Share>(guild_share::COLLECTION_NAME)
-        .update_one(share_filter(row), doc! {"$inc":{"work_revision":1_i64}})
+        .update_one(filter, doc! {"$inc":{"work_revision":1_i64}})
         .session(&mut *tx)
         .await?
         .matched_count
@@ -264,6 +311,7 @@ fn directory_error(e: super::super::directory::DirectoryError) -> AppError {
 
 pub(super) struct Access {
     pub share: Share,
+    pub notice_only: bool,
     pub directory: Directory,
     pub client: Client,
     pub workspace: WorkspaceId,
@@ -275,13 +323,41 @@ pub(super) struct Access {
     mode: Option<crate::models::assistant_settings::AccessMode>,
     pub info: guild_client::contract::org::Workspace,
 }
+pub(super) fn department_member(
+    d: &guild_client::contract::org::Department,
+    agent: &AgentId,
+) -> bool {
+    d.state == guild_client::contract::org::Lifecycle::Active
+        && (d.leader.as_ref().and_then(|l| l.agent()) == Some(agent)
+            || d.members
+                .iter()
+                .any(|p| matches!(p, Party::Agent(id) if id == agent)))
+}
+
 impl Access {
     pub async fn load(state: &AppState, row: &Link) -> AppResult<Self> {
-        Self::read_link(state, row, false).await
+        Self::read_link(state, row, false, Usage::Act).await
     }
-    pub async fn read_link(state: &AppState, row: &Link, labels: bool) -> AppResult<Self> {
-        let share = current(&state.db, row).await?;
-        Self::resolve(state, &share, labels).await
+
+    pub async fn delivery(state: &AppState, row: &Link, labels: bool) -> AppResult<Self> {
+        Self::read_link(state, row, labels, Usage::delivery(row)).await
+    }
+
+    async fn read_link(
+        state: &AppState,
+        row: &Link,
+        labels: bool,
+        usage: Usage,
+    ) -> AppResult<Self> {
+        let share = current(&state.db, row, usage).await?;
+        Self::resolve_for(
+            state,
+            &share,
+            labels,
+            usage,
+            row.parent.is_some() && matches!(row.phase.as_str(), "linked" | "ended"),
+        )
+        .await
     }
 
     pub async fn for_share(state: &AppState, share: &Share) -> AppResult<Self> {
@@ -289,13 +365,22 @@ impl Access {
     }
 
     pub async fn resolve(state: &AppState, share: &Share, labels: bool) -> AppResult<Self> {
+        Self::resolve_for(state, share, labels, Usage::Act, false).await
+    }
+
+    async fn resolve_for(
+        state: &AppState,
+        share: &Share,
+        labels: bool,
+        usage: Usage,
+        child_return: bool,
+    ) -> AppResult<Self> {
         if share.organization.is_some()
             && !super::super::organization::eligible(&state.db, share).await?
         {
             return Err(invalid());
         }
         let owner = &share.user_id;
-        let agent = share.agent_id.as_str();
         let remote = share.remote_id.as_deref().ok_or_else(invalid)?;
         let runtime = share.runtime_id.as_str();
         let workspace = share.workspace_id.as_str();
@@ -324,8 +409,9 @@ impl Access {
                 b.names.organization(&state.db, owner, &b.info.owner).await;
             }
         }
-        let access = Self {
+        let mut access = Self {
             share: share.clone(),
+            notice_only: false,
             names: b.names,
             profiles: Default::default(),
             directory,
@@ -337,23 +423,41 @@ impl Access {
             shared_targets,
             mode: share.organization.as_ref().map(|consent| consent.mode),
         };
-        let a = access
+        if !access.creator_active().await? {
+            if child_return {
+                // The held parent keeps the receipt until it can resume.
+                return Err(AppError::RateLimitedWithRetry {
+                    retry_after: limits::SYNC_SWEEP.as_secs(),
+                });
+            }
+            if usage != Usage::Notice {
+                return Err(invalid());
+            }
+            access.notice_only = true;
+        } else if share.status == guild_share::Status::Disabled {
+            // Wait for publication of the newly enabled agent.
+            return Err(deferred());
+        }
+        Ok(access)
+    }
+
+    pub async fn creator_active(&self) -> AppResult<bool> {
+        let a = self
             .directory
             .client
-            .get_agent(&access.workspace, &access.creator, &Default::default())
+            .get_agent(&self.workspace, &self.creator, &Default::default())
             .await
-            .map_err(|e| access.error(e))?;
-        if a.id != access.creator
-            || a.external_id != agent
-            || a.runtime_id.as_str() != runtime
-            || !a.enabled
-            || a.state != AgentState::Active
-            || a.owner != b.owner
-            || a.access != assignment::remote(share.access)
+            .map_err(|e| self.error(e))?;
+        if a.id != self.creator
+            || a.external_id != self.share.agent_id
+            || a.runtime_id.as_str() != self.share.runtime_id
+            || !matches!(a.state, AgentState::Active | AgentState::Paused)
+            || a.owner != self.giver
+            || a.access != assignment::remote(self.share.access)
         {
             return Err(invalid());
         }
-        Ok(access)
+        Ok(a.enabled && a.state == AgentState::Active)
     }
 
     pub async fn mode(
@@ -397,24 +501,49 @@ impl Access {
         }
         assignment::check(target)
     }
+
+    fn target_error(&self, e: guild_client::Error) -> TargetError {
+        if let Some(delay) = self.directory.retry_after(&e) {
+            TargetError::Retry(delay)
+        } else if matches!(&e, guild_client::Error::Refused(r) if matches!(r.problem.status, 403 | 404))
+        {
+            // Only a definite refusal from the service settles the target.
+            TargetError::Refused(Refusal::Unavailable)
+        } else {
+            TargetError::Retry(Duration::ZERO)
+        }
+    }
+
+    pub async fn department(
+        &self,
+        id: &guild_client::contract::ids::DepartmentId,
+        agent: &AgentId,
+    ) -> Result<String, TargetError> {
+        let d = self
+            .client
+            .get_department(&self.workspace, id)
+            .await
+            .map_err(|e| self.target_error(e))?;
+        if d.id != *id || !department_member(&d, agent) {
+            return Err(TargetError::Refused(Refusal::Unavailable));
+        }
+        Ok(goals::facts::text(&d.name, 100))
+    }
+
     pub async fn eligible_target(
         &self,
         target: &AgentId,
         work: StartFor,
     ) -> Result<Target, TargetError> {
-        let agent = Box::pin(assignment::target(&self.client, &self.workspace, work, target))
-            .await
-            .map_err(|e| {
-                if let Some(delay) = self.directory.retry_after(&e) {
-                    TargetError::Retry(delay)
-                } else if matches!(&e, guild_client::Error::Refused(r) if matches!(r.problem.status, 403 | 404)) {
-                    // Only a definite refusal from the service settles the target.
-                    TargetError::Refused(Refusal::Unavailable)
-                } else {
-                    TargetError::Retry(Duration::ZERO)
-                }
-            })?
-            .ok_or(TargetError::Retry(Duration::ZERO))?;
+        let agent = Box::pin(assignment::target(
+            &self.client,
+            &self.workspace,
+            work,
+            target,
+        ))
+        .await
+        .map_err(|e| self.target_error(e))?
+        .ok_or(TargetError::Retry(Duration::ZERO))?;
         self.allowed(&agent).map_err(TargetError::Refused)?;
         Ok(Target {
             wait: assignment::wait(&agent),

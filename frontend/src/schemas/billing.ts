@@ -148,6 +148,7 @@ export const billingUsageRowSchema = z.object({
   lago_acked: z.boolean(),
   /** False when the row comes from a permanent summary without request detail. */
   detail_retained: z.boolean().optional().default(true),
+  summarized_for_volume: z.boolean().optional(),
   billable: z.boolean().optional().default(true),
   estimated_credits_micros: z.number().int().nullable().optional(),
   token_breakdown: billingTokenBreakdownSchema.nullable().optional(),

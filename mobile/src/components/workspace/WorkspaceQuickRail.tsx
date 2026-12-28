@@ -61,9 +61,10 @@ export type WorkspaceQuickRailActions = {
 export function quickRailNotificationsLabel(
   t: (phrase: string, values?: Record<string, string | number>) => string,
   unread: number,
+  truncated = false,
 ) {
   return unread > 0
-    ? t("Notifications, {{unread}} unread", { unread })
+    ? t("Notifications, {{unread}} unread", { unread: truncated ? `${unread}+` : unread })
     : t("Notifications");
 }
 
@@ -139,7 +140,7 @@ export function WorkspaceQuickRail({
       key={entry.key}
       label={
         entry.kind === "destination" && entry.id === "notifications"
-          ? quickRailNotificationsLabel(t, notifications.unread)
+          ? quickRailNotificationsLabel(t, notifications.unread, notifications.truncated)
           : entry.label
       }
       onPress={() => onOpen(entry.item)}

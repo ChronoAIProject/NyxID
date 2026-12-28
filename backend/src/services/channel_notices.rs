@@ -5,6 +5,24 @@ use crate::{
 };
 use bson::doc;
 
+pub(crate) fn ui_language(tag: &str) -> NoticeLanguage {
+    let tag = tag.to_ascii_lowercase();
+    let mut parts = tag.split('-');
+    if parts.next() != Some("zh") {
+        return NoticeLanguage::English;
+    }
+    let mut language = NoticeLanguage::Simplified;
+    for part in parts {
+        match part {
+            "hant" => return NoticeLanguage::Traditional,
+            "hans" => return NoticeLanguage::Simplified,
+            "tw" | "hk" | "mo" => language = NoticeLanguage::Traditional,
+            _ => {}
+        }
+    }
+    language
+}
+
 pub(crate) async fn chat_language(
     db: &mongodb::Database,
     channel_id: &str,

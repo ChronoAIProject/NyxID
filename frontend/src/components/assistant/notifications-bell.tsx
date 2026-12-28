@@ -32,7 +32,8 @@ export function NotificationsBell() {
   const unread = summary.data?.unread_count ?? 0;
   const needsDecision = summary.data?.needs_decision_count ?? 0;
   const count = unread > 0 ? unread : needsDecision;
-  const label = notificationBellLabel(unread, needsDecision);
+  const truncated = summary.data?.unread_count_truncated && unread > 0;
+  const label = notificationBellLabel(unread, needsDecision, truncated);
   const active = current.panel === "notifications";
   return (
     <HeaderTooltipGroup>
@@ -65,7 +66,7 @@ export function NotificationsBell() {
                       : "bg-primary text-primary-foreground",
                   )}
                 >
-                  {notificationBadgeText(count)}
+                  {notificationBadgeText(count, truncated)}
                 </span>
               ) : null}
             </span>

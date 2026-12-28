@@ -325,7 +325,7 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "- In private read all owner workspaces, whoever coordinates. For status first call nyxid__guild_list_workspaces. On confirmed empty offer setup. ",
     "For stuck tasks use nyxid__guild_list_open_work. Never use chat or nyxid__task_status. Flag failed or partial reads. ",
     "Use nyxid__guild_create_work once per goal. Give key and Map link.\n",
-    "Recurring goals need nyxid__workspace_recurring. NyxBot schedules cannot start goals.\n",
+    "Only nyxid__workspace_recurring can propose recurring goals and GitHub issue work.\n",
     "\n",
     "How to work\n",
     "1. Look. The initial tools are a subset. Call visible tools directly. For other known ",
@@ -1142,6 +1142,7 @@ pub const MAX_ALSO_DELIVER: usize = 4;
 pub(crate) struct PostTurnReply {
     pub text: String,
     pub status: String,
+    pub error_code: Option<String>,
     #[serde(default)]
     pub post_turn_deliver_also: Vec<ChannelOrigin>,
 }
@@ -1160,7 +1161,7 @@ pub(crate) async fn post_turn_reply(
             conversation_id,
             turn_id,
         ))
-        .projection(doc! {"text": 1, "status": 1, "post_turn_deliver_also": 1})
+        .projection(doc! {"text": 1, "status": 1, "error_code": 1, "post_turn_deliver_also": 1})
         .await?)
 }
 
@@ -2805,8 +2806,7 @@ pub async fn reset_context(db: &Database, user_id: &str, id: &str) -> AppResult<
         .map_err(transactions::map_transaction_error)
 }
 
-/// Read metadata and its page from one MongoDB transaction snapshot so a reload
-/// never observes a cleared fence without the reply that cleared it.
+#[cfg(test)]
 pub async fn history_page(
     db: &Database,
     user_id: &str,
@@ -2814,24 +2814,64 @@ pub async fn history_page(
     limit: i64,
     before: Option<i64>,
 ) -> AppResult<(AssistantConversation, Vec<AssistantMessage>)> {
+    let (row, messages, _) = history_with_cards(db, user_id, id, limit, before, false).await?;
+    Ok((row, messages))
+}
+
+/// Read metadata and its page from one MongoDB transaction snapshot so a reload
+/// never observes a cleared fence without the reply that cleared it.
+pub(crate) async fn history_with_cards(
+    db: &Database,
+    user_id: &str,
+    id: &str,
+    limit: i64,
+    before: Option<i64>,
+    setup: bool,
+) -> AppResult<(AssistantConversation, Vec<AssistantMessage>, bool)> {
     require_public_conversation(id)?;
     let filter = owner_filter(user_id, id)?;
     let mut message_filter = doc! {"conversation_id": id, "user_id": user_id};
     if let Some(before) = before {
         message_filter.insert("seq", doc! {"$lt": before});
     }
+    #[derive(Deserialize)]
+    struct Head {
+        conversation: AssistantConversation,
+        cards: Vec<bson::Document>,
+    }
+    let lookup = setup.then(|| super::assistant_workspaces::setup::card_lookup(user_id, id));
     let mut session = db.client().start_session().await?;
     let db = db.clone();
     session
         .start_transaction()
         .and_run2(async move |session| {
             let operation: AppResult<_> = async {
-                let row = db
-                    .collection::<AssistantConversation>(CONVERSATIONS)
-                    .find_one(filter.clone())
-                    .session(&mut *session)
-                    .await?
-                    .ok_or_else(not_found)?;
+                let (row, cards) = if let Some(stage) = &lookup {
+                    let mut cursor = db
+                        .collection::<AssistantConversation>(CONVERSATIONS)
+                        .aggregate(vec![
+                            doc! {"$match":filter.clone()},
+                            doc! {"$project":{"_id":0,"conversation":"$$ROOT"}},
+                            stage.clone(),
+                        ])
+                        .with_type::<Head>()
+                        .session(&mut *session)
+                        .await?;
+                    let head = cursor
+                        .stream(&mut *session)
+                        .try_next()
+                        .await?
+                        .ok_or_else(not_found)?;
+                    (head.conversation, !head.cards.is_empty())
+                } else {
+                    let row = db
+                        .collection::<AssistantConversation>(CONVERSATIONS)
+                        .find_one(filter.clone())
+                        .session(&mut *session)
+                        .await?
+                        .ok_or_else(not_found)?;
+                    (row, false)
+                };
                 authorize_thread_read(&db, &row).await?;
                 let mut cursor = db
                     .collection::<AssistantMessage>(MESSAGES)
@@ -2843,7 +2883,7 @@ pub async fn history_page(
                 let mut rows: Vec<AssistantMessage> =
                     cursor.stream(&mut *session).try_collect().await?;
                 rows.reverse();
-                Ok((row, rows))
+                Ok((row, rows, cards))
             }
             .await;
             transactions::transaction_result(operation)
@@ -3354,6 +3394,7 @@ async fn begin_owner_turn_with_handoff(
             gallery_skillset: None,
             meta_grant: None,
             title_language: None,
+            workspace_notice_language: None,
             automation_v2: false,
             artifact_head: None,
             collaboration: None,
@@ -3463,6 +3504,14 @@ async fn begin_owner_turn_with_handoff(
         return Err(AppError::Forbidden(
             "Visitor setup only accepts its system event".into(),
         ));
+    }
+    if start.origin == TurnOrigin::User
+        && start.owner_instruction_source == Some(OwnerInstructionSource::FirstPartyOwner)
+        && !start.guest
+        && start.channel.is_none()
+        && let Some(tag) = start.title_language.as_deref()
+    {
+        row.workspace_notice_language = Some(super::channel_notices::ui_language(tag));
     }
     if row.message_count == 0
         && super::assistant_title_service::eligible(&row)
@@ -6928,7 +6977,7 @@ artifact_recovery_target: None,
                 let meta_grants = current.active_turn.as_ref().map(turn_meta_grants).unwrap_or_default();
                 for grant in &meta_grants {super::channel_meta_service::scopes::fence_reference(&db,session,grant,false).await?;}
                 let mut use_revoked = current.guild_run_id.is_some()
-                    && !Box::pin(super::guild::worker::settled(&db,session,&current)).await?;
+                    && !Box::pin(super::guild::worker::settled(&db,session,&current,&result)).await?;
                 if super::guild::requester::report_only(&current) {
                     use_revoked = !Box::pin(super::guild::requester::settled(&db,session,&current,result.error.is_none())).await?;
                 }

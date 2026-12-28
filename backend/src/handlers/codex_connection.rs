@@ -55,7 +55,7 @@ async fn response(state: &AppState, user: &AuthUser) -> AppResult<ConnectionResp
     })
 }
 
-#[utoipa::path(get, path = "/api/v1/providers/codex-connection",
+#[utoipa::path(get, operation_id = "codex_connection_status", path = "/api/v1/providers/codex-connection",
     responses((status = 200, body = ConnectionResponse), (status = 403, body = crate::errors::ErrorResponse)),
     security(("bearer_auth" = [])), tag = "Codex Connection")]
 pub async fn status(

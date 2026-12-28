@@ -34,17 +34,22 @@ impl Specialist {
         for add in &a.services {
             if let Some(ids) = &add.endpoint_ids {
                 let digest = rev["contracts"][&add.id].as_str().ok_or(Error::Changed)?;
-                operations.push((
-                    add.id.clone(),
+                let mut selection = if let Some(mounted) = rev["mounted"].get(&add.id) {
+                    serde_json::from_value(mounted["selection"].clone())
+                        .map_err(|_| Error::Changed)?
+                } else {
+                    // Stored IDs, including reviews from before mounted selections.
                     OperationSelection {
                         expected_revision: 0,
                         all_operations: false,
                         endpoint_ids: ids.clone(),
                         rules: vec![],
-                        contract_digest: Some(digest.into()),
+                        contract_digest: None,
                         inputs: Default::default(),
-                    },
-                ));
+                    }
+                };
+                selection.contract_digest = Some(digest.into());
+                operations.push((add.id.clone(), selection));
             }
         }
         Ok(Self {

@@ -10,7 +10,8 @@ links for each boundary the change crosses. [Local setup](SETUP.md),
 
 | When working on | Read |
 | --- | --- |
-| HTTP request or response shapes, routes and error codes | [API reference](API.md), [route registration](../backend/src/routes.rs), [error registry](../nyxid-core/src/errors/mod.rs) |
+| Rust callers managing NyxID resources, creation retries and OpenAPI client generation | [Rust management API client](RUST_API.md) |
+| HTTP request or response shapes, routes and error codes | [API reference](API.md), [route registration](../backend/src/routes.rs), [error registry](../nyxid-core/src/errors/mod.rs). When changing a documented management handler, [regenerate](RUST_API.md#when-the-server-changes) `crates/nyxid-api/src/wire.rs`. |
 | Startup, feature flags, rolling upgrades and releases | [Environment reference](ENV.md), [release and graceful drain](DEPLOYMENT.md), [fleet readiness](SECURITY_ROLLOUT_READINESS.md), [binary release integrity](RELEASING.md) |
 | Private Prometheus metrics, MongoDB client timing and worker health | [Listener and metric contract](SERVICE_MONITORING.md#listener-and-metric-contract) |
 | Collection models, encryption, export or erasure | [MongoDB conventions](DEVELOPER_GUIDE.md#mongodb-patterns), [encryption architecture](ENCRYPTION_ARCHITECTURE.md), [encrypted fields](security/ENCRYPTED_FIELD_INVENTORY.md), [erasure inventory](security/PERSONAL_ERASURE_INVENTORY.md), [account data export](ACCOUNT_DATA_EXPORT.md) |

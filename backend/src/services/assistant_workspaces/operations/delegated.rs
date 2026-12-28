@@ -77,6 +77,7 @@ fn bearer(state: &AppState, chat: &ChatAuthority, purpose: &str) -> Result<heade
         name: None,
         sid: None,
         delegated: Some(true),
+        authorization_details: None,
         client_id: config.client_id.clone(),
         iat,
         exp: iat + TTL,
@@ -138,7 +139,7 @@ impl Directory {
                 subject: self.subject.clone(),
                 organization_ids: vec![],
             });
-            let found: Found = parse(&request.send_with(bearer).await?)?;
+            let found: Found = parse(&request.send_directory(&bearer).await?)?;
             partial |= found.partial;
             let mut entries = std::collections::HashMap::new();
             for place in found.workspaces {
@@ -189,6 +190,10 @@ fn allowed(operation: &str) -> bool {
         operation,
         "getMe"
             | "getWorkspace"
+            | "getRuntime"
+            | "getPeriodUse"
+            | "getUsage"
+            | "getAsk"
             | "listMembers"
             | "listAgents"
             | "getTeam"
@@ -232,7 +237,10 @@ impl<'a> Facts<'a> {
             return Err(Error::Refused);
         }
         let mut request = call(state, op, ws, resource)?;
-        if !matches!(op, "getMe" | "getWorkspace" | "getWorkItem") {
+        if !matches!(
+            op,
+            "getMe" | "getRuntime" | "getWorkspace" | "getWorkItem" | "getAsk"
+        ) {
             request.request = request.request.query(query);
         }
         parse(&request.send_with(token.clone()).await?)
@@ -296,6 +304,7 @@ impl<'a> Facts<'a> {
             token: &self.token,
             info,
             member: place.member_id.clone(),
+            can_manage: matches!(place.role, Role::Owner | Role::Admin),
         })
     }
 }
@@ -305,6 +314,7 @@ pub(crate) struct WorkspaceFacts<'a> {
     token: &'a header::HeaderValue,
     info: Info,
     pub(crate) member: MemberId,
+    pub(crate) can_manage: bool,
 }
 
 impl WorkspaceFacts<'_> {
@@ -319,8 +329,35 @@ impl WorkspaceFacts<'_> {
     ) -> Result<T> {
         Facts::get(self.state, self.token, op, Some(&self.info.id), None, query).await
     }
+    pub(crate) async fn period(
+        &self,
+        q: &guild_client::contract::org::PeriodUseQuery,
+    ) -> Result<guild_client::contract::org::PeriodUse> {
+        self.page("getPeriodUse", q).await
+    }
     pub(crate) async fn work(&self, q: &WorkItemQuery) -> Result<Page<WorkItem>> {
         self.page("listWorkItems", q).await
+    }
+    pub(super) async fn cost_page(&self, q: &WorkItemQuery) -> Result<Page<cost::Node>> {
+        self.page("listWorkItems", q).await
+    }
+    pub(crate) async fn cost(&self, w: &WorkItem) -> Value {
+        cost::Reader::Chat(self)
+            .detail(&self.info.id, &w.root_id, &w.id, w.usage)
+            .await
+    }
+    pub(super) async fn cost_agents(&self, q: &AgentQuery) -> Result<Page<cost::AgentRuntime>> {
+        self.page("listAgents", q).await
+    }
+    pub(crate) async fn usage(
+        &self,
+        actor: &str,
+        q: &guild_client::contract::usage::UsageQuery,
+    ) -> Result<Value> {
+        let page = self.page("getUsage", q).await?;
+        cost::Reader::Chat(self)
+            .report(self.state, actor, &self.info.id, q, &page)
+            .await
     }
     pub(crate) async fn item(&self, key: &str) -> Result<WorkItem> {
         Facts::get(
@@ -329,6 +366,17 @@ impl WorkspaceFacts<'_> {
             "getWorkItem",
             Some(&self.info.id),
             Some(Resource::ItemKey(key)),
+            &(),
+        )
+        .await
+    }
+    pub(crate) async fn ask(&self, id: &AskId) -> Result<Ask> {
+        Facts::get(
+            self.state,
+            self.token,
+            "getAsk",
+            Some(&self.info.id),
+            Some(Resource::Ask(id)),
             &(),
         )
         .await
@@ -342,6 +390,58 @@ impl WorkspaceFacts<'_> {
     pub(crate) async fn agents(&self, q: &AgentQuery) -> Result<Page<PublicAgent>> {
         self.page("listAgents", q).await
     }
+    // Only check the runtime of a verified owned agent. No runtime fields go to chat.
+    pub(in crate::services::assistant_workspaces) async fn computer(
+        &self,
+        id: &AgentId,
+        subject: &str,
+    ) -> Result<PublicAgent> {
+        let mut query = AgentQuery {
+            limit: Some(200),
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            let page = self.agents(&query).await?;
+            if let Some(agent) = page.items.into_iter().find(|a| &a.id == id) {
+                if agent.owner != AgentOwner::Member(self.member.clone())
+                    || agent.state != AgentState::Active
+                    || agent.calls_by_itself
+                    || !agent.key_ids.is_empty()
+                    || agent.access == AgentAccess::Unknown
+                {
+                    return Err(Error::Refused);
+                }
+                let runtime: Value = Facts::get(
+                    self.state,
+                    self.token,
+                    "getRuntime",
+                    None,
+                    Some(Resource::Runtime(&agent.runtime_id)),
+                    &(),
+                )
+                .await?;
+                if runtime["id"] != agent.runtime_id.as_str()
+                    || !provision::private(&runtime, subject)
+                {
+                    return Err(Error::Refused);
+                }
+                return Ok(agent);
+            }
+            query.cursor = page.next_cursor;
+            if query.cursor.is_none() {
+                return Err(Error::Missing);
+            }
+        }
+        Err(Error::Unavailable)
+    }
+
+    pub(super) async fn roster(
+        &self,
+        q: &guild_client::contract::common::PageQuery,
+    ) -> Result<Page<super::roles::Entry>> {
+        self.page("listMembers", q).await
+    }
+
     pub(crate) async fn labels(&self) -> Result<Vec<(MemberId, String)>> {
         let mut cursor = None;
         let mut labels = vec![];
@@ -390,6 +490,7 @@ mod tests {
             name: None,
             sid: None,
             delegated: Some(true),
+            authorization_details: None,
             iat: now,
             exp: now + TTL,
             jti: Uuid::new_v4(),
@@ -406,6 +507,8 @@ mod tests {
         );
         let header = workspaces::secret_header(token).unwrap();
         assert!(allowed("listWorkItems"));
+        assert!(allowed("getPeriodUse"));
+        assert!(allowed("getUsage"));
         for name in [
             "createWorkItem",
             "answerAsk",

@@ -6,7 +6,7 @@ use crate::models::{
 };
 use bson::Document;
 use guild_client::contract::{
-    common::{PageQuery, Party},
+    common::{ExternalIdQuery, Party},
     ids::AgentId,
     org::Lifecycle,
     runtime::{AgentQuery, AgentState},
@@ -45,7 +45,8 @@ pub(super) async fn narrower(
     let mut members = HashSet::from([row.member_id.clone()]);
     let mut colleagues = HashSet::new();
     if access == Assignment::Department {
-        let mut query = PageQuery {
+        let mut query = ExternalIdQuery {
+            external_id: None,
             limit: Some(200),
             cursor: None,
         };
@@ -193,7 +194,7 @@ pub(super) async fn transfer(
     let runs = db.collection::<Document>(guild_run::COLLECTION_NAME);
     if target.tools != Tools::ReadAndCreate && row.tools == Tools::ReadAndCreate {
         let mut candidates = eligible.clone();
-        candidates.extend(doc!{"$and":[{"$or":[{"card":{"$type":"string"}},{"approved_call":{"$type":"string"}},{"has_children":true}]}]});
+        candidates.extend(doc!{"$and":[{"$or":[{"card":{"$type":"string"}},{"approved_call":{"$type":"string"}},{"has_children":true},{"question_pending":true}]}]});
         let mut rows = runs
             .clone_with_type::<guild_run::Run>()
             .find(candidates)
@@ -206,7 +207,7 @@ pub(super) async fn transfer(
             .map(|t| format!("nyxid__{t}"))
             .collect();
         while let Some(run) = rows.next(&mut *tx).await.transpose()? {
-            let mut incompatible = run.has_children;
+            let mut incompatible = run.has_children || run.question_pending;
             for card in run.card.iter().chain(run.resumed_card.iter()) {
                 let expired=db.collection::<Document>(ack::COLLECTION_NAME).update_one(
                     doc!{"_id":card,"user_id":&row.user_id,"conversation_id":&run.conversation_id,"tool_name":{"$in":&tools},"status":{"$in":["pending","allowed"]}},

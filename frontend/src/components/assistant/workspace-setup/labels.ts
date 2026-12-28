@@ -25,11 +25,14 @@ export function reasonText(reason: ResolvedAgent["reason"]) {
     case "The specialist limit would be exceeded.": return t("The specialist limit would be exceeded.");
     case "Choose a machine access mode first.": return t("Choose a machine access mode first.");
     case "The current model is unavailable.": return t("The current model is unavailable.");
-    default: return reason || t("Choose another agent to continue.");
+    default: return t("Choose another agent to continue.");
   }
 }
 
-export function payerName(card: Proposal, owner: string, id: string) {
+export function payerName(card: Proposal, owner: string, agent: Pick<ResolvedAgent, "kind" | "payer">) {
+  // A connected agent runs in the person's own program, outside NyxID's credits.
+  if (agent.kind === "connected") return t("Own AI plan");
+  const id = agent.payer;
   if (id === owner) return t("You · Personal credits");
   return id === card.plan.organization_id ? card.audience.name : t("Unknown");
 }
@@ -50,7 +53,7 @@ export function failure(error: Error) {
       case "unknown_field": case "unexpected_field": return t("Remove the unsupported field.");
       case "person_only": return t("Only you can choose this mode.");
       case "too_large": return t("Shorten the plan or remove some agents.");
-      case "unknown_service": return t("This service is unavailable. Choose another service.");
+      case "unknown_service": return t("This service is not connected. Connect it or remove it from the plan.");
       case "unknown_machine": return t("Choose a machine you can still use.");
       case "unknown_skill": return t("Choose an available skill.");
       case "unknown_model": return t("Choose an available model.");
@@ -64,12 +67,14 @@ export function failure(error: Error) {
       case "unknown_ref": case "invalid_ref": return t("Choose an agent from this plan.");
       case "unsupported_settings": return t("This agent cannot accept these settings.");
       case "unknown_operation": case "invalid_operation": return t("Choose an available operation.");
+      case "unmatched_operation": case "unsupported_operation": return t("This operation can't be limited. Uncheck it or choose another operation.");
+      case "operation_limit": return t("Choose up to 256 operations per service.");
       case "scopes_disabled": return t("Operation selection is unavailable for this account.");
       case "already_granted": return t("The agent already has this access. Remove the addition.");
       case "invalid_goal": return t("Enter a goal of up to 2,000 characters.");
       case "invalid_job": return t("Enter a one-line job of up to 240 characters.");
       case "invalid_name": return t("Enter a valid, unique name.");
-      case "invalid_count": return error.path === "daily_starts" ? t("Enter a whole number from 1 to 100,000.") : t("Select fewer items.");
+      case "invalid_count": return error.path === "daily_starts" ? t("Enter a whole number from 1 to 5,000.") : t("Select fewer items.");
       default: return t("Check this field and try again.");
     }
   }

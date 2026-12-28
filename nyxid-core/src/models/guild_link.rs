@@ -125,6 +125,10 @@ pub enum Communication {
     Part {
         item: String,
         link: String,
+        /// Chat guidance for a coordinator or its parts binds the listed
+        /// assignee and active run. Absent on the original direct edges.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignment: Option<String>,
     },
     Requester {
         item: String,

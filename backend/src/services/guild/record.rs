@@ -42,6 +42,11 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
             return Ok(None);
         }
         (guild_run::COLLECTION_NAME, "held") => "briefing",
+        (guild_run::COLLECTION_NAME, "running" | "settled")
+            if row.get_bool("question_pending").ok() == Some(true) =>
+        {
+            "question"
+        }
         (guild_run::COLLECTION_NAME, "settled")
             if matches!(row.get("sealed"), Some(Bson::Binary(_))) =>
         {

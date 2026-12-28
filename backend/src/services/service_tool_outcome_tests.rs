@@ -3,6 +3,46 @@ use crate::errors::AppError;
 use serde_json::json;
 
 #[test]
+fn required_provider_connection_outcomes_are_typed_and_pre_dispatch() {
+    use crate::errors::ProviderConnectionFailure::*;
+    use ServiceToolStage::*;
+    for (reason, stage, code) in [
+        (
+            Missing,
+            ConnectionUnavailable,
+            "provider_connection_required",
+        ),
+        (Ended, ConnectionUnavailable, "provider_connection_ended"),
+        (
+            Temporary,
+            TransportUnreachable,
+            "provider_temporarily_unavailable",
+        ),
+        (
+            Unknown,
+            TransportUnreachable,
+            "provider_connection_check_failed",
+        ),
+    ] {
+        let error = AppError::from(reason);
+        let named = AppError::ProviderConnection {
+            reason,
+            provider: Some("Example".into()),
+        };
+        assert_eq!(classify_app_error(&named), (stage, code));
+        assert_eq!(classify_app_error(&error), (stage, code));
+        assert_eq!(
+            build(stage, Some(503), Some(code), None, None).downstream_status,
+            None
+        );
+        assert_eq!(
+            classify_app_error(&AppError::BadRequest(error.public_message())),
+            (InvalidRequest, "invalid_tool_arguments")
+        );
+    }
+}
+
+#[test]
 fn workspace_action_needs_a_confirmed_result_or_an_unsent_request() {
     use ServiceToolStage::*;
     assert!(workspace_action_settled(true, None));

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use futures::TryStreamExt;
 use mongodb::bson::doc;
 
-use crate::errors::AppResult;
+use crate::errors::{AppError, AppResult};
 use crate::models::node::{COLLECTION_NAME as NODES, Node, NodeStatus};
 use crate::models::node_service_binding::{
     COLLECTION_NAME as NODE_SERVICE_BINDINGS, NodeServiceBinding,
@@ -169,7 +169,7 @@ async fn dispatchable_bindings(
 ///
 /// Selection logic:
 /// 1. Check UserService.node_id (streamlined services path) for the catalog service
-/// 2. If no UserService node_id, find active NodeServiceBindings ordered by priority
+/// 2. Find active NodeServiceBindings ordered by priority for fallback
 /// 3. Batch-fetch all referenced nodes in a single query
 /// 4. Filter to nodes that are both DB-online AND WS-connected
 /// 5. Return the first dispatchable node as primary, rest as fallbacks
@@ -181,7 +181,94 @@ pub async fn resolve_node_route(
     ws_manager: &NodeWsManager,
 ) -> AppResult<Option<NodeRoute>> {
     let owner_user_id = effective_service_owner_id(db, user_id, service_id).await?;
-    resolve_node_route_for_owner(db, &owner_user_id, service_id, ws_manager, true).await
+    Ok(resolve_node_route_for_owner(
+        db,
+        &owner_user_id,
+        service_id,
+        ws_manager,
+        RouteSource::Catalog,
+    )
+    .await?
+    .available())
+}
+
+enum RouteSource<'a> {
+    Catalog,
+    SshCatalog,
+    Probe,
+    // Native SSH must use the exact admitted connection, even for shared catalog IDs.
+    Connection(&'a UserService),
+}
+
+enum Resolution {
+    Available(NodeRoute),
+    Offline(String),
+    Unbound,
+}
+
+impl Resolution {
+    fn available(self) -> Option<NodeRoute> {
+        match self {
+            Self::Available(route) => Some(route),
+            Self::Offline(_) | Self::Unbound => None,
+        }
+    }
+}
+
+/// Only an unbound SSH tunnel may use direct TCP. Exec and terminals require a node.
+pub(crate) async fn resolve_ssh_route(
+    db: &mongodb::Database,
+    actor: &str,
+    service_id: &str,
+    ws_manager: &NodeWsManager,
+    connection: Option<&UserService>,
+    allowed_nodes: Option<&[String]>,
+) -> AppResult<Option<NodeRoute>> {
+    let (user, catalog, source) = match connection {
+        Some(row) => (
+            row.user_id.as_str(),
+            row.catalog_service_id.as_deref().unwrap_or(&row.id),
+            RouteSource::Connection(row),
+        ),
+        None => (actor, service_id, RouteSource::SshCatalog),
+    };
+    let owner = super::proxy_service::ssh_service_owner(db, user, catalog)
+        .await?
+        .unwrap_or_else(|| user.to_owned());
+    match resolve_node_route_for_owner(db, &owner, catalog, ws_manager, source).await? {
+        Resolution::Available(route) => Ok(Some(route)),
+        Resolution::Unbound => Ok(None),
+        Resolution::Offline(id) => {
+            let name = if allowed_nodes.is_none_or(|ids| ids.contains(&id)) {
+                super::node_service::listed_node_name(db, actor, &id).await?
+            } else {
+                None
+            };
+            Err(ssh_node_offline(name.as_deref()))
+        }
+    }
+}
+
+fn ssh_node_offline(name: Option<&str>) -> AppError {
+    // The public message also travels as a WebSocket close reason (123 UTF-8 bytes).
+    let mut node = "the node".to_owned();
+    if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
+        let mut escaped: String = name.escape_debug().take(73).collect();
+        if escaped.len() > 72 {
+            escaped.truncate(escaped.floor_char_boundary(69));
+            escaped.push('…');
+        }
+        node = format!("node \"{escaped}\"");
+    }
+    AppError::NodeOffline(format!("Start {node} and try again."))
+}
+
+pub(crate) fn unbound_ssh_exec() -> AppError {
+    AppError::BadRequest(
+        "No node agent is bound to this SSH service. \
+         Deploy a NyxID node agent and bind it to this service to execute commands."
+            .into(),
+    )
 }
 
 async fn resolve_node_route_for_owner(
@@ -189,12 +276,16 @@ async fn resolve_node_route_for_owner(
     owner_user_id: &str,
     service_id: &str,
     ws_manager: &NodeWsManager,
-    recover: bool,
-) -> AppResult<Option<NodeRoute>> {
-    let mut can_wait = recover;
+    source: RouteSource<'_>,
+) -> AppResult<Resolution> {
+    let mut can_wait = matches!(source, RouteSource::Catalog | RouteSource::SshCatalog);
     loop {
-        let mut configured = configured_user_service_node(db, owner_user_id, service_id).await?;
+        let mut configured = match source {
+            RouteSource::Connection(row) => row.node_id.clone().filter(|id| !id.is_empty()),
+            _ => configured_user_service_node(db, owner_user_id, service_id).await?,
+        };
         let primary = match configured.as_deref() {
+            Some(_) if matches!(source, RouteSource::Connection(_)) => configured.clone(),
             Some(id) if is_node_id_dispatchable(db, id, ws_manager).await? => configured.clone(),
             _ => None,
         };
@@ -206,15 +297,31 @@ async fn resolve_node_route_for_owner(
             &mut configured,
         )
         .await?;
-        let route = build_node_route(collect_ordered_node_ids(primary, bindings));
-        if route.is_some() || !can_wait {
-            return Ok(route);
+        // Native SSH keeps its pinned primary ahead of the live fallbacks and
+        // rechecks at send time. Detect the offline pin when it is the sole route.
+        if matches!(source, RouteSource::Connection(_))
+            && bindings.is_empty()
+            && let Some(id) = primary.as_deref()
+            && !is_node_id_dispatchable(db, id, ws_manager).await?
+        {
+            return Ok(Resolution::Offline(id.to_owned()));
+        }
+        if let Some(route) = build_node_route(collect_ordered_node_ids(primary, bindings)) {
+            return Ok(Resolution::Available(route));
         }
         let Some(id) = configured else {
-            return Ok(None);
+            return Ok(Resolution::Unbound);
         };
-        if !super::node_dispatch::NodeHandover::wait_recent_release(db, ws_manager, &id).await {
-            return Ok(None);
+        if !can_wait {
+            return Ok(Resolution::Offline(id));
+        }
+        let recovered = if matches!(source, RouteSource::SshCatalog) {
+            super::node_dispatch::NodeHandover::try_wait_recent_release(db, ws_manager, &id).await?
+        } else {
+            super::node_dispatch::NodeHandover::wait_recent_release(db, ws_manager, &id).await
+        };
+        if !recovered {
+            return Ok(Resolution::Offline(id));
         }
         // Re-read the service and bindings after the wait before selecting a destination.
         can_wait = false;
@@ -237,10 +344,7 @@ async fn effective_service_owner_id(
     Ok(effective_owner.unwrap_or_else(|| actor_user_id.to_string()))
 }
 
-/// Resolve a node route from UserService.node_id for a given catalog service.
-///
-/// Returns Some(node_id) if the user has a UserService with catalog_service_id
-/// matching the given service_id and a dispatchable node_id set.
+/// The configured primary is independent of its current connectivity.
 async fn configured_user_service_node(
     db: &mongodb::Database,
     owner_user_id: &str,
@@ -269,11 +373,16 @@ pub async fn has_routable_node_bindings(
     ws_manager: &NodeWsManager,
 ) -> AppResult<bool> {
     let owner_user_id = effective_service_owner_id(db, user_id, service_id).await?;
-    Ok(
-        resolve_node_route_for_owner(db, &owner_user_id, service_id, ws_manager, false)
-            .await?
-            .is_some(),
+    Ok(resolve_node_route_for_owner(
+        db,
+        &owner_user_id,
+        service_id,
+        ws_manager,
+        RouteSource::Probe,
     )
+    .await?
+    .available()
+    .is_some())
 }
 
 /// Check whether the user's `UserService` for this catalog service explicitly
@@ -510,7 +619,7 @@ mod tests {
     };
     use crate::models::org_membership::{COLLECTION_NAME as ORG_MEMBERSHIPS, OrgRole};
     use crate::models::user::{COLLECTION_NAME as USERS, UserType};
-    use crate::models::user_service::COLLECTION_NAME as USER_SERVICES;
+    use crate::models::user_service::{COLLECTION_NAME as USER_SERVICES, UserService};
     use crate::services::node_ws_manager::NodeWsManager;
     use crate::test_utils::{connect_test_database, test_membership, test_user, test_user_service};
 
@@ -730,6 +839,114 @@ mod tests {
     #[test]
     fn build_node_route_returns_none_for_empty_candidates() {
         assert!(build_node_route(vec![]).is_none());
+    }
+
+    #[test]
+    fn ssh_offline_name_is_safe_in_terminal_and_websocket_close_reason() {
+        let label = format!("desk\n\u{1b}\"{}", "猫".repeat(100));
+        let message = super::ssh_node_offline(Some(&label)).public_message();
+        assert!(message.len() <= 123);
+        assert!(!message.contains(char::is_control));
+        assert!(message.contains("desk") && message.ends_with("and try again."));
+    }
+
+    #[tokio::test]
+    async fn ssh_route_respects_node_visibility_separately_from_org_service_access() {
+        let db = connect_test_database("ssh_org_node_visibility")
+            .await
+            .unwrap();
+        let actor = uuid::Uuid::new_v4().to_string();
+        let org = uuid::Uuid::new_v4().to_string();
+        let admin = uuid::Uuid::new_v4().to_string();
+        insert_actor_org_membership(&db, &actor, &org, OrgRole::Member).await;
+        insert_user_service(&db, "shared", &org, "shared", "catalog", None).await;
+        // An org admin may bind a shared service to their personal node.
+        insert_offline_node(&db, "private", &admin).await;
+        insert_node_binding(&db, "private", &org, "catalog").await;
+        let manager = NodeWsManager::new(30, 100);
+        let resolve = || super::resolve_ssh_route(&db, &actor, "catalog", &manager, None, None);
+        let message = resolve().await.err().unwrap().public_message();
+        assert_eq!(message, "Node offline: Start the node and try again.");
+
+        db.collection::<mongodb::bson::Document>(NODES)
+            .update_one(
+                mongodb::bson::doc! {"_id":"private"},
+                mongodb::bson::doc! {"$set":{"user_id":&org}},
+            )
+            .await
+            .unwrap();
+        let error = resolve().await.err().unwrap();
+        assert_eq!(error.error_code(), 8001);
+        assert!(error.public_message().contains("test-node-private"));
+        let restricted =
+            super::resolve_ssh_route(&db, &actor, "catalog", &manager, None, Some(&[]))
+                .await
+                .err()
+                .unwrap();
+        assert_eq!(restricted.public_message(), message);
+    }
+
+    #[tokio::test]
+    async fn ssh_route_handover_read_failure_stays_a_server_error() {
+        let db = connect_test_database("ssh_handover_read_failure")
+            .await
+            .unwrap();
+        let actor = uuid::Uuid::new_v4().to_string();
+        insert_user_service(&db, "ssh", &actor, "ssh", "catalog", Some("recent")).await;
+        // This malformed offline row is read only by the recent handover check.
+        db.collection::<mongodb::bson::Document>(NODES)
+            .insert_one(
+                mongodb::bson::doc! {"_id":"recent", "is_active":true, "status":"offline",
+                "handover_released_at": mongodb::bson::DateTime::now()},
+            )
+            .await
+            .unwrap();
+        let manager = NodeWsManager::new(30, 100);
+        let error = super::resolve_ssh_route(&db, &actor, "catalog", &manager, None, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.error_code(), 1007);
+        assert!(
+            resolve_node_route(&db, &actor, "catalog", &manager)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn ssh_route_uses_connected_fallback_and_preserves_exact_connection_order() {
+        let db = connect_test_database("ssh_fallback").await.unwrap();
+        let actor = uuid::Uuid::new_v4().to_string();
+        let row = test_user_service(
+            "selected",
+            &actor,
+            "row",
+            "endpoint",
+            Some("catalog"),
+            Some("pinned"),
+        );
+        db.collection::<UserService>(USER_SERVICES)
+            .insert_one(&row)
+            .await
+            .unwrap();
+        insert_offline_node(&db, "pinned", &actor).await;
+        insert_node(&db, "fallback", &actor).await;
+        insert_node_binding(&db, "fallback", &actor, "catalog").await;
+        let manager = connected_ws_manager("fallback");
+        let route = super::resolve_ssh_route(&db, &actor, "catalog", &manager, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(route.node_id, "fallback");
+        assert!(route.fallback_node_ids.is_empty());
+        let exact = super::resolve_ssh_route(&db, &actor, "catalog", &manager, Some(&row), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.node_id, "pinned");
+        assert_eq!(exact.fallback_node_ids, ["fallback"]);
     }
 
     #[tokio::test]

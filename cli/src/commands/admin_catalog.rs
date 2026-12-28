@@ -68,7 +68,7 @@ pub async fn run_provider(command: AdminProviderCommands) -> Result<()> {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&providers)?),
                 OutputFormat::Table => {
                     let mut table = Table::new();
-                    table.load_preset(UTF8_FULL_CONDENSED);
+                    table.load_style(UTF8_FULL_CONDENSED);
                     table.set_header(["Slug", "Name", "Type", "OAuth client", "Ready", "ID"]);
                     for provider in &providers {
                         table.add_row([
@@ -1500,7 +1500,7 @@ fn print_apply(rows: &[ApplyRow], dry_run: bool, output: OutputFormat) -> Result
                 eprintln!("Plan (nothing has changed yet):");
             }
             let mut table = Table::new();
-            table.load_preset(UTF8_FULL_CONDENSED);
+            table.load_style(UTF8_FULL_CONDENSED);
             table.set_header(["Kind", "Slug", "Action", "ID", "Details"]);
             for row in rows {
                 let details = row
@@ -1771,7 +1771,7 @@ fn print_validation(report: &[ValidationRow], output: OutputFormat) -> Result<()
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(report)?),
         OutputFormat::Table => {
             let mut table = Table::new();
-            table.load_preset(UTF8_FULL_CONDENSED);
+            table.load_style(UTF8_FULL_CONDENSED);
             table.set_header(["Service", "Provider", "Status", "Playbook", "Issues"]);
             for row in report {
                 let issues = row.issues.join("; ");

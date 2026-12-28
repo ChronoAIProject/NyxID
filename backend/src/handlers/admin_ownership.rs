@@ -158,7 +158,7 @@ pub async fn list_resources(
     Ok(Json(ResourceListResponse { items, next_offset }))
 }
 
-#[utoipa::path(post, path = "/api/v1/ownership/{kind}/{id}/preview",
+#[utoipa::path(post, operation_id = "admin_ownership_preview", path = "/api/v1/ownership/{kind}/{id}/preview",
     params(("kind" = ResourceKind, Path), ("id" = String, Path)), request_body = PreviewRequest,
     responses((status = 200, body = PreviewResponse), (status = 403, description = "Asset owner, organization admin, or platform admin required")),
     tag = "Ownership")]
@@ -582,7 +582,7 @@ async fn close_offer(
     Ok(Json(response))
 }
 
-#[utoipa::path(post, path = "/api/v1/ownership/incoming/{invitation_id}/decline",
+#[utoipa::path(post, operation_id = "admin_ownership_decline", path = "/api/v1/ownership/incoming/{invitation_id}/decline",
     params(("invitation_id" = String, Path)),
     responses((status = 200, body = DecisionResponse), (status = 403, description = "Invalid session or scope"),
         (status = 404, description = "Transfer unavailable"), (status = 409, description = "Transfer decided"),

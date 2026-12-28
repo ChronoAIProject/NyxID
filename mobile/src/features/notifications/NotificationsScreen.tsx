@@ -429,7 +429,7 @@ export function NotificationsScreen({
   const { refreshing, onRefresh } = usePullRefresh(() =>
     Promise.all([feed.refetch(), summary.refetch()]),
   );
-  const canMarkAll = enabled && runtime.active && runtime.online && unread > 0 && !!asOf && !markRead.isPending;
+  const canMarkAll = enabled && runtime.active && runtime.online && (unread > 0 || !!summary.data?.unread_count_truncated) && !!asOf && !markRead.isPending;
   const canOpenOptions = Platform.OS === "ios" ? enabled && runtime.active : canMarkAll;
   const actions = useRef({ canOpenOptions, canMarkAll, asOf, mutate: markRead.mutate });
   actions.current = { canOpenOptions, canMarkAll, asOf, mutate: markRead.mutate };
@@ -531,9 +531,12 @@ export function NotificationsScreen({
   const segments = NOTIFICATION_FILTERS.map((id) => {
     const label = NOTIFICATION_FILTER_LABELS[id];
     const count = Platform.OS === "android" ? notificationFilterCount(summary.data, id) : 0;
-    return count > 0
-      ? { id, label, count, accessibilityLabel: `${label}, ${count}` }
-      : { id, label };
+    if (count <= 0) return { id, label };
+    const partial = id !== "needs_you" && summary.data?.unread_count_truncated;
+    return {
+      id, label, count, countTruncated: partial || undefined,
+      accessibilityLabel: `${label}, ${count}${partial ? "+" : ""}`,
+    };
   });
   const loadMore = () => {
     if (feed.hasNextPage && !feed.isFetchingNextPage) void feed.fetchNextPage();
