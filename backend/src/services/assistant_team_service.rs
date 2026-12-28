@@ -1033,6 +1033,7 @@ async fn create_thread_with_kind(
             .and_then(|gallery| gallery.skillset.clone()),
         meta_grant: None,
         title_language: None,
+        workspace_notice_language: None,
         automation_v2: false,
         artifact_head: None,
         collaboration: collaboration.clone(),

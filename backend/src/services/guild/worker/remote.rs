@@ -454,15 +454,44 @@ enum Finish {
     Pause(Pause),
 }
 
+const FIELDS: &str = "The agent could not provide the requested result fields.";
+const CONFIRM: &str = "This work needed confirmation. The action was not taken.";
+const TIMEOUT: &str = "This work reached its time limit.";
+const DELIVERY: &str = "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.";
+const UNSAFE: &str = "This work could not be completed safely.";
+
+// Only translate the fixed worker copy. An agent can also supply its own reason.
+pub(in crate::services::guild) fn failure_text(
+    message: &str,
+    language: crate::models::nyxbot_channel::NoticeLanguage,
+) -> &str {
+    use crate::models::nyxbot_channel::NoticeLanguage::*;
+    match (message, language) {
+        (FIELDS, Simplified) => "智能体未能提供所需的结果字段。请检查字段要求后再试。",
+        (FIELDS, Traditional) => "代理程式未能提供所需的結果欄位。請檢查欄位要求後再試。",
+        (CONFIRM, Simplified) => "这项工作需要确认，操作未执行。请查看工作详情后重新开始。",
+        (CONFIRM, Traditional) => "這項工作需要確認，操作未執行。請查看工作詳情後重新開始。",
+        (TIMEOUT, Simplified) => "这项工作已达到时间上限。请检查进度后再试。",
+        (TIMEOUT, Traditional) => "這項工作已達到時間上限。請檢查進度後再試。",
+        (DELIVERY, Simplified) => {
+            "组织智能体未能在 24 小时内提交结果。请检查智能体设置，然后重新启动工作。"
+        }
+        (DELIVERY, Traditional) => {
+            "組織代理程式未能在 24 小時內提交結果。請檢查代理程式設定，然後重新啟動工作。"
+        }
+        (UNSAFE, Simplified) => "无法安全完成这项工作。请检查工作要求和智能体权限后再试。",
+        (UNSAFE, Traditional) => "無法安全完成這項工作。請檢查工作要求和代理程式權限後再試。",
+        _ => message,
+    }
+}
+
 fn failure(code: &str, usage: Option<Usage>, retryable: bool) -> Finish {
     let message = match code {
-        "cannot_complete" => "The agent could not provide the requested result fields.",
-        "confirmation_required" => "This work needed confirmation. The action was not taken.",
-        "timeout" => "This work reached its time limit.",
-        "delivery_timeout" => {
-            "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again."
-        }
-        _ => "This work could not be completed safely.",
+        "cannot_complete" => FIELDS,
+        "confirmation_required" => CONFIRM,
+        "timeout" => TIMEOUT,
+        "delivery_timeout" => DELIVERY,
+        _ => UNSAFE,
     };
     Finish::Fail(Fail {
         failure: Failure {

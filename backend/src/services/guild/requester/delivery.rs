@@ -577,6 +577,24 @@ async fn waiting_questions(db: &Database, row: &Link, d: &Delivery, a: &Access) 
     Ok(true)
 }
 
+async fn notice_language(
+    db: &Database,
+    row: &Link,
+    thread: &AssistantConversation,
+) -> AppResult<crate::models::nyxbot_channel::NoticeLanguage> {
+    if let Some(destination) = &row.destination {
+        let origin = &destination.origin;
+        return Ok(crate::services::channel_notices::chat_language(
+            db,
+            &origin.nyxbot_channel_id,
+            &origin.partition,
+        )
+        .await?
+        .unwrap_or_default());
+    }
+    Ok(thread.workspace_notice_language.unwrap_or_default())
+}
+
 pub(super) async fn process(
     state: &AppState,
     db: &Database,
@@ -625,24 +643,19 @@ pub(super) async fn process(
             && answer::enabled(state))
     {
         let a = Access::read_link(state, row, true).await?;
+        let language = notice_language(db, row, &thread).await?;
         let Some((mut text, ask, url)) =
-            Box::pin(render::owner_question(state, &a, row, d)).await?
+            Box::pin(render::owner_question(state, &a, row, d, language)).await?
         else {
             finish(db, row, d, false).await?;
             return Ok(None);
         };
-        let offer = if render::answerable(&text, &ask, &url) {
+        let offer = if render::answerable(&text, &ask, &url, language) {
             Box::pin(answer::question(state, row, &ask)).await.ok()
         } else {
             None
         };
-        if let Some(offer) = &offer {
-            text.text.push_str(&format!("\nTo answer, start with {} and a space. Your exact words go to the workspace. This code works for 7 days.\nAnswer here: {url}", answer::code(offer)));
-        } else {
-            text.text.push_str(&format!(
-                "\nNyxBot can’t answer for you. Answer here: {url}"
-            ));
-        }
+        text.reply_instructions(language, offer.as_ref().map(answer::code), &url);
         notice(db, row, d, &text, offer.as_ref()).await?;
         // Commit the transcript and receipt together before best-effort
         // external delivery. Never repeat an uncertain send on replay.
@@ -699,12 +712,17 @@ pub(super) async fn process(
         finish(db, row, d, false).await?;
         return Ok(None);
     };
+    let language = if update.localized() {
+        notice_language(db, row, &thread).await?
+    } else {
+        Default::default()
+    };
     let follow_up = row.communication.is_none() && !child && live(db).await?;
     if let Some(turn) = target {
         let admission = Admission {
             input: input(row, d),
             epoch: row.epoch,
-            notice: Box::pin(update.display(&a, row, false)).await,
+            notice: Box::pin(update.display(&a, row, false, language)).await,
         };
         let result = Box::pin(engine.guide(
             state,
@@ -741,7 +759,7 @@ pub(super) async fn process(
         return Ok(None);
     }
     if !wakes || at_limit(db, &thread).await? {
-        let text = Box::pin(update.display(&a, row, wakes)).await;
+        let text = Box::pin(update.display(&a, row, wakes, language)).await;
         notice(db, row, d, &text, None).await?;
         return Ok(None);
     }
@@ -751,7 +769,7 @@ pub(super) async fn process(
     let admission = Admission {
         input: input(row, d),
         epoch: row.epoch,
-        notice: Box::pin(update.display(&a, row, false)).await,
+        notice: Box::pin(update.display(&a, row, false, language)).await,
     };
     match Box::pin(engine.deliver(state, row, admission, update.attributed(&a, row, follow_up)))
         .await
@@ -760,7 +778,7 @@ pub(super) async fn process(
         Err(AppError::RateLimited) => {
             let mut d = d.clone();
             d.queued = true;
-            let text = Box::pin(update.display(&a, row, true)).await;
+            let text = Box::pin(update.display(&a, row, true, language)).await;
             notice(db, row, &d, &text, None).await?;
             Ok(None)
         }

@@ -2302,6 +2302,13 @@ the opening event of a separate report and a notice without a model turn.
 Queue only references. Render the transcript text at authorized delivery.
 Identify the workspace agent or member and the work title. Include the
 workspace name for completed or failed work and coordinator questions.
+Render question and failure notices in the original private channel’s
+notice language. For a web chat, use the UI language last supplied on a
+first-party owner turn in that conversation. Use English without a
+supported preference. Keep the same language for the speaker, choices
+label, reply instructions and any pause notice. Translate only NyxID’s
+fixed failure messages. Keep names, choices, agent prose, codes and links
+literal. A later language change leaves the committed text intact.
 Name the part, goal and asker in a part question. Include a private reply
 code when enabled and the complete question fits. Otherwise explain that
 NyxBot cannot answer for the person. Link to the exact workspace, part and ask.

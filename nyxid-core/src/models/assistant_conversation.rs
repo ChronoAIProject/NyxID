@@ -1111,6 +1111,9 @@ pub struct AssistantConversation {
     /// First-party UI language for title generation only, never agent instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_language: Option<String>,
+    /// Display only. Private channel notices use the original chat's setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_notice_language: Option<super::nyxbot_channel::NoticeLanguage>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_choice: Option<String>,

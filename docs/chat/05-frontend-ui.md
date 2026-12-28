@@ -877,7 +877,8 @@ are used and the [spending limits](14-guild.md#assistant-workspaces).
 Wait for the initial reads before a start. Show unavailable information as
 such. A person with no available credits gets a link to **Billing**. Only
 check the person's own funding and organization funding they can manage.
-Translate known service failures and question instructions. Preserve the
+Translate known service failures and question instructions. Explain what
+to check before retrying a failed run. Preserve the
 original work, answers, agent explanations and runner commands.
 
 An unresolved **Create work** request keeps its [request key](14-guild.md#planning-and-invitations)
@@ -933,7 +934,9 @@ promotion succeeds, say so and require a fresh review before another try.
 Workspace settings let an administrator or owner edit starts for the
 existing rolling window. Use the deployment's daily start limit from the
 period meters, scaled for windows longer than one day. The default before
-creation or without a meter is 5,000 per day. Show the cost implication and the old and new
+creation or without a meter is 5,000 per day. Show the allowed range
+beside the input before submission, including in manual creation and
+the chat setup editor. Show the cost implication and the old and new
 values on the single signed-in chat action. For work held by a limit,
 show the full meters and their reset times in Activity and work details.
 Offer settings only to people who can change the workspace start limit.

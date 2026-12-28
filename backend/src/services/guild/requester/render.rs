@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::nyxbot_channel::NoticeLanguage as Language;
 use access::Access;
 use guild_client::contract::{
     ask::{Ask, AskBody, AskState},
@@ -47,6 +48,7 @@ pub(super) async fn owner_question(
     a: &Access,
     row: &Link,
     d: &Delivery,
+    language: Language,
 ) -> AppResult<Option<(Notice, Ask, String)>> {
     let goal = a.read(row).await?;
     if row.parent.is_some()
@@ -83,7 +85,7 @@ pub(super) async fn owner_question(
             title: goal.title,
             data,
         }
-        .display(a, row, false)
+        .display(a, row, false, language)
         .await;
         return Ok(Some((line, ask, url)));
     }
@@ -139,20 +141,20 @@ pub(super) async fn owner_question(
     let url = answer_url(&state.config.frontend_url, &a.workspace, &part.id, &id);
     let data = json!({"sender":ask.from,"question":text,"choices":choices});
     Ok(Some((
-        notice::part_question(a, &part.title, &goal.title, &data).await,
+        notice::part_question(a, &part.title, &goal.title, &data, language).await,
         ask,
         url,
     )))
 }
 
-pub(super) fn answerable(notice: &Notice, ask: &Ask, url: &str) -> bool {
+pub(super) fn answerable(notice: &Notice, ask: &Ask, url: &str, language: Language) -> bool {
     let AskBody::Question { text, choices } = &ask.body else {
         return false;
     };
     safe(text)
         && choices.iter().all(|s| safe(s))
         && safe(&notice.text)
-        && !notice.text.contains(WITHHELD)
+        && !notice.text.contains(notice::withheld(language))
         && notice.text.encode_utf16().count() + url.encode_utf16().count() <= 2800
 }
 

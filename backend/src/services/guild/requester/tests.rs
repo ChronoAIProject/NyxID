@@ -309,6 +309,44 @@ async fn question_and_wait_notices_include_the_sender_choices_and_required_decis
 }
 
 #[tokio::test]
+async fn localized_questions_and_failures_keep_external_text_and_model_input() {
+    use crate::{
+        models::nyxbot_channel::NoticeLanguage::*, services::channel_notices::ui_language,
+    };
+    assert_eq!(ui_language("zh-hant-CN"), Traditional);
+    assert_eq!(ui_language("zh-HK"), Traditional);
+    assert_eq!(ui_language("zh-SG"), Simplified);
+    assert_eq!(ui_language("fr"), English);
+    with_notice(async |a, row| {
+        for (language, member, pause, timeout, instructions, fallback) in [
+            (Simplified, "一位工作区成员", "请在这里发一条消息", "时间上限", "请先输入 QABC", "请在这里回答"),
+            (Traditional, "一位工作區成員", "請在這裡傳送一則訊息", "時間上限", "請先輸入 QABC", "請在這裡回答"),
+        ] {
+            let q = update(json!({"questions":[{"sender":{"type":"member","id":id("mem")},"question":"Keep #1?"}]}));
+            let mut notice = q.display(a, &row, true, language).await;
+            assert!(notice.text.starts_with(member));
+            assert!(notice.text.contains("“Keep #1?”"));
+            assert!(notice.text.contains(pause));
+            assert_eq!(notice.labels.len(), 1);
+            notice.reply_instructions(language, Some("QABC"), "https://example.test");
+            assert!(notice.text.contains(instructions));
+            notice.reply_instructions(language, None, "https://example.test");
+            assert!(notice.text.contains(fallback));
+            for (message, expected) in [
+                ("This work reached its time limit.", timeout),
+                ("No stock [item_2]", "No stock [item_2]"),
+            ] {
+                let failed = update(json!({"status":"failed","assignee":party(),"failure":message}));
+                let notice = failed.display(a, &row, false, language).await;
+                assert!(notice.text.contains(expected));
+                assert!(!notice.text.contains(" failed in "));
+                assert!(failed.for_turn(false).contains(message));
+            }
+        }
+    }).await
+}
+
+#[tokio::test]
 async fn reply_notices_label_the_actual_agent_and_explain_a_pass_or_cancellation() {
     with_notice(async |a, mut row| {
         row.communication = Some(guild_link::Communication::Coordinator { agent: id("agt") });

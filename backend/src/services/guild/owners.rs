@@ -5,6 +5,7 @@ use crate::{
     models::{
         assistant_acknowledgement::AssistantAcknowledgement as Card,
         assistant_message::{AssistantMessage, WorkspaceAgentLabel as Label},
+        nyxbot_channel::NoticeLanguage,
     },
     services::{
         assistant_team_service,
@@ -115,14 +116,17 @@ impl Names {
         // ignore empty ranges and keep the generic attribution.
         if label.start == 0
             && label.end == 0
-            && text.starts_with(MEMBER_SPEAKER)
+            && let Some((role, prefix)) = [
+                (MEMBER_SPEAKER, "Workspace member "),
+                (member_role(NoticeLanguage::Simplified), "工作区成员"),
+                (member_role(NoticeLanguage::Traditional), "工作區成員"),
+            ]
+            .into_iter()
+            .find(|(role, _)| text.starts_with(*role))
             && let Some(name) = label.member.as_deref().and_then(|id| self.member(id))
         {
             let name = name.replace(['“', '”'], "\"");
-            text.replace_range(
-                ..MEMBER_SPEAKER.len(),
-                &format!("Workspace member “{name}”"),
-            );
+            text.replace_range(..role.len(), &format!("{prefix}“{name}”"));
             return;
         }
         let chinese = language.starts_with("zh");
@@ -162,6 +166,14 @@ pub(super) async fn visible_organization(db: &Database, viewer: &str, org: &str)
 }
 
 pub(super) const MEMBER_SPEAKER: &str = "A workspace member";
+
+pub(super) fn member_role(language: NoticeLanguage) -> &'static str {
+    match language {
+        NoticeLanguage::English => MEMBER_SPEAKER,
+        NoticeLanguage::Simplified => "一位工作区成员",
+        NoticeLanguage::Traditional => "一位工作區成員",
+    }
+}
 
 pub(super) fn member_speaker(workspace: &WorkspaceId, member: &str) -> Label {
     Label {

@@ -1924,6 +1924,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         gallery_skillset: None,
         meta_grant: None,
         title_language: None,
+        workspace_notice_language: None,
         automation_v2: false,
         artifact_head: None,
         collaboration: None,

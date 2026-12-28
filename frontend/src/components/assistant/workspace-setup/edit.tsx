@@ -1,5 +1,5 @@
-import { dailyStarts } from "@/hooks/use-workspace-starts";
-import { useEffect, useState, type ReactNode } from "react";
+import { dailyStarts, startsRange } from "@/hooks/use-workspace-starts";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { Plus, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -127,6 +127,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
   const form = useAppForm<Plan>({ defaultValues: card.plan });
   const plan = form.watch();
   const [choice, setChoice] = useState<{ ref: string; issue?: Error | null }>({ ref: initial ?? plan.coordinator });
+  const rangeId = useId();
   const [daily, setDaily] = useState(String(card.daily_starts ?? 200));
   const invalid = issue instanceof PlanIssue ? issue : undefined;
   const badIndex = invalid?.path.match(/^agents\[(\d+)\]/)?.[1];
@@ -206,9 +207,12 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           </NativeSelect>
         </Label>}
         {hint("organization_id")}
-        {card.daily_starts !== undefined && <Label className="block">{t("Starts in 24 hours")}
-          <Input className={field} type="number" required min={1} max={dailyStarts} step={1} value={daily} onChange={e => setDaily(e.target.value)} />
-        </Label>}
+        {card.daily_starts !== undefined && <div className="space-y-1">
+          <Label className="block">{t("Starts in 24 hours")}
+            <Input className={field} aria-describedby={rangeId} type="number" required min={1} max={dailyStarts} step={1} value={daily} onChange={e => setDaily(e.target.value)} />
+          </Label>
+          <p id={rangeId} className="type-secondary text-muted-foreground">{startsRange(dailyStarts)}</p>
+        </div>}
         {hint("daily_starts")}
         <Label className="block">{t("Goal")}<Textarea className={field} maxLength={2000} {...form.register("goal")} /></Label>
         {hint("goal")}

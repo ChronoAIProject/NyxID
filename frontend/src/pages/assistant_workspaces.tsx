@@ -1,6 +1,6 @@
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
-import { useStartsMaximum } from "@/hooks/use-workspace-starts";
+import { startsRange, useStartsMaximum } from "@/hooks/use-workspace-starts";
 import { WorkspaceCosts } from "@/components/assistant/workspace-costs";
 import { CopyWork, WorkspaceLifecycle } from "@/components/assistant/workspace-action";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
@@ -15,7 +15,7 @@ import { CreationNotice, CreationRepair } from "@/components/assistant/workspace
 import { AgentKeys } from "@/components/assistant/workspace-agent-keys";
 import { AddComputer, ComputerStatus, ConnectComputer } from "@/components/assistant/workspace-computer";
 import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
-import { lazy, Suspense, useState, type ReactNode } from "react";
+import { lazy, Suspense, useId, useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
 import { DepartmentRouting, Departments, DirectoryStatus } from "@/components/assistant/workspace-departments";
 import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker, WorkspaceSharingIssues } from "@/components/assistant/workspace-agents";
@@ -122,10 +122,10 @@ function failureMessage(failure: NonNullable<Item["failure"]>) {
   if (failure.code === "delivery_timeout")
     return translateUi("The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.");
   switch (failure.message) {
-    case "The agent could not provide the requested result fields.": return translateUi("The agent could not provide the requested result fields.");
-    case "This work needed confirmation. The action was not taken.": return translateUi("This work needed confirmation. The action was not taken.");
-    case "This work reached its time limit.": return translateUi("This work reached its time limit.");
-    case "This work could not be completed safely.": return translateUi("This work could not be completed safely.");
+    case "The agent could not provide the requested result fields.": return translateUi("The agent could not provide the requested result fields. Check the required fields and try again.");
+    case "This work needed confirmation. The action was not taken.": return translateUi("This work needed confirmation. The action was not taken. Review the work details before starting again.");
+    case "This work reached its time limit.": return translateUi("This work reached its time limit. Check the progress before trying again.");
+    case "This work could not be completed safely.": return translateUi("This work could not be completed safely. Check the instructions and agent permissions before trying again.");
     default: return failure.message;
   }
 }
@@ -1111,6 +1111,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
   const [more, setMore] = useState(false);
   const [rejected, setRejected] = useState<string[]>([]);
   const [notice, setNotice] = useState("");
+  const rangeId = useId();
   const maximum = useStartsMaximum(session, workspace, open);
   const submit = useWorkspaceChange({ ...session, workspace: workspace?.id });
   const title = workspace ? translateUi("Workspace settings") : translateUi("Create workspace");
@@ -1223,8 +1224,9 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
                 <span>{workspace?.limits?.period_seconds && workspace.limits.period_seconds !== 86400
                   ? translateUi("Starts in {{seconds}} seconds", { seconds: workspace.limits.period_seconds })
                   : translateUi("Starts in 24 hours")}</span>
-                <Input type="number" min={1} max={maximum} onInvalid={() => setMore(true)} step={1} required {...form.register("starts")} />
+                <Input type="number" aria-describedby={rangeId} min={1} max={maximum} onInvalid={() => setMore(true)} step={1} required {...form.register("starts")} />
               </Label>
+              <p id={rangeId} className={secondary}>{startsRange(maximum)}</p>
               <p className={secondary}>{translateUi("Each run and each question to an agent counts as one start. Raising this limit can increase costs.")}</p>
             </div>}
           </div>

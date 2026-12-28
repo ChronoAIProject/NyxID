@@ -1128,6 +1128,7 @@ it("offers a fresh prefix after invalid and taken values without submitting it a
   const starts = dialog.getByRole("spinbutton");
   expect(starts).toHaveValue(200);
   expect(starts).toHaveAttribute("max", "5000");
+  expect(starts).toHaveAccessibleDescription("Enter a whole number from 1 to 5,000.");
   await user.clear(starts);
   await user.type(starts, "5001");
   expect(starts).toBeInvalid();
@@ -1188,6 +1189,7 @@ it("uses live daily caps and separate rolling limits before settings, a goal and
   show();
   await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
   await waitFor(() => expect(screen.getByRole("spinbutton")).toHaveAttribute("max", "450"));
+  expect(screen.getByRole("spinbutton")).toHaveAccessibleDescription("Enter a whole number from 1 to 450.");
   await user.keyboard("{Escape}");
   await user.click(screen.getByRole("button", { name: "Create work" }));
   await user.selectOptions(screen.getByLabelText("Assign to"), agent.id);
@@ -1200,20 +1202,58 @@ it("uses live daily caps and separate rolling limits before settings, a goal and
   expect(actions).toEqual([]);
 });
 
-it.each([["en", "This work reached its time limit."], ["zh-CN", "这项工作已达到时间上限。"], ["zh-TW", "這項工作已達到時間上限。"]])(
-  "translates the server's time limit in %s", async (language, reason) => {
-    location.item = item;
-    status = "failed";
-    planning = { failure: { code: "timeout", message: "This work reached its time limit." } };
+it.each([
+  ["zh-CN", "工作区设置", "请输入 1 到 1,200 之间的整数。"],
+  ["zh-TW", "工作區設定", "請輸入 1 到 1,200 之間的整數。"],
+])("shows the scaled Guild ceiling before saving in %s", async (language, settings, hint) => {
+  role = "owner";
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, limits: { period_seconds: 172800, max_runs_per_period: 30 } };
+    if (view === "period_use") return { used_up: false, limits: [
+      { metric: "runs", daily: true, seconds: 86400, limit: "600", used_up: false },
+    ] };
+  });
+  const user = userEvent.setup();
+  await appI18n.changeLanguage(language);
+  try {
+    show();
+    await user.click(await screen.findByRole("button", { name: settings }));
+    expect(await screen.findByText(hint!)).toBeVisible();
+    const field = screen.getByRole("spinbutton");
+    expect(field).toHaveAccessibleDescription(hint);
+    expect(field).toHaveAttribute("max", "1200");
+    await user.clear(field);
+    await user.type(field, "1201");
+    expect(field).toBeInvalid();
+    await user.keyboard("{Enter}");
+    expect(actions).toEqual([]);
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
+});
+
+it.each([
+  ["This work reached its time limit.", "Check the progress", "请检查进度", "請檢查進度"],
+  ["The agent could not provide the requested result fields.", "Check the required fields", "请检查字段要求", "請檢查欄位要求"],
+  ["This work needed confirmation. The action was not taken.", "Review the work details", "请查看工作详情", "請查看工作詳情"],
+  ["This work could not be completed safely.", "Check the instructions", "请检查工作要求", "請檢查工作要求"],
+] as const)("explains what to do after %s in each language", async (message, en, cn, tw) => {
+  location.item = item;
+  status = "failed";
+  planning = { failure: { message } };
+  for (const [language, next] of [["en", en], ["zh-CN", cn], ["zh-TW", tw]] as const) {
     await appI18n.changeLanguage(language);
     try {
       show();
-      expect(await screen.findByText(reason!)).toBeVisible();
+      expect(await screen.findByText(new RegExp(next))).toBeVisible();
+      if (language !== "en") expect(document.body.textContent).not.toContain(message);
     } finally {
       cleanup();
       await appI18n.changeLanguage("en");
     }
-  });
+  }
+});
 
 it("explains a reused prefix and rotates keys only after final refusals", async () => {
   delete location.workspace;
