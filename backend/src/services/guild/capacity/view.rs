@@ -97,6 +97,17 @@ pub(crate) async fn annotate(
         rows,
     ))
     .await?;
+    if let Some(viewer) = viewer {
+        approvals(
+            &state.db,
+            &config.runtime_id,
+            workspace,
+            viewer,
+            surface,
+            rows,
+        )
+        .await?;
+    }
     let ids: Vec<_> = rows.iter().filter_map(|r| surface.id(r)).collect();
     if ids.is_empty() {
         return Ok(());
@@ -364,6 +375,51 @@ pub(crate) async fn annotate(
             && let Some(wait) = waits.get(id)
         {
             row["local_wait"] = wait.clone();
+        }
+    }
+    Ok(())
+}
+
+// Work for a department names no agent while it waits. Only the owner of the
+// personal agent that paused it learns that it waits for their approval.
+async fn approvals(
+    db: &Database,
+    runtime: &str,
+    workspace: &str,
+    viewer: &str,
+    surface: Surface,
+    rows: &mut [Value],
+) -> AppResult<()> {
+    if !matches!(surface, Surface::Item | Surface::Items) {
+        return Ok(());
+    }
+    let ids: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row["status"] == "waiting"
+                && row["waiting_for"]["type"] == "authorization"
+                && row["assignee"]["type"] == "department"
+        })
+        .filter_map(|row| surface.id(row))
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut cursor = db
+        .collection::<Document>(guild_run::COLLECTION_NAME)
+        .find(
+            doc! {"runtime_id":runtime,"workspace_id":workspace,"item":{"$in":ids},
+            "user_id":viewer,"owner_kind":{"$ne":"organization"},"phase":"waiting",
+            "reason":super::super::worker::authorization::WAIT,"card":{"$type":"string"},
+            "answered":{"$ne":true},"revoked":{"$ne":true}},
+        )
+        .projection(doc! {"item":1,"remote_id":1})
+        .await?;
+    while let Some(run) = cursor.try_next().await? {
+        if let (Ok(item), Ok(agent)) = (run.get_str("item"), run.get_str("remote_id"))
+            && let Some(row) = rows.iter_mut().find(|row| surface.id(row) == Some(item))
+        {
+            row["approval_agent"] = json!(agent);
         }
     }
     Ok(())

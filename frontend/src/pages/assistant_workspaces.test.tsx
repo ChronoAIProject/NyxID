@@ -4863,6 +4863,21 @@ it("shows on the board who claimed what, what waits and what needs this person, 
   expect(lane("In progress").queryByRole("link", { name: "Task 2" })).toBeNull();
 });
 
+it("keeps department work that needs its owner's approval in Needs you", async () => {
+  const wait = { status: "waiting", assignee: { type: "department", id: second.id },
+    waiting_for: { type: "authorization", reason: "Waiting for you" } };
+  boardResponses(() => [boardWork(7, { ...wait, approval_agent: agent.id }), boardWork(8, wait)],
+    name => name === "agents" ? { items: [{ ...agent, owner: person }] } : undefined);
+  await showBoard(true);
+  const mine = (await lane("Needs you").findByRole("link", { name: "Task 7" })).closest("li")!;
+  expect(within(mine).getByText("Waiting for you")).toBeVisible();
+  expect(within(mine).getByText(agent.name)).toBeVisible();
+  expect(lane("Waiting").queryByRole("link", { name: "Task 7" })).toBeNull();
+  // Somebody else has to approve this one, and the server says so by leaving the agent out.
+  expect(lane("Waiting").getByRole("link", { name: "Task 8" })).toBeVisible();
+  expect(lane("Waiting").getByText("Decision needed")).toBeVisible();
+});
+
 it("filters the board by department, agent and goal, and can hide the parts", async () => {
   boardResponses(() => [
     boardWork(1, { status: "working", assignee: editor, department_id: department.id }),
