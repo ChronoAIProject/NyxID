@@ -238,7 +238,7 @@ function Gallery({ scope, section, choose, preview }: {
     {rows.map(row => <article key={row.template_id} className="space-y-3 rounded-2xl border border-line bg-panel p-4">
       <Heading row={row} />
       <p className="whitespace-pre-wrap" dir="auto">{row.content.purpose}</p>
-      <div className="max-h-64 overflow-auto"><TemplateDiagram content={row.content} /></div>
+      <div className="max-h-64 overflow-auto"><TemplateDiagram content={row.content} compact /></div>
       <Button onClick={() => preview(row)}>{t("Preview")}</Button>
     </article>)}
     {query.hasNextPage && <Button variant="quiet" disabled={query.isFetching} onClick={() => void query.fetchNextPage()}>{t("Load more")}</Button>}

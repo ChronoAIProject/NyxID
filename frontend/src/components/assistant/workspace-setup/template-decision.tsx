@@ -11,6 +11,7 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { templateContent } from "@/schemas/workspace-setup";
 import { TeamDiagram } from "../workspace-map/team";
+import { useCardView } from "../workspace-map/view";
 import { AssistantButton as Button } from "../ui/button";
 import { Problem } from "./common";
 import { review, templateRequest, type TemplateReview } from "./template-api";
@@ -159,9 +160,10 @@ export function TemplatePreview({ content }: { content: z.infer<typeof templateC
   </>;
 }
 
-export function TemplateDiagram({ content }: { content: z.infer<typeof templateContent> }) {
+export function TemplateDiagram({ content, compact }: { content: z.infer<typeof templateContent>; compact?: boolean }) {
   const { plan } = content;
-  return <TeamDiagram outline data={{
+  const view = useCardView();
+  return <TeamDiagram {...(compact ? { outline: true, showControls: false } : view)} data={{
       name: plan.name, coordinator: plan.coordinator,
       departments: plan.departments.map((d, i) => ({ ...d, id: String(i) })),
       agents: plan.agents.map(a => ({ id: a.ref, name: a.title, role: a.name ?? a.ref, task: a.job })),
