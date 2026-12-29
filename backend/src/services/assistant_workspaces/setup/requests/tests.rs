@@ -972,6 +972,56 @@ async fn sending_requires_a_sealed_approval_and_an_active_owner() {
 }
 
 #[tokio::test]
+async fn broken_connection_after_submission_replays_the_same_call_from_storage() {
+    use axum::{
+        Router,
+        body::{Body, Bytes},
+        http::HeaderMap,
+        response::IntoResponse,
+    };
+    use std::sync::{Arc, Mutex};
+    let mut c = Case::new().await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    c.state.workspaces.as_mut().unwrap().base =
+        format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let captured = calls.clone();
+    let router = Router::new().route(
+        "/v1/runtimes",
+        axum::routing::post(move |headers: HeaderMap, body: Bytes| {
+            let captured = captured.clone();
+            async move {
+                let mut calls = captured.lock().unwrap();
+                calls.push((headers["idempotency-key"].clone(), body));
+                if calls.len() == 1 {
+                    let broken = futures::stream::once(async {
+                        Err::<Bytes, _>(std::io::Error::other("connection closed"))
+                    });
+                    return (StatusCode::CREATED, Body::from_stream(broken)).into_response();
+                }
+                (StatusCode::CREATED, Json(runtime_answer())).into_response()
+            }
+        }),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let id = c.start(json!([create()])).await;
+    c.approve(&id).await;
+    sweep(&c.state).await.unwrap();
+    let progress = c.result(&id).await;
+    assert_eq!(progress["results"][0]["status"], "in_progress");
+    c.wake(&id).await;
+    let reply = c.result(&id).await;
+    assert_eq!(reply["results"][0]["answer"], runtime_answer());
+    receiver.abort();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, format!("{id}-1"));
+    assert_eq!(calls[0], calls[1]);
+}
+
+#[tokio::test]
 async fn transient_responses_and_malformed_success_do_not_advance_the_list() {
     let c = Case::new().await;
     for reply in [

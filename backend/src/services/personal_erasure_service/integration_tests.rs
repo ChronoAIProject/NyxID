@@ -135,6 +135,16 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
                 doc! {"_id": uuid::Uuid::new_v4().to_string(), "user_id": owner}
             })
             .collect();
+        if collection == crate::models::workspace_request::COLLECTION_NAME {
+            for (i, row) in rows.iter_mut().enumerate() {
+                row.insert(
+                    "state",
+                    [
+                        "waiting", "sending", "sent", "declined", "expired", "failed",
+                    ][i % 6],
+                );
+            }
+        }
         if collection == crate::models::api_creation_receipt::COLLECTION_NAME {
             for owner in &owners {
                 rows.push(doc! {"_id":uuid::Uuid::new_v4().to_string(), "user_id":&other, "actor_user_id":owner});
