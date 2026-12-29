@@ -170,6 +170,12 @@ it("requires all three flags and a private owner NyxBot thread", () => {
   for (const key of flags) expect(workspaceSetupEnabled({ ...user(), capabilities: {
     ...user().capabilities!, enabled_features: flags.filter(f => f !== key),
   } }, thread)).toBe(false);
+  const specialist = { ...thread, role: "subagent" as const, agent: { ...thread.agent!, kind: "specialist" as const } };
+  const member = { ...user(), capabilities: { ...user().capabilities!, enabled_features: ["assistant:nyxagent-engine", "assistant:workspaces", "assistant:guild"] } };
+  expect(workspaceSetupEnabled(member, specialist)).toBe(true);
+  expect(workspaceSetupEnabled(user(), specialist)).toBe(false);
+  expect(workspaceSetupEnabled(member, { ...specialist, channel: { platform: "telegram" } as never })).toBe(false);
+  expect(workspaceSetupEnabled(member, { ...specialist, agent: { ...specialist.agent, destroyed: true } })).toBe(false);
   expect(workspaceSetupEnabled(user(), { ...thread, role: "subagent" })).toBe(false);
   expect(workspaceSetupEnabled(user(), { ...thread, agent: { ...thread.agent!, kind: "specialist" } })).toBe(false);
   expect(workspaceSetupEnabled(user(), { ...thread, channel: { platform: "telegram" } as never })).toBe(false);
@@ -876,6 +882,41 @@ it.each([
   expect(screen.queryByText(/no computer agents/)).toBeNull();
 });
 
+it.each([false, true])("reviews split limits before a single signed change (mixed %s)", async mixed => {
+  const proposal = "settings-" + id;
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true });
+    }
+    if (endpoint.startsWith(base)) return Response.json({ proposals: [], settings_button: proposal });
+    return Response.json({
+      workspace: "wsp_00000000000000000000000000", name: "Studio", conversation, button: true, seconds: 86400,
+      split_before: { max_depth: 4, max_children: 20 }, split_after: { max_depth: mixed ? 8 : 4, max_children: 30 },
+      agent_limits: { max_depth: 7, max_children: 25 },
+      usage: mixed ? {
+        before: { starts: 30, spend: { goal: "20", period: "100" } },
+        after: { starts: 40, spend: { goal: "25", period: "100" } },
+      } : { previous: 30, starts: 30 },
+    });
+  };
+  const user = mount();
+  expect(await screen.findByText("Parts of one step · 20 → 30")).toBeVisible();
+  expect(screen.getByText(/NyxID agents.*25 parts/)).toBeVisible();
+  if (mixed) {
+    expect(screen.getByText("Levels below a goal · 4 → 8")).toBeVisible();
+    expect(screen.getByText(/NyxID agents.*7 levels/)).toBeVisible();
+    expect(screen.getByText("Starts in 24 hours · 30 → 40")).toBeVisible();
+    expect(screen.getByText("Credits per goal · 20 → 25")).toBeVisible();
+  } else {
+    expect(screen.queryByText(/Levels below a goal|Starts in 24 hours|Credits per goal/)).toBeNull();
+  }
+  expect(writes).toHaveLength(0);
+  await user.click(click("Change workspace limits"));
+  expect(await screen.findByText("Workspace limits changed.")).toBeVisible();
+  expect(writes[0]!.data.action).toEqual({ kind: "start_limit", proposal });
+});
+
 it("shows every limit on a mixed review and submits only the signed choice", async () => {
   const proposalId = "settings-" + id;
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
@@ -1021,6 +1062,38 @@ it("keeps the confirmed result when the list retires the button during submissio
   rerender(page("next"));
   expect(screen.queryByText("Start limit changed.")).toBeNull();
   expect(details).toBeVisible();
+});
+
+it("shows the entire sealed edit before sending only the signed decision", async () => {
+  const proposal = "action-" + id;
+  const edit = { item: "wrk_00000000000000000000000001", revision: 7, title: "Revised assignment",
+    goal: "新".repeat(20000), acceptance_criteria: ["First", "Second"], restart: true };
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true, agent: writes.length === 1 ? "not_told" : "told" });
+    }
+    if (endpoint.startsWith(base)) return Response.json({ proposals: [], action_button: proposal });
+    return Response.json({ workspace: "wsp_00000000000000000000000000", name: "Studio", conversation,
+      button: true, operation: "edit_work", edit, key: "ST-1", member: "mem_00000000000000000000000000" });
+  };
+  const actor = mount();
+  expect(await screen.findByText("Revised assignment")).toBeVisible();
+  expect(screen.getByText(edit.goal)).toBeVisible();
+  expect(screen.getByText("First")).toBeVisible();
+  expect(screen.getByText("Second")).toBeVisible();
+  expect(screen.getByText("ST-1").parentElement).toHaveTextContent("ST-1 · Revision 7");
+  expect(screen.getByText("Start again with the new text")).toBeVisible();
+  expect(writes).toHaveLength(0);
+  await actor.click(click("Save changes"));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]!.data.action).toEqual({ kind: "workspace_action", proposal, expected: "edit_work" });
+  expect(await screen.findByText("The text was saved, but the agent wasn’t told.")).toBeVisible();
+  await actor.click(click("Tell the agent again"));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1]!.data.key).toEqual(writes[0]!.data.key);
+  expect(writes[1]!.data.action).toEqual({ kind: "edit_work", ...edit });
+  await waitFor(() => expect(screen.queryByText("Tell the agent again")).toBeNull());
 });
 
 it.each(["archive", "restore", "remove_agent", "restore_agent"] as const)("applies %s once in the private chat with a signed click", async operation => {

@@ -933,6 +933,14 @@ pub(crate) async fn turn_notes(
             notes.push_str(&note);
         }
         if row.is_subagent() {
+            if let Some(agent) = agent
+                && let Some(note) = Box::pin(super::guild::requester::goals::coordinator::note(
+                    state, row, agent,
+                ))
+                .await
+            {
+                notes.push_str(&note);
+            }
             return notes;
         }
         notes.push_str(&roster.await.unwrap_or_default());

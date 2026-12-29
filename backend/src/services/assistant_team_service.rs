@@ -269,6 +269,7 @@ fn nyxbot_profile(owner: &str, model: String) -> AssistantAgent {
     AssistantAgent {
         org_maintainer_user_ids: None,
         channel_link_revision: 0,
+        coordinator_workspaces: Vec::new(),
         org_user_ids: None,
         org_access_revision: 0,
         org_use_revision: 0,
@@ -1805,6 +1806,7 @@ async fn create_specialist_inner(
     let mut agent = AssistantAgent {
         org_maintainer_user_ids: None,
         channel_link_revision: 0,
+        coordinator_workspaces: Vec::new(),
         org_user_ids: None,
         org_access_revision: 0,
         org_use_revision: 0,

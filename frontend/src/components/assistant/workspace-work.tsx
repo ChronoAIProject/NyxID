@@ -41,7 +41,7 @@ export function WorkCost({ cost, unit }: { cost: Item["cost"]; unit?: string | n
       </dd>
     </div>;
   }
-  return <div className="max-w-md space-y-2 type-secondary">
+  return <div className="space-y-2 type-secondary">
     <dl className="divide-y divide-hairline rounded-lg border border-hairline">
       {row(t("This item"), cost.item)}
       {cost.parts && row(t("Its parts"), cost.parts)}

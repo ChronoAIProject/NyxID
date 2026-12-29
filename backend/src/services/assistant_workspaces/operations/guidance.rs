@@ -9,21 +9,52 @@ pub(super) struct Target {
     agent: AgentId,
 }
 
-pub(super) async fn target(
+#[derive(Deserialize)]
+struct Current {
+    id: RunId,
+    work_item_id: WorkItemId,
+    state: RunState,
+    holder: Party,
+    accepts_guidance: bool,
+}
+
+impl Current {
+    fn target(self, edited: bool) -> Result<Target> {
+        let eligible = if edited {
+            matches!(self.state, RunState::Active | RunState::Paused)
+        } else {
+            self.state == RunState::Active && self.accepts_guidance
+        };
+        match self.holder {
+            Party::Agent(agent) if eligible => Ok(Target {
+                run: self.id,
+                agent,
+            }),
+            _ => Err(Error::Reason(StatusCode::CONFLICT, "guidance_ended")),
+        }
+    }
+}
+
+/// Who hears a message now, and whether an agent holds the run at all.
+pub(super) async fn listener(
     state: &AppState,
     person: Person,
     ws: &WorkspaceId,
     item: &WorkItemId,
     run: &RunId,
-) -> Result<Target> {
-    #[derive(Deserialize)]
-    struct Current {
-        id: RunId,
-        work_item_id: WorkItemId,
-        state: RunState,
-        holder: Party,
-        accepts_guidance: bool,
-    }
+) -> Result<(Option<Target>, bool)> {
+    let current = current(state, person, ws, item, run).await?;
+    let agent = matches!(current.holder, Party::Agent(_));
+    Ok((current.target(false).ok(), agent))
+}
+
+async fn current(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    item: &WorkItemId,
+    run: &RunId,
+) -> Result<Current> {
     let bytes = call(state, "getRun", Some(ws), Some(Resource::Run(run)))?
         .send(state, person)
         .await?;
@@ -31,14 +62,45 @@ pub(super) async fn target(
     if &current.id != run || &current.work_item_id != item {
         return Err(Error::Missing);
     }
-    match current.holder {
-        Party::Agent(agent) if current.state == RunState::Active && current.accepts_guidance => {
-            Ok(Target {
-                run: current.id,
-                agent,
-            })
+    Ok(current)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Saved {
+    pub(super) id: WorkItemId,
+    pub(super) run_id: Option<RunId>,
+    pub(super) paused_run_id: Option<RunId>,
+    revision: Revision,
+    updated_at: Timestamp,
+    goal: String,
+}
+
+pub(super) enum Note {
+    Direct(String),
+    Edit { saved: Saved, restart: bool },
+}
+
+impl Note {
+    fn body(self, member: &MemberId) -> SendGuidance {
+        let (message, restart) = match self {
+            Self::Direct(message) => (message, false),
+            Self::Edit { saved, restart } => {
+                let intro = format!(
+                    "Member {member} edited the work item at {} (revision {}). The new text replaces the earlier assignment. If the work item shows a higher revision, follow that revision. Read the current title and acceptance criteria on the work item.",
+                    saved.updated_at.0, saved.revision.0
+                );
+                let message = text(format!("{intro}\nNew goal: {}", saved.goal), 8000)
+                    .unwrap_or_else(|_| {
+                        format!("{intro} Please read the new goal on the work item.")
+                    });
+                (message, restart)
+            }
+        };
+        SendGuidance {
+            text: message,
+            to: Recipient::Worker,
+            restart,
         }
-        _ => Err(Error::Reason(StatusCode::CONFLICT, "guidance_ended")),
     }
 }
 
@@ -48,14 +110,9 @@ pub(super) async fn send(
     ws: &WorkspaceId,
     item: WorkItemId,
     run: RunId,
-    message: String,
+    note: Note,
     key: Uuid,
 ) -> Result<Value> {
-    let body = SendGuidance {
-        text: text(message, 8000)?,
-        to: Recipient::Worker,
-        restart: false,
-    };
     let member = leave::membership(state, person, ws)
         .await?
         .filter(|m| matches!(m.role, Some(Role::Member | Role::Admin | Role::Owner)))
@@ -63,7 +120,11 @@ pub(super) async fn send(
 
     // Guild addresses the item, not a run. Recheck as late as possible.
     // A successful write still means pending until the worker takes it.
-    target(state, person, ws, &item, &run).await?;
+    let edited = matches!(note, Note::Edit { .. });
+    current(state, person, ws, &item, &run)
+        .await?
+        .target(edited)?;
+    let body = note.body(&member.member_id);
     let mut request = call(state, "sendGuidance", Some(ws), Some(Resource::Item(&item)))?;
     request.request = request
         .request

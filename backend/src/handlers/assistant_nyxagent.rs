@@ -1489,7 +1489,7 @@ async fn history_page(
         }));
     }
     let setup = query.before_seq.is_none()
-        && crate::services::assistant_workspaces::setup::features_enabled(&features)
+        && crate::services::assistant_workspaces::setup::cards_enabled(&features)
         && super::login_client_context::require_first_party_human(&auth).is_ok();
     let (mut conversation, mut rows, workspace_cards) =
         engine::history_with_cards(&state.db, &user_id, &id, limit + 1, query.before_seq, setup)
@@ -4285,9 +4285,8 @@ pub async fn live(State(state): State<AppState>, auth: AuthUser) -> AppResult<Re
     use crate::services::assistant_live::LiveEvent;
     let user_id = auth.user_id.to_string();
     let features = engine::require_enabled_features(&state.db, &user_id).await?;
-    let workspace_updates =
-        crate::services::assistant_workspaces::setup::features_enabled(&features)
-            && super::login_client_context::require_first_party_human(&auth).is_ok();
+    let workspace_updates = crate::services::assistant_workspaces::setup::cards_enabled(&features)
+        && super::login_client_context::require_first_party_human(&auth).is_ok();
     // Promise live updates only while this replica's change stream delivers;
     // otherwise the browser keeps polling and retries shortly.
     let mut open = state.assistant_live.watch_open();

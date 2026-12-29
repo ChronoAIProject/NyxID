@@ -1,7 +1,7 @@
 //! Personal workspace status. A membership selection cannot start work.
 //! Preserve the existing route comparison for a current, shared agent.
 use super::*;
-use crate::services::guild::owners::Names;
+use crate::services::{assistant_workspaces::operations, guild::owners::Names};
 use guild_client::contract::inbox::Membership;
 
 fn key(c: &ChatAuthority, m: &Membership) -> String {
@@ -23,8 +23,9 @@ pub(super) fn choices(
     places: delegated::Choices<'_>,
     mut shares: Vec<(&Share, Value)>,
 ) -> Vec<Value> {
-    places
-        .rows
+    let places = places.rows;
+    let listed: Vec<_> = places.iter().map(|(m, _)| &m.workspace_id).collect();
+    let mut rows: Vec<_> = places
         .into_iter()
         .map(|(m, state)| {
             let current = shares.iter().position(|(share, row)| {
@@ -44,7 +45,17 @@ pub(super) fn choices(
             result["state"] = json!(state);
             result
         })
-        .collect()
+        .collect();
+    // Where a coordinator only works, it keeps the row of an ordinary agent.
+    if !c.is_orchestrator() {
+        rows.extend(
+            shares
+                .into_iter()
+                .filter(|(share, _)| listed.iter().all(|w| w.as_str() != share.workspace_id))
+                .map(|(_, row)| row),
+        );
+    }
+    rows
 }
 
 pub(super) fn failed() -> AppError {
@@ -59,9 +70,15 @@ pub(super) async fn read(
     args: &Value,
     binding: &str,
 ) -> AppResult<Value> {
-    let reader = Box::pin(delegated::Facts::open(state, c, binding))
-        .await
-        .map_err(|_| failed())?;
+    let reader = match Box::pin(delegated::Facts::report(state, c, binding)).await {
+        Ok(reader) => reader,
+        // The local hint can be older than the appointment. The agent still
+        // has its own list.
+        Err(operations::Error::Missing) if name == LIST && !c.is_orchestrator() => {
+            return Box::pin(workspaces(state, c, s, None, args)).await;
+        }
+        Err(_) => return Err(failed()),
+    };
     let data = if name == LIST {
         Box::pin(workspaces(state, c, s, Some(&reader), args)).await?
     } else {

@@ -108,6 +108,7 @@ fn fence(row: &Share) -> bson::Document {
 }
 
 struct Outcome {
+    coordinates: bool,
     status: Status,
     remote_id: Option<String>,
     handle_hash: Option<String>,
@@ -178,6 +179,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
         .await
         .map_err(|_| Unavailable)?;
     let mut inactive = Outcome {
+        coordinates: false,
         status: if row.desired {
             Status::Paused
         } else {
@@ -342,6 +344,11 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
         return Ok(inactive);
     }
     Ok(Outcome {
+        coordinates: binding
+            .info
+            .coordinator
+            .as_ref()
+            .is_some_and(|id| id.as_str() == remote),
         status: if local_card(&db, row).await.map_err(|_| Unavailable)? != card {
             Status::Pending
         } else if enabled && registered != guild_client::contract::runtime::AgentState::Archived {
@@ -362,8 +369,16 @@ async fn settle(
     result: Result<Outcome, DirectoryError>,
 ) -> AppResult<()> {
     let mut set = doc! {"lease_id":null, "lease_until":null, "due_at":null};
+    let mut coordinates = None;
     match result {
         Ok(outcome) => {
+            if row.organization.is_none() && outcome.status != Status::Pending {
+                coordinates = Some(
+                    outcome.coordinates
+                        && outcome.status == Status::Active
+                        && row.tools != crate::models::guild_share::Tools::Off,
+                );
+            }
             set.insert(
                 "status",
                 bson::to_bson(&outcome.status).expect("unit variant"),
@@ -405,6 +420,24 @@ async fn settle(
             doc! {"$set":set,"$currentDate":{"updated_at":true}},
         )
         .await?;
+    if written.matched_count == 1
+        && let Some(appointed) = coordinates
+    {
+        // Startup replay and workspace changes also cover existing shares.
+        // A stale hint cannot grant authority, even during a mixed deployment.
+        let update = if appointed {
+            doc! {"$addToSet":{"coordinator_workspaces":&row.workspace_id}}
+        } else {
+            doc! {"$pull":{"coordinator_workspaces":&row.workspace_id}}
+        };
+        db.collection::<bson::Document>(assistant_agent::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&row.agent_id,"user_id":&row.user_id,
+                "kind":"specialist","destroyed_at":null},
+                update,
+            )
+            .await?;
+    }
     if written.matched_count == 0 {
         // A newer choice won. Release only our own slot and keep the
         // pre-send obligation. The next claim compensates immediately.
