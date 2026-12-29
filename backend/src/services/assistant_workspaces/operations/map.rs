@@ -29,6 +29,9 @@ struct OpenAsk {
     id: Option<super::AskId>,
     #[serde(default)]
     pass_reason: Option<PassReason>,
+    created_at: Option<super::Timestamp>,
+    escalates_at: Option<super::Timestamp>,
+    from: Option<super::Actor>,
     work_item_id: Option<super::WorkItemId>,
     to: super::Party,
     state: AskState,
@@ -55,6 +58,15 @@ pub(super) fn waits(bytes: &[u8], after: Option<&str>) -> Result<Value> {
             }
             if let Some(reason) = a.pass_reason {
                 row["pass_reason"] = json!(reason);
+            }
+            if let Some(value) = &a.created_at {
+                row["created_at"] = json!(value);
+            }
+            if let Some(value) = &a.escalates_at {
+                row["escalates_at"] = json!(value);
+            }
+            if let Some(value) = &a.from {
+                row["from"] = json!(value);
             }
             Some(row)
         })

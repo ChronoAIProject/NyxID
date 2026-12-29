@@ -709,7 +709,11 @@ is for display only and never changes membership, routing or permissions.
 The appointed coordinator and leads are agent IDs. Active work and
 open ask counts can be absent. A `waits` page summarizes open item asks
 from `listAsks` by ID, recipient, kind, item and any confirmed reason for passing
-it on. Work tree asks also carry the ask ID for opening that exact question.
+it on. Each row can include the sender (`from`). Both `waits` and `questions`
+can include `created_at` and `escalates_at`. The `workspace` read includes the
+member ID `escalation_contact` when set. At the deadline Guild passes the ask
+to that contact or cancels it if the contact asked it.
+Work tree asks also carry the ask ID for opening that exact question.
 Both reads supply the waiting person or reviewer without a lookup per agent.
 Join member requests to the item's department ID or department assignee.
 A waiting item with an explicit decision wait can show a decision without
@@ -2473,6 +2477,18 @@ round and verdict separately. Chat joins a single newest-first page of up to
 200 answered asks to visible work under the same authority. Mark incomplete
 history and omit feedback from that summary. The page shows newest asks
 first and keeps earlier rounds available through pagination.
+
+The item page sends `set_review` to replace an existing reviewer or lead
+review. NyxID calls `updateWorkItem` with only `review`, the item revision
+in `If-Match` and the action's idempotency key. The choice is an agent ID,
+`me` (the signed-in person's workspace membership) or `none`. Guild checks
+planning rights, agent access and independence. During `in_review`, Guild
+cancels the open request and asks the replacement in the same round.
+It refuses `none` with 409 `invalid_state`. A stale revision returns 412
+`changed` and the page reads the item again. A 400 or 422 field error under
+`/review` returns `reviewer_unavailable`. A conflict of interest returns
+`not_independent`. A permission denial returns 403 `refused` and a missing
+person returns 403 `person_required`.
 
 ### Expected values
 
