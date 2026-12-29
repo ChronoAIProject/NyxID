@@ -21,6 +21,7 @@ import { WorkReview } from "@/components/assistant/workspace-reviews";
 import { waitPage, personalNeeds, type Need, type Wait } from "@/schemas/workspace-map";
 import { myAsk, offlineLabel } from "@/components/assistant/workspace-map/model";
 import { agentAskLine, agentAsks, passReason, useAskTime, workspaceDate as date, type EscalationContact } from "@/lib/assistant/workspace-question";
+import { WorkspaceEdit } from "@/components/assistant/workspace-edit";
 import { WorkspaceReviewer } from "@/components/assistant/workspace-reviewer";
 import { CreationNotice, CreationRepair } from "@/components/assistant/workspace-leadership";
 import { AgentKeys } from "@/components/assistant/workspace-agent-keys";
@@ -1068,11 +1069,13 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       {!item.approval_review && <Capacity wait={item.local_wait} />}
       {away && <OfflineWork label={away} until={item.unclaimed_until} />}
       {writable && !open && item.revision && <div className="mt-3"><CopyWork board={board} item={item} member={member} /></div>}
-      {canPlan && <div className="mt-3 flex flex-wrap gap-2">
-        {canStart && <Change board={board} kind="start" item={item} target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
-        {["queued", "backlog", "working"].includes(item.status) &&
+      <div className="mt-3 flex flex-wrap gap-2 empty:hidden">
+        <WorkspaceEdit board={board} item={item} problem={problem}
+          allowed={canPlan && open && item.status !== "archived" && !!item.revision && !!item.edit_work} />
+        {canPlan && canStart && <Change board={board} kind="start" item={item} target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
+        {canPlan && ["queued", "backlog", "working"].includes(item.status) &&
           <Change board={board} kind="assign" item={item} target={id} picker={picker} current={item.assignee} working={item.status === "working"} />}
-      </div>}
+      </div>
       {writable && item.status === "waiting" && item.waiting_for?.type === "authorization" && item.resume_run &&
         <ResumeWork key={item.resume_run} board={board} picker={picker} item={item} run={item.resume_run} />}
     </header>

@@ -191,8 +191,8 @@ function reserveWork(digest: string) {
 
 // Keep only a non-secret action identity here, including for invitation acceptance.
 export function useWorkspaceKey() {
-  const pending = useRef<{ payload: string; key: string; until?: number } | null>(null);
-  return async <T>(payload: string, send: (key: string) => Promise<T>, workDigest?: string) => {
+  const pending = useRef<{ payload: string; key: string; until?: number; retained?: boolean } | null>(null);
+  return async <T>(payload: string, send: (key: string) => Promise<T>, workDigest?: string, retain?: (result: T) => boolean) => {
     if (pending.current?.payload !== payload || (pending.current.until ?? Infinity) <= Date.now()) {
       const key = workDigest ? reserveWork(workDigest) : { key: crypto.randomUUID() };
       pending.current = { payload, ...key };
@@ -204,10 +204,11 @@ export function useWorkspaceKey() {
     }
     try {
       const result = await send(attempt.key);
-      forget();
+      attempt.retained = retain?.(result);
+      if (!attempt.retained) forget();
       return result;
     } catch (error) {
-      if (error instanceof ApiError && error.status >= 400 && error.status < 500 &&
+      if (!attempt.retained && error instanceof ApiError && error.status >= 400 && error.status < 500 &&
           error.status !== 401 && error.status !== 408 && error.status !== 429 &&
           !["person_required", "idempotency_in_flight", "workspace_stopped"].includes(error.errorResponse.error)) {
         forget();
@@ -249,6 +250,9 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
           authorityGuard, reportErrors: false,
         });
         authorityGuard();
+        if (action.kind === "edit_work") return z.object({
+          ok: z.literal(true), agent: z.enum(["none", "told", "not_told"]),
+        }).parse(response).agent;
         if (action.kind === "guidance") {
           const sent = message.safeParse(response);
           if (!sent.success || sent.data.text !== action.text) throw new Error("Invalid message response");
@@ -297,7 +301,8 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
       }
       return action.kind === "create" || action.kind === "copy" || (action.kind === "workspace_action" && action.expected === "copy") ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
-    }, action.kind === "create" || action.kind === "copy" ? createDigest(board, action) : undefined),
+    }, action.kind === "create" || action.kind === "copy" ? createDigest(board, action) : undefined,
+      result => action.kind === "edit_work" && result === "not_told"),
     onSuccess: (value, action) => {
       onConfirmed?.(value);
       if (action.kind === "link_agent_key" || action.kind === "remove_agent_key") {

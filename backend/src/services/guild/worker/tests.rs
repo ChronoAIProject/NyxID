@@ -2778,3 +2778,102 @@ async fn inherited_workspace_access_without_readiness_never_publishes_or_claims(
     server.abort();
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn edited_assignment_reaches_the_running_turn() {
+    registration::TEST_READY
+        .scope((), async {
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            let db = &state.db;
+            let (held, session) = ready(&state).await;
+            let driver = Driver::default();
+            let (row, thread) = start(&state, &driver, &held, &session).await;
+            response(db, &thread).await;
+            let edit = "Revision 3 replaces the earlier text. New goal: Include every invoice.";
+            *stub.live.lock().unwrap() = vec![json!({
+                "id":id("gdn"), "from":{"type":"member","id":id("mem")}, "work_item_id":id("wrk"),
+                "text":edit, "state":"pending", "created_at":Utc::now().to_rfc3339()
+            })];
+            guidance(&state).await;
+            input::deliver(&state, db, &row, &session, &driver)
+                .await
+                .unwrap();
+            assert_eq!(driver.starts.load(SeqCst), 1);
+            assert_eq!(driver.steers.load(SeqCst), 1);
+            let latest = driver.reports.lock().unwrap().last().unwrap().clone();
+            assert!(latest.contains(edit));
+            assert!(
+                latest.contains("nyxid__guild_get_work") && latest.contains("assignment_offset 0")
+            );
+            assert_eq!(stub.taken.load(SeqCst), 1);
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await
+}
+
+#[tokio::test]
+async fn edited_assignment_can_be_read_in_full_only_by_its_current_worker() {
+    registration::TEST_READY
+        .scope((), async {
+            use crate::handlers::assistant_team::execute_tool;
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            let db = &state.db;
+            let (held, session) = ready(&state).await;
+            let driver = Driver::default();
+            let (_, thread) = start(&state, &driver, &held, &session).await;
+            response(db, &thread).await;
+            let chat = acks::chat_for_conversation(db, &thread)
+                .await
+                .unwrap()
+                .unwrap();
+            let (list, error) = Box::pin(execute_tool(
+                &state,
+                &chat,
+                "nyxid__guild_list_workspaces",
+                &json!({}),
+            ))
+            .await;
+            assert!(!error);
+            let mut args = json!({
+                "workspace":list["workspaces"][0]["workspace"],
+                "item":id("wrk"),"assignment_offset":0
+            });
+            let mut item = work();
+            item["revision"] = json!(9);
+            item["goal"] = json!("新\n".repeat(10000));
+            item["acceptance_criteria"] = json!(["Check every invoice"]);
+            *stub.returned.lock().unwrap() = Some(item.clone());
+            let mut all = String::new();
+            let read = async |args: &Value| {
+                Box::pin(execute_tool(&state, &chat, "nyxid__guild_get_work", args)).await
+            };
+            for _ in 0..16 {
+                let (page, error) = read(&args).await;
+                assert!(!error && page.to_string().len() <= 16384);
+                assert_eq!(page["revision"], 9);
+                all.push_str(page["assignment_json"].as_str().unwrap());
+                if page["next_assignment_offset"].is_null() {
+                    break;
+                }
+                args["assignment_offset"] = page["next_assignment_offset"].clone();
+            }
+            assert_ne!(args["assignment_offset"], 0);
+            assert_eq!(
+                serde_json::from_str::<Value>(&all).unwrap(),
+                json!({
+                    "title":item["title"],"goal":item["goal"],
+                    "acceptance_criteria":item["acceptance_criteria"]
+                })
+            );
+            args["item"] = json!(format!("wrk_{:026}", 2));
+            assert!(read(&args).await.1);
+            args["item"] = json!(id("wrk"));
+            item["fence"] = json!(99);
+            *stub.returned.lock().unwrap() = Some(item);
+            assert!(read(&args).await.1);
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await
+}

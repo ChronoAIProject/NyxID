@@ -1,0 +1,115 @@
+import { useState } from "react";
+import { useFieldArray } from "react-hook-form";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { useAppForm } from "@/components/ui/form";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { useWorkspaceChange, type Board } from "@/hooks/use-assistant-workspaces";
+import { useUiTranslation } from "@/i18n/use-ui-translation";
+import { ApiError } from "@/lib/api-error";
+import type { Action, Item } from "@/schemas/assistant_workspaces";
+
+type Edit = Extract<Action, { kind: "edit_work" }>;
+
+function fields(item: Item) {
+  return { title: item.title, goal: item.goal, criteria: item.acceptance_criteria.map(text => ({ text })), restart: false };
+}
+
+export function WorkspaceEdit({ board, item, allowed, problem }: {
+  board: Board; item: Item; allowed: boolean; problem: (error: unknown) => string;
+}) {
+  const { t } = useUiTranslation();
+  const [opened, setOpened] = useState<Item>();
+  const [saved, setSaved] = useState<Edit>();
+  const submit = useWorkspaceChange(board);
+  const form = useAppForm({ defaultValues: fields(item) });
+  const criteria = useFieldArray({ control: form.control, name: "criteria" });
+  const draft = form.watch();
+  const list = draft.criteria.map(row => row.text);
+  const titleChanged = draft.title !== opened?.title;
+  const goalChanged = draft.goal !== opened?.goal;
+  const listChanged = list.length !== opened?.acceptance_criteria.length || list.some((v, i) => v !== opened.acceptance_criteria[i]);
+  const valid = !!draft.title.trim() && [...draft.title].length <= 200 && !!draft.goal.trim() && [...draft.goal].length <= 20000 &&
+    list.every(text => text.trim() && [...text].length <= 1000);
+  const stale = !submit.isPending && (item.revision !== opened?.revision || (submit.error instanceof ApiError && submit.error.status === 412));
+  const canSave = allowed && valid && !stale && !submit.isPending && (titleChanged || goalChanged || listChanged);
+
+  function send(action: Edit) {
+    submit.mutate(action, { onSuccess: outcome => {
+      if (outcome === "not_told") setSaved(action);
+      else setOpened(undefined);
+    } });
+  }
+  const confirm = form.handleSubmit(() => {
+    if (!canSave || !opened?.revision) return;
+    send({ kind: "edit_work", item: item.id, revision: opened.revision,
+      ...(titleChanged && { title: draft.title }), ...(goalChanged && { goal: draft.goal }),
+      ...(listChanged && { acceptance_criteria: list }), ...(draft.restart && { restart: true }) });
+  });
+  function keepChanges() {
+    const latest = fields(item);
+    form.reset({ title: titleChanged ? draft.title : latest.title, goal: goalChanged ? draft.goal : latest.goal,
+      criteria: listChanged ? draft.criteria : latest.criteria, restart: item.edit_work === "active" && draft.restart });
+    submit.reset();
+    setOpened(item);
+  }
+  return <Dialog open={!!opened} onOpenChange={open => {
+    if (submit.isPending) return;
+    if (open) {
+      submit.reset();
+      form.reset(fields(item));
+      setSaved(undefined);
+    }
+    setOpened(open ? item : undefined);
+  }}>
+    {allowed && <DialogTrigger asChild><Button size="sm" variant="ghost">{t("Edit")}</Button></DialogTrigger>}
+    <DialogContent className={stale && !saved ? "md:max-w-3xl" : undefined}>
+      <DialogHeader>
+        <DialogTitle>{t("Edit work")}</DialogTitle>
+        <DialogDescription>{opened?.edit_work === "paused" ? t("The work stays paused. The agent gets the new text on its next run.")
+          : opened?.edit_work === "active" ? t("The agent will get the new text and continue working.") : t("The next run uses the new text.")}</DialogDescription>
+      </DialogHeader>
+      {saved ? <>
+        <p role="alert">{t("The text was saved, but the agent wasn’t told.")}</p>
+        <DialogFooter>
+          <Button variant="ghost" disabled={submit.isPending} onClick={() => setOpened(undefined)}>{t("Close")}</Button>
+          <Button variant="primary" disabled={submit.isPending} onClick={() => send(saved)}>{t("Tell the agent again")}</Button>
+        </DialogFooter>
+      </> : <form className="space-y-4" onSubmit={event => void confirm(event)}>
+        {(submit.isError || stale) && <p role="alert" className="type-secondary text-destructive">
+          {stale ? t("The work changed. Review the latest version before trying again.") : problem(submit.error)}
+        </p>}
+        <div className={stale ? "grid gap-4 sm:grid-cols-2" : undefined}>
+          <fieldset disabled={submit.isPending} className="min-w-0 space-y-3">
+            {stale && <Label asChild><legend>{t("Your draft")}</legend></Label>}
+            <Label className="block space-y-1"><span>{t("Title")}</span><Input required {...form.register("title")} /></Label>
+            <Label className="block space-y-1"><span>{t("Goal")}</span><Textarea required {...form.register("goal")} /></Label>
+            <p className="type-secondary-emphasis">{t("Acceptance criteria")}</p>
+            {criteria.fields.map((row, i) => <div key={row.id} className="flex items-start gap-2">
+              <Textarea required aria-label={t("Criterion {{number}}", { number: i + 1 })} className="min-h-16" {...form.register(`criteria.${i}.text`)} />
+              <Button type="button" size="sm" variant="ghost" aria-label={t("Remove criterion {{number}}", { number: i + 1 })}
+                onClick={() => criteria.remove(i)}>{t("Remove")}</Button>
+            </div>)}
+            <Button type="button" size="sm" disabled={list.length >= 50} onClick={() => criteria.append({ text: "" })}>{t("Add criterion")}</Button>
+            {opened?.edit_work === "active" && <Label className="flex items-center gap-2">
+              <input type="checkbox" {...form.register("restart")} />{t("Start again with the new text")}
+            </Label>}
+            {!valid && <p className="type-secondary text-destructive">{t("Use 1–200 characters for the title, 1–20,000 for the goal and 1–1,000 for each criterion.")}</p>}
+          </fieldset>
+          {stale && item.revision !== opened?.revision && <section className="min-w-0 space-y-3 whitespace-pre-wrap break-words rounded-lg bg-muted p-3 type-body">
+            <h3 className="type-body-strong">{t("Latest version")}</h3>
+            <p>{item.title}</p><p>{item.goal}</p>
+            <ul className="list-inside list-disc">{item.acceptance_criteria.map((text, i) => <li key={i}>{text}</li>)}</ul>
+            {allowed && <Button type="button" size="sm" onClick={keepChanges}>{t("Keep my changes")}</Button>}
+          </section>}
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpened(undefined)}>{t("Back")}</Button>
+          <Button type="submit" variant="primary" disabled={!canSave}>{t("Save")}</Button>
+        </DialogFooter>
+      </form>}
+    </DialogContent>
+  </Dialog>;
+}
