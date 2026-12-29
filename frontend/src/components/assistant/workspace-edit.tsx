@@ -19,7 +19,7 @@ function fields(item: Item) {
     restart: item.edit_work === "active" };
 }
 
-const sameText = (a: Item, b: Item) => a.title === b.title && a.goal === b.goal &&
+const sameText = (a: Item, b: Pick<Item, "title" | "goal" | "acceptance_criteria">) => a.title === b.title && a.goal === b.goal &&
   a.acceptance_criteria.length === b.acceptance_criteria.length && a.acceptance_criteria.every((v, i) => v === b.acceptance_criteria[i]);
 
 export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
@@ -30,7 +30,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   const [start, setStart] = useState<Item>();
   // Progress of the work also raises its revision. Only a changed text needs another look.
   const opened = start && sameText(item, start) ? item : start;
-  const [saved, setSaved] = useState<Edit>();
+  const [saved, setSaved] = useState<{ action: Edit; delivery: "unknown" | "not_told" }>();
   const submit = useWorkspaceChange(board);
   const form = useAppForm({ defaultValues: fields(item) });
   const criteria = useFieldArray({ control: form.control, name: "criteria" });
@@ -41,8 +41,15 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   const listChanged = list.length !== opened?.acceptance_criteria.length || list.some((v, i) => v !== opened.acceptance_criteria[i]);
   const valid = !!draft.title.trim() && [...draft.title].length <= 200 && !!draft.goal.trim() && [...draft.goal].length <= 20000 &&
     list.every(text => text.trim() && [...text].length <= 1000);
-  const failed = submit.isError && submit.variables?.kind === "edit_work" && submit.variables.revision === opened?.revision;
-  const stale = !submit.isPending && (item.revision !== opened?.revision || (failed && submit.error instanceof ApiError && submit.error.status === 412));
+  const attempt = submit.isError && submit.variables?.kind === "edit_work" ? submit.variables : undefined;
+  const status = submit.error instanceof ApiError ? submit.error.status : 0;
+  if (!saved && attempt && opened && (!status || status === 408 || status >= 500) &&
+      item.revision && item.revision > attempt.revision && sameText(item, { ...opened, ...attempt }) &&
+      sameText(item, { title: draft.title, goal: draft.goal, acceptance_criteria: list })) {
+    setSaved({ action: attempt, delivery: "unknown" });
+  }
+  const failed = attempt && attempt.revision === opened?.revision;
+  const stale = !submit.isPending && (item.revision !== opened?.revision || (failed && status === 412));
   const restart = opened?.edit_work === "active" && draft.restart;
   const canSave = allowed && valid && !stale && !submit.isPending && (titleChanged || goalChanged || listChanged);
 
@@ -52,7 +59,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   }
   function send(action: Edit) {
     submit.mutate(action, { onSuccess: outcome => {
-      if (outcome === "not_told") setSaved(action);
+      if (outcome === "not_told") setSaved({ action, delivery: outcome });
       else close();
     } });
   }
@@ -91,10 +98,13 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
           : t("This agent takes no messages while it works. It gets the new text on its next run.")}</DialogDescription>
       </DialogHeader>
       {saved ? <>
-        <p role="alert">{t("The text was saved, but the agent wasn’t told.")}</p>
+        <p role="alert">{saved.delivery === "unknown" ? t("The text was saved. We couldn’t confirm whether the agent got it.")
+          : t("The text was saved, but the agent wasn’t told.")}</p>
         <DialogFooter>
           <Button variant="ghost" disabled={submit.isPending} onClick={close}>{t("Close")}</Button>
-          <Button variant="primary" disabled={submit.isPending} onClick={() => send(saved)}>{t("Tell the agent again")}</Button>
+          <Button variant="primary" disabled={!allowed || submit.isPending} onClick={() => send(saved.action)}>
+            {saved.action.restart ? t("Start again with the new text") : t("Tell the agent again")}
+          </Button>
         </DialogFooter>
       </> : <form className="space-y-4" onSubmit={event => void confirm(event)}>
         {notice}
