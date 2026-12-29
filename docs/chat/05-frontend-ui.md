@@ -852,9 +852,17 @@ when the [personal feature](14-guild.md#assistant-workspaces) is available.
 `workspace` search parameter opens the List. It groups work by status
 and shows agents and connection health. List, Board, Map and Activity
 share the same page width, including when Map shows a selected work item.
+The switch between them has a row of its own under the workspace name and
+keeps its place in every view. From 1280 px the buttons of a view sit beside
+the name, below that they follow the switch.
 The directory and individual work pages use a narrower layout.
 The optional `item` opens the goal, result, runs, messages, comments,
-child work (plan parts) and questions. A notice with an additional `ask`
+child work (plan parts) and questions. **Facts to report** lists the
+[expected values](14-guild.md#expected-values) of open work with readable
+names and their descriptions, and marks the optional ones. Once there is a
+result the section is **Reported facts**, sits after the result and shows
+each answer beside its question, or **Not reported**. Values that nobody
+asked for follow at the end. All of them are plain text. A notice with an additional `ask`
 opens the answer field only for its current recipient on an open question
 on that item. A linked decision opens the current recipient’s form with
 no choice selected. A link with `workspace` and `ask` alone opens a workspace-wide
