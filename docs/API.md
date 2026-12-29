@@ -10883,8 +10883,9 @@ Only a first-party human session can use these private, uncached routes.
   Department updates include `current_revision` and `department_name`.
   If a target cannot be read safely, the entry lists its kind in
   `unreadable` (`workspace`, `runtime` or `department`, omitted when empty).
-  Names are read with the owner's own sign-in. Even a workspace administrator
-  cannot connect another member's private computer by its ID on this page.
+  Names are read with the owner's own sign-in. A workspace
+  administrator can use another member's private computer by its ID here only
+  if it is already connected to a workspace they belong to.
   The request stays waiting without a digest. The owner can reload or
   decline it. The page receives no service answers.
 * `POST /api/v1/assistant/nyxagent/workspaces/requests/{id}/decide` takes

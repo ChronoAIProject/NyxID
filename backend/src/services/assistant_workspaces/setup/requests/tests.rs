@@ -1406,6 +1406,12 @@ async fn reading_a_secret_while_the_next_answer_arrives_preserves_both_updates()
     c.names().await;
     let id = c.start(json!([create(), connect()])).await;
     c.approve_pending(&id).await;
+    let lease = Utc::now() + Duration::minutes(2);
+    c.change(
+        &id,
+        doc! {"epoch":1_i64,"due_at":bson::DateTime::from_chrono(lease)},
+    )
+    .await;
     let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
         .await
         .unwrap();
@@ -1420,6 +1426,8 @@ async fn reading_a_secret_while_the_next_answer_arrives_preserves_both_updates()
         c.result(&id).await["results"][0]["answer"],
         runtime_answer()
     );
+    assert_ne!(stored(&c, &id).await.generation, row.generation);
+    send::preflight(&c.state, &row).await.unwrap();
     worker.entries[1].outcome = Outcome::InProgress {
         until: (Utc::now() + RETENTION).timestamp_millis(),
     };
@@ -1447,6 +1455,12 @@ async fn reading_a_secret_while_the_next_answer_arrives_preserves_both_updates()
     assert_eq!(after["results"][0]["secret_read"], true);
     assert_eq!(after["results"][1]["status"], "sent");
     assert!(!after.to_string().contains("one-time"));
+    // Another worker's lease still stops this one.
+    c.change(&id, doc! {"state":"sending","epoch":2_i64}).await;
+    assert!(matches!(
+        send::preflight(&c.state, &row).await,
+        Err(Error::Unavailable)
+    ));
 }
 
 #[tokio::test]

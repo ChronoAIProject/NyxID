@@ -146,14 +146,16 @@ pub(crate) async fn confirmed(state: &AppState, owner: &str, detail: &Details) -
     }
 }
 
-async fn preflight(state: &AppState, row: &Approval) -> Result<()> {
+// A reader taking an earlier secret changes the generation but not the worker's
+// lease, so the generation is not compared here.
+pub(super) async fn preflight(state: &AppState, row: &Approval) -> Result<()> {
     active(state, &row.user_id).await?;
     if state
         .db
         .collection::<Document>(COLLECTION_NAME)
         .find_one(
             doc! {"_id":&row.id,"user_id":&row.user_id,"state":"sending","epoch":row.epoch,
-            "generation":row.generation,"due_at":{"$gt":bson::DateTime::now()}},
+            "due_at":{"$gt":bson::DateTime::now()}},
         )
         .projection(doc! {"_id":1})
         .await?
