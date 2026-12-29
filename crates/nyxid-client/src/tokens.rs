@@ -84,7 +84,7 @@ pub struct Delegation {
 pub struct Identity {
     // Public display fields can be edited and Identity::new is available to tests.
     // Keep the original binding private so neither can authorize a forwarded bearer.
-    verified: Option<(String, i64)>,
+    verified: Option<(String, String, i64)>,
     /// Whose account the call uses. For an agent, this is not who calls. See [`Self::person`].
     pub subject: String,
     /// What made the call.
@@ -193,11 +193,12 @@ impl Assertion {
     }
 }
 
-/// An access token that NyxID issued to one of the clients that you accept.
+/// An access token checked for a direct caller or a verified proxy request.
 ///
 /// Its signature is good, but it may have ended since. Ask [`NyxId::confirm`] whether it still counts.
 ///
-/// Only [`NyxId::access_token`] makes one, so whoever has one knows that the token was checked.
+/// [`NyxId::access_token`] checks your allowlist. [`NyxId::forwarded_token`] checks the
+/// subject of a verified proxy request and does not apply the direct caller allowlist.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct AccessToken {
@@ -338,7 +339,7 @@ impl NyxId {
         // With the name in the token, replicas make the same id whatever names their settings have.
         let id = digest(&[&claims.iss, &service.id, &claims.jti]);
         let identity = Identity {
-            verified: Some((claims.sub.clone(), claims.exp)),
+            verified: Some((claims.iss, claims.sub.clone(), claims.exp)),
             subject: claims.sub,
             caller,
             service: service.id.clone(),
@@ -390,7 +391,8 @@ impl NyxId {
     /// where replay matters. Never use this method alone for sign-in or direct bearer
     /// authentication. Only the proxy assertion establishes who called.
     ///
-    /// The subject must match. First-party sessions, other OAuth clients and service
+    /// Both tokens must come from this NyxID and name the same subject. First-party sessions,
+    /// other OAuth clients and service
     /// accounts can reach the proxy. Delegations go through [`Self::delegation`].
     /// For direct requests use [`Self::access_token`] with the client allowlist.
     pub async fn forwarded_token(
@@ -398,7 +400,10 @@ impl NyxId {
         identity: &Identity,
         token: &str,
     ) -> Result<AccessToken, Error> {
-        let (subject, expires) = identity.verified.as_ref().ok_or(Refusal::Subject)?;
+        let (issuer, subject, expires) = identity.verified.as_ref().ok_or(Refusal::Subject)?;
+        if !self.0.issuers.contains(issuer) {
+            return Err(Refusal::Issuer.into());
+        }
         let (claims, holder) = self.bearer_claims(token).await?;
         if holder == Holder::Delegated {
             return Err(Refusal::Kind.into());

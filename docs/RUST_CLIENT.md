@@ -399,7 +399,7 @@ checks the subject and scopes of each request.
 
 For a forwarded bearer, authenticate the proxy request with `identity` and apply your
 replay policy first. Pass the resulting `Identity` and the bearer from the same request
-to `forwarded_token`. It requires a current verified identity and the same signed subject.
+to `forwarded_token`. Both tokens must come from this NyxID, be current and name the same subject.
 First-party sessions have no client ID. Other applications and service accounts can
 also call through the proxy. Use `profile` with the returned access token for a live
 subject check. Never use this method for sign-in or direct bearer authentication.
