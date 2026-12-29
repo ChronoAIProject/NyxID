@@ -1126,16 +1126,20 @@ A signed-in person with `assistant:workspace-requests` opens
 The page shows the same missing page for an unknown ID, another person’s
 ID or a disabled feature. It names the app or agent key that asks, or NyxID
 itself, and lists the requests in order. Each entry explains the change and
-shows its targets and every body field as plain text. Show permissions in
-words, push addresses and instructions in full, and unfamiliar fields by
-name with their original values. The page receives no signing secrets or
-workspace responses.
+shows its targets and every body field as plain text. The page pairs each
+workspace ID and direct computer ID with its name. For an external computer
+ID, the connection names the new or existing computer it refers to.
+The page shows permissions in words, push addresses and instructions in
+full, and unfamiliar fields by name with their original values. It receives
+no signing secrets or workspace responses.
 
 While the request waits, **Approve** and **Decline** apply to the entire
-list. Waiting requests expire after 24 hours. A connection identifies a new
-or existing computer by name. If the computer is missing, show its external
-ID and withhold approval. A changed department revision or missing review
-digest also prevents approval. Decline remains available.
+list. Waiting requests expire after 24 hours. If a workspace, computer or
+department cannot be read, the affected request identifies each unreadable
+target by ID. A missing registration shows the external computer ID.
+In either case, or whenever the review has no digest, the page offers
+**Reload** and **Decline** only. A confirmed change to a department’s
+revision ends the request as **Failed** with neither decision available.
 
 Approval sends the digest of the visible review. Both buttons stay disabled
 while the decision is in flight. A changed review loads again and needs a

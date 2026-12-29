@@ -18,14 +18,22 @@ export default function WorkspaceRequestPage() {
   return <Review key={id} id={id} />;
 }
 
-function blocker(entry: WorkspaceRequest["requests"][number]) {
-  if (entry.runtime?.source === "missing") {
-    const computer = typeof entry.runtime_id === "object" ? entry.runtime_id.external_id : entry.runtime_id;
-    return t("Computer {{computer}} isn’t registered yet. You can’t approve any requests until it is.", { computer });
+function reviewWarning(entry: WorkspaceRequest["requests"][number], number: number) {
+  const { unreadable, runtime_id } = entry;
+  const computer = typeof runtime_id === "object" ? runtime_id.external_id : runtime_id;
+  const messages = [];
+  if (unreadable?.includes("workspace")) {
+    messages.push(t("Could not read workspace {{id}} for request {{number}}.", { id: entry.workspace_id, number }));
   }
-  if (entry.current_revision !== undefined && entry.revision !== undefined && entry.current_revision !== entry.revision) {
-    return t("This department has changed since the request was made. Ask for a new request.");
+  if (unreadable?.includes("runtime")) {
+    messages.push(t("Could not read computer {{id}} for request {{number}}.", { id: computer, number }));
+  } else if (entry.runtime?.source === "missing") {
+    messages.push(t("Computer {{computer}} isn’t registered yet. You can’t approve any requests until it is.", { computer }));
   }
+  if (unreadable?.includes("department")) {
+    messages.push(t("Could not read department {{id}} for request {{number}}.", { id: entry.department_id, number }));
+  }
+  return messages.join("\n");
 }
 
 function failure({ reason_code, requests }: WorkspaceRequest) {
@@ -75,7 +83,7 @@ function Review({ id }: { id: string }) {
   const { requester, digest, return_to, requests } = data;
   const status = expired && data.status === "waiting" ? "expired" : data.status;
   const waiting = status === "waiting";
-  const warnings = requests.map(blocker);
+  const warnings = waiting ? requests.map((entry, i) => reviewWarning(entry, i + 1)) : [];
   const blocked = warnings.some(Boolean);
   const changed = decision.data?.status === "waiting" || (decision.error && decision.variables?.decision === "approve"
     && decision.variables.digest !== digest);
@@ -108,7 +116,7 @@ function Review({ id }: { id: string }) {
     </header>
     <ol className="space-y-3">
       {requests.map((entry, i) => <li key={i}>
-        <RequestEntry number={i + 1} entry={entry} warning={waiting ? warnings[i] : undefined} />
+        <RequestEntry number={i + 1} entry={entry} warning={warnings[i]} />
       </li>)}
     </ol>
     {waiting ? <div className="mt-5 space-y-3">

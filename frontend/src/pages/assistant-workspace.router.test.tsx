@@ -884,6 +884,10 @@ describe("workspace setup requests", () => {
     runtime_id: { external_id: "desk" }, runtime: { source: "new", name: "Studio" },
     body: { scopes: ["agents_manage", "work_perform", "work_create", "workspace_read"], spend_reporter: "accounting" },
   };
+  const direct: Entry = {
+    operation: "putConnection", status: "not_sent", workspace_id: "wsp_team", runtime_id: "rtm_desk",
+    body: { scopes: ["workspace_read"] },
+  };
   const update: Entry = {
     operation: "updateDepartment", status: "not_sent", workspace_id: "team",
     department_id: "design", department_name: "Design", revision: 2, current_revision: 2,
@@ -949,7 +953,8 @@ describe("workspace setup requests", () => {
     review.requests = [
       { ...computer, body: { ...computer.body, visibility: "public", principal: "service",
         delivery: { type: "push", url, max_batch: 35 } } },
-      { operation: "rotateRuntimeSecret", status: "not_sent", runtime_id: "other-computer", body: { overlap_seconds: 360 } },
+      { operation: "rotateRuntimeSecret", status: "not_sent", runtime_id: "rtm_office", runtime_name: "Office",
+        body: { overlap_seconds: 360 } },
       connection,
       { operation: "createDepartment", workspace_id: "team", status: "not_sent",
         body: { name: "Review", description: "Read drafts", instructions, leader: { type: "agent", id: "editor" },
@@ -963,7 +968,7 @@ describe("workspace setup requests", () => {
     expect(entries).toHaveLength(5);
     const facts = [
       ["Register", "Studio", "service", "Any workspace administrator", "platform administrator", "Push", url, "35", "desk"],
-      ["Replace", "signing secret", "other-computer", "360"],
+      ["Replace", "signing secret", "Office · rtm_office", "360"],
       ["Connect", "this new computer", "Studio", "desk", "team", "Register, change and archive its own agents",
         "Act for its own agents", "Create top-level work", "all members", "receive its events", "accounting"],
       ["Create", "Review", "Read drafts", instructions, "Agent · editor", "Member · reader", "leader", "Runs per period", "13", "8", "proofs"],
@@ -1030,7 +1035,6 @@ describe("workspace setup requests", () => {
 
   it.each([
     ["missing computer", { ...connection, runtime: { source: "missing" } }, /desk.*can’t approve/i],
-    ["changed revision", { ...update, current_revision: 3 }, /department has changed/i],
     ["missing digest", computer, /can’t approve/i],
   ] as const)("blocks approval for a %s but still allows decline", async (reason, entry, message) => {
     review.requests = [computer, entry];
@@ -1039,6 +1043,66 @@ describe("workspace setup requests", () => {
     expect(await screen.findByText(message)).toBeVisible();
     expect(approve()).toBeNull();
     expect(decline()).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Reload" })).toBeEnabled();
+  });
+
+  it("identifies every unreadable target in its request and reloads names beside IDs before approval", async () => {
+    delete review.digest;
+    review.requests = [
+      computer,
+      { ...direct, unreadable: ["workspace", "runtime"] },
+      { ...update, workspace_name: "Art", department_name: undefined, current_revision: undefined, unreadable: ["department"] },
+    ];
+    await open(path);
+    const reload = await screen.findByRole("button", { name: "Reload" });
+    const entries = screen.getAllByRole("article");
+    expect(within(entries[0]!).queryByRole("alert")).toBeNull();
+    expect(entries[1]).toHaveTextContent("Could not read workspace wsp_team for request 2.");
+    expect(entries[1]).toHaveTextContent("Could not read computer rtm_desk for request 2.");
+    expect(entries[2]).toHaveTextContent("Could not read department design for request 3.");
+    expect(entries[2]).toHaveTextContent("Art · team");
+    expect(approve()).toBeNull();
+    expect(decline()).toBeEnabled();
+
+    review.digest = "after-reload";
+    review.requests = [
+      computer, { ...direct, workspace_name: "Print", runtime_name: "Press" }, { ...update, workspace_name: "Art" },
+    ];
+    fireEvent.click(reload);
+    const button = await screen.findByRole("button", { name: "Approve" });
+    const connectionCard = screen.getAllByRole("article")[1]!;
+    expect(connectionCard).toHaveTextContent("Print · wsp_team");
+    expect(connectionCard).toHaveTextContent("Press · rtm_desk");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(reads).toEqual([endpoint, endpoint]);
+    expect(writes).toEqual([]);
+    fireEvent.click(button);
+    await waitFor(() => expect(writes).toEqual([{ url: endpoint + "/decide", body: { decision: "approve", digest: "after-reload" } }]));
+  });
+
+  it("allows only reload or decline for an unreadable target even with a digest", async () => {
+    review.requests = [{ ...direct, workspace_name: "Print", unreadable: ["runtime"] }];
+    decide = () => Response.json({ ...review, status: "declined" });
+    await open(path);
+    const button = await screen.findByRole("button", { name: "Decline" });
+    expect(approve()).toBeNull();
+    expect(screen.getByRole("button", { name: "Reload" })).toBeEnabled();
+    fireEvent.click(button);
+    expect(await screen.findByText("Declined")).toBeVisible();
+    expect(writes).toEqual([{ url: endpoint + "/decide", body: { decision: "decline" } }]);
+  });
+
+  it("shows a failed revision change without reload or a decision", async () => {
+    review.status = "failed";
+    review.reason_code = "revision_changed";
+    delete review.digest;
+    review.requests = [{ ...update, current_revision: 3 }];
+    await open(path);
+    expect(await screen.findByText("The department has changed since the request was made.")).toBeVisible();
+    expect(screen.getByText("Failed")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeNull();
   });
 
   it.each([
@@ -1066,7 +1130,6 @@ describe("workspace setup requests", () => {
 
   it.each([
     ["request_refused", /workspace refused/i],
-    ["revision_changed", /department has changed/i],
     ["outcome_unknown", /could not confirm/i],
   ] as const)("explains %s without equating an unknown outcome with refusal", async (reason, message) => {
     review.status = "failed";

@@ -20,6 +20,10 @@ function raw(value: unknown) {
   return typeof value === "string" && value.trim() ? value : JSON.stringify(value, null, 2);
 }
 
+function target(name: string | undefined, id: string) {
+  return name ? <><bdi>{name}</bdi> · <bdi className="text-muted-foreground">{id}</bdi></> : id;
+}
+
 function scope(value: unknown) {
   switch (value) {
     case "agents_manage": return t("Register, change and archive its own agents.");
@@ -135,13 +139,16 @@ export function RequestEntry({ entry, number, warning }: { entry: Entry; number:
         entry.status === "outcome_unknown" ? "text-ask" : undefined}>{status[entry.status]}</span>
     </div>
     <h2 className="mt-2 type-assistant-request-title">{operation(entry)}</h2>
-    {warning && <p role="alert" className="mt-3 type-body text-ask">{warning}</p>}
+    {warning && <p role="alert" className="mt-3 whitespace-pre-wrap type-body text-ask">{warning}</p>}
     <dl className="mt-3 divide-y divide-line">
-      {workspace_id && <Field label={t("Workspace ID")}>{workspace_id}</Field>}
+      {workspace_id && <Field label={entry.workspace_name ? t("Workspace") : t("Workspace ID")}>
+        {target(entry.workspace_name, workspace_id)}
+      </Field>}
       {runtime && runtime.source !== "missing" && <Field label={t("Computer")}>{runtime.name}</Field>}
       {runtime?.source === "owned" && <Field label={t("Computer ID")}>{runtime.id}</Field>}
-      {typeof runtime_id === "string" ? <Field label={t("Computer ID")}>{runtime_id}</Field>
-        : runtime_id && <Field label={t("External computer ID")}>{runtime_id.external_id}</Field>}
+      {typeof runtime_id === "string" ? <Field label={entry.runtime_name ? t("Computer") : t("Computer ID")}>
+        {target(entry.runtime_name, runtime_id)}
+      </Field> : runtime_id && <Field label={t("External computer ID")}>{runtime_id.external_id}</Field>}
       {department_name && <Field label={t("Current department name")}>{department_name}</Field>}
       {department_id && <Field label={t("Department ID")}>{department_id}</Field>}
       {revision && <Field label={t("Requested revision")}>{revision}</Field>}

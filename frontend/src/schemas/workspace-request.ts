@@ -9,12 +9,15 @@ const runtime = z.discriminatedUnion("source", [
 const entry = z.strictObject({
   operation: z.enum(["createRuntime", "rotateRuntimeSecret", "putConnection", "createDepartment", "updateDepartment"]),
   workspace_id: z.string().optional(),
+  workspace_name: z.string().optional(),
   runtime_id: z.union([z.string(), z.strictObject({ external_id: z.string() })]).optional(),
+  runtime_name: z.string().optional(),
   runtime: runtime.optional(),
   department_id: z.string().optional(),
   department_name: z.string().optional(),
   revision: z.number().int().positive().optional(),
   current_revision: z.number().int().positive().optional(),
+  unreadable: z.array(z.enum(["workspace", "runtime", "department"])).max(3).optional(),
   body: z.record(z.string(), z.unknown()),
   status: z.enum(["not_sent", "in_progress", "sent", "refused", "outcome_unknown"]),
 });
