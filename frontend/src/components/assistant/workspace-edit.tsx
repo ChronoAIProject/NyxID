@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useFieldArray } from "react-hook-form";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -22,8 +22,8 @@ function fields(item: Item) {
 const sameText = (a: Item, b: Item) => a.title === b.title && a.goal === b.goal &&
   a.acceptance_criteria.length === b.acceptance_criteria.length && a.acceptance_criteria.every((v, i) => v === b.acceptance_criteria[i]);
 
-export function WorkspaceEdit({ board, item, allowed, problem }: {
-  board: Board; item: Item; allowed: boolean; problem: (error: unknown) => string;
+export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
+  board: Board; item: Item; allowed: boolean; notice?: ReactNode; problem: (error: unknown) => string;
 }) {
   const { t } = useUiTranslation();
   const [open, setOpen] = useState(false);
@@ -72,7 +72,7 @@ export function WorkspaceEdit({ board, item, allowed, problem }: {
   return <Dialog open={open} onOpenChange={next => {
     if (submit.isPending) return;
     // Escape or a click beside the dialog keeps a draft. Only Back drops it.
-    if (next && (!start || saved || !(titleChanged || goalChanged || listChanged))) {
+    if (next && (!start || !(titleChanged || goalChanged || listChanged))) {
       submit.reset();
       form.reset(fields(item));
       setSaved(undefined);
@@ -97,6 +97,7 @@ export function WorkspaceEdit({ board, item, allowed, problem }: {
           <Button variant="primary" disabled={submit.isPending} onClick={() => send(saved)}>{t("Tell the agent again")}</Button>
         </DialogFooter>
       </> : <form className="space-y-4" onSubmit={event => void confirm(event)}>
+        {notice}
         {!allowed && <p role="alert" className="type-secondary text-destructive">{t("This action is unavailable at the current stage of work.")}</p>}
         {allowed && (failed || stale) && <p role="alert" className="type-secondary text-destructive">
           {stale ? t("The work changed. Review the latest version before trying again.") : problem(submit.error)}

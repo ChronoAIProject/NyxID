@@ -1033,11 +1033,12 @@ the title, goal and individual acceptance criteria at the opened revision.
 On a conflict show the latest text alongside the draft. Let the person
 keep their changes against the new revision before saving again. Closing
 the dialog with Escape or a click beside it keeps the draft while the item
-stays open; **Back** drops it. If a later read of the item fails once, show
-the problem with **Retry** and keep the item and the draft. A refused read
-closes the item. If the work ends meanwhile, say so and disable **Save**.
+stays open; **Back** drops it. If a later read of the item, the workspace
+or the work list fails, show the problem with **Retry** and keep the page
+and the draft. A refused read closes them. If the work ends meanwhile, say
+so and disable **Save**.
 
-**Start again with the new text** is available and chosen during an active
+**Start again with the new text** is available, and chosen at first, during an active
 run of an agent. Without it the agent gets the change as a message and
 continues. If the agent takes no messages, say that it gets the new text on
 its next run. Offer no new start when a person holds the run.

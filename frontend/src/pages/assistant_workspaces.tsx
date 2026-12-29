@@ -198,6 +198,11 @@ function Feedback({ query }: { query: Load }) {
   </div>;
 }
 
+// One failed read keeps the page and what somebody types in it. A refusal closes both.
+function gone({ data, error }: { data: unknown; error: unknown }) {
+  return !data || (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 429);
+}
+
 function More({ query }: { query: Pages }) {
   return query.hasNextPage ? (
     <Button type="button" size="sm" className="mt-3" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>
@@ -417,12 +422,16 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
   const work = useWorkspacePages({ ...board, view: "work", cacheScope: map === "team" ? "team" : undefined }, schema.workItem);
-  if (!info.isSuccess || (!work.isSuccess && !((map || activity || tasks) && work.isFetchNextPageError))) return <>
+  // These views report a failed next page themselves.
+  const nextPage = (map || activity || tasks) && work.isFetchNextPageError;
+  if (!info.data || gone(info) || (gone(work) && !nextPage)) return <>
     <Back>{translateUi("Workspaces")}</Back><Feedback query={info} /><Feedback query={work} />
   </>;
   const role = directory.isSuccess ? directory.data.workspaces.find((place) => place.id === board.workspace)?.role : undefined;
   return <>
     <Feedback query={directory} />
+    {info.isError && <Feedback query={info} />}
+    {work.isError && !nextPage && <Feedback query={work} />}
     <CapacityVisible value={!info.data.stopped && info.data.state === "active"}>
     {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
       <WorkspaceMap organization={directory.data?.organizations[info.data.owner.id ?? ""]} board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
@@ -982,9 +991,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const runs = useWorkspacePages({ ...request, view: "runs" }, schema.run);
   const messages = useWorkspacePages({ ...request, view: "messages" }, schema.message);
   const [sent, setSent] = useState<schema.WorkspaceMessage[]>([]);
-  // One failed read keeps the page and what somebody types in it. A refusal closes both.
-  const refused = detail.error instanceof ApiError && detail.error.status >= 400 && detail.error.status < 500 && detail.error.status !== 429;
-  if (!detail.data || refused) return <Feedback query={detail} />;
+  if (!detail.data || gone(detail)) return <Feedback query={detail} />;
   const item = detail.data;
   const worker = item.guidance && who({ type: "agent", id: item.guidance.agent });
   function messageRow(m: schema.WorkspaceMessage) {
@@ -1073,7 +1080,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       {away && <OfflineWork label={away} until={item.unclaimed_until} />}
       {writable && !open && item.revision && <div className="mt-3"><CopyWork board={board} item={item} member={member} /></div>}
       <div className="mt-3 flex flex-wrap gap-2 empty:hidden">
-        <WorkspaceEdit board={board} item={item} problem={problem}
+        <WorkspaceEdit board={board} item={item} problem={problem} notice={detail.isError && <Feedback query={detail} />}
           allowed={canPlan && open && item.status !== "archived" && !!item.revision && !!item.edit_work} />
         {canPlan && canStart && <Change board={board} kind="start" item={item} target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
         {canPlan && ["queued", "backlog", "working"].includes(item.status) &&
