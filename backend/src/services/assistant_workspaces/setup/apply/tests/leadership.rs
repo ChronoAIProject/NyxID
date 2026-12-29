@@ -261,13 +261,16 @@ async fn workspace_other_owners_and_organization_agents_can_route_and_review_wit
         }
         assert_eq!(records.lock().unwrap().departments[i]["leader"]["id"], id);
         assert_eq!(records.lock().unwrap().place["coordinator"], id);
-        assert_eq!(
-            shares
-                .find_one(doc! {"_id":external})
-                .await
-                .unwrap()
-                .unwrap(),
-            share
-        );
+        // The share is due again so that the agent hears of the new coordinator.
+        let mut now = shares
+            .find_one(doc! {"_id":external})
+            .await
+            .unwrap()
+            .unwrap();
+        for field in ["due_at", "sync_revision"] {
+            now.remove(field);
+            share.remove(field);
+        }
+        assert_eq!(now, share);
     }
 }
