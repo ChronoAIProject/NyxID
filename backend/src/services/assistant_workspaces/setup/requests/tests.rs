@@ -373,6 +373,10 @@ async fn hidden_review_text_is_rejected_with_safe_field_paths() {
             &format!("Team {}", flag(code)),
             100
         ));
+        // A flag is something to see, also beside a character without a shape.
+        for text in [flag(code), format!("\u{feff}{}", flag(code))] {
+            assert!(schema::visible_text(&text, 100), "{text:?}");
+        }
     }
     for good in [
         "می\u{200c}خواهم",
@@ -407,7 +411,14 @@ async fn hidden_review_text_is_rejected_with_safe_field_paths() {
         // A plan that a person approved before this rule can still finish.
         assert!(schema::valid_department_text(&bad, 100), "{bad:?}");
     }
-    for blank in ["\u{200b}", "\u{3164} \u{3164}", "\u{2800}\n\u{2800}"] {
+    for blank in [
+        "\u{200b}",
+        "\u{3164} \u{3164}",
+        "\u{2800}\n\u{2800}",
+        "   ",
+        "\n\t",
+        "\u{a0}\u{a0}",
+    ] {
         assert!(!schema::visible_text(blank, 100), "{blank:?}");
     }
     assert!(schema::visible_text("", 100));

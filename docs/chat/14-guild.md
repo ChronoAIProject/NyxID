@@ -176,8 +176,9 @@ Refuse proposed text with credentials or with characters that hide or
 reorder it.
 Allow the characters without a shape of their own that emoji, several
 scripts and pasted text need, at most two in a row. Refuse text that shows
-nothing at all. New plans and set-up requests follow the same rule. A plan
-that a person approved keeps the rule it was approved under.
+nothing at all. New plans, set-up requests, and templates that an agent
+proposes or another person shares follow the same rule. A plan or template
+that this person wrote or approved keeps the rule it was approved under.
 Auto and Full access show a single button. Ask every time requires an
 approval card. The approval itself sends the request when the mode calls for
 approval. In other modes the person uses a single action button.

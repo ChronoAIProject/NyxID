@@ -211,12 +211,13 @@ pub(in crate::services::assistant_workspaces) fn visible_name(name: &str, max: u
         && guild_client::contract::common::name_problem(name).is_none()
 }
 
-// A space in place of each flag keeps its neighbours from forming another.
+// A visible mark in place of each flag keeps its neighbours from forming
+// another, and counts as something that a person sees.
 fn without_flags(text: &str) -> Cow<'_, str> {
     TAG_FLAGS
         .iter()
         .fold(Cow::Borrowed(text), |t, flag| match t.contains(flag) {
-            true => Cow::Owned(t.replace(flag, " ")),
+            true => Cow::Owned(t.replace(flag, "\u{25a0}")),
             false => t,
         })
 }
@@ -226,20 +227,19 @@ fn hides(text: &str) -> bool {
     // Emoji, several scripts and pasted text need characters without a shape
     // of their own. Two can follow each other; a longer row hides data.
     let mut row = 0;
-    let (mut blank, mut seen) = (false, false);
+    let mut seen = text.is_empty();
     text.chars().any(|c| {
         let shapeless = matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}'
             | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200d}' | '\u{2060}'
             | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
             | '\u{e0100}'..='\u{e01ef}');
         row = if shapeless { row + 1 } else { 0 };
-        blank |= shapeless || c == '\u{2800}';
         seen |= !shapeless && !c.is_whitespace() && c != '\u{2800}';
         row > 2
             || matches!(c, '\u{2061}'..='\u{206f}' | '\u{fff0}'..='\u{fffb}'
                 | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0080}'..='\u{e00ff}' | '\u{e01f0}'..='\u{e0fff}')
-    }) || (blank && !seen)
+    }) || !seen
 }
 
 fn distinct(items: &[String]) -> bool {

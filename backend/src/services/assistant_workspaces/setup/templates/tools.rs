@@ -141,7 +141,8 @@ pub(in crate::services::assistant_workspaces::setup) async fn http_inner(
             }
             let content: Content =
                 serde_json::from_value(source["content"].take()).map_err(|_| Error::Unavailable)?;
-            let (content, findings) = content.review()?;
+            // Somebody else wrote this text, and this person sees it first here.
+            let (content, findings) = content.review(false)?;
             let reviewed = canonical_digest(&json!([
                 "copy",
                 owner,
@@ -227,7 +228,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn http_inner(
             remove,
         } => {
             let current = target(state, &owner, template_id.as_deref(), version).await?;
-            let (value, mut findings) = content.review()?;
+            let (value, mut findings) = content.review(true)?;
             findings.sort_by_key(|f| f["kind"] == "credential");
             if digest(
                 &owner,
@@ -241,7 +242,10 @@ pub(in crate::services::assistant_workspaces::setup) async fn http_inner(
                 return Err(Error::Changed);
             }
             if let Some(ws) = workspace_id {
-                let current = source::workspace(state, actor, &ws).await?.review()?.0;
+                let current = source::workspace(state, actor, &ws)
+                    .await?
+                    .review(true)?
+                    .0;
                 if current != value {
                     return Err(Error::Changed);
                 }
@@ -324,7 +328,9 @@ async fn browse(state: &AppState, actor: Actor<'_>, action: Action) -> Result<Va
                 (None, Some(c)) => *c,
                 _ => return Err(Error::Invalid),
             };
-            let (value, mut findings) = content.review()?;
+            // Only new words from a chat come from an agent.
+            let human = workspace_id.is_some() || matches!(actor, Actor::Human(_));
+            let (value, mut findings) = content.review(human)?;
             findings.sort_by_key(|f| f["kind"] == "credential");
             let reviewed = digest(
                 &owner,

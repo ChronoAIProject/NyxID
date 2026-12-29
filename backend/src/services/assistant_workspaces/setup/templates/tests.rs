@@ -34,7 +34,7 @@ fn closed_content_rejects_bindings_and_finds_private_text() {
     value["plan"]["departments"][0]["instructions"] = json!("password: private-value");
     let (clean, findings) = serde_json::from_value::<Content>(value)
         .unwrap()
-        .review()
+        .review(true)
         .unwrap();
     assert!(!clean.to_string().contains("private-value"));
     assert!(!json!(findings).to_string().contains("private-value"));
@@ -51,7 +51,7 @@ fn closed_content_rejects_bindings_and_finds_private_text() {
     assert!(
         serde_json::from_value::<Content>(bad)
             .unwrap()
-            .review()
+            .review(true)
             .is_err()
     );
 }
@@ -236,7 +236,7 @@ async fn full_map_preserves_nested_leads_and_gates_older_readers() {
 fn only_explicit_choices_create_specialists_or_computer_agents() {
     let mut c = Content::builtin().unwrap();
     c.plan.agents[1].kind = schema::Kind::Specialist;
-    let mut plan = c.expand("bot").unwrap();
+    let mut plan = c.expand("bot", true).unwrap();
     assert!(plan.agents[1..].iter().all(|a| a.open
         && a.kind == schema::Kind::Connected
         && a.id.is_none()
@@ -252,6 +252,34 @@ fn only_explicit_choices_create_specialists_or_computer_agents() {
     plan.agents[2].kind = schema::Kind::Connected;
     attach(&mut plan, &c).unwrap();
     assert!(!plan.agents[2].open);
+}
+
+#[tokio::test]
+async fn a_chat_shows_all_new_template_text_and_a_person_keeps_theirs() {
+    let (f, person) = fixture().await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    for field in [
+        "/purpose",
+        "/plan/agents/1/instructions",
+        "/plan/departments/0/instructions",
+    ] {
+        let mut content = json!(Content::builtin().unwrap());
+        *content.pointer_mut(field).unwrap() = json!("Ship\u{200b}\u{200b}\u{200b}it");
+        let proposed = Box::pin(propose(
+            &f.state,
+            &f.chat,
+            "inspect_workspace_setup",
+            &json!({"template":{"action":"save","content":content}}),
+        ))
+        .await;
+        assert!(proposed.is_err(), "{field}");
+        // The page sends what this person wrote or saved before.
+        let preview = json!({"action":"preview","content":content});
+        let preview = request(&f.state, person, preview).await.unwrap();
+        let save = json!({"action":"save","content":preview["content"],"digest":preview["digest"],"confirm":true,
+            "keep":(0..preview["findings"].as_array().unwrap().len()).collect::<Vec<_>>()});
+        request(&f.state, person, save).await.unwrap();
+    }
 }
 
 #[tokio::test]

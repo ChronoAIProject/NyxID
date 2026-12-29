@@ -167,7 +167,7 @@ async fn draft(
             &human_bot.id
         }
     };
-    let mut plan = content.expand(bot)?;
+    let mut plan = content.expand(bot, true)?;
     let resolved = Box::pin(inventory::author(state, actor, &mut plan, None)).await?;
     security_readiness_service::require_serving(&state.db, CREATE_READY).await?;
     let daily = content.daily_starts.as_ref().and_then(schema::starts);
