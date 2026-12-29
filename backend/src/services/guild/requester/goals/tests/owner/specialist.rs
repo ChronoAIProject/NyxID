@@ -307,3 +307,86 @@ async fn changing_the_coordinator_during_a_personal_read_withholds_the_result() 
     })
     .await;
 }
+
+fn names(list: &Value) -> Vec<&str> {
+    let rows = list["workspaces"].as_array().unwrap();
+    rows.iter().map(|w| w["name"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn coordinating_one_workspace_keeps_the_agents_view_of_another() {
+    scenario_with(WORDS, async |c| {
+        c.specialist().await;
+        let (server, remote) = service(c).await;
+        c.state.workspaces =
+            Some(assistant_workspaces::Config::for_test(&server.uri()).with_answers());
+        remote.lock().unwrap().specialist = true;
+        let auth = crate::test_utils::test_auth_user(&c.chat.user_id);
+        let choice = json!({"workspace_id":format!("wsp_{:026}", 2)});
+        let choice = Some(serde_json::from_value(choice).unwrap());
+        registration::update(&c.state, &auth, &c.chat.agent_id, choice)
+            .await
+            .unwrap();
+        while guild::publish_one(&c.state).await.unwrap() {}
+        let before = c.ok(LIST, &json!({})).await;
+        let find = |list: &Value| {
+            let rows = list["workspaces"].as_array().unwrap();
+            rows.iter().find(|w| w["name"] == "Studio").unwrap().clone()
+        };
+        let studio = find(&before);
+        let query = json!({"workspace":studio["workspace"]});
+        let read = c.ok(OPEN, &query).await;
+        assert_ne!(read["visibility"], "workspace");
+
+        c.remote.split_coordinator.store(true, SeqCst);
+        *c.remote.coordinator.lock().unwrap() = Some(id("agt"));
+        c.state
+            .db
+            .collection::<Document>(guild_share::COLLECTION_NAME)
+            .update_many(
+                doc! {"agent_id":&c.chat.agent_id},
+                doc! {"$currentDate":{"due_at":true}},
+            )
+            .await
+            .unwrap();
+        while guild::publish_one(&c.state).await.unwrap() {}
+        let list = c.ok(LIST, &json!({})).await;
+        assert_eq!(names(&list), ["Test", "Studio"]);
+        assert_eq!(list["workspaces"][0]["visibility"], "workspace");
+        let row = find(&list);
+        assert_eq!(row["visibility"], studio["visibility"]);
+        assert_ne!(row["visibility"], "workspace");
+        assert_eq!(row["workspace"], studio["workspace"]);
+        assert_eq!(c.ok(OPEN, &query).await["visibility"], read["visibility"]);
+        let own = json!({"workspace":list["workspaces"][0]["workspace"]});
+        assert_eq!(c.ok(OPEN, &own).await["visibility"], "workspace");
+        // Only the coordinated workspace opens the person's questions.
+        let mut elsewhere = draft();
+        elsewhere["workspace_id"] = json!(format!("wsp_{:026}", 2));
+        assert!(c.call(ANSWER, &elsewhere).await.1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_former_coordinator_lists_its_workspace_as_an_ordinary_agent() {
+    scenario_with(WORDS, async |c| {
+        let (_server, _remote) = appoint(c).await;
+        let list = c.ok(LIST, &json!({})).await;
+        assert_eq!(list["workspaces"][0]["visibility"], "workspace");
+        // The share was not reconciled since the appointment moved.
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        let list = c.ok(LIST, &json!({})).await;
+        assert_eq!(names(&list), ["Test"]);
+        assert_ne!(list["workspaces"][0]["visibility"], "workspace");
+        let query = json!({"workspace":list["workspaces"][0]["workspace"]});
+        assert_ne!(c.ok(OPEN, &query).await["visibility"], "workspace");
+        assert!(c.call(ANSWER, &json!({})).await.1);
+        let agent = team::agent(&c.state.db, &c.chat.user_id, &c.chat.agent_id)
+            .await
+            .unwrap();
+        let note = Box::pin(coordinator::note(&c.state, &c.thread, &agent)).await;
+        assert!(note.is_none());
+    })
+    .await;
+}

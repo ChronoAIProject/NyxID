@@ -241,11 +241,13 @@ impl<'a> Facts<'a> {
         let appointments = if chat.is_orchestrator() {
             None
         } else {
-            Some(
-                Box::pin(goals::coordinator::appointments(state, chat))
-                    .await
-                    .map_err(|_| Error::Refused)?,
-            )
+            let appointed = Box::pin(goals::coordinator::appointments(state, chat))
+                .await
+                .map_err(|_| Error::Refused)?;
+            if appointed.is_empty() {
+                return Err(Error::Missing);
+            }
+            Some(appointed)
         };
         let token = bearer(state, chat, FACTS)?;
         let directory = Self::directory(state, chat, &token, appointments.as_deref()).await?;

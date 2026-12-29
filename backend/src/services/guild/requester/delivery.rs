@@ -663,7 +663,11 @@ pub(super) async fn process(
             finish(db, row, d, false).await?;
             return Ok(None);
         };
-        let offer = if render::answerable(&text, &ask, &url, language) {
+        // A specialist that no longer coordinates cannot send the answer.
+        let coordinates = || a.info.coordinator.as_ref() == Some(&a.creator);
+        let offer = if render::answerable(&text, &ask, &url, language)
+            && (!thread.is_subagent() || coordinates())
+        {
             let binding = thread.is_subagent().then(|| {
                 super::goals::selector(
                     [&row.user_id, &row.agent_id, &row.conversation_id],
