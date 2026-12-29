@@ -505,7 +505,8 @@ agent, share version and last permission. Verify the live preset and ownership a
 confirmation. Only a member with more than viewer access can grant permission.
 Create a missing mapping once, or restore a cancelled one at its reviewed version.
 Issue only `owner` access with the returned mapping version, fixed UTC expiry
-within 30 days and a stable idempotency key. CMA permits one active grant.
+within 30 days and a stable idempotency key. Cut the expiry to whole seconds,
+because CMA refuses fractions. CMA permits one active grant.
 Renew only after the previous one ends and any stopping work settles.
 Read back uncertain writes. On a definite refusal, undo only a confirmed create
 or restore after verifying the mapping version and that no new grant appeared.
