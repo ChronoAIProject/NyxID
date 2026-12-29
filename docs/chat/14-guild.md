@@ -926,6 +926,11 @@ Require Workspaces, setup, NyxAgent, Guild, the
 [app API](../API.md#workspace-setup-requests) prepares an ordered list for
 one person. No conversation, model turn or agent decision is involved.
 
+For a missing or invalid body field, the app receives its indexed path
+and the expected type or choices from the operation's contract. For an
+unknown field the response names the containing object and lists its
+allowed fields. It never repeats submitted values or unknown keys.
+
 Reject Unicode tag characters (U+E0000 through U+E007F), bidirectional
 formatting controls and control characters other than tabs, carriage returns
 and newlines in reviewed text. Check nested extension keys and values,

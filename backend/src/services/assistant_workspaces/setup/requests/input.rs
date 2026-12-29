@@ -66,6 +66,70 @@ impl Target {
         }
     }
 
+    fn body_problem(&self, index: usize, body: &Value, field: &str) -> Error {
+        let mut generator = schemars::generate::SchemaSettings::default()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator();
+        let mut spec: Value = match self {
+            Self::CreateRuntime {} => generator.subschema_for::<CreateRuntime>(),
+            Self::RotateRuntimeSecret { .. } => generator.subschema_for::<RotateSecret>(),
+            Self::PutConnection { .. } => generator.subschema_for::<PutConnection>(),
+            Self::CreateDepartment { .. } => generator.subschema_for::<CreateDepartment>(),
+            Self::UpdateDepartment { .. } => generator.subschema_for::<UpdateDepartment>(),
+        }
+        .into();
+        let props = &mut spec["properties"];
+        if let Some(visibility) = props.get_mut("visibility")
+            && let Some(choices) = visibility["anyOf"].as_array()
+            && let Some(non_null) = choices.iter().find(|v| v["type"] != "null")
+        {
+            *visibility = non_null.clone();
+        }
+        for key in ["delivery", "leader"] {
+            if let Some(item) = props.get_mut(key)
+                && let Some(variants) = item["oneOf"].as_array()
+            {
+                *item = variants
+                    .iter()
+                    .find(|v| v["properties"]["type"]["const"] == body[key]["type"])
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let kinds = variants
+                            .iter()
+                            .map(|v| &v["properties"]["type"]["const"])
+                            .collect::<Vec<_>>();
+                        json!({"type":"object","required":["type"],
+                            "properties":{"type":{"type":"string","enum":kinds}}})
+                    });
+            }
+        }
+        let (field, reason) = if field == "body" || (field == "body.limits" && reviewable(body)) {
+            schema::shape_error(body, &spec)
+        } else {
+            (
+                field.trim_start_matches("body.").to_owned(),
+                "invalid_value",
+            )
+        };
+        let mut path = format!("requests[{index}].body");
+        if !field.is_empty() {
+            path.push('.');
+            path.push_str(&field);
+        }
+        let mut expected = schema::expectation(&spec, &field);
+        if let Some(types) = expected["type"].as_array() {
+            expected["type"] = types[0].clone();
+        }
+        if field == "scopes" {
+            expected["items"] = schema::expectation(&spec, "scopes[]");
+        }
+        Error::RequestBody {
+            path,
+            reason,
+            expected,
+        }
+    }
+
     fn validate(&self, body: &Value) -> std::result::Result<(), &'static str> {
         for (key, value) in body.as_object().ok_or("body")? {
             if !reviewable(value) {
@@ -287,8 +351,7 @@ pub(super) fn entries(requests: Vec<Value>) -> Result<Vec<Entry>> {
             let body = request
                 .as_object_mut()
                 .and_then(|r| r.remove("body"))
-                .filter(Value::is_object)
-                .ok_or_else(|| invalid("body"))?;
+                .unwrap_or_default();
             let target: Target =
                 serde_json::from_value(request).map_err(|_| invalid("operation"))?;
             if let Target::UpdateDepartment { department_id, .. } = &target
@@ -296,7 +359,13 @@ pub(super) fn entries(requests: Vec<Value>) -> Result<Vec<Entry>> {
             {
                 return Err(invalid("department_id"));
             }
-            target.validate(&body).map_err(invalid)?;
+            target.validate(&body).map_err(|field| {
+                if field.starts_with("body") {
+                    target.body_problem(i, &body, field)
+                } else {
+                    invalid(field)
+                }
+            })?;
             let mut review = json!({});
             if let Target::PutConnection {
                 runtime_id: RuntimeRef::External { external_id },

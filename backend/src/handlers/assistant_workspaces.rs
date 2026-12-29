@@ -485,6 +485,15 @@ fn reply(result: Result<Value, Error>) -> Response {
             );
         }
         Error::Reason(status, reason) | Error::RetryAfter(status, reason, _) => (status, reason),
+        Error::RequestBody { path, reason, expected } => {
+            let fix = match reason {
+                "missing_field" => "Supply this required field.",
+                "unknown_field" => "Use only the fields in allowed_fields.",
+                _ => "Use the type, choices and limits in expected.",
+            };
+            let problem = json!({"path":path,"reason":reason,"expected":expected,"fix":fix});
+            return private((StatusCode::BAD_REQUEST, Json(json!({"error":"invalid","problems":[problem]}))).into_response());
+        }
         Error::Plan { path, reason, hint } => {
             return private(
                 (

@@ -246,35 +246,7 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
     if !path.is_empty() && !path.starts_with("plan.") && schema["properties"].get(path).is_none() {
         item = &item["properties"]["plan"];
     }
-    for field in path.split('.').filter(|s| !s.is_empty()) {
-        if let Some((key, _)) = field.split_once('[') {
-            item = &item["properties"][key]["items"];
-        } else {
-            item = &item["properties"][field];
-        }
-    }
-    let mut expected = json!({});
-    for key in [
-        "type",
-        "description",
-        "enum",
-        "pattern",
-        "minLength",
-        "maxLength",
-        "maxItems",
-        "minItems",
-        "minimum",
-        "required",
-        "uniqueItems",
-    ] {
-        if let Some(v) = item.get(key) {
-            expected[key] = v.clone();
-        }
-    }
-    if let Some(fields) = item["properties"].as_object() {
-        expected["allowed_fields"] = json!(fields.keys().collect::<Vec<_>>());
-    }
-    reply["expected"] = expected;
+    reply["expected"] = expectation(item, path);
     if path.is_empty() {
         reply["path"] = json!("arguments");
     }
@@ -338,6 +310,49 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
     };
     reply["fix"] = json!(fix);
     reply
+}
+
+pub(super) fn expectation(mut item: &Value, path: &str) -> Value {
+    for field in path.split('.').filter(|s| !s.is_empty()) {
+        if let Some((key, _)) = field.split_once('[') {
+            item = &item["properties"][key]["items"];
+        } else {
+            item = &item["properties"][field];
+        }
+    }
+    let mut expected = json!({});
+    for key in [
+        "type",
+        "description",
+        "enum",
+        "pattern",
+        "minLength",
+        "maxLength",
+        "maxItems",
+        "minItems",
+        "minimum",
+        "maximum",
+        "const",
+        "required",
+        "uniqueItems",
+    ] {
+        if let Some(v) = item.get(key) {
+            expected[key] = v.clone();
+        }
+    }
+    if let Some(fields) = item["properties"].as_object() {
+        expected["allowed_fields"] = json!(fields.keys().collect::<Vec<_>>());
+    }
+    if let Some(choices) = item["oneOf"].as_array().filter(|c| !c.is_empty()) {
+        if choices.iter().all(|v| v["const"].is_string()) {
+            expected["type"] = json!("string");
+            expected["enum"] = json!(choices.iter().map(|v| &v["const"]).collect::<Vec<_>>());
+        } else if choices.iter().all(|v| v["type"] == "object") {
+            expected["type"] = json!("object");
+            expected["required"] = choices[0]["required"].clone();
+        }
+    }
+    expected
 }
 
 // Parse the typed request first (including duplicate field rejection). Only
