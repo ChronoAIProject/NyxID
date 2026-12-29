@@ -137,7 +137,7 @@ beforeEach(() => {
     if (path === "/" + id + "/return") return Response.json({ return_to: "javascript:alert(1)" });
     if (path === "/" + id + "/cma/2") return Response.json({
       review: "a".repeat(64), version: current.version, digest: current.digest, workspace: current.progress?.workspace_id,
-      agent: "agt_one", agent_name: "Writer", workspace_name: "Studio", preset: "guarded", can_confirm: true,
+      agent: "agt_one", agent_name: "Writer", workspace_name: "Studio", preset: "guarded", can_confirm: true, connects: true,
       closed: false, stopping: false, now: "2026-12-01T12:00:00Z", active_until: null,
     });
     if (path === "/pending") return Response.json({ proposals: current.progress?.status === "stopped" ? [] : [current] });
@@ -747,6 +747,7 @@ it("requires a signed link after creation and keeps the paused registration sepa
   expect(link).toBeDisabled();
   expect(screen.getByText(/Earlier chats with this agent/)).toBeVisible();
   expect(screen.getByText(/Guarded · Starts read-only/)).toBeVisible();
+  expect(screen.getByText("Confirming also connects CMA to this workspace.")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   await u.selectOptions(screen.getByRole("combobox"), "7");
   await u.click(screen.getByRole("checkbox", { name: "Use these rules in this workspace." }));

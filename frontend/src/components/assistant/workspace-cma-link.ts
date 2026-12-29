@@ -38,11 +38,22 @@ export function when(time: string) {
   return new Date(time).toLocaleString(getFormattingLocale(), { dateStyle: "medium", timeStyle: "short" });
 }
 
+export function connectionNotice(reason: string) {
+  switch (reason) {
+    case "connection_admin": return t("An administrator has to connect CMA to this workspace first.");
+    case "connection_disabled": return t("The CMA connection to this workspace is disabled.");
+    case "connection_failed": return t("Couldn’t connect CMA to this workspace. Refresh and try again.");
+    case "cma_not_available": return t("Linking CMA agents isn’t available yet.");
+    case "workspace_stopped": return t("This workspace is stopped.");
+  }
+}
+
 export function feedback(error: unknown) {
   if (error instanceof ApiError) {
-    if (error.errorResponse.error === "cma_not_available" || error.status === 404) return t("Linking CMA agents isn’t available yet.");
+    const notice = connectionNotice(error.errorResponse.error);
+    if (notice) return notice;
+    if (error.status === 404) return t("Linking CMA agents isn’t available yet.");
     if (error.errorResponse.error === "cma_replaced") return t("Replaced by another agent in this workspace.");
-    if (error.errorResponse.error === "workspace_stopped") return t("This workspace is stopped.");
     if (error.status === 403) return t("You don’t have access to this workspace or action.");
     if (error.status === 412) return t("The agent or its permission changed. Refresh and check again.");
     if (error.errorResponse.error === "cma_refused") return t("CMA couldn’t complete the request. Try again later.");
