@@ -212,7 +212,7 @@ async fn workspace_waiting_for_a_part_frees_the_agent_for_another_goal() {
 #[tokio::test]
 async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_deadline() {
     for cause in [
-        "stop", "withdraw", "disabled", "removed", "revoked", "deadline",
+        "stop", "cancel", "withdraw", "disabled", "removed", "revoked", "deadline",
     ] {
         registration::TEST_READY
             .scope(
@@ -223,7 +223,12 @@ async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_
                     let driver = Driver::default();
                     let (draft, _, mut wait) = park(&state, &driver).await;
                     assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
-                    let workspace = workspaces::second(&state, &owner, &draft.agent_id).await;
+                    let workspace = match cause {
+                        "stop" | "withdraw" | "removed" => {
+                            workspaces::second(&state, &owner, &draft.agent_id).await
+                        }
+                        _ => draft.workspace_id.clone(),
+                    };
                     let claim = claim_goal(&state, &stub, &workspace, 2).await;
                     let (other, _, _) = park_claim(&state, &driver, claim).await;
                     let (held, session) = claim_goal(&state, &stub, &workspace, 3).await;
@@ -234,6 +239,19 @@ async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_
                         "stop" => {
                             stub.stopped.store(true, SeqCst);
                             notice(&state, 4, true).await;
+                        }
+                        "cancel" => {
+                            let mut revoked = run(&draft.runtime_id);
+                            revoked["state"] = json!("revoked");
+                            let mut item = work();
+                            item["status"] = json!("canceled");
+                            push(
+                                &state,
+                                4,
+                                "work_item.moved",
+                                json!({"work_item":item,"run":revoked,"from":"working","cause":"cancel"}),
+                            )
+                            .await;
                         }
                         "withdraw" => registration::withdraw(
                             &state,
@@ -269,6 +287,7 @@ async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_
                                 .unwrap();
                         }
                         "deadline" => {
+                            stub.finish_unavailable.store(true, SeqCst);
                             let old =
                                 DateTime::from_chrono(Utc::now() - chrono::Duration::hours(25));
                             jobs(db)
@@ -285,6 +304,17 @@ async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_
                         matches!(wait.check(&state, db).await.unwrap(), Step::Done),
                         "{cause}"
                     );
+                    if cause == "deadline" {
+                        jobs(db)
+                            .update_one(doc! {"_id":&draft.id}, doc! {"$currentDate":{"due_at":true}})
+                            .await
+                            .unwrap();
+                        let retry = acquire(&state).await;
+                        assert_eq!(retry.id, draft.id);
+                        assert_eq!(retry.phase, "finishing");
+                        assert_eq!(retry.parked.as_ref(), Some(&draft.id));
+                        remote::finish(&state, db, &retry).await.unwrap();
+                    }
                     let end = jobs(db)
                         .find_one(doc! {"_id":&draft.id})
                         .await
@@ -294,7 +324,7 @@ async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_
                     assert_eq!(
                         end.reason.as_deref(),
                         Some(match cause {
-                            "stop" | "revoked" => "lost",
+                            "stop" | "cancel" | "revoked" => "lost",
                             "deadline" => "timeout",
                             _ => "restart_required",
                         }),
