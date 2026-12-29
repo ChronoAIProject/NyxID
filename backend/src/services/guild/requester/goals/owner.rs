@@ -1,7 +1,7 @@
 //! Personal workspace status. A membership selection cannot start work.
 //! Preserve the existing route comparison for a current, shared agent.
 use super::*;
-use crate::services::{assistant_workspaces, guild::owners::Names};
+use crate::services::{assistant_workspaces::operations, guild::owners::Names};
 use guild_client::contract::inbox::Membership;
 
 fn key(c: &ChatAuthority, m: &Membership) -> String {
@@ -74,7 +74,7 @@ pub(super) async fn read(
         Ok(reader) => reader,
         // The local hint can be older than the appointment. The agent still
         // has its own list.
-        Err(assistant_workspaces::Error::Missing) if name == LIST && !c.is_orchestrator() => {
+        Err(operations::Error::Missing) if name == LIST && !c.is_orchestrator() => {
             return Box::pin(workspaces(state, c, s, None, args)).await;
         }
         Err(_) => return Err(failed()),
