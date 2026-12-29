@@ -323,6 +323,36 @@ async fn ordered_once_stop_at_refusal_and_take_secret_atomically() {
     assert!(results[1].get("secret_read").is_none());
     assert_eq!(results[2]["status"], "not_sent");
     assert!(!c.review(&id).await.to_string().contains("one-time"));
+    let audit = c
+        .state
+        .db
+        .collection::<Document>(crate::models::audit_log::COLLECTION_NAME);
+    let events: Vec<_> = audit
+        .find(doc! {"event_data.request_id":&id})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    for event in events {
+        let details = event.get_document("event_data").unwrap();
+        assert_eq!(
+            details.get_str("requester_id").unwrap(),
+            c.app.api_key_id.as_deref().unwrap()
+        );
+        assert_eq!(details.get_array("targets").unwrap().len(), 3);
+        if event.get_str("event_type").unwrap() == "workspace_request_approved" {
+            assert_eq!(
+                details.get_str("decided_by").unwrap(),
+                c.person.user.to_string()
+            );
+        }
+        let text = details.to_string();
+        for private in ["one-time", "desk", "Studio", "push", "body", "scopes"] {
+            assert!(!text.contains(private));
+        }
+    }
 }
 
 #[tokio::test]
@@ -368,6 +398,19 @@ async fn lost_response_restarts_from_sealed_bytes_and_rechecks_current_entry_and
         .await
         .unwrap();
     assert_eq!(check().await["roles"], json!(["admin"]));
+    c.state
+        .db
+        .collection::<Document>(crate::models::role::COLLECTION_NAME)
+        .update_one(doc! {"slug":"admin"}, doc! {"$set":{"client_id":"app"}})
+        .await
+        .unwrap();
+    assert_eq!(check().await["roles"], json!([]));
+    c.state
+        .db
+        .collection::<Document>(crate::models::role::COLLECTION_NAME)
+        .update_one(doc! {"slug":"admin"}, doc! {"$set":{"client_id":null}})
+        .await
+        .unwrap();
     people
         .update_one(owner, doc! {"$set":{"role_ids":[],"is_admin":false}})
         .await
@@ -384,6 +427,15 @@ async fn lost_response_restarts_from_sealed_bytes_and_rechecks_current_entry_and
             && claims.get("sid").is_none()
     );
     let detail = &claims["authorization_details"][0];
+    assert_eq!(
+        claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+        60
+    );
+    assert_eq!(detail["type"], "guild_request");
+    assert_eq!(detail["confirmed_by"], "page");
+    assert_eq!(detail["operation"], "createRuntime");
+    assert_eq!(detail["confirmation_id"], format!("{id}-1"));
+    assert!(detail.get("revision").is_none());
     assert_eq!(detail["path"], "/v1/runtimes");
     assert_eq!(
         detail["body_sha256"],
@@ -404,8 +456,22 @@ async fn lost_response_restarts_from_sealed_bytes_and_rechecks_current_entry_and
                 .is_none()
         );
     }
-    c.wake(&id).await;
-    assert_eq!(check().await["active"], false);
+    for enabled in [false, true] {
+        flags::set_platform_override(
+            &c.state.db,
+            flags::WORKSPACE_REQUESTS_FLAG_KEY,
+            &flags::FlagTarget::User(c.person.user.to_string()),
+            enabled,
+            &c.person.user.to_string(),
+        )
+        .await
+        .unwrap();
+        c.wake(&id).await;
+        assert_eq!(check().await["active"], false);
+        if !enabled {
+            assert_eq!(c.server.received_requests().await.unwrap().len(), 1);
+        }
+    }
     let sent = c.server.received_requests().await.unwrap();
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].body, sent[1].body);
@@ -620,6 +686,23 @@ async fn proxy_only_key_uses_http_routes_and_never_receives_page_content() {
     assert_eq!(
         call("GET", &format!("{path}/unknown"), Value::Null).await.0,
         StatusCode::NOT_FOUND
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(runtime_answer()))
+        .mount(&c.server)
+        .await;
+    c.approve(id).await;
+    sweep(&c.state).await.unwrap();
+    assert_eq!(
+        call("HEAD", &route, Value::Null).await.0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let (status, first) = call("GET", &route, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["results"][0]["answer"], runtime_answer());
+    assert_eq!(
+        call("GET", &route, Value::Null).await.1["results"][0]["secret_read"],
+        true
     );
     flags::set_platform_override(
         &c.state.db,

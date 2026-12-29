@@ -237,7 +237,8 @@ async fn audit(
         user_id: row.user_id.clone(),
         ip_address: None,
         user_agent: None,
-        api_key_id: (requester.kind == "agent_key").then(|| requester.id.clone()),
+        api_key_id: (row.state == State::Waiting && requester.kind == "agent_key")
+            .then(|| requester.id.clone()),
         api_key_name: None,
     };
     let key = audit_service::audit_chain_hmac_key().ok_or_else(workspaces::refused)?;
@@ -326,13 +327,6 @@ pub(crate) async fn post(
     let db = &state.db;
     let rows = db.collection::<Approval>(COLLECTION_NAME);
     let prior = rows.find_one(lookup.clone()).await?;
-    let raw = raw
-        .ok_or(if prior.is_some() {
-            Error::Conflict
-        } else {
-            Error::Invalid
-        })?
-        .get();
     let invalid = || {
         if prior.is_some() {
             Error::Conflict
@@ -340,6 +334,7 @@ pub(crate) async fn post(
             Error::Invalid
         }
     };
+    let raw = raw.ok_or_else(invalid)?.get();
     let value = crate::unique_json::from_slice(raw.as_bytes()).map_err(|_| invalid())?;
     let digest = canonical_digest(&value);
     if let Some(row) = prior {
@@ -475,20 +470,14 @@ pub(crate) async fn get(state: &AppState, auth: &AuthUser, id: &str) -> Result<V
                     answer,
                     secret_until,
                 } => {
-                    if let Some(until) = secret_until {
-                        if secret_present(answer) {
-                            changed = true;
-                            if *until <= Utc::now().timestamp_millis() {
-                                remove_secret(answer);
-                            }
-                        }
-                        if !secret_present(answer) {
-                            result["secret_read"] = json!(true);
-                        }
-                    }
                     result["answer"] = answer.clone();
                     if secret_until.is_some() {
-                        remove_secret(answer);
+                        if secret_present(answer) {
+                            remove_secret(answer);
+                            changed = true;
+                        } else {
+                            result["secret_read"] = json!(true);
+                        }
                     }
                 }
                 Outcome::Refused { error } => result["error"] = json!(error),
@@ -500,6 +489,18 @@ pub(crate) async fn get(state: &AppState, auth: &AuthUser, id: &str) -> Result<V
             match save(state, &mut row, &data, None).await {
                 Err(Error::Conflict) => continue,
                 other => other?,
+            }
+            let now = Utc::now().timestamp_millis();
+            for (result, entry) in results.iter_mut().zip(&data.entries) {
+                if let Outcome::Sent {
+                    secret_until: Some(until),
+                    ..
+                } = entry.outcome
+                    && until <= now
+                {
+                    remove_secret(&mut result["answer"]);
+                    result["secret_read"] = json!(true);
+                }
             }
         }
         reply["results"] = Value::Array(results);

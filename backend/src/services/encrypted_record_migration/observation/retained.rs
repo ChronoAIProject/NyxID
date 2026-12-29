@@ -63,6 +63,9 @@ pub(super) fn source_companions(entry: &Entry) -> Option<&'static [&'static str]
             "resumed_card",
             "approved_call",
         ],
+        Adapter::GuildRun if entry.collection == "workspace_requests" => {
+            &["user_id", "state", "generation"]
+        }
         Adapter::GuildRun => &["user_id", "phase", "generation", "record_generation"],
         Adapter::GeminiCallSignature => &[
             "user_id",

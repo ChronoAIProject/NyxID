@@ -4430,7 +4430,8 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/workspace-requests/{id}",
-            get(handlers::assistant_workspaces::get_request),
+            get(handlers::assistant_workspaces::get_request)
+                .head(|| async { axum::http::StatusCode::METHOD_NOT_ALLOWED }),
         )
         .route(
             "/workspace-plans",

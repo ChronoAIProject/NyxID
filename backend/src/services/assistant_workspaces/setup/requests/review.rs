@@ -9,6 +9,16 @@ pub(crate) enum Decision {
     Decline,
 }
 
+fn label(name: String) -> Result<String> {
+    if team::looks_secret(&name)
+        || name.contains("whsec_")
+        || guild_client::contract::common::name_problem(&name).is_some()
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(name)
+}
+
 async fn resolve(state: &AppState, person: Person, entry: &mut Entry) -> Result<()> {
     match &entry.target {
         Target::PutConnection {
@@ -39,7 +49,7 @@ async fn resolve(state: &AppState, person: Person, entry: &mut Entry) -> Result<
                     && r.external_id.as_ref() == Some(external_id)
             });
             entry.review["runtime"] = match owned {
-                Some(r) => json!({"source":"owned","name":r.name,"id":r.id}),
+                Some(r) => json!({"source":"owned","name":label(r.name)?,"id":r.id}),
                 None => json!({"source":"missing"}),
             };
         }
@@ -70,7 +80,7 @@ async fn resolve(state: &AppState, person: Person, entry: &mut Entry) -> Result<
                 return Err(Error::Unavailable);
             }
             entry.review["current_revision"] = json!(current.revision);
-            entry.review["department_name"] = json!(current.name);
+            entry.review["department_name"] = json!(label(current.name)?);
         }
         _ => {}
     }

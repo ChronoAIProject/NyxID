@@ -78,7 +78,7 @@ pub(super) async fn active(state: &AppState, owner: &str, extra: Option<&str>) -
     }
     if !db
         .collection::<user::User>(user::COLLECTION_NAME)
-        .find_one(doc! {"_id":&owner,"is_active":true,"platform_personal_deleting":{"$ne":true}})
+        .find_one(doc! {"_id":owner,"is_active":true,"platform_personal_deleting":{"$ne":true}})
         .await?
         .is_some_and(|u| u.user_type.is_person())
     {

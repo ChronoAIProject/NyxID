@@ -10820,7 +10820,8 @@ submission order. Each has `operation`, `status`, `answer` (the full service
 response or null) and `error` (the refusal code or null). The first successful
 read within ten minutes receives any issued secret. Later reads omit the
 secret and include `secret_read: true`. Results that never had a secret
-omit this field. A repeated POST never consumes a secret.
+omit this field. A repeated POST never consumes a secret. The result
+route rejects HEAD with 405 so a metadata check cannot consume a secret.
 
 Request status is `waiting`, `sending`, `sent`, `declined`, `expired` or
 `failed`. Entries progress from `not_sent` to `in_progress` and then

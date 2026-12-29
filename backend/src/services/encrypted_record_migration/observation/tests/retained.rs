@@ -295,6 +295,11 @@ async fn retained_storage_registry_matrix() {
     assert_eq!(seen.len(), 18);
     assert!(seen.contains("workspace_templates"));
     assert!(seen.contains("workspace_requests"));
+    assert!(
+        family("workspace_requests", "sealed")
+            .source_companions
+            .contains(&"state")
+    );
     assert!(seen.contains("guild_reviews"));
     assert!(seen.contains("guild_answers"));
     assert!(seen.contains("guild_links"));
