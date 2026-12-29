@@ -1336,10 +1336,13 @@ agent's channel bots and keeps read-only threads; a destroyed specialist can be
 deleted with its threads. Deleting a thread deletes only that thread.
 
 For a [standing employee](09-nyxbot-orchestrator.md#7-native-tools),
-only successful creation can start one introduction. It requires a fresh
-positive personal balance or eligible credits for the model. Unknown,
-stale or suspended funding, a personal key and an allowance alone do
-not start it. The ordinary model billing checks still apply.
+only successful creation can start one introduction. It requires a
+positive personal balance or eligible credits for the model. An older
+balance may show that credits exist, never that none are left. Unknown
+or suspended funding, a personal key and an allowance alone do not
+start it. Before its first turn, an agent on a built-in model uses the
+model route the same person's NyxBot already established. The ordinary
+model billing checks still apply.
 
 The specialist pool admits this server turn as an orchestrator start
 with no task or report target. Its transaction requires the exact owned

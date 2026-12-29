@@ -449,6 +449,68 @@ async fn standing_employee_opens_the_real_home_once_without_a_report_or_syntheti
     state.db.drop().await.unwrap();
 }
 
+/// The engine itself is free; its model service carries the price, and a new
+/// employee has no route to that service before its first turn.
+#[tokio::test]
+async fn a_new_employee_speaks_first_through_the_model_route_nyxbot_already_uses() {
+    use crate::models::{assistant_agent, billing_wallet, credits::Credits};
+    use crate::services::channel_x_tests::billing::enable_billing_with_entitlement;
+    let (mut state, calls, server) = setup("employee_route").await;
+    enable_billing_with_entitlement(&mut state, OWNER, engine::SERVICE_SLUG).await;
+    let services = state.db.collection::<bson::Document>(SERVICES);
+    let mut model = services
+        .find_one(doc! {"slug":engine::SERVICE_SLUG})
+        .await
+        .unwrap()
+        .unwrap();
+    let model_id = uuid::Uuid::new_v4().to_string();
+    model.insert("_id", &model_id);
+    model.insert("slug", "priced-model");
+    model.insert(
+        "billing",
+        doc! {"platform_billable":true, "platform_charge_nyxid_credentials_only":false,
+        "platform_metric":"requests"},
+    );
+    services.insert_one(model).await.unwrap();
+    let wallets = state
+        .db
+        .collection::<bson::Document>(billing_wallet::COLLECTION_NAME);
+    let old = bson::DateTime::from_chrono(chrono::Utc::now() - chrono::Duration::hours(1));
+    wallets
+        .update_one(
+            doc! {"owner_id":OWNER},
+            doc! {"$set":{"balance_credits":Credits::from_whole(5),"balance_synced_at":old}},
+        )
+        .await
+        .unwrap();
+    let (_, chat) = hiring_request(&state).await;
+    let mut early = hiring_args();
+    early["name"] = json!("early");
+    assert_eq!(
+        spawn(&state, &chat, early).await["task"]["status"],
+        "credits_unverified"
+    );
+    assert!(calls.lock().await.is_empty());
+    let changed = state
+        .db
+        .collection::<bson::Document>(assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"user_id":OWNER,"kind":"nyxbot"},
+            doc! {"$set":{"owner_model_route":{"profile":engine::DEFAULT_MODEL,
+            "catalog_service_id":&model_id,"connection_id":null,"operation":"o","execution":"e"}}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.modified_count, 1);
+    let result = spawn(&state, &chat, hiring_args()).await;
+    assert_eq!(result["task"]["status"], "started");
+    let home = specialist_home(&state, "reception").await;
+    idle_row(&state, &home.id).await;
+    assert_eq!(calls.lock().await.len(), 1);
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn employee_creation_keeps_the_home_without_credits_and_skips_occupied_chats() {
     use crate::models::{billing_wallet, credits::Credits};

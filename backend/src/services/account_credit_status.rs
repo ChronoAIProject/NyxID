@@ -165,7 +165,7 @@ pub(crate) async fn observe_for_service(
         };
         let mut grants = Credits::ZERO;
         if let Some((id, slug)) = service
-            && freshness == "current" && matches!(wallet_status, "available" | "exhausted")
+            && matches!(wallet_status, "available" | "exhausted")
         {
             use crate::models::credit_grant::{CreditGrant, COLLECTION_NAME};
             let mut active = db.collection::<CreditGrant>(COLLECTION_NAME)
