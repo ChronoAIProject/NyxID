@@ -44,11 +44,11 @@ export function Canvas({ nodes, outline, toolbar, render, actions, incomplete }:
 
 // Work has fixed coordinates. Team uses content-sized rows, including
 // wrapping waits and owner lines, so measure the unscaled grid for Fit.
-export function MapViewport({ size, outline, embedded, toolbar, children, actions, incomplete, columns = 1 }: {
+export function MapViewport({ size, outline, showControls = true, toolbar, children, actions, incomplete, columns = 1 }: {
   size?: { width: number; height: number };
   columns?: number;
   outline: boolean;
-  embedded?: boolean;
+  showControls?: boolean;
   toolbar?: ReactNode;
   actions?: ReactNode;
   children: ReactNode | ((columns: number) => ReactNode);
@@ -97,7 +97,7 @@ export function MapViewport({ size, outline, embedded, toolbar, children, action
     previous.current = { width: graph.width, scale };
   }, [graph.width, outline, scale, width]);
   return <>
-    {(!embedded || (!outline && !!width && graph.width > width / .8)) && <div className="flex flex-wrap items-center gap-2 border-b border-line pb-3 md:bg-slab md:px-4 md:py-3">
+    {showControls && <div className="flex flex-wrap items-center gap-2 border-b border-line pb-3 md:bg-slab md:px-4 md:py-3">
       {toolbar}
       <div className="ml-auto flex flex-wrap items-center gap-1">
         {actions}

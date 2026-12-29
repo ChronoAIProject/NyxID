@@ -849,8 +849,11 @@ loading placeholders. Transient failures retain **Try again**.
 The assistant sidebar and collapsed rail show **Workspaces** beside Machines
 when the [personal feature](14-guild.md#assistant-workspaces) is available.
 `/assistant/workspaces` lists memberships with role and ownership. The
-`workspace` search parameter opens a board by status with agents and connection
-health. The optional `item` opens the goal, result, runs, messages, comments,
+`workspace` search parameter opens the List. It groups work by status
+and shows agents and connection health. List, Board, Map and Activity
+share the same page width, including when Map shows a selected work item.
+The directory and individual work pages use a narrower layout.
+The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. A notice with an additional `ask`
 opens the answer field only for its current recipient on an open question
 on that item. A linked decision opens the current recipient’s form with
@@ -1085,10 +1088,15 @@ with older servers. Workspace changes wake the affected chat and pending
 setups. A matching workspace cursor across live connections preserves
 the setup queries. Unknown positions and resyncs refresh them. Message
 text cannot supply a card or authorize an action. The card renders server
-labels, jobs and explanations as text. The Team diagram and phone tree show
-agents only. Audience and payer appear separately. Each supported agent’s
-job supplies the proposed workspace description in access review. A separate
-private sharing draft keeps its named destination and consent generation.
+labels, jobs and explanations as text. On screens at least 768px wide, the
+setup card opens in graph view for teams of any size. Each sub-department
+has its own box connected to its parent, as on the [Map](#map). Use
+**Tree view** and **Graph view** to switch within the card. Pan and zoom
+stay inside the graph. Phones show the tree list without a toolbar.
+Both views show agents only. Audience and payer appear separately. Each
+supported agent’s job supplies the proposed workspace description in access
+review. A separate private sharing draft keeps its named destination and
+consent generation.
 Only an unbound draft offers a destination picker. The owner reviews the
 same sharing dialog as the board and explicitly saves it. Chat text cannot open
 this dialog or change sharing by itself.

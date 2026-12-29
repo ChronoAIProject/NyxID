@@ -32,3 +32,4 @@ export const ASSISTANT_PANEL_SCRIM = "backdrop-blur-none bg-[rgba(23,23,26,0.16)
 
 /** Page width for list pages (Automations, Machines, Plugins, Approvals). */
 export const ASSISTANT_PAGE_WIDTH = "max-w-[1000px]";
+export const WORKSPACE_TAB_WIDTH = "max-w-[104rem]";

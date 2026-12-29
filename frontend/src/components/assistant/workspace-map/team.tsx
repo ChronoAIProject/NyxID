@@ -36,6 +36,7 @@ export type TeamData = {
 type Props = {
   data: TeamData;
   outline: boolean;
+  showControls?: boolean;
   toolbar?: ReactNode;
   actions?: ReactNode;
   owners?: Map<string, string>;
@@ -55,7 +56,7 @@ export function Avatar({ agent, small }: { agent: Pick<TeamAgent, "name" | "id" 
 
 // The diagram also accepts local plan references. It knows nothing about
 // workspace requests, account identity, or which destinations can be opened.
-export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplete, empty, action, open, task, requestLink, compactAgent }: Props) {
+export function TeamDiagram({ data, owners, outline, actions, toolbar, showControls, incomplete, empty, action, open, task, requestLink, compactAgent }: Props) {
   const { departments, coordinator } = data;
   const agents = new Map(data.agents.map(a => [a.id, a]));
   const { roots, memberships } = departmentTree(departments, new Set(agents.keys()));
@@ -139,17 +140,16 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
   }
   roots.forEach(summarize);
 
-  const graph = !outline && !compactAgent;
   const descriptionId = useId();
   function branch(group: Group, depth: number, parent?: string, inherited = false): ReactNode {
     const { department: d, label, children, rows } = group;
     const { count, computer, needsPerson } = summaries.get(group)!;
     const closed = folded.has(d.id);
     const leadLabel = d.lead ? undefined : d.unknown_leader ? t("Lead · Someone else") : t("No leader");
-    const belongsTo = graph && parent ? descriptionId + d.id : undefined;
+    const belongsTo = !outline && parent ? descriptionId + d.id : undefined;
     const descendants = !closed && children.map((child, i) => {
       const next = branch(child, depth + 1, d.name, !!computer);
-      if (!graph) return next;
+      if (outline) return next;
       // Each rail starts at the previous box or subtree. The last one ends
       // level with the child heading, even when a sibling changes height.
       const last = i === children.length - 1;
@@ -160,7 +160,7 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
         {next}
       </li>;
     });
-    const box = <section key={d.id} aria-label={d.name} aria-describedby={belongsTo} className={depth && !graph
+    const box = <section key={d.id} aria-label={d.name} aria-describedby={belongsTo} className={depth && outline
       ? `min-w-0 border-t border-line ${depth <= 4 ? "ml-3 border-l" : ""}`
       : `${card} min-w-0`}>
       {belongsTo && <span id={belongsTo} className="sr-only">{t("Part of {{key}}", { key: parent })}</span>}
@@ -186,7 +186,7 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
       </button>
       {computer && !inherited && <div className="-mt-1 px-3 pb-2 pl-9"><Computer name={computer} /></div>}
       {!closed && <>
-        <div className={outline || compactAgent ? "space-y-1" : "grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))]"}>
+        <div className={outline ? "space-y-1" : "grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))]"}>
           {rows.map(({ id, also }) => {
             const agent = agents.get(id);
             return agent && <div key={id} className="min-w-0 border-t border-line">
@@ -196,22 +196,22 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
             </div>;
           })}
         </div>
-        {!graph && descendants}
+        {outline && descendants}
       </>}
     </section>;
-    if (!graph) return box;
+    if (outline) return box;
     return <>{box}{!closed && children.length > 0 && <ul>{descendants}</ul>}</>;
   }
 
   const chief = coordinator && agents.get(coordinator);
   return <TooltipProvider>
-    <MapViewport outline={outline} embedded={!!compactAgent} columns={roots.length} toolbar={toolbar} incomplete={missing}
+    <MapViewport outline={outline} showControls={showControls} columns={roots.length} toolbar={toolbar} incomplete={missing}
       actions={<>{(outline || departments.length > 3) && departments.length > 0 && <Button variant="text" onClick={() => setFolded(
         collapsed ? new Set() : new Set(departments.map(d => d.id)))}>
         {collapsed ? t("Expand all") : t("Collapse all")}</Button>}{actions}</>}>
       {across => <div className={outline ? "space-y-3 py-3 md:px-4" : "p-4"}>
         {!outline && <div className="mb-2 text-center type-secondary text-text-tertiary">
-          {compactAgent ? data.name : <>{t("Departments")} · {departments.length}<span className="ml-3">{t("Agents")} · {agents.size}{missing && "+"}</span></>}
+          {t("Departments")} · {departments.length}<span className="ml-3">{t("Agents")} · {agents.size}{missing && "+"}</span>
         </div>}
         {(coordinator || !!data.requests?.length) && <div className={`mx-auto max-w-[416px] ${compactAgent ? "" : card}`}>
           {chief ? agentRow(chief, t("Coordinator"), { requests: data.requests }) : <div className="p-4">
