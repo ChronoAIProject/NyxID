@@ -117,6 +117,14 @@ const listRequests = () => requests.filter((request) => request.endpoint.startsW
 const readRequests = () => requests.filter((request) => request.endpoint.endsWith("/notifications/read"));
 
 describe("NotificationsPanel", () => {
+  it("shows the stored grant and operation names in the bell preview", async () => {
+    const preview = 'Give haiku-critic more access GitHub: only "List repository issues" and "List pull requests"';
+    pages.first!.items = [row("grant", { kind: "needs_decision", title: "NyxBot", preview })];
+    renderPanel();
+    const decision = await screen.findByRole("button", { name: "NyxBot, unread, needs your decision" });
+    expect(within(decision).getByText(preview)).toBeVisible();
+  });
+
   it("lists rows newest first with unread styling, counts, decision badges and previews", async () => {
     renderPanel();
     const dialog = await screen.findByRole("dialog", { name: "Notifications" });

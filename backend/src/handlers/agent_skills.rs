@@ -2259,12 +2259,25 @@ pub(crate) async fn dispatch(
                 if let Some(result) = acks::allowed_skill_request(db, chat, args).await? {
                     return Ok((result, false));
                 }
+                let selector = arg(args, "skill");
                 let label = Box::pin(skills::review_label(
                     &CardReader(&reader),
-                    arg(args, "skill"),
+                    selector,
                     args["version"].as_str(),
                 ))
                 .await;
+                // Preserve a human selector when catalog metadata is unavailable.
+                // GUIDs remain hidden and the fallback never uses untrusted metadata.
+                let label = if label.starts_with("Skill unavailable")
+                    && uuid::Uuid::parse_str(selector).is_err()
+                {
+                    format!(
+                        "{label} ({})",
+                        crate::services::assistant_card_text::label(selector)
+                    )
+                } else {
+                    label
+                };
                 let summary = format!(
                     "Skill for {}:\n{label}",
                     crate::services::assistant_card_text::label(&agent.name)

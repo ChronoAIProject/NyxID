@@ -475,7 +475,9 @@ it("renders an instruction-only automation update with expandable full instructi
   const card = screen.getByRole("region", { name: "Update automation: Morning Brief" });
   expect(card).toHaveTextContent("Pending");
   expect(card).toHaveTextContent("Scheduled automation");
-  expect(card).toHaveTextContent("trig-123");
+  expect(screen.getByText("trig-123")).not.toBeVisible();
+  fireEvent.click(screen.getByText("Details"));
+  expect(screen.getByText("trig-123")).toBeVisible();
   expect(card).toHaveTextContent(/\d+ min left/);
   expect(card).toHaveTextContent("Summarize open pull requests.");
   expect(card).not.toHaveTextContent("END_MARKER_VERBATIM_LINE_SEVEN");
@@ -549,7 +551,10 @@ it("renders before-and-after diffs for timing, destination, agent, thread, pause
   expect(card).toHaveTextContent("At 09:00 every day, Asia/Singapore (0 9 * * *) → At 18:00 Monday–Friday, America/New_York (0 18 * * 1-5) · max 20 runs");
   expect(card).toHaveTextContent("NyxBot → Ops Specialist");
   expect(card).toHaveTextContent("Home thread → One thread for this automation");
-  expect(card).toHaveTextContent("Web thread → telegram · Ops Room (chat-42)");
+  expect(card).toHaveTextContent("Web thread → telegram · Ops Room");
+  expect(screen.getByText("chat-42")).not.toBeVisible();
+  fireEvent.click(screen.getByText("Details"));
+  expect(screen.getByText("chat-42")).toBeVisible();
   expect(card).toHaveTextContent("Skip → Queue one");
   expect(card).toHaveTextContent("Every changing action (recommended) → Only destructive actions");
   expect(card).toHaveTextContent("Unchanged");

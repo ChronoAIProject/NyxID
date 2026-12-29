@@ -48,6 +48,7 @@ const state = vi.hoisted(() => ({
   workspaceReview: false,
   desktops: vi.fn(() => []),
   capabilities: vi.fn(async () => ({ steer: null })),
+  models: vi.fn(() => ({ data: [{ id: "nyxagent/chat", label: "chat", available: true }], isPending: false })),
 }));
 const agent = {
   id: "11111111-1111-4111-8111-111111111111",
@@ -92,7 +93,7 @@ vi.mock("@/hooks/use-nyxbot-agents", async (importOriginal) => ({
   nyxBotOf: (rows?: unknown[]) => rows?.[0],
   useNyxBotSettings: () => ({ data: { access_mode: state.mode, voice: state.savedVoice ? voicePreferences : null } }),
   useUpdateNyxBotSettings: () => ({ isPending: false, mutateAsync: vi.fn() }),
-  useNyxAgentModels: () => ({ data: [{ id: "nyxagent/chat", label: "chat", available: true }], isPending: false }),
+  useNyxAgentModels: state.models,
   useChangeNyxAgentModel: () => ({ isPending: false, mutateAsync: vi.fn() }),
 }));
 vi.mock("@/hooks/use-nyxbot-groups", () => ({ useNyxBotGroups: () => ({ data: [] }) }));
@@ -319,6 +320,7 @@ it("renders a workspace review without the loading agent or machine composer", (
   state.workspaceReview = true;
   state.desktops.mockClear();
   state.capabilities.mockClear();
+  state.models.mockClear();
   state.liveCards = [staleCard];
   state.agentLoaded = false;
   mount();
@@ -328,6 +330,7 @@ it("renders a workspace review without the loading agent or machine composer", (
   expect(screen.getByRole("button", { name: "Allow" })).toBeEnabled();
   expect(state.desktops).toHaveBeenCalledWith("", false);
   expect(state.capabilities).not.toHaveBeenCalled();
+  expect(state.models).not.toHaveBeenCalled();
   expect(screen.queryByRole("button", { name: /machine|desktop|voice/i })).not.toBeInTheDocument();
 });
 it.each([

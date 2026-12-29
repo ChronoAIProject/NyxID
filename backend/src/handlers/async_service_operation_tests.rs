@@ -1382,7 +1382,7 @@ async fn cma_native_write_tools_create_bound_cards_without_remote_mutation() {
     for (name, args, expected, is_error) in [(
         "cma_save_attachment",
         json!({"agent_id":"agt_coffee","attachment_id":upload.id,"path":"card-check.txt"}),
-        "Copy this conversation's attachment to CMA Agent agt_coffee",
+        "Copy this conversation's attachment to CMA agent Coffee",
         true,
     )] {
         let tool = format!("nyxid__{name}");

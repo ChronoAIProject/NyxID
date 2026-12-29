@@ -1,5 +1,6 @@
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
+import { cardText } from "@/lib/assistant/card-text";
 import { WorkspaceSpendLimits } from "@/components/assistant/workspace-spend-limits";
 import { refusedMaximum, spendChanges, spendFields } from "@/lib/assistant/workspace-spend";
 import { startsRange, unlimitedStarts, useStartsMaximum } from "@/hooks/use-workspace-starts";
@@ -635,6 +636,14 @@ function stopReason(reason: string) {
   }
 }
 
+function needSentence(row: Need) {
+  if (row.kind === "question" || !row.template) return row.sentence;
+  const sentence = cardText([{
+    template: row.template, name: row.values?.name ?? "", detail: row.values?.detail ?? "",
+  }], translateUi);
+  return [sentence, row.detail].filter(Boolean).join(" ");
+}
+
 function NeedsYou({ board, rows, partial, retry }: {
   board: Board; rows: Need[]; partial: boolean; retry: () => void;
 }) {
@@ -649,8 +658,7 @@ function NeedsYou({ board, rows, partial, retry }: {
     <ol aria-label={translateUi("Needs you")}>
       {rows.map(row => <li key={row.ask_id ?? row.approval_review?.card} className="flex flex-wrap items-center gap-3 border-t border-line py-3">
         <div className="min-w-0 flex-1 space-y-1">
-          <p className="type-body-strong"><bdi>{row.kind === "question" ? row.sentence
-            : [translateUi(row.template ?? row.sentence, row.values), row.detail].filter(Boolean).join(" ")}</bdi></p>
+          <p className="type-body-strong"><bdi>{needSentence(row)}</bdi></p>
           {row.title && <p className="type-secondary"><bdi>{row.key} · {row.title}</bdi></p>}
           <p className={secondary}>
             {row.department && <><bdi>{row.department}</bdi> · </>}

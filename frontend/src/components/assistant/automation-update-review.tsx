@@ -103,7 +103,7 @@ function formatDeliverTo(
       return translateUi("Mobile push delivery");
     case "chat": {
       const meta = [deliverTo.platform, deliverTo.label].filter(Boolean).join(" · ");
-      return meta ? `${meta} (${deliverTo.chat_id})` : translateUi("Chat · {{id}}", { id: deliverTo.chat_id });
+      return meta || translateUi("Chat");
     }
   }
 }
@@ -121,7 +121,7 @@ function formatStateField(
     case "schedule":
       return formatSchedule(translateUi, state.schedule);
     case "agent":
-      return state.agent_name ?? state.agent_id ?? "—";
+      return state.agent_name ?? translateUi("Unavailable");
     case "thread_policy":
       switch (state.thread_policy) {
         case "home":
@@ -245,13 +245,27 @@ function ReviewMetaRow({
           ? translateUi("Webhook automation")
           : translateUi("Scheduled automation")}
       </span>
-      <code className="font-mono text-12 text-text-tertiary">{review.trigger_id}</code>
       <TimeLeft
         label={remainingLabel(translateUi, remainingMs)}
         urgent={remainingMs < URGENT_THRESHOLD_MS}
       />
     </div>
   );
+}
+
+function ReviewIdentifiers({ review }: { readonly review: NyxAgentAutomationUpdateReview }) {
+  const { t: translateUi } = useCardTranslation();
+  const chatIds = [review.current.deliver_to, review.proposed.deliver_to]
+    .filter((destination): destination is Extract<AutomationReviewDeliverTo, { type: "chat" }> => destination?.type === "chat")
+    .map(destination => destination.chat_id)
+    .filter((id, index, all) => all.indexOf(id) === index);
+  return <details className="break-words type-secondary text-muted-foreground">
+    <summary className="cursor-pointer type-secondary-emphasis">{translateUi("Details")}</summary>
+    <dl className="mt-2 space-y-1">
+      <div><dt className="inline">{translateUi("Trigger ID")}: </dt><dd className="inline"><code>{review.trigger_id}</code></dd></div>
+      {chatIds.map(id => <div key={id}><dt className="inline">{translateUi("Chat ID")}: </dt><dd className="inline"><code>{id}</code></dd></div>)}
+    </dl>
+  </details>;
 }
 
 function ReviewDetails({
@@ -277,6 +291,7 @@ function ReviewDetails({
           {cardTitle}
         </h3>
       ) : null}
+      <ReviewIdentifiers review={review} />
       {acknowledgement.confirmation ? (
         <p className="break-words text-13 text-muted-foreground">
           <span

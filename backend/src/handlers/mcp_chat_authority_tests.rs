@@ -5134,11 +5134,7 @@ async fn owner_access_mode_gates_service_operations_by_effect() {
     let confirmation = delete.confirmation.as_ref().unwrap();
     assert_eq!(confirmation.risk, "destructive");
     assert_eq!(confirmation.reason, "access_mode");
-    assert!(
-        delete.summary.ends_with("on mode-target"),
-        "{}",
-        delete.summary
-    );
+    assert_eq!(delete.summary, "DELETE Request on GitHub");
     // Owner chats are offered the card id on every tool; it never reaches the service.
     let schema = webhook_tool_schema(&auth, &json!({"type": "object", "properties": {}}));
     assert_eq!(schema["properties"]["acknowledgement_id"]["type"], "string");

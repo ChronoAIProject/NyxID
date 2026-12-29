@@ -283,6 +283,7 @@
   "Changing saved logins on a separated machine resets its browser profile and signs out existing browser sessions.": "變更隔離機器的已儲存登入會重設其瀏覽器設定，並登出既有瀏覽器工作階段。",
   "Channel bots you can connect": "你可以連結的頻道機器人",
   "Charges are recorded against the organization's credits.": "費用記入組織的額度。",
+  "Chat ID": "聊天 ID",
   "Chat delivery of an automation's result is chosen per automation, not here.": "自動化結果是否傳送至聊天，由每項自動化個別設定。",
   "Chat here, on your phone, or in Telegram, Slack and other chat apps.": "你可以在這裡、手機上，或在 Telegram、Slack 等聊天應用里交談。",
   "Chat history": "聊天記錄",
