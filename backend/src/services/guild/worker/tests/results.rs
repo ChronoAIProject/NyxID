@@ -90,6 +90,136 @@ async fn sign_in_plan_is_submitted_unchanged() {
 }
 
 #[tokio::test]
+async fn blocked_without_discovery_gets_one_held_round_with_only_granted_services() {
+    for succeeds in [false, true] {
+        registration::TEST_READY
+            .scope((), Box::pin(try_after_block(succeeds)))
+            .await;
+    }
+}
+
+async fn try_after_block(succeeds: bool) {
+    let (state, owner, stub, server) = guild::sync::tests::fixture().await;
+    let db = &state.db;
+    let agent = stub.agent.lock().unwrap().clone();
+    for slug in ["cma", "other-service"] {
+        db.collection("user_services")
+            .insert_one(crate::test_utils::test_user_service(
+                slug, &owner, slug, "endpoint", None, None,
+            ))
+            .await
+            .unwrap();
+    }
+    let grants = doc! {"kind":"specialist","name":"atlas","grants.service_ids":["cma"]};
+    db.collection::<Document>("assistant_agents")
+        .update_one(doc! {"_id":&agent}, doc! {"$set":grants})
+        .await
+        .unwrap();
+    let (held, session) = ready(&state).await;
+    let driver = Driver::default();
+    let (row, thread) = start(&state, &driver, &held, &session).await;
+    response(db, &thread).await;
+    // A successful unrelated read doesn't establish that the operation is missing.
+    if succeeds {
+        let turn = row.turn_id.as_deref().unwrap();
+        let id = engine::activity_started_for_turn(
+            db,
+            &owner,
+            &thread.id,
+            turn,
+            "nyxid__guild_get_work",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        engine::activity_finished_for_turn(db, &owner, &thread.id, turn, &id, true, None)
+            .await
+            .unwrap();
+    }
+    let reason = if succeeds {
+        "I cannot create a coding agent."
+    } else {
+        "Missing the required project."
+    };
+    let blocked = json!({"nyxid_work":"blocked","reason":reason}).to_string();
+    finish_values(&state, &row, &thread, blocked.clone()).await;
+    assert!(
+        stub.finishes.lock().unwrap().is_empty(),
+        "a blocked reply with no search ended the run"
+    );
+    let first = acquire(&state).await;
+    defer(db, &first, Duration::ZERO).await.unwrap();
+    let pending = acquire(&state).await;
+    let retry = resume_correction(&state, &pending, &driver).await;
+    assert_eq!(retry.tool_check_round, Some(retry.round));
+    assert_eq!(retry.deadline, row.deadline);
+    assert_eq!(retry.value_attempt, 0);
+    assert_eq!(retry.previous_turns, vec![row.turn_id.unwrap()]);
+    {
+        let prompts = driver.reports.lock().unwrap();
+        let check = &prompts[1];
+        assert!(check.contains("nyx__search_tools") && check.contains("\"cma\""));
+        assert!(!check.contains("other-service"));
+    }
+    let resumed = engine::get(db, &owner, &thread.id).await.unwrap();
+    finish_values(
+        &state,
+        &retry,
+        &resumed,
+        if succeeds {
+            "Created.".to_owned()
+        } else {
+            blocked
+        },
+    )
+    .await;
+    assert_eq!(driver.starts.load(SeqCst), 2);
+    assert_eq!(stub.claims.lock().unwrap().len(), 1);
+    {
+        let posts = stub.finishes.lock().unwrap();
+        assert_eq!(posts.len(), 1);
+        if succeeds {
+            assert_eq!(posts[0].1["result"]["summary"], "Created.");
+        } else {
+            assert_eq!(posts[0].1["failure"]["code"], "cannot_complete");
+            assert_eq!(posts[0].1["failure"]["message"], reason);
+        }
+    }
+    server.abort();
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_definite_refusals_in_this_run_count_as_tool_attempts() {
+    registration::TEST_READY.scope((), Box::pin(async {
+        let (state, owner, _, server) = guild::sync::tests::fixture().await;
+        let db = &state.db;
+        let (held, session) = ready(&state).await;
+        let (mut row, thread) = start(&state, &Driver::default(), &held, &session).await;
+        let turn = row.turn_id.clone().unwrap();
+        modes::finish_model(db, &thread, "Done.").await;
+        let messages = db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME);
+        let filter = doc!{"user_id":&owner, "conversation_id":&thread.id,"turn_id":&turn,"role":"assistant"};
+        for (outcome, counts) in [
+            (doc! {"stage":"transport_unknown"}, false),
+            (doc! {"stage":"downstream","downstream_status":408}, false),
+            (doc! {"stage":"downstream","downstream_status":403}, true),
+            (doc! {"stage":"policy_refusal"}, true),
+        ] {
+            let activity = doc!{"label":"tool","status":"error","service_outcome":outcome};
+            messages.update_one(filter.clone(), doc!{"$set":{"activities":[activity]}}).await.unwrap();
+            assert_eq!(values::needs_tool_check(db, &row).await.unwrap(), !counts);
+        }
+        row.turn_id = Some(Uuid::new_v4().to_string());
+        assert!(values::needs_tool_check(db, &row).await.unwrap());
+        row.previous_turns.push(turn);
+        assert!(!values::needs_tool_check(db, &row).await.unwrap());
+        server.abort();
+        db.drop().await.unwrap();
+    })).await;
+}
+
+#[tokio::test]
 async fn result_correction_survives_takeover_once_and_keeps_plain_text() {
     for corrected in [true, false] {
         registration::TEST_READY
@@ -254,6 +384,18 @@ fn result_refusals_use_the_notice_language() {
 
 #[tokio::test]
 async fn old_replicas_never_get_a_plain_correction_to_admit() {
+    for (capability, result) in [
+        (guild::RESULT_CORRECTION_READINESS, "a".repeat(20_001)),
+        (
+            guild::TOOL_CHECK_READINESS,
+            json!({"nyxid_work":"blocked","reason":"Missing input."}).to_string(),
+        ),
+    ] {
+        Box::pin(defer_for_older_replica(capability, result)).await;
+    }
+}
+
+async fn defer_for_older_replica(capability: &str, result: String) {
     use crate::services::security_readiness_service as readiness;
     let (state, stub, server, row, thread) = registration::TEST_READY
         .scope(
@@ -269,13 +411,13 @@ async fn old_replicas_never_get_a_plain_correction_to_admit() {
     let db = &state.db;
     readiness::ready_test_replica(db).await;
     let older = readiness::overlapping_test_replica(db).await;
-    readiness::remove_test_replica_capability(db, &older, guild::RESULT_CORRECTION_READINESS).await;
+    readiness::remove_test_replica_capability(db, &older, capability).await;
     assert!(
         registration::capability_ready(db, guild::VALUES_READINESS)
             .await
             .unwrap()
     );
-    finish_values(&state, &row, &thread, "a".repeat(20_001)).await;
+    finish_values(&state, &row, &thread, result).await;
     let saved = jobs(db)
         .find_one(doc! {"_id":&row.id})
         .await
@@ -284,6 +426,7 @@ async fn old_replicas_never_get_a_plain_correction_to_admit() {
     assert_eq!(saved.phase, "settled");
     assert!(saved.sealed.is_none() && saved.reason.is_none());
     assert_eq!(saved.value_attempt, 0);
+    assert!(saved.tool_check_round.is_none());
     assert!(stub.finishes.lock().unwrap().is_empty());
     readiness::stop_test_replica(db).await;
     server.abort();

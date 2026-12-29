@@ -1761,8 +1761,16 @@ A completed model turn can report a blocked task. When a required step cannot
 be completed or resolved by asking, return only the JSON object
 `{"nyxid_work":"blocked","reason":"brief public reason"}`. The worker accepts
 one optional plain or JSON code fence. After the credential check, a top-level
-object containing `nyxid_work` fails the item with non-retryable `cannot_complete`
-unless the run is [waiting for its own service job](#connected-service-jobs).
+object containing `nyxid_work` signals a block. A run [waiting for its own
+service job](#connected-service-jobs) continues waiting. Otherwise, the
+worker checks the settled tool activity of this run for a tool search or a
+refused call. Without either it requests one more round under the same
+lease, deadline and billing owner. The round names the granted services,
+asks the agent to search first and forbids repeating completed or uncertain
+actions. The recorded round number survives takeover. This round consumes
+no result correction. An explicit block after that round or after a search
+or refusal fails the item with non-retryable `cannot_complete`. The worker
+never infers a block or an attempt from the wording of the answer.
 Show a reason of at most 500 characters in the work page and the chat notice.
 Use a generic reason for malformed objects and blank or oversized reasons.
 Ordinary prose mentioning the field remains a result.
@@ -2626,7 +2634,12 @@ again before release, including member identity, role and the private route.
 Only current membership gives a read selection. A failed or cut read never
 establishes that nothing is running. Start a status report with open
 questions for the person and their answer links, even for work outside
-the first page. Each personal decision in a list includes the workspace,
+the first page. For open work, follow even empty service pages within
+the five-read bound and return a cursor if more states or pages remain.
+An empty work page still requires the person's inbox but needs no team
+or roster lookup. An unavailable team lookup or missing department label
+in the person's report leaves the work visible and
+marks the details incomplete. Each personal decision in a list includes the workspace,
 item key, title, ask revision, choices and direct link for
 [review in chat](#answers-from-a-private-chat). Then report assignments, decisions, other questions,
 spending holds and recent outcomes from the visible data. No read grants

@@ -741,6 +741,10 @@ pub(super) async fn settle(
                     Some(reply) if reply.status == "completed" && !reply.text.trim().is_empty() => {
                         let limit = values::correction_limit(row);
                         match completed(reply.text, row, usage) {
+                            Ok(Finish::Fail(_)) if values::needs_tool_check(db, row).await? => {
+                                return values::correct(state, db, row, values::Problem::Tools)
+                                    .await;
+                            }
                             Ok(finish) => finish,
                             Err(values::Problem::TooLong(_)) if row.value_attempt >= limit => {
                                 failure("cannot_complete", TOO_LONG, usage, false)
