@@ -114,7 +114,10 @@ pub struct Builder {
     audiences: Vec<String>,
     endpoints: HashMap<Endpoint, String>,
     transport: Option<Box<dyn Transport>>,
-    grant_timeout: Option<Duration>,
+    question_timeout: Duration,
+    // No override inherits the question timeout. An explicit None leaves it to the transport.
+    grant_timeout: Option<Option<Duration>>,
+    key_cache_lifetime: Duration,
     product: Option<(String, String)>,
 }
 
@@ -135,7 +138,7 @@ impl Builder {
         self
     }
 
-    /// Names your product to NyxID, as in `user-agent: my-app/1.0 nyxid-client/0.5.0`. Whoever runs
+    /// Names your product to NyxID, as in `user-agent: my-app/1.0 nyxid-client/0.6.0`. Whoever runs
     /// NyxID then sees in its logs who asks. Give no more than a name and a version, and nothing about a
     /// person or a computer. In a web page the browser sets its own user agent.
     pub fn product(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {
@@ -155,11 +158,24 @@ impl Builder {
         self
     }
 
-    /// Time allowed for each sign-in or refresh token exchange, including the wait for room.
-    /// The default is five seconds. Use `None` to leave the deadline to the transport.
+    /// Deadline for each request, including the wait for room and the entire response body.
+    /// Applies to public keys too. Defaults to five seconds.
+    pub fn question_timeout(mut self, timeout: Duration) -> Self {
+        self.question_timeout = timeout;
+        self
+    }
+
+    /// How long to reuse public keys. Defaults to 60 seconds. Choose five seconds to five minutes.
+    pub fn key_cache_lifetime(mut self, lifetime: Duration) -> Self {
+        self.key_cache_lifetime = lifetime;
+        self
+    }
+
+    /// Override [the deadline](Self::question_timeout) for sign-in and refresh token exchanges.
+    /// Use `None` to leave their deadline to the transport.
     /// The two-second queue limit and the separate deadline for public keys stay in effect.
     pub fn grant_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.grant_timeout = timeout;
+        self.grant_timeout = Some(timeout);
         self
     }
 
@@ -175,6 +191,9 @@ impl Builder {
                 return Err(SettingsError::Empty);
             }
         }
+        if !(Duration::from_secs(5)..=Duration::from_secs(300)).contains(&self.key_cache_lifetime) {
+            return Err(SettingsError::KeyCacheLifetime);
+        }
         let room = || Semaphore::new(QUESTIONS_AT_ONCE);
         Ok(NyxId(Arc::new(Inner {
             url,
@@ -187,7 +206,9 @@ impl Builder {
                 Some(transport) => transport,
                 None => default_transport()?,
             },
-            grant_timeout: self.grant_timeout,
+            question_timeout: self.question_timeout,
+            grant_timeout: self.grant_timeout.unwrap_or(Some(self.question_timeout)),
+            key_cache_lifetime: self.key_cache_lifetime,
             agent_keys: room(),
             sign_ins: room(),
             others: room(),
@@ -235,7 +256,9 @@ pub(crate) struct Inner {
     user_agent: HeaderValue,
     pub keys: Keys,
     transport: Box<dyn Transport>,
+    question_timeout: Duration,
     grant_timeout: Option<Duration>,
+    pub key_cache_lifetime: Duration,
     agent_keys: Semaphore,
     sign_ins: Semaphore,
     others: Semaphore,
@@ -282,7 +305,9 @@ impl NyxId {
             audiences: vec![name],
             endpoints: HashMap::new(),
             transport: None,
-            grant_timeout: Some(QUESTION),
+            question_timeout: QUESTION,
+            grant_timeout: None,
+            key_cache_lifetime: Duration::from_secs(60),
             product: None,
         }
     }
@@ -363,7 +388,7 @@ impl Inner {
         };
         let timeout = match about {
             About::SignIn | About::Refresh => self.grant_timeout,
-            _ => Some(QUESTION),
+            _ => Some(self.question_timeout),
         };
         let start = Instant::now();
         let _room = match room {
