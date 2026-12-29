@@ -20,6 +20,10 @@ function raw(value: unknown) {
   return typeof value === "string" && value.trim() ? value : JSON.stringify(value, null, 2);
 }
 
+function target(name: string | undefined, id: string) {
+  return name ? <><bdi>{name}</bdi> · <bdi className="text-muted-foreground">{id}</bdi></> : id;
+}
+
 function scope(value: unknown) {
   switch (value) {
     case "agents_manage": return t("Register, change and archive its own agents.");
@@ -42,6 +46,7 @@ function fields({ operation, body }: Entry) {
     case "createRuntime": return { ...body, principal: body.principal ?? null, visibility: body.visibility ?? "private" };
     case "rotateRuntimeSecret": return { ...body, overlap_seconds: body.overlap_seconds ?? 86_400 };
     case "putConnection": return { ...body, spend_reporter: body.spend_reporter };
+    case "createDepartment": return "max_concurrent_runs" in body ? body : { ...body, max_concurrent_runs: 10 };
     default: return body;
   }
 }
@@ -60,6 +65,17 @@ function party(value: unknown) {
 
 function limitLabel(key: string) {
   switch (key) {
+    case "max_depth": return t("Levels below the goal");
+    case "max_children": return t("Direct subtasks per work item");
+    case "max_descendants": return t("Total subtasks per goal");
+    case "max_handoffs": return t("Hand-offs per goal");
+    case "max_messages": return t("Agent messages per goal including follow-ups");
+    case "max_asks": return t("Agent questions per goal including follow-ups");
+    case "max_follow_ups": return t("Follow-up goals per original goal");
+    case "max_revisions": return t("Change requests per work item");
+    case "max_attempts": return t("Attempts per work item");
+    case "max_returns": return t("Returns to the queue without an attempt");
+    case "max_unclaimed_seconds": return t("Time to claim work in seconds");
     case "max_runs_per_period": return t("Runs per period");
     case "period_seconds": return t("Period length in seconds");
     case "max_spend_micros_per_period": return t("Spending per period in millionths");
@@ -113,7 +129,8 @@ function BodyField({ name, value }: { name: string; value: unknown }) {
     </Field>;
     case "limits": return <Field label={t("Limits")}>
       {isRecord(value) && Object.keys(value).length
-        ? Object.entries(value).map(([key, limit]) => <div key={key}><bdi>{limitLabel(key)}</bdi> · {raw(limit)}</div>)
+        ? Object.entries(value).map(([key, limit]) =>
+          <div key={key} className="text-balance"><bdi>{limitLabel(key)}</bdi> · {raw(limit)}</div>)
         : raw(value)}
     </Field>;
     case "max_concurrent_runs": return <Field label={t("Maximum simultaneous runs")}>{raw(value)}</Field>;
@@ -135,13 +152,16 @@ export function RequestEntry({ entry, number, warning }: { entry: Entry; number:
         entry.status === "outcome_unknown" ? "text-ask" : undefined}>{status[entry.status]}</span>
     </div>
     <h2 className="mt-2 type-assistant-request-title">{operation(entry)}</h2>
-    {warning && <p role="alert" className="mt-3 type-body text-ask">{warning}</p>}
+    {warning && <p role="alert" className="mt-3 whitespace-pre-wrap type-body text-ask">{warning}</p>}
     <dl className="mt-3 divide-y divide-line">
-      {workspace_id && <Field label={t("Workspace ID")}>{workspace_id}</Field>}
+      {workspace_id && <Field label={entry.workspace_name ? t("Workspace") : t("Workspace ID")}>
+        {target(entry.workspace_name, workspace_id)}
+      </Field>}
       {runtime && runtime.source !== "missing" && <Field label={t("Computer")}>{runtime.name}</Field>}
       {runtime?.source === "owned" && <Field label={t("Computer ID")}>{runtime.id}</Field>}
-      {typeof runtime_id === "string" ? <Field label={t("Computer ID")}>{runtime_id}</Field>
-        : runtime_id && <Field label={t("External computer ID")}>{runtime_id.external_id}</Field>}
+      {typeof runtime_id === "string" ? <Field label={entry.runtime_name ? t("Computer") : t("Computer ID")}>
+        {target(entry.runtime_name, runtime_id)}
+      </Field> : runtime_id && <Field label={t("External computer ID")}>{runtime_id.external_id}</Field>}
       {department_name && <Field label={t("Current department name")}>{department_name}</Field>}
       {department_id && <Field label={t("Department ID")}>{department_id}</Field>}
       {revision && <Field label={t("Requested revision")}>{revision}</Field>}

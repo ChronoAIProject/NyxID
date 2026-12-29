@@ -884,6 +884,14 @@ describe("workspace setup requests", () => {
     runtime_id: { external_id: "desk" }, runtime: { source: "new", name: "Studio" },
     body: { scopes: ["agents_manage", "work_perform", "work_create", "workspace_read"], spend_reporter: "accounting" },
   };
+  const direct: Entry = {
+    operation: "putConnection", status: "not_sent", workspace_id: "wsp_team", runtime_id: "rtm_desk",
+    body: { scopes: ["workspace_read"] },
+  };
+  const department: Entry = {
+    operation: "createDepartment", status: "not_sent", workspace_id: "team",
+    body: { name: "Review", leader: { type: "agent", id: "editor" }, routing: "leader" },
+  };
   const update: Entry = {
     operation: "updateDepartment", status: "not_sent", workspace_id: "team",
     department_id: "design", department_name: "Design", revision: 2, current_revision: 2,
@@ -949,11 +957,11 @@ describe("workspace setup requests", () => {
     review.requests = [
       { ...computer, body: { ...computer.body, visibility: "public", principal: "service",
         delivery: { type: "push", url, max_batch: 35 } } },
-      { operation: "rotateRuntimeSecret", status: "not_sent", runtime_id: "other-computer", body: { overlap_seconds: 360 } },
+      { operation: "rotateRuntimeSecret", status: "not_sent", runtime_id: "rtm_office", runtime_name: "Office",
+        body: { overlap_seconds: 360 } },
       connection,
-      { operation: "createDepartment", workspace_id: "team", status: "not_sent",
-        body: { name: "Review", description: "Read drafts", instructions, leader: { type: "agent", id: "editor" },
-          members: [{ type: "member", id: "reader" }], routing: "leader", limits: { max_runs_per_period: 13 },
+      { ...department, body: { ...department.body, description: "Read drafts", instructions,
+          members: [{ type: "member", id: "reader" }], limits: { max_runs_per_period: 13 },
           max_concurrent_runs: 8, external_id: "proofs" } },
       update,
     ];
@@ -963,7 +971,7 @@ describe("workspace setup requests", () => {
     expect(entries).toHaveLength(5);
     const facts = [
       ["Register", "Studio", "service", "Any workspace administrator", "platform administrator", "Push", url, "35", "desk"],
-      ["Replace", "signing secret", "other-computer", "360"],
+      ["Replace", "signing secret", "Office · rtm_office", "360"],
       ["Connect", "this new computer", "Studio", "desk", "team", "Register, change and archive its own agents",
         "Act for its own agents", "Create top-level work", "all members", "receive its events", "accounting"],
       ["Create", "Review", "Read drafts", instructions, "Agent · editor", "Member · reader", "leader", "Runs per period", "13", "8", "proofs"],
@@ -972,6 +980,54 @@ describe("workspace setup requests", () => {
     facts.forEach((values, index) => values.forEach(value => expect(entries[index]?.textContent).toContain(value)));
     expect(approve()).toBeEnabled();
     expect(decline()).toBeEnabled();
+  });
+
+  it("defaults simultaneous runs to 10 only for a department created without a limit", async () => {
+    review.requests = [
+      department,
+      { ...department, body: { ...department.body, name: "Editing", max_concurrent_runs: 8 } },
+      { ...update, body: { limits: { max_depth: null, future_limit: 0 } } },
+    ];
+    await open(path);
+    await screen.findByText("Review");
+    const [created, explicit, updated] = screen.getAllByRole("article");
+    const label = "Maximum simultaneous runs";
+    expect(within(created!).getByText(label).closest("dt")?.nextElementSibling).toHaveTextContent(/^10$/);
+    expect(within(explicit!).getByText(label).closest("dt")?.nextElementSibling).toHaveTextContent(/^8$/);
+    expect(updated).not.toHaveTextContent(label);
+    expect(updated).toHaveTextContent("Levels below the goal · null");
+    expect(updated).toHaveTextContent("future_limit · 0");
+  });
+
+  it.each([
+    ["en", enRequests], ["zh-CN", cnRequests], ["zh-TW", twRequests],
+  ] as const)("names all 14 department limits in %s and keeps their values", async (language, catalog) => {
+    const limits = [
+      ["max_depth", 2, "Levels below the goal"],
+      ["max_children", 5, "Direct subtasks per work item"],
+      ["max_descendants", 30, "Total subtasks per goal"],
+      ["max_handoffs", 4, "Hand-offs per goal"],
+      ["max_messages", 120, "Agent messages per goal including follow-ups"],
+      ["max_asks", 12, "Agent questions per goal including follow-ups"],
+      ["max_follow_ups", 6, "Follow-up goals per original goal"],
+      ["max_revisions", 3, "Change requests per work item"],
+      ["max_attempts", 7, "Attempts per work item"],
+      ["max_returns", 9, "Returns to the queue without an attempt"],
+      ["max_unclaimed_seconds", 600, "Time to claim work in seconds"],
+      ["max_runs_per_period", 50, "Runs per period"],
+      ["max_spend_micros_per_period", 1000000, "Spending per period in millionths"],
+      ["max_spend_micros_per_root", 250000, "Spending per goal in millionths"],
+    ] as const;
+    if (language !== "en") appI18n.addResourceBundle(language, "app", catalog, true, true);
+    await appI18n.changeLanguage(language);
+    const values = Object.fromEntries(limits.map(([key, value]) => [key, value]));
+    review.requests = [{ ...department, body: { ...department.body, limits: values } }];
+    await open(path);
+    const card = await screen.findByRole("article");
+    for (const [key, value, label] of limits) {
+      expect(card).not.toHaveTextContent(key);
+      expect(card).toHaveTextContent(`${catalog[label]} · ${value}`);
+    }
   });
 
   it("names the agent key and an owned computer and shows default identity and visibility", async () => {
@@ -1030,7 +1086,6 @@ describe("workspace setup requests", () => {
 
   it.each([
     ["missing computer", { ...connection, runtime: { source: "missing" } }, /desk.*can’t approve/i],
-    ["changed revision", { ...update, current_revision: 3 }, /department has changed/i],
     ["missing digest", computer, /can’t approve/i],
   ] as const)("blocks approval for a %s but still allows decline", async (reason, entry, message) => {
     review.requests = [computer, entry];
@@ -1039,6 +1094,66 @@ describe("workspace setup requests", () => {
     expect(await screen.findByText(message)).toBeVisible();
     expect(approve()).toBeNull();
     expect(decline()).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Reload" })).toBeEnabled();
+  });
+
+  it("identifies every unreadable target in its request and reloads names beside IDs before approval", async () => {
+    delete review.digest;
+    review.requests = [
+      computer,
+      { ...direct, unreadable: ["workspace", "runtime"] },
+      { ...update, workspace_name: "Art", department_name: undefined, current_revision: undefined, unreadable: ["department"] },
+    ];
+    await open(path);
+    const reload = await screen.findByRole("button", { name: "Reload" });
+    const entries = screen.getAllByRole("article");
+    expect(within(entries[0]!).queryByRole("alert")).toBeNull();
+    expect(entries[1]).toHaveTextContent("Could not read workspace wsp_team for request 2.");
+    expect(entries[1]).toHaveTextContent("Could not read computer rtm_desk for request 2.");
+    expect(entries[2]).toHaveTextContent("Could not read department design for request 3.");
+    expect(entries[2]).toHaveTextContent("Art · team");
+    expect(approve()).toBeNull();
+    expect(decline()).toBeEnabled();
+
+    review.digest = "after-reload";
+    review.requests = [
+      computer, { ...direct, workspace_name: "Print", runtime_name: "Press" }, { ...update, workspace_name: "Art" },
+    ];
+    fireEvent.click(reload);
+    const button = await screen.findByRole("button", { name: "Approve" });
+    const connectionCard = screen.getAllByRole("article")[1]!;
+    expect(connectionCard).toHaveTextContent("Print · wsp_team");
+    expect(connectionCard).toHaveTextContent("Press · rtm_desk");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(reads).toEqual([endpoint, endpoint]);
+    expect(writes).toEqual([]);
+    fireEvent.click(button);
+    await waitFor(() => expect(writes).toEqual([{ url: endpoint + "/decide", body: { decision: "approve", digest: "after-reload" } }]));
+  });
+
+  it("allows only reload or decline for an unreadable target even with a digest", async () => {
+    review.requests = [{ ...direct, workspace_name: "Print", unreadable: ["runtime"] }];
+    decide = () => Response.json({ ...review, status: "declined" });
+    await open(path);
+    const button = await screen.findByRole("button", { name: "Decline" });
+    expect(approve()).toBeNull();
+    expect(screen.getByRole("button", { name: "Reload" })).toBeEnabled();
+    fireEvent.click(button);
+    expect(await screen.findByText("Declined")).toBeVisible();
+    expect(writes).toEqual([{ url: endpoint + "/decide", body: { decision: "decline" } }]);
+  });
+
+  it("shows a failed revision change without reload or a decision", async () => {
+    review.status = "failed";
+    review.reason_code = "revision_changed";
+    delete review.digest;
+    review.requests = [{ ...update, current_revision: 3 }];
+    await open(path);
+    expect(await screen.findByText("The department has changed since the request was made.")).toBeVisible();
+    expect(screen.getByText("Failed")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeNull();
   });
 
   it.each([
@@ -1066,7 +1181,6 @@ describe("workspace setup requests", () => {
 
   it.each([
     ["request_refused", /workspace refused/i],
-    ["revision_changed", /department has changed/i],
     ["outcome_unknown", /could not confirm/i],
   ] as const)("explains %s without equating an unknown outcome with refusal", async (reason, message) => {
     review.status = "failed";
@@ -1074,6 +1188,24 @@ describe("workspace setup requests", () => {
     await open(path);
     expect(await screen.findByText(message)).toBeVisible();
     if (reason === "outcome_unknown") expect(screen.queryByText(/refused/i)).toBeNull();
+  });
+
+  it.each([
+    ["not_sent", "The approval has expired. Nothing was sent. Make a new request."],
+    ["sent", "The approval has expired. The remaining requests were not sent. Make a new request for them."],
+  ] as const)("explains approval expiry when the first request was %s", async (status, message) => {
+    review.status = "failed";
+    review.reason_code = "approval_expired";
+    delete review.digest;
+    review.requests = [{ ...computer, status }, connection];
+    await open(path);
+    expect(await screen.findByText(message)).toBeVisible();
+    const [first, second] = screen.getAllByRole("article");
+    expect(first).toHaveTextContent(status === "sent" ? "Sent" : "Not sent");
+    expect(second).toHaveTextContent("Not sent");
+    expect(screen.queryByText(/24 hours/)).toBeNull();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeNull();
   });
 
   it("sends the visible digest once even if both decisions are pressed while pending", async () => {
