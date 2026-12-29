@@ -1371,6 +1371,24 @@ pub(super) fn authority(a: &AssistantAgent) -> String {
     ]))
 }
 
+// A workspace event can refresh an already published share. Only the same
+// reviewed choice and registration can wait for that refresh.
+fn check_publication(share: &guild_share::Share, remote: Option<&str>) -> Result<()> {
+    let Some(remote) = remote else { return Ok(()) };
+    if share.remote_id.as_deref() != Some(remote)
+        || share.ended_generation == Some(share.generation)
+    {
+        return Err(Error::Changed);
+    }
+    match share.status {
+        guild_share::Status::Pending | guild_share::Status::Retrying => Err(Error::Unavailable),
+        guild_share::Status::Active if share.observed_generation == Some(share.generation) => {
+            Ok(())
+        }
+        _ => Err(Error::Changed),
+    }
+}
+
 // Re-resolve in the same owner inventory as review. Earlier steps may have
 // created an agent or published it. Accept only those exact receipts.
 pub(super) async fn check_step(
@@ -1447,13 +1465,10 @@ pub(super) async fn check_step(
                         .guild
                         .as_ref()
                         .is_some_and(|config| config.runtime_id == share.runtime_id)
-                    || result(run, "share", index).is_some_and(|remote| {
-                        share.remote_id.as_deref() != Some(remote)
-                            || share.status != guild_share::Status::Active
-                    })
                 {
                     return Err(Error::Changed);
                 }
+                check_publication(share, result(run, "share", index))?;
             } else if current.is_some() {
                 return Err(Error::Changed);
             }
@@ -1489,13 +1504,10 @@ pub(super) async fn check_step(
                         .guild
                         .as_ref()
                         .is_some_and(|config| config.runtime_id == share.runtime_id)
-                    || result(run, "share", index).is_some_and(|remote| {
-                        share.remote_id.as_deref() != Some(remote)
-                            || share.status != guild_share::Status::Active
-                    })
                 {
                     return Err(Error::Changed);
                 }
+                check_publication(share, result(run, "share", index))?;
             } else if ((!plan.appoints() || current.is_none()) && inv.reason(id).is_some())
                 || json!(current.map(|s| s.generation)) != previous["share"]
             {

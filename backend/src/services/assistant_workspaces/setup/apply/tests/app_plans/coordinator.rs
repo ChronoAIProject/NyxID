@@ -272,12 +272,7 @@ async fn mixed_removal_rechecks_the_live_coordinator_and_retires_only_the_other_
     let db = &f.state.db;
     guild::ensure_indexes(db).await.unwrap();
     studio(&f, &records);
-    let mut input = appoint();
-    input["plan"]["agents"]
-        .as_array_mut()
-        .unwrap()
-        .push(hire()["plan"]["agents"][0].clone());
-    let card = review(&f, person, &input).await;
+    let card = review(&f, person, &mixed_appointment()).await;
     let (head, _, _, _) = Box::pin(advance_to(&f, person, &card, "hire_ready")).await;
     let run = head.creation.as_ref().unwrap();
     let id = &head.id;
@@ -701,4 +696,107 @@ fn a_single_personal_coordinator_has_no_department_or_account_edits() {
         .unwrap()
         .remove("department_id");
     assert!(check(mixed).is_err());
+}
+
+fn mixed_appointment() -> Value {
+    let mut input = appoint();
+    input["plan"]["agents"]
+        .as_array_mut()
+        .unwrap()
+        .push(hire()["plan"]["agents"][0].clone());
+    input
+}
+
+async fn workspace_updated(state: &AppState) {
+    use guild_client::contract::{
+        event::SCHEMA_BASE,
+        signing::{ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER},
+    };
+    let bytes = serde_json::to_vec(&json!([{
+        "id":format!("evt_{:026}", 1),"type":"workspace.updated","source":format!("/v1/workspaces/{WS}"),
+        "subject":WS,"workspaceid":WS,"specversion":"1.0","sequence":"0000000000000000001",
+        "actortype":"member","actorid":MEMBER,"time":"2026-12-23T01:00:00Z","datacontenttype":"application/json",
+        "dataschema":format!("{SCHEMA_BASE}/workspace.updated.json"),
+        "data":{"id":WS,"revision":2,"state":"active","fields":["coordinator"]}
+    }])).unwrap();
+    let config = state.guild.as_ref().unwrap();
+    let timestamp = Utc::now().timestamp();
+    let delivery = format!("dlv_{:026}", 1);
+    let signature = config.signing_secrets[0].sign(&delivery, timestamp, &bytes);
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(ID_HEADER, delivery.parse().unwrap());
+    headers.insert(TIMESTAMP_HEADER, timestamp.into());
+    headers.insert(SIGNATURE_HEADER, signature.parse().unwrap());
+    assert!(
+        guild::ingress::receive(&state.db, config, &headers, &bytes)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn mixed_appointment_waits_for_publication_after_a_workspace_update() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let db = &f.state.db;
+    guild::ensure_indexes(db).await.unwrap();
+    studio(&f, &records);
+    let card = review(&f, person, &mixed_appointment()).await;
+    let (head, plan, payload, slot) = Box::pin(advance_to(&f, person, &card, "hire_ready")).await;
+    let shares = db.collection::<Document>(crate::models::guild_share::COLLECTION_NAME);
+    let active = doc! {"workspace_id":WS,"status":"active"};
+    assert_eq!(shares.count_documents(active.clone()).await.unwrap(), 2);
+    Box::pin(workspace_updated(&f.state)).await;
+    assert_eq!(
+        shares
+            .count_documents(doc! {"workspace_id":WS,"status":"pending"})
+            .await
+            .unwrap(),
+        2
+    );
+    let run = head.creation.as_ref().unwrap();
+    let w = Work {
+        state: &f.state,
+        person,
+        head: &head,
+        payload: &payload,
+        plan: &plan,
+        run,
+    };
+    Box::pin(execute(&w, slot)).await.unwrap();
+    let waiting = store::current(db, &f.owner, &head.id).await.unwrap();
+    let step = &waiting.creation.as_ref().unwrap().steps[slot];
+    assert!(
+        step.retry.is_some() && step.result.is_none(),
+        "hire_ready: {:?}",
+        step.reason
+    );
+    let writer = doc! {"workspace_id":WS, "remote_id":remote(run, 1).unwrap()};
+    for (status, expected) in [
+        ("blocked", Error::Changed),
+        ("retrying", Error::Unavailable),
+    ] {
+        shares
+            .update_one(writer.clone(), doc! {"$set":{"status":status}})
+            .await
+            .unwrap();
+        let checked = Box::pin(inventory::check_step(
+            &f.state,
+            person,
+            &plan,
+            &payload["resolved"],
+            run,
+            &[1],
+        ))
+        .await;
+        assert_eq!(checked, Err(expected));
+    }
+    while guild::publish_one(&f.state).await.unwrap() {}
+    assert_eq!(shares.count_documents(active).await.unwrap(), 2);
+    Box::pin(drive(&f.state, &waiting)).await.unwrap();
+    let done = signed(&f, person, &head.id, Request::Read(None))
+        .await
+        .unwrap();
+    assert_eq!(done["progress"]["status"], "complete");
+    assert_eq!(progress_step(&done, "hire_ready", None)["status"], "done");
 }

@@ -1050,9 +1050,12 @@ its revision, preserving the lead and other members. Reconcile a lost
 reply by reading membership before retrying. Check active registrations,
 runtime, owner, access, department membership and permission to start new
 work for the whole team before returning any agent ID to the app. Require
-a positive assignment decision without a known refusal. Retry transient
-failures under the existing setup policy. The person can resume a paused
-job or stop without withdrawing any share or undoing any appointment.
+a positive assignment decision without a known refusal. When a published
+share with the same consent generation and registration is pending or
+retrying, the worker waits and repeats the checks under the setup retry
+policy. A withdrawal or a replacement still invalidates the review. The
+person can resume a paused job or stop without withdrawing any share or
+undoing any appointment.
 A paused or stopped card lists completed appointments and the current
 personal shares with their tool grants and assignment settings. If Stop
 leaves an appointment unconfirmed after dispatch, the stopped card says
