@@ -1093,6 +1093,22 @@ Only an unbound draft offers a destination picker. The owner reviews the
 same sharing dialog as the board and explicitly saves it. Chat text cannot open
 this dialog or change sharing by itself.
 
+With the additional Guild and `assistant:workspace-templates` flags,
+**Start from a template** opens the [library](14-guild.md#workspace-templates)
+beside **Create workspace**. Show personal, received, organization and
+built-in designs with the setup diagram and role, department and computer
+counts. Preview the words before Use or Save a copy. Use opens the returned
+private chat. Workspace owners and administrators can preview and save
+from settings. Reuse the setup team editor for portable fields. The owner
+reviews the audience and content before changing sharing on the page or
+on the same private template card in chat.
+
+Display a new link only in the confirming view. Keep it out of transcripts,
+query and mutation caches, diagnostics and audit data. Capture and remove
+the `#workspace-template=` fragment on `/assistant/workspaces` before routing.
+A single-use tab handoff expires after 15 minutes to allow sign-in.
+Redemption opens the preview without saving a copy or creating a draft.
+
 A connected app's proposal identifies the app and explains which setup
 results it can read. Show the selected key IDs, also in the review of one
 agent. Name the own AI plan as payer of a connected agent and leave it out

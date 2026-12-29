@@ -22,6 +22,7 @@ import { passReason } from "@/lib/assistant/workspace-question";
 import { CreationNotice, CreationRepair } from "@/components/assistant/workspace-leadership";
 import { AgentKeys } from "@/components/assistant/workspace-agent-keys";
 import { AddComputer, ComputerStatus, ConnectComputer } from "@/components/assistant/workspace-computer";
+import { WorkspaceTemplates } from "@/components/assistant/workspace-setup/template-library";
 import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
 import { lazy, Suspense, useEffect, useId, useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
@@ -352,7 +353,10 @@ function Directory({ session }: { session: Session }) {
     <header>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className={heading}>{translateUi("Workspaces")}</h1>
-        {places.isSuccess && !first && <WorkspaceForm session={session} organizations={places.data.can_create_for} />}
+        {!places.isPending && !first && <div className="flex flex-wrap gap-2">
+          <WorkspaceTemplates session={session} />
+          {places.isSuccess && <WorkspaceForm session={session} organizations={places.data.can_create_for} />}
+        </div>}
       </div>
       {!first && <p className={`mt-2 ${secondary}`}>{translateUi("Follow work, answer questions and review results with your agents.")}</p>}
     </header>
@@ -373,6 +377,7 @@ function Directory({ session }: { session: Session }) {
       <div className="mt-5 flex flex-wrap justify-center gap-2">
         {setup && engine && <Button variant="primary" data-workspace-chat="setup" aria-haspopup="dialog"
           onClick={event => startSetup(event.currentTarget)}><Bot />{translateUi("Set up with NyxBot")}</Button>}
+        <WorkspaceTemplates session={session} />
         <WorkspaceForm session={session} organizations={places.data.can_create_for} first={setup && engine} />
       </div>
       {setup && engine && <p className={`mx-auto mt-3 max-w-sm ${secondary}`}>{translateUi("You can edit the first message in a private chat. Chatting with NyxBot may use credits.")}</p>}
@@ -1447,6 +1452,8 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
             <Button variant="primary" type="submit" disabled={!name.trim() || submit.isPending || changed || appoint?.blocked || spend.invalid}>{workspace ? translateUi("Save") : title}</Button>
           </DialogFooter>
         </form>}
+        {workspace && workspace.state === "active" && !workspace.stopped &&
+          <WorkspaceTemplates session={session} workspace={workspace.id} />}
         {children}
       </DialogContent>
     </Dialog>

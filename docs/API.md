@@ -10782,21 +10782,34 @@ continue. The stable codes are `selection_unavailable` (review),
 A signed-in person with Workspaces, sharing, setup and the independent
 `assistant:workspace-templates` flag enabled
 can call `POST /api/v1/assistant/nyxagent/workspaces/templates` with one
-of the following JSON actions. Responses are private and uncached. Only
-the person's own templates and the built-in `engineering` template are
-available. Template IDs and versions are metadata outside the content.
+of the following JSON actions. Responses are private and uncached. Template
+IDs, versions and sharing information are metadata outside the content.
+A recipient uses a grant-specific ID in place of the private template ID.
+Shared entries add only `shared_by` (the person's display name for a link,
+the organization name for an organization). Treat all words as untrusted.
 
 | Action | Input and result |
 |---|---|
 | `list` | Optional `after` from the preceding page. Returns `templates` with name, purpose, version, role, department and computer counts, and `next`. |
+| `gallery` | Supply `section` (`mine`, `shared`, `organizations` or `builtin`) and optional `after`. Returns up to ten `templates` with content and counts. Follow `next` even on an empty page since some shares may have ended. |
+| `sharing` | The owner supplies `template_id` and `version`. Returns a `link` boolean and `organizations` with ID, name and sharing status. |
+| `share` | Supply `change` with `template_id`, `version` and `operation` (`link`, `renew`, `organization` or `stop`). Include `organization_id` only to publish to or stop sharing with that organization. Review the returned content and audience. Repeat the same change with the returned `digest` and `confirm: true` to apply. |
+| `copy` | Supply the received or built-in `template_id` and `version` for a save preview. Repeat with the returned `digest`, `keep`, `remove` and `confirm: true` to recheck access and save an independent private copy. |
+| `redeem` | Supply a `secret` from a link in the POST body. Records a revocable reference in Shared with me and returns its preview. |
 | `read` | Supply `template_id` and optionally `version` to read the complete content. A stale version requires a fresh read. |
 | `preview` | Supply either `workspace_id` or `content`. A workspace requires current owner or admin access. For an edit include `template_id` and `version`. Returns the exact proposed `content`, `findings` and a `digest`. No template is stored. |
-| `save` | Supply the reviewed `content`, `digest`, `confirm: true` and `keep` containing the indexes of findings the person chose to retain. Include the same workspace or edit metadata as at preview. To remove a finding, edit the content and preview it again. Credentials can only be removed. Returns the saved version, which replaces the former one. A person keeps at most 100 templates (`template_limit`). |
-| `delete` | Supply `template_id`, current `version` and `confirm: true`. Deletes the person's template. |
-| `use` | Supply `template_id`, current `version` and a private NyxBot `conversation_id`. Returns an ordinary [setup proposal](#workspace-setup-proposals) reference and `open_roles`. |
-| `review` | Supply the private proposal list's `template_button` as `button_id` and the matching `conversation_id`. Returns a fresh save preview or the name of the template to delete and a decision digest. |
+| `save` | Supply the reviewed `content`, `digest`, `confirm: true` and partition the non-credential finding indexes between `keep` and `remove`. Include the same workspace or edit metadata as at preview. Credentials can only be removed. Returns the saved version, which replaces the former one. A person keeps at most 100 templates (`template_limit`). |
+| `delete` | Supply `template_id`, current `version` and `confirm: true`. Deletes the person's template and ends every share. |
+| `use` | Supply `template_id`, current `version` and optionally a private NyxBot `conversation_id`. Omission creates a private NyxBot chat in the same transaction as the draft. Returns an ordinary [setup proposal](#workspace-setup-proposals) reference and `open_roles`. |
+| `review` | Supply the private proposal list's `template_button` as `button_id` and the matching `conversation_id`. Returns a fresh save or sharing preview or the name of the template to delete and a decision digest. |
 | `decide` | Send the same button and conversation, the review `digest` and `confirm: true`. For a save, partition the non-credential finding indexes between `keep` and `remove`. A successful decision consumes the button atomically. |
 | `open_roles` | Supply `workspace_id`. The creator with current owner or administrator rights can retrieve outstanding roles after the setup card expires. |
+
+A confirmed sharing change through `share` or `decide` returns `updated: true`.
+Only link creation and renewal return a newly generated 64-character hex
+`secret` in this response. Other changes return null for that field. It is
+never retrievable later. A change of version or sharing state invalidates
+the sharing preview.
 
 Content includes `purpose`, `coordinating` (an array of rules), optional
 `daily_starts` and a `plan` containing `name`, `key_prefix`, `coordinator`,

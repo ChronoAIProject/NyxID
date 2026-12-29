@@ -341,7 +341,7 @@ pub(crate) async fn post(
     receipt::response(state, row, Some(&body)).await
 }
 
-async fn chat(
+pub(super) async fn chat(
     state: &AppState,
     tx: &mut ClientSession,
     draft: &Proposal,

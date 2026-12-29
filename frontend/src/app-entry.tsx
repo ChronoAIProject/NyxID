@@ -14,6 +14,7 @@ import { usePublicConfig } from "./hooks/use-public-config";
 import { initTelemetry, identify as telemetryIdentify } from "./lib/telemetry";
 import { isConnectorContinuationPath, isSessionResumeLogin } from "./lib/return-url";
 import { isPublicPath } from "./lib/public-paths";
+import { clearTemplateLink } from "./lib/workspace-template-link";
 import { clearWorkspaceInvite } from "./lib/workspace-invite";
 import { subscribeAssistantIdentity } from "./lib/assistant/identity";
 import { announceAssistantAccount } from "./lib/assistant/account-session";
@@ -62,7 +63,10 @@ function isPublicBrowserEntry(path: string): boolean {
 subscribeCrashPermission(queryClient);
 
 subscribeAssistantIdentity((userId, previousUserId) => {
-  if (previousUserId) clearWorkspaceInvite();
+  if (previousUserId) {
+    clearWorkspaceInvite();
+    clearTemplateLink();
+  }
   queryClient.removeQueries({ queryKey: ["assistant"] });
   queryClient.removeQueries({ queryKey: ["cma-session"] });
   announceAssistantAccount(userId);

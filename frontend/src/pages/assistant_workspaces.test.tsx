@@ -13,6 +13,7 @@ import { afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from
 import type { ReactNode } from "react";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
+import { captureTemplateLink, clearTemplateLink, templateLink } from "@/lib/workspace-template-link";
 import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/lib/workspace-invite";
 import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
@@ -5404,4 +5405,35 @@ it("names the limit of the parent on the work map without requesting period esti
   expect(label).toHaveTextContent(entry.key);
   expect(label).toHaveTextContent("Waiting won’t free up room.");
   expect(seen.some(u => u.includes("view=period_use"))).toBe(false);
+});
+
+it("lands on a shared template preview even when the directory has no workspaces", async () => {
+  firstVisit();
+  const account = useAuthStore.getState().user!;
+  useAuthStore.setState({ user: { ...account, capabilities: {
+    ...account.capabilities!, enabled_features: [...(account.capabilities!.enabled_features ?? []), "assistant:workspace-templates"],
+  } } });
+  const token = "abcdef01".repeat(8);
+  history.replaceState(null, "", templateLink(token));
+  captureTemplateLink();
+  onTestFinished(() => { clearTemplateLink(); history.replaceState(null, "", "/"); });
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const calls: unknown[] = [];
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (!args.endpoint.endsWith("/workspaces/templates")) return request(args);
+    calls.push(JSON.parse(String(args.init.body)));
+    return Response.json({ template_id: "66973522-e335-4028-98a3-ebeb9f9ee537", version: 2, shared_by: "Rae", computers: 0,
+      content: {
+        plan: { name: "Studio", key_prefix: "ST", coordinator: "chief", departments: [],
+          agents: [{ ref: "chief", title: "Director", kind: "nyxbot", job: "Plan", instructions: "", needs: [], skills: [] }] },
+        purpose: "Prepare reports", coordinating: [],
+      } });
+  };
+  show();
+  expect(await screen.findByText("Shared by Rae")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Use" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Save a copy" })).toBeVisible();
+  expect(window.location.hash).toBe("");
+  expect(JSON.stringify(sessionStorage)).not.toContain(token);
+  expect(calls).toEqual([{ action: "redeem", secret: token }]);
 });

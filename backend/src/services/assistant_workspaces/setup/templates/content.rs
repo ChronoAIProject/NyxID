@@ -164,7 +164,8 @@ fn inspect(value: &mut Value, path: &str, findings: &mut Vec<Value>) -> Result<(
     });
     match value {
         Value::String(s) => {
-            if team::looks_secret(s)
+            if s.contains("#workspace-template=")
+                || team::looks_secret(s)
                 || team::workspace_credential(s).is_some()
                 || CREDENTIAL.is_match(s)
             {

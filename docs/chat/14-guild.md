@@ -1142,7 +1142,7 @@ The [template library](../API.md#workspace-templates) uses the
 same private setup and Workspaces authority and requires the independent,
 default-off `assistant:workspace-templates` flag. Require current serving
 support for `assistant:workspace-templates-v1` before writing templates
-or drafts from them. Never expose a private template to another person.
+or drafts from them. Only explicit grants let another person read a template.
 The engineering example comes from the [development team](#development-team)
 plan. Saving a copy leaves the built-in example unchanged.
 
@@ -1165,12 +1165,32 @@ All agent choices, services, machine access and sharing decisions belong
 to the person in ordinary setup. Changing or deleting a template never
 changes the resulting drafts or workspaces.
 
-The private chat save or delete request prepares a ten-minute, single-use
+The private chat request to save, delete or change sharing prepares a ten-minute, single-use
 button. For a workspace import the button holds a reference. Review and
 confirmation read the source again with the person's current rights.
 For a text edit the button holds the sanitized proposal encrypted.
 The review shows the diagram, all words and the findings. The decision
 binds the button, the current version and the reviewed content.
+
+Require `assistant:workspace-template-sharing-v1` across serving replicas
+for sharing. Both people need active accounts and the same features.
+A template has at most one current link and one grant per organization.
+Only its owner can publish. For an organization, check that the publisher
+administers it and the reader belongs to it on each read. The owner can
+withdraw even after losing that role. A link recipient sees the person's
+display name without an email fallback. Organization readers see the
+organization name. Neither sees account, workspace or other grant details.
+All external text remains untrusted, including names and instructions.
+
+Creating or renewing a link generates a random 32-byte secret in the
+signed-in decision path. Store only its hash. Claim a chat button and
+change the grants atomically against the reviewed version and sharing
+revision. A redeemed link creates a recipient-owned reference with no
+content. Renewing or ending the grant invalidates those references.
+Editing replaces the current row and preserves grants. Warn before
+publishing an edit. Deleting a template or its owner ends all grants.
+An independent copy goes through normal preview and save. Neither the
+copy nor a setup draft follows later changes or withdrawals.
 
 When setup finishes, store an encrypted list of the creator's unfilled
 roles with their duties, needs, department names and leadership positions.
