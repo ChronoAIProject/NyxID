@@ -189,4 +189,4 @@ async fn draft(
     Ok(result)
 }
 
-pub(super) use library::{VacancyChange, snapshot};
+pub(super) use library::{VacancyChange, coordinator_vacancy, snapshot};

@@ -1366,9 +1366,11 @@ roles with their duties, needs, department names and leadership positions.
 The setup card records the vacancies at creation. For the current list,
 inspect the workspace for hiring or request `open_roles` with the workspace
 ID. A completed hire closes a single-department member vacancy with the
-same role reference, duty and department ID. A computer, a vacant lead,
-the coordinator or a role across several departments needs separate setup.
-Hiring a specialist alone cannot supply that computer or assign leadership.
+same role reference, duty and department ID. A personal coordinator appointment
+closes the matching non-computer coordinator vacancy with the same reference
+and duty when the worker records the appointment. A later failure in another
+step leaves it filled. Computer roles, vacant leads and roles across several
+departments need separate setup.
 
 ### Development team
 

@@ -6,6 +6,56 @@ async fn request(state: &AppState, person: Person, value: Value) -> Result<Value
     Box::pin(http(state, person, serde_json::from_value(value).unwrap())).await
 }
 
+#[tokio::test]
+async fn coordinator_vacancy_matches_only_a_personal_role_with_the_reviewed_ref_and_job() {
+    let (f, _) = fixture().await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let ws = "wsp_00000000000000000000000000";
+    let mut plan: Plan = serde_json::from_value(json!({"workspace_id":ws,"coordinator":"chief",
+        "agents":[{"ref":"chief","kind":"new_specialist","name":"Clara","job":"Plan work"}]}))
+    .unwrap();
+    plan.default_hire();
+    let base = json!({"ref":"chief","job":"Plan work","coordinator":true,"can_create_specialist":true,
+        "needs_computer":false,"departments":[]});
+    let mut roles = Vec::new();
+    for (key, value) in [
+        ("ref", json!("other")),
+        ("job", json!("Other work")),
+        ("coordinator", json!(false)),
+        ("needs_computer", json!(true)),
+        ("departments", json!([{"lead":true}])),
+    ] {
+        let mut role = base.clone();
+        role[key] = value;
+        roles.push(role);
+    }
+    roles.push(base);
+    let row = library::seal(&f.state, &f.owner, ws, 1, "vacancies", &json!(roles))
+        .await
+        .unwrap();
+    f.state
+        .db
+        .collection::<crate::models::workspace_template::Template>(COLLECTION_NAME)
+        .insert_one(row)
+        .await
+        .unwrap();
+    let Some(VacancyChange::Hired(id, indices)) = coordinator_vacancy(&f.state, &f.owner, &plan)
+        .await
+        .unwrap()
+    else {
+        panic!("missing coordinator match")
+    };
+    assert_eq!(id, ws);
+    assert_eq!(indices, [5]);
+    plan.agents[0].job = "Plan another project".into();
+    assert!(
+        coordinator_vacancy(&f.state, &f.owner, &plan)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[test]
 fn closed_content_rejects_bindings_and_finds_private_text() {
     let mut value = json!(Content::builtin().unwrap());

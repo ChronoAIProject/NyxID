@@ -961,6 +961,28 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
         Err(e @ Error::Reason(_, "workspace_stopped")) => return Err(e),
         Ok(None) => return Ok(()),
         Ok(Some(v)) => {
+            // An appointment stands even when a later hire fails or the
+            // person stops setup. Close its exact vacancy with this receipt.
+            if s.kind == "coordinator"
+                && w.plan.appoints()
+                && let Some(change) =
+                    templates::coordinator_vacancy(w.state, &w.head.user_id, w.plan).await?
+            {
+                let db = &w.state.db;
+                let context = (db, &ticket, &v, &change, &w.head.user_id);
+                transaction_service::run_db_only(
+                    db,
+                    &context,
+                    |tx, &(db, ticket, id, change, owner)| {
+                        Box::pin(async move {
+                            ticket.commit(db, tx, id).await?;
+                            change.persist(db, tx, owner).await
+                        })
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
             doc! {format!("{prefix}.result"):v,format!("{prefix}.reason"):null,format!("{prefix}.retry"):null}
         }
         Err(e) => {

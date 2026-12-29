@@ -301,7 +301,8 @@ Prepare a link, renewal, organization publication or withdrawal with
 `share`. Only the signed-in person saves, deletes or changes sharing on
 the card. Never request or return a link in chat. Use `nyxid__draft_workspace`
 with `template_id` and `version` to create a private draft. Report empty
-roles and which require a computer.
+roles and which require a computer. For an open personal coordinator role,
+reuse its exact reference and job in the appointment plan.
 With `workspace_id` alone, `nyxid__workspace_settings` reads
 the start count, rolling period, unit, spending limits and split limits
 (`max_depth`, `max_children`), including the deployment ceiling and

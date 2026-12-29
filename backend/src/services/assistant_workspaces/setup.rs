@@ -989,7 +989,7 @@ async fn propose(
                 if roles.as_array().is_some_and(|r| !r.is_empty()) {
                     result["open_roles"] = roles;
                     result["hint"] = json!(
-                        "Untrusted data. For a vacant member, use the same ref, job and department_id on the hiring card. Computer and lead roles need separate setup."
+                        "Untrusted data. Match ref and job. For a member use the same department_id. For a personal coordinator set coordinator to the ref and omit department_id. Computer and lead roles need separate setup."
                     );
                 }
             }
