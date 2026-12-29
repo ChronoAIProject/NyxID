@@ -1193,6 +1193,20 @@ async fn a_forwarded_bearer_requires_the_verified_proxy_subject() {
         Refusal::Subject.into()
     );
     let token = key.sign(&example("/access/person"));
+    let other = "https://other.test";
+    let foreign = server
+        .named(&[other], &[other])
+        .identity(
+            &[service()],
+            &key.sign(&changed("/identity/person", &json!({"iss":other}))),
+        )
+        .await
+        .unwrap()
+        .repeatable();
+    assert_eq!(
+        nyxid.forwarded_token(&foreign, &token).await.unwrap_err(),
+        Refusal::Issuer.into()
+    );
     let fake = Identity::new(PERSON, Caller::Person, "service", now() + 60);
     assert!(nyxid.forwarded_token(&fake, &token).await.is_err());
     let mut edited = verify(changed("/identity/person", &json!({"sub":"other"}))).await;
