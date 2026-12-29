@@ -21,6 +21,8 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
         {
             return Ok(None);
         }
+        (crate::models::workspace_template::COLLECTION_NAME, "template") => "template",
+        (crate::models::workspace_template::COLLECTION_NAME, "vacancies") => "vacancies",
         (crate::models::workspace_proposal::COLLECTION_NAME, "proposal") => "proposal",
         (crate::models::guild_review::COLLECTION_NAME, "pending") => "review",
         (crate::models::guild_review::COLLECTION_NAME, "decided")

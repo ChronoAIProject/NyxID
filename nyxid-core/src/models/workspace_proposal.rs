@@ -46,6 +46,9 @@ pub struct Proposal {
     /// Present only on the pending or reviewed head of a connected app plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_plan: Option<String>,
+    /// Allows list and pending views to hide gated drafts without opening their text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_template: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -78,6 +81,10 @@ pub struct Step {
     pub index: Option<i32>,
     pub key: String,
     pub attempted_at: Option<bson::DateTime>,
+    /// Pin the request shape before the first dispatch. A legacy step
+    /// must keep sending exactly the same bytes under its original key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_external_id: bool,
     pub revision: Option<i64>,
     pub result: Option<String>,
     pub reason: Option<String>,

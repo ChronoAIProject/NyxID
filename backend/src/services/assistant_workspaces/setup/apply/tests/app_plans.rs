@@ -1284,3 +1284,249 @@ async fn private_nyxbot_hires_with_one_draft_and_one_signed_click() {
     assert_eq!(r.departments[0]["members"].as_array().unwrap().len(), 3);
     assert!(!r.writes.iter().any(|s| s == "/v1/workspaces"));
 }
+
+async fn template(f: &fixtures::Fixture, person: Person, args: Value) -> Result<Value> {
+    let action = serde_json::from_value(args).unwrap();
+    Box::pin(templates::http(&f.state, person, action)).await
+}
+
+fn save_template(preview: &Value) -> Value {
+    json!({"action":"save", "workspace_id":preview["workspace_id"], "content":preview["content"],
+        "digest":preview["digest"],"confirm":true, "keep":[]})
+}
+
+async fn inspect_template(f: &fixtures::Fixture, mut args: Value) -> Value {
+    let mut text = String::new();
+    for _ in 0..100 {
+        let result = Box::pin(propose(&f.state, &f.chat, "inspect_workspace_setup", &args))
+            .await
+            .unwrap();
+        assert!(pages::bytes(&result) <= 9600);
+        let Some(fragment) = result["fragment"].as_str() else {
+            return result;
+        };
+        text.push_str(fragment);
+        if result["complete"] == true {
+            return serde_json::from_str(&text).unwrap();
+        }
+        args["cursor"] = result["next_cursor"].clone();
+    }
+    panic!("incomplete template response")
+}
+
+#[tokio::test]
+async fn template_import_nested_roster_and_create_with_two_agents_leaves_vacancies() {
+    use crate::services::assistant_workspaces::setup::tests::flag;
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    studio(&f, &records);
+    {
+        let mut r = records.lock().unwrap();
+        r.member_role = Some("member".into());
+        let local = f.state.guild.as_ref().unwrap().runtime_id.as_str();
+        let actor = |i: usize| json!({"type":"agent","id":format!("agt_{i:026}")});
+        r.place["coordinator"] = actor(0)["id"].clone();
+        r.agents=(0..28).map(|i|json!({
+            "state":"active","id":actor(i)["id"],"name":if i==2 {"ColleagueBot".to_string()} else {format!("Alex{i} Last")},
+            "description":format!("Review work {i} with ColleagueBot"),
+            "runtime_id":if i>=21 {PRIVATE}else{local},
+            "owner":{"type":"member","id":if i==2 {"mem_00000000000000000000000004"}else{MEMBER}},
+            "key_ids":["private-key"],"external_id":"secret-project","access":"workspace",
+            "skills":[{"name":"Published","id":"hidden-id"}],
+            "model":"private-model","history":"previous run"
+        })).collect();
+        r.departments = (1..=16)
+            .map(|i| {
+                let mut members = vec![actor(i)];
+                if i <= 4 {
+                    members.extend((0..3).map(|j| actor(5 + 3 * (i - 1) + j)));
+                }
+                if i <= 11 {
+                    members.push(actor(i + 16));
+                }
+                json!({"id":format!("dep_{i:026}"),"revision":1,"name":format!("Team {i:02}"),
+                "state":"active","leader":actor(i),"members":members,
+                "description":"Check results","instructions":"Report to ColleagueBot"})
+            })
+            .collect();
+    }
+    let input = json!({"action":"preview","workspace_id":WS});
+    assert!(template(&f, person, input.clone()).await.is_err());
+    records.lock().unwrap().member_role = Some("admin".into());
+    let preview = template(&f, person, input.clone()).await.unwrap();
+    let chat = Box::pin(inspect_template(&f, json!({"template":input}))).await;
+    assert_eq!(chat["digest"], preview["digest"]);
+    let content = &preview["content"];
+    assert_eq!(content["plan"]["agents"][1]["name"], "Alex1");
+    assert!(content["plan"]["agents"][2]["name"].is_null());
+    assert_eq!(content["plan"]["agents"][2]["skills"], json!([]));
+    assert_eq!(
+        content["plan"]["departments"][0]["agents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    for word in [
+        "wsp_",
+        "agt_",
+        "dep_",
+        "mem_",
+        "rtm_",
+        "private-key",
+        "ColleagueBot",
+        "Last",
+        "private-model",
+        "hidden-id",
+        "previous run",
+        "secret-project",
+        "access",
+    ] {
+        assert!(!content.to_string().contains(word), "{word}");
+    }
+    let saved = template(&f, person, save_template(&preview)).await.unwrap();
+    assert_eq!(saved["computers"], 7);
+    assert_eq!(saved["departments"], 16);
+    assert_eq!(saved["roles"], 28);
+    let (mut other, reader) = fixture().await;
+    let (_server2, target) = serve(&mut other).await;
+    flag(&other, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    guild::ensure_indexes(&other.state.db).await.unwrap();
+    let key = fixtures::ordinary_key(&other).await;
+    assert!(
+        template(
+            &other,
+            reader,
+            json!({"action":"read","template_id":saved["template_id"]})
+        )
+        .await
+        .is_err()
+    );
+    // The recipient reviews a copy. There is no cross-owner read in this part.
+    let copy = template(
+        &other,
+        reader,
+        json!({"action":"preview","content":content}),
+    )
+    .await
+    .unwrap();
+    let copy = template(&other, reader, save_template(&copy))
+        .await
+        .unwrap();
+    let draft = Box::pin(propose(
+        &other.state,
+        &other.chat,
+        "draft_workspace",
+        &json!({"template_id":copy["template_id"],"version":1}),
+    ))
+    .await
+    .unwrap();
+    assert!(pages::bytes(&draft) <= 9600);
+    let id = proposal_id(&draft);
+    let snapshot = Box::pin(inspect_template(&other, json!({"proposal_id":id}))).await;
+    assert_eq!(snapshot["open_roles"].as_array().unwrap().len(), 27);
+    let card = signed(&other, reader, id, Request::Read(None))
+        .await
+        .unwrap();
+    let mut plan = card["plan"].clone();
+    assert_eq!(plan["agents"][0]["id"], other.chat.agent_id);
+    plan["agents"][1]["id"] = json!(key);
+    let card = signed(&other, reader, id, edit(&card, plan)).await.unwrap();
+    let roles = card["open_roles"].as_array().unwrap();
+    assert_eq!(roles.len(), 26);
+    assert_eq!(
+        roles.iter().filter(|r| r["needs_computer"] == true).count(),
+        7
+    );
+    assert!(
+        roles
+            .iter()
+            .all(|r| r["can_create_specialist"] != r["needs_computer"])
+    );
+    assert!(
+        card["plan"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a.get("access").is_none() && a["services"] == json!([]))
+    );
+    for agent in ["role-1", "role-2"] {
+        signed(&other, reader, id, confirm(&card, agent))
+            .await
+            .unwrap();
+    }
+    assert!(target.lock().unwrap().agents.is_empty());
+    signed(&other, reader, id, creation(&card, false))
+        .await
+        .unwrap();
+    Box::pin(finish_hire(&other, id)).await;
+    let done = signed(&other, reader, id, Request::Read(None))
+        .await
+        .unwrap();
+    assert_eq!(done["progress"]["status"], "complete");
+    assert_eq!(target.lock().unwrap().agents.len(), 2);
+    assert_eq!(target.lock().unwrap().departments.len(), 1);
+    let open = template(
+        &other,
+        reader,
+        json!({"action":"open_roles","workspace_id":WS}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(open["open_roles"], done["open_roles"]);
+    let member = &open["open_roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["ref"] == "role-18")
+        .unwrap()["departments"][0];
+    assert_eq!(member["name"], "Team 01");
+    assert!(member["department_id"].is_string());
+    // The directory now lists the entered workspace, just as on a fresh turn.
+    {
+        let mut r = target.lock().unwrap();
+        r.place["entered"] = json!(true);
+        r.place["role"] = json!("owner");
+    }
+    let roster = Box::pin(inspect_template(
+        &other,
+        json!({"workspace_id":WS,"for_hire":true}),
+    ))
+    .await;
+    assert_eq!(roster["open_roles"], open["open_roles"]);
+
+    let job = &roles.iter().find(|a| a["ref"] == "role-18").unwrap()["job"];
+    let hire = Box::pin(propose(
+        &other.state,
+        &other.chat,
+        "draft_workspace",
+        &json!({"plan":{"workspace_id":WS,"agents":[{"ref":"role-18","kind":"new_specialist",
+            "name":"Ruth","job":job,"department_id":member["department_id"]}]}}),
+    ))
+    .await
+    .unwrap();
+    let next = proposal_id(&hire);
+    let review = signed(&other, reader, next, Request::Read(None))
+        .await
+        .unwrap();
+    signed(&other, reader, next, click(&review, false))
+        .await
+        .unwrap();
+    Box::pin(finish_hire(&other, next)).await;
+    let fresh = template(
+        &other,
+        reader,
+        json!({"action":"open_roles","workspace_id":WS}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh["open_roles"].as_array().unwrap().len(), 25);
+    assert!(
+        !fresh["open_roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ref"] == "role-18")
+    );
+}

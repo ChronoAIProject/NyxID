@@ -23,7 +23,23 @@ const plan = z.strictObject({
   workspace_id: z.string().regex(/^wsp_[0-7][0-9a-hjkmnp-tv-z]{25}$/).optional(),
   name: z.string().default(""), key_prefix: z.string().default(""), organization_id: id.nullish(), goal: z.string(), coordinator: z.union([ref,z.literal("")]).default(""),
   agents: z.array(agent).min(1).max(32),
-  departments: z.array(z.strictObject({ name: id, lead: ref, agents: z.array(ref), description: z.string().optional(), instructions: z.string().optional() })).max(12),
+  departments: z.array(z.strictObject({ name: id, lead: ref, agents: z.array(ref), description: z.string().optional(), instructions: z.string().optional() })).max(16),
+});
+
+const diagram = z.strictObject({
+  name: z.string(), key_prefix: z.string(), coordinator: z.string(),
+  agents: z.array(z.strictObject({
+    ref, title: z.string(), kind: z.enum(["nyxbot", "connected", "specialist"]),
+    name: z.string().optional(), job: z.string(), instructions: z.string(), needs: z.array(z.string()),
+    model_wish: z.string().optional(), skills: z.array(z.string()),
+  })).min(1).max(32),
+  departments: z.array(z.strictObject({
+    name: z.string(), lead: z.string(), agents: z.array(z.string()), description: z.string().optional(), instructions: z.string().optional(),
+  })).max(16),
+});
+export const templateContent = z.strictObject({
+  plan: diagram, purpose: z.string(), coordinating: z.array(z.string()),
+  daily_starts: z.union([z.number(), z.literal("unlimited")]).optional(),
 });
 
 const resources = z.object({
@@ -53,7 +69,7 @@ export const inventory = resources.extend({
   organizations: z.array(named), models: z.array(named),
 });
 const resolved = availability.extend({
-  ref, kind, organization, name: id, job: id, id: id.nullable(), existing: access, added: access,
+  open: z.boolean().optional(), ref, kind, organization, name: id, job: id, id: id.nullable(), existing: access, added: access,
   cma_preset: z.enum(["guarded","autonomous"]).nullable().optional(),
   department: named.optional(), assigners: z.array(ref), payer: id, access: assignment.optional(),
   sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean(), tools: tools.optional() }).optional(),
@@ -90,18 +106,27 @@ const proposedAnswer = z.object({
   expires_at: z.string().datetime({ offset: true }), confirmed: z.boolean(),
 });
 export type ProposedAnswer = z.infer<typeof proposedAnswer>;
-export const proposalList = z.object({ plan_unavailable: z.boolean().optional(), answers: z.array(proposedAnswer).max(8).optional(), proposals: z.array(reference), sharing: sharing.optional(), cma_button: z.string().max(64).optional(), computer_button: z.string().max(64).optional(), role_button: z.string().max(64).optional(), action_button: z.string().max(64).optional(), settings_button: z.string().max(64).optional(), leave_button: z.string().max(64).optional() });
+export const proposalList = z.object({ plan_unavailable: z.boolean().optional(), answers: z.array(proposedAnswer).max(8).optional(), proposals: z.array(reference), sharing: sharing.optional(), cma_button: z.string().max(64).optional(), computer_button: z.string().max(64).optional(), template_button: z.string().max(64).optional(), role_button: z.string().max(64).optional(), action_button: z.string().max(64).optional(), settings_button: z.string().max(64).optional(), leave_button: z.string().max(64).optional() });
 export const proposal = reference.extend({
   prepared_by: id.optional(), can_return: z.boolean().optional(), confirm_team: z.boolean().optional(),
   spend_limits: z.object({ goal: counter.nullish(), period: counter.nullish() }).optional(),
   can_choose_department: z.boolean().optional(), can_choose_access: z.boolean().optional(), needs_review: z.boolean().optional(), changed_agents: z.array(ref).optional(),
   refresh_required: z.boolean().optional(), create_ready: z.boolean().optional(), daily_starts: z.number().int().positive().optional(),
   current_version: version, plan, agents: z.array(resolved), changes: z.array(plan.omit({ workspace_id: true }).keyof()),
+  template: templateContent.optional(),
+  open_roles: z.array(z.object({
+    ref, name: id.nullish(), title: id, job: id, needs: z.array(z.string()), coordinator: z.boolean(),
+    needs_computer: z.boolean(), can_create_specialist: z.boolean(),
+    departments: z.array(z.object({ name: id, lead: z.boolean(), department_id: id.nullish() })),
+  })).optional(),
   audience: named, payer: id, confirmed_agents: z.array(ref), can_approve: z.boolean(),
 }).refine(card => {
   const refs = new Set(card.agents.map(a => a.ref));
   if (card.version > card.current_version || refs.size !== card.agents.length || refs.size !== card.plan.agents.length ||
       (card.confirm_team && (!card.create_ready || card.needs_review || !card.agents.every(a => a.ready)))) return false;
+  const vacancies = new Set(card.open_roles?.map(r => r.ref));
+  if (vacancies.size !== (card.open_roles?.length ?? 0) || vacancies.size !== card.agents.filter(a => a.open).length ||
+      card.agents.some(a => !!a.open !== vacancies.has(a.ref) || (a.open && (a.ready || a.id || a.kind !== "connected" || a.access)))) return false;
   if (card.plan.workspace_id) {
     return card.plan.workspace_id === card.audience.id && !card.plan.name && !card.plan.key_prefix &&
       !card.plan.coordinator && !card.plan.goal && !card.plan.organization_id && !card.plan.departments.length &&

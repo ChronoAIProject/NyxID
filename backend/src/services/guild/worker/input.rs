@@ -95,6 +95,7 @@ pub(super) fn briefing(b: &Briefing) -> Brief {
         .iter()
         .map(|r| {
             let mut row = json!(r);
+            row["closed"] = json!(r.closed || r.status.is_terminal());
             if let Some(result) = row.get("result") {
                 if let Some(left) = budget.checked_sub(result.to_string().len()) {
                     budget = left;

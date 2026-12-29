@@ -1,3 +1,4 @@
+import { cardSummary } from "@/lib/assistant/card-text";
 import { WorkspaceDecision } from "./workspace-action";
 import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { useCardTranslation } from "@/components/assistant/card-language";
@@ -40,6 +41,8 @@ function skillReview(translateUi: typeof translate, row: NyxAgentAcknowledgement
     ? translateUi("Skills for {{agent}} · Revision {{revision}}", { agent: selection[1], revision: selection[2] })
     : translateUi("Requested skill for {{agent}}", { agent: proposal?.[1] });
   const details = lines.map((line) => {
+    if (line === "Skill unavailable") return translateUi("Skill unavailable");
+    if (line.startsWith("Skill unavailable @ ")) return translateUi("Skill unavailable @ {{version}}", { version: line.slice("Skill unavailable @ ".length) });
     if (line === "  Disabled") return translateUi("Disabled");
     if (line === "  Preload off") return translateUi("Preload off");
     if (line.startsWith("  Preload ")) return translateUi("Preload {{paths}}", { paths: line.slice("  Preload ".length) });
@@ -56,6 +59,23 @@ function skillReview(translateUi: typeof translate, row: NyxAgentAcknowledgement
   };
 }
 
+function RequestDetails({ row }: { readonly row: NyxAgentAcknowledgement }) {
+  const { t } = useCardTranslation();
+  const ids = new Set([...(row.review_ids ?? []), ...(row.confirmation?.presentation?.identifiers ?? [])]);
+  if (row.confirmation?.presentation) {
+    for (const service of row.confirmation.key_request?.services ?? []) ids.add(service.slug);
+  }
+  const request = row.status === "pending" ? row.workspace_arguments : undefined;
+  if (!ids.size && !request) return null;
+  return <details className="my-2 break-words type-secondary text-muted-foreground">
+    <summary className="cursor-pointer type-secondary-emphasis">{t("Details")}</summary>
+    {ids.size > 0 && <ul>{[...ids].map(id => <li key={id}><code>{id}</code></li>)}</ul>}
+    {request && <pre tabIndex={0} className="max-h-80 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
+      {request}
+    </pre>}
+  </details>;
+}
+
 function title(translateUi: typeof translate, row: NyxAgentAcknowledgement): string {
   const key = row.confirmation?.key_request;
   if (key) {
@@ -63,6 +83,7 @@ function title(translateUi: typeof translate, row: NyxAgentAcknowledgement): str
       ? translateUi("Prepare a replacement for “{{name}}”?", { name: key.name })
       : translateUi("Prepare the Agent Key “{{name}}”?", { name: key.name });
   }
+  if (row.confirmation?.presentation?.lines.length) return cardSummary(row, translateUi);
   // A specialist's request that NyxBot decides.
   if (row.decider === "orchestrator") {
     if (row.kind === "service") {
@@ -171,8 +192,9 @@ export function NyxAgentAcknowledgementCard({
     return <section lang={language} className={`${STATUS_CARD_MAX_W} ml-[30px] space-y-2`}>
       <DecisionReceipt acknowledgement={row} summary={receiptSummary}
         retired={confirmationsBypassed && acknowledgement.status === "pending"} />
+      <RequestDetails row={row} />
       {messagePreview}
-      {key?.services.length ? <KeyServiceAccess services={key.services} t={translateUi} /> : null}
+      {key?.services.length ? <KeyServiceAccess compact={!!row.confirmation?.presentation} services={key.services} t={translateUi} /> : null}
       {row.status === "allowed" && row.automation_update?.stale ? (
         <p role="alert" className="text-13 text-stop">
           {translateUi("This automation changed after this confirmation was requested. This approval can no longer be used.")}
@@ -225,7 +247,8 @@ export function NyxAgentAcknowledgementCard({
         <span>{routed ? translateUi("Requested from NyxBot") : translateUi("Waiting for your OK")}</span>
         <TimeLeft label={remainingLabel(translateUi, remainingMs)} urgent={remainingMs < URGENT_THRESHOLD_MS} />
       </div>
-      <h3 className="mt-2.5 break-words type-assistant-request-title-compact text-foreground">{label}</h3>
+      <h3 className="mt-2.5 whitespace-pre-wrap break-words type-assistant-request-title-compact text-foreground">{label}</h3>
+      <RequestDetails row={acknowledgement} />
       {messagePreview}
       {skills?.preview}
       {acknowledgement.confirmation?.image_publication ? <div className="mt-3"><PublicationPreview preview={acknowledgement.confirmation.image_publication} /></div> : null}
@@ -250,7 +273,7 @@ export function NyxAgentAcknowledgementCard({
       {key && (
         <div className="my-3.5 space-y-3 type-body text-muted-foreground">
           {key.services.length > 0 ? <>
-            <KeyServiceAccess services={key.services} t={translateUi} />
+            <KeyServiceAccess compact={!!acknowledgement.confirmation?.presentation} services={key.services} t={translateUi} />
             <p>{translateUi("This key lasts 90 days and has no machine access.")}</p>
           </> : <p>{translateUi("Issuing the replacement disables the old key immediately. Access and expiry stay the same.")}</p>}
           <p>{translateUi("Allowing prepares a private link. Only you can issue the key there.")}</p>
@@ -295,7 +318,7 @@ export function NyxAgentAcknowledgementCard({
     ? [label, request?.title, message, ...(request?.criteria ?? [])].filter(Boolean).join("\n")
     : skills?.summary ?? label;
   const longRequest = reviewText.length > 200 || reviewText.split("\n").length > 3;
-  if ((pinned && (key?.services.length || acknowledgement.kind === "account" || longRequest)) || (request && longRequest)) {
+  if ((pinned && (acknowledgement.workspace_arguments || acknowledgement.review_ids?.length || acknowledgement.confirmation?.presentation?.identifiers.length || key?.services.length || acknowledgement.kind === "account" || longRequest)) || (request && longRequest)) {
     return <DecisionReview title={translateUi("Review action")} busy={deciding} onDeny={() => void decide("deny")} actions={actions}
       summary={<><p className="line-clamp-2 break-words">{label}</p>{workTitle}{error ? <p role="alert" className="text-destructive">{translateUi(error)}</p> : null}</>}
     ><div>{content}</div></DecisionReview>;

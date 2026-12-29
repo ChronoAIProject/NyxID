@@ -283,12 +283,24 @@ impl ModelRequest {
     /// Only stable AppError metadata, never Display/debug strings or bodies.
     /// Called around the whole model proxy so pre-billing refusals are visible.
     pub async fn rejected(&self, error: &AppError) -> AppResult<()> {
+        self.record_refusal(error.error_key(), error).await
+    }
+
+    pub(crate) async fn selection_refused(&self, reason: &'static str) -> AppResult<()> {
+        self.record_refusal(
+            reason,
+            &AppError::Forbidden("Model connection selection required".into()),
+        )
+        .await
+    }
+
+    async fn record_refusal(&self, code: &str, error: &AppError) -> AppResult<()> {
         self.db
             .collection::<bson::Document>(COLLECTION_NAME)
             .update_one(
                 self.nonterminal_fence(),
                 doc! {"$set": {"active_turn.model_refusal": {
-                    "code": error.error_key(), "http_status": i32::from(error.status_code().as_u16()),
+                    "code": code, "http_status": i32::from(error.status_code().as_u16()),
                     "error_code": i64::from(error.error_code()),
                     "attempt_id": &self.attempt, "at": bson::DateTime::now()
                 }}},
@@ -723,6 +735,15 @@ pub(crate) async fn evaluated_policy(
     Ok(())
 }
 
+pub(crate) fn selection_reason(code: &str) -> Option<&'static str> {
+    match code {
+        "service_selection_required" => Some("service_selection_required"),
+        "service_target_selection_required" => Some("service_target_selection_required"),
+        "service_priority_required" => Some("service_priority_required"),
+        _ => None,
+    }
+}
+
 pub fn refusal_code(error: &AppError) -> Option<&'static str> {
     if matches!(error, AppError::AssistantModelAuthorityChanged) {
         Some("model_authority_changed")
@@ -777,6 +798,9 @@ pub fn attribute(error: &TurnError, turn: &ActiveTurn, now: DateTime<Utc>) -> Tu
             turn.model_attempt_id.as_deref() == Some(&fact.attempt_id) && recent(fact.at)
         })
         .and_then(|fact| {
+            if fact.http_status == Some(403) && selection_reason(&fact.code).is_some() {
+                return Some("model_connection_required");
+            }
             (fact.code == "model_authority_changed"
                 && fact.http_status == Some(403)
                 && fact.error_code == Some(12104))

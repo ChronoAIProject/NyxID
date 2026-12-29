@@ -391,6 +391,9 @@ pub struct ConversationResponse {
     role: crate::models::assistant_conversation::AgentRole,
     /// Presentation eligibility only; never an execution or permission grant.
     handoff_eligible: bool,
+    /// This is the tool-free, card-only workspace review view.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    workspace_review: bool,
     /// The agent this thread belongs to; `None` only when it could not be
     /// resolved (legacy rows resolve to the owner's NyxBot).
     agent: Option<AgentRefResponse>,
@@ -425,6 +428,7 @@ impl ConversationResponse {
         }
         self
     }
+
     /// Attach the owning agent (legacy rows belong to NyxBot).
     pub(crate) fn with_agent(
         mut self,
@@ -520,6 +524,7 @@ impl ConversationResponse {
         });
         Self {
             handoff_eligible: engine::handoff_thread_eligible(&row),
+            workspace_review: false,
             platform_thread: row
                 .platform_thread
                 .as_ref()
@@ -1135,6 +1140,8 @@ pub struct ActionCardQuery {
 
 #[derive(Serialize)]
 struct ActionCardResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lines: Vec<crate::models::assistant_acknowledgement::CardLine>,
     id: String,
     title: &'static str,
     agent: String,
@@ -1176,6 +1183,7 @@ pub async fn action_cards(
                 .and_then(|tool| tool.strip_prefix("nyxid__"))
                 .unwrap_or_default();
             ActionCardResponse {
+                lines: row.lines,
                 id: row.id,
                 title: super::assistant_team::action_title(name, None),
                 agent: row.agent,
@@ -1425,11 +1433,14 @@ async fn history_page(
             .await?
     {
         super::login_client_context::require_first_party_human(&auth)?;
-        let mut card = Box::pin(crate::services::guild::worker::authorization::review(
-            &state.db,
-            &thread,
-            &card.to_string(),
-        ))
+        let (mut card, request) = Box::pin(
+            crate::services::guild::worker::authorization::review_request(
+                &state.db,
+                &thread,
+                &card.to_string(),
+                (auth.auth_method == crate::mw::auth::AuthMethod::Session).then_some(&state),
+            ),
+        )
         .await?
         .ok_or_else(|| AppError::NotFound("Card not found".into()))?;
         Box::pin(crate::services::guild::owners::present(
@@ -1444,14 +1455,31 @@ async fn history_page(
         // A private execution reset says nothing about the outcome of this card.
         thread.context_reset_at = None;
         thread.context_reset_reason = None;
-        let mut conversation = ConversationResponse::from_row(thread, false);
+        let thread_agent_id = thread.agent_id.clone();
+        let agent = state
+            .db
+            .collection::<crate::models::assistant_agent::AssistantAgent>(
+                crate::models::assistant_agent::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":&thread_agent_id,"user_id":&user_id})
+            .await?;
+        let mut conversation = ConversationResponse::from_row(thread, false)
+            .with_agent(thread_agent_id.as_deref(), agent.as_slice());
+        conversation.workspace_review = true;
+        conversation.handoff_eligible = false;
+        conversation.pending_events = 0;
+        conversation.model.clear();
+        conversation.reasoning_effort = None;
         conversation.message_count = 0;
         conversation.pending_acknowledgements = u32::from(card.status == "pending");
-        conversation.project_model(&state.db, &user_id).await?;
+        let mut response = AcknowledgementResponse::for_history(card, &auth, language);
+        // Preserve integer identifiers beyond JavaScript's safe range. Like
+        // organization reviews, the browser displays this JSON verbatim.
+        response.workspace_arguments = request.map(|args| format!("{args:#}"));
         return Ok(Json(HistoryResponse {
             workspace_cards: None,
             conversation,
-            acknowledgements: vec![AcknowledgementResponse::for_history(card, &auth, language)],
+            acknowledgements: vec![response],
             messages: vec![],
             cma_operations: vec![],
             approval_history: vec![],
@@ -2183,6 +2211,10 @@ pub struct MachineContextReviewResponse {
 #[derive(Serialize)]
 pub struct AcknowledgementResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_arguments: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    review_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     preload_drops: Option<Value>,
     review_path: String,
     connect_own: Option<serde_json::Value>,
@@ -2270,7 +2302,17 @@ impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
             confirmation.workspace_label = None;
         }
         let status = acknowledgements::presentation_status(&row).to_owned();
+        let mut review_ids: Vec<String> = row.service_id.iter().cloned().collect();
+        review_ids.extend(row.requested_skill_id.iter().cloned());
+        if let Some(skills) = &row.skill_selection {
+            review_ids.extend(skills.skills.iter().map(|p| p.skill_id.clone()));
+        }
+        if let Some(ops) = &row.operation_selection {
+            review_ids.extend(ops.endpoint_ids.iter().cloned());
+        }
         Self {
+            workspace_arguments:None,
+            review_ids,
             preload_drops: None,
             review_path: crate::services::assistant_links::AssistantPage::ReviewCard { conversation: &row.conversation_id, card: &row.id }.path(),
             creation_turn_id: row.creation_turn_id,

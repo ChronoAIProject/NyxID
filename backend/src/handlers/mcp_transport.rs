@@ -6155,14 +6155,29 @@ async fn webhook_service_gate(
     if service.source.is_user_service() {
         return Ok(None);
     }
-    let summary = format!(
-        "{} {} on {}",
-        prepared.method(),
-        prepared
-            .confirmation_summary(endpoint, args)
-            .unwrap_or_else(|| crate::services::assistant_nyxagent::identifier(&endpoint.name)),
-        crate::services::assistant_nyxagent::identifier(&service.service_slug),
+    use crate::services::assistant_card_text as display;
+    let presentation = display::service_action(
+        service,
+        endpoint,
+        prepared.card_path(),
+        Some(&service.service_slug),
     );
+    let summary = if let Some(review) = prepared.confirmation_summary(endpoint, args) {
+        format!(
+            "{} {review} on {}",
+            prepared.method(),
+            display::label(&service.service_name)
+        )
+    } else if chat.guild.is_some() {
+        display::summary(&presentation)
+    } else {
+        format!(
+            "{} {} on {}",
+            prepared.method(),
+            display::operation(&endpoint.name),
+            display::label(&service.service_name)
+        )
+    };
     let materialized_args = prepared.attachment_confirmation_arguments(endpoint, args);
     let args = materialized_args.as_ref().unwrap_or(args);
     let result = async {
@@ -6171,7 +6186,8 @@ async fn webhook_service_gate(
                 .await?;
         if let Some(need) = gate.ask()
             && let Some(refusal) =
-                acks::confirm_action(&state.db, chat, tool, args, &need, &summary).await?
+                acks::confirm_presented(&state.db, chat, tool, args, &need, &summary, &presentation)
+                    .await?
         {
             return Ok::<_, crate::errors::AppError>(Err(tool_result(
                 request_id.clone(),
@@ -6846,15 +6862,20 @@ fn handle_machine_tool<'a>(
         ))
         .await
         {
-            Ok(value) => tool_result(
-                request_id,
-                &crate::services::assistant_access_policy::with_frontend(
-                    value.clone(),
-                    &state.config.frontend_url,
+            Ok(mut value) => {
+                if tool_name == "nyx__machine_list" && chat_ssh::available(auth) {
+                    Box::pin(chat_ssh::computers(state, auth, &mut value)).await;
+                }
+                tool_result(
+                    request_id,
+                    &crate::services::assistant_access_policy::with_frontend(
+                        value.clone(),
+                        &state.config.frontend_url,
+                    )
+                    .to_string(),
+                    value.get("error").is_some() || value["isError"] == true,
                 )
-                .to_string(),
-                value.get("error").is_some() || value["isError"] == true,
-            ),
+            }
             Err(error) => tool_result(
                 request_id,
                 &crate::services::assistant_account_tools::error_result_for(

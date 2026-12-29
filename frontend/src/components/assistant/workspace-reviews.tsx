@@ -104,7 +104,10 @@ function Request({ item, session, done }: { item: Target; session: Session; done
       {actionRiskLabel(data.confirmation.risk)} · {confirmationReason(data.confirmation)}
     </p>}
     <p className="whitespace-pre-wrap">{data.summary}</p>
-    <pre tabIndex={0} className="max-h-80 overflow-auto whitespace-pre-wrap rounded-lg bg-overlay p-3 type-secondary [overflow-wrap:anywhere]">{data.request}</pre>
+    <details>
+      <summary className="cursor-pointer type-secondary-emphasis">{t("Details")}</summary>
+      <pre tabIndex={0} className="max-h-80 overflow-auto whitespace-pre-wrap rounded-lg bg-overlay p-3 type-secondary [overflow-wrap:anywhere]">{data.request}</pre>
+    </details>
     <div className="flex flex-wrap gap-2">
       <Button disabled={decision.isPending} onClick={() => decision.mutate({ version: data.version, allow: false })}>{t("Deny")}</Button>
       <Button variant="primary" disabled={decision.isPending} onClick={() => decision.mutate({ version: data.version, allow: true })}>{t("Allow")}</Button>

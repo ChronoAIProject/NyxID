@@ -169,9 +169,7 @@ async fn spawn_subagent_checks_live_models_and_grants_before_creating_the_home()
                 .unwrap();
             assert_eq!(
                 card.get_str("summary").unwrap(),
-                format!(
-                    "Create a specialist: name personal; model team/model-A; services {connection}"
-                )
+                "Create a specialist\nName · personal\nModel · team/model-A\nService · Custom model"
             );
             assert_eq!(
                 agent.grants.service_ids.as_slice(),
@@ -296,7 +294,7 @@ async fn personal_specialist_platform_models_use_live_picker_authority_and_exact
         .unwrap();
     assert_eq!(
         card.get_str("summary").unwrap(),
-        "Create a specialist: name carbon; model Gemini 4 Carbon"
+        "Create a specialist\nName · carbon\nModel · Gemini 4 Carbon"
     );
 
     let (result, error) = execute_tool(

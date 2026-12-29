@@ -34,11 +34,20 @@ fn own(c: &Comment, agent: &str) -> bool {
     matches!(&c.author, Actor::Agent(id) if id.as_str() == agent)
 }
 
-fn quoted(c: &Comment, originator: Option<&str>, offset: usize, maximum: usize) -> Value {
+fn quoted(
+    c: &Comment,
+    reader: &str,
+    originator: Option<&str>,
+    offset: usize,
+    maximum: usize,
+) -> Value {
     let by_originator = matches!(&c.author, Actor::Member(id)
         if originator.is_some_and(|hash| super::super::routing::digest(id.as_str()) == hash));
     let mut entry = json!({"id":c.id, "item":c.work_item_id, "author":c.author,
         "at":c.created_at, "originator":by_originator});
+    if c.mentioned_agents.iter().any(|id| id.as_str() == reader) {
+        entry["for_you"] = json!(true);
+    }
     if credential(&c.text).is_some() {
         entry["text"] = json!("[withheld]");
         return entry;
@@ -76,6 +85,7 @@ fn excerpt(text: &str, offset: usize, mut left: usize) -> (&str, Option<usize>) 
 pub(super) struct Snapshot {
     pub(super) heads: Vec<CommentHead>,
     held_item: String,
+    reader: String,
     origin: Option<String>,
     pages: Vec<(CommentHead, Page)>,
     unavailable: bool,
@@ -109,7 +119,13 @@ impl Snapshot {
                     more = true;
                     break 'items;
                 }
-                let value = quoted(c, self.origin.as_deref(), 0, 3072.min(left - 512));
+                let value = quoted(
+                    c,
+                    &self.reader,
+                    self.origin.as_deref(),
+                    0,
+                    3072.min(left - 512),
+                );
                 let Some(room) = left.checked_sub(value.to_string().len() + 1) else {
                     more = true;
                     break 'items;
@@ -141,6 +157,7 @@ async fn snapshot(
     let mut out = Snapshot {
         heads: run.comment_heads.clone(),
         held_item: run.item.clone(),
+        reader: run.remote_id.clone(),
         origin: run.originator_hash.clone(),
         pages: Vec::new(),
         unavailable: false,
@@ -235,7 +252,8 @@ pub(super) fn briefing(b: &Briefing) -> Seed {
             c.text = "[withheld]".into();
         }
         c.mentions.clear();
-        c.mentioned_agents.clear();
+        c.mentioned_agents
+            .retain(|a| matches!(&b.run.holder, Party::Agent(id) if id==a));
         let (prefix, next) = excerpt(&c.text, 0, 4096);
         let keep = prefix.len();
         c.text.truncate(keep);

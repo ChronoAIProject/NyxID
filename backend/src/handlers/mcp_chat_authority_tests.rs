@@ -5134,11 +5134,7 @@ async fn owner_access_mode_gates_service_operations_by_effect() {
     let confirmation = delete.confirmation.as_ref().unwrap();
     assert_eq!(confirmation.risk, "destructive");
     assert_eq!(confirmation.reason, "access_mode");
-    assert!(
-        delete.summary.ends_with("on mode-target"),
-        "{}",
-        delete.summary
-    );
+    assert_eq!(delete.summary, "DELETE Request on GitHub");
     // Owner chats are offered the card id on every tool; it never reaches the service.
     let schema = webhook_tool_schema(&auth, &json!({"type": "object", "properties": {}}));
     assert_eq!(schema["properties"]["acknowledgement_id"]["type"], "string");
@@ -5200,6 +5196,9 @@ async fn owner_chat_can_find_ssh_by_function_name_and_slug_only_with_unrestricte
         "Kitchen laptop shell",
         "kitchen laptop",
         "mode-ssh",
+        "disk space kitchen laptop",
+        "free disk on the kitchen computer",
+        "the kitchen laptop shell please",
     ] {
         let found = result(
             direct_call(&f, &auth, "nyx__search_tools", json!({"query":query})).await,
@@ -5211,6 +5210,10 @@ async fn owner_chat_can_find_ssh_by_function_name_and_slug_only_with_unrestricte
             assert!(rows.iter().any(|r| r["name"] == *name), "{query}: {name}");
         }
         if query.contains("itchen") || query == "mode-ssh" {
+            assert!(
+                rows.iter().take(3).any(|r| r["name"] == "nyx__ssh_exec"),
+                "{query}"
+            );
             let service =
                 &rows.iter().find(|r| r["name"] == "nyx__ssh_exec").unwrap()["ssh_services"][0];
             assert_eq!(service["slug"], "mode-ssh");
@@ -5218,12 +5221,36 @@ async fn owner_chat_can_find_ssh_by_function_name_and_slug_only_with_unrestricte
             assert!(service.get("host").is_none());
         }
     }
+    // Words that every computer shares name none of them.
+    let found = result(
+        direct_call(
+            &f,
+            &auth,
+            "nyx__search_tools",
+            json!({"query":"office server invoice"}),
+        )
+        .await,
+        false,
+    )
+    .await;
+    assert!(!found.to_string().contains("mode-ssh"), "{found}");
     let listed = result(
         call(&f, &auth, "nyx__ssh_list_services", json!({})).await,
         false,
     )
     .await;
     assert_eq!(listed["services"][0]["slug"], "mode-ssh");
+    let machines = result(call(&f, &auth, "nyx__machine_list", json!({})).await, false).await;
+    assert_eq!(machines["machines"], json!([]));
+    assert_eq!(
+        machines["ssh_connections"],
+        json!([{"service_id":connection,"slug":"mode-ssh","name":"Kitchen laptop shell",
+            "allowed_principals":["ubuntu"],"run_commands_with":"nyx__ssh_exec"}])
+    );
+    assert_eq!(
+        machines["instructions"],
+        "Computers in ssh_connections run commands with nyx__ssh_exec."
+    );
     for (name, field, id) in [
         ("nyxid__list_my_services", "items", "id"),
         ("nyx__list_connected_services", "services", "service_id"),
@@ -5241,6 +5268,10 @@ async fn owner_chat_can_find_ssh_by_function_name_and_slug_only_with_unrestricte
         assert!(!scoped.to_string().contains("run_commands_with"));
         auth.allow_all_nodes = true;
     }
+    auth.allow_all_nodes = false;
+    let scoped = result(call(&f, &auth, "nyx__machine_list", json!({})).await, false).await;
+    assert!(scoped.get("ssh_connections").is_none());
+    auth.allow_all_nodes = true;
     for restricted in ["nodes", "services", "guest", "outside"] {
         let mut context = authenticate(&f).await;
         match restricted {

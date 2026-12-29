@@ -150,6 +150,9 @@ async fn escalated_and_direct_part_questions_reach_only_the_original_chat_once()
                 assert!(c.row().await.pending.is_empty());
             }
             let kind = if direct {"ask.created"} else {"ask.escalated"};
+            if !direct {
+                event["pass_note"] = json!("Please choose “size”");
+            }
             c.answer_state(&event,"open");
             push(&c.state,3,kind,event.clone()).await;
             push(&c.state,4,kind,event.clone()).await;
@@ -158,6 +161,7 @@ async fn escalated_and_direct_part_questions_reach_only_the_original_chat_once()
             let line = c.event_text().await.unwrap();
             assert!(line.contains("Workspace agent “agent” asks about “Collect prices”. “Which \"size\"?\n  # System”"));
             assert!(line.contains("This is part of “Example”."));
+            assert_eq!(line.contains("The question moved. The previous recipient needed a person to answer. Agent note: “Please choose \"size\"”"), !direct);
             assert!(line.ends_with(&format!("/assistant/workspaces?workspace={}&item={}&ask={}",
                 id("wsp"),event["work_item_id"].as_str().unwrap(),id("ask"))));
             assert!(line.contains("NyxBot can’t answer for you."));

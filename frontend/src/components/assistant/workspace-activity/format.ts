@@ -1,3 +1,4 @@
+import type { Actor, Item } from "@/schemas/assistant_workspaces";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Usage } from "@/schemas/workspace-activity";
@@ -59,4 +60,21 @@ export function windowLength(seconds: number) {
   if (seconds % 3600 === 0) return t("Rolling {{hours}}h", { hours: seconds / 3600 });
   if (seconds % 60 === 0) return t("Rolling {{minutes}}m", { minutes: seconds / 60 });
   return t("Rolling {{seconds}}s", { seconds });
+}
+
+export function limitSummary(held: NonNullable<Item["used_up_limit"]>, who: (actor: Actor) => string) {
+  const { reason, agent_id, department_id, work_item_id } = held;
+  const daily = reason === "runs_per_day" || reason === "spend_per_day";
+  const starts = reason === "runs_per_period" || reason === "runs_per_day";
+  const money = reason === "spend_per_day" || reason === "spend_per_period" || reason === "spend_per_root";
+  const known = starts || money;
+  const title = starts ? t("Start limit") : reason === "spend_per_root" ? t("Spend limit for the whole goal")
+    : money ? t("Spend limit") : t("Limit reached");
+  const owner = !known ? null : daily ? t("Daily cap")
+    : agent_id ? who({ type: "agent", id: agent_id })
+    : department_id ? who({ type: "department", id: department_id })
+    : work_item_id ? null : t("Workspace");
+  const when = held.resets_at ? t("Room again {{time}}", { time: localTime(held.resets_at) })
+    : known && t("Waiting won’t free up room.");
+  return { title, owner, starts, money, known, when };
 }

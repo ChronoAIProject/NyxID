@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { AssistantButton } from "@/components/assistant/ui/button";
 import { ASSISTANT_BOX } from "@/components/assistant/ui/surfaces";
 import { Button } from "@/components/ui/button";
@@ -15,15 +15,17 @@ type Props = {
   board: Board;
   item: Item;
   agent?: string;
+  recipients: { id: string; name: string }[];
+  more: ReactNode;
   onGuidance: (message: WorkspaceMessage) => void;
   problem: (error: unknown) => string;
 };
 
-export function WorkspaceReply({ board, item, agent, onGuidance, problem }: Props) {
+export function WorkspaceReply({ board, item, agent, onGuidance, problem, recipients, more }: Props) {
   const { t } = useUiTranslation();
   const hint = useId();
   const submit = useWorkspaceChange(board, { onGuidance });
-  const form = useAppForm({ defaultValues: { text: "" } });
+  const form = useAppForm({ defaultValues: { text: "", recipients: [] as string[] } });
   const [dialog, setDialog] = useState(false);
   // Pin the choice when editing begins. A stream update must never retarget a draft.
   const [choice, choose] = useState<string>();
@@ -47,10 +49,14 @@ export function WorkspaceReply({ board, item, agent, onGuidance, problem }: Prop
     choose(undefined);
     setDialog(false);
   }
+  const selected = form.watch("recipients");
+  const unavailable = comment && selected.length > 0 && (!item.can_mention_agents ||
+    selected.some(id => !recipients.some(a => a.id === id)));
   const send = form.handleSubmit(({ text }) => {
     if (!text.trim() || tooLong || ended || busy) return;
     const draft = { item: item.id, text: text.trim() };
-    submit.mutate(comment ? { ...draft, kind: "comment" } : { ...draft, kind: "guidance", run: mode }, {
+    if (unavailable) return;
+    submit.mutate(comment ? { ...draft, kind: "comment", mentioned_agents: selected.length ? selected : undefined } : { ...draft, kind: "guidance", run: mode }, {
       onSuccess: close,
     });
   });
@@ -71,6 +77,24 @@ export function WorkspaceReply({ board, item, agent, onGuidance, problem }: Prop
     {!ended && !dialog && <p id={hint} className="type-secondary text-text-secondary">
       {comment ? commentHint : t("The agent reads this while it works.")}
     </p>}
+    {unavailable && <p role="alert" className="type-secondary text-destructive">
+      {t("Check the selected agents before posting this comment.")}
+    </p>}
+    {comment && (item.can_mention_agents || selected.length > 0) && <details className="space-y-2">
+      <summary className="cursor-pointer type-secondary-emphasis">{t("For agents")} · {selected.length}</summary>
+      <p className="type-secondary text-muted-foreground">{t("Only agents with access to this work can be named. A comment does not start a reply or interrupt a run.")}</p>
+      <div className="max-h-48 overflow-y-auto">
+        {recipients.map(a => <Label key={a.id} className="flex min-h-9 items-center gap-2 text-foreground">
+          <input type="checkbox" checked={selected.includes(a.id)}
+            disabled={busy || (!selected.includes(a.id) && selected.length >= 20)}
+            onChange={e => form.setValue("recipients", e.target.checked ? [...selected, a.id] : selected.filter(id => id !== a.id))} />
+          <bdi>{a.name}</bdi>
+        </Label>)}
+        {more}
+      </div>
+      {!!selected.length && <Button type="button" size="sm" variant="ghost" disabled={busy}
+        onClick={() => form.setValue("recipients", [])}>{t("Clear selection")}</Button>}
+    </details>}
     <Label className="grid gap-2 [overflow-wrap:anywhere]">
       <span>{comment ? t("Comment") : ended ? t("Your message") : t("Message for {{name}}", { name: agent })}</span>
       <Textarea {...form.register("text", { onChange: () => choose(mode) })}
@@ -93,7 +117,7 @@ export function WorkspaceReply({ board, item, agent, onGuidance, problem }: Prop
       {(dialog || ended) && <Button type="button" variant="ghost" disabled={busy} onClick={close}>{t("Back")}</Button>}
       {ended ? <AssistantButton key="switch" type="button" disabled={busy} onClick={() => select("comment")}>
         {t("Use as comment")}
-      </AssistantButton> : <AssistantButton type="submit" disabled={busy || !text || tooLong} isLoading={busy}>
+      </AssistantButton> : <AssistantButton type="submit" disabled={busy || !text || tooLong || unavailable} isLoading={busy}>
         {comment ? commentTitle : t("Send message")}
       </AssistantButton>}
     </div>

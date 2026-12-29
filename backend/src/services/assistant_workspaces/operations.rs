@@ -36,6 +36,7 @@ mod activity;
 pub(crate) mod cma;
 mod computer;
 mod connection;
+pub(super) mod contract;
 pub(crate) mod cost;
 pub(crate) mod delegated;
 pub(crate) mod erasure;
@@ -211,6 +212,7 @@ enum View {
 pub(crate) struct Read {
     q: Option<String>,
     status: Option<Status>,
+    from_comment_id: Option<CommentId>,
     ask: Option<AskId>,
     proposal: Option<String>,
     view: View,
@@ -347,6 +349,8 @@ enum Action {
     },
     Comment {
         item: WorkItemId,
+        #[serde(default)]
+        mentioned_agents: Vec<AgentId>,
         text: String,
     },
     Guidance {
@@ -641,6 +645,15 @@ struct Connection {
 #[derive(Deserialize, Serialize)]
 struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
+    unclaimed_until: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment_count: Option<u64>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "activity::held"
+    )]
+    used_up_limit: Option<guild_client::contract::work::UsedUpLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     revision: Option<Revision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     due_at: Option<Timestamp>,
@@ -788,6 +801,8 @@ struct Progress {
 
 #[derive(Deserialize, Serialize)]
 struct Comment {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mentioned_agents: Vec<AgentId>,
     id: CommentId,
     author: Actor,
     text: String,
@@ -819,6 +834,8 @@ struct Question {
     body: AskBody,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pass_reason: Option<guild_client::contract::ask::PassReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pass_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     escalated_from: Option<Party>,
     answer: Option<Answer>,
@@ -1362,7 +1379,12 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     {
         return Err(Error::Invalid);
     }
-    if query.q.is_some() && (!matches!(query.view, View::Work) || query.item.is_some()) {
+    let discussion = matches!(query.view, View::Comments) && query.item.is_some();
+    if (query.from_comment_id.is_some() && !discussion)
+        || (query.q.is_some()
+            && !discussion
+            && (!matches!(query.view, View::Work) || query.item.is_some()))
+    {
         return Err(Error::Invalid);
     }
     // The board reads each status on its own, so finished work never hides
@@ -1398,6 +1420,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     let Read {
         q,
         status,
+        from_comment_id,
         ask,
         proposal,
         view,
@@ -1444,6 +1467,18 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             return Err(Error::Unavailable);
         }
         return Ok(json!({"items":[result.question]}));
+    }
+    if discussion && (q.is_some() || from_comment_id.is_some()) {
+        return Box::pin(search::comments(
+            state,
+            person,
+            workspace.as_ref().ok_or(Error::Invalid)?,
+            item.as_ref().ok_or(Error::Invalid)?,
+            q,
+            from_comment_id,
+            cursor,
+        ))
+        .await;
     }
     if let Some(q) = q {
         return Box::pin(search::board(
@@ -1743,6 +1778,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 .ok();
             }
             let mut row = value(&detail)?;
+            if contract::available(state).await {
+                row["can_mention_agents"] = json!(true);
+            }
             if let Some(link) = Box::pin(actions::source_link(
                 state,
                 person,
@@ -1852,12 +1890,14 @@ async fn parent_open(
 ) -> Result<bool> {
     #[derive(Deserialize)]
     struct Parent {
+        closed_at: Option<Timestamp>,
         status: Status,
     }
     let bytes = call(state, "getWorkItem", Some(ws), Some(Resource::Item(id)))?
         .send(state, person)
         .await?;
-    Ok(!parse::<Parent>(&bytes)?.status.is_terminal())
+    let parent = parse::<Parent>(&bytes)?;
+    Ok(parent.closed_at.is_none() && !parent.status.is_terminal())
 }
 
 pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> Result<Value> {
@@ -1881,6 +1921,8 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     {
         return Err(Error::Invalid);
     }
+    let directed =
+        matches!(&action,Action::Comment{mentioned_agents,..} if !mentioned_agents.is_empty());
     let creating = matches!(action, Action::Create { .. });
     let (mut request, body) = match action {
         Action::LinkAgentKey { agent, key_id } => {
@@ -2296,15 +2338,29 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         Action::Comment {
             item,
             text: message,
-        } => (
-            call(state, "createComment", ws, Some(Resource::Item(&item)))?,
-            value(CreateComment {
-                text: text(message, 20000)?,
-                reply_to: None,
-                mentions: vec![],
-                mentioned_agents: vec![],
-            })?,
-        ),
+            mentioned_agents,
+        } => {
+            if mentioned_agents.len() > 20
+                || mentioned_agents
+                    .iter()
+                    .enumerate()
+                    .any(|(i, a)| mentioned_agents[..i].contains(a))
+            {
+                return Err(Error::Invalid);
+            }
+            if directed && !contract::available(state).await {
+                return Err(Error::Changed);
+            }
+            (
+                call(state, "createComment", ws, Some(Resource::Item(&item)))?,
+                value(CreateComment {
+                    text: text(message, 20000)?,
+                    reply_to: None,
+                    mentions: vec![],
+                    mentioned_agents,
+                })?,
+            )
+        }
         Action::Resume { item, run } => {
             let bytes = call(state, "getWorkItem", ws, Some(Resource::Item(&item)))?
                 .send(state, person)
@@ -2365,7 +2421,12 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         .request
         .header("Idempotency-Key", key.to_string())
         .json(&body);
-    let bytes = request.send(state, person).await?;
+    let answer = request.send(state, person).await;
+    let bytes = if directed {
+        contract::checked(state, answer).await?
+    } else {
+        answer?
+    };
     if new_workspace {
         value(parse::<Created<WorkspaceId>>(&bytes)?)
     } else if creating {

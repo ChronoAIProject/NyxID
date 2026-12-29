@@ -95,7 +95,9 @@ name when visible. No machine registration is required for SSH.
 Chat execution requires an exact certificate-mode connection. Node-key
 execution uses the REST API. The chat action is destructive even for a
 read-only command such as `uptime`, so Auto and Ask every time both show
-an action card. Service approval requirements still apply independently.
+an action card. The card names the connection and the user, never the
+command, because notifications and channels repeat its text. Service approval
+requirements still apply independently.
 
 ### `nyx__ssh_exec`
 

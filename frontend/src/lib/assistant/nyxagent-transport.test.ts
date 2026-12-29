@@ -195,6 +195,16 @@ afterEach(() => {
 });
 
 describe("NyxAgent server-backed transport", () => {
+  it("keeps a hidden review accessible only by its direct link", async () => {
+    const page = history();
+    page.conversation = { ...page.conversation, model: "", workspace_review: true };
+    globalThis.__nyxidAssistantHttpMock = () => json(page);
+    const transport = new NyxAgentTransport();
+    await transport.history(id, undefined, "12345678-1234-4123-8123-123456789012");
+    expect(transport.getConversation(id)?.workspace_review).toBe(true);
+    expect(transport.getConversations()).toEqual([]);
+  });
+
   it("continues the accepted reply at its last cursor without resending the turn", async () => {
     const frames = (await stream().text()).trim().split("\r\n\r\n");
     const headers = { "content-type": "text/event-stream", "X-NyxID-Turn-Id": "turn" };
@@ -2626,6 +2636,7 @@ it("persists decision continuation provenance through the request, optimistic tu
 it.each([
   ["wallet_suspended", "Contact support"],
   ["model_approval_required", "Review Approval settings"],
+  ["model_connection_required", "/service"],
   ["model_policy_denied", "Deny rules"],
   ["model_org_approval_required", "organization requires approval"],
   ["plan_entitlement_required", "Check your plan"],

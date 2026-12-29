@@ -1,0 +1,338 @@
+use super::*;
+use crate::{
+    crypto::aes::RecordContext,
+    models::workspace_template::{COLLECTION_NAME, Template},
+    services::{guild::record, transaction_service},
+};
+use zeroize::Zeroizing;
+
+pub(super) const BUILTIN: &str = "engineering";
+pub(super) const MAX_TEMPLATES: u64 = 100;
+
+fn summary(id: &str, version: i64, content: &Value) -> Result<Value> {
+    let plan = &content["plan"];
+    let roles = plan["agents"].as_array().ok_or(Error::Unavailable)?;
+    Ok(
+        json!({"template_id":id,"version":version,"name":plan["name"],"purpose":content["purpose"],
+        "roles":roles.len(),"computers":roles.iter().filter(|r| r["kind"]=="connected").count(),
+        "departments":plan["departments"].as_array().ok_or(Error::Unavailable)?.len()}),
+    )
+}
+
+async fn open(state: &AppState, row: &Template) -> Result<Value> {
+    let plain = state
+        .encryption_keys
+        .decrypt_record(
+            &row.sealed.bytes,
+            &RecordContext::new(
+                COLLECTION_NAME,
+                &row.id,
+                &row.user_id,
+                &record::path(&row.phase, &row.generation.to_string()),
+            )?,
+        )
+        .await?;
+    let mut payload: Value = serde_json::from_slice(&plain).map_err(|_| Error::Unavailable)?;
+    if payload["template_id"] != row.template_id {
+        return Err(Error::Unavailable);
+    }
+    Ok(payload["content"].take())
+}
+
+pub(super) async fn seal(
+    state: &AppState,
+    owner: &str,
+    id: &str,
+    generation: i64,
+    phase: &str,
+    content: &Value,
+) -> Result<Template> {
+    let row_id = Uuid::new_v4().to_string();
+    let plain = Zeroizing::new(
+        serde_json::to_vec(&json!({"template_id":id,"content":content}))
+            .map_err(|_| Error::Invalid)?,
+    );
+    let bytes = state
+        .encryption_keys
+        .encrypt_record(
+            &plain,
+            &RecordContext::new(
+                COLLECTION_NAME,
+                &row_id,
+                owner,
+                &record::path(phase, &generation.to_string()),
+            )?,
+        )
+        .await?;
+    Ok(Template {
+        id: row_id,
+        user_id: owner.to_owned(),
+        template_id: id.to_owned(),
+        generation,
+        current: true,
+        filled: vec![],
+        visibility: "private".into(),
+        phase: phase.into(),
+        created_at: Utc::now(),
+        sealed: bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes,
+        },
+    })
+}
+
+fn filter(owner: &str) -> Document {
+    doc! {"user_id":owner,"current":true,"phase":"template","visibility":"private"}
+}
+
+pub(super) async fn read(
+    state: &AppState,
+    owner: &str,
+    id: &str,
+    version: Option<i64>,
+) -> Result<Value> {
+    let (generation, content) = if id == BUILTIN {
+        (1, Content::builtin()?.review()?.0)
+    } else {
+        let mut query = filter(owner);
+        query.insert("template_id", id);
+        let row = state
+            .db
+            .collection::<Template>(COLLECTION_NAME)
+            .find_one(query)
+            .await?
+            .ok_or(Error::Missing)?;
+        (row.generation, open(state, &row).await?)
+    };
+    if version.is_some_and(|v| v != generation) {
+        return Err(Error::Changed);
+    }
+    let mut result = summary(id, generation, &content)?;
+    result["content"] = content;
+    Ok(result)
+}
+
+pub(super) async fn list(state: &AppState, owner: &str, after: Option<&str>) -> Result<Value> {
+    let mut output = vec![];
+    let mut query = filter(owner);
+    if let Some(id) = after {
+        Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+        query.insert("template_id", doc! {"$gt":id});
+    } else {
+        output.push(summary(BUILTIN, 1, &Content::builtin()?.review()?.0)?);
+    }
+    let mut rows = state
+        .db
+        .collection::<Template>(COLLECTION_NAME)
+        .find(query)
+        .sort(doc! {"template_id":1})
+        .limit(21)
+        .await?;
+    let mut next = None;
+    for i in 0..=20 {
+        let Some(row) = rows.try_next().await? else {
+            break;
+        };
+        if i == 20 {
+            next = output.last().map(|v| v["template_id"].clone());
+            break;
+        }
+        output.push(summary(
+            &row.template_id,
+            row.generation,
+            &open(state, &row).await?,
+        )?);
+    }
+    Ok(json!({"templates":output,"next":next}))
+}
+
+// Compare the reviewed version in the same transaction as the owner and session fence.
+pub(super) async fn change(
+    state: &AppState,
+    person: Person,
+    id: &str,
+    version: i64,
+    content: Option<&Value>,
+    button: Option<&crate::models::workspace_proposal::Proposal>,
+) -> Result<Value> {
+    if id == BUILTIN || !(0..i64::MAX).contains(&version) {
+        return Err(Error::Invalid);
+    }
+    let actor = Actor::Human(person);
+    let owner = actor.owner();
+    let row = match content {
+        Some(value) => Some(seal(state, &owner, id, version + 1, "template", value).await?),
+        None if version > 0 => None,
+        None => return Err(Error::Invalid),
+    };
+    gate(state, actor).await?;
+    let db = &state.db;
+    if version == 0
+        && db
+            .collection::<Document>(COLLECTION_NAME)
+            .count_documents(filter(&owner))
+            .limit(MAX_TEMPLATES)
+            .await?
+            >= MAX_TEMPLATES
+    {
+        return Err(schema::issue("template_id", "template_limit"));
+    }
+    let input = (db, actor, &owner, id, version, &row, button);
+    let changed = transaction_service::run_db_only(
+        db,
+        &input,
+        |tx, &(db, actor, owner, id, version, row, button)| {
+            Box::pin(async move {
+                store::recheck(tx, db, owner, actor).await?;
+                let rows = db.collection::<Template>(COLLECTION_NAME);
+                if version > 0 {
+                    let mut query = filter(owner);
+                    query.extend(doc! {"template_id":id,"generation":version});
+                    // Drafts keep their own copy. Nothing reads a replaced version.
+                    if rows
+                        .delete_one(query)
+                        .session(&mut *tx)
+                        .await?
+                        .deleted_count
+                        != 1
+                    {
+                        return Ok(false);
+                    }
+                }
+                if let Some(button) = button {
+                    use crate::models::workspace_proposal;
+                    let claimed = db
+                        .collection::<Document>(workspace_proposal::COLLECTION_NAME)
+                        .delete_one(
+                            doc! {"_id":&button.id,"user_id":owner,"digest":&button.digest,
+                            "approved_at":null, "expires_at":{"$gt":bson::DateTime::now()}},
+                        )
+                        .session(&mut *tx)
+                        .await?;
+                    if claimed.deleted_count != 1 {
+                        return Err(AppError::Conflict("Template decision changed".into()));
+                    }
+                }
+                if let Some(row) = row {
+                    rows.insert_one(row).session(&mut *tx).await?;
+                }
+                Ok(true)
+            })
+        },
+    )
+    .await?;
+    if !changed {
+        return Err(Error::Changed);
+    }
+    match content {
+        Some(value) => summary(id, version + 1, value),
+        None => Ok(json!({"deleted":true})),
+    }
+}
+
+async fn open_positions(state: &AppState, owner: &str, ws: &str) -> Result<Vec<(i32, Value)>> {
+    let Some(row) = state
+        .db
+        .collection::<Template>(COLLECTION_NAME)
+        .find_one(doc! {"user_id":owner,"phase":"vacancies","template_id":ws,"current":true})
+        .await?
+    else {
+        return Ok(vec![]);
+    };
+    let roles = open(state, &row).await?;
+    Ok(roles
+        .as_array()
+        .ok_or(Error::Unavailable)?
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !row.filled.contains(&(*i as i32)))
+        .map(|(i, role)| (i as i32, role.clone()))
+        .collect())
+}
+
+pub(in crate::services::assistant_workspaces::setup) async fn vacancies(
+    state: &AppState,
+    owner: &str,
+    ws: &str,
+) -> Result<Value> {
+    let roles = open_positions(state, owner, ws).await?;
+    Ok(Value::Array(
+        roles.into_iter().map(|(_, role)| role).collect(),
+    ))
+}
+
+pub(in crate::services::assistant_workspaces::setup) enum VacancyChange {
+    Created(Template),
+    Hired(String, Vec<i32>),
+}
+
+impl VacancyChange {
+    pub(in crate::services::assistant_workspaces::setup) async fn persist(
+        &self,
+        db: &Database,
+        tx: &mut mongodb::ClientSession,
+        owner: &str,
+    ) -> AppResult<()> {
+        let rows = db.collection::<Template>(COLLECTION_NAME);
+        match self {
+            Self::Created(row) => {
+                rows.insert_one(row).session(&mut *tx).await?;
+            }
+            Self::Hired(ws, indices) => {
+                rows.update_one(
+                    doc! {"user_id":owner, "phase":"vacancies","template_id":ws, "current":true},
+                    doc! {"$addToSet":{"filled":{"$each":indices.clone()}}},
+                )
+                .session(&mut *tx)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::services::assistant_workspaces::setup) async fn snapshot(
+    state: &AppState,
+    owner: &str,
+    plan: &Plan,
+    run: &crate::models::workspace_proposal::Creation,
+    payload: &Value,
+) -> Result<Option<VacancyChange>> {
+    if run.steps.iter().any(|s| s.result.is_none()) {
+        return Ok(None);
+    }
+    if let Some(ws) = &plan.workspace_id {
+        if !visible(&state.db, owner).await {
+            return Ok(None);
+        }
+        // Never infer that a different hire with a similar name filled the role.
+        // A hire joins one existing department, never the leadership graph.
+        let mut indices = vec![];
+        for (i, role) in open_positions(state, owner, ws).await? {
+            if role["can_create_specialist"] != true || role["coordinator"] != false {
+                continue;
+            }
+            let Some([d]) = role["departments"].as_array().map(Vec::as_slice) else {
+                continue;
+            };
+            if d["lead"] == false
+                && d["department_id"].is_string()
+                && plan.agents.iter().any(|a| {
+                    role["ref"] == a.reference
+                        && role["job"] == a.job
+                        && a.department_id.as_deref() == d["department_id"].as_str()
+                })
+            {
+                indices.push(i);
+            }
+        }
+        return Ok((!indices.is_empty()).then(|| VacancyChange::Hired(ws.clone(), indices)));
+    }
+    if !plan.agents.iter().any(|a| a.open) {
+        return Ok(None);
+    }
+    let ws = apply::result(run, "workspace", None).ok_or(Error::Changed)?;
+    let roles = open_roles(plan, &payload["template"], Some(run))?;
+    let row = seal(state, owner, ws, 1, "vacancies", &roles).await?;
+    Ok(Some(VacancyChange::Created(row)))
+}

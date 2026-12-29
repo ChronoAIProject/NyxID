@@ -49,7 +49,7 @@ fn stale() -> AppError {
     AppError::Conflict("This workspace request changed. Review it again.".into())
 }
 
-fn reviewable(value: &Value) -> bool {
+pub(super) fn reviewable(value: &Value) -> bool {
     // Never substitute a partial preview for a request we cannot display.
     use crate::services::assistant_team_service::looks_secret;
     match value {

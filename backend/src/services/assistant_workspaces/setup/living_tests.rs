@@ -43,6 +43,11 @@ impl Default for Service {
 impl Service {
     fn answer(&mut self, req: &wiremock::Request, subject: &str) -> ResponseTemplate {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        if req.url.path() == "/readyz" {
+            assert_eq!(req.method, "GET");
+            assert!(req.headers.get("authorization").is_none());
+            return ResponseTemplate::new(200).set_body_json(json!({"status":"ready"}));
+        }
         let token = req.headers["authorization"].to_str().unwrap();
         let claims: Value = serde_json::from_slice(
             &URL_SAFE_NO_PAD
@@ -378,6 +383,7 @@ async fn page_copy_checks_revision_recipient_and_new_date_and_resolves_the_sourc
         .await
         .unwrap();
     assert_eq!(view["started_from"]["key"], "ST-2");
+    assert!(view.get("can_mention_agents").is_none());
     assert!(view.get("extensions").is_none());
     f.state.db.drop().await.unwrap();
 }

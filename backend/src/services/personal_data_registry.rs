@@ -1955,6 +1955,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "workspace_github_hooks records callback references for reconciliation. Export the workspace, trigger and creation time.",
     },
     Entry {
+        collection: "workspace_templates",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "workspace_templates holds private workspace designs. Export version and visibility metadata without template text or ciphertext.",
+    },
+    Entry {
         collection: "workspace_proposals",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,

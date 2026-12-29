@@ -1,5 +1,6 @@
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
+import { cardText } from "@/lib/assistant/card-text";
 import { WorkspaceSpendLimits } from "@/components/assistant/workspace-spend-limits";
 import { refusedMaximum, spendChanges, spendFields } from "@/lib/assistant/workspace-spend";
 import { startsRange, unlimitedStarts, useStartsMaximum } from "@/hooks/use-workspace-starts";
@@ -16,7 +17,8 @@ import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
 import { WorkReview } from "@/components/assistant/workspace-reviews";
 import { waitPage, personalNeeds, type Need, type Wait } from "@/schemas/workspace-map";
-import { myAsk, offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
+import { myAsk, offlineLabel } from "@/components/assistant/workspace-map/model";
+import { passReason } from "@/lib/assistant/workspace-question";
 import { CreationNotice, CreationRepair } from "@/components/assistant/workspace-leadership";
 import { AgentKeys } from "@/components/assistant/workspace-agent-keys";
 import { AddComputer, ComputerStatus, ConnectComputer } from "@/components/assistant/workspace-computer";
@@ -98,7 +100,10 @@ function PublicDetails({ agent }: { agent: Agent }) {
   </div>;
 }
 
-const finished = ["completed", "failed", "canceled", "rejected"];
+const finished = ["completed", "failed", "canceled", "rejected", "closed"];
+function workStatus(item: Item) {
+  return item.closed_at && !finished.includes(item.status) ? "closed" : item.status;
+}
 
 /** Each status once. What is still open comes before everything that is finished. */
 function sections(statuses: string[]): string[] {
@@ -107,7 +112,7 @@ function sections(statuses: string[]): string[] {
 
 function label(code: string): string {
   const labels: Record<string, string> = {
-    owner: translateUi("Owner"), admin: translateUi("Admin"), member: translateUi("Member"), viewer: translateUi("Viewer"),
+    closed: translateUi("Work ended"), owner: translateUi("Owner"), admin: translateUi("Admin"), member: translateUi("Member"), viewer: translateUi("Viewer"),
     backlog: translateUi("Backlog"), queued: translateUi("Queued"), working: translateUi("In progress"),
     waiting: translateUi("Waiting"), in_review: translateUi("In review"), completed: translateUi("Completed"),
     failed: translateUi("Failed"), canceled: translateUi("Canceled"), rejected: translateUi("Rejected"),
@@ -213,10 +218,11 @@ export function WorkspacesPage() {
   const user = useAuthStore((s) => s.user?.id);
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
-  const { workspace, item, ask, recurring, board: tasks } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { workspace, item, ask, comment, recurring, board: tasks } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   if (!user || !enabled) return <p role="status" className={secondary}>{translateUi("Workspaces are not enabled for this account.")}</p>;
   const session = { user, revision: getAssistantIdentityRevision() };
   if ((workspace !== undefined && !schema.workspaceId.safeParse(workspace).success) ||
+      (comment !== undefined && (!item || !schema.id("cmt").safeParse(comment).success)) ||
       (ask !== undefined && (!workspace || !schema.id("ask").safeParse(ask).success)) ||
       (item !== undefined && (!workspace || !schema.itemId.safeParse(item).success))) {
     return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("This workspace or work item could not be found.")}</p></>;
@@ -560,8 +566,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           {noAgents && !workspace.sharing_issues?.length && !workspace.stopped && role === "viewer" && workspace.state === "active" && <p className={secondary}>
             {translateUi("Ask a workspace administrator about adding agents.")}
           </p>}
-          {sections(visible.rows.map((w) => w.status)).map((status) => {
-            const rows = visible.rows.filter((w) => w.status === status);
+          {sections(visible.rows.map(workStatus)).map((status) => {
+            const rows = visible.rows.filter((w) => workStatus(w) === status);
             const Icon = status === "completed" ? CheckCircle2 : status === "working" ? CircleDot : status === "waiting" ? Clock3 : status === "queued" ? CircleDashed : Circle;
             return <section key={status}>
               <h2 className="flex items-center gap-2 type-section-heading">
@@ -630,6 +636,15 @@ function stopReason(reason: string) {
   }
 }
 
+function needSentence(row: Need) {
+  if (row.kind === "question") return row.sentence;
+  if (!row.template) return translateUi(row.sentence);
+  const sentence = cardText([{
+    template: row.template, name: row.values?.name ?? "", detail: row.values?.detail ?? "",
+  }], translateUi);
+  return [sentence, row.detail].filter(Boolean).join(" ");
+}
+
 function NeedsYou({ board, rows, partial, retry }: {
   board: Board; rows: Need[]; partial: boolean; retry: () => void;
 }) {
@@ -644,8 +659,7 @@ function NeedsYou({ board, rows, partial, retry }: {
     <ol aria-label={translateUi("Needs you")}>
       {rows.map(row => <li key={row.ask_id ?? row.approval_review?.card} className="flex flex-wrap items-center gap-3 border-t border-line py-3">
         <div className="min-w-0 flex-1 space-y-1">
-          <p className="type-body-strong"><bdi>{row.kind === "question" ? row.sentence
-            : [translateUi(row.template ?? row.sentence, row.values), row.detail].filter(Boolean).join(" ")}</bdi></p>
+          <p className="type-body-strong"><bdi>{needSentence(row)}</bdi></p>
           {row.title && <p className="type-secondary"><bdi>{row.key} · {row.title}</bdi></p>}
           <p className={secondary}>
             {row.department && <><bdi>{row.department}</bdi> · </>}
@@ -701,11 +715,12 @@ function offlineAssignee(item: Item, picker: Picker) {
   }
 }
 
-function OfflineWork({ label }: { label: string }) {
-  // Replace the estimate here when the service supplies unclaimed_until.
+function OfflineWork({ label, until }: { label: string; until?: string | null }) {
+  const deadline = until && date(until);
   return <div className={secondary}>
     <p>{label}</p>
-    <p>{translateUi("By default, the department lead or coordinator may give this to someone else after about an hour. If neither can, the person who started the work decides.")}</p>
+    <p>{deadline ? translateUi("If this is still unclaimed at {{time}}, the department lead or coordinator chooses who takes it. If neither can, the person who started the work decides.", { time: deadline })
+      : translateUi("By default, the department lead or coordinator may give this to someone else after about an hour. If neither can, the person who started the work decides.")}</p>
   </div>;
 }
 
@@ -722,12 +737,12 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
         <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
-        {away && <OfflineWork label={away} />}
+        {away && <OfflineWork label={away} until={item.unclaimed_until} />}
         {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
         {!item.approval_review && <Capacity wait={item.local_wait} />}
       </div><ChevronRight className="size-4 shrink-0 text-text-tertiary" />
     </Link>
-    {writable && !finished.includes(item.status) && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
+    {writable && !finished.includes(workStatus(item)) && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
       approval={item.approval_review} ask={myAsk(picker.waits.filter(q => q.item === item.id), picker.member, item.unknown_review)} />}
     {away && writable && planner(item, picker) && <QuickReassign board={board} item={item} picker={picker} />}
   </div>;
@@ -833,11 +848,43 @@ function WorkspaceQuestion({ board, ask, picker, writable }: { board: Board; ask
     answerable={writable && !!picker.member && question.state === "open" && question.to.type === "member" && question.to.id === picker.member} />;
 }
 
+function showComment(node: HTMLDivElement | null) {
+  node?.scrollIntoView?.({ block: "center" });
+}
+
+function Discussion({ board, item, start, who }: {
+  board: Board; item: Item; start?: string; who: Picker["who"];
+}) {
+  const [q, search] = useState("");
+  const destination = { workspace: board.workspace, item: item.id };
+  const comments = useWorkspacePages({ ...board, view: "comments", item: item.id,
+    filters: { q: q || undefined, from_comment_id: start } }, schema.comment);
+  const count = item.comment_count;
+  return <section className="min-w-0 space-y-3 border-t border-hairline pt-5">
+    <h2 className="type-section-heading">{translateUi("Comments")}{count != null && ` · ${count}`}</h2>
+    {start ? <Link className="type-action-link text-primary-text" to={route} search={destination}>
+      {translateUi("Show all comments")}
+    </Link> : (count != null || q) && <WorkSearch comments value={q} search={search} />}
+    <Feedback query={comments} />
+    {comments.isSuccess && !comments.rows.length && !comments.hasNextPage && <p className={secondary}>
+      {q ? translateUi("No results.") : translateUi("No comments yet.")}
+    </p>}
+    {comments.rows.map(c => <div key={c.id} ref={start === c.id ? showComment : undefined}>
+      <p className={secondary}>{who(c.author)} · {date(c.created_at)}
+        {!!c.mentioned_agents?.length && <> · {translateUi("For agents")} · <bdi>{c.mentioned_agents.map(id => who({ type: "agent", id })).join(", ")}</bdi></>}</p>
+      <p className={prose}>{c.text}</p>
+      {count != null && start !== c.id && <Link className="type-action-link text-primary-text"
+        to={route} search={{ ...destination, comment: c.id }}>{translateUi("Open at this comment")}</Link>}
+    </div>)}
+    <More query={comments} />
+  </section>;
+}
+
 function Detail({ board, id, picker, writable }: { board: Board; id: string; picker: Picker; writable: boolean }) {
   const { who, member } = picker;
   const request = { ...board, item: id };
   const detail = useWorkspaceRead({ ...request, view: "item" }, schema.workItem);
-  const { ask, board: fromBoard } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { ask, comment, board: fromBoard } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const [activeAsk, setActiveAsk] = useState(ask);
   const questions = useWorkspacePages({ ...request, view: "questions" }, schema.question);
   // The linked question can be outside the first page. Read it directly
@@ -849,7 +896,6 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const runs = useWorkspacePages({ ...request, view: "runs" }, schema.run);
   const messages = useWorkspacePages({ ...request, view: "messages" }, schema.message);
   const [sent, setSent] = useState<schema.WorkspaceMessage[]>([]);
-  const comments = useWorkspacePages({ ...request, view: "comments" }, schema.comment);
   if (!detail.isSuccess) return <Feedback query={detail} />;
   const item = detail.data;
   const worker = item.guidance && who({ type: "agent", id: item.guidance.agent });
@@ -878,7 +924,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const canPlan = writable && planner(item, picker);
   const away = offlineAssignee(item, picker);
   const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
-  const open = !finished.includes(item.status);
+  const open = !finished.includes(workStatus(item));
   const mine = myAsk(rows.filter(q => q.state === "open").map(q => ({ id: q.id, kind: q.body.kind, to: q.to })), member, item.unknown_review);
   const pending = mine ?? myAsk(picker.waits.filter(q => q.item === id && !rows.some(row => row.id === q.id)), member, item.unknown_review);
   const round = current?.body.round ?? (open && item.waiting_for?.type !== "decision" && item.revisions_requested != null
@@ -886,7 +932,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const shownWorker = item.service_wait ? { type: "agent" as const, id: item.service_wait.agent } : item.assignee;
   return <>
     <header>
-      <p className={secondary}>{item.key} · {label(item.local_working ? "working" : item.status)} · {who(shownWorker)}{" "}
+      <p className={secondary}>{item.key} · {label(item.local_working ? "working" : workStatus(item))} · {who(shownWorker)}{" "}
         {shownWorker?.type === "agent" && <WorkspaceAgentChat id={shownWorker.id} name={who(shownWorker)} />}
       </p>
       {item.assignee?.type === "department" && <DirectoryStatus query={picker.departments} kind="departments" />}
@@ -907,7 +953,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
             else setActiveAsk(mine);
           } : undefined} />
       </div>}
-      {item.holds.includes("limit") && <LimitHold board={board} item={item} unit={picker.workspace.spend_unit}
+      {item.holds.includes("limit") && <LimitHold board={board} item={item} who={who} unit={picker.workspace.spend_unit}
         settings={picker.manage && writable && <WorkspaceForm session={board} workspace={picker.workspace} picker={picker} />} />}
       {item.unknown_review && <p className={secondary}>{translateUi("Another kind of review")}</p>}
       {!item.unknown_review && (reviewer || item.leader_review) && <p className={secondary}>{[
@@ -922,7 +968,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       <ServiceWait job={item.service_wait} />
       {!item.approval_review && <Capacity wait={item.local_wait} />}
       <WorkCost cost={item.cost} unit={picker.workspace.spend_unit} />
-      {away && <OfflineWork label={away} />}
+      {away && <OfflineWork label={away} until={item.unclaimed_until} />}
       {writable && !open && item.revision && <CopyWork board={board} item={item} member={member} />}
       {canPlan && <div className="mt-3 flex flex-wrap gap-2">
         {canStart && <Change board={board} kind="start" item={item} target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
@@ -953,12 +999,10 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
             dialog={{ open: activeAsk === q.id, onOpen: value => setActiveAsk(value ? q.id : undefined) }}
             answerable={writable && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
         </Section>
-        <Section title={translateUi("Comments")} query={comments} empty={translateUi("No comments yet.")}>
-          {comments.rows.map((c) => <div key={c.id}>
-            <p className={secondary}>{who(c.author)} · {date(c.created_at)}</p><p className={prose}>{c.text}</p>
-          </div>)}
-        </Section>
+        <Discussion key={comment} board={board} item={item} start={comment} who={who} />
         {writable && <WorkspaceReply board={board} item={item} agent={worker} problem={problem}
+          recipients={picker.agents.rows.filter(a => a.state === "active" || a.state === "paused")
+            .map(a => ({ id: a.id, name: who({ type: "agent", id: a.id }) }))} more={<More query={picker.agents} />}
           onGuidance={row => setSent(current => [row, ...current.filter(m => m.id !== row.id)])} />}
         <Section title={translateUi("Messages")} query={messages} empty={translateUi("No messages yet.")}
           recent={sent.map(m => messageRow(listed.get(m.id) ?? m))}>
@@ -1014,6 +1058,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
         : translateUi("Passed on by {{name}}", { name: who(previous) })),
       reason,
     ].filter(Boolean).join(" · ")}</p>}
+    {q.pass_note && <p className={prose}>{translateUi("Agent note")} · <bdi>{q.pass_note}</bdi></p>}
     {q.body.kind === "decision" && q.body.reason && <p className="type-secondary-emphasis">{stopReason(q.body.reason)}</p>}
     {q.body.kind === "routing" && q.body.unclaimed && <p className="type-secondary-emphasis">{stopReason("unclaimed")}</p>}
     <p className={prose}>{q.body.text ?? q.body.detail ?? q.body.declined_reason ?? label(q.body.kind)}</p>

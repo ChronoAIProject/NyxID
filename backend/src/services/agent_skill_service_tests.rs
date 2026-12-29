@@ -330,16 +330,13 @@ impl OrnnReader for Registry {
 #[tokio::test]
 async fn skill_card_labels_use_only_matching_reader_metadata() {
     let mut registry = Registry::new();
-    let fallback = format!("{ID} @ 1.0");
+    let fallback = "Skill unavailable @ 1.0";
     assert_eq!(
         review_label(&registry, ID, Some("1.0")).await,
-        format!("example @ 1.0\n  {ID}")
+        "example @ 1.0"
     );
     registry.meta = json!({"items":[{"version":"1.0"}]});
-    assert_eq!(
-        review_label(&registry, ID, None).await,
-        format!("example\n  {ID}")
-    );
+    assert_eq!(review_label(&registry, ID, None).await, "example");
     for bad in [
         json!({"guid":"another"}),
         json!({"version":"2.0"}),
@@ -350,7 +347,7 @@ async fn skill_card_labels_use_only_matching_reader_metadata() {
     }
     registry.deny = true;
     assert_eq!(review_label(&registry, ID, Some("1.0")).await, fallback);
-    assert_eq!(review_label(&registry, ID, None).await, ID);
+    assert_eq!(review_label(&registry, ID, None).await, "Skill unavailable");
     assert!(
         registry
             .calls
@@ -1442,7 +1439,7 @@ async fn preload_only_additions_follow_change_mode_and_webhook_policy() {
         proposed.skills[0].name = "unverified-name".into();
         let summary = choices.summary(&reader, &current, &proposed).await;
         assert!(!summary.contains("unverified-name"));
-        assert!(summary.contains(&format!("\nexample @ 1.0\n  {ID}\n  Preload ")));
+        assert!(summary.contains("\nexample @ 1.0\n  Preload "));
         let result = set_for_chat(
             db, &reader, &f.chat, &current, &selection, &choices, &args, &summary,
         )

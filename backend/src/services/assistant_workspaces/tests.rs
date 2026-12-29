@@ -1337,6 +1337,7 @@ async fn planning_facts_are_loaded_from_the_item_not_from_user_input_or_extra_fi
         ("completed", false),
         ("working", true),
         ("future_status", true),
+        ("new_final", false),
         ("failed", false),
         ("rejected", false),
         ("canceled", false),
@@ -1355,7 +1356,7 @@ async fn planning_facts_are_loaded_from_the_item_not_from_user_input_or_extra_fi
             ),
             (
                 format!("work-items/{PARENT}"),
-                json!({"status":status,"goal":"private"}),
+                json!({"status":status,"goal":"private","closed_at":(status=="new_final").then_some("2026-01-01T00:00:00Z")}),
             ),
         ] {
             Mock::given(method("GET"))
@@ -2761,3 +2762,107 @@ async fn board_costs_exclude_siblings_and_do_not_total_a_hidden_part() {
     state.db.drop().await.unwrap();
 }
 mod page_reads;
+
+#[tokio::test]
+async fn directed_comment_checks_version_and_never_retries_without_the_recipient() {
+    for modern in [false, true] {
+        let server = MockServer::start().await;
+        let (state, auth) = fixture(&server.uri()).await;
+        let person = Person::authenticated(&auth).unwrap();
+        let mut ready = json!({"status":"ready"});
+        if modern {
+            ready["version"] = json!("1.0.0-draft.10");
+        }
+        Mock::given(path("/readyz"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ready))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resource = format!("/v1/workspaces/{WS}/work-items/{ITEM}/comments");
+        Mock::given(method("POST"))
+            .and(path(&resource))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(json!({"code":"invalid_request"})),
+            )
+            .expect(u64::from(modern))
+            .mount(&server)
+            .await;
+        let action = json!({"kind":"comment","item":ITEM,"text":"For the next run","mentioned_agents":[AGENT]});
+        let cached = operations::contract::available(&state).await;
+        assert_eq!(cached, modern);
+        let error = operations::change(
+            &state,
+            person,
+            request_change(action.clone(), Uuid::new_v4()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            if modern {
+                operations::Error::Invalid
+            } else {
+                operations::Error::Changed
+            }
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests[0].headers.get("authorization").is_none());
+        if modern {
+            assert_eq!(
+                requests[1].body_json::<Value>().unwrap()["mentioned_agents"],
+                json!([AGENT])
+            );
+            server.reset().await;
+            Mock::given(path("/readyz"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status":"ready"})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert!(!operations::contract::available(&state).await);
+        }
+        state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn comment_search_preserves_the_starting_comment_past_an_empty_page() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let start = "cmt_00000000000000000000000000";
+    Mock::given(path("/readyz"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"status":"ready","version":"1.0.0"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let resource = format!("/v1/workspaces/{WS}/work-items/{ITEM}/comments");
+    Mock::given(method("GET")).and(path(resource)).and(query_param("q","方向")).and(query_param("from_comment_id",start))
+        .respond_with(|req:&wiremock::Request| {
+            let data = if req.url.query_pairs().any(|(k,v)| k=="cursor" && v=="later") {
+                json!({"items":[{"id":"cmt_00000000000000000000000001","author":{"type":"agent","id":AGENT},
+                    "mentioned_agents":[AGENT],"text":"方向","created_at":"2026-12-28T04:00:00Z"}]})
+            } else {json!({"items":[],"next_cursor":"later"})};
+            ResponseTemplate::new(200).set_body_json(data)
+        }).expect(2).mount(&server).await;
+    let read = serde_json::from_value(
+        json!({"workspace":WS,"view":"comments","item":ITEM,"q":" 方向 ","from_comment_id":start}),
+    )
+    .unwrap();
+    let got = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(got["items"][0]["text"], "方向");
+    assert_eq!(got["items"][0]["mentioned_agents"][0], AGENT);
+    for view in ["work", "item", "agents"] {
+        let bad = serde_json::from_value(
+            json!({"workspace":WS,"view":view,"item":ITEM,"from_comment_id":start}),
+        )
+        .unwrap();
+        assert_eq!(
+            operations::read(&state, person, bad).await,
+            Err(operations::Error::Invalid)
+        );
+    }
+    state.db.drop().await.unwrap();
+}

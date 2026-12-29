@@ -1,3 +1,4 @@
+import { passReason } from "@/lib/assistant/workspace-question";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { Actor, Agent, Item } from "@/schemas/assistant_workspaces";
@@ -14,27 +15,6 @@ export function offlineLabel(lastSeen?: string | null) {
   return t("Offline · Last seen {{time}}", { time });
 }
 
-export function passReason(code?: string | null) {
-  if (code == null) return undefined;
-  switch (code) {
-    case "no_credit": return t("Not enough credits");
-    case "agent_stopped": return t("The agent is unavailable.");
-    case "no_model": return t("No model is available.");
-    case "limit_reached": return t("Limit reached");
-    case "took_too_long": return t("The agent ran out of time.");
-    case "cannot_judge": return t("The agent could not decide from the available information.");
-    case "needs_person": return t("A person needs to decide.");
-    case "no_answer_in_time": return t("No answer arrived in time.");
-    case "gone": return t("The agent or person is no longer available.");
-    case "no_access": return t("The agent did not have access.");
-    case "disconnected": return t("The agent was offline or had no working workspace connection.");
-    case "not_independent": return t("Someone who did not work on the result must review it.");
-    case "not_coordinator": return t("The agent is no longer the coordinator.");
-    case "other": return t("The agent could not answer.");
-    default: return t("The question moved.");
-  }
-}
-
 export function myAsk(asks: Ask[], me?: string | null, unknownReview?: boolean) {
   return asks.find(a => a.id && me && a.to.type === "member" && a.to.id === me &&
     (a.kind === "question" || a.kind === "routing" || a.kind === "decision" || (a.kind === "review" && !unknownReview)))?.id;
@@ -49,7 +29,33 @@ export function waiting(asks: Ask[], me: string | null | undefined, who: (a: Act
   return [person, ...reasons].join(" · ");
 }
 
-const done = new Set(["completed", "canceled", "rejected"]);
+const legacyDone = new Set(["completed", "canceled", "rejected"]);
+
+// Guild names no reason in the plan. Work that is waiting without an open
+// ask or hold waits for its parts. A NyxID coordinator keeps its run between
+// turns, so it also waits whenever none of its turns is running.
+export function awaitedParts(items: TreeItem[], nyxid: (agent: string) => boolean) {
+  const rows = new Map(items.map(i => [i.id, i]));
+  const waits = (i: TreeItem) => !i.local_working && !i.service_wait && !i.asks.length && !i.asks_left_out &&
+    (i.status === "waiting" ? !i.holds.length && !i.approval_owner && !i.approval_review
+      : i.status === "working" && i.holder?.type === "agent" && !!i.holder.id && nyxid(i.holder.id));
+  return new Set(items.filter(i => {
+    const parent = i.parent_id ? rows.get(i.parent_id) : undefined;
+    return parent && parent !== i && waits(parent) && !(i.closed ?? legacyDone.has(i.status)) && i.status !== "failed";
+  }).map(i => i.id));
+}
+
+// Who a piece of work waits for, once per person or agent.
+export function askedParties(item: TreeItem) {
+  const parties = new Map<string, { to: Actor; kinds: string[] }>();
+  for (const ask of item.asks) {
+    const key = ask.to.type + ":" + (ask.to.id ?? "");
+    const party = parties.get(key) ?? { to: ask.to, kinds: [] };
+    if (!party.kinds.includes(ask.kind)) party.kinds.push(ask.kind);
+    parties.set(key, party);
+  }
+  return [...parties].map(([key, party]) => ({ id: `${item.id}/${key}`, ...party }));
+}
 
 // Only hide whole finished subtrees. A cycle cannot enter the leaf queue.
 export function finishedParts(items: TreeItem[]) {
@@ -60,7 +66,7 @@ export function finishedParts(items: TreeItem[]) {
   const finished = new Set<string>();
   while (stack.length) {
     const item = stack.pop()!;
-    if (!item.parent_id || !done.has(item.status) || finished.has(item.id)) continue;
+    if (!item.parent_id || item.status === "failed" || !(item.closed ?? legacyDone.has(item.status)) || finished.has(item.id)) continue;
     finished.add(item.id);
     const parent = rows.get(item.parent_id);
     if (!parent) continue;
@@ -90,7 +96,7 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
   const reviews = new Map<string, string>();
   for (const wait of waits) {
     const item = items.get(wait.item);
-    if (item && (done.has(item.status) || item.status === "failed")) continue;
+    if (item && (legacyDone.has(item.status) || item.status === "failed" || item.closed_at)) continue;
     if (wait.kind === "review" && wait.to.type === "agent" && wait.to.id) reviews.set(wait.to.id, wait.item);
     const list = asks.get(wait.item) ?? [];
     list.push(wait);
@@ -107,7 +113,7 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
   const shown = new Set<string>();
   for (const need of needs) {
     const item = need.item && items.get(need.item);
-    if (item && (done.has(item.status) || item.status === "failed")) continue;
+    if (item && (legacyDone.has(item.status) || item.status === "failed" || item.closed_at)) continue;
     if (need.item) shown.add(need.item);
     place({ item: need.item, key: need.key, text: t("Waiting for you"), ask: need.ask_id, card: need.approval_review?.card },
       need.department_id);

@@ -121,6 +121,13 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
   const access = form.watch("access");
   const changed = (!!mode && mode !== agent.mode) || access !== (agent.access ?? "owner");
   const confirmed = card.confirmed_agents.includes(agent.ref);
+  const role = card.open_roles?.find(r => r.ref === agent.ref);
+  if (role) return <>
+    <SheetTitle>{t("Open role")} · <bdi>{role.title}</bdi></SheetTitle>
+    <p className="my-3 type-body">{role.job}</p>
+    <p className="type-secondary">{role.needs.join(" · ")}</p>
+    {submit && <Button variant="quiet" onClick={edit} disabled={pending}>{t("Replace agent")}</Button>}
+  </>;
   const assigners = agent.assigners.map(ref => {
     const name = card.agents.find(a => a.ref === ref)!.name;
     return ref === card.plan.coordinator ? t("{{name}} (coordinator)", { name }) : t("{{name}} (lead)", { name });

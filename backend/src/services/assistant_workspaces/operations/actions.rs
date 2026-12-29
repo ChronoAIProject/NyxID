@@ -86,7 +86,7 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
             let w = facts.item(&key).await?;
             if w.workspace_id != ws
                 || (w.key != key && w.id.as_str() != key)
-                || !w.status.is_terminal()
+                || !crate::services::guild::work_over(&w)
             {
                 return Err(Error::Changed);
             }
@@ -221,7 +221,11 @@ async fn original(
             .send(state, person)
             .await?,
     )?;
-    if w.workspace_id != *ws || w.id != *item || w.revision != revision || !w.status.is_terminal() {
+    if w.workspace_id != *ws
+        || w.id != *item
+        || w.revision != revision
+        || !crate::services::guild::work_over(&w)
+    {
         return Err(Error::Changed);
     }
     Ok(w)

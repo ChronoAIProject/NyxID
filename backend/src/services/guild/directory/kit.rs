@@ -49,6 +49,13 @@ async fn exercise() {
     let url = format!("http://{address}");
     let (mut state, owner, agent) = setup().await;
     flags_on(&state.db).await;
+    state.workspaces = Some(crate::services::assistant_workspaces::Config::for_test(
+        &url,
+    ));
+    let modern = crate::services::assistant_workspaces::supports_current_contract(&state).await;
+    if let Ok(expected) = std::env::var("GUILD_TEST_EXPECT_VERSION") {
+        assert_eq!(modern, expected == "present");
+    }
     let host = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let destination = format!("http://{}/guild/events", host.local_addr().unwrap());
     let base = Client::new(
@@ -61,17 +68,24 @@ async fn exercise() {
     );
     let person = base.with(Credential::Bearer(format!("dev-person-{owner}")));
     let principal = Uuid::new_v4().to_string();
+    let mut input = json!({"name":"Team","owner":{"type":"person","id":owner},"key_prefix":"KIT"});
+    if modern {
+        input["external_id"] = json!("nyxid.ai:kit");
+    }
     let workspace = person
-        .create_workspace(
-            &serde_json::from_value(json!({
-                "name":"Team","owner":{"type":"person","id":owner},"key_prefix":"KIT"
-            }))
-            .unwrap(),
-            "workspace",
-        )
+        .create_workspace(&serde_json::from_value(input).unwrap(), "workspace")
         .await
         .unwrap()
         .id;
+    if modern {
+        let found = person.get_my_workspaces().await.unwrap();
+        assert!(
+            found
+                .workspaces
+                .iter()
+                .any(|p| p.id == workspace && p.external_id.as_deref() == Some("nyxid.ai:kit"))
+        );
+    }
     let made = person
         .create_runtime(
             &serde_json::from_value(json!({
@@ -161,12 +175,6 @@ async fn exercise() {
         )
         .await
         .unwrap();
-    let modern = person
-        .get_work_item(&workspace, topic.id.as_str())
-        .await
-        .unwrap()
-        .comment_count
-        .is_some();
     if modern {
         person
             .put_participant(&workspace, &topic.id, &remote)
@@ -185,15 +193,40 @@ async fn exercise() {
         )
         .await
         .unwrap();
+    let mut note = json!({"text":"Look here","mentions":[]});
+    if modern {
+        note["mentioned_agents"] = json!([remote]);
+    }
     let posted = person
         .create_comment(
             &workspace,
             &work.id,
-            &serde_json::from_value(json!({"text":"Look here","mentions":[]})).unwrap(),
+            &serde_json::from_value(note).unwrap(),
             "note",
         )
         .await
         .unwrap();
+    assert_eq!(posted.mentioned_agents.len(), usize::from(modern));
+    let count = person
+        .get_work_item(&workspace, work.id.as_str())
+        .await
+        .unwrap()
+        .comment_count;
+    if std::env::var_os("GUILD_TEST_EXPECT_VERSION").is_some() {
+        assert_eq!(count, modern.then_some(1));
+    }
+    if modern && count.is_some() {
+        let q = guild_client::contract::work::CommentQuery {
+            q: Some("here".into()),
+            from_comment_id: Some(posted.id.clone()),
+            ..Default::default()
+        };
+        let comments = person
+            .list_comments(&workspace, &work.id, &q)
+            .await
+            .unwrap();
+        assert_eq!(comments.items, vec![posted.clone()]);
+    }
     let jobs = state
         .db
         .collection::<mongodb::bson::Document>(guild_run::COLLECTION_NAME);
@@ -216,6 +249,7 @@ async fn exercise() {
     let input = driver.reports.lock().unwrap()[0].clone();
     assert!(input.contains(posted.id.as_str()));
     assert_eq!(input.contains(earlier.id.as_str()), modern);
+    assert_eq!(input.contains("for_you"), modern);
     let done = person
         .get_work_item(&workspace, work.id.as_str())
         .await

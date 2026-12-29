@@ -2328,6 +2328,19 @@
       }
     }
   ],
+  "workspace_templates": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "template_id": "fixture-value",
+      "generation": 1,
+      "current": true,
+      "visibility": "private",
+      "phase": "template",
+      "sealed": {"$binary": {"base64": "AQ==", "subType": "00"}},
+      "created_at": {"$date": {"$numberLong": "1700000000000"}}
+    }
+  ],
   "workspace_proposals": [
     {
       "_id": "fixture-value",

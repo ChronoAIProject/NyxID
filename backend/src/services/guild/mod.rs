@@ -57,6 +57,12 @@ use guild_client::contract::{
     view::TeamDepartment,
 };
 
+/// The timestamp covers future states. Keep known terminal states for
+/// snapshots from older senders that omitted it.
+pub(crate) fn work_over(item: &guild_client::contract::work::WorkItem) -> bool {
+    item.is_over() || item.status.is_terminal()
+}
+
 pub(crate) fn stopped(
     conflict: Option<&guild_client::contract::error::Conflict>,
     legacy: Option<&serde_json::Value>,

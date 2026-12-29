@@ -3968,6 +3968,7 @@ async fn cards_decided_during_a_turn_are_reported_to_the_next_turn_exactly_once(
         voice_request_id: None,
         continuation_receipt_id: None,
         workspace_origin: None,
+        requested_skill_id: None,
         skill_selection: None,
         operation_selection: None,
         operation_contract_digest: None,

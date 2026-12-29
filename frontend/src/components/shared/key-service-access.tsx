@@ -1,9 +1,10 @@
 import type { translateUi } from "@/i18n/use-ui-translation";
 import type { KeyServiceReview } from "@/schemas/assistant-nyxagent";
 
-export function KeyServiceAccess({ services, t }: {
+export function KeyServiceAccess({ services, t, compact = false }: {
   readonly services: readonly KeyServiceReview[];
   readonly t: typeof translateUi;
+  readonly compact?: boolean;
 }) {
   return (
     <ul className="divide-y divide-line border-y border-line">
@@ -15,7 +16,8 @@ export function KeyServiceAccess({ services, t }: {
             <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
               <span className="min-w-0 font-medium text-foreground">
                 {name || slug}
-                {name && name.toLowerCase() !== slug.toLowerCase() && (
+                {name && name.toLowerCase() !== slug.toLowerCase() &&
+                  (!compact || services.some(other => other.slug !== slug && other.name === name)) && (
                   <span className="font-normal text-muted-foreground"> · {slug}</span>
                 )}
               </span>

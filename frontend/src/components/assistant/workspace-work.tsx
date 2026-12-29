@@ -5,13 +5,14 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import type { Item } from "@/schemas/assistant_workspaces";
 import { creditHelp, creditNote, spend } from "./workspace-activity/format";
 
-export function WorkSearch({ value, search }: { value: string; search: (q: string) => void }) {
+export function WorkSearch({ value, search, comments }: { value: string; search: (q: string) => void; comments?: boolean }) {
   const { t } = useUiTranslation();
+  const label = comments ? t("Search comments") : t("Search by title or key");
   const form = useAppForm({ defaultValues: { q: value } });
   return <form role="search" className="flex flex-wrap items-center gap-2"
     onSubmit={form.handleSubmit(({ q }) => search(q.trim()))}>
-    <Input className="min-w-40 flex-1" type="search" maxLength={200} aria-label={t("Search by title or key")}
-      placeholder={t("Search by title or key")} {...form.register("q", {
+    <Input className="min-w-40 flex-1" type="search" maxLength={200} aria-label={label}
+      placeholder={label} {...form.register("q", {
         onChange: event => { if (value && !event.target.value) search(""); },
       })} />
     <Button type="submit" size="sm">{t("Search")}</Button>

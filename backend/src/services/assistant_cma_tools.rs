@@ -564,8 +564,8 @@ pub async fn execute(
         ));
     }
     let summary = format!(
-        "Copy this conversation's attachment to CMA Agent {}",
-        row.cma_agent_id
+        "Copy this conversation's attachment to CMA agent {}",
+        super::assistant_card_text::label(&row.label)
     );
     let tool = "nyxid__cma_save_attachment";
     let gate = acks::confirmation_needed(

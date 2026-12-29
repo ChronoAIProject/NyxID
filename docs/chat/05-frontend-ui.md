@@ -964,8 +964,10 @@ supported. Manual creation and the setup editor use the existing starts
 range. Show the cost implication and every old and new value on the
 signed-in chat action. Keep a spending review distinct from a start-only
 review so an older page cannot confirm a change it did not display.
-For work held by a limit, show the full meters and their reset times in
-Activity and work details. Offer settings only to workspace managers.
+For work held by a limit, prefer the item's reported limit, its scope, visible use and time
+when room returns. Fall back to the full meters in Activity and work
+details when a precise reason is absent.
+Offer settings only to people who can change the workspace start limit.
 When adding agents to an existing runner file, copy only the `[[agents]]`
 sections and restart the runner. For an existing agent, explain how
 to edit `name`, `description` and `offered_by` while keeping its ID.
@@ -986,9 +988,16 @@ then **Last seen a moment ago** for the first minute and the local date
 and time thereafter. **Create work** names the computer by its owner.
 Connection health and assignment obstacles remain separate.
 
-An open question or review offers a response to its recipient. Treat an
-unfamiliar work status as open. Start and assignment still require their
-specific statuses.
+An open question or review offers a response to its recipient. Translate
+the reason a question moved and keep any agent note in its original
+words. Show a queued offline assignment's reported deadline in local
+time, or the approximate default if absent. Use `closed_at` or the map's
+`closed` flag for an unfamiliar work status. Start and assignment still
+require their specific statuses. When the count is available, **Search comments** searches the discussion.
+**Open at this comment** opens a link starting at that comment without the
+search text. **Show all comments** returns to the whole discussion.
+A comment can name agents when the
+item offers that option. Keep the names distinct from live guidance.
 A [restart pause](14-guild.md#assistant-workspaces) offers **Resume work**
 with a warning that earlier actions can repeat. A new pause requires a new
 confirmation. The receiver enforces each action. A refusal explains the reason and refreshes
@@ -1301,7 +1310,10 @@ action as the List, even when the work is outside the recent pages.
 Keep the worker's own task and agent-directed waits on the worker.
 
 Work connects a goal to its parts with solid arrows. Dashed arrows point
-from waiting work to its blockers, including outside work. Cards identify
+from waiting work to what it waits for: its blockers, including outside
+work, the open parts of a lead or NyxID coordinator with no turn running,
+and each person or agent with an open ask or review. That last group is
+drawn as a small dashed card below the work. Cards identify
 handoffs, asks and reviewers. Summarize the newest 20 questions per item
 and show how many older questions remain open. The tree view lists dependencies in words.
 Desktop supports pan, zoom and fit. Phones use the indented tree.
@@ -1443,7 +1455,10 @@ The assistant **Approvals** page combines service requests with the person's
 loaded requests by expiry. History groups decisions and expirations by local
 day. **Open in chat** leads to the source conversation and card or its group,
 including when a different thread received the notification. The chat retains
-its existing review and decision controls. A workspace message card shows
+its existing review and decision controls. A hidden workspace execution
+opens a review with the agent's name and the linked card. It has no composer,
+machine controls or model selector. The full request keeps identifiers and
+available exact arguments under collapsed **Details**. A workspace message card shows
 the recipient, workspace and literal message with spacing and line breaks
 preserved. Long messages use the full review before Allow. Both tabs offer more chat cards
 when the server returns a cursor. A trailing plus on the waiting count marks

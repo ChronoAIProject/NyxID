@@ -111,8 +111,15 @@ export const serviceWork = {
     item: itemId, agent: id("agt"), service: z.string(), since: z.iso.datetime({ offset: true }),
   }).optional(),
 };
+export const heldLimit = z.object({
+  reason: z.string(), limit: counter, used: counter.nullish(), resets_at: z.string().nullish(),
+  department_id: id("dep").nullish(), work_item_id: itemId.nullish(), agent_id: id("agt").nullish(),
+});
 export const workItem = z.object({
   ...serviceWork,
+  unclaimed_until: z.string().nullish(),
+  comment_count: z.number().int().nonnegative().nullish(),
+  used_up_limit: heldLimit.nullish(), can_mention_agents: z.boolean().optional(),
   revision: z.number().int().positive().optional(),
   due_at: z.string().nullish(),
   updated_at: z.string().nullish(),
@@ -143,10 +150,10 @@ export const message = z.object({
   text: z.string(), created_at: z.string(), state: z.string().optional(), taken_by: id("run").nullish(),
 });
 export type WorkspaceMessage = z.infer<typeof message>;
-export const comment = z.object({ id: id("cmt"), author: actor, text: z.string(), created_at: z.string() });
+export const comment = z.object({ mentioned_agents: z.array(id("agt")).optional(), id: id("cmt"), author: actor, text: z.string(), created_at: z.string() });
 export const question = z.object({
   local_wait: localWait,
-  id: id("ask"), from: actor, to: actor, state: z.string(), pass_reason: z.string().nullish(), escalated_from: actor.nullish(),
+  id: id("ask"), from: actor, to: actor, state: z.string(), pass_reason: z.string().nullish(), pass_note: z.string().nullish(), escalated_from: actor.nullish(),
   body: z.object({
     kind: z.string(), round: z.number().int().positive().optional(), text: z.string().optional(), choices: z.array(z.string()).optional(),
     options: z.array(z.string()).optional(), unclaimed: z.boolean().optional(),
@@ -252,7 +259,7 @@ export type Action =
   | { kind: "settings"; starts?: number; goal_credits?: string; period_credits?: string; name: string; revision: number; access?: Access;
       coordinator?: { action: "remove" } | { action: "appoint"; agent: string; reads_all: true; grant?: string } }
   | { kind: "create"; title: string; goal: string; assignee?: string }
-  | { kind: "comment"; item: string; text: string }
+  | { kind: "comment"; item: string; text: string; mentioned_agents?: string[] }
   | { kind: "guidance"; item: string; run: string; text: string }
   | { kind: "connect_nyxid" }
   | { kind: "start"; item: string }

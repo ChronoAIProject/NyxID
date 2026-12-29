@@ -166,7 +166,73 @@ impl From<String> for Notice {
     }
 }
 
-async fn question(a: &Access, title: &str, data: &Value, language: Language) -> Notice {
+// Only a server line can introduce the reason. The note stays quoted
+// and indented, including if it looks like a link or a reply command.
+fn movement(line: &mut String, data: &Value, language: Language) {
+    if data["passed_on"] != true {
+        return;
+    }
+    if language != English {
+        let traditional = language == Traditional;
+        let (cn, tw) = match data["pass_reason"].as_str() {
+            Some("no_credit") => ("额度不足。", "額度不足。"),
+            Some("agent_stopped") => ("智能体不可用。", "代理程式無法使用。"),
+            Some("no_model") => ("没有可用模型。", "沒有可用模型。"),
+            Some("limit_reached") => ("已达到上限。", "已達到上限。"),
+            Some("took_too_long") => ("智能体超时了。", "代理程式逾時了。"),
+            Some("cannot_judge") => ("智能体无法判断结果。", "代理程式無法判斷結果。"),
+            Some("needs_person") => ("需要由人来回答。", "需要由人來回答。"),
+            Some("no_answer_in_time") => ("未能及时收到回答。", "未能及時收到回答。"),
+            Some("gone") => ("原接收者已离开。", "原接收者已離開。"),
+            Some("no_access") => ("原接收者没有权限。", "原接收者沒有權限。"),
+            Some("disconnected") => (
+                "智能体已离线或未连接工作区。",
+                "代理程式已離線或未連線至工作區。",
+            ),
+            Some("not_independent") => (
+                "需要由未参与这项工作的人审核。",
+                "需要由未參與這項工作的人審核。",
+            ),
+            Some("not_coordinator") => ("智能体已不再是协调员。", "代理程式已不再是協調員。"),
+            Some("other") => ("智能体无法回答。", "代理程式無法回答。"),
+            _ => ("", ""),
+        };
+        line.push_str(if traditional {
+            "\n問題已轉交。"
+        } else {
+            "\n问题已转交。"
+        });
+        line.push_str(if traditional { tw } else { cn });
+        if let Some(note) = data["pass_note"].as_str() {
+            line.push_str(if traditional {
+                "代理程式備註："
+            } else {
+                "智能体备注："
+            });
+            line.push_str(&quote(note, language));
+        }
+        return;
+    }
+    line.push_str("\nThe question moved.");
+    if let Some(why) = data["previous_recipient"].as_str() {
+        line.push_str(&format!(" The previous recipient {why}."));
+    }
+    agent_note(line, data);
+}
+
+fn agent_note(line: &mut String, data: &Value) {
+    if let Some(note) = data["pass_note"].as_str() {
+        line.push_str(&format!(" Agent note: {}", quoted(note)));
+    }
+}
+
+async fn question(
+    a: &Access,
+    title: &str,
+    data: &Value,
+    language: Language,
+    context: &str,
+) -> Notice {
     let who = sender(a, &data["sender"], language).await;
     let text = quote(data["question"].as_str().unwrap_or_default(), language);
     let mut line = Notice::default();
@@ -197,6 +263,8 @@ async fn question(a: &Access, title: &str, data: &Value, language: Language) -> 
             Traditional => format!(" 可選答案：{}。", choices.join("、")),
         });
     }
+    line.text.push_str(context);
+    movement(&mut line.text, data, language);
     line
 }
 
@@ -214,17 +282,16 @@ pub(super) async fn part_question(
         Simplified => format!(" 这是{goal}的一部分。"),
         Traditional => format!(" 這是{goal}的一部分。"),
     };
-    let mut line = question(a, &part, data, language).await;
-    line.text.push_str(&context);
+    let mut line = question(a, &part, data, language, &context).await;
     if !safe(&line.text) {
         line = question(
             a,
             &part,
             &json!({"sender":data["sender"], "question":withheld(language)}),
             language,
+            &context,
         )
         .await;
-        line.text.push_str(&context);
         if !safe(&line.text) {
             return withheld(language).to_owned().into();
         }
@@ -254,12 +321,12 @@ async fn work(a: &Access, title: &str, data: &Value, language: Language) -> Noti
         return notice;
     }
     if data["question"].is_string() {
-        return question(a, &title, data, language).await;
+        return question(a, &title, data, language, "").await;
     }
     if let Some(questions) = data["questions"].as_array() {
         let mut lines = Vec::new();
         for batch in questions.chunks(4) {
-            let reads = batch.iter().map(|q| question(a, &title, q, language));
+            let reads = batch.iter().map(|q| question(a, &title, q, language, ""));
             lines.extend(futures::future::join_all(reads).await);
         }
         for mut line in lines {
@@ -356,6 +423,12 @@ async fn work(a: &Access, title: &str, data: &Value, language: Language) -> Noti
             Traditional => format!("{title}已被拒絕。"),
         }
         .into(),
+        _ if data["closed"] == true => match language {
+            English => format!("{title} has ended."),
+            Simplified => format!("{title}已结束。"),
+            Traditional => format!("{title}已結束。"),
+        }
+        .into(),
         _ => match language {
             English => format!("There is an update about {title}."),
             Simplified | Traditional => format!("{title}有新消息。"),
@@ -406,6 +479,9 @@ async fn answer(a: &Access, reply: &answers::Reply, topic: &str) -> Notice {
         notice
             .text
             .push_str(&format!(" answered your question{topic}. {}", quoted(text)));
+        if data["previous_recipient"].is_string() || data["pass_note"].is_string() {
+            movement(&mut notice.text, data, English);
+        }
         return notice;
     }
     notice.text = if data["state"] == "canceled" {
@@ -421,6 +497,7 @@ async fn answer(a: &Access, reply: &answers::Reply, topic: &str) -> Notice {
         notice.speaker(a, &who, id);
         notice.text.push_str(&format!(" {why}."));
     }
+    agent_note(&mut notice.text, data);
     notice
 }
 

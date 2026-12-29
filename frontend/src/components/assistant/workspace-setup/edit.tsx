@@ -117,10 +117,14 @@ function validReporting(plan: Plan) {
   return true;
 }
 
-function validate(plan: Plan) {
+function vacant(agent: PlanAgent, card: Proposal) {
+  return agent.kind === "connected" && !agent.id && agent.name === undefined ? card.open_roles?.find(r => r.ref === agent.ref) : undefined;
+}
+
+function validate(plan: Plan, card: Proposal) {
   if (!plan.name.trim() || plan.agents.some(a => !a.job.trim()))
     return t("Enter a workspace name and a job for each agent.");
-  if (plan.agents.some(a => a.kind === "connected" && !a.id && !a.name?.trim())) return t("Enter an agent name.");
+  if (plan.agents.some(a => a.kind === "connected" && !a.id && !a.name?.trim() && !vacant(a, card))) return t("Enter an agent name.");
   const handles = plan.agents.filter(a => !a.id && a.kind !== "connected").map(a => a.name?.toLowerCase() ?? "");
   if (handles.some(name => !ASSISTANT_AGENT_NAME.test(name)) || new Set(handles).size !== handles.length)
     return t("Use a unique handle of 1–32 letters, numbers or hyphens. Start with a letter or number.");
@@ -161,9 +165,11 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
   const source = inventory.agents.find(a => agentKey(a) === agentKey(agent));
   const resolved = card.agents.find(a => a.ref === agent.ref && a.kind === agent.kind && a.id === agent.id);
   const external = agent.kind === "connected" || agent.kind === "cma";
-  const name = (a: PlanAgent) => a.name || inventory.agents.find(item => agentKey(item) === agentKey(a))?.name || kindName(a.kind);
+  const role = card.open_roles?.find(r => r.ref === agent.ref);
+  const open = vacant(agent, card);
+  const name = (a: PlanAgent) => a.name || vacant(a, card)?.title || inventory.agents.find(item => agentKey(item) === agentKey(a))?.name || kindName(a.kind);
   const options = (list: PlanAgent[]) => list.map(a => <option key={a.ref} value={a.ref}>{name(a)}</option>);
-  const problem = validate(plan);
+  const problem = validate(plan, card);
   const update = (a: PlanAgent) => form.setValue("agents", agents.map(item => item.ref === a.ref ? a : item));
   function remove(ref: string) {
     form.setValue("agents", agents.filter(a => a.ref !== ref));
@@ -180,18 +186,18 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
     const next: PlanAgent = {
       ref: replace?.ref ?? crypto.randomUUID(), job: replace?.job ?? "", services: [], skill_ids: [], machine_ids: [],
       ...(existing ? { kind: existing.kind, id: existing.id } :
-        { kind: value === "computer" ? "connected" : "new_specialist", name: "" }),
+        { kind: value === "computer" ? "connected" : "new_specialist", name: replace ? role?.name ?? "" : "" }),
     };
     if (replace) update(next);
     else form.setValue("agents", [...agents, next]);
     select(next.ref);
   }
-  function choices() {
+  function choices(computerOnly = false) {
     return <>
-      {inventory?.agents.filter(a => !agents.some(item => agentKey(item) === agentKey(a)) && (!a.organization || (a.organization.id === plan.organization_id && a.organization.can_publish))).map(a =>
+      {inventory?.agents.filter(a => (!computerOnly || a.kind === "connected" || a.kind === "cma") && !agents.some(item => agentKey(item) === agentKey(a)) && (!a.organization || (a.organization.id === plan.organization_id && a.organization.can_publish))).map(a =>
         <option value={agentKey(a)} key={agentKey(a)}>{a.name} · {a.organization ? t("Organization") : kindName(a.kind)}{!a.ready && " · " + t("Cannot take work yet")}</option>)}
       {inventory?.computer_available && <option value="computer">{t("Agent on your computer")}</option>}
-      <option value="new">{t("New specialist")}</option>
+      {!computerOnly && <option value="new">{t("New specialist")}</option>}
     </>;
   }
   return <>
@@ -245,7 +251,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           {agents.map(a => <div key={a.ref} className="flex items-center gap-2">
             <button type="button" className={`min-w-0 flex-1 cursor-pointer rounded-xl p-2 text-left type-body-strong ${selected === a.ref ? "bg-lilac-soft text-violet-deep" : "hover:bg-overlay"}`}
               aria-pressed={selected === a.ref} onClick={() => select(a.ref)}>
-              {name(a)} · {a.ref === coordinator ? t("Coordinator") : kindName(a.kind)}
+              {name(a)} · {a.ref === coordinator ? t("Coordinator") : vacant(a, card) ? t("Open role") : kindName(a.kind)}
               <span className="block truncate type-secondary">{a.job || t("Job required")}</span>
             </button>
             {a.ref !== coordinator && <Button variant="text" size="icon" onClick={() => remove(a.ref)}
@@ -260,10 +266,10 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
         <div key={agent.ref} className="space-y-3 rounded-2xl border border-line bg-slab p-3">
           <h4 className="type-body-strong">{name(agent)}</h4>
           <NativeSelect className={field} value="" aria-label={t("Replace agent")} onChange={e => choose(e.target.value, agent)}>
-            <option value="" disabled>{t("Replace agent")}</option>{choices()}
+            <option value="" disabled>{t("Replace agent")}</option>{choices(role?.needs_computer)}
           </NativeSelect>
           {hint(prefix, prefix+".id", prefix+".kind", prefix+".ref")}
-          {agent.kind === "connected" && !agent.id && (inventory?.computer_available ? <Label className="block">{t("Agent name")}
+          {!open && agent.kind === "connected" && !agent.id && (inventory?.computer_available ? <Label className="block">{t("Agent name")}
             <Input className={field} value={agent.name ?? ""} maxLength={32} onChange={e => update({ ...agent, name: e.target.value })} />
           </Label> : <p className="type-secondary text-ask">{t("Choose a live personal agent key or ask NyxBot to request one.")}</p>)}
           {!agent.id && agent.kind !== "connected" && <Label className="block">{t("Agent handle")}
@@ -277,7 +283,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           <Label className="block">{t("Agent job")}<Input className={field} value={agent.job} maxLength={240}
             onChange={e => update({ ...agent, job: e.target.value })} /></Label>
           {hint(prefix+".job")}
-          {card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment department={agent.kind !== "connected" && card.can_choose_department} organization={!!source?.organization} nyxbot={agent.kind === "nyxbot"}
+          {!open && card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment department={agent.kind !== "connected" && card.can_choose_department} organization={!!source?.organization} nyxbot={agent.kind === "nyxbot"}
             value={agent.access ?? (source?.organization ? "workspace" : "owner")} choose={access => update({ ...agent, access })} />}
           {source?.organization?.restricted_chat && <p>{t("Direct chat is restricted. Sharing can let more people give this agent work in this workspace.")}</p>}
           {!external && !source?.organization && <>
@@ -329,7 +335,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
             </Label>)}
           <Button variant="quiet" onClick={() => form.setValue("departments", departments.filter((_, j) => j !== i))}>{t("Remove department")}</Button>
         </fieldset>)}
-        {departments.length < 12 && <Button variant="quiet" disabled={agents.length < 2}
+        {departments.length < 16 && <Button variant="quiet" disabled={agents.length < 2}
           onClick={() => form.setValue("departments", [...departments, { name: "", lead: "", agents: [] }])}>
           <Plus />{t("Add department")}
         </Button>}

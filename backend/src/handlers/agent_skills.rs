@@ -2265,7 +2265,10 @@ pub(crate) async fn dispatch(
                     args["version"].as_str(),
                 ))
                 .await;
-                let summary = format!("Skill for {}:\n{label}", skills::line(&agent.name, 128));
+                let summary = format!(
+                    "Skill for {}:\n{label}",
+                    crate::services::assistant_card_text::label(&agent.name)
+                );
                 let (card, created) = Box::pin(acks::request_tracked(
                     db,
                     chat,
@@ -2833,7 +2836,7 @@ mod tests {
         };
         assert_eq!(
             skills::review_label(&CardReader(&labels), id, Some("1.0")).await,
-            format!("{id} @ 1.0")
+            "Skill unavailable @ 1.0"
         );
         assert_eq!(upstream.received_requests().await.unwrap().len(), before);
         assert_eq!(

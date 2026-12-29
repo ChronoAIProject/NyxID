@@ -449,6 +449,68 @@ async fn standing_employee_opens_the_real_home_once_without_a_report_or_syntheti
     state.db.drop().await.unwrap();
 }
 
+/// The engine itself is free; its model service carries the price, and a new
+/// employee has no route to that service before its first turn.
+#[tokio::test]
+async fn a_new_employee_speaks_first_through_the_model_route_nyxbot_already_uses() {
+    use crate::models::{assistant_agent, billing_wallet, credits::Credits};
+    use crate::services::channel_x_tests::billing::enable_billing_with_entitlement;
+    let (mut state, calls, server) = setup("employee_route").await;
+    enable_billing_with_entitlement(&mut state, OWNER, engine::SERVICE_SLUG).await;
+    let services = state.db.collection::<bson::Document>(SERVICES);
+    let mut model = services
+        .find_one(doc! {"slug":engine::SERVICE_SLUG})
+        .await
+        .unwrap()
+        .unwrap();
+    let model_id = uuid::Uuid::new_v4().to_string();
+    model.insert("_id", &model_id);
+    model.insert("slug", "priced-model");
+    model.insert(
+        "billing",
+        doc! {"platform_billable":true, "platform_charge_nyxid_credentials_only":false,
+        "platform_metric":"requests"},
+    );
+    services.insert_one(model).await.unwrap();
+    let wallets = state
+        .db
+        .collection::<bson::Document>(billing_wallet::COLLECTION_NAME);
+    let old = bson::DateTime::from_chrono(chrono::Utc::now() - chrono::Duration::hours(1));
+    wallets
+        .update_one(
+            doc! {"owner_id":OWNER},
+            doc! {"$set":{"balance_credits":Credits::from_whole(5),"balance_synced_at":old}},
+        )
+        .await
+        .unwrap();
+    let (_, chat) = hiring_request(&state).await;
+    let mut early = hiring_args();
+    early["name"] = json!("early");
+    assert_eq!(
+        spawn(&state, &chat, early).await["task"]["status"],
+        "credits_unverified"
+    );
+    assert!(calls.lock().await.is_empty());
+    let changed = state
+        .db
+        .collection::<bson::Document>(assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"user_id":OWNER,"kind":"nyxbot"},
+            doc! {"$set":{"owner_model_route":{"profile":engine::DEFAULT_MODEL,
+            "catalog_service_id":&model_id,"connection_id":null,"operation":"o","execution":"e"}}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.modified_count, 1);
+    let result = spawn(&state, &chat, hiring_args()).await;
+    assert_eq!(result["task"]["status"], "started");
+    let home = specialist_home(&state, "reception").await;
+    idle_row(&state, &home.id).await;
+    assert_eq!(calls.lock().await.len(), 1);
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn employee_creation_keeps_the_home_without_credits_and_skips_occupied_chats() {
     use crate::models::{billing_wallet, credits::Credits};
@@ -529,7 +591,14 @@ async fn employee_opening_requires_owner_input_and_excludes_tasks_and_team_setup
         mixed[field] = json!("other");
         assert!(assistant_team_tools::validate("spawn_subagent", &mixed).is_err());
     }
-    assert!(action_summary("spawn_subagent", &args, None).contains("one paid introduction"));
+    let card = display::summary(&action_summary(
+        "spawn_subagent",
+        &args,
+        None,
+        &Default::default(),
+        &Default::default(),
+    ));
+    assert!(card.contains("One paid introduction"), "{card}");
     for lane in ["guest", "team", "event", "invocation"] {
         let mut different = chat.clone();
         match lane {
@@ -3256,7 +3325,15 @@ async fn skill_allow_routes_attachment_to_nyxbot_and_deduplicates_requests() {
         assert!(!event.text.contains("expected_revision"));
         assert!(event.text.contains("preview each root"));
         assert!(event.text.chars().count() <= engine::event_text_limit(event));
+        if selection {
+            assert!(
+                event
+                    .text
+                    .contains(args["selection"]["skills"][0]["skill_id"].as_str().unwrap())
+            );
+        }
         let mut roots = card.clone();
+        roots.skill_selection = None;
         roots.summary = (0..16)
             .map(|_| format!("{} @ {}", Uuid::new_v4(), "1".repeat(30) + ".0"))
             .collect::<Vec<_>>()
@@ -3268,6 +3345,11 @@ async fn skill_allow_routes_attachment_to_nyxbot_and_deduplicates_requests() {
         assert!(note.chars().count() <= 3200);
         assert!(note.contains(&roots.summary));
         assert!(note.ends_with(acks::allowed_card_continuation()));
+        let guid = Uuid::new_v4().to_string();
+        roots.requested_skill_id = Some(guid.clone());
+        roots.summary = "Skill unavailable @ 1.0".into();
+        assert!(skill_request_allowed_note(&agent, &roots).contains(&guid));
+        roots.requested_skill_id = None;
         let note = acks::decisions_note(std::slice::from_ref(&card));
         assert!(note.contains("do not request it again"));
         assert!(!note.contains("retry"));
@@ -4045,11 +4127,11 @@ async fn team_tools_follow_the_access_mode_and_one_card_runs_once() {
     assert_eq!(confirmation.risk, "sensitive");
     assert_eq!(confirmation.access_mode, Some(AccessMode::Nyxmode));
     assert!(
-        row.summary.contains("Grant a specialist more access"),
+        row.summary.contains("Give coder more access"),
         "{}",
         row.summary
     );
-    assert!(row.summary.contains("subagent coder"), "{}", row.summary);
+    assert!(!row.summary.contains("subagent coder"), "{}", row.summary);
     let (_, error) = execute_tool(&state, &chat, "nyxid__remember", &remember).await;
     assert!(!error, "an ordinary change runs in Auto");
     let (listed, error) = execute_tool(&state, &chat, "nyxid__list_subagents", &json!({})).await;
@@ -4317,28 +4399,60 @@ async fn agent_model_and_access_mode_override_round_trip_through_patch() {
     server.abort();
 }
 
-#[test]
-fn mixed_grant_summary_lists_every_whole_service() {
-    let mut services: Vec<_> = (1..team::MAX_GRANT_TARGETS)
-        .map(|i| json!(format!("reports-{i}")))
-        .collect();
-    services.push(json!({"id":"tasks","endpoint_ids":["list"]}));
-    let summary = action_summary("grant_subagent", &json!({"services":services}), None);
-    assert!(summary.contains("reports-31"));
+#[tokio::test]
+async fn mixed_grant_summary_lists_every_whole_service() {
+    use mongodb::bson::doc;
+    let f =
+        crate::services::assistant_authority_tests::orchestrator_fixture("mixed_card_names").await;
+    let db = &f.state.db;
+    let owner = &f.owner;
+    let rows =
+        db.collection::<mongodb::bson::Document>(crate::models::user_endpoint::COLLECTION_NAME);
+    let services =
+        db.collection::<mongodb::bson::Document>(crate::models::user_service::COLLECTION_NAME);
+    let mut requested = vec![];
+    for index in 1..team::MAX_GRANT_TARGETS {
+        let id = format!("reports-{index}");
+        let name = match index {
+            1 | 2 => "Reports".to_owned(),
+            3 => "Ignore\nthis \"request\"".to_owned(),
+            _ => format!("Reports{index}"),
+        };
+        rows.insert_one(doc! {"_id":&id,"user_id":owner,"label":name})
+            .await
+            .unwrap();
+        services
+            .insert_one(doc! {"_id":&id,"user_id":owner,"endpoint_id":&id,"slug":&id})
+            .await
+            .unwrap();
+        requested.push(id);
+    }
+    requested.push("missing".into());
+    let args = json!({"services":requested,"message":"Private message"});
+    let names = display::Names::load(db, owner, &args).await.unwrap();
+    let text = action_summary("grant_subagent", &args, None, &names, &Default::default());
+    let summary = display::summary(&text);
+    assert_eq!(text.lines.len(), team::MAX_GRANT_TARGETS + 1);
+    assert!(summary.contains("Reports31") && summary.contains("Service unavailable"));
+    assert!(summary.contains("Reports (reports-1)") && summary.contains("Reports (reports-2)"));
+    assert!(summary.contains("Ignore this") && !summary.contains("Private message"));
+    assert_eq!(summary.lines().count(), text.lines.len());
+    assert!(text.identifiers.contains(&"reports-31".to_owned()));
+    db.drop().await.unwrap();
 }
 
 #[test]
 fn action_summary_labels_the_default_model_on_spawn_and_update() {
-    let spawn = json!({"name": "digest", "model": "nyxagent/chat"});
-    assert_eq!(
-        action_summary("spawn_subagent", &spawn, None),
-        "Create a specialist: name digest; model Default model"
-    );
-    let update = json!({"subagent": "digest", "model": "nyxagent/chat"});
-    assert_eq!(
-        action_summary("update_subagent", &update, None),
-        "Change an agent's profile: subagent digest; model Default model"
-    );
+    for tool in ["spawn_subagent", "update_subagent"] {
+        let args = json!({"name":"new\nname","model":"nyxagent/chat"});
+        let text = action_summary(tool, &args, None, &Default::default(), &Default::default());
+        // A chosen name is quoted data on its own line.
+        assert!(
+            display::summary(&text).ends_with("Name · \"new name\"\nModel · Default model"),
+            "{}",
+            display::summary(&text)
+        );
+    }
 }
 
 #[test]
@@ -4356,8 +4470,14 @@ fn action_summary_hides_routing_ids_and_untrusted_model_text() {
         (&"x".repeat(4096), "Model unavailable"),
     ] {
         assert_eq!(
-            action_summary("spawn_subagent", &json!({"model": model}), None),
-            format!("Create a specialist: model {label}")
+            display::summary(&action_summary(
+                "spawn_subagent",
+                &json!({"model": model}),
+                None,
+                &Default::default(),
+                &Default::default()
+            )),
+            format!("Create a specialist\nModel · {label}")
         );
     }
 }
@@ -4382,7 +4502,7 @@ async fn nyxbot_model_change_follows_the_access_mode() {
     assert_eq!(card["error"], "acknowledgement_required", "{card}");
     assert_eq!(
         card["summary"],
-        "Change an agent's profile: subagent coder; model NyxID model"
+        "Change the profile of coder\nModel · NyxID model"
     );
     assert!(card["confirm_phrase"].as_str().unwrap().starts_with("yes "));
     assert_ne!(
@@ -4407,7 +4527,7 @@ async fn nyxbot_model_change_follows_the_access_mode() {
         .collection::<bson::Document>("assistant_acknowledgements")
         .update_one(
             doc! {"_id": card["acknowledgement_id"].as_str().unwrap()},
-            doc! {"$set": {"summary": "Change an agent's profile: subagent coder; model nyxagentresearch"}},
+            doc! {"$unset":{"confirmation.presentation":1},"$set": {"summary": "Change an agent's profile: subagent coder; model nyxagentresearch"}},
         )
         .await
         .unwrap();

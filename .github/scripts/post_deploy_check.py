@@ -279,7 +279,8 @@ def github_pages(endpoint):
 
 def successful_production_deploy(run, read):
     attempt = run["run_attempt"]
-    response = read(f"actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100")
+    # GitHub answers a full page of 100 with 502 once parts of the run were repeated.
+    response = read(f"actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=30")
     if response["total_count"] != len(response["jobs"]):
         return False
     jobs = [job for job in response["jobs"] if job["name"] == "deploy-production"]

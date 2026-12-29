@@ -443,9 +443,15 @@ pub async fn virtual_service_with_computer(
             })
             .filter(|name| *name != "draft_workspace_share" || sharing)
             .collect();
-        service
-            .endpoints
-            .extend(super::assistant_team_tools::endpoints_for(&visible));
+        let mut tools = super::assistant_team_tools::endpoints_for(&visible);
+        if super::assistant_workspaces::setup::templates::visible(db, &chat.user_id).await {
+            for tool in &mut tools {
+                if let Some(spec) = &mut tool.request_body_schema {
+                    super::assistant_workspaces::setup::templates::extend(&tool.name, spec);
+                }
+            }
+        }
+        service.endpoints.extend(tools);
     }
     if super::assistant_group_task::proposal::visible(db, chat)
         .await
@@ -1009,10 +1015,14 @@ impl AccountTools<'_> {
         ))
         .await?;
         let args = request.as_ref().map_or(args, |p| &p.arguments);
+        let mut presentation = None;
         let summary = if let Some(plan) = &request {
             Some(plan.summary.clone())
         } else if gate != acks::Gate::Proceed {
-            Some(self.action_summary(&chat.user_id, name, args).await?)
+            let card = Box::pin(self.account_card(&chat.user_id, name, args)).await?;
+            let summary = super::assistant_card_text::summary(&card);
+            presentation = Some(card);
+            Some(summary)
         } else {
             None
         };
@@ -1020,9 +1030,15 @@ impl AccountTools<'_> {
             // Resolve ownership and a human-readable summary before requesting
             // authority, preserving not-found refusals and key restrictions.
             let summary = summary.as_deref().unwrap_or_default();
-            if let Some(refusal) =
+            let refusal = if let Some(card) = &presentation {
+                Box::pin(acks::confirm_presented(
+                    self.db, chat, tool_name, args, &need, summary, card,
+                ))
+                .await?
+            } else {
                 acks::confirm_action(self.db, chat, tool_name, args, &need, summary).await?
-            {
+            };
+            if let Some(refusal) = refusal {
                 return Ok(ToolResult {
                     permission_request: None,
                     value: refusal,
@@ -1136,7 +1152,10 @@ impl AccountTools<'_> {
         let names = self.org_names(user, [owner.to_owned()]).await?;
         Ok(format!(
             "organization '{}' ",
-            names.get(owner).cloned().unwrap_or_else(|| short(owner))
+            names
+                .get(owner)
+                .map(|s| super::assistant_card_text::label(s))
+                .unwrap_or_else(|| "Unavailable".to_owned())
         ))
     }
 
@@ -1176,178 +1195,241 @@ impl AccountTools<'_> {
             .collect())
     }
 
+    #[cfg(test)]
     pub(crate) async fn action_summary(
         &self,
         user: &str,
         name: &str,
         args: &Value,
     ) -> AppResult<String> {
-        Ok(match name {
-            "delete_agent_key" => {
+        Ok(super::assistant_card_text::summary(
+            &self.account_card(user, name, args).await?,
+        ))
+    }
+
+    async fn account_card(
+        &self,
+        user: &str,
+        name: &str,
+        args: &Value,
+    ) -> AppResult<crate::models::assistant_acknowledgement::CardPresentation> {
+        use super::assistant_card_text::{self as display, label, line};
+        let mut card = display::identifiers(&format!("nyxid__{name}"), args);
+        let names = if args["acknowledgement_id"].is_string() {
+            display::Names::default()
+        } else {
+            Box::pin(display::Names::load(self.db, user, args)).await?
+        };
+        names.remember(&mut card);
+        let mut lines = vec![];
+        let title = match name {
+            "delete_agent_key"
+            | "update_agent_key"
+            | "bind_agent_key_credential"
+            | "unbind_agent_key_credential" => {
                 let key = self.mutable_key(user, text(args, "api_key_id")).await?;
-                format!(
-                    "Delete agent key '{}' ({})",
-                    short(&key.name),
-                    key.key_prefix
-                )
+                let title = match name {
+                    "delete_agent_key" => "Delete agent key {{name}}",
+                    "update_agent_key" => {
+                        if let Some(value) = args["name"].as_str() {
+                            lines.push(line("Change the name to {{name}}", label(value), ""));
+                        }
+                        for (field, template) in [
+                            ("description", "Change the description"),
+                            ("platform", "Change the platform"),
+                            ("callback_url", "Change the callback address"),
+                            ("rate_limit_per_second", "Change requests per second"),
+                            ("rate_limit_burst", "Change the burst limit"),
+                            (
+                                "allowed_service_slugs",
+                                "Replace the list of allowed services",
+                            ),
+                            ("allowed_node_ids", "Replace the list of allowed machines"),
+                        ] {
+                            if args.get(field).is_some() {
+                                lines.push(line(template, "", ""));
+                            }
+                        }
+                        for (field, yes, no) in [
+                            (
+                                "allow_all_services",
+                                "Allow all services",
+                                "Limit service access",
+                            ),
+                            (
+                                "allow_all_nodes",
+                                "Allow all machines",
+                                "Limit machine access",
+                            ),
+                            (
+                                "allow_auto_connected_services",
+                                "Allow automatically connected services",
+                                "Block automatically connected services",
+                            ),
+                        ] {
+                            if let Some(v) = args[field].as_bool() {
+                                lines.push(line(if v { yes } else { no }, "", ""));
+                            }
+                        }
+                        for (field, kind, template) in [
+                            ("allowed_service_slugs", "service", "Service · {{name}}"),
+                            ("allowed_node_ids", "machine", "Machine · {{name}}"),
+                        ] {
+                            for id in args[field]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .take(100)
+                            {
+                                lines.push(line(
+                                    template,
+                                    names.get(kind, id).unwrap_or("Unavailable"),
+                                    "",
+                                ));
+                            }
+                        }
+                        "Change agent key {{name}}"
+                    }
+                    "bind_agent_key_credential" => {
+                        let service = user_service_service::get_user_service(
+                            self.db,
+                            user,
+                            text(args, "user_service_id"),
+                        )
+                        .await?;
+                        lines.push(line(
+                            "Credential · {{name}}",
+                            names
+                                .get("credential", text(args, "user_api_key_id"))
+                                .unwrap_or("Unavailable"),
+                            "",
+                        ));
+                        lines.push(line(
+                            "Service · {{name}}",
+                            names.get("service", &service.id).unwrap_or("Unavailable"),
+                            "",
+                        ));
+                        "Give agent key {{name}} a credential"
+                    }
+                    _ => {
+                        agent_binding_service::get_binding(
+                            self.db,
+                            user,
+                            &key.id,
+                            text(args, "binding_id"),
+                        )
+                        .await?;
+                        "Remove a credential from agent key {{name}}"
+                    }
+                };
+                line(title, label(&key.name), "")
             }
-            "bind_agent_key_credential" => {
-                let key = self.mutable_key(user, text(args, "api_key_id")).await?;
-                let service = user_service_service::get_user_service(
-                    self.db,
-                    user,
-                    text(args, "user_service_id"),
-                )
-                .await?;
-                format!(
-                    "Make agent key '{}' ({}) use credential {} for connected service '{}'",
-                    short(&key.name),
-                    key.key_prefix,
-                    short(text(args, "user_api_key_id")),
-                    short(&service.slug)
-                )
-            }
-            "update_agent_key" => {
-                let key = self.mutable_key(user, text(args, "api_key_id")).await?;
-                let fields: Vec<&str> = args
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|object| object.keys())
-                    .map(String::as_str)
-                    .filter(|field| !matches!(*field, "api_key_id" | "acknowledgement_id"))
-                    .collect();
-                format!(
-                    "Change agent key '{}' ({}): {}",
-                    short(&key.name),
-                    key.key_prefix,
-                    fields.join(", ")
-                )
-            }
-            "update_channel_bot" => {
+            "update_channel_bot" | "delete_channel_bot" => {
                 let bot = self.managed_bot(user, text(args, "bot_id")).await?;
-                let mut changes = Vec::new();
-                if let Some(label) = args["label"].as_str() {
-                    changes.push(format!("label to '{}'", short(label)));
+                let org = self.org_prefix(user, &bot.user_id).await?;
+                if !org.is_empty() {
+                    lines.push(line("{{name}}", org.trim(), ""));
                 }
-                if let Some(app_id) = args["app_id"].as_str() {
-                    changes.push(format!("app id to '{}'", short(app_id)));
+                if name == "delete_channel_bot" {
+                    if super::channel_adapters::meta::is_meta(&bot.platform)
+                        && bot.credential_source != "platform"
+                    {
+                        lines.push(line("After unsubscribe, NyxID erases this inbox's guest conversations, message records and delivery history.","",""));
+                    }
+                    line(
+                        "Delete channel bot {{name}} and all its routes",
+                        label(&bot.label),
+                        "",
+                    )
+                } else {
+                    if let Some(value) = args["label"].as_str() {
+                        lines.push(line("Change the name to {{name}}", label(value), ""));
+                    }
+                    if args.get("app_id").is_some() {
+                        lines.push(line("Change the linked app", "", ""));
+                    }
+                    line("Update channel bot {{name}}", label(&bot.label), "")
                 }
-                format!(
-                    "Update {}channel bot '{}': {}",
-                    self.org_prefix(user, &bot.user_id).await?,
-                    short(&bot.label),
-                    changes.join(", ")
-                )
             }
             "set_channel_route" => {
                 let key = self
                     .mutable_key(user, text(args, "agent_api_key_id"))
                     .await?;
-                let target = match args["route_id"].as_str() {
-                    Some(id) => format!(
-                        "route '{}'",
-                        short(&self.own_route(user, id).await?.platform_conversation_id)
-                    ),
-                    None => {
-                        let bot = channel_bot_service::get_bot_for_user(
-                            self.db,
-                            text(args, "bot_id"),
-                            user,
-                        )
-                        .await?;
-                        format!(
-                            "{} on channel bot '{}'",
-                            args["platform_conversation_id"].as_str().map_or_else(
-                                || "every chat".to_owned(),
-                                |id| format!("chat '{}'", short(id))
-                            ),
-                            short(&bot.label)
-                        )
-                    }
-                };
-                format!(
-                    "Send {target} to agent key '{}' ({})",
-                    short(&key.name),
-                    key.key_prefix
-                )
-            }
-            "set_approval_mode" => {
-                let service =
-                    user_service_service::get_user_service(self.db, user, text(args, "service_id"))
-                        .await?;
-                format!(
-                    "Set approvals for '{}' to {}{}",
-                    short(&service.slug),
-                    short(text(args, "approval_mode")),
-                    match args["approval_required"].as_bool() {
-                        Some(true) => ", approval required",
-                        Some(false) => ", approval not required",
-                        None => "",
-                    }
-                )
-            }
-            "unbind_agent_key_credential" => {
-                let key = self.mutable_key(user, text(args, "api_key_id")).await?;
-                agent_binding_service::get_binding(
-                    self.db,
-                    user,
-                    &key.id,
-                    text(args, "binding_id"),
-                )
-                .await?;
-                format!(
-                    "Remove credential binding from agent key '{}'",
-                    short(&key.name)
-                )
-            }
-            "delete_channel_bot" => {
-                let bot = self.managed_bot(user, text(args, "bot_id")).await?;
-                let mut summary = format!(
-                    "Delete {}channel bot '{}' and all its routes",
-                    self.org_prefix(user, &bot.user_id).await?,
-                    short(&bot.label)
-                );
-                if super::channel_adapters::meta::is_meta(&bot.platform)
-                    && bot.credential_source != "platform"
-                {
-                    summary.push_str(". After unsubscribe, NyxID erases this inbox's guest conversations, message records and delivery history.");
+                if let Some(id) = args["route_id"].as_str() {
+                    let route = self.own_route(user, id).await?;
+                    display::add_id(&mut card, &route.platform_conversation_id);
+                    line(
+                        "Send the selected chat to agent key {{name}}",
+                        label(&key.name),
+                        "",
+                    )
+                } else {
+                    let bot =
+                        channel_bot_service::get_bot_for_user(self.db, text(args, "bot_id"), user)
+                            .await?;
+                    let template = if args["platform_conversation_id"].is_string() {
+                        "Send the selected chat to agent key {{name}}"
+                    } else {
+                        "Send every chat to agent key {{name}}"
+                    };
+                    lines.push(line("Bot · {{name}}", label(&bot.label), ""));
+                    line(template, label(&key.name), "")
                 }
-                summary
             }
             "delete_channel_route" => {
                 let route = self.managed_route(user, text(args, "route_id")).await?;
-                format!(
-                    "Delete {}channel route '{}'",
-                    self.org_prefix(user, &route.user_id).await?,
-                    short(&route.platform_conversation_id)
-                )
+                display::add_id(&mut card, &route.platform_conversation_id);
+                let org = self.org_prefix(user, &route.user_id).await?;
+                if !org.is_empty() {
+                    lines.push(line("{{name}}", org.trim(), ""));
+                }
+                line("Stop forwarding the selected chat", "", "")
             }
-            "set_service_enabled" => {
+            "set_service_enabled" | "delete_service" | "set_approval_mode" => {
                 let service =
                     user_service_service::get_user_service(self.db, user, text(args, "service_id"))
                         .await?;
-                format!(
-                    "{} connected service '{}'",
-                    if args["enabled"].as_bool() == Some(false) {
-                        "Disable"
-                    } else {
-                        "Enable"
-                    },
-                    short(&service.slug)
+                let template = match name {
+                    "delete_service" => "Delete connected service {{name}}",
+                    "set_service_enabled" if args["enabled"] == false => {
+                        "Disable connected service {{name}}"
+                    }
+                    "set_service_enabled" => "Enable connected service {{name}}",
+                    _ => {
+                        if let Some(required) = args["approval_required"].as_bool() {
+                            lines.push(line(
+                                if required {
+                                    "Require approval"
+                                } else {
+                                    "Do not require approval"
+                                },
+                                "",
+                                "",
+                            ));
+                        }
+                        match text(args, "approval_mode") {
+                            "grant" => "Approve {{name}} for a period of time",
+                            "per_request" => "Ask for each request to {{name}}",
+                            _ => "Change approvals for {{name}}",
+                        }
+                    }
+                };
+                line(
+                    template,
+                    names.get("service", &service.id).unwrap_or("Unavailable"),
+                    "",
                 )
-            }
-            "delete_service" => {
-                let service =
-                    user_service_service::get_user_service(self.db, user, text(args, "service_id"))
-                        .await?;
-                format!("Delete connected service '{}'", short(&service.slug))
             }
             "delete_node" => {
                 let node = node_service::get_node(self.db, user, text(args, "node_id")).await?;
-                format!("Delete node '{}'", short(&node.name))
+                line("Delete machine {{name}}", label(&node.name), "")
             }
             _ => return Err(AppError::NotFound("Account tool not found".into())),
-        })
+        };
+        card.lines.push(title);
+        card.lines.extend(lines);
+        Ok(card)
     }
 
     // Provisioning and channel lifecycle futures must not share a poll frame

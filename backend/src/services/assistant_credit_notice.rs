@@ -11,7 +11,7 @@ use crate::{
     AppState,
     errors::AppResult,
     models::{
-        assistant_agent::{AssistantAgent, OwnerModelRoute},
+        assistant_agent::{self, AssistantAgent, OwnerModelRoute},
         assistant_conversation::{AssistantConversation, TurnOrigin},
         assistant_settings::{self, AssistantSettings},
         credits::Credits,
@@ -54,6 +54,47 @@ fn current_credits(observation: &Observation, grants: Credits) -> Option<Credits
         return None;
     }
     observation.available?.checked_add(grants).ok()
+}
+
+/// Whether one discretionary turn can be paid for. The turn's own reservation
+/// still decides; the snapshot's age only matters for proving nothing is left.
+fn can_pay(observation: &Observation, grants: Credits) -> Option<bool> {
+    if !matches!(observation.wallet_status, "available" | "exhausted") {
+        return None;
+    }
+    let positive = observation.available?.checked_add(grants).ok()? > Credits::ZERO;
+    (positive || observation.freshness == "current").then_some(positive)
+}
+
+fn built_in(model: &str) -> bool {
+    matches!(
+        model,
+        engine::DEFAULT_MODEL | "nyxagent/channel" | "nyxagent/research"
+    )
+}
+
+/// An agent has no model route before its first turn. The same person's NyxBot
+/// has already established the one this built-in model uses.
+async fn established_route(
+    db: &Database,
+    owner: &str,
+    model: &str,
+) -> AppResult<Option<Box<OwnerModelRoute>>> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        #[serde(default)]
+        owner_model_route: Option<Box<OwnerModelRoute>>,
+    }
+    if !built_in(model) {
+        return Ok(None);
+    }
+    Ok(db
+        .collection::<Row>(assistant_agent::COLLECTION_NAME)
+        .find_one(doc! {"user_id":owner, "kind":"nyxbot", "destroyed_at":null})
+        .projection(doc! {"_id":0, "owner_model_route":1})
+        .await?
+        .and_then(|row| row.owner_model_route)
+        .filter(|route| route.profile == model))
 }
 
 fn level(
@@ -146,10 +187,7 @@ async fn charge(
                 doc! {"_id":&route.catalog_service_id, "is_active":true},
                 NyxidManagedMaster,
             )
-        } else if matches!(
-            model,
-            engine::DEFAULT_MODEL | "nyxagent/channel" | "nyxagent/research"
-        ) {
+        } else if built_in(model) {
             (doc! {"slug":engine::SERVICE_SLUG, "is_active":true}, NoAuth)
         } else {
             return Ok(None);
@@ -244,7 +282,14 @@ async fn observe(
     };
     let route = row
         .and_then(|r| r.owner_model_route.as_deref())
-        .or(agent.owner_model_route.as_deref());
+        .or(agent.owner_model_route.as_deref())
+        .filter(|r| r.profile == model);
+    let established = if route.is_none() && !agent.is_nyxbot() {
+        established_route(&state.db, actor, &model).await?
+    } else {
+        None
+    };
+    let route = route.or(established.as_deref());
     let Some(charge) = charge(state, &agent, &model, route).await? else {
         return Ok(None);
     };
@@ -271,9 +316,7 @@ async fn observe(
     Ok(Some(Status {
         // Matching allowances suppress a notice but do not prove the
         // person has credits for a discretionary model turn.
-        positive_credits: current_credits(&obs, grants)
-            .filter(|_| valid_for_ms > 0)
-            .map(|amount| amount > Credits::ZERO),
+        positive_credits: can_pay(&obs, grants),
         level,
         available,
         own_key,

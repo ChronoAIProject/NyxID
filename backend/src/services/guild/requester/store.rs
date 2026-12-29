@@ -84,7 +84,7 @@ pub(in crate::services::guild) async fn signal(
     let kind = match id.event_type.as_str() {
         "guidance.sent" if r.requester => "message",
         "work_item.moved" => match r.status.as_deref() {
-            Some("completed" | "failed" | "rejected" | "canceled") => "terminal",
+            Some("completed" | "failed" | "rejected" | "canceled" | "closed") => "terminal",
             Some("waiting") => "wait",
             _ => "update",
         },

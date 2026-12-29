@@ -762,6 +762,17 @@ pub(crate) async fn review(
     thread: &AssistantConversation,
     id: &str,
 ) -> AppResult<Option<Card>> {
+    Ok(review_request(db, thread, id, None)
+        .await?
+        .map(|(card, _)| card))
+}
+
+pub(crate) async fn review_request(
+    db: &Database,
+    thread: &AssistantConversation,
+    id: &str,
+    state: Option<&AppState>,
+) -> AppResult<Option<(Card, Option<serde_json::Value>)>> {
     if thread.guild_run_id.is_none() {
         return Ok(None);
     }
@@ -796,7 +807,7 @@ pub(crate) async fn review(
             .find_one(filter)
             .projection(doc! {"_id":1})
             .await?
-            .map(|_| card));
+            .map(|_| (card, None)));
     }
     if card.status != "pending"
         || thread.guild_run_id.as_ref() != Some(receipt)
@@ -811,7 +822,23 @@ pub(crate) async fn review(
     if !reviewable(db, &row).await? {
         return Ok(None);
     }
-    Ok(Some(card))
+    // Only this still-live owner's private review can see the exact callable
+    // arguments. Reuse the authenticated envelope and the organization scrubber.
+    let request = if let Some(state) = state
+        && row.owner_kind.is_person()
+        && card.kind == "action"
+        && card.expires_at > chrono::Utc::now()
+        && !row.answered
+        && let Some(call) =
+            Box::pin(arguments::request_data(&state.encryption_keys, &row, id)).await?
+        && call["arguments"].is_object()
+        && reviews::reviewable(&call)
+    {
+        Some(call["arguments"].clone())
+    } else {
+        None
+    };
+    Ok(Some((card, request)))
 }
 
 // A call's digest is descriptive only. The card, checkpoint, share and

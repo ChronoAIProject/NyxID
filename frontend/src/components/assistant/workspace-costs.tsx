@@ -100,7 +100,7 @@ function Limits({ place, meters, department, item, setup }: {
 
 export function SetupCosts({ card, owner, checks }: { card: Proposal; owner: string; checks: Checks }) {
   const billing = useAuthStore(s => isBillingAvailable(s.user));
-  const connected = card.agents.some(a => a.kind === "connected");
+  const connected = card.agents.some(a => !a.open && a.kind === "connected");
   const payers = new Set(card.agents.filter(a => a.kind !== "connected").map(a => a.payer));
   const org = card.plan.organization_id;
   return <div className="mb-4 space-y-1 type-secondary text-text-secondary" role="status">

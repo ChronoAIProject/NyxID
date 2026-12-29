@@ -121,7 +121,7 @@ export default function WorkspaceActivity(ctx: Context) {
             to="/assistant/workspaces" search={{ workspace: board.workspace, item: w.id }}>
             {w.key} · {w.title}<Capacity wait={w.local_wait} />
           </Link>
-          {w.holds.includes("limit") && <LimitHold board={board} item={w} unit={ctx.workspace.spend_unit} settings={ctx.settings} />}
+          {w.holds.includes("limit") && <LimitHold board={board} item={w} who={name} unit={ctx.workspace.spend_unit} settings={ctx.settings} />}
         </div>)}
       </section>}
       {query.isSuccess && !rows.length && !waiting.length && <p role="status" className="type-secondary text-muted-foreground">

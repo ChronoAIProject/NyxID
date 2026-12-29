@@ -123,7 +123,15 @@ pub(crate) async fn list(
     cursor: Option<&str>,
     can_answer: bool,
 ) -> Result<Value, Error> {
-    let places = reader.memberships();
+    // Nothing waits in an archive. Without the directory, read each
+    // membership and let its own state decide.
+    let (places, unknown) = match reader.choices(false).await {
+        Ok(active) => (
+            active.rows.into_iter().map(|(place, _)| place).collect(),
+            active.partial,
+        ),
+        Err(_) => (reader.memberships().iter().collect::<Vec<_>>(), false),
+    };
     let directory = digest(&json!(places).to_string());
     let fields = ["workspace_answer", &chat.agent_id, binding, &directory];
     let ctx = RecordContext::new(
@@ -143,7 +151,7 @@ pub(crate) async fn list(
     } else {
         Position::default()
     };
-    pos.incomplete |= reader.partial();
+    pos.incomplete |= reader.partial() || unknown;
     let enhanced = needs::enabled(state, &chat.user_id).await?;
     let mut entries = Vec::<Value>::new();
     let mut bytes = 0;
@@ -153,7 +161,9 @@ pub(crate) async fn list(
     // at a cursor boundary and reserve space for the next full row,
     // its item, the opaque cursor and the instructions.
     const NEXT_ROW_RESERVE: usize = 13 * 1024;
-    for _ in 0..5 {
+    // Most workspaces need nobody. Every further page costs a model round.
+    const PLACES_PER_PAGE: usize = 12;
+    for _ in 0..PLACES_PER_PAGE {
         let Some(place) = places.get(pos.workspace) else {
             break;
         };

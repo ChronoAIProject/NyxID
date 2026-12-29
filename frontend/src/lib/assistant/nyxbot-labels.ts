@@ -1,6 +1,6 @@
 import type { ChannelBotNotice } from "@/schemas/assistant-nyxagent";
 import { translateUi } from "@/i18n/use-ui-translation";
-import { workspaceQuestionPath } from "./workspace-question";
+import { passReason, workspaceQuestionPath } from "./workspace-question";
 import { getProviderBrand } from "@/lib/provider-branding";
 import type {
   AssistantAgent,
@@ -227,32 +227,65 @@ export function workspaceLimitNotice(notice: string, t = translateUi) {
   }
 }
 
-// Ignore the origin. Only a final, unindented server line can offer
-// the local link. External values have indented continuation lines.
-function workspaceQuestion(detail: string, t: typeof translateUi) {
-  const suffix = /\n(?:NyxBot can’t answer for you\. |To answer, start with (Q[a-f0-9]{10}) and a space\. Your exact words go to the workspace\. This code works for 7 days\.\n)Answer here: https?:\/\/[^\s/?#]+(\/\S+)$/.exec(detail);
-  if (!suffix) return { detail };
-  const [, code, answerHref] = suffix;
-  if (!answerHref?.includes("&ask=") || !workspaceQuestionPath.test(answerHref)) return { detail };
-  // Only translate the server's frame. Quotes and indentation delimit the
-  // original speaker, title, question, choices and optional parent title.
-  const line = detail.slice(0, suffix.index);
-  const parts = /^(Workspace agent “([^“”]*)”|Workspace member “([^“”]*)”|A workspace agent|A workspace member|The assigned department|The workspace|Someone in the workspace) asks about “([^“”]*)”\. (“[^“”]*”)(?: The choices are (“[^“”]*”(?:, “[^“”]*”)*)\.)?(?: This is part of “([^“”]*)”\.)?$/.exec(line);
-  let question = line;
-  if (parts) {
-    const [, speaker, agent, member, title, text, choices, goal] = parts;
-    const who = agent ? t("Workspace agent “{{name}}”", { name: agent })
+const previousRecipient = new Map([
+  ["had no credit available", "no_credit"],
+  ["was unavailable for work", "agent_stopped"],
+  ["had no model available", "no_model"],
+  ["reached a limit", "limit_reached"],
+  ["ran out of time", "took_too_long"],
+  ["needed a person to answer", "needs_person"],
+  ["could not judge the result", "cannot_judge"],
+  ["could not answer", "other"],
+  ["did not answer in time", "no_answer_in_time"],
+  ["was no longer available", "gone"],
+  ["did not have permission to answer", "no_access"],
+  ["was offline or had no working workspace connection", "disconnected"],
+  ["worked on the result and could not review it", "not_independent"],
+  ["was no longer the coordinator", "not_coordinator"],
+]);
+
+function workspaceSpeaker(t: typeof translateUi, speaker?: string, agent?: string, member?: string) {
+  return agent ? t("Workspace agent “{{name}}”", { name: agent })
       : member ? t("Workspace member “{{name}}”", { name: member })
       : speaker === "A workspace agent" ? t("A workspace agent")
       : speaker === "A workspace member" ? t("A workspace member")
       : speaker === "The assigned department" ? t("The assigned department")
       : speaker === "The workspace" ? t("The workspace") : t("Someone in the workspace");
+}
+
+// Only the server starts an unindented line. Preserve quoted text verbatim.
+function moved(detail: string, t: typeof translateUi) {
+  return detail.replace(/^The question moved\.(?: The previous recipient ([a-z ]+)\.)?(?: Agent note: (“[^“”]*”))?$/gm,
+    (_, reason: string | undefined, note: string | undefined) => {
+      const why = passReason(previousRecipient.get(reason ?? "") ?? "unknown", t);
+      return note ? why + " " + t("Agent note") + " · " + note : String(why);
+    });
+}
+
+// Ignore the origin. Only a final, unindented server line can offer
+// the local link. External values have indented continuation lines.
+function workspaceQuestion(detail: string, t: typeof translateUi) {
+  const suffix = /\n(?:NyxBot can’t answer for you\. |To answer, start with (Q[a-f0-9]{10}) and a space\. Your exact words go to the workspace\. This code works for 7 days\.\n)Answer here: https?:\/\/[^\s/?#]+(\/\S+)$/.exec(detail);
+  if (!suffix) return { detail: moved(detail, t) };
+  const [, code, answerHref] = suffix;
+  if (!answerHref?.includes("&ask=") || !workspaceQuestionPath.test(answerHref)) return { detail };
+  // Only translate the server's frame. Quotes and indentation delimit the
+  // original speaker, title, question, choices and optional parent title.
+  const original = detail.slice(0, suffix.index);
+  const boundary = original.indexOf("\nThe question moved.");
+  const line = boundary < 0 ? original : original.slice(0, boundary);
+  const reason = boundary < 0 ? "" : moved(original.slice(boundary), t);
+  const parts = /^(Workspace agent “([^“”]*)”|Workspace member “([^“”]*)”|A workspace agent|A workspace member|The assigned department|The workspace|Someone in the workspace) asks about “([^“”]*)”\. (“[^“”]*”)(?: The choices are (“[^“”]*”(?:, “[^“”]*”)*)\.)?(?: This is part of “([^“”]*)”\.)?$/.exec(line);
+  let question = line;
+  if (parts) {
+    const [, speaker, agent, member, title, text, choices, goal] = parts;
+    const who = workspaceSpeaker(t, speaker, agent, member);
     question = t("{{who}} asks about “{{title}}”. {{text}}", { who, title, text });
     if (choices) question += " " + t("The choices are {{choices}}.", { choices });
     if (goal) question += " " + t("This is part of “{{title}}”.", { title: goal });
   }
   return {
-    detail: question + "\n" + (code
+    detail: question + reason + "\n" + (code
         ? t("To answer, start with {{code}} and a space. Your exact words go to the workspace. This code works for 7 days.", { code })
         : t("NyxBot can’t answer for you.")),
     answerHref,
@@ -263,7 +296,7 @@ function workspaceQuestion(detail: string, t: typeof translateUi) {
 // quotes. Match the surrounding sentence, never words inside a name or title.
 // Keep the full text on expansion, including other questions and pause reasons.
 function describeWorkspaceNotice(detail: string, t: typeof translateUi): EventNotice | undefined {
-  const work = /^“([^“”]*)” (is done|failed|could not be completed|was canceled|was rejected|is waiting for a decision)(?: in “[^“”]*”)?\.(?= |$|\n)/.exec(detail);
+  const work = /^“([^“”]*)” (is done|failed|could not be completed|has ended|was canceled|was rejected|is waiting for a decision)(?: in “[^“”]*”)?\.(?= |$|\n)/.exec(detail);
   if (work) {
     const [, title, status] = work;
     switch (status) {
@@ -275,6 +308,8 @@ function describeWorkspaceNotice(detail: string, t: typeof translateUi): EventNo
         return { kind: "task", tone: "destructive", summary: t("“{{title}}” failed", { title }), detail };
       case "was canceled":
         return { kind: "task", tone: "neutral", summary: t("“{{title}}” was canceled", { title }), detail };
+      case "has ended":
+        return { kind: "task", tone: "neutral", summary: t("Work ended") + " · " + title, detail };
       case "was rejected":
         return { kind: "task", tone: "destructive", summary: t("“{{title}}” was rejected", { title }), detail };
       case "is waiting for a decision":
@@ -303,7 +338,7 @@ function describeWorkspaceNotice(detail: string, t: typeof translateUi): EventNo
     }
     if (/^answered your question(?: about (?:the workspace )?“[^“”]*”)?\. “/.test(rest)) {
       return {
-        kind: "reply", tone: "neutral", detail,
+        kind: "reply", tone: "neutral", detail: moved(detail, t),
         summary: sender[1] ? t("{{agent}} answered your question", { agent: sender[1] })
           : t("Your workspace question was answered"),
       };
@@ -320,6 +355,15 @@ function describeWorkspaceNotice(detail: string, t: typeof translateUi): EventNo
     };
   }
   if (outgoing[1] === "question") {
+    // The first sentence already names the move. Translate only the
+    // explanation after that sentence, never text inside its quoted title.
+    const explanation = /^(?: (Workspace agent “([^“”]*)”|A workspace agent|A workspace member) ([a-z ]+)\.)?(?: Agent note: (“[^“”]*”))?$/.exec(detail.slice(outgoing[0].length));
+    if (explanation) {
+      const [, speaker, agent, reason, note] = explanation;
+      const why = reason && previousRecipient.get(reason);
+      const label = speaker && why ? workspaceSpeaker(t, speaker, agent) + " · " + passReason(why, t) : "";
+      detail = [outgoing[0], label, note && t("Agent note") + " · " + note].filter(Boolean).join("\n");
+    }
     return {
       kind: "reply", tone: "neutral", detail,
       summary: outgoing[2] === "was passed on" ? t("Your workspace question was passed on")

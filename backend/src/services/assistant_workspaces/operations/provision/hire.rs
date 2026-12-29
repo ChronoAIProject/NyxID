@@ -89,6 +89,57 @@ async fn chat_target(
     Ok((place, member, rows))
 }
 
+pub(in crate::services::assistant_workspaces) async fn check_manager(
+    state: &AppState,
+    actor: Reviewer<'_>,
+    id: &str,
+) -> Result<()> {
+    let ws = WorkspaceId::try_from(id.to_owned()).map_err(|_| Error::Missing)?;
+    let (place, _, _) = match actor {
+        Reviewer::Human(person) => personal(state, person, &ws).await?,
+        Reviewer::Chat(chat) => chat_target(state, chat, &ws).await?,
+    };
+    if place["id"] != id || place["state"] != "active" {
+        return Err(Error::Missing);
+    }
+    Ok(())
+}
+
+pub(in crate::services::assistant_workspaces) async fn template_source(
+    state: &AppState,
+    actor: Reviewer<'_>,
+    ws: &WorkspaceId,
+) -> Result<(Value, String, Vec<Value>, Vec<Value>)> {
+    match actor {
+        Reviewer::Human(person) => {
+            let (place, member, departments) = personal(state, person, ws).await?;
+            let agents = person_pages(state, person, "listAgents", Some(ws)).await?;
+            Ok((place, member.to_string(), agents, departments))
+        }
+        Reviewer::Chat(chat) => {
+            let binding = delegated::source(&state.db, chat)
+                .await?
+                .ok_or(Error::Refused)?;
+            let facts = delegated::Facts::open(state, chat, &binding).await?;
+            let member = facts
+                .memberships()
+                .iter()
+                .find(|m| m.workspace_id == *ws)
+                .ok_or(Error::Missing)?;
+            let current = facts.select(member).await?;
+            let (agents, departments) = current.template_roster().await?;
+            let result = (
+                json!(current.info()),
+                current.member.to_string(),
+                agents,
+                departments,
+            );
+            facts.finish().await?;
+            Ok(result)
+        }
+    }
+}
+
 pub(in crate::services::assistant_workspaces) async fn inspect(
     state: &AppState,
     chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,

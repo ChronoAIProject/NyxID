@@ -22,6 +22,10 @@ fn id<T: DeserializeOwned>(v: &Value) -> Result<T> {
 fn require(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::Changed) }
 }
+fn external_id(s: &Step) -> Option<String> {
+    s.send_external_id.then(|| format!("nyxid.ai:{}", s.key))
+}
+
 fn marked(v: &Value, s: &Step) -> bool {
     v["extensions"][MARKER] == s.key
 }
@@ -58,7 +62,13 @@ async fn keyed(w: &Work<'_>, ticket: &Ticket, s: &Step, mut request: Call) -> Re
     request.request = request.request.header("Idempotency-Key", key);
     let bearer = w.person.bearer(w.state).await?;
     ticket.check_dispatch(w.state).await?;
-    match request.send_with(bearer).await {
+    let answer = request.send_with(bearer).await;
+    let answer = if s.send_external_id {
+        contract::checked(w.state, answer).await
+    } else {
+        answer
+    };
+    match answer {
         Err(
             e @ (Error::Conflict
             | Error::Missing
@@ -106,6 +116,17 @@ pub(super) async fn person_pages_for(
     ws: Option<&WorkspaceId>,
     may_start_for: Option<StartFor>,
 ) -> Result<Vec<Value>> {
+    collect(state, person, name, ws, may_start_for, None).await
+}
+
+async fn collect(
+    state: &AppState,
+    person: Person,
+    name: &'static str,
+    ws: Option<&WorkspaceId>,
+    may_start_for: Option<StartFor>,
+    external: Option<&str>,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..100 {
@@ -117,7 +138,16 @@ pub(super) async fn person_pages_for(
         if let Some(after) = &cursor {
             req.request = req.request.query(&[("cursor", after)]);
         }
-        let page: Page<Value> = parse(&req.send(state, person).await?)?;
+        if let Some(id) = external {
+            req.request = req.request.query(&[("external_id", id)]);
+        }
+        let answer = req.send(state, person).await;
+        let bytes = if external.is_some() {
+            contract::checked(state, answer).await?
+        } else {
+            answer?
+        };
+        let page: Page<Value> = parse(&bytes)?;
         if page.items.len() > PAGE_SIZE {
             return Err(Error::Unavailable);
         }
@@ -179,7 +209,35 @@ async fn workspace(w: &Work<'_>, ws: &WorkspaceId) -> Result<(Value, MemberId)> 
 }
 
 async fn create(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
-    if s.attempted_at.is_some() {
+    let external = external_id(s);
+    if s.attempted_at.is_some()
+        && let Some(ref key) = external
+        && contract::available(w.state).await
+    {
+        let list: guild_client::contract::org::MyWorkspaces = parse(
+            &call(w.state, "getMyWorkspaces", None, None)?
+                .send(w.state, w.person)
+                .await?,
+        )?;
+        require(list.subject == w.head.user_id)?;
+        let mut matches = list
+            .workspaces
+            .into_iter()
+            .filter(|p| p.owner == owner(w) && p.external_id.as_ref() == Some(key));
+        if let Some(place) = matches.next() {
+            require(
+                matches.next().is_none()
+                    && place.entered
+                    && matches!(place.role, Role::Owner | Role::Admin),
+            )?;
+            let (found, _) = workspace(w, &place.id).await?;
+            require(found["external_id"] == *key)?;
+            return Ok(place.id.to_string());
+        }
+        if list.partial {
+            return Err(Error::Unavailable);
+        }
+    } else if s.attempted_at.is_some() {
         // Never infer identity from a name, prefix or similarly named resource.
         let mut found = None;
         let identity = me(w).await?;
@@ -207,8 +265,11 @@ async fn create(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
         }
     }
     may_write(s)?;
+    if s.send_external_id && !contract::available(w.state).await {
+        return Err(Error::Unavailable);
+    }
     let mut input = CreateWorkspace {
-        external_id: None,
+        external_id: external,
         owner: owner(w),
         name: w.plan.name.clone(),
         key_prefix: w.plan.key_prefix.clone(),
@@ -449,6 +510,7 @@ fn department_input(w: &Work<'_>, s: &Step) -> Result<CreateDepartment> {
         members: Some(
             d.agents
                 .iter()
+                .filter(|r| !w.plan.vacant(r))
                 .map(|r| agent(w, r))
                 .collect::<Result<_>>()?,
         ),
@@ -457,6 +519,7 @@ fn department_input(w: &Work<'_>, s: &Step) -> Result<CreateDepartment> {
         instructions: Some(d.instructions.clone()),
     };
     let mut input = fields.create()?;
+    input.external_id = external_id(s);
     input.extensions = id(&json!({(MARKER):s.key}))?;
     Ok(input)
 }
@@ -489,12 +552,25 @@ fn unique<'a>(rows: &'a [Value], s: &Step) -> Result<Option<&'a Value>> {
 async fn department(w: &Work<'_>, ticket: &Ticket, ws: &WorkspaceId, s: &Step) -> Result<String> {
     let input = department_input(w, s)?;
     if s.attempted_at.is_some() {
-        let rows = pages(w, "listDepartments", Some(ws)).await?;
+        let filter = if s.send_external_id && contract::available(w.state).await {
+            input.external_id.as_deref()
+        } else {
+            None
+        };
+        let rows = collect(w.state, w.person, "listDepartments", Some(ws), None, filter).await?;
+        if let Some(key) = filter
+            && !rows.is_empty()
+        {
+            require(rows.len() == 1 && rows[0]["external_id"] == key && marked(&rows[0], s))?;
+        }
         if let Some(row) = unique(&rows, s)? {
             return Ok(department_id(row, &input, s)?.to_string());
         }
     }
     may_write(s)?;
+    if s.send_external_id && !contract::available(w.state).await {
+        return Err(Error::Unavailable);
+    }
     let mut req = call(w.state, "createDepartment", Some(ws), None)?;
     req.request = req.request.json(&input);
     let v = keyed(w, ticket, s, req).await?;

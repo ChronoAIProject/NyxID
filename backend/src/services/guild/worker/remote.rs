@@ -983,7 +983,7 @@ async fn open_parts(
             {
                 return Ok(None);
             }
-            if !item.is_over() && !item.status.is_terminal() {
+            if !crate::services::guild::work_over(&item) {
                 open.push(item.id.to_string());
             }
         }
@@ -1032,7 +1032,7 @@ pub(super) async fn children_closed(
             "route.item",
             doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,
             "route.item":{"$in":&ids},"event_type":"work_item.moved",
-            "route.status":{"$in":["completed","failed","canceled","rejected"]}},
+            "route.status":{"$in":["completed","failed","canceled","rejected","closed"]}},
         )
         .await?;
     if !row.owner_kind.is_person() && !closed.is_empty() {

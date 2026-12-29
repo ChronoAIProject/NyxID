@@ -72,6 +72,22 @@ fn unknown_stale_and_unconfigured_are_silent() {
 }
 
 #[test]
+fn an_old_snapshot_proves_credits_but_never_their_absence() {
+    let one = Credits::from_whole(1);
+    let mut obs = balance(Credits::ZERO);
+    assert_eq!(can_pay(&obs, Credits::ZERO), Some(false));
+    assert_eq!(can_pay(&obs, one), Some(true));
+    obs.freshness = "stale";
+    assert_eq!(can_pay(&obs, Credits::ZERO), None);
+    assert_eq!(can_pay(&obs, one), Some(true));
+    assert!(level(&obs, one, &model()).is_none());
+    for wallet in ["suspended", "unconfigured"] {
+        obs.wallet_status = wallet;
+        assert_eq!(can_pay(&obs, one), None);
+    }
+}
+
+#[test]
 fn only_available_matching_allowances_cover_the_model() {
     let mut obs = balance(Credits::ZERO);
     obs.allowances.push(account_credit_status::Allowance {
