@@ -43,6 +43,9 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
                 .options(IndexOptions::builder().unique(true).build())
                 .build(),
             index(doc! {"user_id":1,"current":1,"template_id":1}),
+            index(doc! {"shares.id":1}),
+            index(doc! {"shares.secret_hash":1}),
+            index(doc! {"shares.organization_id":1}),
         ])
         .await?;
     db.collection::<Proposal>(COLLECTION_NAME)
@@ -255,6 +258,11 @@ pub(super) fn initial_for(owner: &str, conversation: &str, turn: &str) -> Result
 
 pub(super) enum Write<'a> {
     Revision(&'a Value),
+    TemplateThread(
+        &'a Value,
+        &'a str,
+        &'a crate::models::assistant_agent::AssistantAgent,
+    ),
     Confirm(i32),
     Approve,
     Decline(crate::models::workspace_proposal::Creation),
@@ -273,8 +281,13 @@ pub(super) async fn save(
     if let Write::CreateTeam(_, size) = &write {
         next.confirmed = (0..*size as i32).collect();
     }
+    let thread = if let Write::TemplateThread(_, title, bot) = &write {
+        Some((*bot, *title))
+    } else {
+        None
+    };
     let event = match write {
-        Write::Revision(payload) => {
+        Write::Revision(payload) | Write::TemplateThread(payload, ..) => {
             if payload.get("template").is_some() {
                 if !templates::visible(&state.db, &old.user_id).await {
                     return Err(Error::Missing);
@@ -351,12 +364,26 @@ pub(super) async fn save(
     actor.check(state, true).await?;
     let db = &state.db;
 
-    let inputs = (db, actor, old, &next, &version, event);
+    let inputs = (state, actor, old, &next, &version, event, &thread);
     transaction_service::run_db_only(
         db,
         &inputs,
-        |tx, &(db, actor, old, next, version, event)| {
-            Box::pin(persist(tx, db, actor, old, next, version.as_ref(), event))
+        |tx, &(state, actor, old, next, version, event, thread)| {
+            Box::pin(async move {
+                if let Some((bot, title)) = thread {
+                    Box::pin(plans::chat(state, tx, old, bot, title, "NyxBot")).await?;
+                }
+                Box::pin(persist(
+                    tx,
+                    &state.db,
+                    actor,
+                    old,
+                    next,
+                    version.as_ref(),
+                    event,
+                ))
+                .await
+            })
         },
     )
     .await

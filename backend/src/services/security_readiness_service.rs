@@ -190,12 +190,14 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_workspaces::setup::CREATE_READY,
     super::assistant_workspaces::setup::templates::READY,
     super::assistant_workspaces::setup::SETUP_IDS_READY,
+    super::assistant_workspaces::setup::templates::SHARE_READY,
     super::assistant_workspaces::setup::cma::READY,
     super::assistant_workspaces::setup::cma::planning::READY,
     super::assistant_workspaces::setup::reconnect::READY,
     super::guild::REQUESTER_READINESS,
     super::guild::PERSON_QUESTION_READINESS,
     super::guild::RECOVERY_READINESS,
+    super::guild::OPEN_GOALS_READINESS,
     super::guild::MODES_READINESS,
     super::guild::ARGUMENTS_READINESS,
     super::guild::ANSWERS_READINESS,
@@ -1110,7 +1112,10 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
             super::guild::ORG_CONSENT_READINESS,
         ][..]
     } else if key == super::feature_flag_service::WORKSPACE_TEMPLATES_FLAG_KEY {
-        &[super::assistant_workspaces::setup::templates::READY][..]
+        &[
+            super::assistant_workspaces::setup::templates::READY,
+            super::assistant_workspaces::setup::templates::SHARE_READY,
+        ][..]
     } else if key == super::feature_flag_service::WORKSPACE_SETUP_FLAG_KEY {
         &[super::assistant_workspaces::setup::READINESS][..]
     } else if key == super::feature_flag_service::ASSISTANT_GUILD_FLAG_KEY {

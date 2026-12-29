@@ -19,7 +19,7 @@ function Limit({ meter, label, unit }: { meter: Meter; label: string; unit?: str
   const when = meter.used_up
     ? meter.resets_at ? t("Room again {{time}}", { time: localTime(meter.resets_at) }) : t("Waiting won’t free up room.")
     : meter.next_room_at ? t("More room {{time}}", { time: localTime(meter.next_room_at) }) : null;
-  return <div className="space-y-1.5 tabular-nums">
+  return <div className="max-w-2xl space-y-1.5 tabular-nums">
     <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
       <span>{label} · {windowLength(meter.seconds)}</span>
       <span>{t("Limit")} · {meter.metric === "unknown" && t("Unknown") + " · "}{endless ? t("No limit") : format(meter.limit)}</span>

@@ -76,7 +76,8 @@ impl Effect {
                 None
             }
             AgentUpdated(e) => {
-                if e.state == AgentState::Archived && e.change.fields.iter().any(|f| f == "state") {
+                let changed = |field| e.change.fields.iter().any(|f| f == field);
+                if changed("removed") || (e.state == AgentState::Archived && changed("state")) {
                     effect.archived = Some((e.runtime_id.to_string(), e.external_id.clone()));
                 }
                 None

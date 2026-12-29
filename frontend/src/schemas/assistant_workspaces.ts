@@ -30,7 +30,8 @@ export const sharingIssue = z.object({
 });
 export type SharingIssue = z.infer<typeof sharingIssue>;
 export const workspace = z.object({
-  coordinator: id("agt").nullish(),
+  agent_changes: z.boolean().optional(),
+  coordinator: id("agt").nullish(), escalation_contact: memberId.optional(),
   sharing_issues: sharingIssue.array().optional(),
   stopped: z.object({ at: z.string(), reason: z.string() }).nullish(),
   limits,
@@ -56,6 +57,7 @@ export const agent = z.object({
     z.object({ status: z.literal("grant"), review: z.string().min(1), restricted_chat: z.boolean().optional() }),
   ]).optional(),
   revision: z.number().int().positive().optional(),
+  removed: z.object({ at: z.string(), by: memberId.nullish(), on_restore: z.string() }).nullish(),
   switched_off: z.object({ reason: z.string() }).nullish(),
   local_wait: localWait,
   last_seen_at: z.string().nullish(),
@@ -151,7 +153,12 @@ export const message = z.object({
 });
 export type WorkspaceMessage = z.infer<typeof message>;
 export const comment = z.object({ mentioned_agents: z.array(id("agt")).optional(), id: id("cmt"), author: actor, text: z.string(), created_at: z.string() });
+export const askTimes = {
+  created_at: z.iso.datetime({ offset: true }).optional(),
+  escalates_at: z.iso.datetime({ offset: true }).optional(),
+};
 export const question = z.object({
+  ...askTimes,
   local_wait: localWait,
   id: id("ask"), from: actor, to: actor, state: z.string(), pass_reason: z.string().nullish(), pass_note: z.string().nullish(), escalated_from: actor.nullish(),
   body: z.object({
@@ -183,7 +190,7 @@ export type Actor = z.infer<typeof actor>;
 export type Membership = z.infer<typeof membership>;
 export type Agent = z.infer<typeof agent>;
 export function mayReceiveWork(a: Agent) {
-  return (a.state === "active" || a.state === "paused") && a.may_start?.allowed === true;
+  return !a.removed && (a.state === "active" || a.state === "paused") && a.may_start?.allowed === true;
 }
 export type Item = z.infer<typeof workItem>;
 export type Question = z.infer<typeof question>;
@@ -239,7 +246,8 @@ type RecurringCommand = {
 export type Action =
   | { kind: "copy"; item: string; revision: number; assignee: string; due_at?: string }
   | { kind: "archive" | "restore"; revision: number }
-  | { kind: "workspace_action"; proposal: string; expected: "archive" | "restore" | "restart" | "copy"; assignee?: string; due_at?: string }
+  | { kind: "workspace_action"; proposal: string; expected: "archive" | "restore" | "restart" | "copy" | "remove_agent" | "restore_agent"; assignee?: string; due_at?: string }
+  | { kind: "remove_agent" | "restore_agent"; agent: string; revision: number }
   | { kind: "recurring"; command: RecurringCommand }
   | { kind: "recurring"; proposal: string; review: string }
   | { kind: "switch_agent"; agent: string; revision: number; enabled: boolean }
@@ -262,11 +270,12 @@ export type Action =
   | { kind: "comment"; item: string; text: string; mentioned_agents?: string[] }
   | { kind: "guidance"; item: string; run: string; text: string }
   | { kind: "connect_nyxid" }
-  | { kind: "start"; item: string }
-  | { kind: "assign"; item: string; assignee: string }
+  | { kind: "start"; item: string; revision?: number }
+  | { kind: "assign"; item: string; assignee: string; revision?: number }
   | { kind: "route"; ask: string; assignee: string }
   | { kind: "decide"; ask: string; choice: Decision; assignee?: string }
-  | { kind: "resume"; item: string; run: string }
-  | { kind: "cancel"; item: string; reason: string }
+  | { kind: "resume"; item: string; run: string; revision?: number }
+  | { kind: "cancel"; item: string; reason: string; revision?: number }
   | { kind: "answer"; ask: string; text: string }
+  | { kind: "set_review"; item: string; revision: number; reviewer: { type: "agent"; id: string } | { type: "me" } | { type: "none" } }
   | { kind: "review"; ask: string; approve: boolean; feedback: string };

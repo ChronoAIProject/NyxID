@@ -16,24 +16,28 @@ const REVIEW: &str = "agt_00000000000000000000000002";
 const TOOL: &str = "nyxid__workspace_action";
 
 struct Service {
+    version: Option<&'static str>,
     role: &'static str,
     archived: bool,
     revision: u32,
     status: &'static str,
     parent: bool,
     keyed: bool,
+    removed: bool,
     linked: bool,
     writes: Vec<Value>,
 }
 impl Default for Service {
     fn default() -> Self {
         Self {
+            version: Some("1.0.0"),
             role: "owner",
             archived: false,
             revision: 7,
             status: "failed",
             parent: false,
             keyed: false,
+            removed: false,
             linked: false,
             writes: vec![],
         }
@@ -46,7 +50,8 @@ impl Service {
         if req.url.path() == "/readyz" {
             assert_eq!(req.method, "GET");
             assert!(req.headers.get("authorization").is_none());
-            return ResponseTemplate::new(200).set_body_json(json!({"status":"ready"}));
+            return ResponseTemplate::new(200)
+                .set_body_json(json!({"status":"ready","version":self.version}));
         }
         let token = req.headers["authorization"].to_str().unwrap();
         let claims: Value = serde_json::from_slice(
@@ -80,7 +85,21 @@ impl Service {
             .unwrap();
         if req.method != "GET" {
             assert!(person);
+            if req.method == "DELETE" {
+                assert_eq!(suffix, format!("/runtimes/rtm_{:026}/agents/runner", 1));
+                assert_eq!(req.url.query(), Some("as_person=true"));
+                self.writes.push(json!("removed"));
+                self.removed = true;
+                return ResponseTemplate::new(204);
+            }
             assert!(req.headers.contains_key("idempotency-key"));
+            if suffix == format!("/agents/{AGENT}/restore") {
+                assert_eq!(req.headers["if-match"], "\"2\"");
+                assert!(self.removed);
+                self.removed = false;
+                self.writes.push(json!("restored"));
+                return ok(json!({"id":AGENT}));
+            }
             if req.method == "PATCH" {
                 assert_eq!(suffix, "");
                 assert_eq!(
@@ -105,6 +124,10 @@ impl Service {
                 );
             }
             assert_eq!(suffix, format!("/work-items/{ITEM}/start"));
+            assert_eq!(
+                req.headers["if-match"].to_str().unwrap(),
+                format!("\"{}\"", self.revision)
+            );
             self.writes.push(json!("restart"));
             self.status = "queued";
             return ok(json!({"id":ITEM,"workspace_id":WS,"status":"queued"}));
@@ -112,14 +135,18 @@ impl Service {
         if suffix == "/work-items" {
             return ok(json!({"items":[{"workspace_id":WS,"id":ITEM,"root_id":ITEM,"usage":{}}]}));
         }
-        if suffix == "/agents" {
-            return ok(
-                json!({"items":[{"id":AGENT,"revision":1,"runtime_id":format!("rtm_{:026}",1),
+        if suffix == "/agents" || suffix == format!("/agents/{AGENT}") {
+            let row = json!({"id":AGENT,"revision":if self.removed {2}else{1},"runtime_id":format!("rtm_{:026}",1),
                 "external_id":"runner","name":"Writer","description":"Check issues","owner":{"type":"member","id":ME},
                 "key_ids":if self.keyed {vec!["private-binding"]}else{vec![]},
-                "access":"department","state":"active","enabled":true,"skills":[],"capabilities":[],
-                "max_concurrent_runs":1,"active_runs":0,"created_at":Utc::now(),"updated_at":Utc::now()}]}),
-            );
+                "access":"department","state":if self.removed {"archived"}else{"active"},"enabled":true,"skills":[],"capabilities":[],
+                "removed": self.removed.then(||json!({"at":Utc::now(),"by":ME,"on_restore":"active"})),
+                "max_concurrent_runs":1,"active_runs":0,"created_at":Utc::now(),"updated_at":Utc::now()});
+            return ok(if suffix == "/agents" {
+                json!({"items":[row]})
+            } else {
+                row
+            });
         }
         if let Some(id) = suffix.strip_prefix("/work-items/") {
             let parent = format!("wrk_{:026}", 2);
@@ -350,6 +377,7 @@ async fn computer_edit_returns_quoted_lines_and_preserves_unspecified_settings()
 async fn page_copy_checks_revision_recipient_and_new_date_and_resolves_the_source() {
     let (mut f, person) = tests::fixture().await;
     let (_server, remote) = mock(&mut f, AccessMode::Nyxmode).await;
+    remote.lock().unwrap().version = None;
     let copy = |revision: u32, date: &str| {
         let action = json!({"kind":"copy", "item":ITEM, "revision":revision, "assignee":AGENT, "due_at":date});
         let change =
@@ -385,5 +413,149 @@ async fn page_copy_checks_revision_recipient_and_new_date_and_resolves_the_sourc
     assert_eq!(view["started_from"]["key"], "ST-2");
     assert!(view.get("can_mention_agents").is_none());
     assert!(view.get("extensions").is_none());
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_owner_removes_as_a_person_and_only_admins_restore_the_reviewed_agent() {
+    for mode in [
+        AccessMode::Nyxmode,
+        AccessMode::AskEveryTime,
+        AccessMode::Autopilot,
+    ] {
+        let (mut f, person) = tests::fixture().await;
+        let (_server, remote) = mock(&mut f, mode).await;
+        remote.lock().unwrap().role = "member";
+        for op in ["remove_agent", "restore_agent"] {
+            let args = json!({"operation":op,"workspace_id":WS,"agent_id":AGENT});
+            if op == "restore_agent" {
+                assert_eq!(
+                    Box::pin(propose(&f.state, &f.chat, "workspace_action", &args)).await,
+                    Err(Error::Refused)
+                );
+                remote.lock().unwrap().role = "admin";
+            }
+            let prepared = Box::pin(propose(&f.state, &f.chat, "workspace_action", &args))
+                .await
+                .unwrap();
+            let card = mode == AccessMode::AskEveryTime
+                || (mode == AccessMode::Nyxmode && op == "remove_agent");
+            let id = prepared[if card {
+                "acknowledgement_id"
+            } else {
+                "button_id"
+            }]
+            .as_str()
+            .unwrap();
+            if card {
+                use crate::models::assistant_acknowledgement as cards;
+                let ack = f
+                    .state
+                    .db
+                    .collection::<cards::AssistantAcknowledgement>(cards::COLLECTION_NAME)
+                    .find_one(doc! {"_id":id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let confirmation = ack.confirmation.unwrap();
+                assert_eq!(
+                    confirmation.risk,
+                    if op == "remove_agent" {
+                        "destructive"
+                    } else {
+                        "change"
+                    }
+                );
+                let display = confirmation.presentation.unwrap();
+                assert_eq!(display.lines[0].name, "Writer");
+                assert_eq!(display.lines[0].detail, "Studio");
+                assert_eq!(
+                    ack.summary,
+                    crate::services::assistant_card_text::summary(&display)
+                );
+                assert!(!ack.summary.contains(AGENT));
+            }
+            let read =
+                serde_json::from_value(json!({"view":"workspace_action","proposal":id})).unwrap();
+            let preview = Box::pin(operations::read(&f.state, person, read))
+                .await
+                .unwrap();
+            assert_eq!(preview["operation"], op);
+            assert_eq!(preview["agent"]["name"], "Writer");
+            assert!(!preview.to_string().contains("runner"));
+            let submit = |expected: &str| {
+                let change = serde_json::from_value(json!({"key":Uuid::new_v4(),"action":{"kind":"workspace_action","proposal":id,"expected":expected}})).unwrap();
+                Box::pin(operations::change(&f.state, person, change))
+            };
+            assert_eq!(submit("archive").await, Err(Error::Invalid));
+            assert_eq!(submit(op).await.unwrap()["ok"], true);
+            assert!(submit(op).await.is_err());
+        }
+        assert_eq!(
+            remote.lock().unwrap().writes,
+            vec![json!("removed"), json!("restored")]
+        );
+        f.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn agent_changes_check_flags_membership_and_revision_before_any_write() {
+    let (mut f, person) = tests::fixture().await;
+    let (_server, remote) = mock(&mut f, AccessMode::Autopilot).await;
+    let change = |op: &str, revision: u64| {
+        let action = json!({"kind":op,"agent":AGENT,"revision":revision});
+        let request =
+            serde_json::from_value(json!({"workspace":WS,"key":Uuid::new_v4(),"action":action}))
+                .unwrap();
+        Box::pin(operations::change(&f.state, person, request))
+    };
+    tests::flag(&f, flags::ASSISTANT_GUILD_FLAG_KEY, false).await;
+    assert_eq!(change("remove_agent", 1).await, Err(Error::Refused));
+    tests::flag(&f, flags::ASSISTANT_GUILD_FLAG_KEY, true).await;
+    remote.lock().unwrap().version = Some("1.0.0-draft.10");
+    assert_eq!(change("remove_agent", 1).await, Err(Error::Refused));
+    remote.lock().unwrap().version = Some("1.0.0");
+    assert_eq!(change("remove_agent", 1).await, Err(Error::Refused));
+    f.state
+        .workspaces
+        .as_ref()
+        .unwrap()
+        .contract
+        .lock()
+        .await
+        .as_mut()
+        .unwrap()
+        .0 -= std::time::Duration::from_secs(61);
+    remote.lock().unwrap().role = "viewer";
+    assert_eq!(change("remove_agent", 1).await, Err(Error::Refused));
+    remote.lock().unwrap().role = "owner";
+    assert_eq!(change("remove_agent", 2).await, Err(Error::Changed));
+    change("remove_agent", 1).await.unwrap();
+    assert_eq!(change("restore_agent", 1).await, Err(Error::Changed));
+    change("restore_agent", 2).await.unwrap();
+    assert_eq!(
+        remote.lock().unwrap().writes,
+        vec![json!("removed"), json!("restored")]
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stale_repeat_returns_current_work_without_creating_an_action() {
+    let (mut f, _) = tests::fixture().await;
+    let (_server, remote) = mock(&mut f, AccessMode::Autopilot).await;
+    let args = json!({"workspace_id":WS,"operation":"repeat","item":"ST-1","revision":6});
+    let (answer, failed) = Box::pin(tool(&f.state, &f.chat, "workspace_action", &args))
+        .await
+        .unwrap();
+    assert!(failed);
+    assert_eq!(answer["error"], "revision_mismatch");
+    assert_eq!(
+        answer["current"],
+        json!({"id":ITEM,"status":"failed","revision":7,"closed":true})
+    );
+    assert!(answer.get("button_id").is_none());
+    assert!(remote.lock().unwrap().writes.is_empty());
     f.state.db.drop().await.unwrap();
 }

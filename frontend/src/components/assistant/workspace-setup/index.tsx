@@ -29,18 +29,20 @@ import { AnswerCard } from "./answer";
 import { StartLimitDecision } from "../workspace-start-limit";
 import { SharingDraft } from "./sharing";
 
-type Receipt = { id: string; message?: string; text: ReactNode };
+type Receipt = { id: string; template?: boolean; message?: string; text: ReactNode };
 
 export default function WorkspaceProposals({ replyTurn, messageKey, available = true, ...scope }: Scope & { replyTurn?: string; messageKey?: string; available?: boolean }) {
   useUiTranslation();
   const list = useProposals(scope, available);
+  const templates = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_TEMPLATES);
+  const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const [selected, select] = useState<string>();
   // A live refresh can retire a button before its mutation returns. Only a
   // confirmed response may replace it with a result in this conversation.
   const [receipts, save] = useState<Receipt[]>([]);
-  const result = (id: string) => (text: ReactNode) => save(previous => [
+  const result = (id: string, template = false) => (text: ReactNode) => save(previous => [
     ...previous.filter(item => item.id !== id && item.message === messageKey),
-    { id, message: messageKey, text },
+    { id, message: messageKey, text, template },
   ]);
   const pending = (id: string) => !receipts.some(item => item.id === id);
   const { proposals: rows = [], sharing, cma_button: cma, leave_button: leave, computer_button: computer,
@@ -61,12 +63,12 @@ export default function WorkspaceProposals({ replyTurn, messageKey, available = 
       </NativeSelect>}
       <Current key={current.proposal_id} reference={current} scope={scope} reload={() => void list.refetch()} />
     </div>}
-    {receipts.map(item => item.message === messageKey &&
+    {receipts.map(item => item.message === messageKey && (!item.template || (templates && guild)) &&
       <div key={item.id} role="status" className="type-body">{item.text}</div>)}
     {computer && <ComputerDecision key={computer} proposal={computer} conversation={scope.conversation} replyTurn={replyTurn} />}
     {answers?.map(answer => pending(answer.code) &&
       <AnswerCard key={answer.code} answer={answer} scope={scope} onResult={result(answer.code)} />)}
-    {template && pending(template) && <TemplateDecision key={template} id={template} scope={scope} onResult={result(template)} />}
+    {template && pending(template) && <TemplateDecision key={template} id={template} scope={scope} onResult={result(template, true)} />}
     {role && pending(role) && <RoleDecision key={role} proposal={role} conversation={scope.conversation} onResult={result(role)} />}
     {action && pending(action) && <WorkspaceDecision key={action} proposal={action} conversation={scope.conversation} onResult={result(action)} />}
     {settings && pending(settings) && <StartLimitDecision key={settings} proposal={settings} conversation={scope.conversation} onResult={result(settings)} />}

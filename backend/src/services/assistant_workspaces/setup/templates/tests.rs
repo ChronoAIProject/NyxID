@@ -315,3 +315,373 @@ async fn chat_decision_is_private_single_use_and_reviews_each_finding() {
     );
     assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 0);
 }
+
+async fn save_reviewed(state: &AppState, person: Person, preview: &Value) -> Result<Value> {
+    let keep = preview["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| (f["kind"] != "credential").then_some(i))
+        .collect::<Vec<_>>();
+    request(
+        state,
+        person,
+        json!({"action":"save","confirm":true,"keep":keep,
+        "template_id":preview["template_id"],"version":preview["version"],
+        "digest":preview["digest"],"content":preview["content"]}),
+    )
+    .await
+}
+
+async fn design(state: &AppState, person: Person) -> Value {
+    let mut content = json!(Content::builtin().unwrap());
+    content["purpose"] = json!("Review copy");
+    let preview = request(state, person, json!({"action":"preview","content":content}))
+        .await
+        .unwrap();
+    save_reviewed(state, person, &preview).await.unwrap()["template_id"].take()
+}
+
+async fn chat_change(
+    f: &crate::services::assistant_authority_tests::Fixture,
+    person: Person,
+    change: &Value,
+) -> Value {
+    let button = Box::pin(propose(
+        &f.state,
+        &f.chat,
+        "inspect_workspace_setup",
+        &json!({"template":{"action":"share","change":change}}),
+    ))
+    .await
+    .unwrap();
+    assert!(button["button_id"].is_string());
+    assert!(button.get("secret").is_none());
+    assert!(button.get("content").is_none());
+    let mut body = json!({"action":"review","button_id":button["button_id"],"conversation_id":f.chat.conversation_id});
+    let reviewed = request(&f.state, person, body.clone()).await.unwrap();
+    assert_eq!(reviewed["decision"], "share");
+    assert_eq!(reviewed["change"]["operation"], change["operation"]);
+    assert_eq!(reviewed["content"]["purpose"], "Review copy");
+    assert!(reviewed.get("secret").is_none());
+    body["action"] = json!("decide");
+    body["confirm"] = json!(true);
+    body["digest"] = reviewed["digest"].clone();
+    body
+}
+
+#[tokio::test]
+async fn template_link_only_in_private_decision_and_renewal_retires_references() {
+    let (f, person) = fixture().await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let (other, recipient) = Box::pin(super::super::tests::template_recipient(&f.state)).await;
+    let state = &f.state;
+    let id = design(state, person).await;
+    let change = |operation: &str| json!({"template_id":id,"version":1,"operation":operation});
+    let options = json!({"action":"sharing","template_id":id,"version":1});
+    let intent = Box::pin(chat_change(&f, person, &change("link"))).await;
+    assert_eq!(
+        request(state, person, options.clone()).await.unwrap()["link"],
+        false
+    );
+    assert!(request(state, recipient, intent.clone()).await.is_err());
+    let mut bad = intent.clone();
+    bad["digest"] = json!("changed");
+    assert!(request(state, person, bad).await.is_err());
+    let issued = request(state, person, intent.clone()).await.unwrap();
+    assert!(request(state, person, intent).await.is_err());
+    let secret = issued["secret"].as_str().unwrap();
+    assert_eq!(secret.len(), 64);
+    let tool = Box::pin(propose(
+        state,
+        &f.chat,
+        "inspect_workspace_setup",
+        &json!({"template":options}),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(tool["link"], true);
+    assert!(!tool.to_string().contains(secret));
+    assert!(
+        crate::services::assistant_team_tools::validate(
+            "inspect_workspace_setup",
+            &json!({"template":{"action":"redeem","secret":"unavailable"}})
+        )
+        .is_err()
+    );
+    let redeem = json!({"action":"redeem","secret":secret});
+    let received = request(state, recipient, redeem.clone()).await.unwrap();
+    assert_eq!(received["shared_by"], "Test User");
+    assert_ne!(received["template_id"], id);
+    for private in [
+        &f.owner,
+        id.as_str().unwrap(),
+        secret,
+        "secret_hash",
+        "share_revision",
+        "organization_id",
+    ] {
+        assert!(!received.to_string().contains(private));
+    }
+    assert_eq!(
+        request(state, recipient, redeem.clone()).await.unwrap(),
+        received
+    );
+    let query = json!({"action":"read","template_id":received["template_id"]});
+    assert!(request(state, person, query.clone()).await.is_err());
+    assert!(request(state, recipient, options).await.is_err());
+    flag(&other, flags::WORKSPACE_TEMPLATES_FLAG_KEY, false).await;
+    assert!(request(state, recipient, query.clone()).await.is_err());
+    flag(&other, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, false).await;
+    assert!(request(state, recipient, query.clone()).await.is_err());
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let rows = state.db.collection::<Document>(COLLECTION_NAME);
+    assert_eq!(
+        rows.count_documents(doc! {"visibility":"received"})
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        rows.count_documents(doc! {"shares.secret_hash":crate::crypto::token::hash_token(secret)})
+            .await
+            .unwrap(),
+        1
+    );
+    for collection in [
+        COLLECTION_NAME,
+        crate::models::workspace_proposal::COLLECTION_NAME,
+        crate::models::assistant_message::COLLECTION_NAME,
+        crate::models::audit_log::COLLECTION_NAME,
+    ] {
+        let mut rows = state
+            .db
+            .collection::<Document>(collection)
+            .find(doc! {})
+            .await
+            .unwrap();
+        while let Some(row) = rows.try_next().await.unwrap() {
+            assert!(!row.to_string().contains(secret));
+        }
+    }
+    let renew = Box::pin(chat_change(&f, person, &change("renew"))).await;
+    let fresh = request(state, person, renew).await.unwrap();
+    assert!(fresh["secret"].as_str().is_some_and(|v| v != secret));
+    assert!(request(state, recipient, redeem).await.is_err());
+    assert!(request(state, recipient, query).await.is_err());
+    let redeem = json!({"action":"redeem","secret":fresh["secret"]});
+    let new = request(state, recipient, redeem.clone()).await.unwrap();
+    assert_ne!(new["template_id"], received["template_id"]);
+    let stop = Box::pin(chat_change(&f, person, &change("stop"))).await;
+    assert!(request(state, person, stop).await.unwrap()["secret"].is_null());
+    assert!(request(state, recipient, redeem).await.is_err());
+    let gallery = request(
+        state,
+        recipient,
+        json!({"action":"gallery","section":"shared"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gallery["templates"], json!([]));
+}
+
+async fn page_change(state: &AppState, person: Person, change: Value) -> Value {
+    let mut body = json!({"action":"share","change":change});
+    let preview = request(state, person, body.clone()).await.unwrap();
+    body["digest"] = preview["digest"].clone();
+    body["confirm"] = json!(true);
+    body
+}
+
+#[tokio::test]
+async fn template_page_edits_keep_grants_but_copies_and_private_chat_drafts_are_snapshots() {
+    let (f, person) = fixture().await;
+    let state = &f.state;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let (other, recipient) = Box::pin(super::super::tests::template_recipient(state)).await;
+    let id = design(state, person).await;
+    let mut content = json!(Content::builtin().unwrap());
+    content["purpose"] = json!("Changed a@example.org");
+    content["plan"]["agents"][0]["instructions"] = json!("password: sensitive");
+    let edit = json!({"action":"preview","template_id":id,"version":1,"content":content});
+    let stale = request(state, person, edit.clone()).await.unwrap();
+    let link = page_change(
+        state,
+        person,
+        json!({"template_id":id,"version":1,"operation":"link"}),
+    )
+    .await;
+    let issued = request(state, person, link.clone()).await.unwrap();
+    assert!(request(state, person, link).await.is_err());
+    assert!(save_reviewed(state, person, &stale).await.is_err());
+    let redeem = json!({"action":"redeem","secret":issued["secret"]});
+    let shared = request(state, recipient, redeem.clone()).await.unwrap();
+    let mut duplicate = json!({"action":"copy","template_id":shared["template_id"],"version":1});
+    let preview = request(state, recipient, duplicate.clone()).await.unwrap();
+    duplicate["confirm"] = json!(true);
+    duplicate["digest"] = preview["digest"].clone();
+    duplicate["keep"] =
+        json!((0..preview["findings"].as_array().unwrap().len()).collect::<Vec<_>>());
+    let copy = request(state, recipient, duplicate.clone()).await.unwrap();
+    let use_shared = json!({"action":"use","template_id":shared["template_id"],"version":1});
+    let draft = request(state, recipient, use_shared.clone()).await.unwrap();
+    let chat = draft["conversation_id"].as_str().unwrap();
+    assert_ne!(chat, other.chat.conversation_id);
+    assert!(chat.starts_with("nyxa-"));
+    assert_eq!(
+        store::list(&state.db, &other.owner, chat).await.unwrap()["proposals"][0]["proposal_id"],
+        draft["proposal_id"]
+    );
+    assert_eq!(
+        store::list(&state.db, &f.owner, chat).await.unwrap()["proposals"],
+        json!([])
+    );
+    let preview = request(state, person, edit).await.unwrap();
+    assert_eq!(preview["shared"], true);
+    let mut keep = vec![];
+    let mut remove = vec![];
+    for (i, f) in preview["findings"].as_array().unwrap().iter().enumerate() {
+        if f["text"] == "a@example.org" {
+            remove.push(i);
+        } else if f["kind"] != "credential" {
+            keep.push(i);
+        }
+    }
+    let update=request(state,person,json!({"action":"save","template_id":id,"version":1,
+        "content":preview["content"],"digest":preview["digest"],"keep":keep,"remove":remove,"confirm":true})).await.unwrap();
+    assert_eq!(update["purpose"], "Changed Removed");
+    assert!(request(state, recipient, use_shared).await.is_err());
+    assert!(request(state, recipient, duplicate).await.is_err());
+    assert_eq!(
+        request(state, recipient, redeem.clone()).await.unwrap()["version"],
+        2
+    );
+    request(
+        state,
+        person,
+        json!({"action":"delete","template_id":id,"version":2,"confirm":true}),
+    )
+    .await
+    .unwrap();
+    assert!(request(state, recipient, redeem).await.is_err());
+    assert_eq!(
+        request(
+            state,
+            recipient,
+            json!({"action":"read","template_id":copy["template_id"]})
+        )
+        .await
+        .unwrap()["content"],
+        shared["content"]
+    );
+    let card = Box::pin(human(
+        state,
+        recipient,
+        draft["proposal_id"].as_str().unwrap(),
+        Request::Read(None),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(card["template"], shared["content"]);
+}
+
+#[tokio::test]
+async fn template_organization_shares_require_live_membership_and_publisher_authority() {
+    use crate::{models::org_membership, test_utils::test_user};
+    let (f, person) = fixture().await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let state = &f.state;
+    let (other, recipient) = Box::pin(super::super::tests::template_recipient(state)).await;
+    let id = design(state, person).await;
+    let org = Uuid::new_v4().to_string();
+    state
+        .db
+        .collection(user::COLLECTION_NAME)
+        .insert_one(test_user(&org, user::UserType::Org))
+        .await
+        .unwrap();
+    let members = state
+        .db
+        .collection::<Document>(org_membership::COLLECTION_NAME);
+    for owner in [&f.owner, &other.owner] {
+        members.insert_one(doc!{"_id":Uuid::new_v4().to_string(),"member_user_id":owner,"org_user_id":&org,"role":"member","created_at":bson::DateTime::now()}).await.unwrap();
+    }
+    let change = |operation: &str| json!({"template_id":id,"version":1,"operation":operation,"organization_id":org});
+    let publish = change("organization");
+    assert!(
+        request(state, person, json!({"action":"share","change":publish}))
+            .await
+            .is_err()
+    );
+    let publisher = doc! {"member_user_id":&f.owner};
+    members
+        .update_one(publisher.clone(), doc! {"$set":{"role":"admin"}})
+        .await
+        .unwrap();
+    let pending = page_change(state, person, publish.clone()).await;
+    members
+        .update_one(publisher.clone(), doc! {"$set":{"role":"member"}})
+        .await
+        .unwrap();
+    assert!(request(state, person, pending).await.is_err());
+    members
+        .update_one(publisher.clone(), doc! {"$set":{"role":"admin"}})
+        .await
+        .unwrap();
+    let pending = Box::pin(chat_change(&f, person, &publish)).await;
+    assert!(request(state, person, pending).await.unwrap()["secret"].is_null());
+    let gallery = json!({"action":"gallery","section":"organizations"});
+    let entries = request(state, recipient, gallery.clone()).await.unwrap();
+    let row = &entries["templates"][0];
+    assert_eq!(row["shared_by"], "Test Org");
+    for private in [&org, &f.owner, id.as_str().unwrap(), "Test User"] {
+        assert!(!row.to_string().contains(private));
+    }
+    let read = json!({"action":"read","template_id":row["template_id"]});
+    request(state, recipient, read.clone()).await.unwrap();
+    let users = state.db.collection::<Document>(user::COLLECTION_NAME);
+    users
+        .update_one(
+            doc! {"_id":&f.owner},
+            doc! {"$set":{"platform_personal_deleting":true}},
+        )
+        .await
+        .unwrap();
+    assert!(request(state, recipient, read.clone()).await.is_err());
+    users
+        .update_one(
+            doc! {"_id":&f.owner},
+            doc! {"$unset":{"platform_personal_deleting":1}},
+        )
+        .await
+        .unwrap();
+    members
+        .update_one(
+            doc! {"member_user_id":&other.owner},
+            doc! {"$set":{"revoked_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    assert!(request(state, recipient, read.clone()).await.is_err());
+    members
+        .update_one(
+            doc! {"member_user_id":&other.owner},
+            doc! {"$unset":{"revoked_at":1}},
+        )
+        .await
+        .unwrap();
+    request(state, recipient, read.clone()).await.unwrap();
+    members
+        .update_one(publisher, doc! {"$set":{"role":"member"}})
+        .await
+        .unwrap();
+    assert!(request(state, recipient, read).await.is_err());
+    let stop = page_change(state, person, change("stop")).await;
+    request(state, person, stop).await.unwrap();
+    assert_eq!(
+        request(state, recipient, gallery).await.unwrap()["templates"],
+        json!([])
+    );
+}

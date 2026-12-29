@@ -1,10 +1,11 @@
-//! Private workspace template review and setup.
+//! Workspace template review, sharing and setup.
 use super::*;
 use crate::services::assistant_continuation::canonical_digest;
 use serde::Deserialize;
 
 mod content;
 mod library;
+mod sharing;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -15,23 +16,29 @@ pub(super) use library::vacancies;
 use tools::http_inner;
 pub(crate) use tools::{Action, extend, validation};
 pub(super) use tools::{chat, page};
+pub(crate) const SHARE_READY: &str = "assistant:workspace-template-sharing-v1";
 pub(crate) const READY: &str = "assistant:workspace-templates-v1";
 pub(crate) const GUIDANCE: &str = tools::GUIDANCE;
 
+fn library_enabled(features: &[String]) -> bool {
+    [
+        flags::WORKSPACE_TEMPLATES_FLAG_KEY,
+        flags::WORKSPACES_FLAG_KEY,
+        flags::ASSISTANT_GUILD_FLAG_KEY,
+    ]
+    .iter()
+    .all(|key| features.iter().any(|f| f == key))
+}
+
 pub(crate) async fn visible(db: &mongodb::Database, owner: &str) -> bool {
-    flags::personal_flag_enabled(db, owner, flags::WORKSPACE_TEMPLATES_FLAG_KEY)
+    flags::personal_feature_snapshot(db, owner)
         .await
-        .unwrap_or(false)
-        && flags::personal_flag_enabled(db, owner, flags::WORKSPACES_FLAG_KEY)
-            .await
-            .unwrap_or(false)
-        && flags::personal_flag_enabled(db, owner, flags::ASSISTANT_GUILD_FLAG_KEY)
-            .await
-            .unwrap_or(false)
+        .is_ok_and(|features| library_enabled(&features.enabled))
         && security_readiness_service::require_serving(db, READY)
             .await
             .is_ok()
 }
+
 pub(super) async fn plan_ready(state: &AppState, plan: &Plan) -> Result<()> {
     if plan.departments.len() > 12 {
         security_readiness_service::require_serving(&state.db, READY).await?;
@@ -133,37 +140,46 @@ async fn draft(
     actor: Actor<'_>,
     id: &str,
     version: i64,
-    conversation: &str,
+    conversation: Option<&str>,
 ) -> Result<Value> {
     let owner = actor.owner();
-    let mut entry = library::read(state, &owner, id, Some(version)).await?;
+    let mut entry = sharing::read(state, &owner, id, Some(version)).await?;
     let content: Content =
         serde_json::from_value(entry["content"].take()).map_err(|_| Error::Unavailable)?;
+    let new_thread = conversation.is_none();
+    let conversation = conversation
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("nyxa-{}", Uuid::new_v4().simple()));
     let head = match actor {
         Actor::Chat(c) => store::initial(c)?,
-        Actor::Human(_) => store::initial_for(&owner, conversation, &Uuid::new_v4().to_string())?,
+        Actor::Human(_) => store::initial_for(&owner, &conversation, &Uuid::new_v4().to_string())?,
     };
+    let human_bot;
+    let mut thread = None;
     let bot = match actor {
-        Actor::Chat(c) => c.agent_id.clone(),
-        Actor::Human(_) => state
-            .db
-            .collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
-            .find_one(doc! {"user_id":&owner,"kind":"nyxbot","destroyed_at":null})
-            .projection(doc! {"_id":1})
-            .await?
-            .ok_or(Error::Missing)?
-            .get_str("_id")
-            .map_err(|_| Error::Unavailable)?
-            .to_owned(),
+        Actor::Chat(c) => &c.agent_id,
+        Actor::Human(_) => {
+            human_bot =
+                crate::services::assistant_team_service::ensure_nyxbot(&state.db, &owner).await?;
+            if new_thread {
+                thread = Some(&human_bot);
+            }
+            &human_bot.id
+        }
     };
-    let mut plan = content.expand(&bot)?;
+    let mut plan = content.expand(bot)?;
     let resolved = Box::pin(inventory::author(state, actor, &mut plan, None)).await?;
     security_readiness_service::require_serving(&state.db, CREATE_READY).await?;
     let daily = content.daily_starts.as_ref().and_then(schema::starts);
     let mut payload = revision(&plan, resolved, None, actor, true, daily)?;
     payload["template"] = json!(content);
     gate(state, actor).await?;
-    let next = store::save(state, actor, &head, Write::Revision(&payload)).await?;
+    let write = if let Some(bot) = thread {
+        Write::TemplateThread(&payload, &plan.name, bot)
+    } else {
+        Write::Revision(&payload)
+    };
+    let next = Box::pin(store::save(state, actor, &head, write)).await?;
     let mut result = store::reference(&next);
     result["open_roles"] = open_roles(&plan, &payload["template"], None)?;
     Ok(result)

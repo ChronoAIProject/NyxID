@@ -1,24 +1,21 @@
 import { ChevronRight, CheckCircle2, ArrowRightLeft } from "lucide-react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { ACCESS_MODE_LABEL } from "@/lib/assistant/nyxbot-labels";
-import { useMediaQuery } from "@/hooks/use-media-query";
 import { useProposal, type Scope } from "@/hooks/use-workspace-setup";
 import type { Proposal } from "@/schemas/workspace-setup";
 import { focus, card as box } from "../workspace-map/canvas";
 import { Avatar, TeamDiagram } from "../workspace-map/team";
+import { useCardView } from "../workspace-map/view";
 import { AssistantButton as Button } from "../ui/button";
 import { kindName } from "./labels";
 
 export function Diagram({ card, review }: { card: Proposal; review: (ref: string) => void }) {
-  const desktop = useMediaQuery("(min-width: 768px)");
+  const view = useCardView();
+  const { outline } = view;
   const { plan } = card;
   const rows = new Map(card.agents.map(a => [a.ref, a]));
-  // Small teams use the same layout as Team. Switch to the full tree
-  // for wide teams instead of making the chat horizontally scroll.
-  const outline = !desktop || plan.departments.length > 2 ||
-    plan.departments.reduce((count, d) => count + d.agents.length, 0) > 2;
   return <div className="border-y border-line bg-quiet/60 px-3 md:px-0">
-    <TeamDiagram outline={outline} data={{
+    <TeamDiagram {...view} data={{
       name: plan.name, coordinator: plan.coordinator,
       departments: plan.departments.map((d, i) => ({ ...d, id: String(i) })),
       agents: card.agents.map(a => ({
@@ -34,7 +31,7 @@ export function Diagram({ card, review }: { card: Proposal; review: (ref: string
         onClick={() => review(agent.id)}>
         <Avatar agent={agent} />
         <span className="min-w-0 flex-1">
-          <span className={`flex items-center gap-1.5 ${outline ? "flex-wrap" : ""}`}>
+          <span className="flex flex-wrap items-center gap-1.5">
             <span title={agent.name} className={`type-body-strong ${outline ? "" : "truncate"}`}>{agent.name}</span>
             {badge && <span className="shrink-0 rounded-md bg-lilac-soft px-1.5 type-group-label text-violet-deep">{badge}</span>}
             {label && <span className={`shrink-0 rounded-md px-1 type-group-label ${mode ? "bg-quiet" : ""} ${row.ready ? "text-text-tertiary" : "text-ask"}`}>{label}</span>}

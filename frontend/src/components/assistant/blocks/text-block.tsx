@@ -431,6 +431,7 @@ const urlTransform: MarkdownProps["urlTransform"] = (url) =>
  */
 const NESTED_COMPONENTS: Components = {
   ...COMPONENTS,
+  h1: ({ children }) => <h3 className={`${BLOCK} type-card-title text-foreground`}>{children}</h3>,
   h2: ({ children }) => <h3 className={`${BLOCK} type-card-title text-foreground`}>{children}</h3>,
   h3: ({ children }) => <h4 className={`${BLOCK} type-row-title text-foreground`}>{children}</h4>,
 };
@@ -440,7 +441,7 @@ export const MarkdownContent = memo(function MarkdownContent({
 }: {
   readonly text: string;
   readonly mentions?: readonly InlineMention[];
-  /** Details embedded under a workflow heading use h3/h4 for author h2/h3. */
+  /** Text embedded under a page heading uses h3 for author h1/h2 and h4 for h3. */
   readonly nestedHeadings?: boolean;
 }) {
   const plugins = useMemo(() => mentions?.length ? [...REMARK_PLUGINS!, remarkMentionChips(mentions)] : REMARK_PLUGINS, [mentions]);

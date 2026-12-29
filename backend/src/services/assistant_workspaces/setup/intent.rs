@@ -115,6 +115,18 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     mode: AccessMode,
     action: Kind,
 ) -> Result<Value> {
+    prepare_with_card(state, chat, args, target, mode, action, None).await
+}
+
+pub(in crate::services::assistant_workspaces) async fn prepare_with_card(
+    state: &AppState,
+    chat: &ChatAuthority,
+    args: &Value,
+    target: &str,
+    mode: AccessMode,
+    action: Kind,
+    presentation: Option<&approvals::CardPresentation>,
+) -> Result<Value> {
     let db = &state.db;
     let card = action.card(mode);
     let mut row = store::initial(chat)?;
@@ -143,11 +155,23 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     row.proposal_id = row.id.clone();
     store::seal(state, &mut row, &payload).await?;
     let actor = Actor::Chat(chat);
-    let inputs = (db, actor, chat, &row, args, card, action, &payload);
+    let summary = presentation.map(crate::services::assistant_card_text::summary);
+    let inputs = (
+        db,
+        actor,
+        chat,
+        &row,
+        args,
+        card,
+        action,
+        &payload,
+        presentation,
+        summary.as_deref(),
+    );
     let (id, binding) = transaction_service::run_db_only(
         db,
         &inputs,
-        |tx, &(db, actor, chat, row, args, card, action, payload)| {
+        |tx, &(db, actor, chat, row, args, card, action, payload, presentation, summary)| {
             Box::pin(async move {
                 store::recheck(tx, db, &row.user_id, actor).await?;
                 let rows = db.collection::<Proposal>(COLLECTION_NAME);
@@ -158,15 +182,16 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
                         tool: Some(action.tool()),
                         arguments: Some(args),
                         platform: false,
-                        summary: action.summary(),
+                        summary: summary.unwrap_or_else(|| action.summary()),
                     };
-                    let (card, binding) = Box::pin(acks::request_in_session(
+                    let (card, binding) = Box::pin(acks::request_with_presentation_in_session(
                         db,
                         chat,
                         request,
                         None,
                         chat.approval_options(),
                         tx,
+                        presentation,
                     ))
                     .await?;
                     if card.status != "pending" {
@@ -322,7 +347,9 @@ pub(in crate::services::assistant_workspaces) async fn open_for(
         Some("link" | "renew") if kind == Kind::End => Kind::Link,
         Some("stop" | "unlink") if kind == Kind::End => Kind::End,
         None if kind == Kind::Action && payload["tool"] == ACTION => {
-            if payload["args"]["operation"] == "archive" {
+            if payload["args"]["operation"] == "archive"
+                || payload["args"]["target"]["restore"] == false
+            {
                 Kind::Archive
             } else {
                 Kind::Action

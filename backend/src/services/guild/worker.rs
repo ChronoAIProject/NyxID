@@ -383,16 +383,17 @@ async fn drive(
             return Ok(None);
         }
         let directory = Directory::connect(state).await.map_err(|_| invalid())?;
-        if !matches!(
-            remote::eligible(db, &row, &directory).await?,
-            remote::Eligibility::Ready
-        ) {
+        let (eligible, fits) = remote::eligible_offer(db, &row, &directory).await?;
+        if !matches!(eligible, remote::Eligibility::Ready) {
             if store::share(db, &row).await?.is_none() && store::pending(db, &row).await? {
                 return defer(db, &row, limits::SYNC_SWEEP).await.map(|()| None);
             }
             return end(db, &row, "ineligible").await.map(|()| None);
         }
         if row.phase == "offered" {
+            if !fits {
+                return defer(db, &row, limits::SYNC_SWEEP).await.map(|()| None);
+            }
             let Some(reserved) = store::reserve(db, &row).await? else {
                 return Ok(None);
             };

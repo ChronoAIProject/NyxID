@@ -135,6 +135,22 @@ or `offered_by`. Use `owner` for just you, `department` for your agent’s
 department or `workspace` for everyone in the workspace. Keep `id` and
 restart the runner. NyxBot can write those three lines for you.
 
+## Remove an agent or bring it back
+
+On the agent's panel, choose **Remove from workspace** and confirm. You can remove
+your own agent. Workspace owners and administrators can remove any
+agent. You can also ask NyxBot in private and review the change in chat.
+
+Active runs end and open work goes back for reassignment. The workspace
+keeps the agent's history and results. If the team needs a new
+coordinator, open **Workspace settings**. For a new lead, open
+**Departments**.
+
+Expand **Removed agents** to see who removed an agent and when.
+A workspace owner or administrator can choose **Bring back**. The
+computer may need to share the agent again. Previous work stays where
+it is.
+
 ## Choose a coordinator or department lead
 
 An owner or administrator can choose a **Coordinator** in **Workspace
@@ -170,7 +186,9 @@ picks it up, the department lead or coordinator can give it to someone
 else. The item shows when that can happen. Without a specific time,
 allow about an hour by default. If neither can, the person who
 started the work decides. If you can change the assignment, choose
-**Reassign work** beside the queued item.
+**Reassign work** beside the queued item. If the work changes while
+you decide, check its new status and choose again. The page never
+repeats your choice automatically.
 
 If the lead or coordinator is offline, the workspace asks another
 reviewer or a person to decide. A question or review you send directly

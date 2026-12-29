@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 pub(super) const BUILTIN: &str = "engineering";
 pub(super) const MAX_TEMPLATES: u64 = 100;
 
-fn summary(id: &str, version: i64, content: &Value) -> Result<Value> {
+pub(super) fn summary(id: &str, version: i64, content: &Value) -> Result<Value> {
     let plan = &content["plan"];
     let roles = plan["agents"].as_array().ok_or(Error::Unavailable)?;
     Ok(
@@ -19,7 +19,7 @@ fn summary(id: &str, version: i64, content: &Value) -> Result<Value> {
     )
 }
 
-async fn open(state: &AppState, row: &Template) -> Result<Value> {
+pub(super) async fn open(state: &AppState, row: &Template) -> Result<Value> {
     let plain = state
         .encryption_keys
         .decrypt_record(
@@ -71,6 +71,8 @@ pub(super) async fn seal(
         generation,
         current: true,
         filled: vec![],
+        shares: vec![],
+        share_revision: None,
         visibility: "private".into(),
         phase: phase.into(),
         created_at: Utc::now(),
@@ -81,7 +83,7 @@ pub(super) async fn seal(
     })
 }
 
-fn filter(owner: &str) -> Document {
+pub(super) fn filter(owner: &str) -> Document {
     doc! {"user_id":owner,"current":true,"phase":"template","visibility":"private"}
 }
 
@@ -91,8 +93,8 @@ pub(super) async fn read(
     id: &str,
     version: Option<i64>,
 ) -> Result<Value> {
-    let (generation, content) = if id == BUILTIN {
-        (1, Content::builtin()?.review()?.0)
+    let (generation, content, revision, shared) = if id == BUILTIN {
+        (1, Content::builtin()?.review()?.0, None, false)
     } else {
         let mut query = filter(owner);
         query.insert("template_id", id);
@@ -102,13 +104,20 @@ pub(super) async fn read(
             .find_one(query)
             .await?
             .ok_or(Error::Missing)?;
-        (row.generation, open(state, &row).await?)
+        (
+            row.generation,
+            open(state, &row).await?,
+            row.share_revision,
+            !row.shares.is_empty(),
+        )
     };
     if version.is_some_and(|v| v != generation) {
         return Err(Error::Changed);
     }
     let mut result = summary(id, generation, &content)?;
     result["content"] = content;
+    result["shared"] = json!(shared);
+    result["share_revision"] = json!(revision);
     Ok(result)
 }
 
@@ -154,6 +163,7 @@ pub(super) async fn change(
     version: i64,
     content: Option<&Value>,
     button: Option<&crate::models::workspace_proposal::Proposal>,
+    share_revision: Option<&str>,
 ) -> Result<Value> {
     if id == BUILTIN || !(0..i64::MAX).contains(&version) {
         return Err(Error::Invalid);
@@ -167,67 +177,84 @@ pub(super) async fn change(
     };
     gate(state, actor).await?;
     let db = &state.db;
-    if version == 0
-        && db
-            .collection::<Document>(COLLECTION_NAME)
-            .count_documents(filter(&owner))
-            .limit(MAX_TEMPLATES)
-            .await?
-            >= MAX_TEMPLATES
-    {
-        return Err(schema::issue("template_id", "template_limit"));
-    }
-    let input = (db, actor, &owner, id, version, &row, button);
+    let input = (db, actor, &owner, id, version, &row, button, share_revision);
     let changed = transaction_service::run_db_only(
         db,
         &input,
-        |tx, &(db, actor, owner, id, version, row, button)| {
+        |tx, &(db, actor, owner, id, version, row, button, share_revision)| {
             Box::pin(async move {
                 store::recheck(tx, db, owner, actor).await?;
                 let rows = db.collection::<Template>(COLLECTION_NAME);
+                // Count under the owner fence, including on transaction retries.
+                if version == 0
+                    && rows
+                        .count_documents(filter(owner))
+                        .limit(MAX_TEMPLATES)
+                        .session(&mut *tx)
+                        .await?
+                        >= MAX_TEMPLATES
+                {
+                    return Ok(None);
+                }
+                let mut prior = None;
                 if version > 0 {
                     let mut query = filter(owner);
                     query.extend(doc! {"template_id":id,"generation":version});
                     // Drafts keep their own copy. Nothing reads a replaced version.
-                    if rows
-                        .delete_one(query)
-                        .session(&mut *tx)
-                        .await?
-                        .deleted_count
-                        != 1
-                    {
-                        return Ok(false);
+                    if row.is_some() {
+                        query.insert("share_revision", share_revision);
+                    }
+                    prior = rows.find_one_and_delete(query).session(&mut *tx).await?;
+                    if prior.is_none() {
+                        return Ok(Some(false));
                     }
                 }
                 if let Some(button) = button {
-                    use crate::models::workspace_proposal;
-                    let claimed = db
-                        .collection::<Document>(workspace_proposal::COLLECTION_NAME)
-                        .delete_one(
-                            doc! {"_id":&button.id,"user_id":owner,"digest":&button.digest,
-                            "approved_at":null, "expires_at":{"$gt":bson::DateTime::now()}},
-                        )
-                        .session(&mut *tx)
-                        .await?;
-                    if claimed.deleted_count != 1 {
-                        return Err(AppError::Conflict("Template decision changed".into()));
-                    }
+                    claim(db, tx, owner, button).await?;
                 }
                 if let Some(row) = row {
-                    rows.insert_one(row).session(&mut *tx).await?;
+                    let mut saved = row.clone();
+                    if let Some(old) = prior {
+                        saved.share_revision = old.share_revision;
+                        saved.shares = old.shares;
+                    }
+                    rows.insert_one(saved).session(&mut *tx).await?;
                 }
-                Ok(true)
+                Ok(Some(true))
             })
         },
     )
     .await?;
-    if !changed {
-        return Err(Error::Changed);
+    match changed {
+        None => return Err(schema::issue("template_id", "template_limit")),
+        Some(false) => return Err(Error::Changed),
+        Some(true) => {}
     }
     match content {
         Some(value) => summary(id, version + 1, value),
         None => Ok(json!({"deleted":true})),
     }
+}
+
+pub(super) async fn claim(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    owner: &str,
+    button: &crate::models::workspace_proposal::Proposal,
+) -> AppResult<()> {
+    use crate::models::workspace_proposal;
+    let claimed = db
+        .collection::<Document>(workspace_proposal::COLLECTION_NAME)
+        .delete_one(
+            doc! {"_id":&button.id,"user_id":owner,"digest":&button.digest,
+            "approved_at":null, "expires_at":{"$gt":bson::DateTime::now()}},
+        )
+        .session(&mut *tx)
+        .await?;
+    if claimed.deleted_count != 1 {
+        return Err(AppError::Conflict("Template decision changed".into()));
+    }
+    Ok(())
 }
 
 async fn open_positions(state: &AppState, owner: &str, ws: &str) -> Result<Vec<(i32, Value)>> {

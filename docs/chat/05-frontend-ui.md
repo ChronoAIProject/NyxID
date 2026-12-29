@@ -849,9 +849,24 @@ loading placeholders. Transient failures retain **Try again**.
 The assistant sidebar and collapsed rail show **Workspaces** beside Machines
 when the [personal feature](14-guild.md#assistant-workspaces) is available.
 `/assistant/workspaces` lists memberships with role and ownership. The
-`workspace` search parameter opens a board by status with agents and connection
-health. The optional `item` opens the goal, result, runs, messages, comments,
-child work (plan parts) and questions. A notice with an additional `ask`
+`workspace` search parameter opens the List. It groups work by status
+and shows agents and connection health. List, Board, Map and Activity
+share the same page width, including when Map shows a selected work item.
+The switch between them has a row of its own under the workspace name and
+keeps its place in every view. From 1280 px the buttons of a view sit beside
+the name, below that they follow the switch.
+The directory and individual work pages use a narrower layout.
+The optional `item` opens the goal, result, runs, messages, comments,
+child work (plan parts) and questions. **Facts to report** lists the
+[expected values](14-guild.md#expected-values) of open work with readable
+names and their descriptions, and marks the optional ones. Once there is a
+result the section is **Reported facts**, sits after the result and shows
+each answer beside its question, or **Not reported**. Values that nobody
+asked for follow at the end. All of them are plain text. Goals, criteria,
+results, comments, messages, questions and department instructions show as
+Markdown through the chat's sanitized renderer, with raw HTML as text and
+headings below the page's own. Text that a person approves word for word
+stays plain. A notice with an additional `ask`
 opens the answer field only for its current recipient on an open question
 on that item. A linked decision opens the current recipient’s form with
 no choice selected. A link with `workspace` and `ask` alone opens a workspace-wide
@@ -988,8 +1003,41 @@ then **Last seen a moment ago** for the first minute and the local date
 and time thereafter. **Create work** names the computer by its owner.
 Connection health and assignment obstacles remain separate.
 
-An open question or review offers a response to its recipient. Translate
-the reason a question moved and keep any agent note in its original
+Keep the viewed revision while an assignment, start, resume or
+cancellation dialog is open. On a revision conflict, close the dialog,
+read the item once and show its current status in one sentence.
+Leave the next action to the person.
+
+Show **Remove from workspace** on the agent panel when the service
+supports it and the person owns the agent or administers the workspace.
+The button opens a question that explains the effect on work. It also
+says when the workspace needs a new coordinator or a department a new
+lead. Nothing changes before the person confirms there.
+Keep removed agents together in one collapsed **Removed agents** list.
+Show the removal time and the member's name when available. Only admins
+and owners see **Bring back** outside a stop. Explain that the computer
+may need to share the agent again. Hide these actions on older services.
+
+An open question or review offers a response to its recipient. For an open
+request to an agent, the item shows what the agent was asked and the local
+date and time of the request. The current review also appears under the
+reviewer. List links the agent's oldest loaded request to the item. When
+the key is unavailable, the line refers to a work item. After ten minutes
+the line shows a future handoff time and the contact's name when available.
+If the contact made the request, the line says when it ends without an answer.
+The line updates at both deadlines without a reload.
+
+On open work with a known reviewer or lead review and a revision, the
+originator, department lead, administrator or owner can **Change reviewer**
+in a writable workspace. The choices exclude the current reviewer, the one
+the item names if the review has moved on, and
+whoever did the work, also from earlier runs. During an open review they
+also exclude paused agents. The dialog identifies the selected agent's owner.
+It asks the person to look again if the work changed while it was open.
+A member can choose themselves unless already reviewing. **No review** is
+available only before a result awaits review. See [Review rounds](14-guild.md#review-rounds).
+
+Translate the reason a question moved and keep any agent note in its original
 words. Show a queued offline assignment's reported deadline in local
 time, or the approximate default if absent. Use `closed_at` or the map's
 `closed` flag for an unfamiliar work status. Start and assignment still
@@ -1085,13 +1133,34 @@ with older servers. Workspace changes wake the affected chat and pending
 setups. A matching workspace cursor across live connections preserves
 the setup queries. Unknown positions and resyncs refresh them. Message
 text cannot supply a card or authorize an action. The card renders server
-labels, jobs and explanations as text. The Team diagram and phone tree show
-agents only. Audience and payer appear separately. Each supported agent’s
-job supplies the proposed workspace description in access review. A separate
-private sharing draft keeps its named destination and consent generation.
+labels, jobs and explanations as text. On screens at least 768px wide, the
+setup card opens in graph view for teams of any size. Each sub-department
+has its own box connected to its parent, as on the [Map](#map). Use
+**Tree view** and **Graph view** to switch within the card. Pan and zoom
+stay inside the graph. Phones show the tree list without a toolbar.
+Both views show agents only. Audience and payer appear separately. Each
+supported agent’s job supplies the proposed workspace description in access
+review. A separate private sharing draft keeps its named destination and
+consent generation.
 Only an unbound draft offers a destination picker. The owner reviews the
 same sharing dialog as the board and explicitly saves it. Chat text cannot open
 this dialog or change sharing by itself.
+
+With the additional Guild and `assistant:workspace-templates` flags,
+**Start from a template** opens the [library](14-guild.md#workspace-templates)
+beside **Create workspace**. Show personal, received, organization and
+built-in designs with the setup diagram and role, department and computer
+counts. Preview the words before Use or Save a copy. Use opens the returned
+private chat. Workspace owners and administrators can preview and save
+from settings. Reuse the setup team editor for portable fields. The owner
+reviews the audience and content before changing sharing on the page or
+on the same private template card in chat.
+
+Display a new link only in the confirming view. Keep it out of transcripts,
+query and mutation caches, diagnostics and audit data. Capture and remove
+the `#workspace-template=` fragment on `/assistant/workspaces` before routing.
+A single-use tab handoff expires after 15 minutes to allow sign-in.
+Redemption opens the preview without saving a copy or creating a draft.
 
 A connected app's proposal identifies the app and explains which setup
 results it can read. Show the selected key IDs, also in the review of one
@@ -1308,6 +1377,11 @@ With no coordinator, show unplaced requests above the departments.
 For a personal request, **Waiting for you** opens the same **Review**
 action as the List, even when the work is outside the recent pages.
 Keep the worker's own task and agent-directed waits on the worker.
+In both Team views, an agent with no higher priority status shows the oldest
+open request addressed to it, with the same time and handoff as List and a
+count of additional requests. A running job or active run takes precedence.
+An agent without its own task links to the requested item. A review count
+alone shows **Review requested**.
 
 Work connects a goal to its parts with solid arrows. Dashed arrows point
 from waiting work to what it waits for: its blockers, including outside
@@ -1364,7 +1438,8 @@ open **Reassign work** there. Load current choices for that item on open.
 
 Board search matches title words or an exact key across all states,
 newest first within each section. Clearing it restores the board.
-Detail separates lifetime cost for this item and all its parts. Identify
+Detail lists lifetime cost for this item and for its parts under **Costs**,
+above its runs. The Map shows the same list below the map. Identify
 hidden, unknown and incomplete amounts as in [Activity](14-guild.md#activity-and-costs).
 
 The picker shows the payer and loads additional pages

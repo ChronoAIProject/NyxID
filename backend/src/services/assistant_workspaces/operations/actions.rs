@@ -54,6 +54,278 @@ fn authorize(
     Ok(())
 }
 
+// An older server must never interpret removing one agent as archiving a workspace.
+// Seal a separate shape without the workspace operation discriminant.
+#[derive(Serialize, Deserialize)]
+pub(super) struct AgentChoice {
+    pub agent: AgentId,
+    pub revision: Revision,
+    pub restore: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AgentIntent {
+    workspace_id: WorkspaceId,
+    member_id: MemberId,
+    revision: Revision,
+    target: AgentChoice,
+}
+
+pub(super) async fn agent_changes(state: &AppState, owner: &str) -> Result<bool> {
+    Ok(needs::enabled(state, owner).await? && contract::changes(state).await)
+}
+
+fn authorize_agent(
+    restore: bool,
+    role: Option<Role>,
+    member: &MemberId,
+    owner: &AgentOwner,
+    removed: bool,
+) -> Result<()> {
+    if !matches!(role, Some(Role::Admin | Role::Owner))
+        && (restore || role != Some(Role::Member) || owner != &AgentOwner::Member(member.clone()))
+    {
+        return Err(Error::Refused);
+    }
+    if restore != removed {
+        return Err(Error::Changed);
+    }
+    Ok(())
+}
+
+async fn find_agent(
+    facts: &delegated::WorkspaceFacts<'_>,
+    id: &AgentId,
+) -> Result<guild_client::contract::runtime::Agent> {
+    let mut query = guild_client::contract::runtime::AgentQuery {
+        limit: Some(200),
+        ..Default::default()
+    };
+    for _ in 0..6 {
+        let page = facts.agents(&query).await?;
+        if let Some(agent) = page.items.into_iter().find(|agent| &agent.id == id) {
+            return Ok(agent);
+        }
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        query.cursor = Some(cursor);
+    }
+    Err(Error::Missing)
+}
+
+async fn prepare_agent(
+    state: &AppState,
+    chat: &ChatAuthority,
+    args: &Value,
+    restore: bool,
+) -> Result<Value> {
+    if args.get("item").is_some() || !agent_changes(state, &chat.user_id).await? {
+        return Err(Error::Refused);
+    }
+    let agent: AgentId =
+        serde_json::from_value(args["agent_id"].clone()).map_err(|_| Error::Invalid)?;
+    let source = delegated::source(&state.db, chat)
+        .await?
+        .ok_or(Error::Refused)?;
+    let reader = delegated::Facts::open(state, chat, &source).await?;
+    let place = reader
+        .memberships()
+        .iter()
+        .find(|m| args["workspace_id"] == m.workspace_id.as_str())
+        .ok_or(Error::Refused)?;
+    let facts = reader.select(place).await?;
+    let info = facts.info();
+    if info.state != Lifecycle::Active {
+        return Err(Error::Changed);
+    }
+    if restore && info.stopped.is_some() {
+        return Err(Error::Changed);
+    }
+    let current = find_agent(&facts, &agent).await?;
+    authorize_agent(
+        restore,
+        Some(place.role),
+        &place.member_id,
+        &current.owner,
+        current.removed.is_some(),
+    )?;
+    use crate::services::assistant_card_text::{label, line};
+    let presentation = crate::models::assistant_acknowledgement::CardPresentation {
+        lines: vec![line(
+            if restore {
+                "Bring {{name}} back to {{detail}}"
+            } else {
+                "Remove {{name}} from {{detail}}"
+            },
+            label(&current.name),
+            label(&info.name),
+        )],
+        ..Default::default()
+    };
+    let choice = AgentIntent {
+        workspace_id: info.id.clone(),
+        member_id: place.member_id.clone(),
+        revision: info.revision,
+        target: AgentChoice {
+            agent,
+            revision: current.revision,
+            restore,
+        },
+    };
+    reader.finish().await?;
+    SetupActor::Chat(chat).check(state, true).await?;
+    let mode = acks::effective_access_mode(&state.db, chat).await?;
+    let mut result = intent::prepare_with_card(
+        state,
+        chat,
+        &value(choice)?,
+        &starts::deployment(state)?,
+        mode,
+        if restore { Kind::Action } else { Kind::Archive },
+        Some(&presentation),
+    )
+    .await?;
+    result["instructions"] = json!(if restore {
+        "Only the signed-in workspace owner or administrator can bring this agent back. Its computer may have to share it again. No work returns. Do not claim completion."
+    } else {
+        "Explain that active runs end, open work goes back for reassignment and history stays. Replace a missing coordinator in workspace settings or a lead in Departments. Only the signed-in person can remove it. Do not claim completion."
+    });
+    Ok(result)
+}
+
+type Registration = guild_client::contract::runtime::Agent;
+
+async fn check_agent(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    me: &Membership,
+    choice: &AgentChoice,
+) -> Result<Registration> {
+    if !agent_changes(state, &person.user.to_string()).await? {
+        return Err(Error::Refused);
+    }
+    let row: Registration = parse(
+        &call(
+            state,
+            "getAgent",
+            Some(ws),
+            Some(Resource::Agent(&choice.agent)),
+        )?
+        .send(state, person)
+        .await?,
+    )?;
+    if row.id != choice.agent || row.revision != choice.revision {
+        return Err(Error::Changed);
+    }
+    authorize_agent(
+        choice.restore,
+        me.role,
+        &me.member_id,
+        &row.owner,
+        row.removed.is_some(),
+    )?;
+    Ok(row)
+}
+
+pub(super) async fn change_agent(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    choice: AgentChoice,
+    key: Uuid,
+) -> Result<Value> {
+    let me = leave::membership(state, person, ws)
+        .await?
+        .ok_or(Error::Refused)?;
+    let workspace = info(state, person, ws).await?;
+    if workspace.state != Lifecycle::Active || (choice.restore && workspace.stopped.is_some()) {
+        return Err(Error::Changed);
+    }
+    let registration = check_agent(state, person, ws, &me, &choice).await?;
+    send_agent(state, person, ws, registration, choice, key).await
+}
+
+async fn send_agent(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    row: Registration,
+    choice: AgentChoice,
+    key: Uuid,
+) -> Result<Value> {
+    let req = if choice.restore {
+        let mut req = call(
+            state,
+            "restoreAgent",
+            Some(ws),
+            Some(Resource::Agent(&choice.agent)),
+        )?
+        .at_revision(choice.revision)?;
+        req.request = req.request.header("Idempotency-Key", key.to_string());
+        req
+    } else {
+        let mut req = call(
+            state,
+            "archiveAgent",
+            Some(ws),
+            Some(Resource::AgentRegistration(
+                &row.runtime_id,
+                &row.external_id,
+            )),
+        )?;
+        req.request = req.request.query(&ArchiveAgentQuery {
+            as_person: Some(true),
+        });
+        req
+    };
+    contract::checked(state, req.send(state, person).await).await?;
+    Ok(json!({"ok":true}))
+}
+
+async fn review_agent(
+    state: &AppState,
+    person: Person,
+    intent: &Intent,
+    submit: Option<Decision>,
+) -> Result<Value> {
+    let choice: AgentIntent =
+        serde_json::from_value(intent.payload["args"].clone()).map_err(|_| Error::Unavailable)?;
+    let ws = &choice.workspace_id;
+    let me = leave::membership(state, person, ws)
+        .await?
+        .ok_or(Error::Refused)?;
+    if me.member_id != choice.member_id {
+        return Err(Error::Refused);
+    }
+    let workspace = info(state, person, ws).await?;
+    if workspace.revision != choice.revision
+        || workspace.state != Lifecycle::Active
+        || (choice.target.restore && workspace.stopped.is_some())
+    {
+        return Err(Error::Changed);
+    }
+    let row = check_agent(state, person, ws, &me, &choice.target).await?;
+    let operation = if choice.target.restore {
+        "restore_agent"
+    } else {
+        "remove_agent"
+    };
+    let Some(d) = submit else {
+        return Ok(
+            json!({"workspace":ws,"name":workspace.name,"conversation":intent.row.conversation_id,
+            "button":intent.button,"operation":operation,"member":me.member_id,
+            "agent":{"id":row.id,"name":row.name,"revision":choice.target.revision}}),
+        );
+    };
+    if d.expected != operation || d.assignee.is_some() || d.due_at.is_some() {
+        return Err(Error::Invalid);
+    }
+    intent.consume(state, person).await?;
+    send_agent(state, person, ws, row, choice.target, d.key).await
+}
+
 pub(in crate::services::assistant_workspaces) async fn prepare(
     state: &AppState,
     chat: &ChatAuthority,
@@ -61,6 +333,15 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
 ) -> Result<Value> {
     let ws: WorkspaceId =
         serde_json::from_value(args["workspace_id"].clone()).map_err(|_| Error::Invalid)?;
+    if args.get("revision").is_some() && args["operation"] != "repeat" {
+        return Err(Error::Invalid);
+    }
+    if let Some(op @ ("remove_agent" | "restore_agent")) = args["operation"].as_str() {
+        return Box::pin(prepare_agent(state, chat, args, op == "restore_agent")).await;
+    }
+    if args.get("agent_id").is_some() {
+        return Err(Error::Invalid);
+    }
     let operation: Operation =
         serde_json::from_value(args["operation"].clone()).map_err(|_| Error::Invalid)?;
     let source = delegated::source(&state.db, chat)
@@ -84,10 +365,20 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
         (Operation::Repeat, Some(key)) => {
             let key = Search::normalized(key);
             let w = facts.item(&key).await?;
-            if w.workspace_id != ws
-                || (w.key != key && w.id.as_str() != key)
-                || !crate::services::guild::work_over(&w)
+            if w.workspace_id != ws || (w.key != key && w.id.as_str() != key) {
+                return Err(Error::Changed);
+            }
+            if args
+                .get("revision")
+                .is_some_and(|r| r.as_u64() != Some(w.revision.0))
             {
+                reader.finish().await?;
+                return Ok(json!({"error":"revision_mismatch","current":{
+                    "id":w.id,"status":w.status,"revision":w.revision,
+                    "closed":crate::services::guild::work_over(&w)
+                },"instructions":"The work changed. Review its current state before deciding again. No change was prepared."}));
+            }
+            if !crate::services::guild::work_over(&w) {
                 return Err(Error::Changed);
             }
             Some((w.id, w.revision))
@@ -341,6 +632,9 @@ pub(super) async fn review(
     if intent.payload["deployment"] != starts::deployment(state)? {
         return Err(Error::Changed);
     }
+    if intent.payload["args"].get("target").is_some() {
+        return Box::pin(review_agent(state, person, &intent, submit)).await;
+    }
     let choice: Choice =
         serde_json::from_value(intent.payload["args"].clone()).map_err(|_| Error::Unavailable)?;
     let ws = &choice.workspace_id;
@@ -406,9 +700,10 @@ pub(super) async fn review(
         Some(ws),
         Some(Resource::Item(&item)),
     )?;
+    req = req.viewed(state, Some(revision)).await?;
     req.request = req.request.header("Idempotency-Key", d.key.to_string());
     intent.consume(state, person).await?;
-    req.send(state, person).await?;
+    contract::checked(state, req.send(state, person).await).await?;
     Ok(json!({"ok":true}))
 }
 

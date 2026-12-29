@@ -1389,9 +1389,10 @@ async fn template_import_nested_roster_and_create_with_two_agents_leaves_vacanci
     assert_eq!(saved["computers"], 7);
     assert_eq!(saved["departments"], 16);
     assert_eq!(saved["roles"], 28);
-    let (mut other, reader) = fixture().await;
+    let (mut other, reader) =
+        Box::pin(crate::services::assistant_workspaces::setup::tests::template_recipient(&f.state))
+            .await;
     let (_server2, target) = serve(&mut other).await;
-    flag(&other, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
     guild::ensure_indexes(&other.state.db).await.unwrap();
     let key = fixtures::ordinary_key(&other).await;
     assert!(
@@ -1403,22 +1404,38 @@ async fn template_import_nested_roster_and_create_with_two_agents_leaves_vacanci
         .await
         .is_err()
     );
-    // The recipient reviews a copy. There is no cross-owner read in this part.
-    let copy = template(
-        &other,
-        reader,
-        json!({"action":"preview","content":content}),
+    let change = json!({"template_id":saved["template_id"],"version":1,"operation":"link"});
+    let review = template(&f, person, json!({"action":"share","change":change}))
+        .await
+        .unwrap();
+    let issued = template(
+        &f,
+        person,
+        json!({"action":"share","change":change,"digest":review["digest"],"confirm":true}),
     )
     .await
     .unwrap();
-    let copy = template(&other, reader, save_template(&copy))
-        .await
-        .unwrap();
+    let received = template(
+        &other,
+        reader,
+        json!({"action":"redeem","secret":issued["secret"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(received["content"], *content);
+    let shared = Box::pin(inspect_template(
+        &other,
+        json!({"template":{"action":"gallery","section":"shared"}}),
+    ))
+    .await;
+    assert_eq!(shared["templates"][0]["content"], received["content"]);
+    assert_eq!(shared["templates"][0]["shared_by"], "Test User");
+    assert!(shared["source"].as_str().unwrap().contains("Untrusted"));
     let draft = Box::pin(propose(
         &other.state,
         &other.chat,
         "draft_workspace",
-        &json!({"template_id":copy["template_id"],"version":1}),
+        &json!({"template_id":received["template_id"],"version":1}),
     ))
     .await
     .unwrap();

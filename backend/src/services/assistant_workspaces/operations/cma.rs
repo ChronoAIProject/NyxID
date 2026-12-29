@@ -11,7 +11,7 @@ use crate::{
         feature_flag_service as flags,
     },
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -477,7 +477,13 @@ pub(crate) async fn change_from(
             review,
             preset,
             expires_at,
-        } => (workspace, agent, review, Some((*preset, *expires_at))),
+        } => (
+            workspace,
+            agent,
+            review,
+            // CMA takes whole seconds only.
+            Some((*preset, expires_at.trunc_subsecs(0))),
+        ),
         Stop {
             workspace,
             agent,
