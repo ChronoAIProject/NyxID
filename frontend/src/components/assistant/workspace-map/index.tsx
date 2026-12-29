@@ -3,6 +3,8 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ListTree, MessageCircleOff, Network } from "lucide-react";
 import { WorkspaceAgentChat } from "../workspace-chat";
+import { useFeature } from "@/hooks/use-feature-flag";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { useOpenWorkspaceChat } from "../workspace-chat-context";
 import { ApiError } from "@/lib/api-error";
@@ -13,7 +15,7 @@ import {
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { NativeSelect } from "@/components/ui/native-select";
 import * as schema from "@/schemas/assistant_workspaces";
-import { team, wait, workTree, type Named } from "@/schemas/workspace-map";
+import { team, waitPage, personalNeeds, workTree, type Named } from "@/schemas/workspace-map";
 import { AssistantButton as Button } from "../ui/button";
 import { DepartmentDialog } from "../workspace-departments";
 import { focus } from "./canvas";
@@ -62,7 +64,8 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const directory = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam, { staleTime: 0 });
-  const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, schema.page(wait), isTeam);
+  const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
+  const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage, isTeam);
   const plans = useWorkspaceSnapshot({ ...board, view: "work_tree", item }, workTree, !isTeam && !!item);
   const showCost = !isTeam && !!item && workspace.spend_unit === "credit";
   const detail = useWorkspaceRead({ ...board, view: "item", item }, schema.workItem, { enabled: showCost });
@@ -162,7 +165,8 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       return { ...page, agents };
     });
     const questions = waits.data?.pages.flatMap(p => p.items) ?? [];
-    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, identity.data, who, label, workspace.nyxid_runtime);
+    const needs = guild && writable && identity.isSuccess ? personalNeeds(waits.data?.pages[0]?.needs_you, identity.data) : undefined;
+    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, identity.data, who, label, workspace.nyxid_runtime, needs?.rows);
     const { agents, tasks } = model;
     const directoryById = new Map(directory.rows.map(row => [row.id, row]));
     for (const card of model.data.agents) {
@@ -170,13 +174,17 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       if (row && !row.enabled && !agents.get(card.id)?.enabled) card.activity = { tone: "paused", text: offMessage(row) };
     }
     return <TeamDiagram owners={labels.lines} data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
-      incomplete={incomplete || model.incomplete}
+      incomplete={incomplete || model.incomplete || needs?.partial}
       empty={!groups.hasNextPage && !model.incomplete && <div className="flex flex-wrap items-center justify-center gap-3 px-3 pb-4 type-secondary text-text-tertiary">
         {agents.size ? t("No departments yet.") : workspace.stopped ? t("No agents in this workspace.") : t("No agents yet. Open List to see how to add one.")}
         {editable && !!agents.size && <Button size="sm" onClick={() => setCreate(true)}>{t("Create department")}</Button>}
       </div>}
       action={key => chat(agents.get(key)!)}
-      requestLink={(item, title) => {
+      requestLink={({ item, ask, card }, title) => {
+        if (ask || card) {
+          const approval = card ? needs?.rows.find(n => n.approval_review?.card === card)?.approval_review : undefined;
+          return <WorkReview board={board} item={item} ask={ask} approval={approval}>{title}</WorkReview>;
+        }
         const row = work.rows.find(w => w.id === item);
         return <div className="flex flex-wrap items-center gap-1">
           <Link to={route} className={`${focus} block hover:underline`} search={{ workspace: id, item }}>{title}</Link>

@@ -15,7 +15,7 @@ import { WorkCost, WorkSearch } from "@/components/assistant/workspace-work";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
 import { WorkReview } from "@/components/assistant/workspace-reviews";
-import { wait, type Wait } from "@/schemas/workspace-map";
+import { waitPage, personalNeeds, type Need, type Wait } from "@/schemas/workspace-map";
 import { myAsk, offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
 import { CreationNotice, CreationRepair } from "@/components/assistant/workspace-leadership";
 import { AgentKeys } from "@/components/assistant/workspace-agent-keys";
@@ -42,7 +42,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useAppForm } from "@/components/ui/form";
 import { useFeature } from "@/hooks/use-feature-flag";
 import {
-  useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceStream,
+  useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
   type Board, type Session, type WorkspacePages as Pages,
 } from "@/hooks/use-assistant-workspaces";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
@@ -338,6 +338,7 @@ function Directory({ session }: { session: Session }) {
     openChat?.("setup", button);
   }
   const places = useWorkspaceRead({ ...session, view: "mine" }, schema.directory);
+  const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const first = places.isSuccess && !places.data.partial && !places.data.workspaces.length;
   const active = places.data?.workspaces.filter((p) => p.state !== "archived") ?? [];
   const archived = places.data?.workspaces.filter((p) => p.state === "archived") ?? [];
@@ -351,6 +352,7 @@ function Directory({ session }: { session: Session }) {
     </header>
     <InvitationLanding session={session} />
     <Feedback query={places} />
+    {guild && places.data?.needs_partial && <p className={secondary}>{translateUi("Some workspace requests couldn’t be checked. Try again.")}</p>}
     {places.data?.partial && <p className={secondary}>{translateUi("Some workspaces may be missing. Try again later.")}</p>}
     {places.isSuccess && (places.data.workspaces.length || places.data.partial ? <>
       {!!active.length && <WorkspaceList places={active} organizations={places.data.organizations} />}
@@ -373,6 +375,7 @@ function Directory({ session }: { session: Session }) {
 }
 
 function WorkspaceList({ places, organizations, session }: { session?: Session; places: Membership[]; organizations: Record<string, string> }) {
+  const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const [limit, setLimit] = useState(30);
   return <div>
     {places.slice(0, limit).map((place) => {
@@ -380,7 +383,8 @@ function WorkspaceList({ places, organizations, session }: { session?: Session; 
       return <div key={place.id} className="flex flex-wrap items-center gap-2">
       <Link to={route} search={{ workspace: place.id }} className={`${row} min-w-0 flex-1 group hover:bg-overlay`}>
         <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-overlay text-primary-text"><Icon className="size-5" /></span>
-        <span className="min-w-0 flex-1"><span className="block type-card-title">{place.name}</span>
+        <span className="min-w-0 flex-1"><span className="flex flex-wrap items-center gap-2 type-card-title"><bdi>{place.name}</bdi>
+          {guild && place.entered && place.state === "active" && !!place.needs_you && <span className="type-secondary-emphasis text-ask">{translateUi("Needs you")} · {place.needs_you}</span>}</span>
           <span className={secondary}>{ownerLabel(place.owner)}
             {place.owner.id && organizations[place.owner.id] && ` · ${organizations[place.owner.id]}`}
             {!place.entered && ` · ${translateUi("Open to members")}`}{place.state !== "active" && ` · ${label(place.state)}`}</span></span>
@@ -446,8 +450,9 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     { enabled: !!q && !item && !activity && !tasks });
   const visible = q ? matches : work;
   const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
-  const listWaits = guild && writable && !activity && (!!item || (!tasks && visible.rows.some(row => !finished.includes(row.status))));
-  const waits = useWorkspacePages({ ...board, view: "waits" }, wait, { enabled: listWaits });
+  const listWaits = guild && writable && !activity && (!!item || !tasks);
+  const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage, listWaits);
+  const needs = personalNeeds(waits.data?.pages[0]?.needs_you, identity.isSuccess ? identity.data : null);
   const { fetchNextPage, isFetching, hasNextPage, isError } = waits;
   const moreWaits = listWaits && hasNextPage && !isFetching && !isError && (waits.data?.pages.length ?? 0) < 5;
   useEffect(() => {
@@ -474,7 +479,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     return found || [label(actor.type), actor.id?.slice(-6)].filter(Boolean).join(" · ");
   };
   const picker: Picker = {
-    workspace, waits: listWaits ? waits.rows : [],
+    workspace, waits: listWaits ? waits.data?.pages.flatMap(p => p.items) ?? [] : [],
     agents, departments, who, labels, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
     computers: new Set([...(workspace.computer_runtimes ?? []), ...connections.rows.filter(c => c.computer).map(c => c.runtime_id)]),
     member: identity.isSuccess ? identity.data : null,
@@ -526,6 +531,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           </>}
         </div>
       </header>
+      {listWaits && !tasks && !ask && needs &&
+        <NeedsYou board={board} rows={needs.rows} partial={needs.partial || waits.isError} retry={() => void waits.refetch()} />}
       {ask && <WorkspaceQuestion key={ask} board={board} ask={ask} picker={picker} writable={writable} />}
       {activity ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
         <Activity settings={manage && writable && <WorkspaceForm session={board} workspace={workspace} picker={picker} />}
@@ -621,6 +628,36 @@ function stopReason(reason: string) {
     case "blocker_failed": return translateUi("A task this work depends on failed.");
     default: return workspaceLimit(`limit_${reason}`) ?? translateUi("Decision needed");
   }
+}
+
+function NeedsYou({ board, rows, partial, retry }: {
+  board: Board; rows: Need[]; partial: boolean; retry: () => void;
+}) {
+  const open = partial || !!rows.length;
+  return <details key={String(open)} open={open} className="rounded-xl border border-line bg-panel px-4 [overflow-wrap:anywhere]">
+    <summary className="cursor-pointer py-3 type-section-heading">
+      {translateUi("Needs you")} <span className={secondary}>{partial && !rows.length ? "…" : rows.length + (partial ? "+" : "")}</span>
+    </summary>
+    {partial && <p role="status" className={secondary}>{translateUi("Some workspace requests couldn’t be checked. Try again.")}{" "}
+      <Button size="sm" onClick={retry}>{translateUi("Retry")}</Button></p>}
+    {!open && <p className={`pb-3 ${secondary}`}>{translateUi("Nothing needs you right now")}</p>}
+    <ol aria-label={translateUi("Needs you")}>
+      {rows.map(row => <li key={row.ask_id ?? row.approval_review?.card} className="flex flex-wrap items-center gap-3 border-t border-line py-3">
+        <div className="min-w-0 flex-1 space-y-1">
+          <p className="type-body-strong"><bdi>{row.kind === "question" ? row.sentence
+            : [translateUi(row.template ?? row.sentence, row.values), row.detail].filter(Boolean).join(" ")}</bdi></p>
+          {row.title && <p className="type-secondary"><bdi>{row.key} · {row.title}</bdi></p>}
+          <p className={secondary}>
+            {row.department && <><bdi>{row.department}</bdi> · </>}
+            {row.passed_by && <><bdi>{translateUi("Passed on by {{name}}", { name: row.passed_by })}</bdi>
+              {" ("}{row.passed_role === "lead" ? translateUi("Lead") : translateUi("Coordinator")}{") · "}</>}
+            <time dateTime={row.created_at}>{translateUi("Since {{time}}", { time: date(row.created_at) })}</time>
+          </p>
+        </div>
+        <WorkReview board={board} item={row.item} approval={row.approval_review} ask={row.ask_id} />
+      </li>)}
+    </ol>
+  </details>;
 }
 
 /** Only the agent's owner can give an approval in NyxID. Null means that one is needed and the owner is not known here. */

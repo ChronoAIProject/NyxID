@@ -5158,3 +5158,103 @@ it("does not show Review without the workspace agent feature, even for a cached 
   expect(screen.queryByRole("link", { name: "Review" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Review" })).toBeNull();
 });
+
+const oldPermission = {
+  kind: "permission", item, key: entry.key, title: entry.title, department_id: department.id, department: department.name,
+  sentence: "Permission to use GitHub", template: "Permission to use {{name}}", values: { name: "GitHub" }, created_at: "2026-12-27T15:00:00Z", approval_review: review,
+};
+const wideQuestion = {
+  kind: "question", ask_id: askId, sentence: "Which branch?", created_at: "2026-12-28T15:00:00Z",
+  passed_by: "Atlas", passed_role: "coordinator",
+};
+
+it("shows the number beside an entered active workspace only", async () => {
+  enableReviews();
+  delete location.workspace;
+  mapResponses(view => view === "mine" ? { workspaces: [
+    { ...place, entered: true, needs_you: 3 },
+    { ...place, name: "Other", id: workspace.slice(0, -1) + "2", needs_you: 4 },
+  ], can_create_for: [], organizations: {} } : undefined);
+  show();
+  expect(await screen.findByRole("link", { name: /Release team.*Needs you · 3/ })).toBeVisible();
+  expect(screen.getByRole("link", { name: /Other/ })).not.toHaveTextContent("Needs you");
+});
+
+it("lists each personal request oldest first even with no recent work and closes on live resolution", async () => {
+  enableReviews();
+  let open = true;
+  mapResponses(view => {
+    if (view === "work") return { as_of: position, items: [] };
+    if (view === "waits") return { items: [], needs_you: { member, partial: false,
+      items: open ? [wideQuestion, oldPermission, wideQuestion] : [] } };
+  });
+  show();
+  const list = await screen.findByRole("list", { name: "Needs you" });
+  const rows = within(list).getAllByRole("listitem");
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toHaveTextContent("Permission to use GitHub");
+  expect(rows[0]).toHaveTextContent("PR-42 · Prepare notes");
+  expect(rows[0]).toHaveTextContent("Editorial");
+  expect(rows[0]!.querySelector("time")).toHaveAttribute("datetime", oldPermission.created_at);
+  expect(within(rows[0]!).getByRole("link", { name: "Review" })).toHaveAttribute("href", reviewHref);
+  expect(rows[1]).toHaveTextContent("Which branch?");
+  expect(rows[1]).toHaveTextContent("Passed on by Atlas (Coordinator)");
+  expect(within(rows[1]!).getByRole("link")).toHaveAttribute("href", "/assistant/workspaces?workspace=" + workspace + "&ask=" + askId);
+  expect(seen.filter(url => url.includes("view=waits"))).toHaveLength(1);
+  open = false;
+  act(() => { event("live"); event("changed", next); });
+  const empty = await screen.findByText("Nothing needs you right now");
+  expect(empty.closest("details")).not.toHaveAttribute("open");
+  expect(screen.queryByText("Which branch?")).toBeNull();
+});
+
+it("withholds the personal list when membership changes and marks the read incomplete", async () => {
+  enableReviews();
+  mapResponses(view => view === "waits" ? { items: [], needs_you: { member: member.slice(0, -1) + "9",
+    partial: false, items: [wideQuestion, oldPermission] } } : undefined);
+  show();
+  expect(await screen.findByText(/Some workspace requests couldn’t be checked/)).toBeVisible();
+  expect(screen.queryByText("Which branch?")).toBeNull();
+  expect(screen.queryByRole("link", { name: "Review" })).toBeNull();
+  expect(screen.queryByText("Nothing needs you right now")).toBeNull();
+});
+
+it("opens the exact older permission on the lead and the workspace question on the coordinator", async () => {
+  enableReviews();
+  location.map = "team";
+  location.tree = true;
+  mapResponses(view => {
+    if (view === "team") return mapTeam;
+    if (view === "work") return { as_of: position, items: [] };
+    if (view === "waits") return { items: [], needs_you: { member, partial: false, items: [wideQuestion, oldPermission] } };
+  });
+  show();
+  expect(await screen.findByRole("button", { name: /Editorial.*Needs a person/ })).toBeVisible();
+  const older = screen.getByRole("link", { name: /Waiting for you.*PR-42/ });
+  expect(older).toHaveAttribute("href", reviewHref);
+  expect(older.closest("article")).toHaveTextContent("Pixel");
+  const question = screen.getByRole("link", { name: "Waiting for you" });
+  expect(question).toHaveAttribute("href", "/assistant/workspaces?workspace=" + workspace + "&ask=" + askId);
+  expect(question.closest("article")).toHaveTextContent("Atlas");
+  expect(screen.getByText(mapAgent.name).closest("article")).not.toHaveTextContent("Waiting for you");
+});
+
+it("keeps organization permission prompts on the lead and off the worker", async () => {
+  enableReviews();
+  location.map = "team";
+  location.tree = true;
+  const approval_review = { card: review.card, agent_id: "specialist", organization_id: "org" };
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, agents: [chief, mapLead,
+      { ...mapAgent, local_wait: { work: "start", reason: "review" } }] };
+    if (view === "work") return { as_of: position, items: [] };
+    if (view === "waits") return { items: [], needs_you: { member, partial: false, items: [{ ...oldPermission, approval_review }] } };
+  });
+  show();
+  const action = await screen.findByRole("button", { name: /Waiting for you.*PR-42/ });
+  expect(action.closest("article")).toHaveTextContent("Pixel");
+  expect(action).toHaveAttribute("aria-haspopup", "dialog");
+  const worker = screen.getByText(mapAgent.name).closest("article")!;
+  expect(worker).not.toHaveTextContent(/Waiting for you|Open Approvals/);
+  expect(worker).toHaveTextContent("Waiting");
+});

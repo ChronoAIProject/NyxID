@@ -10,7 +10,7 @@ use guild_client::contract::{org::Owner, runtime::AgentOwner};
 
 pub(crate) mod decision;
 pub(in crate::services::guild) mod facts;
-pub(crate) use facts::inbox;
+pub(crate) use facts::{inbox, label};
 mod owner;
 #[cfg(test)]
 mod tests;

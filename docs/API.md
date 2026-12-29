@@ -10956,6 +10956,13 @@ viewers can get a display name in `approval_owner`. Eligible organization
 reviewers get `{card, agent_id, organization_id}` for the reviews endpoint.
 The `waits` and work tree ask summaries can include the ask `id`.
 
+For entered active workspaces, `mine` can return a personal `needs_you`
+count per workspace and `needs_partial` if counts are incomplete. The first
+`waits` page can include `needs_you` with `member`, `partial` and oldest-first
+`items`. Each has `kind`, `sentence`, `created_at` and either `ask_id` or
+`approval_review`. Work, department and pass-through names are optional.
+Only display the list for the matching member. See [Map reads](chat/14-guild.md#map-reads).
+
 Under `/api/v1/assistant/nyxagent/workspaces/reviews`, GET lists up to 20 pending
 reviews for the current first-party person. Follow next with after, including
 for empty pages. Each checked entry includes `workspace_name` and `item_title`.

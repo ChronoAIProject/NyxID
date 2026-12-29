@@ -9,7 +9,7 @@ use crate::services::{assistant_acknowledgement_service as acks, assistant_links
 pub(crate) use arguments::model_note;
 use mongodb::ClientSession;
 
-pub(in crate::services::guild) const WAIT: &str = "authorization";
+pub(crate) const WAIT: &str = "authorization";
 
 /// A signed reassignment/closure or withdrawal wakes an idle checkpoint
 /// for cleanup. Do not replace the lease of a running settlement.

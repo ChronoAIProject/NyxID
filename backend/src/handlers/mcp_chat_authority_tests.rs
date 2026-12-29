@@ -10583,6 +10583,7 @@ async fn private_workspace_answer_survives_the_chat_search_budget() {
         "continue",
         "reassign",
         "what do you need from me?",
+        "what needs me?",
     ] {
         let found = result(
             Box::pin(handle_meta_search(

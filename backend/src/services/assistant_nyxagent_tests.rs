@@ -9481,6 +9481,8 @@ fn owner_tool_map_names_real_operations_and_limits_lookup() {
         "nyxid__list_my_services",
         "nyx__ssh_exec",
         "nyxid__list_notifications if available",
+        "The initial tools are a subset",
+        "nyxid__workspace_answer {}",
         "nyx__call_tool",
         "only for a missing tool or schema",
         "One complete roster lookup with no match is an answer",

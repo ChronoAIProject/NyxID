@@ -689,9 +689,20 @@ Both reads supply the waiting person or reviewer without a lookup per agent.
 Join member requests to the item's department ID or department assignee.
 A waiting item with an explicit decision wait can show a decision without
 naming a recipient. A known agent recipient is not a request to a person.
-Use the coordinator for an item outside the recent work pages. Never infer
+Use the coordinator when no department or lead is visible. Never infer
 a department from a worker's memberships or a recipient from free text.
 This display does not route an ask or confer permission to answer it.
+
+With both Workspaces and agent sharing enabled, the first page of
+`waits` includes the member's **Needs you** list. Read open item asks
+and workspace-wide questions for that member independently of recent
+work. Resolve the department from the work item and identify a previous
+recipient only when `escalated_from` matches its lead or the coordinator.
+Include a pending permission only after the same work and reviewer checks
+as on the [work item](#permission-modes-and-waiting-for-a-person).
+The directory counts distinct read and unread ask notices in the person's
+inbox plus these permissions for entered, active workspaces. Mark incomplete
+reads explicitly and keep the ordinary directory and waits pages usable.
 
 On the existing signed-in agent list, project only the string at
 `extensions["nyxid.ai/computer"]` as `computer`. Omit missing, blank,
@@ -1274,6 +1285,13 @@ In the app or a verified private owner channel,
 `nyxid__workspace_answer` with `{}` lists open questions, reviews, routing
 requests and decisions addressed to the person across their active
 memberships. Include workspace-wide questions passed to the member.
+With agent sharing enabled, use the same request sentences, work,
+department, attribution and creation times as **Needs you**. Combine
+pages oldest first. A permission links to review on the work page.
+Keep private card and conversation identifiers out of tool results.
+In a verified private channel include an existing unexpired Q code only
+for the same destination, person, member, workspace, item, ask and revision.
+Listing never creates an answer or exposes a draft confirmation code.
 This read needs neither a prior notice in the chat nor a sending client.
 Read up to five workspaces and four entries at a time. Follow
 `next_cursor` even on an empty page. Bind the cursor to the person, chat,

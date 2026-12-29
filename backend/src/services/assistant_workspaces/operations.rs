@@ -44,6 +44,7 @@ mod invitations;
 mod leadership;
 mod leave;
 mod map;
+pub(crate) mod needs;
 pub(super) mod provision;
 pub(crate) mod recurring;
 pub(super) mod roles;
@@ -547,6 +548,8 @@ struct Place {
     state: Lifecycle,
     role: Role,
     entered: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    needs_you: Option<usize>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1287,7 +1290,27 @@ async fn directory_for(
         })
         .map(|row| (&row.org_user_id, &row.name))
         .collect();
+    let mut needs_partial = false;
+    if let DirectoryCaller::Page(viewer) = person
+        && workspaces
+            .iter()
+            .any(|p| p.entered && p.state == Lifecycle::Active)
+        && needs::enabled(state, &subject).await.unwrap_or(false)
+    {
+        needs_partial = !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                Box::pin(needs::counts(state, viewer, &mut workspaces))
+            )
+            .await,
+            Ok(Ok(false))
+        );
+        person.check(state).await?;
+    }
     let mut result = json!({"workspaces":workspaces,"can_create_for":can_create_for,"organizations":organizations});
+    if needs_partial {
+        result["needs_partial"] = json!(true);
+    }
     if partial {
         result["partial"] = json!(true);
     }
@@ -1758,7 +1781,24 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             Ok(page)
         }
         View::Questions => page::<Question>(&bytes),
-        View::Waits => map::waits(&bytes, cursor.as_deref()),
+        View::Waits => {
+            let mut result = map::waits(&bytes, cursor.as_deref())?;
+            if cursor.is_none()
+                && needs::enabled(state, &person.user.to_string())
+                    .await
+                    .unwrap_or(false)
+            {
+                let ws = workspace.as_ref().ok_or(Error::Invalid)?;
+                let read = Box::pin(needs::page(state, person, ws, &bytes));
+                result["needs_you"] = match tokio::time::timeout(Duration::from_secs(5), read).await
+                {
+                    Ok(Ok(list)) => list,
+                    _ => json!({"partial":true,"items":[]}),
+                };
+                person.check(state).await?;
+            }
+            Ok(result)
+        }
         View::Team | View::WorkTree => {
             let ws = workspace.as_ref().ok_or(Error::Invalid)?;
             map::snapshot(state, person, ws, item.is_some(), cursor.as_deref(), &bytes).await

@@ -842,7 +842,7 @@ fn fit(data: &mut Value) -> AppResult<()> {
     Ok(())
 }
 
-pub(in crate::services::guild) fn label(s: &str, max: usize, partial: &mut bool) -> String {
+pub(crate) fn label(s: &str, max: usize, partial: &mut bool) -> String {
     let value = text(s, max);
     *partial |= value != s;
     value

@@ -9,9 +9,10 @@ const access = z.enum(["invite_only","members"]);
 export type Access = z.infer<typeof access>;
 export const memberId = id("mem");
 export const membership = z.object({
-  id: workspaceId, name: z.string(), role: z.string(), owner: actor, state: z.string(), entered: z.boolean(),
+  id: workspaceId, name: z.string(), role: z.string(), owner: actor, state: z.string(), entered: z.boolean(), needs_you: z.number().int().nonnegative().optional(),
 });
 export const directory = z.object({
+  needs_partial: z.boolean().optional(),
   partial: z.boolean().optional(),
   // Workspace IDs are time-ordered ULIDs. Entry is a flag, not a timestamp.
   workspaces: membership.array().transform((rows) => rows.sort((a, b) =>
