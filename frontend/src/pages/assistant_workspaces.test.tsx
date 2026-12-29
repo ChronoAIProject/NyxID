@@ -217,7 +217,7 @@ afterEach(() => {
   useAuthStore.setState({ user: null });
 });
 
-it("keeps the workspace tabs equally wide and the directory and work details narrow", () => {
+it("keeps the workspace tabs and work details equally wide and the directory narrow", () => {
   const wide = "max-w-[104rem]";
   const narrow = "max-w-5xl";
   for (const [search, width] of [
@@ -226,8 +226,8 @@ it("keeps the workspace tabs equally wide and the directory and work details nar
     [{ workspace, activity: 1 }, wide],
     [{ workspace, map: "team" }, wide],
     [{ workspace, map: "work", item }, wide],
-    [{ workspace, item }, narrow],
-    [{ workspace, board: 1, item }, narrow],
+    [{ workspace, item }, wide],
+    [{ workspace, board: 1, item }, wide],
     [{}, narrow],
   ] as const) {
     Object.assign(location, { workspace: undefined, board: undefined, activity: undefined, map: undefined, item: undefined }, search);

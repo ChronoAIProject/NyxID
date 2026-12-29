@@ -220,7 +220,7 @@ export function WorkspacesPage() {
   const user = useAuthStore((s) => s.user?.id);
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
-  const { workspace, item, ask, comment, recurring, map } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { workspace, item, ask, comment, recurring } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   if (!user || !enabled) return <p role="status" className={secondary}>{translateUi("Workspaces are not enabled for this account.")}</p>;
   const session = { user, revision: getAssistantIdentityRevision() };
   if ((workspace !== undefined && !schema.workspaceId.safeParse(workspace).success) ||
@@ -238,7 +238,7 @@ export function WorkspacesPage() {
       <Workspace board={{ ...session, workspace }} recurring />
     </RecurringReview></WorkspaceChats>;
   }
-  const width = workspace && (map || !item) ? WORKSPACE_TAB_WIDTH : "max-w-5xl";
+  const width = workspace ? WORKSPACE_TAB_WIDTH : "max-w-5xl";
   return <WorkspaceChats><div className={`mx-auto w-full space-y-6 [overflow-wrap:anywhere] ${width}`}>
     {setup && <PendingSetups key={JSON.stringify([user,session.revision,workspace])} owner={user} revision={session.revision} workspace={workspace} />}
     {workspace ? <Workspace key={JSON.stringify([user,session.revision,workspace])} board={{ ...session, workspace }} item={item} /> : <Directory key={JSON.stringify(session)} session={session} />}
