@@ -3370,6 +3370,24 @@ it.each(["graph", "tree"])("shows the oldest open ask per agent in the Team %s a
   }
 });
 
+it.each(["viewer", "stopped"])("shows agent requests in a read-only List (%s) without personal actions", async mode => {
+  enableReviews();
+  role = mode === "viewer" ? "viewer" : "owner";
+  mapResponses(view => {
+    if (view === "workspace" && mode === "stopped") return { ...place,
+      stopped: { at: "2026-12-24T00:00:00Z", reason: "Paused" } };
+    if (view === "work") return { as_of: position, items: [{ ...entry, status: "waiting", approval_review: review }] };
+    if (view === "waits") return { items: [agentAsk, { item, id: askId, to: person, kind: "question" }],
+      needs_you: { member, partial: false, items: [wideQuestion] } };
+  });
+  show();
+  expect(await screen.findByRole("link", { name: /^Asked to review PR-42 · since / })).toBeVisible();
+  expect(screen.queryByRole("list", { name: "Needs you" })).toBeNull();
+  expect(screen.queryByText(/Waiting for you/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /Review|Answer|Create work/ })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Review" })).toBeNull();
+});
+
 it("links the agent's ask in List and updates its escalation without a reload", async () => {
   enableReviews();
   mapResponses(view => {
