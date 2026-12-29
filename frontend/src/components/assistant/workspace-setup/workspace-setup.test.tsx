@@ -260,6 +260,26 @@ it("explains incoming Full access before saving, preserves all other settings an
   expect(screen.getByText("Full access")).toBeVisible();
 });
 
+it("counts a supplementary character once at the 2,000-character job limit", async () => {
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit" }));
+  await u.selectOptions(await screen.findByLabelText("Add agent"), "new");
+  await u.type(screen.getByLabelText("Agent handle"), "Editor");
+  const job = "写".repeat(1999) + "📋";
+  const input = screen.getByLabelText("Agent job");
+  await u.click(input);
+  await u.paste(job);
+  expect(input).toHaveValue(job);
+  expect(click("Save new draft")).toBeEnabled();
+  await u.type(input, "x");
+  expect(screen.getByText("Enter a one-line job of up to 2,000 characters.")).toBeVisible();
+  expect(click("Save new draft")).toBeDisabled();
+  await u.keyboard("{Backspace}");
+  await u.click(click("Save new draft"));
+  await screen.findByText("Draft 2");
+  expect((writes[0]!.data.plan as Plan).agents[3]?.job).toBe(job);
+});
+
 it("adds a computer by name without requiring a key", async () => {
   const u = mount();
   await u.click(await screen.findByRole("button", { name: "Edit" }));
