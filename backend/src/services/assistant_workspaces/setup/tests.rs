@@ -1284,6 +1284,30 @@ async fn workspace_setup_stale_and_approved_are_readable_and_decisions_fail_clos
 }
 
 #[tokio::test]
+async fn mixed_template_draft_explains_how_to_start_and_revise() {
+    let (f, _) = fixture().await;
+    let (reply, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+        &f.state,
+        &f.chat,
+        "nyxid__draft_workspace",
+        &json!({"template_id":"private-template","version":1,"plan":plan(&f.chat.agent_id)}),
+    ))
+    .await;
+    assert!(error);
+    assert_eq!(reply["error"], "invalid");
+    assert_eq!(
+        reply["expected"]["allowed_fields"],
+        json!(["template_id", "version"])
+    );
+    let fix = reply["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("template_id") && fix.contains("version") && fix.contains("revise_workspace")
+    );
+    assert!(!reply.to_string().contains("private-template"));
+    assert!(!reply.to_string().contains("Private launch goal"));
+}
+
+#[tokio::test]
 async fn workspace_setup_diagnostics_use_only_schema_paths_and_closed_reasons() {
     let (f, _) = fixture().await;
     for (field, value, path, reason) in [

@@ -222,6 +222,14 @@ pub(in crate::services::assistant_workspaces) fn issue(
 
 // Walk only the failed branch of the same schema used by native dispatch.
 pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
+    if name == "draft_workspace" && args.get("template_id").is_some() && args.get("plan").is_some()
+    {
+        return json!({
+            "error":"invalid", "path":"arguments", "reason":"unknown_field",
+            "expected":{"allowed_fields":["template_id","version"]},
+            "fix":"Send only template_id and version to open the draft. Then use nyxid__revise_workspace to change it."
+        });
+    }
     let spec = if matches!(name, "draft_workspace" | "revise_workspace") {
         plan_spec(name, args["plan"].get("workspace_id").is_some())
     } else {

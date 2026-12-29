@@ -1289,6 +1289,10 @@ or drafts from them. Only explicit grants let another person read a template.
 The engineering example comes from the [development team](#development-team)
 plan. Saving a copy leaves the built-in example unchanged.
 
+When a draft call includes both a template and a plan, the tool asks for
+only `template_id` and `version` first. Use `nyxid__revise_workspace` to
+change the resulting draft.
+
 Only an active workspace owner or administrator can prepare a copy from
 workspace data. Read the roster and active departments, preserving each
 lead as a member of its parent department. Copy roles and working rules.
