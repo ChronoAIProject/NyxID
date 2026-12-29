@@ -1355,6 +1355,19 @@ it("opens large proposals as graphs with connected department boxes and review b
   expect(await screen.findByRole("dialog", { name: /Writer/ })).toBeVisible();
 });
 
+it("steps a long chain of departments in only slightly below four levels", async () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  const team = structuredClone(plan);
+  const lead = (i: number) => ({ ...team.agents[2]!, ref: `lead-${i}`, name: `Lead ${i}`, job: "Edit" });
+  team.agents.push(...Array.from({ length: 7 }, (_, i) => lead(i)));
+  team.departments = Array.from({ length: 7 }, (_, i) => ({ name: `Level ${i}`, lead: `lead-${i}`, agents: i < 6 ? [`lead-${i + 1}`] : [] }));
+  current = fixture(1, team);
+  mount();
+  const map = await screen.findByRole("region", { name: "Map" });
+  const steps = [1, 2, 3, 4, 5, 6].map(i => within(map).getByRole("region", { name: `Level ${i}` }).closest("li")!.classList.contains("pl-6"));
+  expect(steps).toEqual([true, true, true, true, false, false]);
+});
+
 it("shows the phone tree without controls until the card reaches desktop width", async () => {
   const media = Object.assign(new EventTarget(), { matches: false });
   vi.stubGlobal("matchMedia", () => media);

@@ -153,8 +153,10 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, showContr
       // Each rail starts at the previous box or subtree. The last one ends
       // level with the child heading, even when a sibling changes height.
       const last = i === children.length - 1;
-      return <li key={child.department.id} className="relative pl-6 pt-3">
-        <span aria-hidden className={`pointer-events-none absolute left-3 top-0 w-3 border-l-2 border-line-strong ${last ? "h-8 rounded-bl-lg border-b-2" : "h-full"}`}>
+      // Below four levels a small step keeps long chains readable.
+      const deep = depth >= 4;
+      return <li key={child.department.id} className={`relative pt-3 ${deep ? "pl-1.5" : "pl-6"}`}>
+        <span aria-hidden className={`pointer-events-none absolute top-0 border-l-2 border-line-strong ${deep ? "left-0 w-1.5" : "left-3 w-3"} ${last ? "h-8 rounded-bl-lg border-b-2" : "h-full"}`}>
           {!last && <span className="absolute right-0 top-8 w-full border-t-2 border-line-strong" />}
         </span>
         {next}
