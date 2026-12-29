@@ -1,0 +1,81 @@
+import { useState } from "react";
+import { ShieldCheck } from "lucide-react";
+import { useAppForm } from "@/components/ui/form";
+import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
+import { useInventory, useProposalChange, useReturnToApp, type Scope } from "@/hooks/use-workspace-setup";
+import { translateUi as t } from "@/i18n/use-ui-translation";
+import { assignmentLabels } from "@/lib/assistant/nyxbot-labels";
+import type { PlanAgent, Proposal } from "@/schemas/workspace-setup";
+import { AssistantButton as Button } from "../ui/button";
+import { Blocked, Problem } from "./common";
+import { Additions } from "./edit";
+import { Progress } from "./progress";
+import { TeamAccess } from "./review";
+
+type Props = { card: Proposal; scope: Scope };
+
+function AccessChoices({ card, scope, cancel }: Props & { cancel: () => void }) {
+  const inventory = useInventory(scope);
+  const change = useProposalChange(scope, card);
+  const form = useAppForm({ defaultValues: { agents: card.plan.agents } });
+  const labels = assignmentLabels();
+  const agents = form.watch("agents");
+  if (inventory.error) return <Problem error={inventory.error} retry={() => void inventory.refetch()} />;
+  return <form className="space-y-3" onSubmit={form.handleSubmit(data => change.mutate({ plan: { ...card.plan, agents: data.agents } }))}>
+    {agents.map((agent, i) => {
+      const update = (next: PlanAgent) => form.setValue(`agents.${i}`, next);
+      return <fieldset className="min-w-0 space-y-2" key={agent.ref} disabled={change.isPending}>
+        <Label asChild><legend>{agent.name}</legend></Label>
+        {card.can_choose_department && <Label className="block">{t("Who can assign work")}
+          <NativeSelect value={agent.access} onChange={event => update({ ...agent, access: event.target.value === "department" ? "department" : "workspace" })}>
+            <option value="department">{labels.department}</option>
+            <option value="workspace">{labels.workspace}</option>
+          </NativeSelect>
+        </Label>}
+        {inventory.data && <Additions agent={agent} inventory={inventory.data} update={update} />}
+      </fieldset>;
+    })}
+    {change.error && <Problem error={change.error} />}
+    <Button type="submit" disabled={!inventory.data || change.isPending}>{t("Refresh review")}</Button>
+    <Button type="button" variant="quiet" disabled={change.isPending} onClick={cancel}>{t("Cancel")}</Button>
+  </form>;
+}
+
+export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) {
+  const change = useProposalChange(scope, card);
+  const returnTo = useReturnToApp(scope, card);
+  const [editing, edit] = useState(false);
+  const draft = card.status === "draft" && card.version === card.current_version && !card.progress;
+  const pending = change.isPending;
+  return <article aria-label={t("Add specialists")} className="space-y-3 rounded-[20px] border border-line bg-box p-4 type-secondary shadow-box">
+    <header className="space-y-1">
+      <h2 className="type-section-heading">{t("Add specialists")} · <bdi>{card.audience.name}</bdi></h2>
+      {card.prepared_by && <p>{t("Prepared by")} · <bdi>{card.prepared_by}</bdi></p>}
+      {card.prepared_by && draft && <p>{t("The connected app sees progress and gets the workspace agent IDs when the team can assign work.")}</p>}
+    </header>
+    <TeamAccess card={card} owner={scope.owner} />
+    {draft && editing && <AccessChoices card={card} scope={scope} cancel={() => edit(false)} />}
+    {draft && !editing && <>
+      <p>{t("NyxID will connect to this workspace if needed to manage agents and run and create work.")}</p>
+      {card.agents.filter(a => !a.ready).map(a => <Blocked key={a.ref} agent={a} />)}
+      {card.needs_review && <p role="alert" className="text-ask">{t("The reviewed settings or access changed. Check them before finishing this step.")}</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        {card.needs_review || card.refresh_required
+          ? <Button disabled={pending} onClick={() => change.mutate({ plan: card.plan })}>{t("Refresh review")}</Button>
+          : <Button disabled={pending || !card.confirm_team || card.payer !== scope.owner}
+              onClick={() => change.mutate({ confirm_coordinator: true, confirm_team: true, start_goal: false })}>
+              <ShieldCheck />{t("Create and share")}
+            </Button>}
+        <Button variant="quiet" disabled={pending} onClick={() => edit(true)}>{t("Edit access")}</Button>
+        <Button variant="text" disabled={pending} onClick={() => change.mutate({ stop: true })}>{t("Decline")}</Button>
+      </div>
+    </>}
+    {card.progress && <Progress card={card} scope={scope} />}
+    {card.can_return && <Button variant="quiet" disabled={returnTo.isPending} onClick={() => returnTo.mutate()}>
+      {t("Return to the connected app")}
+    </Button>}
+    {returnTo.error && <p role="alert" className="text-ask">{t("The return address is unavailable.")}</p>}
+    {change.error && <Problem error={change.error} retry={refresh} />}
+  </article>;
+}

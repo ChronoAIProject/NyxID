@@ -10634,7 +10634,7 @@ A connected app uses a person's registered OAuth bearer access token with
 the `proxy` scope. A first-party bearer access token with that scope also
 works. The API rejects agent keys, service accounts, relay tokens, delegated
 tokens and cookie-only requests. Responses are private and uncached.
-If Workspaces, Guild or [setup](chat/14-guild.md#workspace-setup-in-chat)
+If Workspaces or [setup](chat/14-guild.md#workspace-setup-in-chat)
 is unavailable for this person, both routes return 404. An app can only read plans it submitted for this person.
 
 `POST /api/v1/workspace-plans` requires one `Idempotency-Key` header with
@@ -10670,6 +10670,39 @@ not have seen the key. `daily_starts` is optional and accepts
 seven-day decision deadline. The URL opens a new private NyxBot chat on
 the configured frontend at `/assistant?c=<conversation_id>`.
 
+To add one or more new specialists to an existing workspace, send only
+the destination and the following fields. Replace the sample IDs with
+the actual workspace and department IDs.
+
+```json
+{
+  "plan": {
+    "workspace_id": "wsp_00000000000000000000000000",
+    "agents": [
+      {
+        "ref": "writer", "kind": "new_specialist", "name": "Writer",
+        "job": "Write copy", "department_id": "dep_00000000000000000000000001"
+      }
+    ]
+  },
+  "return_to": "https://client.example/callback"
+}
+```
+
+Use 1–32 agents with the same name, reference, job and plan limits as for
+a new workspace. Each agent joins one active department. Omit settings,
+permissions, services, payer and workspace creation fields, including
+`daily_starts`. NyxID returns 404 for a missing workspace or one the person
+has not entered or cannot manage. The person reviews access and the use
+of their credits in NyxID. The app token cannot list, create or share
+specialists directly.
+
+For this form, a registered OAuth app can include `return_to` (up to 2,048
+characters). It must match a redirect URI of the same active client exactly,
+including port, path and query. A different address returns 400. After a
+decision the person can choose to return. NyxID checks the registration
+again and adds no fields to the address.
+
 For each connected agent, choose a `ref` suitable for display as its name.
 The signed-in owner's first review uses that spelling on the setup card
 and for registration. A reference that cannot serve as a Guild name falls
@@ -10702,8 +10735,20 @@ plan or a different person or client returns 404.
 | `creating` | The owner authorized setup. Some steps may still be pending. |
 | `created` | All requested steps completed. |
 | `failed` | A selection was unavailable at review or setup paused. Read `reason` and `can_retry`. Only the owner can continue. |
-| `stopped` | The owner stopped setup or edited the submitted plan. The response includes `reason` and `can_retry: false`. Private edits and their results stay private. |
+| `stopped` | The person declined, stopped setup or replaced the submitted plan. Private edits and their results stay private. |
 | `expired` | The decision deadline passed without creation. |
+
+For an existing workspace, IDs remain null through sharing and department
+assignment. Only `created` returns the workspace ID and the workspace
+agent IDs, after all requested agents can take work. There are no new
+departments. Access choices on the signed-in card preserve tracking.
+Changing the requested team or duties ends tracking. The app receives
+no private selections, explanations or local agent IDs.
+
+For `failed`, `stopped` and `expired`, use `reason_code` for programmatic
+handling, `reason` for display and `can_retry` for whether the person can
+continue. The stable codes are `selection_unavailable` (review),
+`setup_paused` (job), `decision_stopped` and `review_expired`.
 
 ## Workspace setup proposals
 
@@ -10723,8 +10768,20 @@ view of the same connections.
 | POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
 | POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. When the card offers `confirm_team`, sending `confirm_team: true` confirms the displayed team in this same request. An empty goal requires `start_goal: false`. |
 | POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. Only a paused workspace step with `prefix_taken` requires and accepts a different `key_prefix`. It returns the next approved version with only this change. |
-| POST `/{id}/stop` | Supply version and digest. The same owner permanently stops a running or paused setup. Returns the stopped card. |
+| POST `/{id}/stop` | Supply version and digest. The same person can decline an undecided hire or permanently stop a running or paused setup. Returns the stopped card. |
+| POST `/{id}/remove` | Supply version and digest for a paused hire. Retires all specialists created by this job, withdraws their shares and stops setup. Accepts no agent IDs. |
+| GET `/{id}/return` | After a decision, when the card offers `can_return`, fetch the checked `return_to` for this connected app. The request supplies no address. |
 | GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
+
+An [existing workspace plan](#workspace-plans-from-a-connected-app)
+has `plan.workspace_id`. The card identifies the workspace in `audience`
+and each agent's `department` by ID and name. The person can edit access
+and review the revision before deciding. To accept, send `confirm_team`
+and `confirm_coordinator` true with `start_goal` false to `/create`.
+The job verifies the existing workspace, creates and shares the agents,
+joins the departments (`department_membership`) and checks assignment
+(`hire_ready`). It leaves the workspace, coordinator, limits and goals in
+place. A removed agent step has reason `removed`.
 
 An open draft prepared before creation became available has
 `refresh_required` while the capability is active. Save a new version and

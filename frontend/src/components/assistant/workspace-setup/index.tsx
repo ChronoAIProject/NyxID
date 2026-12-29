@@ -1,3 +1,4 @@
+import { Hire } from "./hire";
 import { WorkspaceDecision } from "../workspace-action";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, CheckCircle2, ChevronRight, Coins, Pencil, ShieldCheck, Users } from "lucide-react";
@@ -99,6 +100,7 @@ function Current({ reference, scope, reload, full }: { reference: Reference; sco
   </>;
   if (reloading || !query.data) return <p role="status" className="type-secondary">{t("Loading proposal…")}</p>;
   const card = query.data;
+  if (card.plan.workspace_id) return <Hire key={card.digest} card={card} scope={scope} refresh={refresh} />;
   if (!full && !version && card.status === "approved" && card.progress?.status === "complete") {
     const workspace = card.progress.workspace_id;
     return <article aria-label={t("Workspace proposal")} className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-2xl border border-line bg-box px-4 py-2">

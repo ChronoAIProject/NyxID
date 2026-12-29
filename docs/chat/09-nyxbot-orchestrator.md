@@ -256,6 +256,11 @@ See [operation discovery pagination](../AGENT_OPERATION_SCOPES.md#native-discove
 A live owner turn in a private NyxBot conversation can use
 `nyxid__inspect_workspace_setup`, `nyxid__draft_workspace` and
 `nyxid__revise_workspace` for [workspace proposals](14-guild.md#workspace-setup-in-chat).
+For a hire, inspect with `workspace_id` and `for_hire: true`. Follow
+`next_cursor` for the remaining departments. Draft once with that ID and
+`new_specialist` agents with `ref`, `name`, `job` and `department_id` from
+workspace facts. The person chooses access and authorizes creation and
+sharing together on the private card.
 With `workspace_id` alone, `nyxid__workspace_settings` reads
 the start count, rolling period, unit and spending limits, including the
 deployment ceiling when available. Supply only requested changes to

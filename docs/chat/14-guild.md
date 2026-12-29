@@ -814,7 +814,8 @@ Workspaces configuration, the personal Workspaces and NyxAgent flags, and
 [serving readiness](../SECURITY_ROLLOUT_READINESS.md) for proposal writes.
 Deploy readers first. Disable writers and drain proposals before downgrading.
 The private [NyxBot tools](09-nyxbot-orchestrator.md#7-native-tools) can
-read inventory and stage a new workspace. They work in a live turn that the
+read inventory and stage a new workspace or new specialists for an existing
+workspace. They work in a live turn that the
 owner started with their own message. With
 [execution permissions](../EXECUTION_PERMISSIONS.md) on, that includes a turn
 whose task is the owner's private message. A task from a channel, a group or
@@ -859,9 +860,33 @@ person and five waiting per person and app. Keep a separate receipt in
 still return the same plan. Retain only source and time metadata, digests,
 sealed agent refs and department names, status and assigned workspace
 service IDs. Keep instructions, review details and credentials out of this
-receipt. The receipt grants no authority. A private edit ends the app's
+receipt. The receipt grants no authority. Replacing the requested plan ends the app's
 tracking before any replacement can run. A prefix-only recovery keeps the
 same reviewed team. The card reports progress without waking a model.
+
+For an existing workspace, require `assistant:workspace-plan-hire-v1` on
+all serving replicas. Match the person's entered, active owner or admin
+membership through the service directory at submission. A chat draft uses
+the private delegated facts reader. Neither path grants workspace authority.
+The signed-in review binds the workspace, owner, member, names and active
+departments. Recheck these facts on the click, on resume and before each
+job step. Only the person chooses access, at their expense. Changing access
+alone keeps the receipt for the same ordered identities, duties and destinations.
+Declining records a stopped receipt. A return link stays in the sealed
+review and requires the active submitting client's exact registered URI
+both at submission and when the person chooses to return.
+
+Use the existing leased creation job, local specialist transaction and
+share publication worker. Skip workspace creation, coordinator, limits and
+goal writes. Merge each specialist into the current department roster at
+its revision, preserving the lead and other members. Reconcile a lost
+reply by reading membership before retrying. Check active registrations,
+runtime, owner, access, department membership and permission to start new
+work for the whole team before returning any agent ID to the app. Require
+a positive assignment decision without a known refusal. Retry transient
+failures under the existing setup policy. The person can resume a
+paused job or retire all personal specialists created by that job. Removal
+uses the sealed job's creation keys and the ordinary share withdrawal path.
 
 The [proposal routes](../API.md#workspace-setup-proposals) use a closed plan.
 An omitted NyxBot ID selects the owner's NyxBot. Omit `goal` to set up a

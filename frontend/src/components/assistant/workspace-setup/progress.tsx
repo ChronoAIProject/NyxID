@@ -17,7 +17,8 @@ import { Problem } from "./common";
 function StepList({ card, show = "all" }: { card: Proposal; show?: "all" | "done" | "left" }) {
   const names = {
     cma_permission: t("Link CMA agent"), cma_registration: t("Check availability"),
-    workspace: t("Create workspace"), connection: t("Connect NyxID"), agent: t("Set up agent"),
+    department_membership: t("Join department"), hire_ready: t("Check availability"),
+    workspace: card.plan.workspace_id ? t("Check workspace access") : t("Create workspace"), connection: t("Connect NyxID"), agent: t("Set up agent"),
     consent: t("Share agent"), share: t("Check availability"), runtime: t("Set up private runner"),
     connect_runtime: t("Connect private runner"), register: t("Register agent"), bind: t("Link agent key"),
     department: t("Create department"), coordinator: t("Appoint coordinator"), limits: t("Check daily limit"), goal: t("Start goal"),
@@ -91,6 +92,33 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
   const permissions = steps.filter(step => step.kind === "cma_permission" && step.status === "blocked");
   const replacePrefix = status === "paused" && steps.some(step => step.reason === "prefix_taken");
   const canRetry = status === "paused" && !replacePrefix && !permissions.length && (!needsReview || steps.some(step => step.status === "blocked" && !permanent(step)));
+  if (card.plan.workspace_id) {
+    const made = steps.filter(s => s.kind === "agent" && s.status === "done" && s.index !== null)
+      .map(s => card.agents[s.index!]?.name).join(", ");
+    const removed = steps.some(s => s.reason === "removed");
+    const title = {
+      running: t("Adding specialists…"), complete: t("The team can assign work now."),
+      paused: t("Setup needs your attention"), stopped: removed ? t("Specialists removed") : t("Setup stopped"),
+    }[status];
+    return <section className="space-y-3">
+      <p role="status" className="type-body-strong">{title}</p>
+      {made && !removed && status !== "complete" && <p>{t("Created in your account")} · <bdi>{made}</bdi></p>}
+      {canStop && <StepList card={card} show="left" />}
+      {status === "paused" && <div className="space-y-2">
+        {made && <p>{t("The team cannot use every specialist yet. Removal deletes all specialists created by this plan and withdraws their shares.")}</p>}
+        <div className="flex flex-wrap gap-2">
+          {canRetry && <Button disabled={change.isPending} onClick={() => change.mutate({ resume: true })}>{t("Continue")}</Button>}
+          {made ? <Button variant="quiet" disabled={change.isPending} onClick={() => change.mutate({ remove: true }, { onSuccess: onStopped })}>
+            {t("Remove created specialists")}
+          </Button> : <Button variant="quiet" disabled={change.isPending} onClick={() => change.mutate({ stop: true }, { onSuccess: onStopped })}>
+            {t("Stop setup")}
+          </Button>}
+        </div>
+      </div>}
+      {status === "complete" && workspace && <a className="type-action-link text-violet-deep" href={"/assistant/workspaces?workspace=" + workspace + "&map=team"}>{t("Open workspace")}</a>}
+      {change.error && <Problem error={change.error} />}
+    </section>;
+  }
   const title = {
     running: t("Creating workspace…"), paused: t("Setup needs your attention"),
     complete: t("Workspace created"), stopped: t("Setup stopped"),
@@ -137,7 +165,7 @@ function Summary({ scope, card, onStopped }: { scope: Scope; card: Proposal; onS
   const open = useOpenWorkspaceChat();
   return <article className="space-y-3 rounded-2xl border border-line bg-box p-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 className="type-section-heading">{card.plan.name}</h2>
+      <h2 className="type-section-heading">{card.plan.workspace_id ? card.audience.name : card.plan.name}</h2>
       {open && isNyxAgentConversationId(scope.conversation) &&
         <Button variant="text" data-workspace-chat={scope.conversation} aria-haspopup="dialog"
           onClick={event => open(scope.conversation, event.currentTarget)}>{t("Open in chat")}</Button>}

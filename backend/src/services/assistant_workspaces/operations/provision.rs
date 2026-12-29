@@ -1,5 +1,4 @@
-//! Receiver writes for a sealed new-workspace decision. No external IDs,
-//! operator headers, request URLs or existing workspace IDs from a client.
+//! Receiver writes for a sealed workspace decision.
 use super::*;
 use crate::{
     models::workspace_proposal::Step,
@@ -11,6 +10,8 @@ use crate::{
 use guild_client::contract::runtime::{
     CreateRuntime, Delivery, NewAgentOwner, PutAgent, RuntimeVisibility,
 };
+
+pub(in crate::services::assistant_workspaces) mod hire;
 
 const MARKER: &str = "nyxid.ai/setup";
 const RUNTIME_NAME: &str = "NyxID personal agents";
@@ -533,8 +534,16 @@ async fn workers(
     ws: &WorkspaceId,
     member: &MemberId,
     required: &[usize],
+    check_start: bool,
 ) -> Result<()> {
-    let rows = pages(w, "listAgents", Some(ws)).await?;
+    let rows = person_pages_for(
+        w.state,
+        w.person,
+        "listAgents",
+        Some(ws),
+        check_start.then_some(StartFor::New),
+    )
+    .await?;
     for &i in required {
         let index = Some(i as i32);
         let agent = remote(w.run, i).ok_or(Error::Changed)?;
@@ -553,6 +562,12 @@ async fn workers(
                         && row["owner"] == json!(AgentOwner::Member(member.clone()))
                 }),
         )?;
+        if check_start {
+            let start: MayStart = id(&row["may_start"]).map_err(|_| Error::Conflict)?;
+            if !crate::services::guild::assignment::allows_start(&start) {
+                return Err(Error::Conflict);
+            }
+        }
         if let Some(share) = result(w.run, "cma_permission", index) {
             require(cma_registration(&rows, member, share)?["id"] == agent)?;
         } else if let Some(local) = result(w.run, "agent", index) {
@@ -627,15 +642,29 @@ pub(in crate::services::assistant_workspaces) async fn execute(
     s: &Step,
 ) -> Result<String> {
     if s.kind == "workspace" {
+        if let Some(id) = &w.plan.workspace_id {
+            let ws = WorkspaceId::try_from(id.clone()).map_err(|_| Error::Changed)?;
+            hire::workspace(w, &ws).await?;
+            return Ok(id.clone());
+        }
         return Box::pin(create(w, ticket, s)).await;
     }
     let ws: WorkspaceId = id(&json!(result(w.run, "workspace", None)))?;
-    let (place, member) = workspace(w, &ws).await?;
-    if matches!(s.kind.as_str(), "department" | "coordinator" | "goal") {
+    let (place, member) = if w.plan.workspace_id.is_some() {
+        hire::workspace(w, &ws).await?
+    } else {
+        workspace(w, &ws).await?
+    };
+    if matches!(
+        s.kind.as_str(),
+        "department" | "coordinator" | "goal" | "department_membership" | "hire_ready"
+    ) {
         let required = super::super::setup::apply::dependencies(w.plan, s);
-        Box::pin(workers(w, &ws, &member, &required)).await?;
+        Box::pin(workers(w, &ws, &member, &required, s.kind == "hire_ready")).await?;
     }
     match s.kind.as_str() {
+        "department_membership" => hire::join(w, ticket, &ws, s).await,
+        "hire_ready" => hire::verify(w, &ws).await,
         "connection" | "connect_runtime" => {
             let private = if s.kind == "connect_runtime" {
                 Some(checked_runtime(w).await?)
@@ -695,7 +724,11 @@ pub(in crate::services::assistant_workspaces) async fn execute(
 
 pub(in crate::services::assistant_workspaces) async fn existing(w: &Work<'_>) -> Result<()> {
     let ws: WorkspaceId = id(&json!(result(w.run, "workspace", None)))?;
-    workspace(w, &ws).await?;
+    if w.plan.workspace_id.is_some() {
+        hire::workspace(w, &ws).await?;
+    } else {
+        workspace(w, &ws).await?;
+    }
     Ok(())
 }
 

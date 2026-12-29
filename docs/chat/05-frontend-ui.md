@@ -1098,6 +1098,15 @@ or linked agent requiring separate consent keeps the existing reviews.
 Hide **Start the goal now** when no goal was supplied. After creation,
 show **Open workspace** without a computer connection step for the app's agents.
 
+When the plan names an existing workspace, keep one card visible throughout.
+Show the destination and each new specialist's name, duty, department,
+access, assignment rules and payer. **Edit access** opens the person's
+choices. **Create and share** authorizes the displayed team in one click.
+**Decline** stops the plan. Show which specialists exist and which steps
+remain. Offer **Continue** for retryable pauses and removal of the specialists
+created by the job. After a decision, only show the return action when
+offered by NyxID. Fetch the checked address at the time of the click.
+
 In chat, only an approved proposal with complete setup folds into a summary
 with its name, **Workspace created**, **Open workspace** and any applicable
 computer settings. **View setup** opens the full card in a dialog. Keep its

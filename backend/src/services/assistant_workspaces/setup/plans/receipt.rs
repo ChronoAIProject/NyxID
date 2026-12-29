@@ -91,14 +91,14 @@ pub(in crate::services::assistant_workspaces::setup) async fn decided(
     db: &Database,
     tx: &mut ClientSession,
     head: &Proposal,
-    edited: bool,
+    stopped: bool,
 ) -> AppResult<()> {
     update(
         db,
         tx,
         head,
         "waiting",
-        doc! {"plan_status":if edited {"stopped"} else {"creating"}},
+        doc! {"plan_status":if stopped {"stopped"} else {"creating"}},
     )
     .await
 }
@@ -106,6 +106,13 @@ pub(in crate::services::assistant_workspaces::setup) async fn decided(
 // Only creation receipts issued by the workspace service are public. In
 // particular the local agent, consent, binding key and runtime stay private.
 fn identifiers(run: &Creation) -> Document {
+    if run
+        .steps
+        .iter()
+        .any(|s| s.kind == "hire_ready" && (s.result.is_none() || run.stopped))
+    {
+        return Document::new();
+    }
     let mut ids = doc! {"workspace":apply::result(run,"workspace",None)};
     for s in &run.steps {
         if let (Some(i), Some(id)) = (s.index, &s.result) {
@@ -246,7 +253,9 @@ pub(super) async fn response(state: &AppState, row: Document, body: Option<&str>
             .await?
             .ok_or(Error::Unavailable)?;
         let run = head.creation.as_ref().ok_or(Error::Unavailable)?;
-        ids = identifiers(run);
+        if run.complete || !run.steps.iter().any(|s| s.kind == "hire_ready") {
+            ids = identifiers(run);
+        }
         if run.stopped {
             status = "stopped";
         } else if run.complete {
@@ -257,6 +266,9 @@ pub(super) async fn response(state: &AppState, row: Document, body: Option<&str>
         }
     }
     let mut reply = json!({"id":id,"url":url,"status":status,"expires_at":expires});
+    if status == "expired" {
+        problem = Some(("The review deadline passed.", false));
+    }
     if status == "stopped" {
         problem = Some((
             "The owner stopped setup or replaced this plan. This plan will not continue.",
@@ -264,6 +276,12 @@ pub(super) async fn response(state: &AppState, row: Document, body: Option<&str>
         ));
     }
     if let Some((reason, retry)) = problem {
+        reply["reason_code"] = json!(match status {
+            "expired" => "review_expired",
+            "stopped" => "decision_stopped",
+            _ if row.get_str("plan_status").ok() == Some("waiting") => "selection_unavailable",
+            _ => "setup_paused",
+        });
         reply["reason"] = json!(reason);
         reply["can_retry"] = json!(retry);
     }
