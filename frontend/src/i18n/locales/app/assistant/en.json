@@ -1630,6 +1630,7 @@
   "This agent is no longer available. Choose another assignee.": "This agent is no longer available. Choose another assignee.",
   "This agent is switched off.": "This agent is switched off.",
   "This agent needs your approval to use this machine. Choose an access option below.": "This agent needs your approval to use this machine. Choose an access option below.",
+  "This agent takes no messages while it works. It gets the new text on its next run.": "This agent takes no messages while it works. It gets the new text on its next run.",
   "This also cancels unfinished plan parts.": "This also cancels unfinished plan parts.",
   "This artifact carries no download URL yet": "This artifact carries no download URL yet",
   "This assignment also has a limit of about {{limit}} in {{seconds}} seconds.": "This assignment also has a limit of about {{limit}} in {{seconds}} seconds.",

@@ -1973,21 +1973,25 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                         .ok()
                         .flatten();
             }
+            // A person can hold a run too. An edit restarts or tells nobody then.
+            let mut agent_works = detail.run_id.is_some();
             if detail.status == Status::Working
                 && let Some(run) = &detail.run_id
             {
                 // The run may be beyond the first page of history. A missing
                 // or unreadable capability must not block the rest of the item.
-                detail.guidance = Box::pin(guidance::target(
+                let listener = Box::pin(guidance::listener(
                     state,
                     person,
                     workspace.as_ref().ok_or(Error::Invalid)?,
                     &detail.id,
                     run,
-                    false,
                 ))
-                .await
-                .ok();
+                .await;
+                if let Ok((target, agent)) = listener {
+                    detail.guidance = target;
+                    agent_works = agent;
+                }
             }
             if matches!(detail.status, Status::Failed)
                 && let Some(parent) = &detail.parent_id
@@ -2002,7 +2006,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 .ok();
             }
             let mut row = value(&detail)?;
-            row["edit_work"] = json!(if detail.run_id.is_some() {
+            row["edit_work"] = json!(if agent_works {
                 "active"
             } else if detail.paused_run_id.is_some() {
                 "paused"

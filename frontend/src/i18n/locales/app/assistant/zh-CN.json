@@ -1630,6 +1630,7 @@
   "This agent is no longer available. Choose another assignee.": "此智能体已不可用。请选择其他执行者。",
   "This agent is switched off.": "此智能体已停用。",
   "This agent needs your approval to use this machine. Choose an access option below.": "这个智能体需要你的批准才能使用这台机器。请在下方选择使用方式。",
+  "This agent takes no messages while it works. It gets the new text on its next run.": "此智能体在工作期间不接收消息。它会在下次运行时收到新内容。",
   "This also cancels unfinished plan parts.": "未完成的计划步骤也会一并取消。",
   "This artifact carries no download URL yet": "此产物暂无下载 URL",
   "This assignment also has a limit of about {{limit}} in {{seconds}} seconds.": "这项工作还受另一上限约束，每 {{seconds}} 秒约为 {{limit}}。",

@@ -1038,10 +1038,16 @@ On open work, show **Edit** to a planner in a writable workspace when the
 item has a revision and the server reports `edit_work`. The dialog keeps
 the title, goal and individual acceptance criteria at the opened revision.
 On a conflict show the latest text alongside the draft. Let the person
-keep their changes against the new revision before saving again.
+keep their changes against the new revision before saving again. Closing
+the dialog with Escape or a click beside it keeps the draft while the item
+stays open; **Back** drops it. If a later read of the item fails once, show
+the problem with **Retry** and keep the item and the draft. A refused read
+closes the item. If the work ends meanwhile, say so and disable **Save**.
 
 **Start again with the new text** is available and chosen during an active
-run. Without it the agent gets the change as a message and continues.
+run of an agent. Without it the agent gets the change as a message and
+continues. If the agent takes no messages, say that it gets the new text on
+its next run. Offer no new start when a person holds the run.
 A newer revision with the same text needs no review.
 For a paused run explain that the agent gets the change on its next run.
 If delivery fails after saving, say the text was saved and offer **Tell
