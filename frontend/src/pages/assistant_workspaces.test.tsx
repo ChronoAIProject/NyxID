@@ -3341,6 +3341,31 @@ const ownJob = {
 const agentAsk = { item, to: lead, kind: "review", from: editor,
   created_at: "2026-12-24T00:00:00Z", escalates_at: "2026-12-24T01:00:00Z" };
 
+it.each([
+  ["Disconnected", { connected: false }, "queued"],
+  ["Offline", { offline: true }, "queued"],
+  ["Disabled", { enabled: false }, "queued"],
+  ["In progress", { active_runs: 1 }, "working"],
+  ["Waiting", {}, "waiting"],
+  ["In review", {}, "in_review"],
+] as const)("keeps the agent request under its %s state on Team", async (state, flags, status) => {
+  location.map = "team";
+  const own = { ...entry, id: item.slice(0, -1) + "2", title: "Own work", key: "PR-43", root_id: item, status,
+    waiting_for: status === "waiting" ? { type: "decision" } : undefined };
+  const now = Date.now();
+  const ask = { ...agentAsk, created_at: new Date(now - 20 * 60_000).toISOString(),
+    escalates_at: new Date(now + 40 * 60_000).toISOString() };
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, agents: [chief, { ...mapLead, ...flags, work: [own] }] };
+    if (view === "work") return { as_of: position, items: [entry, own] };
+    if (view === "waits") return { items: [ask] };
+  });
+  show();
+  const card = (await screen.findAllByText("Own work"))[0]!.closest("article")!;
+  expect(within(card).getByText(state)).toBeVisible();
+  expect(within(card).getByText(/^Asked to review PR-42 · since .+ · Moves on at /)).toBeVisible();
+});
+
 it.each(["graph", "tree"])("shows the oldest open ask per agent in the Team %s and keeps running jobs first", async mode => {
   location.map = "team";
   if (mode === "tree") location.tree = true;
