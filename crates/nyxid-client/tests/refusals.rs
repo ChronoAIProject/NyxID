@@ -356,8 +356,14 @@ async fn an_identity_counts_once() {
             Err(StoreUnavailable)
         }
     }
-    let token = Key::first().sign(&changed("/identity/person", &json!({ "jti": "new" })));
+    let claims = changed("/identity/person", &json!({ "jti": "original-replay-id" }));
+    let token = Key::first().sign(&claims);
     let assertion = nyxid.identity(&[service()], &token).await.unwrap();
+    assert_eq!(assertion.replay_id(), "original-replay-id");
+    assert_eq!(assertion.service(), service().id);
+    assert_eq!(assertion.issued(), claims["iat"].as_i64());
+    assert_eq!(assertion.expires(), claims["exp"]);
+    assert!(!format!("{assertion:?}").contains("original-replay-id"));
     assert_eq!(assertion.once(&Away).await, Err(Error::Store));
 }
 

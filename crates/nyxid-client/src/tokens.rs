@@ -136,9 +136,32 @@ impl Identity {
 pub struct Assertion {
     identity: Identity,
     id: String,
+    replay_id: Secret,
+    issued: Option<i64>,
 }
 
 impl Assertion {
+    /// The signed `jti` for stores already keyed by issuer, audience, service and token ID.
+    /// [`Self::once`] passes a digest to [`SeenOnce`]. Never use this ID without its scope.
+    pub fn replay_id(&self) -> &str {
+        self.replay_id.expose()
+    }
+
+    /// The verified service ID for selecting the replay store.
+    pub fn service(&self) -> &str {
+        &self.identity.service
+    }
+
+    /// Signed issue time, if present, for stores that limit the lifetime of an assertion.
+    pub fn issued(&self) -> Option<i64> {
+        self.issued
+    }
+
+    /// The signed expiry in seconds since Unix epoch.
+    pub fn expires(&self) -> i64 {
+        self.identity.expires
+    }
+
     /// Accepts this token only the first time. It is the right choice unless a request can come again
     /// without harm. If the store does not answer, the request does not count either.
     ///
@@ -212,6 +235,7 @@ struct AssertionClaims {
     aud: String,
     exp: i64,
     jti: String,
+    iat: Option<i64>,
     nyx_service_id: String,
     /// Other kinds of token have it, and an identity token never does.
     token_type: Option<IgnoredAny>,
@@ -320,7 +344,12 @@ impl NyxId {
             permissions: claims.permissions,
             expires: claims.exp,
         };
-        Ok(Assertion { identity, id })
+        Ok(Assertion {
+            identity,
+            id,
+            replay_id: claims.jti.into(),
+            issued: claims.iat,
+        })
     }
 
     /// Checks a bearer access token issued to an accepted client or service account. A listed

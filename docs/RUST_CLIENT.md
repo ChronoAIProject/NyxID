@@ -407,6 +407,12 @@ subject to the verified identity. Service issuance has no receiving client.
 OAuth exchange uses `DelegationOrigin::Oauth`. NyxID checks live grants when
 you use the token. See [account read access](SECURITY.md#account-read-parity).
 
+For a replay store already keyed by issuer, audience, service and JWT ID, use
+`Assertion::service` and `replay_id` to preserve the existing namespace across replicas.
+The latter is the signed `jti`. The signed times `issued` and `expires` let the store check
+the assertion lifetime. Call `once` to claim it. The default `SeenOnce` arguments remain
+a scoped digest and the expiry plus 60 seconds for clock differences.
+
 ## What it asks and what it keeps
 
 By default a question takes at most 5 seconds. Up to 32 questions about agent keys run at once,
