@@ -454,7 +454,7 @@
   "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.": "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.",
   "The organization wallet is suspended.": "The organization wallet is suspended.",
   "The organization’s credit or billing setup needs attention.": "The organization’s credit or billing setup needs attention.",
-  "The original reviewer is unavailable. Go back to the workspace and choose “Create work” to start a new item.": "The original reviewer is unavailable. Go back to the workspace and choose “Create work” to start a new item.",
+  "The original reviewer is unavailable. Start a new item from the workspace page instead.": "The original reviewer is unavailable. Start a new item from the workspace page instead.",
   "The plan calls for editing. Choose Read and edit to allow it.": "The plan calls for editing. Choose Read and edit to allow it.",
   "The plan calls for read-only access.": "The plan calls for read-only access.",
   "The question changed. Check the current question in Workspaces.": "The question changed. Check the current question in Workspaces.",

@@ -37,7 +37,7 @@ function Outcome({ error }: { error: unknown }) {
   const code = error instanceof ApiError ? error.errorResponse.error : "";
   return <p role="alert" className="type-secondary text-destructive">
     {code === "copy_reviewer_unavailable"
-      ? t("The original reviewer is unavailable. Go back to the workspace and choose “Create work” to start a new item.")
+      ? t("The original reviewer is unavailable. Start a new item from the workspace page instead.")
       : workspaceLimit(code) || t("Check the current workspace and work before trying again.")}
   </p>;
 }

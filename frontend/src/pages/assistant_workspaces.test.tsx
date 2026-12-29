@@ -5108,7 +5108,7 @@ it("directs a failed copy to Create work when the original reviewer is unavailab
   await user.selectOptions(await dialog.findByRole("combobox"), agent.id);
   await user.click(dialog.getByRole("button", { name: "Create work" }));
   expect(await dialog.findByRole("alert")).toHaveTextContent(
-    "The original reviewer is unavailable. Go back to the workspace and choose “Create work” to start a new item.",
+    "The original reviewer is unavailable. Start a new item from the workspace page instead.",
   );
 });
 
