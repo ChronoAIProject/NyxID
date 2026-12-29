@@ -4072,6 +4072,24 @@ it("shows the actual holder on a department assignment and links only readable b
   expect(screen.queryByText(/map is incomplete/)).toBeNull();
 });
 
+it("keeps a complete goal's map free of warnings when the workspace has older goals", async () => {
+  location.map = "work";
+  location.item = item;
+  const old = { ...entry, id: item.slice(0, -1) + "7", root_id: item.slice(0, -1) + "7", title: "Last month", key: "PR-3" };
+  mapResponses((view, params) => view === "work_tree" ? { as_of: position, partial: false, left_out: 0,
+    root_id: item, agents: [mapAgent], outside: [], items: [{ ...entry, asks: [], handoffs: 0, holder: editor }] } :
+    view === "work" ? params.has("cursor") ? { items: [old], next_cursor: null, as_of: position } :
+      { items: [entry], next_cursor: "next", as_of: position } : undefined);
+  show();
+  expect(await screen.findByText("Goal")).toBeVisible();
+  const older = await screen.findByRole("button", { name: "Load older goals" });
+  expect(screen.queryByText("Loading…")).toBeNull();
+  expect(screen.queryByText(/map is incomplete/)).toBeNull();
+  await userEvent.click(older);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Load older goals" })).toBeNull());
+  expect(screen.getByRole("option", { name: /Last month/ })).toBeInTheDocument();
+});
+
 it("draws a wait line from a waiting lead to its open part and from a part to its reviewer", async () => {
   location.map = "work";
   const part = item.slice(0, -1) + "6", done = item.slice(0, -1) + "7";

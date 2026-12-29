@@ -99,9 +99,9 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   if (denied) return <>{back}<p role="alert">{problem(denied.error)}</p></>;
   const more = isTeam ? [] : pending;
   const loading = queries.some(q => q.isPending) || identity.isPending || (isTeam && !!continuations.length);
-  // Waits only includes open asks. Older work can all be finished, so its
-  // continuation alone cannot tell us that any active work is missing.
-  const incomplete = !!errors.length || pending.some(q => !isTeam || q !== work) ||
+  // Older work can all be finished, and the work map loads a goal's parts by
+  // themselves. So more pages of work don't mean that this map lacks any.
+  const incomplete = !!errors.length || pending.some(q => q !== work) ||
     count > teamLimit || queries.some(q => q.interrupted);
   const pages = isTeam ? [] : plans.data?.pages ?? [];
   // The snapshot has no switch reasons. Use the agent directory for these and ownership.
@@ -236,7 +236,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
           outline={outline} toolbar={toolbar} actions={actions} incomplete={incomplete || loading} />}
       {!!more.length && <div className="flex justify-center py-3">
         <Button variant="quiet" disabled={more.some(q => q.isFetching)}
-          onClick={() => more.forEach(q => void q.fetchNextPage())}>{t("Load more")}</Button>
+          onClick={() => more.forEach(q => void q.fetchNextPage())}>{t(more.every(q => q === work) ? "Load older goals" : "Load more")}</Button>
       </div>}
     </section>
     {editable && create && isTeam && <CreateDepartment board={board} agents={directory} who={who} owners={labels.lines} close={() => setCreate(false)} />}
