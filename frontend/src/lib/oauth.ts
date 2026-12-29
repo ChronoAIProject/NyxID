@@ -3,6 +3,15 @@ export interface ParseRedirectUrisResult {
   readonly error?: string;
 }
 
+export function isWorkspaceReturnTo(value: string): boolean {
+  try {
+    const target = new URL(value);
+    return !target.hash && !["javascript:", "vbscript:", "data:", "file:", "blob:", "filesystem:", "about:", "view-source:"].includes(target.protocol);
+  } catch {
+    return false;
+  }
+}
+
 export function parseRedirectUris(input: string): ParseRedirectUrisResult {
   const candidates = input
     .split(/\r?\n/)
