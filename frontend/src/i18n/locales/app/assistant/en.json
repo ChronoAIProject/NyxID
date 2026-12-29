@@ -1174,6 +1174,7 @@
   "Review the device owner and initial service allowlist before creating the provisioning package.": "Review the device owner and initial service allowlist before creating the provisioning package.",
   "Review the exact inputs and permission scope before allowing.": "Review the exact inputs and permission scope before allowing.",
   "Review the injection shape. Credential material is encrypted through the node flow and is never accepted from chat.": "Review the injection shape. Credential material is encrypted through the node flow and is never accepted from chat.",
+  "Review the model connection in Connections. Start a new message with /service followed by its connection ID and your request.": "Review the model connection in Connections. Start a new message with /service followed by its connection ID and your request.",
   "Review the node name and owner. NyxID creates the token only after you continue.": "Review the node name and owner. NyxID creates the token only after you continue.",
   "Review the result": "Review the result",
   "Review the selected model connection's service prices. Platform Model price discovery is not enabled for this account.": "Review the selected model connection's service prices. Platform Model price discovery is not enabled for this account.",

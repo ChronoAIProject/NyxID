@@ -83,29 +83,11 @@ pub async fn resolve_implicit_for_request(
             .map(|row| row.service)
             .collect()
     };
-    let order = preferences::get(&state.db, &chat.user_id)
-        .await?
-        .map(|row| row.ordered)
-        .unwrap_or_default();
-    let positions: HashMap<_, _> = order
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (id.as_str(), i))
-        .collect();
     let selected = selection::selected(&state.db, chat).await?;
     let selected_id = selected
         .as_ref()
         .and_then(|row| row.get_str("connection_id").ok());
-    rows.sort_by_key(|row| {
-        (
-            Some(row.id.as_str()) != selected_id,
-            row.user_id != chat.user_id,
-            positions
-                .get(row.id.as_str())
-                .copied()
-                .unwrap_or(usize::MAX),
-        )
-    });
+    order_candidates(&state.db, &chat.user_id, &mut rows, selected_id).await?;
     let selection_applies = selected.as_ref().is_some_and(|selection| {
         selection.get_str("catalog_service_id") == Ok(catalog)
             || selection
@@ -139,40 +121,15 @@ pub async fn resolve_implicit_for_request(
         if row.user_id != chat.user_id && legacy_personal {
             return Ok(None);
         }
-        if let Some((method, path, query, body, headers, _)) = request {
-            let canonical =
-                crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path)?;
-            if crate::services::agent_operation_scope_service::authorize(
-                &auth.assistant_operation_scopes,
-                &row.id,
-                Some(catalog),
-                None,
-                method,
-                &canonical,
-                false,
-                false,
-            )
-            .is_err()
-                || crate::services::agent_operation_scope_service::check_inputs(
-                    &auth.assistant_operation_scopes,
-                    &row.id,
-                    Some(catalog),
-                    None,
-                    method,
-                    &canonical,
-                    query,
-                    body,
-                    headers.get("content-type").and_then(|v| v.to_str().ok()),
-                )
-                .is_err()
-            {
-                if selected_in_group.is_some() || shared.is_some() {
-                    return Err(AppError::Forbidden(
-                        "Selected connection does not permit this operation".into(),
-                    ));
-                }
-                continue;
+        if let Some((method, path, query, body, headers, _)) = request
+            && !permits_request(auth, &row, catalog, method, path, query, body, headers)?
+        {
+            if selected_in_group.is_some() || shared.is_some() {
+                return Err(AppError::Forbidden(
+                    "Selected connection does not permit this operation".into(),
+                ));
             }
+            continue;
         }
         match crate::services::proxy_service::resolve_proxy_target_by_user_service_id(
             &state.db,
@@ -249,4 +206,238 @@ pub async fn resolve_implicit_for_request(
         }
     }
     Ok(None)
+}
+
+pub(super) async fn order_candidates(
+    db: &Database,
+    owner: &str,
+    rows: &mut [UserService],
+    selected_id: Option<&str>,
+) -> AppResult<()> {
+    let order = preferences::get(db, owner)
+        .await?
+        .map(|row| row.ordered)
+        .unwrap_or_default();
+    let positions: HashMap<_, _> = order
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    rows.sort_by_key(|row| {
+        (
+            Some(row.id.as_str()) != selected_id,
+            row.user_id != owner,
+            positions
+                .get(row.id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX),
+        )
+    });
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn permits_request(
+    auth: &crate::mw::auth::AuthUser,
+    row: &UserService,
+    catalog: &str,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body: &[u8],
+    headers: &axum::http::HeaderMap,
+) -> AppResult<bool> {
+    let canonical = crate::services::proxy_authorization::CanonicalPath::from_mcp_built(path)?;
+    Ok(crate::services::agent_operation_scope_service::authorize(
+        &auth.assistant_operation_scopes,
+        &row.id,
+        Some(catalog),
+        None,
+        method,
+        &canonical,
+        false,
+        false,
+    )
+    .is_ok()
+        && crate::services::agent_operation_scope_service::check_inputs(
+            &auth.assistant_operation_scopes,
+            &row.id,
+            Some(catalog),
+            None,
+            method,
+            &canonical,
+            query,
+            body,
+            headers.get("content-type").and_then(|v| v.to_str().ok()),
+        )
+        .is_ok())
+}
+
+use crate::services::{
+    agent_binding_service, platform_key_service, proxy_service, user_service_service,
+};
+
+/// A proposal for the ordinary exact resolver, never authority to dispatch.
+#[derive(Clone)]
+pub(crate) struct ModelChoice {
+    pub(crate) id: String,
+    pub(crate) slug: String,
+    catalog: String,
+    revision: String,
+    projection: String,
+}
+
+impl ModelChoice {
+    pub(crate) fn matches(&self, resolved: &proxy_service::UserServiceResolution) -> bool {
+        resolved.master_credential
+            && resolved.org_routing.is_none()
+            && resolved.pool_selection.is_none()
+            && resolved.node_id.is_none()
+            && resolved.api_key_id.is_none()
+            && resolved.user_service_id == self.id
+            && resolved.target.service.id == self.catalog
+            && resolved.target.service.inference.is_some()
+            && resolved.master_credential_revision.as_ref() == Some(&self.revision)
+            && execution_projection_digest(&resolved.target, false) == self.projection
+    }
+}
+
+/// Only the canonical personal platform slug can stand for a model family.
+/// Compare read-only resolutions before loading any alternative credential.
+/// Unproven equivalence leaves the original proposal to the ordinary gate.
+pub(crate) async fn default_model_choice(
+    state: &crate::AppState,
+    auth: &crate::mw::auth::AuthUser,
+    original: &str,
+    slug: &str,
+    path: &str,
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> AppResult<Option<ModelChoice>> {
+    let Some(chat) = auth.assistant_chat.as_deref() else {
+        return Ok(None);
+    };
+    let db = &state.db;
+    let Some(base) = user_service_service::find_user_service_by_id(db, original).await? else {
+        return Ok(None);
+    };
+    let Some(catalog) = base.catalog_service_id.as_deref() else {
+        return Ok(None);
+    };
+    let platform = |row: &UserService| {
+        row.user_id == chat.user_id
+            && row.is_active
+            && row.service_type == "http"
+            && row.node_id.is_none()
+            && platform_key_service::binding(row) == "platform"
+    };
+    if !platform(&base) || base.slug != slug {
+        return Ok(None);
+    }
+    let mut rows: Vec<_> = user_service_service::list_user_services_with_sources_selected_in_group(
+        db,
+        &chat.user_id,
+        false,
+        false,
+        &[],
+        user_service_service::ServiceSelection {
+            ids: None,
+            catalog_service_id: Some(catalog),
+        },
+    )
+    .await?
+    .into_iter()
+    .map(|r| r.service)
+    .collect();
+    if rows.len() < 2 || !rows.iter().any(|r| r.id == original) {
+        return Ok(None);
+    }
+    let selected = selection::selected(db, chat).await?;
+    let selected_id = selected
+        .as_ref()
+        .filter(|r| r.get_str("catalog_service_id") == Ok(catalog))
+        .and_then(|r| r.get_str("connection_id").ok());
+    if let Some(selection) = &selected
+        && (selection.get_str("selection_source") != Ok("owner") || selected_id == Some(original))
+    {
+        return Ok(None);
+    }
+    order_candidates(db, &chat.user_id, &mut rows, selected_id).await?;
+    let mut eligible = rows
+        .iter()
+        .filter(|r| selected_id.is_none_or(|id| r.id == id));
+    let candidate = loop {
+        let Some(row) = eligible.next() else {
+            return Ok(None);
+        };
+        if permits_request(auth, row, catalog, "POST", path, None, body, headers)? {
+            break row;
+        }
+    };
+    if candidate.id == original
+        || !platform(candidate)
+        || !permits_request(auth, &base, catalog, "POST", path, None, body, headers)?
+    {
+        return Ok(None);
+    }
+    for row in [&base, candidate] {
+        if agent_binding_service::resolve_credential_override(
+            db,
+            &chat.api_key_id,
+            &row.id,
+            &chat.user_id,
+        )
+        .await?
+        .is_some()
+        {
+            return Ok(None);
+        }
+    }
+    let snapshot = async |row: &UserService| {
+        proxy_service::read_proxy_authority_snapshot_by_user_service_id(
+            db,
+            &state.encryption_keys,
+            &chat.user_id,
+            &row.id,
+            Some(&row.slug),
+        )
+        .await
+    };
+    let Some(source) = snapshot(&base).await? else {
+        return Ok(None);
+    };
+    if source.catalog_service_slug.as_deref() != Some(slug)
+        || !source.master_credential
+        || source.org_routing.is_some()
+        || source.target.service.id != catalog
+        || !assistant_model_transport(
+            auth,
+            &source.target.service,
+            "POST",
+            path,
+            None,
+            headers,
+            body,
+            None,
+        )
+    {
+        return Ok(None);
+    }
+    let Some(revision) = source.master_credential_revision else {
+        return Ok(None);
+    };
+    let choice = ModelChoice {
+        id: candidate.id.clone(),
+        slug: candidate.slug.clone(),
+        catalog: catalog.to_owned(),
+        revision,
+        projection: execution_projection_digest(&source.target, false),
+    };
+    let other = match snapshot(candidate).await {
+        Ok(Some(row)) => row,
+        Err(e @ AppError::DatabaseError(_)) => return Err(e),
+        _ => return Ok(None),
+    };
+    Ok(choice.matches(&other).then_some(choice))
 }

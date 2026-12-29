@@ -310,6 +310,7 @@ export function storedError(code: string | null, capacityWaitMs?: number | null,
   if (code === "credential_revoked") return translateUi("NyxID rejected the assistant credential during this turn. Review completed actions before retrying.");
   if (code === "model_not_configured") return "This assistant profile is unavailable. Choose another model in the model selector.";
   if (code === "model_unavailable") return "The selected model is unavailable. Choose another model in the model selector.";
+  if (code === "model_connection_required") return translateUi("Review the model connection in Connections. Start a new message with /service followed by its connection ID and your request.");
   if (code === "model_policy_denied") return translateUi("An approval policy denies this model call. Review the model service's Deny rules in Approval settings; for organization policy, ask its administrator.");
   if (code === "model_org_approval_required") return translateUi("The organization requires approval for this model service. Ask its administrator to review the policy in Approval settings.");
   if (code === "model_approval_required") return translateUi("This model request requires approval that this thread cannot present. Review Approval settings before retrying.");

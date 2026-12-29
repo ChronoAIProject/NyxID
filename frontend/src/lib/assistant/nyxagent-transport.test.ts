@@ -2626,6 +2626,7 @@ it("persists decision continuation provenance through the request, optimistic tu
 it.each([
   ["wallet_suspended", "Contact support"],
   ["model_approval_required", "Review Approval settings"],
+  ["model_connection_required", "/service"],
   ["model_policy_denied", "Deny rules"],
   ["model_org_approval_required", "organization requires approval"],
   ["plan_entitlement_required", "Check your plan"],

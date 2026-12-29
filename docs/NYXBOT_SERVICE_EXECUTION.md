@@ -27,6 +27,15 @@ the requested operation and inputs. Same catalog and URL do not establish
 account/resource equivalence. Unknown account equivalence requires the owner to
 choose the exact target, rather than making a model proposal count as selection.
 
+For a live personal NyxBot turn, a stateless generation POST to the canonical
+platform model slug without query parameters can use an equivalent personal
+platform connection. An owner selection wins, then the saved order, then
+newest first. Both direct HTTP resolutions must use the same catalog master
+revision and execution settings without agent credential overrides. The chosen
+connection goes through ordinary exact authorization, approval, audit and
+billing. Explicit via, pools, personal keys and named sibling slugs retain
+their exact routes.
+
 The web composer's **Add context → Use a connection** and a leading
 `/service <connection UUID or unambiguous slug>` are authenticated owner choices
 for one turn, including its automatic continuations. The command accepts the

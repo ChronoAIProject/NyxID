@@ -1174,6 +1174,7 @@
   "Review the device owner and initial service allowlist before creating the provisioning package.": "创建配置包前，请检查设备所有者和初始服务允许列表。",
   "Review the exact inputs and permission scope before allowing.": "允许前请审阅确切的输入内容和权限范围。",
   "Review the injection shape. Credential material is encrypted through the node flow and is never accepted from chat.": "检查注入配置。凭据内容通过节点流程加密，绝不会从聊天中接收。",
+  "Review the model connection in Connections. Start a new message with /service followed by its connection ID and your request.": "请在“连接”中检查模型连接。新消息请以 /service 开头，后接连接 ID 和你的请求。",
   "Review the node name and owner. NyxID creates the token only after you continue.": "检查节点名称和所有者。 NyxID 仅在你继续后才会创建令牌。",
   "Review the result": "审核结果",
   "Review the selected model connection's service prices. Platform Model price discovery is not enabled for this account.": "请查看所选模型连接的服务价格。此账户尚未启用平台模型价格查询。",

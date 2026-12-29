@@ -10868,6 +10868,10 @@ impl TurnError {
                 "channel_retry_attachment_unavailable",
                 super::channel_notices::Notice::RetryAttachmentUnavailable.text(None),
             ),
+            "model_connection_required" => (
+                "model_connection_required",
+                "Review the model connection in Connections. Start a new message with /service followed by its connection ID and your request.",
+            ),
             "model_authority_changed" => (
                 "model_authority_changed",
                 "Your access settings or model connection changed during this task. Review the completed actions and try again.",
@@ -10998,7 +11002,10 @@ pub enum RecoveryAction {
 impl Recovery {
     pub fn decide(&mut self, status: u16, code: &str, bound: bool) -> RecoveryAction {
         // Billing failures need their own remedy, never a credential replacement or rebind.
-        if matches!(code, "model_authority_changed" | "model_unavailable")
+        if matches!(
+            code,
+            "model_authority_changed" | "model_unavailable" | "model_connection_required"
+        ) || super::assistant_model_observer::selection_reason(code).is_some()
             || super::assistant_model_observer::billing_failure_code(code).is_some()
         {
             return RecoveryAction::Fail;

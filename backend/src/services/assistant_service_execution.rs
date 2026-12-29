@@ -88,6 +88,7 @@ pub(crate) use request_identity::{
 };
 pub use request_identity::{bind_headers, http_operation};
 pub use resolution::resolve_implicit_for_request;
+pub(crate) use resolution::{ModelChoice, default_model_choice};
 #[cfg(test)]
 use selection::owner_selector;
 use selection::scope;
@@ -719,15 +720,6 @@ async fn check_inner(
             },
         )
         .await?;
-        let order = preferences::get(db, &chat.user_id)
-            .await?
-            .map(|row| row.ordered)
-            .unwrap_or_default();
-        let positions: HashMap<_, _> = order
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (id.as_str(), i))
-            .collect();
         let inference = matches!(
             operation["kind"].as_str(),
             Some("inference" | "raw_inference")
@@ -758,15 +750,7 @@ async fn check_inner(
         candidates.retain(|candidate| {
             candidate.id == connection_id || !pool_members.contains(&candidate.id)
         });
-        candidates.sort_by_key(|row| {
-            (
-                row.user_id != chat.user_id,
-                positions
-                    .get(row.id.as_str())
-                    .copied()
-                    .unwrap_or(usize::MAX),
-            )
-        });
+        resolution::order_candidates(db, &chat.user_id, &mut candidates, None).await?;
         for candidate in candidates {
             if candidate.id == connection_id {
                 break;
