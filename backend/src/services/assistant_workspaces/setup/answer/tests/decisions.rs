@@ -3,9 +3,14 @@ use crate::models::{assistant_message, nyxbot_channel};
 use crate::services::assistant_authority_tests::{Fixture, chat_for_row};
 
 const WORDS: &str = "My decision: accept part 1 ... If you can record that decision, do it.";
+const DIRECTORY: &str = "/v1/people/workspaces";
 pub(super) const ITEM: &str = "wrk_00000000000000000000000001";
 const OTHER: &str = "wsp_00000000000000000000000002";
 const SECOND: &str = "ask_00000000000000000000000002";
+
+fn archive(n: usize) -> String {
+    format!("wsp_0000000000000000000000001{n}")
+}
 
 pub(super) fn work(ws: &str, item: &str) -> Value {
     let now = Utc::now();
@@ -49,16 +54,30 @@ async fn setup(
         if path == "/readyz" {
             return ResponseTemplate::new(200).insert_header("x-guild-version", "1.0.0-draft.10");
         }
-        let mut a = live.lock().unwrap();
         if path == "/v1/me" {
             let mut places = vec![
                 json!({"workspace_id":WS,"workspace_name":"Studio","role":"member","member_id":MEMBER}),
             ];
             if second {
                 places.push(json!({"workspace_id":OTHER,"workspace_name":"Writing","role":"owner","member_id":MEMBER}));
+                places.extend((0..9).map(|n| json!({"workspace_id":archive(n),"workspace_name":"Old","role":"owner","member_id":MEMBER})));
             }
             return ok(json!({"subject":subject,"person_present":false,"memberships":places}));
         }
+        if path == DIRECTORY {
+            let place = |id: &str, name, role, state| {
+                json!({"id":id,"name":name,"role":role,"state":state,
+                "entered":true,"owner":{"type":"person","id":subject}})
+            };
+            let mut places = vec![place(WS, "Studio", "member", "active")];
+            if second {
+                places.push(place(OTHER, "Writing", "owner", "active"));
+                places.extend((0..9).map(|n| place(&archive(n), "Old", "owner", "archived")));
+            }
+            return ok(json!({"workspaces":places,"can_create_for":[]}));
+        }
+        // An archived workspace is never opened: its path fails below.
+        let mut a = live.lock().unwrap();
         let (ws, name) = if path.contains(OTHER) {
             (OTHER, "Writing")
         } else {
@@ -184,7 +203,7 @@ async fn accepting_the_named_part_reviews_the_owners_exact_words_once() {
             .await
             .unwrap()
             .iter()
-            .filter(|r| r.method == "POST")
+            .filter(|r| r.method == "POST" && r.url.path() != DIRECTORY)
             .count(),
         1
     );
@@ -283,7 +302,7 @@ async fn a_changed_revision_or_missing_client_never_creates_a_decision_card() {
             .await
             .unwrap()
             .iter()
-            .all(|r| r.method == "GET")
+            .all(|r| r.method == "GET" || r.url.path() == DIRECTORY)
     );
     f.state.db.drop().await.unwrap();
 }

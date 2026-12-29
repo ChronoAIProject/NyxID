@@ -1293,7 +1293,8 @@ In a verified private channel include an existing unexpired Q code only
 for the same destination, person, member, workspace, item, ask and revision.
 Listing never creates an answer or exposes a draft confirmation code.
 This read needs neither a prior notice in the chat nor a sending client.
-Read up to five workspaces and four entries at a time. Follow
+Read up to twelve active workspaces and four entries at a time. An
+archived workspace has no open request and is never opened. Follow
 `next_cursor` even on an empty page. Bind the cursor to the person, chat,
 agent, private destination and current directory. A partial read cannot
 establish an empty inbox or a unique match.
