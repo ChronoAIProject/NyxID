@@ -1050,14 +1050,21 @@ The same rule applies to each Board status, search results and the selected
 item on the Work map. A successful work list alone cannot restore them.
 If the work ends meanwhile, the dialog says so and disables **Save**.
 
-**Start again with the new text** is available, and chosen at first, during an active
-run of an agent. Without it the agent gets the change as a message and
-continues. When the page cannot confirm that the agent accepts messages,
-it explains that the next run gets the text if the agent cannot receive
-it now. Offer no new start when a person holds the run.
+**Start again with the new text** is selected by default during an active
+agent run. If the agent takes no messages, a warning appears beside the
+choice. Without a restart, the page saves the text and asks the service
+to tell the agent. When the page cannot confirm that the agent accepts
+messages, it explains that the next run gets the text if the agent cannot
+receive it now. Offer no new start when a person holds the run.
 For a paused run the agent gets the change on its next run.
 A live update with unchanged text advances the revision without a review.
 A 412 always shows the latest text beside the draft and ends any retry.
+
+On `cannot_hear`, the dialog stays open and confirms that the new text
+is saved. It explains why the agent continues with the old text and offers
+**Start again with the new text**. Closing sends nothing. A private chat
+edit shows the same warning with a link to the work. When an approval
+card disappears on confirmation, a notification carries the warning.
 
 Only a successful reply to the edit confirms the save. If the reply is
 lost and a newer revision matches the submitted title, goal and criteria,

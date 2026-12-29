@@ -226,11 +226,16 @@ export function WorkspaceLifecycle({ board, workspace }: { board: Board; workspa
     operation={workspace.state === "archived" ? "restore" : "archive"} />;
 }
 
-function RetryEdit({ board, edit, requestKey }: {
-  board: Board; edit: NonNullable<Review["edit"]>; requestKey: string;
+const cannotHear = "The new text was saved. This agent can’t take messages while it works. It will keep using the old text unless you start again.";
+
+function EditDelivery({ board, edit, result }: {
+  board: Board; edit: NonNullable<Review["edit"]>; result: string;
 }) {
   const { t } = useCardTranslation();
-  const retry = useWorkspaceChange(board, { retryEdit: requestKey });
+  const retry = useWorkspaceChange(board, { retryEdit: result === "cannot_hear" ? undefined : result });
+  if (result === "cannot_hear" || retry.data === "cannot_hear") {
+    return <p role="alert">{t(cannotHear)}</p>;
+  }
   if (retry.isSuccess && retry.data !== "not_told") return null;
   return <>
     <p role="alert">{t("The text was saved, but the agent wasn’t told.")}</p>
@@ -243,7 +248,7 @@ function RetryEdit({ board, edit, requestKey }: {
 function Done({ row, session, result }: { row: z.infer<typeof preview>; session: Session; result?: string }) {
   const { t } = useCardTranslation();
   if (row.operation === "edit_work" && row.edit) {
-    return <>{result && <RetryEdit board={{ ...session, workspace: row.workspace }} edit={row.edit} requestKey={result} />}
+    return <>{result && <EditDelivery board={{ ...session, workspace: row.workspace }} edit={row.edit} result={result} />}
       <Link to="/assistant/workspaces" search={{ workspace: row.workspace, item: row.edit.item }}>{t("Open work")}</Link>
     </>;
   }
@@ -259,7 +264,11 @@ function Done({ row, session, result }: { row: z.infer<typeof preview>; session:
 function Decision({ session, proposal, conversation, disabled, deny, onResult }: Card & { session: Session }) {
   const { t } = useCardTranslation();
   const query = useWorkspaceRead({ ...session, view: "workspace_action", filters: { proposal } }, preview, { staleTime: Infinity });
-  const submit = useWorkspaceChange(session, { onConfirmed: result => query.data && onResult?.(<Done row={query.data} session={session} result={result} />) });
+  const submit = useWorkspaceChange(session, { onConfirmed: result => {
+    // A history refresh removes the approval card as soon as the person confirms it.
+    if (deny && result === "cannot_hear") toast.warning(t(cannotHear));
+    if (query.data) onResult?.(<Done row={query.data} session={session} result={result} />);
+  } });
   const client = useQueryClient();
   const [declining, decline] = useState(false);
   const [failed, fail] = useState(false);
