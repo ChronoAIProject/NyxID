@@ -59,7 +59,12 @@ fn runtime(entry: &Entry, prior: &[Entry], runtime_id: &RuntimeRef) -> Result<Ru
     }
 }
 
-fn outgoing(state: &AppState, id: &str, data: &Payload, index: usize) -> Result<(Call, Details)> {
+pub(super) fn outgoing(
+    state: &AppState,
+    id: &str,
+    data: &Payload,
+    index: usize,
+) -> Result<(Call, Details)> {
     let entry = data.entries.get(index).ok_or(Error::Changed)?;
     let op = entry.target.operation();
     let call = match &entry.target {
@@ -95,7 +100,14 @@ fn outgoing(state: &AppState, id: &str, data: &Payload, index: usize) -> Result<
         .ok_or(Error::Unavailable)?
         .build()
         .map_err(|_| Error::Unavailable)?;
-    let path = request.url().path().to_owned();
+    let base = &state.workspaces.as_ref().ok_or(Error::Missing)?.base;
+    let path = request
+        .url()
+        .as_str()
+        .strip_prefix(base)
+        .filter(|p| p.starts_with("/v1/") && request.url().query().is_none())
+        .ok_or(Error::Unavailable)?
+        .to_owned();
     Ok((call, Details::new(id, index, entry, path)))
 }
 

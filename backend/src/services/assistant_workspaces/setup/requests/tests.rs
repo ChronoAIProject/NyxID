@@ -35,6 +35,62 @@ fn update() -> Value {
         "revision":3,"body":{"instructions":"First line\nSecond line"}})
 }
 
+#[tokio::test]
+async fn confirmation_matches_guild_page_contract_for_all_five_operations() {
+    let mut c = Case::new().await;
+    c.state.workspaces.as_mut().unwrap().base.push_str("/guild");
+    let mut change = update();
+    change["revision"] = json!(7);
+    change["body"] = json!({"name":"Support"});
+    let mut connection = connect();
+    connection["runtime_id"] = json!(RT);
+    let id = c.start(json!([
+        create(),
+        json!({"operation":"rotateRuntimeSecret","runtime_id":RT,"body":{}}),
+        connection,
+        json!({"operation":"createDepartment","workspace_id":WS,"body":{
+            "name":"Support","routing":"open","leader":{"type":"agent","id":"agt_00000000000000000000000000"}
+        }}),
+        change
+    ])).await;
+    let row = load(&c.state, &c.person.user.to_string(), &id, None)
+        .await
+        .unwrap();
+    let data = open(&c.state, &row).await.unwrap();
+    let paths = [
+        "/v1/runtimes".to_owned(),
+        format!("/v1/runtimes/{RT}/rotate-secret"),
+        format!("/v1/workspaces/{WS}/runtimes/{RT}"),
+        format!("/v1/workspaces/{WS}/departments"),
+        format!("/v1/workspaces/{WS}/departments/{DEPT}"),
+    ];
+    for (i, path) in paths.iter().enumerate() {
+        let (call, detail) = send::outgoing(&c.state, &id, &data, i).unwrap();
+        let request = call.request.build().unwrap();
+        assert_eq!(request.url().path(), format!("/guild{path}"));
+        assert!(request.url().query().is_none());
+        let mut value = json!(detail);
+        assert_eq!(value["path"], *path);
+        assert_eq!(value["confirmation_id"], format!("{id}-{}", i + 1));
+        if i == 4 {
+            assert_eq!(
+                value,
+                json!({
+                    "type":"guild_request","operation":"updateDepartment","path":paths[i],
+                    "revision":7,"confirmed_by":"page","confirmation_id":format!("{id}-5"),
+                    "body_sha256":"907de762b51597f5ff13061d9379770e35010f1403d7351cb68d65de2503ff77"
+                })
+            );
+        } else {
+            assert!(value.get("revision").is_none());
+            assert!(!request.headers().contains_key("if-match"));
+        }
+        assert!(serde_json::from_value::<Details>(value.clone()).unwrap() == detail);
+        value["revision"] = Value::Null;
+        assert!(serde_json::from_value::<Details>(value).is_err());
+    }
+}
+
 struct Case {
     state: AppState,
     person: Person,

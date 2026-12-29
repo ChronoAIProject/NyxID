@@ -10816,8 +10816,9 @@ runtime leaves the request waiting until the person can review it.
 The 201 receipt contains `id`, `url`, `status` and `expires_at`. Open `url`
 for the owner. A request waits up to 24 hours. During delivery, `expires_at`
 reserves fourteen days from approval or the latest entry’s first attempt.
-NyxID keeps the result for seven days from completion or decline. `GET /api/v1/workspace-requests/{id}` adds `results` in
-submission order. Each has `operation`, `status`, `answer` (the full service
+NyxID keeps the result for seven days from completion or decline.
+`GET /api/v1/workspace-requests/{id}` adds `results` in submission order.
+Each has `operation`, `status`, `answer` (the full service
 response or null) and `error` (the refusal code or null). The first successful
 read within ten minutes receives any issued secret. Later reads omit the
 secret and include `secret_read: true`. Results that never had a secret

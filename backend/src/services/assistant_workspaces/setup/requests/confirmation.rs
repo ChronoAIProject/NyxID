@@ -10,11 +10,21 @@ pub(crate) struct Details {
     kind: String,
     operation: String,
     path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "revision",
+        skip_serializing_if = "Option::is_none"
+    )]
     revision: Option<Revision>,
     body_sha256: String,
     confirmed_by: String,
     pub(super) confirmation_id: String,
+}
+
+fn revision<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Revision>, D::Error> {
+    Revision::deserialize(d).map(Some)
 }
 
 impl Details {

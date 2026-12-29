@@ -913,8 +913,10 @@ replay window to avoid sending a repeat after Guild forgets the key.
 Keep the entry in progress until the full seven days from its first
 attempt have elapsed, then stop with an unknown outcome. Stop
 immediately on a definite refusal. Retain results for seven days
-after completion or an owner stop.
-Never dispatch later entries after either stop. Account erasure removes
+after completion or an owner stop. Never dispatch later entries after
+a refusal or an unknown outcome. Guild checks access at each attempt.
+It refuses approved department updates that raise or remove ceilings,
+and creation with more than ten concurrent runs. Account erasure removes
 the document even during delivery. A late response cannot recreate it.
 
 ### Workspace setup in chat
