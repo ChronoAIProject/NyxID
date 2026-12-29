@@ -2378,8 +2378,9 @@ pub(crate) async fn chat_for_key_version(
 pub(super) async fn binding_access_mode(
     db: &Database,
     key: &crate::models::api_key::ApiKey,
-) -> AppResult<crate::models::assistant_settings::AccessMode> {
-    if let Some((chat, Some(mode))) = Box::pin(chat_with_override(
+    personal_model_comparison: bool,
+) -> AppResult<Option<crate::models::assistant_settings::AccessMode>> {
+    let binding = Box::pin(chat_with_override(
         db,
         &key.user_id,
         Some(&key.id),
@@ -2387,18 +2388,32 @@ pub(super) async fn binding_access_mode(
         None,
         None,
     ))
-    .await?
+    .await?;
+    // Always reload the thread, agent and credential fence above, even when
+    // the model comparison is independent of the confirmation preference.
+    if personal_model_comparison
+        && let Some((chat, _)) = &binding
+        && !chat.guest
+        && chat.channel_guest.is_none()
+        && chat.org_agent_access.is_none()
+        && !chat.agent_id.is_empty()
+    {
+        return Ok(None);
+    }
+    if let Some((chat, Some(mode))) = binding
         && !chat.agent_id.is_empty()
         && !chat
             .org_agent_access
             .as_ref()
             .is_some_and(|a| a.shared().is_some())
     {
-        return Ok(mode);
+        return Ok(Some(mode));
     }
-    Ok(super::assistant_settings_service::get(db, &key.user_id)
-        .await?
-        .access_mode)
+    Ok(Some(
+        super::assistant_settings_service::get(db, &key.user_id)
+            .await?
+            .access_mode,
+    ))
 }
 
 pub(crate) async fn workspace_watch_chat(

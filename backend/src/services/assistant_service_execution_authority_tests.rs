@@ -868,3 +868,63 @@ async fn unproved_model_callback_preserves_marker_and_exposes_real_owner_card() 
     );
     f.state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn model_projection_reads_live_authority_across_confirmation_modes() {
+    let f = orchestrator_fixture("platform_model_projection").await;
+    let db = &f.state.db;
+    let key = &f.chat.api_key_id;
+    let catalog = catalog(&f).await;
+    let id = connection(&f, &f.owner, "model", Some(&catalog)).await;
+    db.collection::<Document>("user_services")
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"credential_binding":"platform"}},
+        )
+        .await
+        .unwrap();
+
+    let mut bindings = Vec::new();
+    for value in [
+        AccessMode::Autopilot,
+        AccessMode::Nyxmode,
+        AccessMode::AskEveryTime,
+    ] {
+        mode(&f, value).await;
+        bindings.push(connection_binding(db, &id, key).await.unwrap());
+    }
+    let bindings: Vec<_> = bindings.iter().map(String::as_str).collect();
+    assert_ne!(bindings[0], bindings[1]);
+    assert_ne!(bindings[1], bindings[2]);
+    assert!(
+        authority::model_bindings_match(db, &id, key, &bindings)
+            .await
+            .unwrap()
+    );
+
+    db.collection::<Document>("user_services")
+        .update_one(doc! {"_id":&id}, doc! {"$inc":{"state_version":1_i64}})
+        .await
+        .unwrap();
+    assert!(
+        !authority::model_bindings_match(db, &id, key, &bindings)
+            .await
+            .unwrap()
+    );
+
+    // A mode-independent comparison must still reject a superseded thread key.
+    db.collection::<Document>("assistant_conversations")
+        .update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{
+                "thread_secret_fence":{"api_key_id":key,"min_state_version":i64::MAX}
+            }},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        authority::model_bindings_match(db, &id, key, &bindings).await,
+        Err(AppError::Unauthorized(_))
+    ));
+    db.drop().await.unwrap();
+}

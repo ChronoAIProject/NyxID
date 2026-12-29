@@ -1,6 +1,12 @@
 use super::*;
 use crate::models::async_service_operation::AsyncServiceOperation;
 
+enum Projection<'a> {
+    Execution,
+    ModelComparison,
+    Workspace(Workspace<'a>),
+}
+
 enum Workspace<'a> {
     Poll(&'a AsyncServiceOperation),
     Checkpoint(&'a AsyncServiceOperation),
@@ -12,7 +18,7 @@ fn connection_projection<'a>(
     db: &'a Database,
     id: &'a str,
     api_key_id: &'a str,
-    job: Option<Workspace<'a>>,
+    purpose: Projection<'a>,
 ) -> futures::future::BoxFuture<'a, AppResult<Value>> {
     Box::pin(async move {
         let service =
@@ -20,7 +26,7 @@ fn connection_projection<'a>(
                 .find_one(doc! {"_id": id, "is_active": true})
                 .await?
                 .ok_or_else(|| AppError::NotFound("Service connection unavailable".into()))?;
-        projection_for_service(db, service, api_key_id, job).await
+        projection_for_service(db, service, api_key_id, purpose).await
     })
 }
 
@@ -28,7 +34,7 @@ fn projection_for_service<'a>(
     db: &'a Database,
     service: UserService,
     api_key_id: &'a str,
-    job: Option<Workspace<'a>>,
+    purpose: Projection<'a>,
 ) -> futures::future::BoxFuture<'a, AppResult<Value>> {
     Box::pin(async move {
         let id = service.id.as_str();
@@ -122,7 +128,7 @@ fn projection_for_service<'a>(
         if key.expires_at.is_some_and(|at| at <= Utc::now()) {
             return Err(AppError::Forbidden("Assistant credential expired".into()));
         }
-        let (access, mode) = if let Some(watch) = job {
+        let (access, mode) = if let Projection::Workspace(watch) = purpose {
             use crate::services::guild::worker::service_jobs;
             let agent = match watch {
                 Workspace::Poll(w) => service_jobs::polling_thread(db, w, &key).await?.1,
@@ -136,12 +142,18 @@ fn projection_for_service<'a>(
                         .access_mode
                 }
             };
-            (None, mode)
+            (None, Some(mode))
         } else {
-            (
-                crate::services::org_agent_service::resolve_credential_access(db, &key).await?,
-                acks::binding_access_mode(db, &key).await?,
-            )
+            let access =
+                crate::services::org_agent_service::resolve_credential_access(db, &key).await?;
+            // model_projection_matches replaces the mode before hashing each
+            // compatible binding. Actions and persisted digests still need it.
+            let personal_model = matches!(purpose, Projection::ModelComparison)
+                && platform
+                && service.user_id == key.user_id
+                && access.is_none();
+            let mode = acks::binding_access_mode(db, &key, personal_model).await?;
+            (access, mode)
         };
         let allowed = crate::services::key_service::effective_allowed_service_ids_with_access(
             db,
@@ -207,9 +219,13 @@ fn projection_for_service<'a>(
 
 // Rebuild the same digest without borrowing a later model turn's authority.
 pub(crate) async fn watch_binding(db: &Database, w: &AsyncServiceOperation) -> AppResult<String> {
-    let job = w.workspace_run_id.as_ref().map(|_| Workspace::Poll(w));
+    let purpose = if w.workspace_run_id.is_some() {
+        Projection::Workspace(Workspace::Poll(w))
+    } else {
+        Projection::Execution
+    };
     Ok(digest(
-        connection_projection(db, &w.service_id, &w.api_key_id, job).await?,
+        connection_projection(db, &w.service_id, &w.api_key_id, purpose).await?,
     ))
 }
 
@@ -226,7 +242,7 @@ pub(crate) async fn checkpoint_binding_matches(
         db,
         &w.service_id,
         &w.api_key_id,
-        Some(Workspace::Checkpoint(w)),
+        Projection::Workspace(Workspace::Checkpoint(w)),
     )
     .await?;
     Ok(&digest(projection) == binding)
@@ -240,7 +256,7 @@ pub fn connection_binding<'a>(
 ) -> futures::future::BoxFuture<'a, AppResult<String>> {
     Box::pin(async move {
         Ok(digest(
-            connection_projection(db, id, api_key_id, None).await?,
+            connection_projection(db, id, api_key_id, Projection::Execution).await?,
         ))
     })
 }
@@ -255,7 +271,8 @@ pub fn org_card_binding<'a>(
     api_key_id: &'a str,
 ) -> futures::future::BoxFuture<'a, AppResult<String>> {
     Box::pin(async move {
-        let mut projection = connection_projection(db, id, api_key_id, None).await?;
+        let mut projection =
+            connection_projection(db, id, api_key_id, Projection::Execution).await?;
         if let Some(authority) = projection["authority"].as_object_mut() {
             authority.remove("mode");
             authority.insert("binding_version".into(), json!(2));
@@ -273,7 +290,7 @@ pub(super) async fn model_bindings_match(
     key: &str,
     bindings: &[&str],
 ) -> AppResult<bool> {
-    let projection = connection_projection(db, id, key, None).await?;
+    let projection = connection_projection(db, id, key, Projection::ModelComparison).await?;
     Ok(model_projection_matches(projection, bindings))
 }
 
@@ -283,7 +300,7 @@ pub(super) async fn personal_model_binding_matches(
     key: &str,
     binding: &str,
 ) -> AppResult<bool> {
-    let projection = projection_for_service(db, service, key, None).await?;
+    let projection = projection_for_service(db, service, key, Projection::ModelComparison).await?;
     Ok(model_projection_matches(projection, &[binding]))
 }
 
