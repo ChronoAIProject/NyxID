@@ -230,7 +230,8 @@ function requestIdentity(action: Action) {
 
 type LeaveReview = { workspace: string; organization: boolean };
 
-export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed, onWorkChanged }: {
+export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed, onWorkChanged, retryEdit }: {
+  retryEdit?: string;
   onWorkChanged?: (current?: Item) => void;
   leave?: LeaveReview;
   onGuidance?: (row: WorkspaceMessage) => void;
@@ -246,13 +247,15 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
       let response: unknown;
       try {
         response = await assistantJson(path, {
-          method: "POST", body: { workspace: board.workspace, key, action },
+          method: "POST", body: { workspace: board.workspace, key: action.kind === "edit_work" && retryEdit ? retryEdit : key, action },
           authorityGuard, reportErrors: false,
         });
         authorityGuard();
-        if (action.kind === "edit_work") return z.object({
-          ok: z.literal(true), agent: z.enum(["none", "told", "not_told"]),
-        }).parse(response).agent;
+        if (action.kind === "edit_work" || (action.kind === "workspace_action" && action.expected === "edit_work")) {
+          const { agent } = z.object({ ok: z.literal(true), agent: z.enum(["none", "told", "not_told"]) }).parse(response);
+          if (action.kind === "workspace_action") return agent === "not_told" ? key : undefined;
+          return agent;
+        }
         if (action.kind === "guidance") {
           const sent = message.safeParse(response);
           if (!sent.success || sent.data.text !== action.text) throw new Error("Invalid message response");

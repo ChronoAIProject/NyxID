@@ -247,7 +247,7 @@ type RecurringCommand = {
 export type Action =
   | { kind: "copy"; item: string; revision: number; assignee: string; due_at?: string }
   | { kind: "archive" | "restore"; revision: number }
-  | { kind: "workspace_action"; proposal: string; expected: "archive" | "restore" | "restart" | "copy" | "remove_agent" | "restore_agent"; assignee?: string; due_at?: string }
+  | { kind: "workspace_action"; proposal: string; expected: "archive" | "restore" | "edit_work" | "restart" | "copy" | "remove_agent" | "restore_agent"; assignee?: string; due_at?: string }
   | { kind: "remove_agent" | "restore_agent"; agent: string; revision: number }
   | { kind: "recurring"; command: RecurringCommand }
   | { kind: "recurring"; proposal: string; review: string }

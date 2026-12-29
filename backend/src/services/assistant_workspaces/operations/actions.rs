@@ -1,5 +1,5 @@
 //! Only a signed-in person sends these actions. Chat seals the source
-//! revision, never a model's copy of the work or the person's credentials.
+//! revision and any proposed edits. Repeats read the original work again.
 use super::*;
 use crate::services::{
     assistant_acknowledgement_service::{self as acks, ChatAuthority},
@@ -18,6 +18,7 @@ enum Operation {
     Archive,
     Restore,
     Repeat,
+    EditWork,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -27,6 +28,8 @@ struct Choice {
     member_id: MemberId,
     revision: Revision,
     item: Option<(WorkItemId, Revision)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit: Option<EditWork>,
 }
 
 fn authorize(
@@ -35,7 +38,7 @@ fn authorize(
     state: Lifecycle,
     stopped: bool,
 ) -> Result<()> {
-    let minimum = if operation == Operation::Repeat {
+    let minimum = if matches!(operation, Operation::Repeat | Operation::EditWork) {
         Role::Member
     } else {
         Role::Owner
@@ -333,7 +336,16 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
 ) -> Result<Value> {
     let ws: WorkspaceId =
         serde_json::from_value(args["workspace_id"].clone()).map_err(|_| Error::Invalid)?;
-    if args.get("revision").is_some() && args["operation"] != "repeat" {
+    let editing = args["operation"] == "edit_work";
+    if !editing
+        && (["title", "goal", "acceptance_criteria", "restart"]
+            .iter()
+            .any(|k| args.get(*k).is_some())
+            || (args.get("revision").is_some() && args["operation"] != "repeat"))
+    {
+        return Err(Error::Invalid);
+    }
+    if editing && args.get("revision").is_none() {
         return Err(Error::Invalid);
     }
     if let Some(op @ ("remove_agent" | "restore_agent")) = args["operation"].as_str() {
@@ -361,8 +373,9 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
         info.state,
         info.stopped.is_some(),
     )?;
+    let mut edit = None;
     let item = match (operation, args["item"].as_str()) {
-        (Operation::Repeat, Some(key)) => {
+        (Operation::Repeat | Operation::EditWork, Some(key)) => {
             let key = Search::normalized(key);
             let w = facts.item(&key).await?;
             if w.workspace_id != ws || (w.key != key && w.id.as_str() != key) {
@@ -378,12 +391,32 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
                     "closed":crate::services::guild::work_over(&w)
                 },"instructions":"The work changed. Review its current state before deciding again. No change was prepared."}));
             }
-            if !crate::services::guild::work_over(&w) {
+            if editing == crate::services::guild::work_over(&w) {
                 return Err(Error::Changed);
             }
-            Some((w.id, w.revision))
+            if editing {
+                let mut fields = args.clone();
+                let object = fields.as_object_mut().ok_or(Error::Invalid)?;
+                object.remove("operation");
+                object.remove("workspace_id");
+                fields["item"] = json!(w.id);
+                let mut change: EditWork =
+                    serde_json::from_value(fields).map_err(|_| Error::Invalid)?;
+                change.title = change.title.filter(|v| v != &w.title);
+                change.goal = change.goal.filter(|v| v != &w.goal);
+                change.acceptance_criteria = change
+                    .acceptance_criteria
+                    .filter(|v| v != &w.acceptance_criteria);
+                change.patch()?;
+                edit = Some(change);
+                None
+            } else {
+                Some((w.id, w.revision))
+            }
         }
-        (Operation::Repeat, None) | (_, Some(_)) => return Err(Error::Invalid),
+        (Operation::Repeat | Operation::EditWork, None) | (_, Some(_)) => {
+            return Err(Error::Invalid);
+        }
         _ => None,
     };
     let choice = Choice {
@@ -392,6 +425,7 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
         member_id: place.member_id.clone(),
         revision: info.revision,
         item,
+        edit,
     };
     reader.finish().await?;
     SetupActor::Chat(chat).check(state, true).await?;
@@ -411,6 +445,8 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     )
     .await?;
     result["instructions"] = json!(match operation {
+        Operation::EditWork =>
+            "Show the proposed changes for the signed-in person to confirm. Only their click edits the work.",
         Operation::Repeat =>
             "Explain the card. Failed work restarts where allowed and can repeat actions. Otherwise choose a recipient and a new due date if needed. Only the signed-in click sends work. Do not create a second item or claim success.",
         Operation::Archive =>
@@ -506,6 +542,7 @@ async fn original(
     ws: &WorkspaceId,
     item: &WorkItemId,
     revision: Revision,
+    closed: bool,
 ) -> Result<WorkItem> {
     let w: WorkItem = parse(
         &call(state, "getWorkItem", Some(ws), Some(Resource::Item(item)))?
@@ -515,7 +552,7 @@ async fn original(
     if w.workspace_id != *ws
         || w.id != *item
         || w.revision != revision
-        || !crate::services::guild::work_over(&w)
+        || crate::services::guild::work_over(&w) != closed
     {
         return Err(Error::Changed);
     }
@@ -556,7 +593,7 @@ pub(super) async fn copy(
     if me.role < Some(Role::Member) {
         return Err(Error::Refused);
     }
-    let w = original(state, person, ws, &item, revision).await?;
+    let w = original(state, person, ws, &item, revision, true).await?;
     create(state, person, w, fields, key, None).await
 }
 
@@ -656,6 +693,20 @@ pub(super) async fn review(
     }
     let mut preview = json!({"workspace":ws,"name":current.name,"conversation":intent.row.conversation_id,
         "button":intent.button,"operation":choice.operation,"member":me.member_id});
+    if choice.operation == Operation::EditWork {
+        let edit = choice.edit.ok_or(Error::Invalid)?;
+        let w = original(state, person, ws, &edit.item, edit.revision, false).await?;
+        let Some(d) = submit else {
+            preview["key"] = json!(w.key);
+            preview["edit"] = value(edit)?;
+            return Ok(preview);
+        };
+        if d.expected != "edit_work" || d.assignee.is_some() || d.due_at.is_some() {
+            return Err(Error::Invalid);
+        }
+        intent.consume(state, person).await?;
+        return Box::pin(edit.save(state, person, ws, d.key)).await;
+    }
     let Some((item, revision)) = choice.item else {
         let Some(d) = submit else { return Ok(preview) };
         if preview["operation"] != d.expected || d.assignee.is_some() || d.due_at.is_some() {
@@ -671,7 +722,7 @@ pub(super) async fn review(
         )
         .await;
     };
-    let w = original(state, person, ws, &item, revision).await?;
+    let w = original(state, person, ws, &item, revision, true).await?;
     let restart = restartable(state, person, &me, &w).await?;
     preview["operation"] = json!(if restart { "restart" } else { "copy" });
     let Some(d) = submit else {

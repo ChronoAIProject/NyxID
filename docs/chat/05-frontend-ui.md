@@ -1039,6 +1039,10 @@ If delivery fails after saving, say the text was saved and offer **Tell
 the agent again** with the original request and key. See
 [Messages to a working agent](14-guild.md#messages-to-a-working-agent).
 
+A private chat edit shows the work key, revision, exact proposed text and
+any restart request. Show an empty criteria list as removal. Only the
+signed-in person's click on the button or approval card saves the edit.
+
 On open work with a known reviewer or lead review and a revision, the
 originator, department lead, administrator or owner can **Change reviewer**
 in a writable workspace. The choices exclude the current reviewer, the one

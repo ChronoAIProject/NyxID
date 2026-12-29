@@ -161,7 +161,7 @@ messages during the archive are lost. Restore can reach the owner's
 active workspace limit.
 
 In a private chat, `nyxid__workspace_action` prepares workspace archive,
-restore, repeat or [agent removal and restoration](#leaving-and-switching-agents).
+restore, repeat, `edit_work` or [agent removal and restoration](#leaving-and-switching-agents).
 Repeat takes the work key or ID. A failed item restarts when
 the member can plan it and its parent is open or absent. Warn that
 actions can repeat. Otherwise offer a new assignment from closed work.
@@ -169,7 +169,11 @@ Use a ten-minute sealed proposal bound to the person, conversation,
 deployment, membership and workspace and item revisions. The signed-in
 review and submission both check those facts and the operation. Consume
 once before sending. Archive is destructive. Restore and repeat are
-changes. The approval itself sends the request when the mode calls for
+changes. For `edit_work`, supply an open item's key or ID, the revision
+read and only the changed title, goal or acceptance criteria. Seal those
+exact values and the restart choice. Show them in full before submission.
+Auto and Full access show a single button. Ask every time requires an
+approval card. The approval itself sends the request when the mode calls for
 approval. In other modes the person uses a single action button.
 
 Assignment, start, resume and cancellation take the revision shown when

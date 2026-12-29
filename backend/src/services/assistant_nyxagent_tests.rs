@@ -9499,6 +9499,7 @@ fn owner_tool_map_names_real_operations_and_limits_lookup() {
         "Never use chat or nyxid__task_status",
         "nyxid__guild_create_work",
         "Remove/restore agents: nyxid__workspace_action",
+        "edit_work",
     ] {
         assert!(SYSTEM_PROMPT.contains(rule), "{rule}");
     }
