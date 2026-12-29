@@ -119,6 +119,30 @@ async fn services_do_not_mix() {
 }
 
 #[tokio::test]
+async fn a_listed_client_keeps_its_delegated_holder() {
+    let nyxid = StandIn::start().await.nyxid();
+    let claims = changed(
+        "/access/delegated",
+        &json!({"client_id": "app", "delegation_origin": "oauth"}),
+    );
+    let signed = Key::first().sign(&claims);
+    let token = nyxid
+        .access_token(&Accepted::clients(["app"]), &signed)
+        .await
+        .unwrap();
+    assert_eq!(token.holder, nyxid_client::Holder::Delegated);
+    assert_eq!(token.client.as_deref(), Some("app"));
+    assert_eq!(token.person(), None);
+    assert_eq!(
+        nyxid
+            .access_token(&Accepted::default(), &signed)
+            .await
+            .unwrap_err(),
+        Refusal::Client.into()
+    );
+}
+
+#[tokio::test]
 async fn an_access_token_counts_only_for_accepted_clients() {
     let nyxid = StandIn::start().await.nyxid();
     let cases = [
