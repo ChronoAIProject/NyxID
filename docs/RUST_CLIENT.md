@@ -396,6 +396,14 @@ for. Use `person()` to require a person. List service account IDs in
 every service account of this NyxID. Enable that option only when your server
 checks the subject and scopes of each request.
 
+For a forwarded bearer, authenticate the proxy request with `identity` and apply your
+replay policy first. Pass the resulting `Identity` and the bearer from the same request
+to `forwarded_token`. It requires a current verified identity and the same signed subject.
+First-party sessions have no client ID. Other applications and service accounts can
+also call through the proxy. Use `profile` with the returned access token for a live
+subject check. Never use this method for sign-in or direct bearer authentication.
+It rejects delegated, relay, assistant-forwarded, bound and limited credentials.
+
 Read `X-NyxID-Delegation-Token` with `delegation_token` and check it with
 `NyxId::delegation`. It checks the signature, issuer, audience and time, and
 requires a delegated access token with an actor, origin and scope. It refuses
