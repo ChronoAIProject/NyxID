@@ -11014,7 +11014,9 @@ and ordered steps (kind, index, status and safe reason). A prefix conflict
 includes `progress.suggested_prefix` when another version is possible. References include
 this status as `setup_status`, null before creation. Changed or unknown
 steps need human review and are excluded from retries. Stop preserves
-completed work and reports any uncertain dispatch. It removes the job from
+completed work and reports any uncertain dispatch. A stopped `coordinator`
+step has reason `unknown` if the appointment was sent without a confirmed
+result or a refusal, even if a later verification read failed. Stop removes the job from
 pending, revokes its lease and retains the result for seven days. Repeating
 Stop with the same decision is safe. A stopped job cannot resume.
 A reviewed personal agent can include `sharing` with its job as the public

@@ -992,3 +992,90 @@ async fn removal_reports_a_coordinator_appointed_during_retirement() {
     let restored = signed(&f, person, id, Request::Read(None)).await.unwrap();
     assert!(restored["progress"].get("coordinator_missing").is_none());
 }
+
+#[tokio::test]
+async fn stop_distinguishes_a_lost_appointment_followed_by_a_denied_read_from_a_refusal() {
+    for refusal in [Some(403), None, Some(429)] {
+        let saved = refusal != Some(403);
+        let throttled_first = refusal == Some(429);
+        let (mut f, person) = fixture().await;
+        let (_server, records) = serve(&mut f).await;
+        let db = &f.state.db;
+        guild::ensure_indexes(db).await.unwrap();
+        studio(&f, &records);
+        let card = review(&f, person, &appoint()).await;
+        let (head, plan, payload, slot) =
+            Box::pin(advance_to(&f, person, &card, "coordinator")).await;
+        let run = head.creation.as_ref().unwrap();
+        {
+            let mut r = records.lock().unwrap();
+            r.lose_appointment = saved;
+            r.refuse_appointment = refusal;
+        }
+        let w = Work {
+            state: &f.state,
+            person,
+            head: &head,
+            payload: &payload,
+            plan: &plan,
+            run,
+        };
+        Box::pin(execute(&w, slot)).await.unwrap();
+        let mut sent = store::current(db, &f.owner, &head.id).await.unwrap();
+        if throttled_first {
+            // A new dispatch supersedes the refusal without changing the key.
+            let previous = sent.creation.as_ref().unwrap();
+            let first = &previous.steps[slot];
+            assert!(first.appointment_refused && first.retry.is_some());
+            assert!(!sent.write_attempts.contains_key(&first.key));
+            let retry = Work {
+                head: &sent,
+                run: previous,
+                ..w
+            };
+            Box::pin(execute(&retry, slot)).await.unwrap();
+            let next = store::current(db, &f.owner, &head.id).await.unwrap();
+            assert_eq!(
+                next.creation.as_ref().unwrap().steps[slot].attempted_at,
+                first.attempted_at
+            );
+            sent = next;
+        }
+        let step = &sent.creation.as_ref().unwrap().steps[slot];
+        assert!(step.attempted_at.is_some() && step.result.is_none());
+        assert_eq!(step.retry.is_some(), saved);
+        assert_eq!(
+            records.lock().unwrap().place["coordinator"].as_str(),
+            if saved { remote(run, 0) } else { None }
+        );
+        // A denied verification read must not be confused with a denied PATCH.
+        records.lock().unwrap().deny_workspace_read = true;
+        Box::pin(drive(&f.state, &sent)).await.unwrap();
+        let paused = signed(&f, person, &head.id, Request::Read(None))
+            .await
+            .unwrap();
+        assert_eq!(paused["progress"]["status"], "paused");
+        assert_eq!(
+            progress_step(&paused, "coordinator", None)["reason"],
+            "access"
+        );
+        let stopped = signed(&f, person, &head.id, Request::Stop(decision(&paused)))
+            .await
+            .unwrap();
+        assert_eq!(stopped["progress"]["status"], "stopped");
+        assert_eq!(
+            progress_step(&stopped, "coordinator", None)["reason"],
+            if saved { "unknown" } else { "access" }
+        );
+        assert_eq!(
+            records
+                .lock()
+                .unwrap()
+                .writes
+                .iter()
+                .filter(|path| path.ends_with(WS))
+                .count(),
+            if throttled_first { 2 } else { 1 }
+        );
+    }
+}

@@ -52,6 +52,7 @@ fn steps_for(
             index,
             key: step_key(head, &nonce, kind, index),
             attempted_at: None,
+            appointment_refused: false,
             send_external_id: false,
             retry: None,
             revision: None,
@@ -523,10 +524,7 @@ pub(super) async fn stop(
                 }
                 if s.reason.as_deref() == Some(WAIT) {
                     s.reason = None;
-                } else if s.attempted_at.is_some()
-                    && !local_step(s)
-                    && matches!(s.reason.as_deref(), None | Some("unavailable"))
-                {
+                } else if unconfirmed_dispatch(s) {
                     // An already dispatched request may still reach the receiver.
                     s.reason = Some("unknown".into());
                 }
@@ -859,6 +857,7 @@ pub(crate) struct Ticket {
     filter: Document,
     observed: Option<String>,
     attempted_at: Option<bson::DateTime>,
+    appointment_refused: bool,
     slot: usize,
     person: Person,
 }
@@ -872,6 +871,7 @@ impl Ticket {
             filter,
             observed: None,
             attempted_at: run.steps[slot].attempted_at,
+            appointment_refused: run.steps[slot].appointment_refused,
             slot,
             person,
         }
@@ -890,14 +890,17 @@ impl Ticket {
         self.requirements.check(state).await?;
         // Commit intent against the same document as Stop. An interrupted
         // read-only preflight must not start the seven-day replay window.
-        self.update(
-            state,
-            doc! {
-                format!("creation.steps.{}.attempted_at",self.slot):
-                    self.attempted_at.unwrap_or_else(bson::DateTime::now)
-            },
-        )
-        .await
+        let mut set = doc! {
+            format!("creation.steps.{}.attempted_at",self.slot):
+                self.attempted_at.unwrap_or_else(bson::DateTime::now)
+        };
+        if self.appointment_refused {
+            set.insert(
+                format!("creation.steps.{}.appointment_refused", self.slot),
+                false,
+            );
+        }
+        self.update(state, set).await
     }
     pub(crate) async fn commit(
         &self,
@@ -982,13 +985,19 @@ impl Ticket {
         &self,
         state: &AppState,
         step: &Step,
-        attempt: i64,
+        attempt: Option<i64>,
     ) -> Result<()> {
-        self.update(
-            state,
-            doc! {format!("write_attempts.{}",step.key):attempt+1},
-        )
-        .await
+        let mut set = Document::new();
+        if let Some(attempt) = attempt {
+            set.insert(format!("write_attempts.{}", step.key), attempt + 1);
+        }
+        if step.kind == "coordinator" {
+            set.insert(
+                format!("creation.steps.{}.appointment_refused", self.slot),
+                true,
+            );
+        }
+        self.update(state, set).await
     }
 
     async fn update(&self, state: &AppState, set: Document) -> Result<()> {
@@ -1006,6 +1015,16 @@ impl Ticket {
 
 fn local_step(s: &Step) -> bool {
     matches!(s.kind.as_str(), "agent" | "share" | "consent" | "limits")
+}
+
+fn unconfirmed_dispatch(s: &Step) -> bool {
+    if s.kind == "coordinator" {
+        // The latest reason can describe a failed read after a lost PATCH.
+        return s.attempted_at.is_some() && !s.appointment_refused;
+    }
+    s.attempted_at.is_some()
+        && !local_step(s)
+        && matches!(s.reason.as_deref(), None | Some("unavailable"))
 }
 
 const RETRY_WINDOW: i64 = 300;

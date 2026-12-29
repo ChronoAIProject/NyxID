@@ -81,6 +81,10 @@ pub struct Step {
     pub index: Option<i32>,
     pub key: String,
     pub attempted_at: Option<bson::DateTime>,
+    /// Only a reply to the appointment write can establish a refusal.
+    /// A later verification failure may replace the step's reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub appointment_refused: bool,
     /// Pin the request shape before the first dispatch. A legacy step
     /// must keep sending exactly the same bytes under its original key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -34,6 +34,7 @@ struct Receiver {
     deny_workspace_read: bool,
     lose_join: bool,
     lose_appointment: bool,
+    refuse_appointment: Option<u16>,
     next_appointment: Option<Value>,
     signal_list: Option<Arc<tokio::sync::Notify>>,
     later_coordinator: bool,
@@ -177,6 +178,9 @@ fn respond(
         ("PATCH", p) if p.ends_with(WS) => {
             assert_eq!(req.headers["if-match"], "\"1\"");
             assert_eq!(body["coordinator_reads_all"], true);
+            if let Some(status) = r.refuse_appointment.take() {
+                return ResponseTemplate::new(status);
+            }
             r.place["coordinator"] = body["coordinator"].clone();
             r.place["revision"] = json!(2);
             if std::mem::take(&mut r.lose_appointment) {

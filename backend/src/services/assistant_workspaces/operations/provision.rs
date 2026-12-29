@@ -94,10 +94,19 @@ async fn keyed(w: &Work<'_>, ticket: &Ticket, s: &Step, mut request: Call) -> Re
                     )
             ) =>
         {
-            ticket.refused(w.state, s, attempt).await?;
+            ticket.refused(w.state, s, Some(attempt)).await?;
             if s.kind == "workspace" && matches!(e, Error::Reason(_, "already_exists")) {
                 return Err(Error::Reason(StatusCode::CONFLICT, "prefix_taken"));
             }
+            Err(e)
+        }
+        // Some refusals (such as a throttle) keep the key for a retry.
+        Err(e)
+            if s.kind == "coordinator"
+                && !e.uncertain()
+                && !matches!(e, Error::Reason(_, "idempotency_in_flight")) =>
+        {
+            ticket.refused(w.state, s, None).await?;
             Err(e)
         }
         other => parse(&other?),

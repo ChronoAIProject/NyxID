@@ -1060,6 +1060,9 @@ A paused or stopped card lists completed appointments and the current
 personal shares with their tool grants and assignment settings. If Stop
 leaves an appointment unconfirmed after dispatch, the stopped card says
 that the appointment may have succeeded and links to Workspace settings.
+Only a refusal of the appointment write rules out this warning. A failed
+verification read can explain a pause but cannot establish a refusal.
+A new dispatch clears the previous refusal and keeps the first dispatch time.
 
 On a paused job, removal uses the sealed creation keys and the ordinary
 share withdrawal path. It excludes pre-existing specialists and the
