@@ -87,7 +87,14 @@ pub(crate) async fn appointments(
     if scope.prior.is_some() || scope.message_card.is_some() {
         return Err(invalid());
     }
-    let (mut result, mut complete) = (vec![], true);
+    // A share that is being synced can carry an appointment too. One that is
+    // paused, blocked or switched off carries none.
+    let mut complete = !scope.truncated
+        && !scope.unavailable.iter().any(|s| {
+            use guild_share::Status::{Active, Pending, Retrying};
+            s.tools != Tools::Off && matches!(s.status, Active | Pending | Retrying)
+        });
+    let mut result = vec![];
     for share in scope.shares {
         // A share that cannot be verified gives no wider read. It must not
         // hide the workspaces this agent does coordinate either.

@@ -371,6 +371,25 @@ async fn coordinating_one_workspace_keeps_the_agents_view_of_another() {
         assert_eq!(names(&list), ["Test"]);
         assert_eq!(list["partial"], true);
         c.remote.other_unreadable.store(false, SeqCst);
+        // The same holds while its share is synced again, not while it is off.
+        for (status, partial) in [
+            ("retrying", true),
+            ("pending", true),
+            ("blocked", false),
+            ("active", false),
+        ] {
+            c.state
+                .db
+                .collection::<Document>(guild_share::COLLECTION_NAME)
+                .update_one(
+                    doc! {"agent_id":&c.chat.agent_id,"workspace_id":format!("wsp_{:026}", 2)},
+                    doc! {"$set":{"status":status}},
+                )
+                .await
+                .unwrap();
+            let inbox = c.ok(ANSWER, &json!({})).await;
+            assert_eq!(inbox["partial"], partial, "{status}");
+        }
         // Only the coordinated workspace opens the person's questions.
         let mut elsewhere = draft();
         elsewhere["workspace_id"] = json!(format!("wsp_{:026}", 2));
