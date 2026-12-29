@@ -50,6 +50,9 @@ overrides:
   minimatch@^10: ^11.0.5
   uuid@^7: ^11.1.1
   uuid@^9: ^11.1.1
+  node-forge@^1: 1.5.0
+  semver@^7: ^7.8.6
+  terser@^5: ^5.51.4
 
 patchedDependencies:
   expo-notifications@55.0.17:
@@ -4037,8 +4040,8 @@ packages:
       encoding:
         optional: true
 
-  node-forge@1.4.3:
-    resolution: {integrity: sha512-P6wzfh6t70avmV8FrVEAd/36sOPJQ+hkaJVX1Laap9J/77m7M0eyozDvc8SwnDf4P7MP94gwbAAo0rg3YVXT+g==}
+  node-forge@1.5.0:
+    resolution: {integrity: sha512-tgu4P1sZf7VLoFb6MYApMTG1R2wEItBN7GFtY180fgwO7ePGH7yIzRK97YsRiRJJZZTwEFOHnz+naCvz8DJgMQ==}
     engines: {node: '>= 6.13.0'}
 
   node-int64@0.4.0:
@@ -4541,11 +4544,6 @@ packages:
     resolution: {integrity: sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ==}
     hasBin: true
 
-  semver@7.7.3:
-    resolution: {integrity: sha512-SdsKMrI9TdgjdweUSR9MweHA4EJ8YxHn8DFaDisvhVlUOe4BF1tLD7GAj0lIqWVl+dPb/rExr0Btby5loQm20Q==}
-    engines: {node: '>=10'}
-    hasBin: true
-
   semver@7.8.6:
     resolution: {integrity: sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==}
     engines: {node: '>=10'}
@@ -4768,11 +4766,6 @@ packages:
   terminal-link@2.1.1:
     resolution: {integrity: sha512-un0FmiRUQNr5PJqy9kP7c40F5BOfpGlYTrxonDChEZB7pzZxRNp/bt+ymiy9/npwXya9KH99nJ/GXFIiUkYGFQ==}
     engines: {node: '>=8'}
-
-  terser@5.46.0:
-    resolution: {integrity: sha512-jTwoImyr/QbOWFFso3YoU3ik0jBBDJ6JTOQiy/J2YxVJdZCc+5u7skhNwiOR3FQIygFqVUPHl7qbbxtjW2K3Qg==}
-    engines: {node: '>=10'}
-    hasBin: true
 
   terser@5.51.4:
     resolution: {integrity: sha512-VPi1CkDvCWLGUVIToctNBG+NdHbSXwOPjHJnQ3pdB0XknaldnI76wSkAFOGxV2ZdkzOP5d6gpQ5c58XvDghRvw==}
@@ -6523,7 +6516,7 @@ snapshots:
       glob: 14.0.9
       lan-network: 0.2.1
       multitars: 1.0.3
-      node-forge: 1.4.3
+      node-forge: 1.5.0
       npm-package-arg: 11.0.3
       ora: 3.4.0
       picomatch: 4.0.7
@@ -6559,7 +6552,7 @@ snapshots:
 
   '@expo/code-signing-certificates@0.0.6':
     dependencies:
-      node-forge: 1.4.3
+      node-forge: 1.5.0
 
   '@expo/config-plugins@55.0.12':
     dependencies:
@@ -7620,8 +7613,7 @@ snapshots:
 
   acorn@8.16.0: {}
 
-  acorn@8.19.2:
-    optional: true
+  acorn@8.19.2: {}
 
   agent-base@6.0.2:
     dependencies:
@@ -9747,7 +9739,7 @@ snapshots:
   metro-minify-terser@0.83.8:
     dependencies:
       flow-enums-runtime: 0.0.6
-      terser: 5.46.0
+      terser: 5.51.4
 
   metro-minify-terser@0.84.6:
     dependencies:
@@ -10049,7 +10041,7 @@ snapshots:
     dependencies:
       whatwg-url: 5.0.0
 
-  node-forge@1.4.3: {}
+  node-forge@1.5.0: {}
 
   node-int64@0.4.0: {}
 
@@ -10418,7 +10410,7 @@ snapshots:
       convert-source-map: 2.0.0
       react: 19.2.9
       react-native: 0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9)
-      semver: 7.7.3
+      semver: 7.8.6
     transitivePeerDependencies:
       - supports-color
 
@@ -10599,8 +10591,6 @@ snapshots:
   scheduler@0.28.0: {}
 
   semver@6.3.2: {}
-
-  semver@7.7.3: {}
 
   semver@7.8.6: {}
 
@@ -10822,20 +10812,12 @@ snapshots:
       ansi-escapes: 4.3.2
       supports-hyperlinks: 2.3.0
 
-  terser@5.46.0:
-    dependencies:
-      '@jridgewell/source-map': 0.3.11
-      acorn: 8.16.0
-      commander: 2.20.3
-      source-map-support: 0.5.21
-
   terser@5.51.4:
     dependencies:
       '@jridgewell/source-map': 0.3.11
       acorn: 8.19.2
       commander: 2.20.3
       source-map-support: 0.5.21
-    optional: true
 
   test-exclude@6.0.0:
     dependencies:
