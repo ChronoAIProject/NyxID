@@ -10883,6 +10883,8 @@ Only a first-party human session can use these private, uncached routes.
 * `POST /api/v1/assistant/nyxagent/workspaces/requests/{id}/decide` takes
   `{"decision":"approve","digest":"…"}` or `{"decision":"decline"}` and
   returns the same review shape. One decision covers the whole list.
+  NyxID schedules delivery immediately after storing approval. Poll the
+  result route for completion.
   Approve requires a digest and a fresh resolution of every target under
   the owner’s sign-in. A name change invalidates the digest. A verified
   department revision mismatch at review or approval ends the request as

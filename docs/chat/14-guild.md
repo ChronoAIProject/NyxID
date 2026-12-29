@@ -927,8 +927,11 @@ compare the digest at approval. Fence the decision against erasure and recheck t
 owner’s session in the same transaction. Audit the caller, decision maker
 and targets without request bodies or answers.
 
-Only a transition from waiting to sending authorizes work. A leased
-worker sends one entry at a time with its [confirmation](../OIDC.md#first-party-workspaces-token).
+Only a transition from waiting to sending authorizes work. Immediately
+after the approval transaction commits, schedule delivery for that request
+ID. The periodic sweep recovers missed starts and retries. Both claim a due,
+unexpired request with the same 120-second lease and increment its epoch.
+A leased worker sends one entry at a time with its [confirmation](../OIDC.md#first-party-workspaces-token).
 Every attempt checks the active owner, flags and lease. Seal one cutoff
 seven days after approval. Issue each first token before that cutoff and
 save the in-progress entry before sending it. A restart resumes

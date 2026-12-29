@@ -173,16 +173,29 @@ impl Case {
     async fn review(&self, id: &str) -> Value {
         page(&self.state, self.person, id, None).await.unwrap()
     }
-    async fn approve(&self, id: &str) -> Value {
+    // Stop at the committed decision so tests can drive the sweep or
+    // simulate an outage without racing an already running worker.
+    async fn approve_pending(&self, id: &str) -> Value {
         let digest = self.review(id).await["digest"].as_str().unwrap().to_owned();
-        page(
+        let (view, approved) = review::decide(
             &self.state,
             self.person,
             id,
             Some(Decision::Approve { digest }),
         )
         .await
-        .unwrap()
+        .unwrap();
+        assert!(approved);
+        view
+    }
+    async fn wait_for_delivery(&self, id: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while stored(self, id).await.state == super::State::Sending {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
     async fn result(&self, id: &str) -> Value {
         get(&self.state, &self.app, id).await.unwrap()
@@ -441,6 +454,7 @@ async fn ordered_once_stop_at_refusal_and_take_secret_atomically() {
     assert!(first.is_ok() || second.is_ok());
     sweep(&c.state).await.unwrap();
     sweep(&c.state).await.unwrap();
+    c.wait_for_delivery(&id).await;
     let replay = c.submit(list).await.unwrap();
     assert_eq!(replay["id"], id);
     assert!(!replay.to_string().contains("one-time"));
@@ -528,7 +542,7 @@ async fn lost_response_restarts_from_sealed_bytes_and_rechecks_current_entry_and
         .mount(&c.server)
         .await;
     let id = c.start(json!([create()])).await;
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     sweep(&c.state).await.unwrap();
     let pending = c.result(&id).await;
     assert_eq!(pending["status"], "sending");
@@ -694,7 +708,7 @@ async fn approval_ends_even_when_delivery_is_disabled_and_never_restarts() {
     ] {
         let c = Case::new().await;
         let id = c.start(json!([create()])).await;
-        assert_remaining(&c.approve(&id).await, 7);
+        assert_remaining(&c.approve_pending(&id).await, 7);
         let mut row = stored(&c, &id).await;
         let mut data = open(&c.state, &row).await.unwrap();
         assert_eq!(data.start_until, Some(row.expires_at.timestamp_millis()));
@@ -793,7 +807,7 @@ async fn successful_replay_after_start_cutoff_keeps_the_answer_and_stops_the_suf
         .mount(&c.server)
         .await;
     let id = c.start(json!([create(), connect()])).await;
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     sweep(&c.state).await.unwrap();
     let mut row = stored(&c, &id).await;
     let mut data = open(&c.state, &row).await.unwrap();
@@ -821,7 +835,7 @@ async fn successful_replay_after_start_cutoff_keeps_the_answer_and_stops_the_suf
 async fn first_token_checks_the_cutoff_after_eligibility() {
     let c = Case::new().await;
     let id = c.start(json!([create()])).await;
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     let mut row = stored(&c, &id).await;
     let mut data = open(&c.state, &row).await.unwrap();
     let now = Utc::now().timestamp_millis();
@@ -850,7 +864,7 @@ async fn late_success_keeps_seven_days_from_completion_and_reads_check_expiry_be
         .mount(&c.server)
         .await;
     let id = c.start(json!([create()])).await;
-    assert_remaining(&c.approve(&id).await, 7);
+    assert_remaining(&c.approve_pending(&id).await, 7);
     sweep(&c.state).await.unwrap();
     assert_remaining(&c.result(&id).await, 7);
     let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
@@ -903,7 +917,7 @@ async fn seven_day_unknown_outcome_never_becomes_a_refusal_or_restarts() {
         .mount(&c.server)
         .await;
     let id = c.start(json!([create(), connect()])).await;
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     sweep(&c.state).await.unwrap();
     let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
         .await
@@ -967,7 +981,7 @@ async fn own_runtime_only_and_review_digest_binds_resolution() {
         page(&c.state, c.person, &id, Some(old)).await,
         Err(Error::Changed)
     ));
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     sweep(&c.state).await.unwrap();
     let sent = c.server.received_requests().await.unwrap();
     assert_eq!(
@@ -1122,7 +1136,7 @@ async fn changed_department_revision_prevents_approval_or_stops_delivery() {
             .mount(&c.server)
             .await;
         if revision == 3 {
-            c.approve(&id).await;
+            c.approve_pending(&id).await;
             sweep(&c.state).await.unwrap();
         }
         let view = c.review(&id).await;
@@ -1235,7 +1249,7 @@ async fn proxy_only_key_uses_http_routes_and_never_receives_page_content() {
         .respond_with(ResponseTemplate::new(201).set_body_json(runtime_answer()))
         .mount(&c.server)
         .await;
-    c.approve(id).await;
+    c.approve_pending(id).await;
     sweep(&c.state).await.unwrap();
     assert_eq!(
         call("HEAD", &route, Value::Null).await.0,
@@ -1285,7 +1299,7 @@ async fn full_department_answer_without_secret_and_rotation_secret_only_once() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"secret":"temporary"})))
         .mount(&c.server)
         .await;
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     let (a, b) = tokio::join!(sweep(&c.state), sweep(&c.state));
     a.unwrap();
     b.unwrap();
@@ -1305,7 +1319,7 @@ async fn reading_a_secret_while_the_next_answer_arrives_preserves_both_updates()
     let c = Case::new().await;
     c.names().await;
     let id = c.start(json!([create(), connect()])).await;
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
         .await
         .unwrap();
@@ -1344,7 +1358,7 @@ async fn sending_requires_a_sealed_approval_and_an_active_owner() {
         .await;
     assert!(sweep(&c.state).await.is_err());
     c.change(&id, doc! {"state":"waiting"}).await;
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     c.state
         .db
         .collection::<Document>(user::COLLECTION_NAME)
@@ -1405,7 +1419,7 @@ async fn broken_connection_after_submission_replays_the_same_call_from_storage()
     );
     let receiver = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let id = c.start(json!([create()])).await;
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     sweep(&c.state).await.unwrap();
     let progress = c.result(&id).await;
     assert_eq!(progress["results"][0]["status"], "in_progress");
@@ -1436,7 +1450,7 @@ async fn transient_responses_and_malformed_success_do_not_advance_the_list() {
             .await;
     }
     let id = c.start(json!([create()])).await;
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     for _ in 0..4 {
         c.wake(&id).await;
         assert_eq!(c.result(&id).await["results"][0]["status"], "in_progress");
@@ -1458,7 +1472,7 @@ async fn transient_responses_and_malformed_success_do_not_advance_the_list() {
 async fn an_unread_expired_secret_is_removed_even_without_a_request_client() {
     let mut c = Case::new().await;
     let id = c.start(json!([create()])).await;
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
         .await
         .unwrap();
@@ -1548,7 +1562,7 @@ async fn oauth_receipts_require_the_original_person_app_and_live_consent() {
         .respond_with(ResponseTemplate::new(201).set_body_json(runtime_answer()))
         .mount(&c.server)
         .await;
-    c.approve(&id).await;
+    c.approve_pending(&id).await;
     sweep(&c.state).await.unwrap();
 
     let (_, other) = super::super::tests::template_recipient(&c.state).await;
@@ -1690,4 +1704,76 @@ async fn review_numbers_stay_exact_in_limits_and_nested_extensions() {
         serde_json::from_str::<Value>(&data.entries[0].body).unwrap(),
         entry["body"]
     );
+}
+
+#[tokio::test]
+async fn approval_sends_its_own_row_immediately_and_sweep_respects_the_lease() {
+    use axum::{Router, http::HeaderMap};
+    use std::sync::Arc;
+    use tokio::sync::{Notify, mpsc};
+
+    let mut c = Case::new().await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    c.state.workspaces.as_mut().unwrap().base =
+        format!("http://{}", listener.local_addr().unwrap());
+    let raw = RawValue::from_string(json!({"requests":[create()]}).to_string()).unwrap();
+    let older = post(&c.state, &c.app, Some("older"), Some(&raw))
+        .await
+        .unwrap();
+    let older = older["id"].as_str().unwrap();
+    c.approve_pending(older).await;
+    c.change(
+        older,
+        doc! {"due_at":bson::DateTime::from_chrono(Utc::now()-Duration::minutes(1))},
+    )
+    .await;
+    let id = c.start(json!([create()])).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
+    let key = format!("{id}-1");
+    let router = Router::new().route(
+        "/v1/runtimes",
+        axum::routing::post(move |headers: HeaderMap| {
+            let sent = headers["idempotency-key"].to_str().unwrap().to_owned();
+            let wait = sent == key;
+            tx.send(sent).unwrap();
+            let gate = gate.clone();
+            async move {
+                if wait {
+                    gate.notified().await;
+                }
+                (StatusCode::CREATED, Json(runtime_answer()))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let digest = c.review(&id).await["digest"].as_str().unwrap().to_owned();
+    let accepted = page(&c.state, c.person, &id, Some(Decision::Approve { digest }))
+        .await
+        .unwrap();
+    assert_eq!(accepted["status"], "sending");
+    let timeout = std::time::Duration::from_secs(5);
+    let first = tokio::time::timeout(timeout, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, format!("{id}-1"));
+    assert_eq!(c.result(&id).await["results"][0]["status"], "in_progress");
+    sweep(&c.state).await.unwrap();
+    sweep(&c.state).await.unwrap();
+    assert_eq!(rx.try_recv().unwrap(), format!("{older}-1"));
+    assert_eq!(stored(&c, &id).await.epoch, 1);
+    release.notify_one();
+    c.wait_for_delivery(&id).await;
+    let (a, b) = tokio::join!(c.result(&id), c.result(&id));
+    assert_eq!(a["status"], "sent");
+    assert_ne!(
+        a.to_string().contains("one-time"),
+        b.to_string().contains("one-time")
+    );
+    assert!(rx.try_recv().is_err());
+    server.abort();
 }

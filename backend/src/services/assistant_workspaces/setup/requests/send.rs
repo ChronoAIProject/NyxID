@@ -1,5 +1,5 @@
 use super::*;
-use crate::services::rbac_helpers;
+use crate::services::{job_health::mongo::DbJob, rbac_helpers};
 use guild_client::{Client, Credential, RequestToConfirm};
 use mongodb::options::ReturnDocument;
 use operations::Resource;
@@ -430,11 +430,31 @@ pub(crate) async fn sweep(state: &AppState) -> Result<()> {
     while let Some(row) = overdue.try_next().await? {
         let _ = load(state, &row.user_id, &row.id, None).await;
     }
+    process(state, None).await
+}
+
+pub(super) fn kick(state: &AppState, id: &str) {
+    let state = state.clone();
+    let id = id.to_owned();
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::WorkspaceSetup, async move {
+        if let Some(_work) = state.shutdown.background() {
+            let _ = Box::pin(process(&state, Some(&id))).await;
+        }
+    });
+}
+
+async fn process(state: &AppState, id: Option<&str>) -> Result<()> {
     if deployment(state).is_err() || state.shutdown.is_draining() {
         return Ok(());
     }
     let now = bson::DateTime::now();
-    let due = doc! {"state":"sending","due_at":{"$lte":now},"expires_at":{"$gt":now}};
+    let rows =
+        transaction_service::durable_database(&state.db).collection::<Approval>(COLLECTION_NAME);
+    let mut due = doc! {"state":"sending","due_at":{"$lte":now},"expires_at":{"$gt":now}};
+    if let Some(id) = id {
+        due.insert("_id", id);
+    }
     let lease = bson::DateTime::from_chrono(Utc::now() + Duration::seconds(120));
     if let Some(row) = rows
         .find_one_and_update(due, doc! {"$inc":{"epoch":1_i64},"$set":{"due_at":lease}})

@@ -192,6 +192,20 @@ pub(crate) async fn page(
     id: &str,
     decision: Option<Decision>,
 ) -> Result<Value> {
+    let (response, approved) = decide(state, person, id, decision).await?;
+    if approved {
+        send::kick(state, id);
+    }
+    Ok(response)
+}
+
+// Only the transaction that changed waiting to sending schedules delivery.
+pub(super) async fn decide(
+    state: &AppState,
+    person: Person,
+    id: &str,
+    decision: Option<Decision>,
+) -> Result<(Value, bool)> {
     let owner = person.user.to_string();
     active(state, &owner).await?;
     person.admit(state).await?;
@@ -208,7 +222,7 @@ pub(crate) async fn page(
         None
     };
     if row.state != State::Waiting {
-        return view(&row, &data, link);
+        return Ok((view(&row, &data, link)?, false));
     }
     let event = if matches!(decision, Some(Decision::Decline)) {
         row.state = State::Declined;
@@ -231,7 +245,7 @@ pub(crate) async fn page(
         } else {
             let review = view(&row, &data, link)?;
             let Some(Decision::Approve { digest }) = decision else {
-                return Ok(review);
+                return Ok((review, false));
             };
             if review["digest"].as_str() != Some(digest.as_str()) {
                 return Err(Error::Changed);
@@ -251,5 +265,5 @@ pub(crate) async fn page(
         finish(&mut row, state, now);
     }
     save(state, &mut row, &data, Some((person, event))).await?;
-    view(&row, &data, link)
+    Ok((view(&row, &data, link)?, row.state == State::Sending))
 }
