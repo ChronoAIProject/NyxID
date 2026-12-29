@@ -77,14 +77,38 @@ pub(super) async fn agent_archived(
     Ok(())
 }
 
+/// Register again without suspending the share meanwhile.
+fn again() -> bson::Document {
+    doc! {"$currentDate":{"due_at":true}, "$inc":{"sync_revision":1_i64}}
+}
+
 async fn replay(db: &Database, runtime: &str) -> AppResult<()> {
     db.collection::<Share>(COLLECTION_NAME)
         .update_many(
             doc! {"runtime_id":runtime,"$or":[{"desired":true},{"may_be_live":true}]},
-            doc! {"$currentDate":{"due_at":true}, "$inc":{"sync_revision":1_i64}},
+            again(),
         )
         .await?;
     Ok(())
+}
+
+/// Guild reports a new coordinator only to a runtime that reads the whole
+/// workspace. Ask for the registration that refreshes the local hint. The
+/// appointment stands even if this fails, and a restart catches up.
+pub(crate) async fn coordinator_changed(state: &AppState, workspace: &str) {
+    let Some(config) = &state.guild else { return };
+    let marked = state
+        .db
+        .collection::<Share>(COLLECTION_NAME)
+        .update_many(
+            doc! {"runtime_id":&config.runtime_id,"workspace_id":workspace,
+            "organization":null,"desired":true},
+            again(),
+        )
+        .await;
+    if marked.is_err() {
+        tracing::warn!("Workspace coordinator hint deferred");
+    }
 }
 
 async fn claim(db: &Database, runtime: &str) -> AppResult<Option<Share>> {

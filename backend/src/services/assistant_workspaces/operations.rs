@@ -188,6 +188,14 @@ impl Error {
         Self::Reason(status, reason)
     }
 
+    /// The reply says nothing about whether Guild saved the change.
+    fn uncertain(&self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable | Self::RetryAfter(StatusCode::SERVICE_UNAVAILABLE, ..)
+        )
+    }
+
     pub(super) fn status(status: StatusCode) -> Self {
         match status.as_u16() {
             400 | 422 => Self::Invalid,
@@ -2179,6 +2187,13 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     let creating = matches!(action, Action::Create { .. });
     let review = matches!(action, Action::SetReview { .. }).then_some(ReviewSource::SetReview);
     let restore = matches!(action, Action::RestoreAgent { .. });
+    let coordinator = matches!(
+        action,
+        Action::Settings {
+            coordinator: Some(_),
+            ..
+        }
+    );
     let (mut request, body) = match action {
         Action::LinkAgentKey { agent, key_id } => {
             return Box::pin(computer::keys::change(
@@ -2758,6 +2773,13 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     let answer = request
         .send_checked(person.bearer(state).await?, None, review)
         .await;
+    // Also after a lost reply, because Guild may have saved the change.
+    if coordinator
+        && answer.as_ref().map_or_else(Error::uncertain, |_| true)
+        && let Some(ws) = ws
+    {
+        crate::services::guild::coordinator_changed(state, ws.as_str()).await;
+    }
     let bytes = if directed || conditional {
         contract::checked(state, answer).await?
     } else {
