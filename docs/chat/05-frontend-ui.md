@@ -862,7 +862,11 @@ child work (plan parts) and questions. **Facts to report** lists the
 names and their descriptions, and marks the optional ones. Once there is a
 result the section is **Reported facts**, sits after the result and shows
 each answer beside its question, or **Not reported**. Values that nobody
-asked for follow at the end. All of them are plain text. A notice with an additional `ask`
+asked for follow at the end. All of them are plain text. Goals, criteria,
+results, comments, messages, questions and department instructions show as
+Markdown through the chat's sanitized renderer, with raw HTML as text and
+headings below the page's own. Text that a person approves word for word
+stays plain. A notice with an additional `ask`
 opens the answer field only for its current recipient on an open question
 on that item. A linked decision opens the current recipient’s form with
 no choice selected. A link with `workspace` and `ask` alone opens a workspace-wide
@@ -1434,7 +1438,8 @@ open **Reassign work** there. Load current choices for that item on open.
 
 Board search matches title words or an exact key across all states,
 newest first within each section. Clearing it restores the board.
-Detail separates lifetime cost for this item and all its parts. Identify
+Detail lists lifetime cost for this item and for its parts under **Costs**,
+above its runs. The Map shows the same list below the map. Identify
 hidden, unknown and incomplete amounts as in [Activity](14-guild.md#activity-and-costs).
 
 The picker shows the payer and loads additional pages

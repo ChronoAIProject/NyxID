@@ -1,3 +1,4 @@
+import { WorkspaceText } from "./workspace-text";
 import { WorkspaceCosts } from "./workspace-costs";
 import { useId, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
@@ -70,7 +71,7 @@ function Details({ row }: { row: Pick<Recurring, "name" | "title" | "goal" | "cr
   return <div className="space-y-2 [overflow-wrap:anywhere]">
     <p className="type-section-heading"><bdi>{row.name}</bdi></p>
     {row.title !== row.name && <p><bdi>{row.title}</bdi></p>}
-    <p dir="auto" className="whitespace-pre-wrap">{row.goal}</p>
+    <WorkspaceText text={row.goal} className="" />
     <p>{describeSchedule(row.cron)} · <bdi>{row.time_zone}</bdi></p>
     <p className={secondary}>{row.overlap === "allow"
       ? t("A new item can start while the previous one is open.")

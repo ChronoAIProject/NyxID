@@ -99,9 +99,9 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   if (denied) return <>{back}<p role="alert">{problem(denied.error)}</p></>;
   const more = isTeam ? [] : pending;
   const loading = queries.some(q => q.isPending) || identity.isPending || (isTeam && !!continuations.length);
-  // Waits only includes open asks. Older work can all be finished, so its
-  // continuation alone cannot tell us that any active work is missing.
-  const incomplete = !!errors.length || pending.some(q => !isTeam || q !== work) ||
+  // Older work can all be finished, and the work map loads a goal's parts by
+  // themselves. So more pages of work don't mean that this map lacks any.
+  const incomplete = !!errors.length || pending.some(q => q !== work) ||
     count > teamLimit || queries.some(q => q.interrupted);
   const pages = isTeam ? [] : plans.data?.pages ?? [];
   // The snapshot has no switch reasons. Use the agent directory for these and ownership.
@@ -220,10 +220,6 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     </div>
     <WorkspaceStop stopped={workspace.stopped} />
     <header className="flex flex-wrap items-center justify-between gap-3">{header}</header>
-    {showCost && plans.isSuccess && detail.isSuccess && detail.data.id === item && detail.data.cost && <div>
-      <span className="type-secondary-emphasis">{detail.data.key}</span>
-      <WorkCost cost={detail.data.cost} unit={workspace.spend_unit} />
-    </div>}
     {!!errors.length && <div role="alert" className="flex items-center gap-2 type-secondary">
       {problem(errors[0]!.error)}
       <Button variant="quiet" onClick={retry}>{t("Retry")}</Button>
@@ -236,9 +232,13 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
           outline={outline} toolbar={toolbar} actions={actions} incomplete={incomplete || loading} />}
       {!!more.length && <div className="flex justify-center py-3">
         <Button variant="quiet" disabled={more.some(q => q.isFetching)}
-          onClick={() => more.forEach(q => void q.fetchNextPage())}>{t("Load more")}</Button>
+          onClick={() => more.forEach(q => void q.fetchNextPage())}>{t(more.every(q => q === work) ? "Load older goals" : "Load more")}</Button>
       </div>}
     </section>
+    {showCost && plans.isSuccess && detail.isSuccess && detail.data.id === item && detail.data.cost && <section className="space-y-3">
+      <h2 className="type-section-heading">{t("Costs")} · {detail.data.key}</h2>
+      <WorkCost cost={detail.data.cost} unit={workspace.spend_unit} />
+    </section>}
     {editable && create && isTeam && <CreateDepartment board={board} agents={directory} who={who} owners={labels.lines} close={() => setCreate(false)} />}
   </>;
 }

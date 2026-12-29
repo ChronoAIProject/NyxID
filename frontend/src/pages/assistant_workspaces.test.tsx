@@ -1804,7 +1804,7 @@ it("sends guidance only on submit, retries the same key and shows pickup beyond 
   expect(field).toHaveValue(receipt.text);
   response = 200;
   await user.click(screen.getByRole("button", { name: "Send message" }));
-  const row = (await screen.findByText(receipt.text)).parentElement!;
+  const row = (await screen.findByText(receipt.text)).closest("div[dir]")!.parentElement!;
   expect(row).toHaveTextContent(/Taylor.*→.*Editor.*Not received yet/);
   expect(keys).toHaveLength(2);
   expect(keys[1]).toBe(keys[0]);
@@ -1813,7 +1813,7 @@ it("sends guidance only on submit, retries the same key and shows pickup beyond 
   expect(field).toHaveValue("");
   taken = true;
   await act(async () => { await client.invalidateQueries(); });
-  await waitFor(() => expect(screen.getByText(receipt.text).parentElement).toHaveTextContent("Message received"));
+  await waitFor(() => expect(screen.getByText(receipt.text).closest("div[dir]")!.parentElement).toHaveTextContent("Message received"));
   expect(screen.getAllByText(receipt.text)).toHaveLength(1);
 });
 
@@ -1918,8 +1918,8 @@ it("identifies named and legacy recipients without assuming pickup or an active 
     { ...receipt, id: receipt.id.slice(0, -1) + "1", text: "Legacy", to: agent.id, state: undefined },
   ] } : undefined);
   show();
-  await waitFor(() => expect(screen.getByText("For the lead").parentElement).toHaveTextContent(/→.*Pixel/));
-  expect(screen.getByText("Legacy").parentElement).toHaveTextContent(/→.*Editor/);
+  await waitFor(() => expect(screen.getByText("For the lead").closest("div[dir]")!.parentElement).toHaveTextContent(/→.*Pixel/));
+  expect(screen.getByText("Legacy").closest("div[dir]")!.parentElement).toHaveTextContent(/→.*Editor/);
   expect(screen.queryByText(/Message received|Not received yet|Tell the agent now/)).toBeNull();
   expect(screen.getByRole("button", { name: "Add comment" })).toBeVisible();
 });
@@ -4072,6 +4072,41 @@ it("shows the actual holder on a department assignment and links only readable b
   expect(screen.queryByText(/map is incomplete/)).toBeNull();
 });
 
+it("shows goals and results as Markdown and keeps HTML as text", async () => {
+  location.item = item;
+  planning = { goal: "Wanted:\n- Keep `input`\n- <b>No bold</b>", acceptance_criteria: ["`main` is green"], status: "completed",
+    result: { summary: "**Done.** See [#336](https://github.com/example/repo/pull/336).\n\n## What changed\n\n[open](javascript:alert)" } };
+  show();
+  const link = await screen.findByRole("link", { name: "#336" });
+  expect(link).toHaveAttribute("href", "https://github.com/example/repo/pull/336");
+  expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  expect(screen.getByText("input").tagName).toBe("CODE");
+  expect(screen.getByText("main").tagName).toBe("CODE");
+  expect(screen.getByText("Done.").tagName).toBe("STRONG");
+  expect(screen.getByText("<b>No bold</b>").closest("li")).not.toBeNull();
+  // The page's own sections are level 2, so a heading in the text goes below them.
+  expect(screen.getByRole("heading", { name: "What changed", level: 3 })).toBeVisible();
+  expect(screen.queryByRole("link", { name: "open" })).toBeNull();
+});
+
+it("keeps a complete goal's map free of warnings when the workspace has older goals", async () => {
+  location.map = "work";
+  location.item = item;
+  const old = { ...entry, id: item.slice(0, -1) + "7", root_id: item.slice(0, -1) + "7", title: "Last month", key: "PR-3" };
+  mapResponses((view, params) => view === "work_tree" ? { as_of: position, partial: false, left_out: 0,
+    root_id: item, agents: [mapAgent], outside: [], items: [{ ...entry, asks: [], handoffs: 0, holder: editor }] } :
+    view === "work" ? params.has("cursor") ? { items: [old], next_cursor: null, as_of: position } :
+      { items: [entry], next_cursor: "next", as_of: position } : undefined);
+  show();
+  expect(await screen.findByText("Goal")).toBeVisible();
+  const older = await screen.findByRole("button", { name: "Load older goals" });
+  expect(screen.queryByText("Loading…")).toBeNull();
+  expect(screen.queryByText(/map is incomplete/)).toBeNull();
+  await userEvent.click(older);
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Load older goals" })).toBeNull());
+  expect(screen.getByRole("option", { name: /Last month/ })).toBeInTheDocument();
+});
+
 it("draws a wait line from a waiting lead to its open part and from a part to its reviewer", async () => {
   location.map = "work";
   const part = item.slice(0, -1) + "6", done = item.slice(0, -1) + "7";
@@ -4914,9 +4949,9 @@ it.each(["detail", "map"])("qualifies the item and parts separately in the %s", 
   }
   show();
   const own = await screen.findByText("2 runs used no NyxID credits");
-  expect(own.parentElement).toHaveTextContent("This item · 0 credits");
+  expect(own.closest("div")).toHaveTextContent(/^This item\s*0 credits/);
   const parts = screen.getByText("Some runs may not be counted");
-  expect(parts.parentElement).toHaveTextContent("All parts · 0.257 credits");
+  expect(parts.closest("div")).toHaveTextContent(/^Its parts\s*0\.257 credits/);
   expect(own).toHaveClass("text-muted-foreground");
   expect(parts).toHaveClass("text-muted-foreground");
   expect(screen.getByText(/Agents that run on their own AI plan/)).toBeVisible();
@@ -4928,8 +4963,8 @@ it("keeps a partial credit amount from an older replica qualified and hides priv
   planning = { cost: { item: { status: "incomplete", spend_micros: "257000" },
     parts: { status: "hidden", runs_of_unknown_cost: "3" } } };
   show();
-  expect((await screen.findByText("Some runs may not be counted")).parentElement).toHaveTextContent("This item · 0.257 credits");
-  expect(screen.getByText("All parts · Not visible to you")).toBeVisible();
+  expect((await screen.findByText("Some runs may not be counted")).closest("div")).toHaveTextContent(/^This item\s*0\.257 credits/);
+  expect(screen.getByText("Its parts").closest("div")).toHaveTextContent(/Not visible to you$/);
   expect(screen.queryByText("3 runs used no NyxID credits")).toBeNull();
 });
 
@@ -4954,8 +4989,7 @@ it("separates the cost of the item from incomplete parts without displaying a fa
   planning = { cost: { item: { status: "reported", spend_micros: "1" }, parts: { status: "unknown" } } };
   show();
   expect(await screen.findByText(/0\.000001 credits/)).toBeVisible();
-  expect(screen.getByText(/All parts · Unknown/)).toBeVisible();
-  expect(screen.queryByText(/All parts · 0 credits/)).toBeNull();
+  expect(screen.getByText("Its parts").closest("div")).toHaveTextContent(/Unknown$/);
 });
 
 it.each(["canceled", "completed", "rejected", "failed"])("offers %s work as a new item, with a fresh assignee", async state => {

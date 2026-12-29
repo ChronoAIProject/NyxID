@@ -305,7 +305,8 @@ pub(super) async fn renew(db: &Database, row: &Run) -> AppResult<()> {
 }
 
 pub(super) async fn leads_another(db: &Database, row: &Run) -> AppResult<bool> {
-    Ok(jobs(db)
+    Ok(db
+        .collection::<Document>(COLLECTION_NAME)
         .find_one(doc! {"active":true,"agent_id":&row.agent_id,"_id":{"$ne":&row.id}})
         .projection(doc! {"_id":1})
         .await?

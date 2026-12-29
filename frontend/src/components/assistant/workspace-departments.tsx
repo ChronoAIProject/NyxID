@@ -1,3 +1,4 @@
+import { WorkspaceText } from "./workspace-text";
 import { departmentTree, type Branch } from "@/lib/assistant/department-tree";
 import { appointment } from "@/lib/assistant/workspace-labels";
 import { CreationNotice } from "./workspace-leadership";
@@ -102,7 +103,7 @@ export function Departments(props: Props) {
         {d.description && <p className="whitespace-pre-wrap type-secondary">{d.description}</p>}
         {d.instructions && <div className="space-y-1">
           <p className="type-secondary-emphasis">{t("Instructions")}</p>
-          <p className="whitespace-pre-wrap type-secondary [overflow-wrap:anywhere]">{d.instructions}</p>
+          <WorkspaceText text={d.instructions} className="type-secondary" />
         </div>}
         {d.state === "archived" && <p className={secondary}>{lead}</p>}
         <p className={secondary}>{routingLabel(d.routing)}</p>

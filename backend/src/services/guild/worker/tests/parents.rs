@@ -751,3 +751,127 @@ async fn workspace_restart_renews_both_waiting_goals_and_resumes_each_once() {
         db.drop().await.unwrap();
     })).await;
 }
+
+#[tokio::test]
+async fn workspace_returning_goal_and_offer_recheck_the_turn_in_both_orders() {
+    for offer_first in [true, false] {
+        registration::TEST_READY
+            .scope(
+                (),
+                Box::pin(async {
+                    let (state, owner, stub, server) = guild::sync::tests::fixture().await;
+                    let db = &state.db;
+                    slots::limit(db, &owner, 2).await;
+                    let driver = Driver::default();
+                    let (parent, _, mut wait) = park(&state, &driver).await;
+                    let offer = another_offer(&state, &stub, &parent.workspace_id, 10).await;
+                    assert!(!store::keeps_waiting(db, &offer).await.unwrap());
+                    stub.stopped_target.store(true, SeqCst);
+                    let child = requester::acquire(db, &parent.runtime_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    Box::pin(requester::drive(&state, db, child, &driver)).await;
+
+                    if offer_first {
+                        let reserved = store::reserve(db, &offer).await.unwrap().unwrap();
+                        assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
+                        let queued = store::owned(db, &parent).await.unwrap();
+                        assert!(queued.synthesis_wait.is_some());
+                        assert!(matches!(
+                            Box::pin(requester::resume(&state, db, &queued, &driver, None)).await,
+                            Err(AppError::AssistantTurnActive)
+                        ));
+                        assert_eq!(driver.starts.load(SeqCst), 1);
+                        assert_eq!(
+                            store::owned(db, &parent).await.unwrap().parked.as_ref(),
+                            Some(&parent.id)
+                        );
+                        store::end(db, &reserved, "released").await.unwrap();
+                    }
+
+                    let Step::Start(ready) = wait.check(&state, db).await.unwrap() else {
+                        panic!("the returning goal should have the turn");
+                    };
+                    let resume = Box::pin(requester::resume(&state, db, &ready, &driver, None));
+                    if offer_first {
+                        assert!(resume.await.unwrap());
+                    } else {
+                        let (reservation, started) =
+                            tokio::join!(store::reserve(db, &offer), resume);
+                        assert!(reservation.unwrap().is_none());
+                        assert!(started.unwrap());
+                        assert!(
+                            jobs(db)
+                                .find_one(doc! {"_id":&offer.id,"phase":"offered","active":false,
+                                "local_wait.reason":"busy"})
+                                .await
+                                .unwrap()
+                                .is_some()
+                        );
+                    }
+                    let running = store::owned(db, &parent).await.unwrap();
+                    assert_eq!(running.phase, "running");
+                    assert_eq!(running.run_id, parent.run_id);
+                    assert_eq!(running.fence, parent.fence);
+                    assert!(running.parked.is_none() && running.synthesis_wait.is_none());
+                    assert_eq!(driver.starts.load(SeqCst), 2);
+                    assert_eq!(stub.claims.lock().unwrap().len(), 1);
+                    assert_eq!(
+                        jobs(db)
+                            .count_documents(doc! {"agent_id":&parent.agent_id,
+                            "active":true,"parked":{"$exists":false}})
+                            .await
+                            .unwrap(),
+                        1
+                    );
+                    server.abort();
+                    db.drop().await.unwrap();
+                }),
+            )
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn workspace_stop_fences_a_parked_goal_until_the_heartbeat_confirms_loss() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                let driver = Driver::default();
+                let (parent, _, mut wait) = park(&state, &driver).await;
+                let beats = stub.beats.load(SeqCst);
+                stub.stopped.store(true, SeqCst);
+                notice(&state, 2, true).await;
+                let fenced = store::owned(db, &parent).await.unwrap();
+                assert!(fenced.stop_check.is_some() && !fenced.revoked);
+                assert_eq!(fenced.phase, "settled");
+                assert_eq!(fenced.parked.as_ref(), Some(&parent.id));
+                assert_eq!(fenced.run_id, parent.run_id);
+                assert_eq!(fenced.fence, parent.fence);
+                assert!(!store::synthesis_turn(db, &fenced).await.unwrap());
+                assert_eq!(stub.beats.load(SeqCst), beats);
+
+                assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Done));
+                assert_eq!(stub.beats.load(SeqCst), beats + 1);
+                assert!(
+                    jobs(db)
+                        .find_one(doc! {"_id":&parent.id,"phase":"ended","active":false,
+                        "reason":"lost","revoked":true,"parked":&parent.id,"lease_until":null,
+                        "synthesis_wait":null,"run_id":&parent.run_id,"fence":parent.fence})
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                assert!(stub.finishes.lock().unwrap().is_empty());
+                assert_eq!(driver.starts.load(SeqCst), 1);
+                assert_eq!(stub.claims.lock().unwrap().len(), 1);
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
