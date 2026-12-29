@@ -142,6 +142,39 @@ async fn park(state: &AppState, driver: &Driver) -> (Run, remote::Session, Wait)
 }
 
 #[tokio::test]
+async fn workspace_waiting_for_a_part_frees_the_agent_for_another_goal() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, _, _, server) = guild::sync::tests::fixture().await;
+                let (draft, _, _) = park(&state, &Driver::default()).await;
+                let mut next = work();
+                next["id"] = json!(format!("wrk_{:026}", 2));
+                next["root_id"] = next["id"].clone();
+                push(
+                    &state,
+                    2,
+                    "work_item.offered",
+                    json!({"work_item":next,"offer":1,"candidates":[party()]}),
+                )
+                .await;
+                let offer = acquire(&state).await;
+                assert_eq!(offer.agent_id, draft.agent_id);
+                assert_ne!(offer.item, draft.item);
+                let reserved = store::reserve(&state.db, &offer)
+                    .await
+                    .unwrap()
+                    .expect("the second goal should be reserved while the first waits for a part");
+                assert_eq!(reserved.phase, "claiming");
+                server.abort();
+                state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
 async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_deadline() {
     for cause in [
         "stop", "withdraw", "disabled", "removed", "revoked", "deadline",
