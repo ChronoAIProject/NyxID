@@ -21,6 +21,13 @@ pub type ResponseFuture<'a> =
 /// In a web page use `on_page` to wrap Fetch. Keep JavaScript values inside the local
 /// future so the transport itself stays `Send + Sync`.
 pub trait Transport: Send + Sync {
+    /// Capture tracing metadata from the caller that starts a shared key refresh.
+    /// The extensions are local to the HTTP request. The background task calls
+    /// [`Self::send`] even if the initiating caller stops waiting.
+    fn key_request_context(&self) -> http::Extensions {
+        http::Extensions::new()
+    }
+
     /// Send without blocking. Dropping the future on timeout must cancel the request.
     fn send(&self, request: Request<Vec<u8>>, limit: usize) -> ResponseFuture<'_>;
 }
