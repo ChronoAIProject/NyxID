@@ -7,6 +7,8 @@ export type Vertex = {
   height: number;
   outside?: boolean;
   waits?: string[];
+  // The parent waits for this part, so its own edge is a wait edge.
+  awaited?: boolean;
 };
 export type Box = Vertex & { x: number; y: number; depth: number };
 
@@ -87,7 +89,7 @@ export function arrange(input: Vertex[], compact: boolean, folded = new Set<stri
       const mid = (top + node.y) / 2;
       const r = Math.min(9, Math.abs(end - x) / 2);
       const dx = Math.sign(end - x) * r;
-      edges.push({ id: node.id, wait: false, path:
+      edges.push({ id: node.id, wait: !!node.awaited, path:
         `M${x} ${top} V${mid-r} q0 ${r} ${dx} ${r} H${end-dx} q${dx} 0 ${dx} ${r} V${node.y - 3}` });
     }
     for (const target of new Set(node.waits)) {

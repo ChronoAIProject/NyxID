@@ -1310,7 +1310,10 @@ action as the List, even when the work is outside the recent pages.
 Keep the worker's own task and agent-directed waits on the worker.
 
 Work connects a goal to its parts with solid arrows. Dashed arrows point
-from waiting work to its blockers, including outside work. Cards identify
+from waiting work to what it waits for: its blockers, including outside
+work, the open parts of a lead or NyxID coordinator with no turn running,
+and each person or agent with an open ask or review. That last group is
+drawn as a small dashed card below the work. Cards identify
 handoffs, asks and reviewers. Summarize the newest 20 questions per item
 and show how many older questions remain open. The tree view lists dependencies in words.
 Desktop supports pan, zoom and fit. Phones use the indented tree.
