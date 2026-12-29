@@ -14,14 +14,21 @@ import type { Action, Item } from "@/schemas/assistant_workspaces";
 type Edit = Extract<Action, { kind: "edit_work" }>;
 
 function fields(item: Item) {
-  return { title: item.title, goal: item.goal, criteria: item.acceptance_criteria.map(text => ({ text })), restart: false };
+  return { title: item.title, goal: item.goal, criteria: item.acceptance_criteria.map(text => ({ text })),
+    // An agent in the middle of its work can treat a message as a remark. A new start makes the new text its assignment.
+    restart: item.edit_work === "active" };
 }
+
+const sameText = (a: Item, b: Item) => a.title === b.title && a.goal === b.goal &&
+  a.acceptance_criteria.length === b.acceptance_criteria.length && a.acceptance_criteria.every((v, i) => v === b.acceptance_criteria[i]);
 
 export function WorkspaceEdit({ board, item, allowed, problem }: {
   board: Board; item: Item; allowed: boolean; problem: (error: unknown) => string;
 }) {
   const { t } = useUiTranslation();
-  const [opened, setOpened] = useState<Item>();
+  const [start, setOpened] = useState<Item>();
+  // Progress of the work also raises its revision. Only a changed text needs another look.
+  const opened = start && sameText(item, start) ? item : start;
   const [saved, setSaved] = useState<Edit>();
   const submit = useWorkspaceChange(board);
   const form = useAppForm({ defaultValues: fields(item) });
@@ -33,7 +40,9 @@ export function WorkspaceEdit({ board, item, allowed, problem }: {
   const listChanged = list.length !== opened?.acceptance_criteria.length || list.some((v, i) => v !== opened.acceptance_criteria[i]);
   const valid = !!draft.title.trim() && [...draft.title].length <= 200 && !!draft.goal.trim() && [...draft.goal].length <= 20000 &&
     list.every(text => text.trim() && [...text].length <= 1000);
-  const stale = !submit.isPending && (item.revision !== opened?.revision || (submit.error instanceof ApiError && submit.error.status === 412));
+  const failed = submit.isError && submit.variables?.kind === "edit_work" && submit.variables.revision === opened?.revision;
+  const stale = !submit.isPending && (item.revision !== opened?.revision || (failed && submit.error instanceof ApiError && submit.error.status === 412));
+  const restart = opened?.edit_work === "active" && draft.restart;
   const canSave = allowed && valid && !stale && !submit.isPending && (titleChanged || goalChanged || listChanged);
 
   function send(action: Edit) {
@@ -46,7 +55,7 @@ export function WorkspaceEdit({ board, item, allowed, problem }: {
     if (!canSave || !opened?.revision) return;
     send({ kind: "edit_work", item: item.id, revision: opened.revision,
       ...(titleChanged && { title: draft.title }), ...(goalChanged && { goal: draft.goal }),
-      ...(listChanged && { acceptance_criteria: list }), ...(draft.restart && { restart: true }) });
+      ...(listChanged && { acceptance_criteria: list }), ...(restart && { restart: true }) });
   });
   function keepChanges() {
     const latest = fields(item);
@@ -65,11 +74,12 @@ export function WorkspaceEdit({ board, item, allowed, problem }: {
     setOpened(open ? item : undefined);
   }}>
     {allowed && <DialogTrigger asChild><Button size="sm" variant="ghost">{t("Edit")}</Button></DialogTrigger>}
-    <DialogContent className={stale && !saved ? "md:max-w-3xl" : undefined}>
+    <DialogContent className={saved ? undefined : "md:max-w-3xl"}>
       <DialogHeader>
         <DialogTitle>{t("Edit work")}</DialogTitle>
         <DialogDescription>{opened?.edit_work === "paused" ? t("The work stays paused. The agent gets the new text on its next run.")
-          : opened?.edit_work === "active" ? t("The agent will get the new text and continue working.") : t("The next run uses the new text.")}</DialogDescription>
+          : opened?.edit_work !== "active" ? t("The next run uses the new text.")
+          : restart ? t("The agent stops and starts again with the new text.") : t("The agent will get the new text and continue working.")}</DialogDescription>
       </DialogHeader>
       {saved ? <>
         <p role="alert">{t("The text was saved, but the agent wasn’t told.")}</p>
@@ -78,17 +88,17 @@ export function WorkspaceEdit({ board, item, allowed, problem }: {
           <Button variant="primary" disabled={submit.isPending} onClick={() => send(saved)}>{t("Tell the agent again")}</Button>
         </DialogFooter>
       </> : <form className="space-y-4" onSubmit={event => void confirm(event)}>
-        {(submit.isError || stale) && <p role="alert" className="type-secondary text-destructive">
+        {(failed || stale) && <p role="alert" className="type-secondary text-destructive">
           {stale ? t("The work changed. Review the latest version before trying again.") : problem(submit.error)}
         </p>}
         <div className={stale ? "grid gap-4 sm:grid-cols-2" : undefined}>
           <fieldset disabled={submit.isPending} className="min-w-0 space-y-3">
             {stale && <Label asChild><legend>{t("Your draft")}</legend></Label>}
             <Label className="block space-y-1"><span>{t("Title")}</span><Input required {...form.register("title")} /></Label>
-            <Label className="block space-y-1"><span>{t("Goal")}</span><Textarea required {...form.register("goal")} /></Label>
+            <Label className="block space-y-1"><span>{t("Goal")}</span><Textarea required rows={10} {...form.register("goal")} /></Label>
             <p className="type-secondary-emphasis">{t("Acceptance criteria")}</p>
             {criteria.fields.map((row, i) => <div key={row.id} className="flex items-start gap-2">
-              <Textarea required aria-label={t("Criterion {{number}}", { number: i + 1 })} className="min-h-16" {...form.register(`criteria.${i}.text`)} />
+              <Textarea required rows={2} aria-label={t("Criterion {{number}}", { number: i + 1 })} className="min-h-16" {...form.register(`criteria.${i}.text`)} />
               <Button type="button" size="sm" variant="ghost" aria-label={t("Remove criterion {{number}}", { number: i + 1 })}
                 onClick={() => criteria.remove(i)}>{t("Remove")}</Button>
             </div>)}

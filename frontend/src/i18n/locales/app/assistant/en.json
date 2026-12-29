@@ -1511,6 +1511,7 @@
   "The agent is unavailable.": "The agent is unavailable.",
   "The agent or person is no longer available.": "The agent or person is no longer available.",
   "The agent ran out of time.": "The agent ran out of time.",
+  "The agent stops and starts again with the new text.": "The agent stops and starts again with the new text.",
   "The agent was offline or had no working workspace connection.": "The agent was offline or had no working workspace connection.",
   "The agent will get the new text and continue working.": "The agent will get the new text and continue working.",
   "The agent’s owner pays for this work.": "The agent’s owner pays for this work.",

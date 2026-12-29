@@ -1511,6 +1511,7 @@
   "The agent is unavailable.": "此代理程式無法使用。",
   "The agent or person is no longer available.": "該智慧體或人員已不再可用。",
   "The agent ran out of time.": "代理程式未能及時回答。",
+  "The agent stops and starts again with the new text.": "代理程式會停止目前的工作，並依新文字重新開始。",
   "The agent was offline or had no working workspace connection.": "該智慧體已離線，或與工作區的連線無法使用。",
   "The agent will get the new text and continue working.": "代理程式會收到新內容並繼續工作。",
   "The agent’s owner pays for this work.": "這個代理的工作費用由其擁有者支付。",

@@ -1033,7 +1033,9 @@ the title, goal and individual acceptance criteria at the opened revision.
 On a conflict show the latest text alongside the draft. Let the person
 keep their changes against the new revision before saving again.
 
-**Start again with the new text** is available during an active run.
+**Start again with the new text** is available and chosen during an active
+run. Without it the agent gets the change as a message and continues.
+A newer revision with the same text needs no review.
 For a paused run explain that the agent gets the change on its next run.
 If delivery fails after saving, say the text was saved and offer **Tell
 the agent again** with the original request and key. See
