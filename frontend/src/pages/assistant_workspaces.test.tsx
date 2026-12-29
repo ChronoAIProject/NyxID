@@ -905,23 +905,44 @@ it("lets an agent owner stop new work against the displayed revision", async () 
   await waitFor(() => expect(actions).toEqual([{ kind: "switch_agent", agent: agent.id, revision: 9, enabled: false }]));
 });
 
-it("shows expected and returned values literally including zero, false and unfamiliar types", async () => {
+it("lists the facts an open work item has to report in plain words", async () => {
+  location.item = item;
+  mapResponses(view => view === "item" ? { ...entry, status: "working", expected_values: [
+    { name: "pull_request", type: "number", description: "The number of the draft", required: true },
+    { name: "priority", type: "choice", choices: ["high", "low"] },
+  ] } : undefined);
+  show();
+  const section = (await screen.findByText("Facts to report")).closest("section")!;
+  for (const text of ["When this work is done, its agent answers each of these.", "Pull request", "The number of the draft", "Priority", "high / low"]) {
+    expect(within(section).getByText(text)).toBeVisible();
+  }
+  expect(within(section).getAllByText(/Optional/)).toHaveLength(1);
+  expect(within(section).queryByText(/Number|pull_request|Not reported/)).toBeNull();
+});
+
+it("shows reported facts literally including zero, false and missing ones", async () => {
   location.item = item;
   mapResponses(view => {
     if (view === "item") return { ...entry, status: "completed", expected_values: [
       { name: "arrival", type: "future", description: "<a>Arrival</a>", required: true },
       { name: "priority", type: "choice", choices: ["high", "low"] },
-    ], result: { summary: "Done", values: { arrival: "<b>Today</b>", price: 0, sent: false, extra: null } } };
+    ], result: { summary: "Done", values: { arrival: "<b>Today</b>", price: 0, wasSent: false, PR_number: 7 } } };
   });
   show();
-  expect(await screen.findByText("Expected values")).toBeVisible();
-  expect(screen.getByText("<a>Arrival</a>")).toBeVisible();
-  expect(screen.getByText("high / low")).toBeVisible();
-  const section = screen.getByText("Returned values").closest("section")!;
-  for (const text of ["<b>Today</b>", "0", "false", "Not provided"]) {
-    expect(within(section).getByText(text)).toBeVisible();
+  const section = (await screen.findByText("Reported facts")).closest("section")!;
+  for (const [name, value] of [["Arrival", "<b>Today</b>"], ["Priority", "Not reported"], ["Price", "0"], ["Was sent", "No"], ["PR number", "7"]] as const) {
+    expect(within(section).getByText(name).closest("div")).toHaveTextContent(value);
   }
+  expect(within(section).getByText("<a>Arrival</a>")).toBeVisible();
   expect(section.querySelector("a, b")).toBeNull();
+});
+
+it("keeps the view tabs in a row of their own in every view", async () => {
+  mapResponses(() => undefined);
+  show();
+  const tabs = await screen.findByRole("navigation", { name: "Workspace view" });
+  expect(tabs.parentElement).toHaveClass("w-full");
+  expect(within(tabs.parentElement!).queryAllByRole("button")).toHaveLength(0);
 });
 
 it("leaves untrusted content as text and makes a viewer read-only", async () => {

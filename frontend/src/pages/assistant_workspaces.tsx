@@ -66,7 +66,8 @@ const route = "/assistant/workspaces";
 
 function BoardSwitch({ workspace, tasks = false, map = false, activity = false }: { workspace: string; tasks?: boolean; map?: boolean; activity?: boolean }) {
   const style = (active: boolean) => `flex items-center gap-1.5 rounded-full px-3 py-1.5 type-secondary-emphasis focus-visible:outline-2 focus-visible:outline-violet-deep ${active ? "bg-lilac-soft text-violet-deep" : "text-muted-foreground hover:bg-overlay"}`;
-  return <nav aria-label={translateUi("Workspace view")} className="flex shrink-0 gap-1 rounded-full border border-hairline p-1">
+  // A row of its own right under the name: the buttons beside the name differ between the views and must not move the tabs.
+  return <div className="w-full xl:order-last"><nav aria-label={translateUi("Workspace view")} className="flex w-fit gap-1 rounded-full border border-hairline p-1">
     <Link className={style(!tasks && !map && !activity)} to={route} search={{ workspace }} aria-current={!tasks && !map && !activity ? "page" : undefined}>
       <List className="size-4" />{translateUi("List")}
     </Link>
@@ -79,7 +80,7 @@ function BoardSwitch({ workspace, tasks = false, map = false, activity = false }
     <Link className={style(activity)} to={route} search={{ workspace, activity: 1 }} aria-current={activity ? "page" : undefined}>
       <History className="size-4" />{translateUi("Activity")}
     </Link>
-  </nav>;
+  </nav></div>;
 }
 const secondary = "type-secondary text-text-tertiary";
 const heading = "type-compact-page-title sm:type-page-title tracking-tight";
@@ -528,9 +529,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     {item ? <Detail key={ask ?? item} board={board} id={item} picker={picker} writable={writable} /> : <>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0"><div className={secondary}>{(activity && organization) || ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
-        <div className="flex flex-wrap items-center gap-2">
-          <BoardSwitch workspace={board.workspace} activity={activity} tasks={tasks} />
-          {!activity && <>
+        <BoardSwitch workspace={board.workspace} activity={activity} tasks={tasks} />
+        {!activity && <div className="flex flex-wrap items-center gap-2">
           {manage && <WorkspaceForm session={board} workspace={workspace} picker={picker}>
             {role === "owner" && writable && <WorkspaceLifecycle board={board} workspace={workspace} />}
             <section className="border-t border-hairline pb-4 pt-4 [overflow-wrap:anywhere] md:pb-0">
@@ -553,8 +553,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           {picker.member && <LeaveWorkspace board={board} solo={role === "owner" && writable && members.isSuccess &&
             !members.hasNextPage && members.rows.filter(m => m.active !== false).length === 1} />}
           {writable && <Change board={board} kind="create" picker={picker} />}
-          </>}
-        </div>
+        </div>}
       </header>
       {listWaits && !tasks && !ask && needs &&
         <NeedsYou board={board} rows={needs.rows} partial={needs.partial || waits.isError} retry={() => void waits.refetch()} />}
@@ -880,38 +879,49 @@ type Picker = {
   runtime?: string | null;
 };
 
-function ExpectedValues({ item }: { item: Item }) {
+/** `pull_request` and `pullRequest` read as "Pull request". */
+function factName(name: string): string {
+  const words = name.replace(/([\p{Ll}\d])(\p{Lu})/gu, "$1 $2").replace(/[_-]+/g, " ").trim();
+  if (!words) return name;
+  return words[0]!.toUpperCase() + words.slice(1).replace(/\p{Lu}(?=\p{Ll})/gu, letter => letter.toLowerCase());
+}
+
+function factValue(value: unknown): string {
+  if (typeof value === "boolean") return value ? translateUi("Yes") : translateUi("No");
+  return typeof value === "string" ? value : JSON.stringify(value);
+}
+
+/** The facts that whoever does the work has to report, and the reported ones once there is a result. */
+function ReportedFacts({ item }: { item: Item }) {
   const fields = item.expected_values ?? [];
   const values = item.result?.values ?? {};
-  const types = new Map([
-    ["number", translateUi("Number")], ["boolean", translateUi("True or false")],
-    ["choice", translateUi("Choice")], ["text", translateUi("Text")],
-  ]);
-  const returned = Object.entries(values);
-  return <>
-    {fields.length > 0 && <section className="space-y-2">
-      <h2 className="type-section-heading">{translateUi("Expected values")}</h2>
-      <dl className="space-y-2">
-        {fields.map(field => <div key={field.name} className={prose}>
-          <dt className="type-secondary-emphasis"><bdi>{field.name}</bdi>
-            {field.required && <> · {translateUi("Required")}</>}</dt>
-          <dd>{types.get(field.type) ?? translateUi("Other type")}
-            {!!field.choices?.length && <> · <bdi>{field.choices.join(" / ")}</bdi></>}</dd>
-          {field.description && <dd><bdi>{field.description}</bdi></dd>}
-        </div>)}
-      </dl>
-    </section>}
-    {returned.length > 0 && <section className="space-y-2">
-      <h2 className="type-section-heading">{translateUi("Returned values")}</h2>
-      <dl className="space-y-2">
-        {returned.map(([name, value]) => <div key={name} className={prose}>
-          <dt className="type-secondary-emphasis"><bdi>{name}</bdi></dt>
-          <dd><bdi>{value == null ? translateUi("Not provided")
-            : typeof value === "string" ? value : JSON.stringify(value)}</bdi></dd>
-        </div>)}
-      </dl>
-    </section>}
-  </>;
+  const known = new Set(fields.map(field => field.name));
+  const facts = [...fields, ...Object.keys(values).filter(name => !known.has(name)).map(name => ({ name, required: true, description: undefined, choices: undefined }))];
+  const reported = !!item.result;
+  if (!facts.length || (!reported && finished.includes(workStatus(item)))) return null;
+  return <section className="space-y-2">
+    <h2 className="type-section-heading">{reported ? translateUi("Reported facts") : translateUi("Facts to report")}</h2>
+    {!reported && <p className={secondary}>{translateUi("When this work is done, its agent answers each of these.")}</p>}
+    <dl className="divide-y divide-hairline rounded-lg border border-hairline">
+      {facts.map(field => {
+        const value = values[field.name];
+        const Icon = value != null ? CheckCircle2 : reported ? CircleDashed : Circle;
+        return <div key={field.name} className={`grid gap-x-6 gap-y-1 px-4 py-3 [overflow-wrap:anywhere] ${reported ? "sm:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]" : ""}`}>
+          <dt className="flex min-w-0 gap-2.5">
+            <Icon aria-hidden className={`mt-0.5 size-4 shrink-0 ${value != null ? "text-primary-text" : "text-text-tertiary"}`} />
+            <span className="min-w-0">
+              <span className="type-secondary-emphasis"><bdi title={field.name}>{factName(field.name)}</bdi></span>
+              {!reported && !field.required && <span className={secondary}> · {translateUi("Optional")}</span>}
+              {field.description && <span className={`block whitespace-pre-wrap ${secondary}`}><bdi>{field.description}</bdi></span>}
+              {!reported && !!field.choices?.length && <span className={`block ${secondary}`}><bdi>{field.choices.join(" / ")}</bdi></span>}
+            </span>
+          </dt>
+          {reported && <dd className={`min-w-0 whitespace-pre-wrap pl-6.5 sm:pl-0 ${value != null ? "type-body" : secondary}`}>
+            {value != null ? <bdi>{factValue(value)}</bdi> : translateUi("Not reported")}</dd>}
+        </div>;
+      })}
+    </dl>
+  </section>;
 }
 
 function WorkspaceQuestion({ board, ask, picker, writable }: { board: Board; ask: string; picker: Picker; writable: boolean }) {
@@ -1073,12 +1083,12 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
             {item.acceptance_criteria.map((line, i) => <li key={i}>{line}</li>)}
           </ul>}
         </section>
-        <ExpectedValues item={item} />
         {(item.result || item.failure) && <section className="space-y-2 rounded-lg bg-overlay p-4">
           <h2 className="type-section-heading">{item.failure?.code === "cannot_complete"
             ? translateUi("The agent couldn’t complete this work") : translateUi("Result")}</h2>
           <p className={prose}>{item.failure ? failureMessage(item.failure) : item.result?.summary}</p>
         </section>}
+        <ReportedFacts item={item} />
         {ask && <Feedback query={selected} />}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
           {rows.map((q) => <Ask key={q.id} itemKey={item.key} now={now} linked={q.id === ask} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
