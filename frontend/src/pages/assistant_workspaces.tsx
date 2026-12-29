@@ -19,7 +19,7 @@ import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
 import { WorkReview } from "@/components/assistant/workspace-reviews";
 import { waitPage, personalNeeds, type Need, type Wait } from "@/schemas/workspace-map";
-import { myAsk, offlineLabel } from "@/components/assistant/workspace-map/model";
+import { myAsk, offlineLabel, type WaitViewer } from "@/components/assistant/workspace-map/model";
 import { agentAskLine, agentAsks, passReason, useAskTime, workspaceDate as date, type EscalationContact } from "@/lib/assistant/workspace-question";
 import { WorkspaceEdit } from "@/components/assistant/workspace-edit";
 import { WorkspaceReviewer } from "@/components/assistant/workspace-reviewer";
@@ -49,7 +49,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useAppForm } from "@/components/ui/form";
 import { useFeature } from "@/hooks/use-feature-flag";
 import {
-  useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
+  useReadRefused, useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
   type Board, type Session, type WorkspacePages as Pages,
 } from "@/hooks/use-assistant-workspaces";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
@@ -196,15 +196,6 @@ function Feedback({ query }: { query: Load }) {
     {problem(query.error)}
     <Button type="button" size="sm" onClick={() => void query.refetch()}>{translateUi("Retry")}</Button>
   </div>;
-}
-
-// A retry replaces the error but keeps the cached data, even after a refusal.
-function useReadRefused({ error, isSuccess }: { error: unknown; isSuccess: boolean }) {
-  const [refused, setRefused] = useState(false);
-  const denied = error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 429;
-  const hidden = denied || (refused && !isSuccess);
-  if (hidden !== refused) setRefused(hidden);
-  return hidden;
 }
 
 function More({ query }: { query: Pages }) {
@@ -428,35 +419,43 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
   const work = useWorkspacePages({ ...board, view: "work", cacheScope: map === "team" ? "team" : undefined }, schema.workItem);
   const workspaceRefused = useReadRefused(info);
   const workRefused = useReadRefused(work);
+  const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable(),
+    { enabled: !!info.data && !!work.data && !workspaceRefused && !workRefused });
   // These views report a failed next page themselves.
   const nextPage = (map || activity || tasks) && work.isFetchNextPageError;
   if (!info.data || !work.data || workspaceRefused || workRefused) return <>
     <Back>{translateUi("Workspaces")}</Back><Feedback query={info} /><Feedback query={work} />
   </>;
   const role = directory.isSuccess ? directory.data.workspaces.find((place) => place.id === board.workspace)?.role : undefined;
+  const canReview = role === "member" || role === "admin" || role === "owner" ||
+    (role === undefined && directory.isSuccess && !!directory.data.partial && identity.isSuccess && !!identity.data);
+  const { state, stopped } = info.data;
+  const canRespond = (approval?: Item["approval_review"]) => canReview && state === "active" &&
+    (!stopped || (!!approval && "conversation" in approval));
   return <>
     <Feedback query={directory} />
     {info.isError && <Feedback query={info} />}
     {work.isError && !nextPage && !map && !activity && <Feedback query={work} />}
-    <CapacityVisible active={!info.data.stopped && info.data.state === "active"}
-      canReview={role === "member" || role === "admin" || role === "owner"}>
+    <CapacityVisible active={!stopped && state === "active"} canReview={canReview}>
     {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
       <WorkspaceMap organization={directory.data?.organizations[info.data.owner.id ?? ""]} board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
-        work={work} workspace={info.data} role={role} label={label} problem={problem}
+        work={work} workspace={info.data} role={role} identity={identity} canRespond={canRespond} label={label} problem={problem}
         header={<><div className="min-w-0"><div className={secondary}>{ownerLabel(info.data.owner)}{role && ` · ${label(role)}`}{info.data.state !== "active" && ` · ${label(info.data.state)}`}</div>
           <h1 className={heading}>{info.data.name}</h1></div><BoardSwitch workspace={board.workspace} map /></>}
         back={<Back>{translateUi("Workspaces")}</Back>} />
     </Suspense> : <BoardView board={board} item={item} recurring={recurring} work={work} initial={work.data?.pages[0]?.as_of}
-      workspace={info.data} role={role} activity={!!activity} tasks={!!tasks && !activity} organization={directory.data?.organizations[info.data.owner.id ?? ""]} places={directory.data?.workspaces ?? []} />}
+      workspace={info.data} role={role} identity={identity} canRespond={canRespond} activity={!!activity} tasks={!!tasks && !activity}
+      organization={directory.data?.organizations[info.data.owner.id ?? ""]} places={directory.data?.workspaces ?? []} />}
     </CapacityVisible>
   </>;
 }
 
 type Names = (actor?: Actor | null) => string;
 type WorkspaceInfo = ReturnType<typeof schema.workspace.parse>;
-function BoardView({ board, work, item, recurring, initial, workspace, role, places, activity, tasks, organization }: {
+function BoardView({ board, work, item, recurring, initial, workspace, role, identity, canRespond, places, activity, tasks, organization }: {
   board: Board; work: Pages & { rows: Item[] }; item?: string; recurring?: boolean; initial?: string | null;
   workspace: WorkspaceInfo; role?: string; places: Membership[]; activity: boolean; tasks: boolean; organization?: string;
+  identity: ReturnType<typeof useWorkspaceRead<string | null>>; canRespond: WaitViewer["canRespond"];
 }) {
   const { name, owner } = workspace;
   const { ask } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
@@ -466,7 +465,6 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   const setupEnabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP) && writable;
   const computers = setupEnabled ? workspace.computer_runtimes : undefined;
   const live = useWorkspaceStream(board, initial, tasks && !item);
-  const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
   // Keep the full directory for names and sharing. Only assignment options
   // use the service's decision for this person and the exact work item.
   const agents = useWorkspacePages({ ...board, view: "agents",
@@ -478,11 +476,11 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   const [q, search] = useState("");
   const matches = useWorkspacePages({ ...board, view: "work", filters: { q } }, schema.workItem,
     { enabled: !!q && !item && !activity && !tasks });
-  const visible = q ? matches : work;
+  const searchRefused = useReadRefused(matches);
+  const visible = !q ? work : searchRefused ? undefined : matches;
   const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const listWaits = guild && !activity && (!!item || !tasks);
   const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage, listWaits);
-  const needs = writable && personalNeeds(waits.data?.pages[0]?.needs_you, identity.isSuccess ? identity.data : null);
   const { fetchNextPage, isFetching, hasNextPage, isError } = waits;
   const moreWaits = listWaits && hasNextPage && !isFetching && !isError && (waits.data?.pages.length ?? 0) < 5;
   useEffect(() => {
@@ -505,6 +503,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   const computer = computers && identity.isSuccess && identity.data && connections.isSuccess &&
     <AddComputer board={board} admin={manage} runtimes={computers} connections={connections.rows} more={connections.hasNextPage} />;
   const labels = workspaceLabels(agents.rows, members.rows, identity.data, organization);
+  const member = identity.isSuccess ? identity.data : null;
+  const needs = personalNeeds(waits.data?.pages[0]?.needs_you, member, canRespond);
   const names = new Map([...labels.names, ...labels.people]);
   const who: Names = (actor) => {
     if (!actor) return translateUi("Unassigned");
@@ -522,7 +522,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     workspace, onWorkChanged, waits: listWaits ? waits.data?.pages.flatMap(p => p.items) ?? [] : [],
     agents, departments, who, labels, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
     computers: new Set([...(workspace.computer_runtimes ?? []), ...connections.rows.filter(c => c.computer).map(c => c.runtime_id)]),
-    member: identity.isSuccess ? identity.data : null,
+    member, canRespond,
   };
   const requests = agentAsks(picker.waits);
   const now = useAskTime(item ? [] : picker.waits);
@@ -574,15 +574,15 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
       </header>
       {listWaits && !tasks && !ask && needs &&
         <NeedsYou board={board} rows={needs.rows} partial={needs.partial || waits.isError} retry={() => void waits.refetch()} />}
-      {ask && <WorkspaceQuestion key={ask} board={board} ask={ask} picker={picker} writable={writable} />}
+      {ask && <WorkspaceQuestion key={ask} board={board} ask={ask} picker={picker} />}
       {activity ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
         <Activity settings={manage && writable && <WorkspaceForm session={board} workspace={workspace} picker={picker} />}
           board={board} workspace={workspace} organization={organization} work={work} agents={agents}
           members={members} departments={departments} me={picker.member} problem={problem} />
       </Suspense> : tasks ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
-        <WorkspaceBoard viewer={{ writable, member: picker.member, people: labels.people }}
+        <WorkspaceBoard viewer={{ member, people: labels.people, canRespond }}
           board={board} work={work} agents={agents} departments={departments} who={who} label={label} problem={problem}
-          reason={(entry) => [waitFor(entry, picker, writable), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
+          reason={(entry) => [waitFor(entry, picker), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
           approves={(entry) => !!picker.member && approver(entry, picker)?.id === picker.member} />
       </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-6">
@@ -590,7 +590,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
             coordinator={workspace.coordinator} member={picker.member} manage={manage} participant={participant} writable={writable} />
           <WorkSearch value={q} search={search} />
           {q && <Feedback query={matches} />}
-          {!visible.rows.length && !visible.hasNextPage && (!q || matches.isSuccess) &&
+          {visible && !visible.rows.length && !visible.hasNextPage && (!q || matches.isSuccess) &&
             <p role="status" className={secondary}>{q ? translateUi("No matching work items.") : translateUi("No work items yet.")}</p>}
           {empty && <div className="space-y-2">
             {writable && <p className="type-body">{computer
@@ -602,7 +602,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           {noAgents && !workspace.sharing_issues?.length && !workspace.stopped && role === "viewer" && workspace.state === "active" && <p className={secondary}>
             {translateUi("Ask a workspace administrator about adding agents.")}
           </p>}
-          {sections(visible.rows.map(workStatus)).map((status) => {
+          {visible && sections(visible.rows.map(workStatus)).map((status) => {
             const rows = visible.rows.filter((w) => workStatus(w) === status);
             const Icon = status === "completed" ? CheckCircle2 : status === "working" ? CircleDot : status === "waiting" ? Clock3 : status === "queued" ? CircleDashed : Circle;
             return <section key={status}>
@@ -612,7 +612,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
               {rows.map((entry) => <ItemLink key={entry.id} item={entry} writable={writable} board={board} picker={picker} />)}
             </section>;
           })}
-          <More query={visible} />
+          {visible && <More query={visible} />}
           {listWaits && (waits.isError || (waits.hasNextPage && (waits.data?.pages.length ?? 0) >= 5)) &&
             <section><h2 className="type-section-heading">{translateUi("Questions and reviews")}</h2>
               <Feedback query={waits} /><More query={waits} />
@@ -772,10 +772,10 @@ function approver(item: Item, picker: Picker) {
   return agent && agent.runtime_id === picker.runtime && agent.owner.type === "member" && agent.owner.id ? agent.owner : null;
 }
 
-function waitFor(item: Item, picker: Picker, writable: boolean) {
+function waitFor(item: Item, picker: Picker) {
   const wait = item.waiting_for;
   if (item.approval_owner) return translateUi("Waiting for {{name}}", { name: item.approval_owner });
-  const approval = writable && !item.closed_at ? translateUi("Waiting for you") : translateUi("Waiting for a person");
+  const approval = picker.canRespond(item.approval_review) && !item.closed_at ? translateUi("Waiting for you") : translateUi("Waiting for a person");
   if (item.approval_review) return approval;
   if (item.local_wait?.reason === "review" || item.local_wait?.reason === "approval") return null;
   const owner = approver(item, picker);
@@ -824,13 +824,13 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
     <Link to={route} search={{ workspace: board.workspace, item: item.id }} className="flex min-w-0 flex-1 items-center gap-3 py-3.5 hover:bg-overlay">
       <div className="min-w-0 flex-1 [&>*]:max-w-[80ch]">
         <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
-        <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker, writable)].filter(Boolean).join(" · ")}</p>
+        <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
         {away && <OfflineWork label={away} until={item.unclaimed_until} />}
         {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
         {!item.approval_review && <Capacity wait={item.local_wait} />}
       </div><ChevronRight className="size-4 shrink-0 text-text-tertiary" />
     </Link>
-    {writable && !finished.includes(workStatus(item)) && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
+    {picker.canRespond(item.approval_review) && !finished.includes(workStatus(item)) && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
       approval={item.approval_review} ask={myAsk(picker.waits.filter(q => q.item === item.id), picker.member, item.unknown_review)} />}
     {away && writable && planner(item, picker) && <QuickReassign board={board} item={item} picker={picker} />}
   </div>;
@@ -894,6 +894,7 @@ type Picker = {
   departments: Pages & { rows: Department[] };
   who: Names;
   member: string | null;
+  canRespond: WaitViewer["canRespond"];
   manage: boolean;
   runtime?: string | null;
 };
@@ -943,12 +944,12 @@ function ReportedFacts({ item }: { item: Item }) {
   </section>;
 }
 
-function WorkspaceQuestion({ board, ask, picker, writable }: { board: Board; ask: string; picker: Picker; writable: boolean }) {
+function WorkspaceQuestion({ board, ask, picker }: { board: Board; ask: string; picker: Picker }) {
   const selected = useWorkspacePages({ ...board, view: "questions", filters: { ask } }, schema.question);
   const question = selected.rows.find(q => q.id === ask && q.body.kind === "question");
   if (!question) return <Feedback query={selected} />;
   return <Ask linked board={board} question={question} picker={picker}
-    answerable={writable && !!picker.member && question.state === "open" && question.to.type === "member" && question.to.id === picker.member} />;
+    answerable={picker.canRespond() && !!picker.member && question.state === "open" && question.to.type === "member" && question.to.id === picker.member} />;
 }
 
 function showComment(node: HTMLDivElement | null) {
@@ -1036,7 +1037,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
   const open = !finished.includes(workStatus(item));
   const mine = myAsk(rows.filter(q => q.state === "open").map(q => ({ id: q.id, kind: q.body.kind, to: q.to })), member, item.unknown_review);
   const pending = mine ?? myAsk(picker.waits.filter(q => q.item === id && !rows.some(row => row.id === q.id)), member, item.unknown_review);
-  const waiting = waitFor(item, picker, writable);
+  const waiting = waitFor(item, picker);
   const round = current?.body.round ?? (open && item.waiting_for?.type !== "decision" && item.revisions_requested != null
     ? item.revisions_requested + 1 : last?.body.round);
   const shownWorker = item.service_wait ? { type: "agent" as const, id: item.service_wait.agent } : item.assignee;
@@ -1057,7 +1058,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
         {translateUi("Started from {{key}}", { key: item.started_from.key })}
       </Link>}
       {waiting && <p className="mt-2 type-secondary text-primary-text">{waiting}</p>}
-      {writable && open && (item.approval_review || pending) && <div className="mt-2">
+      {picker.canRespond(item.approval_review) && open && (item.approval_review || pending) && <div className="mt-2">
         <WorkReview key={item.approval_review?.card} board={board} item={id} approval={item.approval_review}
           ask={pending} fromBoard={!!fromBoard} focus={mine ? () => {
             if (rows.find(q => q.id === mine)?.body.kind === "review") document.getElementById(mine)?.focus();
@@ -1120,7 +1121,7 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
           {rows.map((q) => <Ask key={q.id} itemKey={item.key} now={now} linked={q.id === ask} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
             dialog={{ open: activeAsk === q.id, onOpen: value => setActiveAsk(value ? q.id : undefined) }}
-            answerable={writable && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
+            answerable={picker.canRespond() && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
         </Section>
         <Discussion key={comment} board={board} item={item} start={comment} who={who} />
         {writable && <WorkspaceReply board={board} item={item} agent={worker} problem={problem}

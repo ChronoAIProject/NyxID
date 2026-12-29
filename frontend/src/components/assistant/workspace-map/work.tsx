@@ -42,7 +42,7 @@ export function WorkDiagram({ pages, owners, board, viewer, workspace, outline, 
   const added = new Set<string>();
   const parents = new Set(rows.map(i => i.parent_id));
   const reviewAsk = (i: TreeItem) => myAsk(i.asks.slice(-20), viewer.member);
-  const canReview = (i: TreeItem) => viewer.writable && !!(i.approval_review || reviewAsk(i));
+  const canReview = (i: TreeItem) => viewer.canRespond(i.approval_review) && !!(i.approval_review || reviewAsk(i));
   const visible = (id: string) => !hidden.has(id) || !finished.has(id);
   let missing = incomplete || items.size !== rows.length || pages.some(p => p.partial || p.left_out || p.root_id !== root);
   if (root && !items.has(root)) missing = true;
@@ -117,7 +117,7 @@ export function WorkDiagram({ pages, owners, board, viewer, workspace, outline, 
     const scope = held?.work_item_id && limit?.known ? items.get(held.work_item_id)?.key : undefined;
     const markers = [
       item.approval_owner && t("Waiting for {{name}}", { name: item.approval_owner }),
-      item.approval_review && (viewer.writable ? t("Waiting for you") : t("Waiting for a person")),
+      item.approval_review && (viewer.canRespond(item.approval_review) ? t("Waiting for you") : t("Waiting for a person")),
       ask, needsAnswer && label("decision"), review && label("review"),
       asks.some(a => a.kind === "routing") && label("routing"),
       asks.some(a => a.kind === "question") && label("asks"), blocker, !!handoffs && t("Handoffs · {{number}}", { number: handoffs }), coordinator,

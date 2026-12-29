@@ -9,7 +9,7 @@ import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useOpenWorkspaceChat } from "../workspace-chat-context";
 import { ApiError } from "@/lib/api-error";
 import {
-  useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
+  useReadRefused, useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
   type Board,
 } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
@@ -20,7 +20,7 @@ import { AssistantButton as Button } from "../ui/button";
 import { DepartmentDialog } from "../workspace-departments";
 import { focus } from "./canvas";
 import { WorkReview } from "../workspace-reviews";
-import { myAsk, teamModel } from "./model";
+import { myAsk, teamModel, type WaitViewer } from "./model";
 import { WorkspaceStop } from "../workspace-stop";
 import { WorkCost } from "../workspace-work";
 import { TeamDiagram } from "./team";
@@ -32,6 +32,8 @@ type Props = {
   workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped" | "spend_unit" | "nyxid_runtime" | "escalation_contact">;
   work: ReturnType<typeof useWorkspacePages<schema.Item>>;
   role?: string;
+  identity: ReturnType<typeof useWorkspaceRead<string | null>>;
+  canRespond: WaitViewer["canRespond"];
   organization?: string;
   mode: "team" | "work";
   tree: boolean;
@@ -51,7 +53,7 @@ function CreateDepartment({ board, ...props }: Omit<React.ComponentProps<typeof 
   return <DepartmentDialog board={board} departments={departments} editable {...props} />;
 }
 
-export default function WorkspaceMap({ board, workspace, organization, work, role, mode, tree, selected, header, back, problem, label }: Props) {
+export default function WorkspaceMap({ board, workspace, organization, work, role, identity, canRespond, mode, tree, selected, header, back, problem, label }: Props) {
   const id = board.workspace;
   const navigate = useNavigate();
   const { outline, toggle } = useMapView(tree);
@@ -60,7 +62,6 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const isTeam = mode === "team";
   const first = work.rows[0];
   const item = selected ?? first?.root_id ?? first?.id;
-  const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
   const directory = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam, { staleTime: 0 });
@@ -71,6 +72,8 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const plans = useWorkspaceSnapshot({ ...board, view: "work_tree", item }, workTree, !isTeam && !!item);
   const showCost = !isTeam && !!item && workspace.spend_unit === "credit";
   const detail = useWorkspaceRead({ ...board, view: "item", item }, schema.workItem, { enabled: showCost });
+  const itemRefused = useReadRefused(detail);
+  const treeRefused = useReadRefused(plans);
   const departments = useWorkspaceSnapshot({ ...board, view: "departments" }, schema.page(schema.department), !isTeam && !!item);
   // The board list starts before these reads. Replay from that position so
   // changes while the lazy chunk or a snapshot loads also invalidate it.
@@ -83,7 +86,8 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const teamPages = isTeam ? groups.data?.pages ?? [] : [];
   const count = teamPages.reduce((n, page) => n + page.agents.length, 0);
   const errors = [...queries, identity, ...(showCost ? [detail] : [])].filter(q => q.isError);
-  const denied = errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
+  const denied = showCost && itemRefused ? detail : !isTeam && item && treeRefused ? plans :
+    errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
   const pending = queries.filter(q => q.hasNextPage);
   const continuations = pending.filter(q => !q.isError &&
     (q.data?.pages.length ?? 0) < (q === work || q === waits ? recentPages : teamLimit) &&
@@ -96,7 +100,9 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     }
   });
   if (live === "refused") return <>{back}<p role="alert">{t("You don’t have access to this workspace or action.")}</p></>;
-  if (denied) return <>{back}<p role="alert">{problem(denied.error)}</p></>;
+  if (denied) return <>{back}<p role="alert">{problem(denied.error)}
+    <Button variant="quiet" onClick={() => void denied.refetch()}>{t("Retry")}</Button>
+  </p></>;
   const more = isTeam ? [] : pending;
   const loading = queries.some(q => q.isPending) || identity.isPending || (isTeam && !!continuations.length);
   // Older work can all be finished, and the work map loads a goal's parts by
@@ -158,8 +164,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     }
   }
   const editable = !workspace.stopped && workspace.state === "active" && (role === "owner" || role === "admin");
-  const writable = editable || (!workspace.stopped && workspace.state === "active" && role === "member");
-  const viewer = { member: identity.isSuccess ? identity.data : null, writable, people: labels.people };
+  const viewer = { member: identity.isSuccess ? identity.data : null, people: labels.people, canRespond };
   function hierarchy() {
     let remaining = teamLimit;
     const visible = teamPages.map(page => {
@@ -167,7 +172,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       remaining -= agents.length;
       return { ...page, agents };
     });
-    const needs = guild && writable ? personalNeeds(waits.data?.pages[0]?.needs_you, viewer.member) : undefined;
+    const needs = guild ? personalNeeds(waits.data?.pages[0]?.needs_you, viewer.member, canRespond) : undefined;
     const contact = workspace.escalation_contact;
     const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, viewer, who, label,
       workspace.nyxid_runtime, needs?.rows, contact ? { id: contact, name: labels.people.get(contact) } : undefined, now);
@@ -192,7 +197,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
         const row = work.rows.find(w => w.id === item);
         return <div className="flex flex-wrap items-center gap-1">
           <Link to={route} className={`${focus} block hover:underline`} search={{ workspace: id, item }}>{title}</Link>
-          {writable && <WorkReview key={row?.approval_review?.card} board={board} item={item}
+          {canRespond(row?.approval_review) && <WorkReview key={row?.approval_review?.card} board={board} item={item}
             approval={row?.approval_review} ask={myAsk(questions.filter(q => q.item === item), viewer.member, row?.unknown_review)} />}
         </div>;
       }}

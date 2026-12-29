@@ -26,10 +26,13 @@ export const waitPage = listPage(wait).extend({
 });
 export type Need = z.infer<typeof need>;
 
-export function personalNeeds(list: z.infer<typeof waitPage>["needs_you"], member: string | null | undefined) {
+export function personalNeeds(list: z.infer<typeof waitPage>["needs_you"], member: string | null | undefined,
+  canRespond: (approval?: Need["approval_review"]) => boolean) {
   if (!list || !member) return;
-  if (member !== list.member) return { rows: [], partial: true };
-  const unique = new Map(list.items.map(row => [row.ask_id ?? row.approval_review!.card, row]));
+  if (member !== list.member) return canRespond() ? { rows: [], partial: true } : undefined;
+  const mine = list.items.filter(row => canRespond(row.approval_review));
+  if (!canRespond() && !mine.length) return;
+  const unique = new Map(mine.map(row => [row.ask_id ?? row.approval_review!.card, row]));
   const rows = [...unique.values()].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
   return { rows, partial: list.partial };
 }
