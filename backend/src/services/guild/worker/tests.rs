@@ -48,6 +48,7 @@ pub(in crate::services::guild) struct Remote {
     pub viewer: std::sync::atomic::AtomicBool,
     pub archived_workspace: std::sync::atomic::AtomicBool,
     pub coordinator: Mutex<Option<String>>,
+    pub split_coordinator: std::sync::atomic::AtomicBool,
     pub shared: std::sync::atomic::AtomicBool,
     pub disconnected_target: std::sync::atomic::AtomicBool,
     pub offline_target: std::sync::atomic::AtomicBool,

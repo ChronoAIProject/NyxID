@@ -88,12 +88,11 @@ pub(crate) async fn appointments(
     }
     let mut result = vec![];
     for share in scope.shares {
-        if let Some(appointed) = Box::pin(appointment(state, share)).await? {
+        // A share that cannot be verified gives no wider read. It must not
+        // hide the workspaces this agent does coordinate either.
+        if let Ok(Some(appointed)) = Box::pin(appointment(state, share)).await {
             result.push(appointed);
         }
-    }
-    if result.is_empty() {
-        return Err(invalid());
     }
     Ok(result)
 }
@@ -174,6 +173,9 @@ pub(crate) async fn note(
         .ok()??
         != source
     {
+        return None;
+    }
+    if appointments.is_empty() {
         return None;
     }
     let names: Vec<_> = appointments

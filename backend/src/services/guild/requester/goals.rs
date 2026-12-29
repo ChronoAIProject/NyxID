@@ -554,12 +554,8 @@ async fn workspaces(
         if skip(share) {
             continue;
         }
-        let (info, creator) = if let Some(reader) = owner
-            && !c.is_orchestrator()
-        {
-            let Some(a) = reader.appointment(&share.workspace_id, &share.member_id) else {
-                continue;
-            };
+        let appointed = owner.and_then(|r| r.appointment(&share.workspace_id, &share.member_id));
+        let (info, creator) = if let Some(a) = appointed {
             (
                 a.info.clone(),
                 a.info.coordinator.clone().ok_or_else(unavailable)?,
@@ -593,16 +589,6 @@ async fn workspaces(
             row["message"] = json!(crate::services::guild::sharing::Reason::Stopped.message());
         }
         rows.push((share, row));
-    }
-    if !c.is_orchestrator()
-        && c.guild.is_none()
-        && s.prior.is_none()
-        && state.workspaces.is_some()
-        && rows
-            .iter()
-            .any(|(_, r)| r["coordinator"] == r["this_agent"])
-    {
-        rows.retain(|(_, r)| r["coordinator"] == r["this_agent"]);
     }
     let mut issues = vec![];
     if s.prior.is_none()
@@ -789,9 +775,11 @@ pub(crate) async fn prepare(
             "This confirmation only allows the exact message that was reviewed.".into(),
         ));
     }
+    // The local hint only selects the list. A named workspace is checked
+    // against its live coordinator below.
     let private_source = if state.workspaces.is_some()
         && personal_read(name)
-        && (c.is_orchestrator() || scope.coordinator_hint)
+        && (c.is_orchestrator() || (name == LIST && scope.coordinator_hint))
     {
         Box::pin(delegated::report_source(&state.db, c)).await?
     } else {
