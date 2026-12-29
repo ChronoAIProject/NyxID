@@ -1,8 +1,8 @@
 use super::*;
 use crate::services::rbac_helpers;
+use guild_client::{Client, Credential, RequestToConfirm};
 use mongodb::options::ReturnDocument;
-use operations::{Call, Resource};
-use reqwest::header;
+use operations::Resource;
 
 // Leave room for clock differences and transport delays before Guild forgets the key.
 const REPLAY_MARGIN: Duration = Duration::hours(1);
@@ -64,7 +64,7 @@ pub(super) fn outgoing(
     id: &str,
     data: &Payload,
     index: usize,
-) -> Result<(Call, Details)> {
+) -> Result<(RequestToConfirm<Box<RawValue>>, Details)> {
     let entry = data.entries.get(index).ok_or(Error::Changed)?;
     let op = entry.target.operation();
     let call = match &entry.target {
@@ -85,21 +85,15 @@ pub(super) fn outgoing(
         Target::UpdateDepartment {
             workspace_id,
             department_id,
-            revision,
+            ..
         } => operations::call(
             state,
             op,
             Some(workspace_id),
             Some(Resource::Department(department_id)),
-        )?
-        .at_revision(*revision)?,
+        )?,
     };
-    let request = call
-        .request
-        .try_clone()
-        .ok_or(Error::Unavailable)?
-        .build()
-        .map_err(|_| Error::Unavailable)?;
+    let request = call.request.build().map_err(|_| Error::Unavailable)?;
     let base = &state.workspaces.as_ref().ok_or(Error::Missing)?.base;
     let path = request
         .url()
@@ -108,7 +102,16 @@ pub(super) fn outgoing(
         .filter(|p| p.starts_with("/v1/") && request.url().query().is_none())
         .ok_or(Error::Unavailable)?
         .to_owned();
-    Ok((call, Details::new(id, index, entry, path)))
+    let revision = match &entry.target {
+        Target::UpdateDepartment { revision, .. } => Some(*revision),
+        _ => None,
+    };
+    let request: RequestToConfirm<Box<RawValue>> = serde_json::from_value(json!({
+        "operation":op, "path":path, "revision":revision, "body":entry.body
+    }))
+    .map_err(|_| Error::Unavailable)?;
+    let detail = request.confirmed(format!("{id}-{}", index + 1));
+    Ok((request, detail))
 }
 
 pub(crate) async fn confirmed(state: &AppState, owner: &str, detail: &Details) -> AppResult<bool> {
@@ -149,13 +152,10 @@ async fn attempt(
     data: &Payload,
     index: usize,
 ) -> Result<Outcome> {
-    let (call, detail) = outgoing(state, &row.id, data, index)?;
+    let (request, detail) = outgoing(state, &row.id, data, index)?;
     let key = detail.confirmation_id.clone();
-    let client = state
-        .workspaces
-        .as_ref()
-        .and_then(|cfg| cfg.request_client.clone())
-        .ok_or(Error::Missing)?;
+    let config = state.workspaces.as_ref().ok_or(Error::Missing)?;
+    let client = config.request_client.clone().ok_or(Error::Missing)?;
     active(state, &row.user_id).await?;
     if state.shutdown.is_draining()
         || state
@@ -184,45 +184,50 @@ async fn attempt(
         PURPOSE,
         workspaces::Confirmation::Request(detail),
     );
-    let bearer = workspaces::secret_header(workspaces::sign(state, &claims)?)?;
-    let mut response = call
-        .request
-        .header(header::AUTHORIZATION, bearer.clone())
-        .header("Idempotency-Key", key)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(data.entries[index].body.clone())
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|_| Error::Unavailable)?;
-    let status = response.status();
-    let failed = status.as_u16() != call.success;
-    let delay = crate::services::pool_failover::parse_retry_after(response.headers(), Utc::now())
-        .unwrap_or_default();
-    let bytes = Call::read_bytes(&mut response, failed, &bearer)
-        .await?
-        .ok_or(Error::Unavailable)?;
-    if failed {
-        use guild_client::contract::error::ErrorCode;
-        if status.is_server_error() || matches!(status.as_u16(), 401 | 429) {
-            return Err(Error::RetryAfter(status, "unavailable", delay));
-        }
-        #[derive(Deserialize)]
-        struct Refusal {
-            code: ErrorCode,
-        }
-        let problem: Refusal = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
-        if problem.code == ErrorCode::IdempotencyInFlight {
-            return Err(Error::RetryAfter(status, "idempotency_in_flight", delay));
-        }
-        if !status.is_client_error() || problem.code.status() != status.as_u16() {
+    if claims.exp * 1000 > until {
+        return Err(Error::Unavailable);
+    }
+    let token = workspaces::sign(state, &claims)?;
+    let service = Client::new(
+        config.http.clone(),
+        &config.base,
+        Some(Credential::Bearer(token.to_string())),
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        service.send_approved(&request, &key),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?;
+    let bytes = match result {
+        Ok(raw) => raw,
+        Err(error) => {
+            if let Some(delay) = error.repeat() {
+                return Err(Error::RetryAfter(
+                    error
+                        .status()
+                        .unwrap_or(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+                    "unavailable",
+                    delay,
+                ));
+            }
+            if let Some(code) = error.code()
+                && !error.signed_out()
+                && code.status() < 500
+                && error.status().is_some_and(|s| s.as_u16() == code.status())
+            {
+                return Ok(Outcome::Refused {
+                    error: code.as_str().into(),
+                });
+            }
             return Err(Error::Unavailable);
         }
-        return Ok(Outcome::Refused {
-            error: problem.code.as_str().into(),
-        });
+    };
+    if bytes.get().len() > operations::MAX_REPLY || bytes.get().contains(token.as_str()) {
+        return Err(Error::Unavailable);
     }
-    let answer = crate::unique_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+    let answer =
+        crate::unique_json::from_slice(bytes.get().as_bytes()).map_err(|_| Error::Unavailable)?;
     let entry = &data.entries[index];
     let matches = match &entry.target {
         Target::CreateRuntime {} => {
@@ -305,7 +310,7 @@ async fn deliver(state: &AppState, mut row: Approval) -> Result<()> {
         };
         let now = Utc::now();
         let result = if now.timestamp_millis() >= until {
-            Ok(Outcome::OutcomeUnknown)
+            Ok(Outcome::Unknown)
         } else if (now + REPLAY_MARGIN).timestamp_millis() >= until {
             row.due_at = Some(bson::DateTime::from_millis(until));
             return save(state, &mut row, &data, None).await;
@@ -329,7 +334,7 @@ async fn deliver(state: &AppState, mut row: Approval) -> Result<()> {
                 );
                 row.state = State::Failed;
             }
-            Ok(Outcome::OutcomeUnknown) => {
+            Ok(Outcome::Unknown) => {
                 data.reason_code = Some("outcome_unknown".into());
                 row.state = State::Failed;
             }

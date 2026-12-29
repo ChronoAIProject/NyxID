@@ -61,7 +61,7 @@ mod switches;
 pub(crate) use search::Search;
 
 const PAGE_SIZE: usize = 30;
-const MAX_REPLY: usize = 2 * 1024 * 1024;
+pub(super) const MAX_REPLY: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Error {
@@ -1074,7 +1074,7 @@ impl Call {
         Ok(self)
     }
 
-    pub(super) fn at_revision(mut self, revision: Revision) -> Result<Self> {
+    fn at_revision(mut self, revision: Revision) -> Result<Self> {
         if !(1..=9_007_199_254_740_991).contains(&revision.0) {
             return Err(Error::Invalid);
         }
@@ -1173,9 +1173,24 @@ impl Call {
             invalid.store(true, std::sync::atomic::Ordering::Release);
         }
         let failure = status.as_u16() != success;
-        let Some(bytes) = Self::read_bytes(&mut response, failure, bearer).await? else {
-            return Ok(None);
+        let limit = if failure { 64 * 1024 } else { MAX_REPLY };
+        let oversized = || {
+            if failure {
+                Err(Error::Unavailable)
+            } else {
+                Ok(None)
+            }
         };
+        if response.content_length().is_some_and(|n| n > limit as u64) {
+            return oversized();
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unavailable)? {
+            if bytes.len() + chunk.len() > limit {
+                return oversized();
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if failure {
             let error = Error::problem(status, &bytes);
             if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
@@ -1201,35 +1216,9 @@ impl Call {
             }
             return Err(error);
         }
-        Ok(Some(bytes))
-    }
-
-    pub(super) async fn read_bytes(
-        response: &mut reqwest::Response,
-        failure: bool,
-        bearer: &header::HeaderValue,
-    ) -> Result<Option<Vec<u8>>> {
-        let limit = if failure { 64 * 1024 } else { MAX_REPLY };
-        let oversized = || {
-            if failure {
-                Err(Error::Unavailable)
-            } else {
-                Ok(None)
-            }
-        };
-        if response.content_length().is_some_and(|n| n > limit as u64) {
-            return oversized();
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unavailable)? {
-            if bytes.len() + chunk.len() > limit {
-                return oversized();
-            }
-            bytes.extend_from_slice(&chunk);
-        }
         // Reject even a nominal success that echoes the request credential.
         let token = &bearer.as_bytes()[7..];
-        if !failure && bytes.windows(token.len()).any(|part| part == token) {
+        if bytes.windows(token.len()).any(|part| part == token) {
             return Err(Error::Unavailable);
         }
         Ok(Some(bytes))

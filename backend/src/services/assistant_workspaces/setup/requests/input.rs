@@ -254,7 +254,7 @@ pub(super) fn entries(requests: Vec<Value>) -> Result<Vec<Entry>> {
                 .ok_or_else(|| invalid("body"))?;
             let target: Target =
                 serde_json::from_value(request).map_err(|_| invalid("operation"))?;
-            target.validate(&body).map_err(|path| invalid(path))?;
+            target.validate(&body).map_err(invalid)?;
             let mut review = json!({});
             if let Target::PutConnection {
                 runtime_id: RuntimeRef::External { external_id },

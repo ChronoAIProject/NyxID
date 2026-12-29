@@ -137,7 +137,7 @@ impl Config {
 #[serde(untagged)]
 pub(crate) enum Confirmation {
     Answer(setup::answer::Details),
-    Request(setup::requests::Details),
+    Request(#[serde(deserialize_with = "setup::requests::read_details")] setup::requests::Details),
 }
 
 // Deliberately lacks scope. Even an older ordinary Claims reader fails closed.

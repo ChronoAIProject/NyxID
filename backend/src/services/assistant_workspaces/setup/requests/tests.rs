@@ -65,10 +65,9 @@ async fn confirmation_matches_guild_page_contract_for_all_five_operations() {
         format!("/v1/workspaces/{WS}/departments/{DEPT}"),
     ];
     for (i, path) in paths.iter().enumerate() {
-        let (call, detail) = send::outgoing(&c.state, &id, &data, i).unwrap();
-        let request = call.request.build().unwrap();
-        assert_eq!(request.url().path(), format!("/guild{path}"));
-        assert!(request.url().query().is_none());
+        let (request, detail) = send::outgoing(&c.state, &id, &data, i).unwrap();
+        assert_eq!(request.path, *path);
+        assert_eq!(request.body, data.entries[i].body);
         let mut value = json!(detail);
         assert_eq!(value["path"], *path);
         assert_eq!(value["confirmation_id"], format!("{id}-{}", i + 1));
@@ -83,11 +82,11 @@ async fn confirmation_matches_guild_page_contract_for_all_five_operations() {
             );
         } else {
             assert!(value.get("revision").is_none());
-            assert!(!request.headers().contains_key("if-match"));
+            assert!(request.revision.is_none());
         }
         assert!(serde_json::from_value::<Details>(value.clone()).unwrap() == detail);
         value["revision"] = Value::Null;
-        assert!(serde_json::from_value::<Details>(value).is_err());
+        assert!(serde_json::from_value::<ws::Confirmation>(value).is_err());
     }
 }
 
@@ -300,6 +299,13 @@ async fn decline_and_expiry_are_final_without_sending() {
     }
 }
 
+fn refusal(status: u16, code: &str) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_json(json!({
+        "type":"about:blank","title":"Refused","detail":"Refused","status":status,
+        "code":code,"request_id":"test"
+    }))
+}
+
 fn runtime_answer() -> Value {
     json!({"runtime":{"id":RT,"name":"Studio","external_id":"desk"},"signing_secret":{"secret":"one-time"}})
 }
@@ -315,7 +321,7 @@ async fn ordered_once_stop_at_refusal_and_take_secret_atomically() {
     let connection = format!("/v1/workspaces/{WS}/runtimes/{RT}");
     Mock::given(method("PUT"))
         .and(path(connection.clone()))
-        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"code":"forbidden"})))
+        .respond_with(refusal(403, "forbidden"))
         .mount(&c.server)
         .await;
     let list =
@@ -498,13 +504,17 @@ async fn lost_response_restarts_from_sealed_bytes_and_rechecks_current_entry_and
         guild_client::contract::confirmation::body_digest(&sent[0].body)
     );
     for (key, value) in [
-        ("path", "/v1/elsewhere".into()),
+        ("path", format!("/v1/workspaces/{WS}/departments")),
         ("body_sha256", "0".repeat(64)),
         ("confirmation_id", format!("{id}-2")),
     ] {
         let mut other = claims.clone();
         other["authorization_details"][0][key] = json!(value);
-        let signed = ws::sign(&c.state, &serde_json::from_value(other).unwrap()).unwrap();
+        if key == "path" {
+            other["authorization_details"][0]["operation"] = json!("createDepartment");
+        }
+        let changed = serde_json::from_value(other).unwrap();
+        let signed = ws::sign(&c.state, &changed).unwrap();
         assert!(
             ws::introspect(&c.state, &caller, &signed)
                 .await
@@ -629,9 +639,7 @@ async fn late_success_keeps_seven_days_from_completion_and_reads_check_expiry_be
 async fn seven_day_unknown_outcome_never_becomes_a_refusal_or_restarts() {
     let c = Case::new().await;
     Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(409).set_body_json(json!({"code":"idempotency_in_flight"})),
-        )
+        .respond_with(refusal(409, "idempotency_in_flight"))
         .mount(&c.server)
         .await;
     let id = c.start(json!([create(), connect()])).await;
@@ -720,9 +728,7 @@ async fn changed_department_revision_prevents_approval_or_stops_delivery() {
             .await;
         Mock::given(method("PATCH"))
             .and(wiremock::matchers::header("if-match", "\"3\""))
-            .respond_with(
-                ResponseTemplate::new(412).set_body_json(json!({"code":"revision_mismatch"})),
-            )
+            .respond_with(refusal(412, "revision_mismatch"))
             .mount(&c.server)
             .await;
         if revision == 3 {

@@ -30,7 +30,7 @@ pub(crate) use review::{Decision, page};
 mod send;
 pub(crate) use send::{confirmed, roles, sweep};
 mod confirmation;
-pub(crate) use confirmation::{Details, PURPOSE};
+pub(crate) use confirmation::{Details, PURPOSE, read_details};
 #[cfg(test)]
 mod tests;
 
@@ -82,7 +82,8 @@ enum Outcome {
     Refused {
         error: String,
     },
-    OutcomeUnknown,
+    #[serde(rename = "outcome_unknown")]
+    Unknown,
 }
 
 impl Outcome {
@@ -92,7 +93,7 @@ impl Outcome {
             Self::InProgress { .. } => "in_progress",
             Self::Sent { .. } => "sent",
             Self::Refused { .. } => "refused",
-            Self::OutcomeUnknown => "outcome_unknown",
+            Self::Unknown => "outcome_unknown",
         }
     }
 }
