@@ -31,6 +31,8 @@ pub struct LiveToken {
     pub name: Option<String>,
     /// Their roles in NyxID.
     pub roles: Vec<String>,
+    /// Their groups in NyxID.
+    pub groups: Vec<String>,
     /// Their permissions in NyxID.
     pub permissions: Vec<String>,
 }
@@ -42,6 +44,7 @@ impl LiveToken {
             subject: subject.into(),
             name: None,
             roles: vec![],
+            groups: vec![],
             permissions: vec![],
         }
     }
@@ -116,7 +119,7 @@ impl Said {
     }
 }
 
-/// Who a person is.
+/// What NyxID shares about a person or service account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Profile {
@@ -130,6 +133,12 @@ pub struct Profile {
     pub email_verified: bool,
     /// The address of their picture.
     pub picture: Option<String>,
+    /// Roles shared under the `roles` scope.
+    pub roles: Vec<String>,
+    /// Groups shared under the `groups` scope.
+    pub groups: Vec<String>,
+    /// Permissions shared under the `roles` scope.
+    pub permissions: Vec<String>,
     /// Their organizations. None if NyxID does not tell this client, which is not the same as an empty
     /// list.
     pub organizations: Option<Vec<Membership>>,
@@ -144,6 +153,9 @@ impl Profile {
             email: None,
             email_verified: false,
             picture: None,
+            roles: vec![],
+            groups: vec![],
+            permissions: vec![],
             organizations: None,
         }
     }
@@ -180,8 +192,12 @@ struct Introspection {
     name: Option<String>,
     token_type: Option<String>,
     scope: Option<String>,
-    roles: Option<Vec<String>>,
-    permissions: Option<Vec<String>>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    permissions: Vec<String>,
     aud: Option<String>,
     /// The id of an agent key.
     jti: Option<String>,
@@ -224,8 +240,9 @@ impl NyxId {
         Ok(LiveToken {
             subject: token.subject.clone(),
             name: said.name.filter(|name| !name.trim().is_empty()),
-            roles: said.roles.unwrap_or_default(),
-            permissions: said.permissions.unwrap_or_default(),
+            roles: said.roles,
+            groups: said.groups,
+            permissions: said.permissions,
         })
     }
 
@@ -274,7 +291,7 @@ impl NyxId {
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect(),
-            permissions: said.permissions.unwrap_or_default(),
+            permissions: said.permissions,
             expires: said.exp,
         })
     }
@@ -453,6 +470,12 @@ impl NyxId {
             email: Option<String>,
             email_verified: Option<bool>,
             picture: Option<String>,
+            #[serde(default)]
+            roles: Vec<String>,
+            #[serde(default)]
+            groups: Vec<String>,
+            #[serde(default)]
+            permissions: Vec<String>,
             org_memberships: Option<Vec<Belongs>>,
         }
         let request = Request::get(self.0.address(Endpoint::UserInfo).as_str())
@@ -495,6 +518,9 @@ impl NyxId {
             email: said.email,
             email_verified: said.email_verified == Some(true),
             picture: said.picture,
+            roles: said.roles,
+            groups: said.groups,
+            permissions: said.permissions,
             organizations: said
                 .org_memberships
                 .map(|all| all.into_iter().filter_map(membership).collect()),
