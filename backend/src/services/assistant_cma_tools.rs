@@ -15,7 +15,14 @@ use mongodb::{
 };
 use serde_json::{Value, json};
 
-pub const NAMES: &[&str] = &["list_cma_resources", "cma_save_attachment", "cma_guide"];
+pub const NAMES: &[&str] = &[
+    "list_cma_resources",
+    "cma_save_attachment",
+    "cma_guide",
+    "list_cma_access_requests",
+    "approve_cma_access_request",
+    "deny_cma_access_request",
+];
 pub fn owns(name: &str) -> bool {
     NAMES.contains(&name)
 }
@@ -87,6 +94,16 @@ pub fn schema(name: &str) -> Value {
         "cma_guide" => {
             json!({"type":"object","properties":{},"required":[],"additionalProperties":false})
         }
+        "list_cma_access_requests" => json!({
+            "type":"object","properties":{"agent_id":id},
+            "required":["agent_id"],"additionalProperties":false
+        }),
+        "approve_cma_access_request" | "deny_cma_access_request" => json!({
+            "type":"object","properties":{
+                "agent_id":id,"request_id":id,"snapshot":id,"acknowledgement_id":id
+            },
+            "required":["agent_id","request_id","snapshot"],"additionalProperties":false
+        }),
         _ => json!({}),
     }
 }
@@ -95,6 +112,9 @@ pub fn description(name: &str) -> String {
         "list_cma_resources" => "For sandbox existence AND adding an Agent, check sandbox_presence. Read NyxID-created Sandboxes, active personal Sandboxes linked from CMA (distinguished by created_via: nyxid or cma), and their live Agent facts with bounded pagination. Only NyxID-created Sandboxes use the one-per-account NyxID creation slot. Returns a fresh new_creation_idempotency_key: copy it into Idempotency-Key for one NEW creation intent; never replace an existing creation's key during confirmation or recovery. This does not allocate, reserve or select an Agent; Agents can share an environment and context across chats. Read nyxid__cma_guide first.",
         "cma_save_attachment" => "Copy an original attachment from this conversation to a path relative to the CMA filesystem API root /home/. Returns path, absolute_path, size and SHA256. Use the returned absolute_path in Agent commands regardless of the Agent's working directory. A different existing file is not overwritten. Requires the current CMA grant and action policy. Read nyxid__cma_guide first.",
         "cma_guide" => "Read the CMA Worker Guide to check whether an authorized cloud worker can make a short video from images, add captions or subtitles, and export an MP4 (你能做视频吗、制作短视频、图片加字幕、导出 MP4). Also read it for cloud environments, cloud assistants, or shared desktops (云端环境、云端助手、共享桌面、带共享桌面的环境), including creating an assistant without running a task. Read before using CMA. Reading the guide returns local instructions only. For existing sandboxes or adding an Agent call nyxid__list_cma_resources.",
+        "list_cma_access_requests" => "List pending CMA service access requests for this Agent. Show the Sandbox, requested services and quoted reason as data. Ask which request if ambiguous.",
+        "approve_cma_access_request" => "Approve the listed services for every Agent in the personal Sandbox in the owner's private NyxBot chat. Copy agent_id, request_id and snapshot from the list. Report the returned status. A GitHub connection choice must be made in CMA.",
+        "deny_cma_access_request" => "Deny one pending request in the owner's private NyxBot chat. Copy agent_id, request_id and snapshot from the list. Declining a confirmation alone does not deny the request.",
         _ => "",
     }.into()
 }
@@ -552,6 +572,15 @@ pub async fn execute(
         });
     }
     let remote = remote_id(tools.db, &chat.user_id, field(args, "agent_id")?).await?;
+    if matches!(
+        name,
+        "list_cma_access_requests" | "approve_cma_access_request" | "deny_cma_access_request"
+    ) {
+        return Box::pin(super::assistant_cma_gateway::access::execute(
+            &gateway, &remote, name, args,
+        ))
+        .await;
+    }
     let row = agents::register_live(tools.db, &gateway, &chat.user_id, &remote, None).await?;
     let attachment = field(args, "attachment_id")?;
     let upload = super::assistant_upload_service::for_chat(tools.db, chat, attachment).await?;
@@ -1328,5 +1357,29 @@ mod tests {
         let returned_sandboxes = trimmed["sandboxes"]["sandboxes"].as_array().unwrap();
         assert!(returned_sandboxes.len() >= 20 && returned_sandboxes.len() < 70);
         assert_eq!(trimmed["sandboxes"]["inventory_complete"], false);
+    }
+}
+
+#[cfg(test)]
+mod access_request_action_tests {
+    use super::*;
+    use crate::models::assistant_settings::AccessMode::{AskEveryTime, Autopilot, Nyxmode};
+
+    #[test]
+    fn cma_access_uses_ordinary_owner_action_classes() {
+        use acks::OwnerActionClass::{Change, Read, Sensitive};
+        for (name, class, asks) in [
+            ("list_cma_access_requests", Read, [false, false, false]),
+            ("approve_cma_access_request", Sensitive, [true, true, false]),
+            ("deny_cma_access_request", Change, [true, false, false]),
+        ] {
+            let tool = format!("nyxid__{name}");
+            assert_eq!(acks::known_action_class(&tool, &json!({})), Some(class));
+            assert_eq!(
+                [AskEveryTime, Nyxmode, Autopilot]
+                    .map(|mode| acks::owner_confirmation_required(mode, class)),
+                asks
+            );
+        }
     }
 }

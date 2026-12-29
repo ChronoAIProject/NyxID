@@ -56,7 +56,7 @@ pub async fn is_node_id_dispatchable(
         .is_some_and(|n| is_node_dispatchable(n, ws_manager)))
 }
 
-fn collect_ordered_node_ids(
+pub(super) fn collect_ordered_node_ids(
     primary_node_id: Option<String>,
     bindings: Vec<NodeServiceBinding>,
 ) -> Vec<String> {

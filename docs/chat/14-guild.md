@@ -495,6 +495,19 @@ delegations, automation and service identities before any CMA request. If the
 catalog lacks `identity_include_principal`, send nothing. A missing route or
 `guild_share_owner_session_required` also means linking is unavailable.
 
+On the page, on a NyxBot card and during setup, check the
+[configured CMA runtime](../ENV.md#workspaces) without writing in preview.
+Members can reuse a healthy or retrying connection with `agents_manage` and
+`work_perform`. Only a workspace owner or administrator can connect CMA or
+add missing scopes. Keep existing scopes and never add `work_create` for CMA.
+Leave suspended or unrecognized delivery states alone.
+
+Check again on confirmation. Connect before creating or restoring a share or
+issuing a grant. A failed connection leaves shares, grants and receipts alone.
+An administrator can also connect CMA without changing any link. CMA retries
+registration of existing active grants after the workspace connects. Stop and
+unlink remain available independently of the connection.
+
 Read the owner's current agents and shares, including cancelled and closed
 mappings. A prior agent in a mapping's `agent_lineage` is replaced. Display that
  fact without disclosing its successor. A stale write for it returns 409

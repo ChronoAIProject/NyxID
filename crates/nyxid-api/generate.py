@@ -1,7 +1,7 @@
 """Generate the Rust management client from the server's OpenAPI document.
 
 Usage: python3 generate.py [--check] < openapi.json
-Only operations marked by Management::modify belong to this client.
+Use management operations and the account reads described in account_reads.
 """
 import argparse
 import difflib
@@ -64,8 +64,91 @@ def nonnull(s):
     return s, False
 
 
+def account_reads(document):
+    """Supply missing management metadata until these GETs are in server OpenAPI."""
+    paths = document["paths"]
+    schemas = document["components"]["schemas"]
+    account = ["user_session", "oauth_client"]
+    org = account + ["api_key"]
+    rollout = ["oauth_management_rollout"]
+    delegated = ["delegated_account_read"]
+
+    me = paths["/api/v1/users/me"]["get"]
+    me.setdefault("x-nyxid-credentials", org)
+    me.setdefault("x-nyxid-conditions", rollout + delegated + ["api_key_requires_identity_view"])
+    me.setdefault("x-nyxid-open-response-values", True)
+
+    # Mirror handlers/{users,orgs,admin_service_accounts}.rs. They serialize
+    # nullable fields even when empty. In particular, a missing revoked_at
+    # must never be decoded as evidence of an active membership.
+    string = {"type": "string"}
+    flag = {"type": "boolean"}
+    number = {"type": "integer"}
+    count = {"type": "integer", "minimum": 0}
+    strings = {"type": "array", "items": string}
+
+    def nullable(schema):
+        return {"oneOf": [{"type": "null"}, schema]}
+
+    def model(name, /, **fields):
+        if name in schemas:
+            raise ValueError(f"Use the server schema for {name} and remove its local definition")
+        schemas[name] = {"type": "object", "required": list(fields), "properties": fields}
+        return {"$ref": ROOT + name}
+
+    def get(path, operation, body, credentials, conditions):
+        item = paths.setdefault("/api/v1/" + path, {})
+        if "get" in item:
+            raise ValueError(f"Use the server operation for GET {path} and remove its local definition")
+        item["get"] = {
+            "operationId": operation,
+            "x-nyxid-credentials": credentials,
+            "x-nyxid-conditions": conditions,
+            "x-nyxid-open-response-values": True,
+            "parameters": [{"name": name, "in": "path", "required": True, "schema": string}
+                           for name in re.findall(r"{(\w+)}", path)],
+            "responses": {"200": {"content": {"application/json": {"schema": body}}}},
+        }
+
+    user = model("AccountAuthorizationEvidenceResponse", id=string, is_active=flag,
+                 mfa_enabled=flag, display_name_length=nullable(count),
+                 avatar_url_length=nullable(count), updated_at=string)
+    get("users/me/authorization", "get_account_authorization", user, account, rollout + delegated)
+    row = model("OrgListItem", id=string, slug=string, display_name=nullable(string),
+                avatar_url=nullable(string), contact_email=nullable(string),
+                your_role=string, created_at=string)
+    listing = model("OrgListResponse", orgs={"type": "array", "items": row})
+    get("orgs", "list_orgs", listing, org, delegated)
+    detail = model("OrgAuthorizationEvidenceResponse", id=string, your_role=string,
+                   member_count=count, is_primary=flag, active_invite_count=count,
+                   remote_credential_integrity_verification_opt_out=flag,
+                   created_at=string, updated_at=string)
+    get("orgs/{org_id}/authorization", "get_org_authorization", detail, org, delegated)
+    member = model("MemberAuthorizationEvidenceResponse", membership_id=string,
+                   user_id=string, role=string, scope_source=string,
+                   allowed_service_ids=nullable(strings), effective_allowed_service_ids=nullable(strings),
+                   created_at=string, revoked_at=nullable(string))
+    get("orgs/{org_id}/members/{member_id}/authorization", "get_member_authorization",
+        member, org, delegated)
+    grant = model("CurationGrantResponse", id=string, service_ids=strings,
+                  ornn_proxy_service_id=nullable(string), issued_by=string, issued_at=string,
+                  expires_at=nullable(string), max_writes=number, window_seconds=number,
+                  window_started_at=string, writes_used=number)
+    service = model("ServiceAccountItem", id=string, owner_id=string, purpose=string,
+                    is_active=flag, catalog_scope_authorized=flag, platform_protected=flag,
+                    credential_generation=number, curation_grant=nullable(grant),
+                    name=string, description=nullable(string), client_id=string,
+                    secret_prefix={"type": "string", "x-nyxid-secret": True},
+                    allowed_scopes=string, role_ids=strings, rate_limit_override=nullable(count),
+                    created_by=string, created_at=string, updated_at=string,
+                    last_authenticated_at=nullable(string))
+    get("admin/service-accounts/{sa_id}", "get_service_account", service, account,
+        rollout + ["platform_or_owning_org_admin_read"])
+
+
 class Generator:
     def __init__(self, document):
+        account_reads(document)
         self.schemas = document["components"]["schemas"].copy()
         self.contract = {}
         self.pending = set()

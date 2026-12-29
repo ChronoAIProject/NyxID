@@ -951,7 +951,7 @@ fn minimal_args(name: &str, id: &str) -> Value {
 
 #[test]
 fn native_inventory_is_closed_and_schemas_exclude_secret_inputs() {
-    assert_eq!(tools::TOOL_NAMES.len(), 29);
+    assert_eq!(tools::TOOL_NAMES.len(), 32);
     assert_eq!(
         tools::TOOL_NAMES
             .iter()
@@ -961,7 +961,14 @@ fn native_inventory_is_closed_and_schemas_exclude_secret_inputs() {
     );
     assert_eq!(
         super::assistant_cma_tools::NAMES,
-        &["list_cma_resources", "cma_save_attachment", "cma_guide",]
+        &[
+            "list_cma_resources",
+            "cma_save_attachment",
+            "cma_guide",
+            "list_cma_access_requests",
+            "approve_cma_access_request",
+            "deny_cma_access_request",
+        ]
     );
     let service = tools::virtual_service(&orchestrator_chat());
     // NyxBot also gets the team and memory tools; specialists get read-only

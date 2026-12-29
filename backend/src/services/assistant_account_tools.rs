@@ -24,6 +24,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "list_cma_resources",
     "cma_save_attachment",
     "cma_guide",
+    "list_cma_access_requests",
+    "approve_cma_access_request",
+    "deny_cma_access_request",
     "create_key_request",
     "list_agent_keys",
     "get_agent_key",
@@ -60,6 +63,7 @@ pub fn read_only(name: &str) -> bool {
         name,
         "list_cma_resources"
             | "cma_guide"
+            | "list_cma_access_requests"
             | "list_agent_keys"
             | "get_agent_key"
             | "get_agent_key_operations"

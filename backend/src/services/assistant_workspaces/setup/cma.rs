@@ -201,7 +201,7 @@ pub(crate) async fn review(
             json!({"conversation":row.conversation_id,"workspace":ws,"agent":agent,"workspace_name":preview["workspace_name"],
           "agent_name":preview["agent_name"],"action":if giving && cancelled{"link"}else{action},"preset":args["preset"],"review":digest,
           "closed":closed,"stopping":stopping,"expires_at":giving.then_some(expires),
-          "unavailable":preview["unavailable"],
+          "unavailable":preview["unavailable"],"connects":preview["connects"],
           "active_until":(preview["can_use"]==true).then_some(&preview["grant"]["expires_at"]),
           "can_confirm":valid,"button":button}),
         );

@@ -1,6 +1,6 @@
 # Rust client for NyxID
 
-`nyxid-client` 0.5.0 lets Rust apps sign people in with NyxID on a server, on a device or
+`nyxid-client` 0.6.0 lets Rust apps sign people in with NyxID on a server, on a device or
 [in a web page](#in-a-web-page). Servers can also check who is calling.
 NyxID's own backend does not use it.
 
@@ -34,7 +34,7 @@ Make one `NyxId` when the server starts and share it. [`check_client`](#what-nyx
 secret before the first person comes. After any other error of it, start anyway, because an outage ends by
 itself.
 
-NyxID sees `my-app/1.0 nyxid-client/0.5.0` as the user agent, so whoever runs it knows which product asks.
+NyxID sees `my-app/1.0 nyxid-client/0.6.0` as the user agent, so whoever runs it knows which product asks.
 Give a name and a version there and nothing else, above all nothing about a person or a computer.
 
 One feature chooses the library that checks signatures: `aws-lc-rs`, the default, or `rust-crypto`.
@@ -110,9 +110,11 @@ Use trusted configuration for all addresses. Each must use HTTPS or local HTTP
 (`localhost`, `127.0.0.1` or `[::1]`). Leave out credentials, queries and fragments.
 No answer can change these addresses.
 
-`grant_timeout(None)` leaves the sign-in and refresh exchanges to the transport's timer.
-Use `Some(duration)` to set a library deadline. Other requests, including the separate key lookup,
-keep the five-second limit. The queue still waits at most two seconds.
+`question_timeout` sets one deadline for every request, including public-key reads and the complete
+response body. It defaults to five seconds. `grant_timeout(None)` leaves only sign-in and refresh
+exchanges to the transport's timer. Use `Some(duration)` to override those exchanges. The queue still
+waits at most two seconds. `key_cache_lifetime` controls how long a successful public-key document is
+reused. It defaults to 60 seconds and accepts five seconds through five minutes.
 
 To verify an ID token offline, read a trusted, recent JWKS document with `Jwks::from_json`:
 
@@ -273,7 +275,8 @@ let nyxid = NyxId::builder("https://old-api.example.com")
 ## Rules
 
 - **Accept only your own clients.** Every access token of NyxID names the same audience. `access_token`
-  therefore needs an `Accepted` list, and refuses a token of any other client.
+  therefore needs an `Accepted` list. Check the [holder and scopes](#delegation-header-and-bearer-access-tokens)
+  before granting access.
 - **Do not take an agent for its owner.** For an agent, `subject` is the person whose account it uses.
   `person()` returns an id only when a person called. A caller whose kind NyxID does not state is not a
   person.
@@ -293,7 +296,8 @@ let nyxid = NyxId::builder("https://old-api.example.com")
   `Authorization` header. Refuse it, or decide which one counts and refuse the request if they disagree.
 - **End sessions yourself.** An access token works until it expires, at most 15 minutes by default,
   also after its person signs out. `confirm` notices a closed account, a removed client and withdrawn
-  consent. It does not notice a sign-out. End every session of the person on `Change::TokensRevoked`
+  consent. A contradictory active reply with a foreign issuer or a past expiry is unusable.
+  It does not notice a sign-out. End every session of the person on `Change::TokensRevoked`
   and `Change::UserDisabled`. `Change::SessionRevoked` means that one browser signed out of NyxID.
   Decide whether your server follows it.
 - **Limit wrong agent keys.** Each key that nobody knows costs a question to NyxID. Limit how many one
@@ -379,7 +383,48 @@ if let Err(Error::Refused(Refusal::Subject)) = id_token.check(&session.subject).
 are stable, and new fields have defaults. So a sign-in that begins on one version ends on another.
 
 An ID token needs an integer `iat`. Both `iat` and `nbf` may be up to five seconds ahead. Every token
-ends at `exp`, with no extra time.
+ends at `exp`, with no extra time. `Person::expires` is the ID token's end time, so an app can end its
+own session when that token no longer counts. A callback `iss`, when present, must name this NyxID.
+With more than one audience, `azp` is required and must name the client. If present with one audience,
+it must also name the client.
+
+## Delegation header and bearer access tokens
+
+Use `access_token` for a bearer token issued to a listed client. A delegated token
+for that client still returns `Holder::Delegated`. Its subject is the account it acts
+for. Use `person()` to require a person. List service account IDs in
+`Accepted::service_accounts` or set `Accepted::all_service_accounts` to accept
+every service account of this NyxID. Enable that option only when your server
+checks the subject and scopes of each request.
+
+In one proxy request, the identity assertion and the delegation or forwarded bearer can name
+the same NyxID differently. For public NyxID, [list both names](#a-nyxid-with-two-names)
+in `issuers` and `audiences` (`https://auth.nyxid.ai` and `https://nyx-api.chrono-ai.fun`).
+
+For a forwarded bearer, authenticate the proxy request with `identity` and apply your
+replay policy first. Pass the resulting `Identity` and the bearer from the same request
+to `forwarded_token`. Both tokens must come from this NyxID, be current and name the same subject.
+First-party sessions have no client ID. Other applications and service accounts can
+also call through the proxy. Use `profile` with the returned access token for a live
+subject check. Never use this method for sign-in or direct bearer authentication.
+It rejects delegated, relay, assistant-forwarded, bound and limited credentials.
+
+Read `X-NyxID-Delegation-Token` with `delegation_token` and check it with
+`NyxId::delegation`. It checks the signature, issuer, audience and time, and
+requires a delegated access token with an actor, origin and scope. It refuses
+ordinary access, service account, relay, forwarded, key-bound and proxy
+identity tokens. The result includes the subject, `actor` from `act.sub`,
+scopes, origin, optional receiving client and expiry. For a service invocation
+require `DelegationOrigin::Service`, check the actor and scopes, and match the
+subject to the verified identity. Service issuance has no receiving client.
+OAuth exchange uses `DelegationOrigin::Oauth`. NyxID checks live grants when
+you use the token. See [account read access](SECURITY.md#account-read-parity).
+
+For a replay store already keyed by issuer, audience, service and JWT ID, use
+`Assertion::service` and `replay_id` to preserve the existing namespace across replicas.
+The latter is the signed `jti`. The signed times `issued` and `expires` let the store check
+the assertion lifetime. Call `once` to claim it. The default `SeenOnce` arguments remain
+a scoped digest and the expiry plus 60 seconds for clock differences.
 
 ## What it asks and what it keeps
 
@@ -398,10 +443,12 @@ first, a question that is just on its way gets `NoAnswer::Lost`. Servers and loa
 for 60 seconds or longer, so half of that leaves room. Behind one that waits for less, bring your own
 [transport](#in-a-desktop-app).
 
-It keeps only NyxID's public keys, for 60 seconds. When NyxID does not answer for longer than that, no
+It keeps only NyxID's public keys, for 60 seconds by default from receipt. When NyxID does not answer for longer than that, no
 token can be checked, and every check returns `Error::Unavailable`. An unknown key id leads to a new
-question at most every 5 seconds. `forget_keys` ends the 60 seconds early. `check_keys` asks for them
+question at most every 5 seconds. `forget_keys` ends the cache lifetime early. `check_keys` asks for them
 unless they came in the last 5 seconds. So it shows an outage before the kept keys run out, and its end.
+Refresh runs in a shared background task. To keep the initiating request's tracing context,
+return it as local HTTP extensions from `Transport::key_request_context` and read it in `send`.
 
 `confirm`, `agent_key`, `memberships`, `can_sign_in` and `profile` ask NyxID each time. If your server
 keeps an answer, choose how long, and drop it when an [identity event](SECURITY.md#identity-events) says
@@ -422,6 +469,15 @@ person.name = Some("A Person".into());
 Use these only in tests, because nothing checks what you give them. Only `AgentKey::new` is also for a
 server that remembers a key. `AccessToken` has no `new`, so whoever has one knows that the library has
 checked it.
+
+## From 0.5 to 0.6
+
+The sign-in memory and default deadlines stay the same. Pass the full callback
+query so the library can check `iss`. `confirm` and `profile` now return
+`roles`, `groups` and `permissions`. Introspection normally supplies all three.
+UserInfo shares roles and permissions under the `roles` scope and groups under
+`groups`. An absent list is empty. A wrong type, including null or a non-string
+element, gives `Error::Unavailable`.
 
 ## From 0.4 to 0.5
 

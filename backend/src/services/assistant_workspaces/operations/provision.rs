@@ -751,7 +751,9 @@ pub(in crate::services::assistant_workspaces) async fn execute(
                 w.state,
                 w.person,
                 &ws,
-                private.as_ref(),
+                private
+                    .as_ref()
+                    .map_or(connection::Target::Nyxid, connection::Target::Private),
                 Some(ticket),
                 within_window(s),
             ))

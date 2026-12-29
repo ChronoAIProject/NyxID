@@ -619,3 +619,141 @@ async fn flattened_rules_and_schedules_serialize_exactly_once() {
     );
     assert!(!format!("{:?}", reply.metadata).contains("private"));
 }
+
+#[run]
+async fn account_reads_distinguish_a_profile_from_an_agent_key() {
+    let t = StandIn::default();
+    let api = t.client();
+    t.answer(200, json!({
+        "id":"person", "user_type":"person", "email":"person@example.test",
+        "email_verified":true, "is_active":true, "mfa_enabled":true, "has_password":false,
+        "is_admin":false, "is_operator":false, "role":"user", "created_at":"then", "updated_at":"now",
+        "capabilities":{
+            "billing_available":false, "create_feature_flags":false, "enabled_features":[],
+            "manage_all_feature_flags":false, "manage_catalog":false, "manage_credit_grants":false,
+            "manage_tools":false, "read_admin_usage":false, "read_feature_flags":false
+        },
+        "profile_config":{"analytics":{"prompt_seen":false}, "onboarding":{},
+                          "security":{"skip_mfa_for_approved_sign_ins":false}}
+    }));
+    let CurrentIdentityResponse::UserProfileResponse(person) =
+        api.get_me(&Default::default()).await.unwrap().body
+    else {
+        panic!()
+    };
+    assert!(person.is_active && person.user_type == "person");
+    assert_eq!(
+        t.sent().uri().path_and_query().unwrap(),
+        "/gateway/api/v1/users/me"
+    );
+
+    t.answer(
+        200,
+        json!({"id":"person", "is_active":true, "mfa_enabled":true,
+        "display_name_length":null, "avatar_url_length":null, "updated_at":"now"}),
+    );
+    let account = api.get_account_authorization().await.unwrap().body;
+    assert_eq!(account.id, person.id);
+    assert!(account.is_active);
+    assert_eq!(
+        t.sent().uri().path(),
+        "/gateway/api/v1/users/me/authorization"
+    );
+
+    t.answer(200, json!({"id":"person", "credential_type":"agent_key", "agent_key_id":"key",
+        "scopes":["proxy"], "allow_all_services":false, "allowed_service_ids":[], "status":"active"}));
+    let agent = api.with_credential(Credential::ApiKey("test-key".into()));
+    let query = GetMeQuery {
+        view: Some("identity".into()),
+    };
+    let CurrentIdentityResponse::AgentKeyIdentityResponse(key) =
+        agent.get_me(&query).await.unwrap().body
+    else {
+        panic!()
+    };
+    assert_eq!(key.agent_key_id, "key");
+    let request = t.sent();
+    assert_eq!(request.headers()["x-api-key"], "test-key");
+    assert_eq!(request.uri().query(), Some("view=identity"));
+}
+
+#[run]
+async fn organization_and_service_account_reads_keep_role_revocation_and_owner() {
+    let t = StandIn::default();
+    let api = t.client();
+    t.answer(
+        200,
+        json!({"orgs":[{"id":"org", "slug":"group", "display_name":null,
+        "avatar_url":null, "contact_email":null, "your_role":"admin", "created_at":"then"}]}),
+    );
+    let orgs = api.list_orgs().await.unwrap().body.orgs;
+    assert_eq!(orgs[0].your_role, "admin");
+    t.answer(
+        200,
+        json!({"id":"org", "your_role":"admin", "member_count":2, "is_primary":false,
+        "active_invite_count":0, "remote_credential_integrity_verification_opt_out":false,
+        "created_at":"then", "updated_at":"now"}),
+    );
+    let org = api.get_org_authorization(&orgs[0].id).await.unwrap().body;
+    assert_eq!(org.your_role, orgs[0].your_role);
+    let mut membership = json!({"membership_id":"m", "user_id":"u/v", "role":"member",
+        "scope_source":"role", "allowed_service_ids":null, "effective_allowed_service_ids":[],
+        "created_at":"then", "revoked_at":"now"});
+    t.answer(200, membership.clone());
+    let member = api
+        .get_member_authorization(&org.id, "u/v")
+        .await
+        .unwrap()
+        .body;
+    assert_eq!(member.role, "member");
+    assert_eq!(member.revoked_at.as_deref(), Some("now"));
+
+    t.answer(200, json!({"id":"sa", "owner_id":"org", "purpose":"general", "is_active":true,
+        "catalog_scope_authorized":false, "platform_protected":false, "credential_generation":1,
+        "curation_grant":null, "name":"worker", "description":null, "client_id":"client",
+        "secret_prefix":"private", "allowed_scopes":"proxy", "role_ids":[], "rate_limit_override":null,
+        "created_by":"person", "created_at":"then", "updated_at":"now", "last_authenticated_at":null}));
+    let service = api.get_service_account("sa").await.unwrap().body;
+    assert_eq!(service.owner_id, org.id);
+    assert!(service.is_active);
+    assert!(!format!("{service:?} {:?}", service.secret_prefix).contains("private"));
+    for path in [
+        "orgs",
+        "orgs/org/authorization",
+        "orgs/org/members/u%2Fv/authorization",
+        "admin/service-accounts/sa",
+    ] {
+        let sent = t.sent();
+        assert_eq!(sent.method(), "GET");
+        assert_eq!(sent.uri().path(), format!("/gateway/api/v1/{path}"));
+        assert_eq!(sent.headers()["authorization"], "Bearer test-bearer");
+    }
+
+    membership.as_object_mut().unwrap().remove("revoked_at");
+    t.answer(200, membership);
+    assert!(matches!(
+        api.get_member_authorization("org", "u").await,
+        Err(Error::Unavailable(NoAnswer::Status(StatusCode::OK)))
+    ));
+}
+
+#[run]
+async fn membership_refusals_are_distinct_from_outages() {
+    let t = StandIn::default();
+    let api = t.client();
+    for status in [403, 404, 503] {
+        t.answer(status, json!({}));
+        let error = api
+            .get_member_authorization("org", "person")
+            .await
+            .unwrap_err();
+        assert_eq!(error.status().unwrap().as_u16(), status);
+        assert_eq!(error.outcome_unknown(), status == 503);
+        assert!(matches!(error, Error::Http(_)));
+    }
+    t.push(Err(NoAnswer::Lost));
+    assert!(matches!(
+        api.get_member_authorization("org", "person").await,
+        Err(Error::Unavailable(NoAnswer::Lost))
+    ));
+}

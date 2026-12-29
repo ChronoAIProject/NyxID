@@ -15,7 +15,7 @@ import { date, feedback, when } from "../workspace-cma-link";
 const review = z.object({
   workspace: z.string(), agent: z.string(), agent_name: z.string().max(256), workspace_name: z.string().max(256),
   preset: z.enum(["guarded", "autonomous"]), review: z.string().length(64), can_confirm: z.boolean(),
-  closed: z.boolean(), stopping: z.boolean(), now: date, active_until: date.nullable(), digest: z.string(), version: z.number(),
+  connects: z.boolean().optional(), closed: z.boolean(), stopping: z.boolean(), now: date, active_until: date.nullable(), digest: z.string(), version: z.number(),
 });
 const done = z.object({ linked: z.literal(true), until: date });
 type Props = { card: Proposal; scope: Scope; index: number };
@@ -58,7 +58,7 @@ export function CmaSetupDecision({ card, scope, index }: Props) {
       confirm.mutate({ review: row.review, ...(!row.active_until && { expires_at: expires }) });
   })}>
     <h3 className="type-section-heading"><bdi>{row.agent_name}</bdi> · <bdi>{row.workspace_name}</bdi></h3>
-    <CmaTerms preset={row.preset} />
+    <CmaTerms preset={row.preset} connects={row.can_confirm && row.connects} />
     {row.can_confirm ? <>
       {!row.active_until && <Label className="block space-y-1">
         <span>{t("Permission lasts for")}</span>

@@ -41,6 +41,11 @@ enum Operation {
         workspace: Option<String>,
     },
     CreateSandbox,
+    // Only the native owner flow can supply consent for these routes.
+    AccessDecision {
+        id: String,
+        approve: bool,
+    },
     Sandbox {
         id: String,
         retire: bool,
@@ -145,6 +150,35 @@ fn classify(method: &str, path: &str, body: &[u8]) -> AppResult<Operation> {
             id: (*agent).into(),
             admission: false,
         }),
+        (
+            "POST",
+            [
+                "api",
+                "v1",
+                "agents",
+                agent,
+                "access-requests",
+                _,
+                decision @ ("approve" | "deny"),
+            ],
+        ) => {
+            let approve = *decision == "approve";
+            let value = crate::unique_json::from_slice(body).map_err(|_| invalid())?;
+            let fields = value.as_object().ok_or_else(invalid)?;
+            if approve {
+                let services: Vec<String> =
+                    serde_json::from_value(value["services"].clone()).map_err(|_| invalid())?;
+                if fields.len() != 1 || !valid_access_services(&services) {
+                    return Err(invalid());
+                }
+            } else if !fields.is_empty() {
+                return Err(invalid());
+            }
+            Ok(Operation::AccessDecision {
+                id: (*agent).into(),
+                approve,
+            })
+        }
         ("POST", ["api", "v1", "agents", agent, "files" | "input"]) => Ok(Operation::Agent {
             id: (*agent).into(),
             admission: true,
@@ -194,6 +228,24 @@ fn classify(method: &str, path: &str, body: &[u8]) -> AppResult<Operation> {
         }
         _ => Err(unsupported()), // Launch/visitor/unknown allocation paths fail closed.
     }
+}
+
+pub(super) fn valid_access_services(services: &[String]) -> bool {
+    (1..=32).contains(&services.len())
+        && services.iter().enumerate().all(|(i, service)| {
+            (1..=128).contains(&service.len())
+                && service
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                && !services[..i].contains(service)
+        })
+}
+
+pub(super) fn is_access_decision(method: &str, path: &str, body: &[u8]) -> bool {
+    matches!(
+        classify(method, path, body),
+        Ok(Operation::AccessDecision { .. })
+    )
 }
 
 // The hosted Aevatar subset cannot represent tagged oneOf schemas. Keep the
@@ -775,6 +827,10 @@ pub async fn admit(
         super::proxy_authorization::CanonicalPath::from_mcp_built(wire_path)?.as_policy_path();
     let path = policy_path.as_str();
     let operation = classify(method, path, body)?;
+    // Generic catalog calls lack the reviewed request and private turn.
+    if matches!(operation, Operation::AccessDecision { .. }) {
+        return Err(unsupported());
+    }
     let mut wire_url = url::Url::parse(&format!(
         "{}/{}",
         target.base_url.trim_end_matches('/'),
@@ -2783,6 +2839,33 @@ mod tests {
         assert_eq!(received.operation_id.as_deref(), Some("new_op"));
         db.drop().await.unwrap();
     }
+    #[test]
+    fn access_decisions_are_exact_and_both_require_native_authority() {
+        let path = "/api/v1/agents/agt_a/access-requests/req_a";
+        let approve = format!("{path}/approve");
+        let deny = format!("{path}/deny");
+        let body = br#"{"services":["github"]}"#;
+        assert!(matches!(
+            classify("POST", &approve, body),
+            Ok(Operation::AccessDecision { id, approve: true }) if id == "agt_a"
+        ));
+        assert!(matches!(
+            classify("POST", &deny, b"{}"),
+            Ok(Operation::AccessDecision { id, approve: false }) if id == "agt_a"
+        ));
+        for invalid in [
+            b"{}".as_slice(),
+            br#"{"services":[]}"#,
+            br#"{"services":["github"],"github_connection":{}}"#,
+            br#"{"services":["a"],"services":["b"]}"#,
+        ] {
+            assert!(classify("POST", &approve, invalid).is_err());
+        }
+        assert!(classify("POST", &deny, body).is_err());
+        assert!(classify("PUT", &approve, body).is_err());
+        assert!(classify("POST", &format!("{path}/new"), b"{}").is_err());
+    }
+
     #[test]
     fn every_allocation_surface_is_classified_or_refused() {
         assert!(matches!(

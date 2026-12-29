@@ -145,6 +145,9 @@ pub enum SettingsError {
     /// A list of issuers or audiences is empty, or a name in it is.
     #[error("NyxID needs at least one issuer and one audience, and none of them may be empty")]
     Empty,
+    /// The public key cache lifetime is outside the supported range.
+    #[error("keep public keys for five seconds to five minutes")]
+    KeyCacheLifetime,
     /// The name or version of your product has a character that a user agent cannot have, such as a
     /// space, a slash or a line break.
     #[error("the name and version of the product must be plain words without spaces and slashes")]

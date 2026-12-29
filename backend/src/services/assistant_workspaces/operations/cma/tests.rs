@@ -11,6 +11,7 @@ use chrono::NaiveDateTime;
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
 
+pub(crate) const RUNTIME: &str = "rtm_00000000000000000000000042";
 const SHARE: &str = "gsh_11111111111111111111111111111111";
 const MEMBER: &str = "mem_00000000000000000000000000";
 
@@ -32,6 +33,7 @@ struct Stub {
     lost_mapping: bool,
     compact: bool,
     calls: usize,
+    puts: Vec<Value>,
     grants: usize,
     cancels: usize,
 }
@@ -193,7 +195,9 @@ pub(crate) struct Test {
 impl Test {
     async fn new(claim: bool, member: bool) -> Self {
         let ws = MockServer::start().await;
-        let (state, auth) = fixture(&ws.uri()).await;
+        let (mut state, auth) = fixture(&ws.uri()).await;
+        state.workspaces.as_mut().unwrap().cma_runtime =
+            Some(RuntimeId::try_from(RUNTIME.to_owned()).unwrap());
         Self::with_session(state, auth, ws, claim, member).await
     }
     pub(crate) async fn with_session(
@@ -236,6 +240,10 @@ impl Test {
                 json!({"id":WS,"name":"Team","state":"active","revision":1,"owner":{"type":"person","id":user}}),
             ),
             (
+                format!("/v1/workspaces/{WS}/runtimes"),
+                json!({"items":[{"runtime_id":RUNTIME,"delivery_state":"healthy","scopes":["agents_manage","work_perform"]}]}),
+            ),
+            (
                 format!("/v1/workspaces/{WS}/agents"),
                 json!({"items":[{"external_id":SHARE,"owner":{"type":"member","id":MEMBER},"access":"owner",
                     "state":"paused","enabled":false,"name":"CMA Agent 111111",
@@ -276,6 +284,56 @@ impl Test {
         test.enable(true).await;
         test
     }
+    pub(crate) async fn connection(&self, role: &'static str, items: Value, status: u16) {
+        let user = self.auth.user_id.to_string();
+        Mock::given(path("/v1/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "subject":user,"person_present":true,
+                "memberships":[{"workspace_id":WS,"member_id":MEMBER,"role":role}]
+            })))
+            .with_priority(1)
+            .mount(&self._ws)
+            .await;
+        let listing = self.stub.clone();
+        Mock::given(path(format!("/v1/workspaces/{WS}/runtimes")))
+            .respond_with(move |r: &Request| {
+                let page = if r
+                    .url
+                    .query_pairs()
+                    .any(|(k, v)| k == "cursor" && v == "next")
+                {
+                    let stub = listing.lock().unwrap();
+                    if status == 200 && let Some(put) = stub.puts.last() {
+                        json!({"items":[{"runtime_id":RUNTIME,"delivery_state":"healthy","scopes":put["scopes"]}]})
+                    } else {
+                        json!({"items":items})
+                    }
+                } else {
+                    json!({"items":[],"next_cursor":"next"})
+                };
+                ResponseTemplate::new(200).set_body_json(page)
+            })
+            .with_priority(2)
+            .mount(&self._ws)
+            .await;
+        let stub = self.stub.clone();
+        Mock::given(path(format!("/v1/workspaces/{WS}/runtimes/{RUNTIME}")))
+            .and(wiremock::matchers::method("PUT"))
+            .respond_with(move |r: &Request| {
+                let body: Value = r.body_json().unwrap();
+                let mut stub = stub.lock().unwrap();
+                stub.puts.push(body.clone());
+                ResponseTemplate::new(status).set_body_json(json!({
+                    "runtime_id":RUNTIME,"delivery_state":"healthy","scopes":body["scopes"]
+                }))
+            })
+            .mount(&self._ws)
+            .await;
+    }
+    pub(crate) fn puts(&self) -> Vec<Value> {
+        self.stub.lock().unwrap().puts.clone()
+    }
+
     pub(crate) fn future_mapping(&self, present: bool) {
         let mut share = mapping("guild-share-create");
         share["state"] = json!("future");
@@ -338,6 +396,8 @@ impl Test {
         body
     }
 }
+
+mod connection;
 
 fn query() -> List {
     serde_json::from_value(json!({"workspace":WS})).unwrap()
