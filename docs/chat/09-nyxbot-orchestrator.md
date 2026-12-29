@@ -293,12 +293,13 @@ the card. Never request or return a link in chat. Use `nyxid__draft_workspace`
 with `template_id` and `version` to create a private draft. Report empty
 roles and which require a computer.
 With `workspace_id` alone, `nyxid__workspace_settings` reads
-the start count, rolling period, unit and spending limits, including the
-deployment ceiling when available. Supply only requested changes to
-`starts`, `goal_credits` or `period_credits`. The last two take decimal strings
-in a credit workspace. Only the signed-in owner or administrator can apply
-a change, including an increase in Full access. Preparing a review never
-changes the workspace.
+the start count, rolling period, unit, spending limits and split limits
+(`max_depth`, `max_children`), including the deployment ceiling and
+`agent_limits` when available. Supply only requested changes to `starts`,
+`goal_credits`, `period_credits`, `max_depth` or `max_children`. The two
+credit fields take decimal strings in a credit workspace. Only the
+signed-in owner or administrator can apply a change, including an increase
+in Full access. Preparing a review never changes the workspace.
 With personal sharing available, `nyxid__draft_workspace_share` prepares
 the [sharing dialog](14-guild.md#personal-sharing-and-consent) for an owned
 agent. Supply its ID and at least one of a public description (blank to

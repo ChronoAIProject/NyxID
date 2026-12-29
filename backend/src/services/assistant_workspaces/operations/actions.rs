@@ -610,7 +610,10 @@ async fn create(
     if let Some(intent) = intent {
         intent.consume(state, person).await?;
     }
-    let made: Created<WorkItemId> = parse(&request.send(state, person).await?)?;
+    let bytes = request
+        .send_checked(person.bearer(state).await?, None, Some(ReviewSource::Copy))
+        .await?;
+    let made: Created<WorkItemId> = parse(&bytes)?;
     value(made)
 }
 

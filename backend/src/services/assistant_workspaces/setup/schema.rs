@@ -102,6 +102,8 @@ fn selected_operations<'de, D: serde::Deserializer<'de>>(
 
 /// Guild's highest number. A workspace can never use it up, so it means no limit.
 pub(crate) const NO_LIMIT: u32 = u32::MAX;
+pub(in crate::services::assistant_workspaces) const MAX_DEPTH: u32 = 10;
+pub(in crate::services::assistant_workspaces) const MAX_CHILDREN: u32 = 100;
 
 /// Daily starts as people and apps write them: a number, or "unlimited".
 pub(crate) fn starts(value: &Value) -> Option<u32> {
@@ -751,6 +753,8 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     if name == "workspace_settings" {
         return object(
             json!({"workspace_id":string(30),"starts":starts_spec(),
+                "max_depth":{"type":"integer","minimum":1,"maximum":MAX_DEPTH,"description":"Levels below a goal."},
+                "max_children":{"type":"integer","minimum":1,"maximum":MAX_CHILDREN,"description":"Direct parts of one step, open and closed."},
                 "goal_credits":credits_spec("One goal and its parts."),
                 "period_credits":credits_spec("Across the workspace in its current rolling period.")}),
             json!(["workspace_id"]),

@@ -18,6 +18,7 @@ export type TeamAgent = {
   product?: string;
   kind?: "specialist" | "nyxbot";
   activity?: Activity;
+  request?: string;
   wait?: LocalWait;
   job?: Item["service_wait"];
   task?: string;
@@ -113,6 +114,7 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, showContr
         {personRequests(requests)}
         {job && (task?.(id, job) ?? job)}
         {activity && activity.tone !== "idle" && <Status activity={activity} />}
+        {agent.request && <Status activity={{ text: agent.request, tone: "waiting" }} />}
         <ServiceWait job={agent.job} />
         <Capacity wait={agent.wait} />
         {also && <div className="flex items-center gap-1.5 type-secondary text-text-tertiary">

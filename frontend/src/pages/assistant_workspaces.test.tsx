@@ -156,7 +156,8 @@ beforeEach(() => {
       const sent = JSON.parse(String(init.body));
       keys.push(sent.key);
       actions.push(sent.action);
-      if (sent.action.kind === "set_review") return Response.json(response === 200 ? { ok: true } : { error: refusal }, { status: response });
+      if (sent.action.kind === "set_review" || (sent.action.kind === "copy" && response !== 200))
+        return Response.json(response === 200 ? { ok: true } : { error: refusal }, { status: response });
       if (sent.action.kind === "create" && response === 0) throw new TypeError("Lost reply");
       if (sent.action.kind === "recurring") return Response.json(response === 200 ?
         sent.action.command?.action === "delete" ? { deleted: true } : { id: schedule.id, enabled: true, revision: 4 } : { error: refusal }, { status: response });
@@ -1642,6 +1643,63 @@ it("keeps an unfamiliar work status open without enabling start or reassignment"
   expect(screen.queryByRole("button", { name: /Start work|Assign work/ })).toBeNull();
 });
 
+it.each(["owner", "admin"])("edits split limits at the displayed revision as %s and explains agent limits", async access => {
+  role = access;
+  mapResponses(view => view === "workspace" ? { ...place, limits: { max_depth: 4, max_children: 20 },
+    agent_limits: { max_depth: 7, max_children: 25 } } : undefined);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  const level = screen.getByRole("spinbutton", { name: "Levels below a goal" });
+  const parts = screen.getByRole("spinbutton", { name: "Parts of one step" });
+  expect(level).toHaveValue(4);
+  expect(parts).toHaveValue(20);
+  expect(level).toHaveAccessibleDescription(/1 to 10/);
+  expect(parts).toHaveAccessibleDescription(/open and closed parts/);
+  expect(level).not.toHaveAccessibleDescription(/NyxID agents/);
+  expect(parts).not.toHaveAccessibleDescription(/NyxID agents/);
+  for (const [input, max] of [[level, 10], [parts, 100]] as const) {
+    for (const value of [0, max + 1, 1.5, 1, max]) {
+      await user.clear(input);
+      await user.type(input, String(value));
+      if (value === 1 || value === max) expect(input).toBeValid();
+      else expect(input).toBeInvalid();
+    }
+  }
+  expect(level).toHaveAccessibleDescription(/NyxID agents.*7 levels/);
+  expect(parts).toHaveAccessibleDescription(/NyxID agents.*25 parts/);
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "settings", revision: 5, name: place.name,
+    max_depth: 10, max_children: 100 }]));
+});
+
+it("preserves split limits outside the editor ranges when changing only the name", async () => {
+  role = "owner";
+  mapResponses(view => view === "workspace" ? { ...place, limits: { max_depth: 0, max_children: 101 } } : undefined);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  expect(screen.getByLabelText("Levels below a goal")).toHaveValue(0);
+  expect(screen.getByLabelText("Parts of one step")).toHaveValue(101);
+  await user.type(screen.getByLabelText("Workspace name"), " B");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "settings", revision: 5, name: place.name + " B" }]));
+});
+
+it("sends only the split limit the server supplied and the person changed", async () => {
+  role = "admin";
+  mapResponses(view => view === "workspace" ? { ...place, limits: { max_children: 15 } } : undefined);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  expect(screen.queryByLabelText("Levels below a goal")).toBeNull();
+  const parts = screen.getByLabelText("Parts of one step");
+  await user.clear(parts);
+  await user.type(parts, "8");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "settings", revision: 5, name: place.name, max_children: 8 }]));
+});
+
 it("updates both limits exactly and explains a service refusal", async () => {
   role = "owner";
   mapResponses(view => view === "workspace" ? { ...place, spend_unit: "credit",
@@ -1720,6 +1778,8 @@ it.each([12, 400])("changes only the start limit to %s at the displayed revision
   await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
   const field = screen.getByRole("spinbutton", { name: "Starts in 24 hours" });
   expect(field).toHaveValue(30);
+  expect(screen.queryByLabelText("Levels below a goal")).toBeNull();
+  expect(screen.queryByLabelText("Parts of one step")).toBeNull();
   await user.clear(field);
   await user.type(field, String(starts));
   await user.click(screen.getByRole("button", { name: "Save" }));
@@ -3340,6 +3400,31 @@ const ownJob = {
 const agentAsk = { item, to: lead, kind: "review", from: editor,
   created_at: "2026-12-24T00:00:00Z", escalates_at: "2026-12-24T01:00:00Z" };
 
+it.each([
+  ["Disconnected", { connected: false }, "queued"],
+  ["Offline", { offline: true }, "queued"],
+  ["Disabled", { enabled: false }, "queued"],
+  ["In progress", { active_runs: 1 }, "working"],
+  ["Waiting", {}, "waiting"],
+  ["In review", {}, "in_review"],
+] as const)("keeps the agent request under its %s state on Team", async (state, flags, status) => {
+  location.map = "team";
+  const own = { ...entry, id: item.slice(0, -1) + "2", title: "Own work", key: "PR-43", root_id: item, status,
+    waiting_for: status === "waiting" ? { type: "decision" } : undefined };
+  const now = Date.now();
+  const ask = { ...agentAsk, created_at: new Date(now - 20 * 60_000).toISOString(),
+    escalates_at: new Date(now + 40 * 60_000).toISOString() };
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, agents: [chief, { ...mapLead, ...flags, work: [own] }] };
+    if (view === "work") return { as_of: position, items: [entry, own] };
+    if (view === "waits") return { items: [ask] };
+  });
+  show();
+  const card = (await screen.findAllByText("Own work"))[0]!.closest("article")!;
+  expect(within(card).getByText(state)).toBeVisible();
+  expect(within(card).getByText(/^Asked to review PR-42 · since .+ · Moves on at /)).toBeVisible();
+});
+
 it.each(["graph", "tree"])("shows the oldest open ask per agent in the Team %s and keeps running jobs first", async mode => {
   location.map = "team";
   if (mode === "tree") location.tree = true;
@@ -3367,6 +3452,24 @@ it.each(["graph", "tree"])("shows the oldest open ask per agent in the Team %s a
   for (const name of [mapAgent.name, busy.name]) {
     expect(screen.getAllByText(name)[0]!.closest("article")).toHaveTextContent("In progress");
   }
+});
+
+it.each(["viewer", "stopped"])("shows agent requests in a read-only List (%s) without personal actions", async mode => {
+  enableReviews();
+  role = mode === "viewer" ? "viewer" : "owner";
+  mapResponses(view => {
+    if (view === "workspace" && mode === "stopped") return { ...place,
+      stopped: { at: "2026-12-24T00:00:00Z", reason: "Paused" } };
+    if (view === "work") return { as_of: position, items: [{ ...entry, status: "waiting", approval_review: review }] };
+    if (view === "waits") return { items: [agentAsk, { item, id: askId, to: person, kind: "question" }],
+      needs_you: { member, partial: false, items: [wideQuestion] } };
+  });
+  show();
+  expect(await screen.findByRole("link", { name: /^Asked to review PR-42 · since / })).toBeVisible();
+  expect(screen.queryByRole("list", { name: "Needs you" })).toBeNull();
+  expect(screen.queryByText(/Waiting for you/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /Review|Answer|Create work/ })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Review" })).toBeNull();
 });
 
 it("links the agent's ask in List and updates its escalation without a reload", async () => {
@@ -4990,6 +5093,23 @@ it("separates the cost of the item from incomplete parts without displaying a fa
   show();
   expect(await screen.findByText(/0\.000001 credits/)).toBeVisible();
   expect(screen.getByText("Its parts").closest("div")).toHaveTextContent(/Unknown$/);
+});
+
+it("directs a failed copy to Create work when the original reviewer is unavailable", async () => {
+  location.item = item;
+  status = "completed";
+  planning = { revision: 12, reviewer: lead };
+  response = 400;
+  refusal = "copy_reviewer_unavailable";
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Use as new work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.selectOptions(await dialog.findByRole("combobox"), agent.id);
+  await user.click(dialog.getByRole("button", { name: "Create work" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent(
+    "The original reviewer is unavailable. Start a new item from the workspace page instead.",
+  );
 });
 
 it.each(["canceled", "completed", "rejected", "failed"])("offers %s work as a new item, with a fresh assignee", async state => {

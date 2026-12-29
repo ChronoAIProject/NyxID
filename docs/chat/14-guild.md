@@ -1163,11 +1163,18 @@ defaults on the page.
 Both draft tools accept optional daily_starts, a number up to 100,000 or
 `unlimited`. Omission preserves an existing draft's choice. The page uses the
 same default on creation. Owners and admins can change the start count and
-credit limits in workspace settings at the current revision. Preserve the
-rolling window and all other limits.
+credit limits in workspace settings at the current revision. They can
+also set `limits.max_depth` (1 to 10 levels below a goal) and
+`limits.max_children` (1 to 100 direct parts per step, open and closed).
+For unset fields the workspace view uses the service defaults of 4 and 20.
+It reports the limits for work created by NyxID agents
+separately in `agent_limits`. Send only edited limits to `updateWorkspace`.
+Preserve the rolling window and all other limits.
 
 In private chat `nyxid__workspace_settings` reads the current limits for
-an entered workspace. Changes use a sealed ten-minute review. The signed-in
+an entered workspace. It accepts `max_depth` and `max_children` in the
+same ranges as the page, alongside starts and spending. Changes use
+a sealed ten-minute review. The signed-in
 owner or administrator clicks once to change any combination of limits.
 In Ask every time this is the approval itself. Auto and Full access show a
 button. The delegated reader can only read, including for decreases.
@@ -1180,6 +1187,9 @@ Require `assistant:workspace-spending-v1` across serving replicas before
 preparing a change to spending in chat. A spending review has separate
 before and after settings without the top-level count fields required by
 older readers. Older reviews of starts retain their original format.
+A review that changes a split limit keeps `split_before` and `split_after`
+alongside a nested `usage` change. Neither of the older formats can read
+that review, so older servers and pages cannot apply only part of it.
 Neither plan storage nor workspace settings need migration.
 
 The server sets the limit when creating the workspace,
@@ -2636,7 +2646,10 @@ planning rights, agent access and independence. During `in_review`, Guild
 cancels the open request and asks the replacement in the same round.
 It refuses `none` with 409 `invalid_state`. A stale revision returns 412
 `changed` and the page reads the item again. A 400 or 422 field error under
-`/review` returns `reviewer_unavailable`. A conflict of interest returns
+`/review` returns `reviewer_unavailable` only for `set_review`. When a copy
+inherits an unavailable reviewer, the same field error returns 400
+`copy_reviewer_unavailable` so older pages show a validation message.
+Other actions keep their usual error handling. A conflict of interest returns
 `not_independent`. A permission denial returns 403 `refused` and a missing
 person returns 403 `person_required`.
 
@@ -2977,10 +2990,11 @@ It seals the request with the link, owner and generation, retains the same
 key across retries and clears the ciphertext after binding. The owner
 erasure fence serializes reservations. Count the immutable links themselves
 toward 20 direct children per parent and 100 descendants per root across
-rounds. A goal has at most six levels below it, enough for departments
-below departments and a part that a second department takes over. A new
-workspace gets the same limit; one made earlier keeps its own, narrower
-one. Explain an exhausted part allowance before
+rounds. NyxID agents create work with at most six levels below a goal
+and 20 direct parts per step. The lower of the workspace and item limits
+applies. New workspaces created here start at six levels. Raising the
+workspace limits does not raise the agents' own limits.
+Explain an exhausted part allowance before
 asking for another part. The service can still enforce narrower limits on
 existing items. A repeat of the last reservation on the same turn can
 still retrieve its receipt. Require consistent ancestry and reject an

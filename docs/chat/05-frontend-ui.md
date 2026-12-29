@@ -971,14 +971,20 @@ both let the last owner choose **Hand over and leave**. Show a single
 successor by name and leave multiple choices unselected. If only the
 promotion succeeds, say so and require a fresh review before another try.
 
-Workspace settings let an administrator or owner edit starts and, in a
-credit workspace, [spending limits](14-guild.md#assistant-workspaces).
+Workspace settings let an administrator or owner edit starts, how work
+can be split and, in a credit workspace, [spending limits](14-guild.md#assistant-workspaces).
+Show **Levels below a goal** and **Parts of one step** when the server
+supplies the respective [split limits](14-guild.md#workspace-setup-in-chat).
+Explain each field and show the agent limit in the same help text when
+the entered value exceeds it. Preserve existing values outside the editor
+range. Save only edited limits.
 Label the actual rolling window. Show the highest allowed value from the
 deployment meter when available. Only starts offer **No limit**, where
 supported. Manual creation and the setup editor use the existing starts
 range. Show the cost implication and every old and new value on the
-signed-in chat action. Keep a spending review distinct from a start-only
-review so an older page cannot confirm a change it did not display.
+signed-in chat action. Keep reviews that change split limits distinct
+from spending and start-only reviews. A page that cannot display the
+whole change offers no confirmation.
 For work held by a limit, prefer the item's reported limit, its scope, visible use and time
 when room returns. Fall back to the full meters in Activity and work
 details when a precise reason is absent.
@@ -1339,6 +1345,9 @@ or decision addressed to this person links to its action on the work page.
 The decision dialog shows the reason, including a spending limit, and any
 details before the person chooses an option.
 The List shares the Board's open question read and automatic page limit.
+Everyone who can read the workspace sees open requests to agents in List,
+including viewers and readers of stopped workspaces. Only people who can
+act see **Needs you**, **Waiting for you** and the response controls.
 
 At the top of List, **Needs you** shows each request once, oldest first.
 It closes when empty. Each row gives the request, when it arrived, any
@@ -1419,9 +1428,10 @@ With no coordinator, show unplaced requests above the departments.
 For a personal request, **Waiting for you** opens the same **Review**
 action as the List, even when the work is outside the recent pages.
 Keep the worker's own task and agent-directed waits on the worker.
-In both Team views, an agent with no higher priority status shows the oldest
-open request addressed to it, with the same time and handoff as List and a
-count of additional requests. A running job or active run takes precedence.
+In both Team views, show the oldest open request addressed to an agent
+below its state, with the same time and handoff as List and a count of
+additional requests. Keep the request visible while the agent is busy,
+waiting, disabled, disconnected or offline. Omit **Idle** on a request.
 An agent without its own task links to the requested item. A review count
 alone shows **Review requested**.
 
@@ -1534,6 +1544,8 @@ Resume both warn that actions the agent already took may repeat. An open decisio
 offers only its supplied choices. Reassignment and routing require a worker.
 **Use as new work** on a closed item shows the goal, criteria, review
 and expected values. Choose a fresh recipient and optional due date.
+If the original reviewer is unavailable, return to the workspace and
+choose **Create work**. A fresh item does not inherit the review.
 The new item links to its source when that reference can be read.
 The private chat review uses the same form or offers **Start again**
 for eligible failures.
