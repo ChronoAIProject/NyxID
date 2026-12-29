@@ -770,6 +770,7 @@ fn delegated_read_denied_path(path: &str) -> bool {
             // polling keeps its rule above; the handler requires exact API-key
             // identity for v2 and refuses delegated principals.
             | ["approvals", "requests", _, "status"]
+            | ["workspace-requests", _]
             | ["nyxbot", "responses", _]
             | ["nyxbot", "responses", _, "events"]
             | ["users", "me", "oauth-consent-requests", _]
@@ -2886,6 +2887,7 @@ mod tests {
     fn delegated_account_read_rejects_every_denied_class_and_protocol_get() {
         let headers = HeaderMap::new();
         let denied_paths = [
+            "/api/v1/workspace-requests/request-id",
             "/api/v1/admin/users",
             "/api/v1/keys/service-id/monitoring",
             "/api/v1/ssh/service-id",
