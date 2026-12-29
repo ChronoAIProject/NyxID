@@ -656,3 +656,41 @@ async fn edit_work_proposal_requires_current_open_work_and_explicit_revision() {
     assert!(remote.lock().unwrap().writes.is_empty());
     f.state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn edit_work_proposal_refuses_text_a_person_cannot_see_or_must_not_share() {
+    let (mut f, _) = tests::fixture().await;
+    let (_server, remote) = mock(&mut f, AccessMode::Nyxmode).await;
+    remote.lock().unwrap().status = "queued";
+    let secret = format!("Use nyxid_ag_{}", "0123456789abcdef".repeat(4));
+    for bad in [
+        "Pay \u{202e}0001\u{202c} to the vendor",
+        "Send it\u{e0061}\u{e0062}",
+        "Send\u{8} it",
+        &secret,
+    ] {
+        for (path, fields) in [
+            ("title", json!({"title":bad})),
+            ("goal", json!({"goal":bad})),
+            (
+                "acceptance_criteria[1]",
+                json!({"acceptance_criteria":["Fine",bad]}),
+            ),
+        ] {
+            let mut args =
+                json!({"workspace_id":WS,"operation":"edit_work","item":"ST-1","revision":7});
+            args.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let result = Box::pin(propose(&f.state, &f.chat, "workspace_action", &args)).await;
+            // A line break or a control character in a title is no valid name.
+            assert!(
+                matches!(&result, Err(Error::Plan { path: p, .. }) if p == path)
+                    || (path == "title" && result == Err(Error::Invalid)),
+                "{path}: {result:?}"
+            );
+        }
+    }
+    assert!(remote.lock().unwrap().writes.is_empty());
+    f.state.db.drop().await.unwrap();
+}

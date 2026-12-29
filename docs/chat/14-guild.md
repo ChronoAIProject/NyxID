@@ -172,6 +172,8 @@ once before sending. Archive is destructive. Restore and repeat are
 changes. For `edit_work`, supply an open item's key or ID, the revision
 read and only the changed title, goal or acceptance criteria. Seal those
 exact values and the restart choice. Show them in full before submission.
+Refuse proposed text with credentials or with characters that hide or
+reorder it.
 Auto and Full access show a single button. Ask every time requires an
 approval card. The approval itself sends the request when the mode calls for
 approval. In other modes the person uses a single action button.
@@ -2598,8 +2600,8 @@ edit during an open decision. A stale write returns 412 `changed`.
 
 Derive distinct keys for the update and [guidance](#messages-to-a-working-agent)
 from one action key. A successful save returns `ok: true` with `agent` set to
-`none` for no run, `told` for accepted guidance or `not_told` for a delivery
-failure. Retry the exact edit with the same key. The replayed save supplies
+`none` when no agent holds a run any more, `told` for accepted guidance or
+`not_told` for a delivery failure. Retry the exact edit with the same key. The replayed save supplies
 the same goal, revision and timestamp for the message.
 
 The item page sends `set_review` to replace an existing reviewer or lead
