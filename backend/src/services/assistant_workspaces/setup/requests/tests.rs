@@ -1,3 +1,5 @@
+mod refusals;
+
 use super::*;
 use crate::{
     handlers::assistant_workspaces as http,
