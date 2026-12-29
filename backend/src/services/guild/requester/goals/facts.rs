@@ -354,13 +354,14 @@ async fn involved(
 
 // The holder can read a direct blocker even without workspace-wide read
 // permission. Do not fetch questions, runs or other details on that path.
-async fn related_result(
+async fn held_page(
     state: &AppState,
     thread: &AssistantConversation,
     share: &Share,
     a: &Access,
     key: &str,
     offset: usize,
+    assignment: bool,
 ) -> AppResult<Value> {
     let run = contacts::held(&state.db, thread, share)
         .await?
@@ -376,6 +377,22 @@ async fn related_result(
         || held.fence.map(|f| f.0 as i64) != run.fence
     {
         return Err(unavailable());
+    }
+    if assignment {
+        if held.id.as_str() != key && held.key != key {
+            return Err(unavailable());
+        }
+        let text = json!({"title":held.title,"goal":held.goal,"acceptance_criteria":held.acceptance_criteria}).to_string();
+        if team::workspace_credential(&text).is_some() {
+            return Ok(json!({"assignment":"[withheld]"}));
+        }
+        contacts::held(&state.db, thread, share)
+            .await?
+            .ok_or_else(invalid)?;
+        let (page, next) = text_page(&text, offset)?;
+        return Ok(
+            json!({"revision":held.revision,"assignment_json":page,"next_assignment_offset":next}),
+        );
     }
     let w = client
         .get_work_item(&a.workspace, key)
@@ -399,10 +416,11 @@ async fn related_result(
     contacts::held(&state.db, thread, share)
         .await?
         .ok_or_else(invalid)?;
-    result_page(&json!(result).to_string(), offset)
+    let (page, next) = text_page(&json!(result).to_string(), offset)?;
+    Ok(json!({"result_json":page,"next_result_offset":next}))
 }
 
-fn result_page(text: &str, offset: usize) -> AppResult<Value> {
+fn text_page(text: &str, offset: usize) -> AppResult<(String, Option<usize>)> {
     // Scan for secrets before splitting. Bound the encoded page including
     // escaping the JSON a second time in the tool response.
     let mut chars = text.chars().skip(offset).peekable();
@@ -424,7 +442,7 @@ fn result_page(text: &str, offset: usize) -> AppResult<Value> {
         chars.next();
     }
     let next = chars.peek().map(|_| offset + page.chars().count());
-    Ok(json!({"result_json":page,"next_result_offset":next}))
+    Ok((page, next))
 }
 
 pub(super) async fn read(
@@ -436,6 +454,11 @@ pub(super) async fn read(
     args: &Value,
 ) -> AppResult<Value> {
     if name == "guild_get_work" {
+        if args.get("assignment_offset").is_some()
+            && (args.get("result_offset").is_some() || args["comments"] == true)
+        {
+            return Err(invalid());
+        }
         if args["comments"] == true {
             let View::Agent(a) = &view else {
                 return Err(invalid());
@@ -656,7 +679,8 @@ pub(super) async fn read(
             let normalized =
                 operations::Search::normalized(args["item"].as_str().ok_or_else(invalid)?);
             let key = normalized.as_str();
-            if let Some(value) = args.get("result_offset") {
+            let assignment = args.get("assignment_offset");
+            if let Some(value) = assignment.or_else(|| args.get("result_offset")) {
                 let offset = value
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())
@@ -664,7 +688,16 @@ pub(super) async fn read(
                 let View::Agent(a) = view else {
                     return Err(unavailable());
                 };
-                return Box::pin(related_result(state, thread, &a.share, a, key, offset)).await;
+                return Box::pin(held_page(
+                    state,
+                    thread,
+                    &a.share,
+                    a,
+                    key,
+                    offset,
+                    assignment.is_some(),
+                ))
+                .await;
             }
             let w = match view {
                 View::Agent(a) => {

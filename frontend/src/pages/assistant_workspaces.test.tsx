@@ -71,6 +71,7 @@ const link = { id: "inv_00000000000000000000000000", role: "member", expires_at:
 const secret = "b".repeat(43);
 let refusal: string;
 let response: number;
+let delivery: "none" | "told" | "not_told";
 let stream: ReadableStreamDefaultController<Uint8Array>;
 let signal: AbortSignal | null | undefined;
 
@@ -132,6 +133,7 @@ beforeEach(() => {
   options = [];
   actions = [];
   response = 200;
+  delivery = "none";
   refusal = "already_answered";
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
     seen.push(endpoint);
@@ -156,6 +158,7 @@ beforeEach(() => {
       const sent = JSON.parse(String(init.body));
       keys.push(sent.key);
       actions.push(sent.action);
+      if (sent.action.kind === "edit_work") return Response.json(response === 200 ? { ok: true, agent: delivery } : { error: refusal }, { status: response });
       if (sent.action.kind === "set_review" || (sent.action.kind === "copy" && response !== 200))
         return Response.json(response === 200 ? { ok: true } : { error: refusal }, { status: response });
       if (sent.action.kind === "create" && response === 0) throw new TypeError("Lost reply");
@@ -547,6 +550,134 @@ it.each([
   const button = { name: "Change reviewer" };
   if (offered) expect(await screen.findByRole("button", button)).toBeVisible();
   else expect(screen.queryByRole("button", button)).toBeNull();
+});
+
+async function openEdit() {
+  location.item = item;
+  planning = { originator: member, revision: 7, edit_work: "active", goal: "Draft", acceptance_criteria: ["First\nline"], ...planning };
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  return within(await screen.findByRole("dialog", { name: "Edit work" }));
+}
+
+it("edits the assignment at the opened revision and starts again by default", async () => {
+  status = "working";
+  const dialog = await openEdit();
+  const save = dialog.getByRole("button", { name: "Save" });
+  expect(save).toBeDisabled();
+  fireEvent.change(dialog.getByLabelText("Title"), { target: { value: "Edited" } });
+  fireEvent.change(dialog.getByLabelText("Goal"), { target: { value: "Publish" } });
+  await userEvent.click(dialog.getByRole("button", { name: "Add criterion" }));
+  await userEvent.type(dialog.getByLabelText("Criterion 2"), "Second");
+  expect(dialog.getByText("The agent stops and starts again with the new text.")).toBeVisible();
+  await userEvent.click(save);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(actions).toEqual([{ kind: "edit_work", item, revision: 7, title: "Edited", goal: "Publish",
+    acceptance_criteria: ["First\nline", "Second"], restart: true }]);
+});
+
+it("only tells the agent when the new start is not wanted", async () => {
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), ".");
+  await userEvent.click(dialog.getByLabelText("Start again with the new text"));
+  expect(dialog.getByText("The agent will get the new text and continue working.")).toBeVisible();
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "edit_work", item, revision: 7, goal: "Draft." }]));
+});
+
+it("saves at a newer revision without another look when nobody changed the text", async () => {
+  response = 412;
+  refusal = "changed";
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " two");
+  planning = { ...planning, revision: 8, edit_work: "paused" };
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(dialog.queryByRole("checkbox")).toBeNull());
+  expect(dialog.queryByRole("alert")).toBeNull();
+  expect(dialog.queryByText("Latest version")).toBeNull();
+  response = 200;
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions[1]).toEqual({ kind: "edit_work", item, revision: 8, goal: "Draft two" }));
+});
+
+it("retries the saved edit with the original key and only the changed field", async () => {
+  delivery = "not_told";
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " again");
+  planning = { ...planning, revision: 8, goal: "Draft again" };
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("The text was saved, but the agent wasn’t told.");
+  response = 409;
+  const retry = dialog.getByRole("button", { name: "Tell the agent again" });
+  await userEvent.click(retry);
+  await waitFor(() => expect(actions).toHaveLength(2));
+  await waitFor(() => expect(retry).toBeEnabled());
+  response = 200;
+  delivery = "told";
+  await userEvent.click(retry);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const patch = { kind: "edit_work", item, revision: 7, goal: "Draft again", restart: true };
+  expect(actions).toEqual([patch, patch, patch]);
+  expect(keys[0]).toBeTruthy();
+  expect(new Set(keys).size).toBe(1);
+});
+
+it("shows the new text beside the entire draft after a stale edit", async () => {
+  response = 412;
+  refusal = "changed";
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Title"), " now");
+  await userEvent.type(dialog.getByLabelText("Goal"), " updated");
+  fireEvent.change(dialog.getByLabelText("Criterion 1"), { target: { value: "Keep me" } });
+  planning = { ...planning, revision: 8, title: "Current title", goal: "Current goal", acceptance_criteria: ["Current check"] };
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  expect(await dialog.findByText("Current title")).toBeVisible();
+  expect(dialog.getByText("Current goal")).toBeVisible();
+  expect(dialog.getByText("Current check")).toBeVisible();
+  expect(dialog.getByLabelText("Title")).toHaveValue("Prepare notes now");
+  expect(dialog.getByLabelText("Goal")).toHaveValue("Draft updated");
+  expect(dialog.getByLabelText("Criterion 1")).toHaveValue("Keep me");
+  expect(actions).toHaveLength(1);
+  expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+  response = 200;
+  await userEvent.click(dialog.getByRole("button", { name: "Keep my changes" }));
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions[1]).toEqual({ kind: "edit_work", item, revision: 8,
+    title: "Prepare notes now", goal: "Draft updated", acceptance_criteria: ["Keep me"], restart: true }));
+});
+
+it("explains that a paused agent gets the edit on its next run", async () => {
+  status = "waiting";
+  planning = { edit_work: "paused" };
+  const dialog = await openEdit();
+  expect(dialog.getByText("The work stays paused. The agent gets the new text on its next run.")).toBeVisible();
+  expect(dialog.queryByRole("checkbox")).toBeNull();
+  await userEvent.click(dialog.getByRole("button", { name: "Remove criterion 1" }));
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "edit_work", item, revision: 7, acceptance_criteria: [] }]));
+});
+
+it("allows a planner to edit during a decision and keeps refused text", async () => {
+  status = "waiting";
+  planning = { edit_work: "idle", waiting_for: { type: "decision" } };
+  const dialog = await openEdit();
+  response = 403;
+  refusal = "refused";
+  await userEvent.type(dialog.getByLabelText("Goal"), " later");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("You don’t have access to this workspace or action.");
+  expect(dialog.getByLabelText("Goal")).toHaveValue("Draft later");
+});
+
+it.each([
+  { originator: undefined }, { status: "completed" }, { status: "failed" }, { status: "canceled" }, { status: "archived" },
+  { closed_at: "2026-12-24T00:00:00Z" }, { revision: undefined }, { edit_work: undefined },
+])("hides Edit for closed or unsupported work and non-planners %j", async fields => {
+  location.item = item;
+  planning = { originator: member, revision: 7, edit_work: "idle", ...fields };
+  show();
+  await screen.findByRole("heading", { name: entry.title });
+  expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
 });
 
 async function openReviewer() {

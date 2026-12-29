@@ -1033,6 +1033,24 @@ the line shows a future handoff time and the contact's name when available.
 If the contact made the request, the line says when it ends without an answer.
 The line updates at both deadlines without a reload.
 
+On open work, show **Edit** to a planner in a writable workspace when the
+item has a revision and the server reports `edit_work`. The dialog keeps
+the title, goal and individual acceptance criteria at the opened revision.
+On a conflict show the latest text alongside the draft. Let the person
+keep their changes against the new revision before saving again.
+
+**Start again with the new text** is available and chosen during an active
+run. Without it the agent gets the change as a message and continues.
+A newer revision with the same text needs no review.
+For a paused run explain that the agent gets the change on its next run.
+If delivery fails after saving, say the text was saved and offer **Tell
+the agent again** with the original request and key. See
+[Messages to a working agent](14-guild.md#messages-to-a-working-agent).
+
+A private chat edit shows the work key, revision, exact proposed text and
+any restart request. Show an empty criteria list as removal. Only the
+signed-in person's click on the button or approval card saves the edit.
+
 On open work with a known reviewer or lead review and a revision, the
 originator, department lead, administrator or owner can **Change reviewer**
 in a writable workspace. The choices exclude the current reviewer, the one

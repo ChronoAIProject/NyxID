@@ -15,6 +15,7 @@ pub(super) async fn target(
     ws: &WorkspaceId,
     item: &WorkItemId,
     run: &RunId,
+    edited_run: Option<RunState>,
 ) -> Result<Target> {
     #[derive(Deserialize)]
     struct Current {
@@ -31,14 +32,55 @@ pub(super) async fn target(
     if &current.id != run || &current.work_item_id != item {
         return Err(Error::Missing);
     }
+    let eligible = match edited_run {
+        Some(expected) => current.state == expected,
+        None => current.state == RunState::Active && current.accepts_guidance,
+    };
     match current.holder {
-        Party::Agent(agent) if current.state == RunState::Active && current.accepts_guidance => {
-            Ok(Target {
-                run: current.id,
-                agent,
-            })
-        }
+        Party::Agent(agent) if eligible => Ok(Target {
+            run: current.id,
+            agent,
+        }),
         _ => Err(Error::Reason(StatusCode::CONFLICT, "guidance_ended")),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Saved {
+    pub(super) id: WorkItemId,
+    pub(super) run_id: Option<RunId>,
+    pub(super) paused_run_id: Option<RunId>,
+    revision: Revision,
+    updated_at: Timestamp,
+    goal: String,
+}
+
+pub(super) enum Note {
+    Direct(String),
+    Edit { saved: Saved, restart: bool },
+}
+
+impl Note {
+    fn body(self, member: &MemberId) -> SendGuidance {
+        let (message, restart) = match self {
+            Self::Direct(message) => (message, false),
+            Self::Edit { saved, restart } => {
+                let intro = format!(
+                    "Member {member} edited the work item at {} (revision {}). The new text replaces the earlier assignment. If the work item shows a higher revision, follow that revision. Read the current title and acceptance criteria on the work item.",
+                    saved.updated_at.0, saved.revision.0
+                );
+                let message = text(format!("{intro}\nNew goal: {}", saved.goal), 8000)
+                    .unwrap_or_else(|_| {
+                        format!("{intro} Please read the new goal on the work item.")
+                    });
+                (message, restart)
+            }
+        };
+        SendGuidance {
+            text: message,
+            to: Recipient::Worker,
+            restart,
+        }
     }
 }
 
@@ -48,14 +90,9 @@ pub(super) async fn send(
     ws: &WorkspaceId,
     item: WorkItemId,
     run: RunId,
-    message: String,
+    note: Note,
     key: Uuid,
 ) -> Result<Value> {
-    let body = SendGuidance {
-        text: text(message, 8000)?,
-        to: Recipient::Worker,
-        restart: false,
-    };
     let member = leave::membership(state, person, ws)
         .await?
         .filter(|m| matches!(m.role, Some(Role::Member | Role::Admin | Role::Owner)))
@@ -63,7 +100,13 @@ pub(super) async fn send(
 
     // Guild addresses the item, not a run. Recheck as late as possible.
     // A successful write still means pending until the worker takes it.
-    target(state, person, ws, &item, &run).await?;
+    let edited_run = match &note {
+        Note::Direct(_) => None,
+        Note::Edit { saved, .. } if saved.run_id.is_some() => Some(RunState::Active),
+        Note::Edit { .. } => Some(RunState::Paused),
+    };
+    target(state, person, ws, &item, &run, edited_run).await?;
+    let body = note.body(&member.member_id);
     let mut request = call(state, "sendGuidance", Some(ws), Some(Resource::Item(&item)))?;
     request.request = request
         .request

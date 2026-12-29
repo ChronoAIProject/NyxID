@@ -1058,6 +1058,38 @@ it("keeps the confirmed result when the list retires the button during submissio
   expect(details).toBeVisible();
 });
 
+it("shows the entire sealed edit before sending only the signed decision", async () => {
+  const proposal = "action-" + id;
+  const edit = { item: "wrk_00000000000000000000000001", revision: 7, title: "Revised assignment",
+    goal: "新".repeat(20000), acceptance_criteria: ["First", "Second"], restart: true };
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true, agent: writes.length === 1 ? "not_told" : "told" });
+    }
+    if (endpoint.startsWith(base)) return Response.json({ proposals: [], action_button: proposal });
+    return Response.json({ workspace: "wsp_00000000000000000000000000", name: "Studio", conversation,
+      button: true, operation: "edit_work", edit, key: "ST-1", member: "mem_00000000000000000000000000" });
+  };
+  const actor = mount();
+  expect(await screen.findByText("Revised assignment")).toBeVisible();
+  expect(screen.getByText(edit.goal)).toBeVisible();
+  expect(screen.getByText("First")).toBeVisible();
+  expect(screen.getByText("Second")).toBeVisible();
+  expect(screen.getByText("ST-1").parentElement).toHaveTextContent("ST-1 · Revision 7");
+  expect(screen.getByText("Start again with the new text")).toBeVisible();
+  expect(writes).toHaveLength(0);
+  await actor.click(click("Save changes"));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]!.data.action).toEqual({ kind: "workspace_action", proposal, expected: "edit_work" });
+  expect(await screen.findByText("The text was saved, but the agent wasn’t told.")).toBeVisible();
+  await actor.click(click("Tell the agent again"));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1]!.data.key).toEqual(writes[0]!.data.key);
+  expect(writes[1]!.data.action).toEqual({ kind: "edit_work", ...edit });
+  await waitFor(() => expect(screen.queryByText("Tell the agent again")).toBeNull());
+});
+
 it.each(["archive", "restore", "remove_agent", "restore_agent"] as const)("applies %s once in the private chat with a signed click", async operation => {
   const proposal = "action-" + id;
   let reads = 0;

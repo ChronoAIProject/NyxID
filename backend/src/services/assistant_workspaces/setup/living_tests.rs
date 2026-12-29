@@ -100,6 +100,14 @@ impl Service {
                 self.writes.push(json!("restored"));
                 return ok(json!({"id":AGENT}));
             }
+            if req.method == "PATCH" && suffix == format!("/work-items/{ITEM}") {
+                assert_eq!(req.headers["if-match"], r#""7""#);
+                let body: Value = req.body_json().unwrap();
+                self.writes.push(body.clone());
+                return ok(
+                    json!({"id":ITEM,"goal":body["goal"],"revision":8,"updated_at":"2026-12-27T16:00:00Z"}),
+                );
+            }
             if req.method == "PATCH" {
                 assert_eq!(suffix, "");
                 assert_eq!(
@@ -594,6 +602,95 @@ async fn a_stale_repeat_returns_current_work_without_creating_an_action() {
         json!({"id":ITEM,"status":"failed","revision":7,"closed":true})
     );
     assert!(answer.get("button_id").is_none());
+    assert!(remote.lock().unwrap().writes.is_empty());
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn edit_work_seals_exact_text_until_one_signed_click_in_each_mode() {
+    for mode in [
+        AccessMode::Nyxmode,
+        AccessMode::Autopilot,
+        AccessMode::AskEveryTime,
+    ] {
+        let (mut f, person) = tests::fixture().await;
+        let (_server, remote) = mock(&mut f, mode).await;
+        remote.lock().unwrap().status = "queued";
+        let fields = json!({"title":"A new title","goal":"界".repeat(20000),"acceptance_criteria":["First\nsecond","Third"]});
+        let mut args = json!({"workspace_id":WS,"operation":"edit_work","item":"ST-1","revision":7,"restart":true});
+        args.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let (prepared, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+            &f.state, &f.chat, TOOL, &args,
+        ))
+        .await;
+        assert!(!error, "{prepared}");
+        let card = mode == AccessMode::AskEveryTime;
+        assert!(
+            prepared[if card {
+                "button_id"
+            } else {
+                "acknowledgement_id"
+            }]
+            .is_null()
+        );
+        let id = prepared[if card {
+            "acknowledgement_id"
+        } else {
+            "button_id"
+        }]
+        .as_str()
+        .unwrap();
+        let query =
+            serde_json::from_value(json!({"view":"workspace_action","proposal":id})).unwrap();
+        let review = Box::pin(operations::read(&f.state, person, query))
+            .await
+            .unwrap();
+        assert_eq!(review["operation"], "edit_work");
+        assert_eq!(review["button"], !card);
+        assert_eq!(review["edit"]["item"], ITEM);
+        assert_eq!(review["edit"]["revision"], 7);
+        assert_eq!(review["edit"]["restart"], true);
+        for key in ["title", "goal", "acceptance_criteria"] {
+            assert_eq!(review["edit"][key], fields[key]);
+        }
+        let apply = |op: &str| {
+            let request=serde_json::from_value(json!({"key":Uuid::new_v4(),"action":{"kind":"workspace_action","proposal":id,"expected":op}})).unwrap();
+            Box::pin(operations::change(&f.state, person, request))
+        };
+        assert!(apply("archive").await.is_err());
+        remote.lock().unwrap().revision = 8;
+        assert_eq!(apply("edit_work").await, Err(Error::Changed));
+        remote.lock().unwrap().revision = 7;
+        assert!(remote.lock().unwrap().writes.is_empty());
+        assert_eq!(
+            apply("edit_work").await.unwrap(),
+            json!({"ok":true,"agent":"none"})
+        );
+        assert!(apply("edit_work").await.is_err());
+        assert_eq!(remote.lock().unwrap().writes, vec![fields]);
+        f.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn edit_work_proposal_requires_current_open_work_and_explicit_revision() {
+    let (mut f, _) = tests::fixture().await;
+    let (_server, remote) = mock(&mut f, AccessMode::Nyxmode).await;
+    let mut args = json!({"workspace_id":WS,"operation":"edit_work","item":"ST-1","goal":"New goal","revision":7});
+    let prepare =
+        async |args: Value| Box::pin(propose(&f.state, &f.chat, "workspace_action", &args)).await;
+    assert_eq!(prepare(args.clone()).await, Err(Error::Changed));
+    remote.lock().unwrap().status = "working";
+    args["revision"] = json!(6);
+    let stale = prepare(args.clone()).await.unwrap();
+    assert_eq!(stale["error"], "revision_mismatch");
+    assert_eq!(stale["current"]["revision"], 7);
+    args.as_object_mut().unwrap().remove("revision");
+    assert_eq!(prepare(args.clone()).await, Err(Error::Invalid));
+    args["operation"] = json!("repeat");
+    assert_eq!(prepare(args).await, Err(Error::Invalid));
     assert!(remote.lock().unwrap().writes.is_empty());
     f.state.db.drop().await.unwrap();
 }

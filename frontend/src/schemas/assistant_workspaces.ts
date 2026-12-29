@@ -144,6 +144,7 @@ export const workItem = z.object({
   root_id: itemId.nullish(), department_id: id("dep").nullish(), parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),
   acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
   holds: z.array(z.string()), resume_run: id("run").nullish(),
+  edit_work: z.enum(["active", "paused", "idle"]).optional(),
   guidance: z.object({ run: id("run"), agent: id("agt") }).optional(),
   waiting_for: z.object({ type: z.string(), reason: z.string().nullish(), until: z.string().nullish() }).nullish(),
 });
@@ -251,7 +252,7 @@ type RecurringCommand = {
 export type Action =
   | { kind: "copy"; item: string; revision: number; assignee: string; due_at?: string }
   | { kind: "archive" | "restore"; revision: number }
-  | { kind: "workspace_action"; proposal: string; expected: "archive" | "restore" | "restart" | "copy" | "remove_agent" | "restore_agent"; assignee?: string; due_at?: string }
+  | { kind: "workspace_action"; proposal: string; expected: "archive" | "restore" | "edit_work" | "restart" | "copy" | "remove_agent" | "restore_agent"; assignee?: string; due_at?: string }
   | { kind: "remove_agent" | "restore_agent"; agent: string; revision: number }
   | { kind: "recurring"; command: RecurringCommand }
   | { kind: "recurring"; proposal: string; review: string }
@@ -283,5 +284,6 @@ export type Action =
   | { kind: "resume"; item: string; run: string; revision?: number }
   | { kind: "cancel"; item: string; reason: string; revision?: number }
   | { kind: "answer"; ask: string; text: string }
+  | { kind: "edit_work"; item: string; revision: number; title?: string; goal?: string; acceptance_criteria?: string[]; restart?: boolean }
   | { kind: "set_review"; item: string; revision: number; reviewer: { type: "agent"; id: string } | { type: "me" } | { type: "none" } }
   | { kind: "review"; ask: string; approve: boolean; feedback: string };

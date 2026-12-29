@@ -27,7 +27,12 @@ import { offlineLabel } from "./workspace-map/model";
 const preview = z.object({
   workspace: workspaceId, name: z.string(), conversation: z.string(), button: z.boolean(),
   agent: z.object({ id: id("agt"), name: z.string(), revision: z.number().int().positive() }).optional(),
-  operation: z.enum(["archive", "restore", "copy", "restart", "remove_agent", "restore_agent"]), member: memberId, item: workItem.optional(),
+  key: z.string().optional(),
+  edit: z.object({
+    item: id("wrk"), revision: z.number().int().positive(), title: z.string().optional(), goal: z.string().optional(),
+    acceptance_criteria: z.array(z.string()).optional(), restart: z.boolean(),
+  }).strict().optional(),
+  operation: z.enum(["edit_work", "archive", "restore", "copy", "restart", "remove_agent", "restore_agent"]), member: memberId, item: workItem.optional(),
 });
 type Operation = z.infer<typeof preview>["operation"];
 type Card = { proposal: string; conversation?: string; disabled?: boolean; deny?: () => Promise<unknown>; onResult?: (result: ReactNode) => void };
@@ -49,6 +54,7 @@ function Restored() {
 
 type Choice = { assignee?: string; due_at?: string };
 type Review = {
+  edit?: z.infer<typeof preview>["edit"]; workKey?: string;
   target?: z.infer<typeof preview>["agent"]; operation: Operation; item?: Item; board: Board; me?: string | null; busy: boolean;
   send: (choice: Choice) => void; cancel?: ReactNode;
 };
@@ -124,6 +130,26 @@ function WorkReview({ board, me, item, busy, send, cancel, restart }: Review & {
 function ReviewAction(props: Review) {
   const { t } = useCardTranslation();
   const { operation, item, cancel, busy, send } = props;
+  if (operation === "edit_work") {
+    const { edit, workKey } = props;
+    if (!edit || !workKey) return <Outcome error={null} />;
+    return <>
+      <p className="type-body-strong"><bdi>{workKey}</bdi> · {t("Revision {{number}}", { number: edit.revision })}</p>
+      <div className="max-h-96 space-y-2 overflow-y-auto whitespace-pre-wrap break-words">
+        {edit.title != null && <><p className="type-secondary">{t("Title")}</p><p dir="auto">{edit.title}</p></>}
+        {edit.goal != null && <><p className="type-secondary">{t("Goal")}</p><p dir="auto">{edit.goal}</p></>}
+        {edit.acceptance_criteria && <>
+          <p className="type-secondary">{t("Acceptance criteria")}</p>
+          {edit.acceptance_criteria.length === 0 ? <p>{t("Remove all acceptance criteria")}</p>
+            : <ol className="list-inside list-decimal">{edit.acceptance_criteria.map((text, i) => <li key={i} dir="auto">{text}</li>)}</ol>}
+        </>}
+      </div>
+      {edit.restart && <p className="text-warning">{t("Start again with the new text")}</p>}
+      <div className="flex flex-wrap gap-2">{cancel}
+        <Button type="button" variant="primary" disabled={busy} onClick={() => send({})}>{t("Save changes")}</Button>
+      </div>
+    </>;
+  }
   if (operation === "restart" || operation === "copy") {
     return item ? <WorkReview {...props} item={item} restart={operation === "restart"} /> : <Outcome error={null} />;
   }
@@ -200,21 +226,40 @@ export function WorkspaceLifecycle({ board, workspace }: { board: Board; workspa
     operation={workspace.state === "archived" ? "restore" : "archive"} />;
 }
 
-function Done({ row, item }: { row: z.infer<typeof preview>; item?: string }) {
+function RetryEdit({ board, edit, requestKey }: {
+  board: Board; edit: NonNullable<Review["edit"]>; requestKey: string;
+}) {
   const { t } = useCardTranslation();
+  const retry = useWorkspaceChange(board, { retryEdit: requestKey });
+  if (retry.isSuccess && retry.data !== "not_told") return null;
+  return <>
+    <p role="alert">{t("The text was saved, but the agent wasn’t told.")}</p>
+    <Button type="button" disabled={retry.isPending} onClick={() => retry.mutate({ kind: "edit_work", ...edit })}>
+      {t("Tell the agent again")}
+    </Button>
+  </>;
+}
+
+function Done({ row, session, result }: { row: z.infer<typeof preview>; session: Session; result?: string }) {
+  const { t } = useCardTranslation();
+  if (row.operation === "edit_work" && row.edit) {
+    return <>{result && <RetryEdit board={{ ...session, workspace: row.workspace }} edit={row.edit} requestKey={result} />}
+      <Link to="/assistant/workspaces" search={{ workspace: row.workspace, item: row.edit.item }}>{t("Open work")}</Link>
+    </>;
+  }
   if (row.operation === "remove_agent" || row.operation === "restore_agent") {
     return <>{row.operation === "remove_agent" ? t("Agent removed.") : t("Agent restored.")}{" "}
       <Link to="/assistant/workspaces" search={{ workspace: row.workspace }}>{t("Open workspace")}</Link></>;
   }
   return row.operation === "archive" ? t("Workspace archived.")
     : row.operation === "restore" ? <><p>{t("Workspace restored.")}</p><Restored /></>
-    : <Link to="/assistant/workspaces" search={{ workspace: row.workspace, item: item ?? row.item?.id }}>{t("Open work")}</Link>;
+    : <Link to="/assistant/workspaces" search={{ workspace: row.workspace, item: result ?? row.item?.id }}>{t("Open work")}</Link>;
 }
 
 function Decision({ session, proposal, conversation, disabled, deny, onResult }: Card & { session: Session }) {
   const { t } = useCardTranslation();
   const query = useWorkspaceRead({ ...session, view: "workspace_action", filters: { proposal } }, preview, { staleTime: Infinity });
-  const submit = useWorkspaceChange(session, { onConfirmed: item => query.data && onResult?.(<Done row={query.data} item={item} />) });
+  const submit = useWorkspaceChange(session, { onConfirmed: result => query.data && onResult?.(<Done row={query.data} session={session} result={result} />) });
   const client = useQueryClient();
   const [declining, decline] = useState(false);
   const [failed, fail] = useState(false);
@@ -227,11 +272,11 @@ function Decision({ session, proposal, conversation, disabled, deny, onResult }:
   const row = query.data;
   if (!row || query.isError || row.button !== !deny || (row.button && row.conversation !== conversation) || submit.isError)
     return <><Outcome error={submit.error ?? query.error} />{cancel}</>;
-  if (submit.isSuccess) return <div role="status"><Done row={row} item={submit.data} /></div>;
+  if (submit.isSuccess) return <div role="status"><Done row={row} session={session} result={submit.data} /></div>;
   return <>
     <p className="type-body-strong"><bdi>{row.name}</bdi></p>
     {failed && <p role="alert">{t("Try again")}</p>}
-    <ReviewAction target={row.agent} operation={row.operation} item={row.item} board={{ ...session, workspace: row.workspace }} me={row.member}
+    <ReviewAction edit={row.edit} workKey={row.key} target={row.agent} operation={row.operation} item={row.item} board={{ ...session, workspace: row.workspace }} me={row.member}
       cancel={cancel} busy={busy} send={fields => submit.mutate({ kind: "workspace_action", proposal, expected: row.operation, ...fields }, {
         onSuccess: () => {
           if (deny) {

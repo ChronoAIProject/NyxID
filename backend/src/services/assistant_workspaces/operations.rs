@@ -395,6 +395,7 @@ enum Action {
         approve: bool,
         feedback: String,
     },
+    EditWork(EditWork),
     SetReview {
         item: WorkItemId,
         revision: Revision,
@@ -748,6 +749,8 @@ struct Item {
     fence: Option<Fence>,
     #[serde(skip_serializing)]
     run_id: Option<RunId>,
+    #[serde(skip_serializing)]
+    paused_run_id: Option<RunId>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     guidance: Option<guidance::Target>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -945,6 +948,98 @@ fn text(input: String, limit: usize) -> Result<String> {
         Err(Error::Invalid)
     } else {
         Ok(input)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct EditWork {
+    item: WorkItemId,
+    revision: Revision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acceptance_criteria: Option<Vec<String>>,
+    #[serde(default)]
+    restart: bool,
+}
+
+impl EditWork {
+    fn patch(&self) -> Result<UpdateWorkItem> {
+        if self.title.is_none() && self.goal.is_none() && self.acceptance_criteria.is_none() {
+            return Err(Error::Invalid);
+        }
+        let criteria = self
+            .acceptance_criteria
+            .clone()
+            .map(|list| {
+                if list.len() > 50 {
+                    return Err(Error::Invalid);
+                }
+                list.into_iter()
+                    .map(|c| text(c, 1000))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(UpdateWorkItem {
+            title: self.title.clone().map(|s| name_text(s, 200)).transpose()?,
+            goal: self.goal.clone().map(|s| text(s, 20_000)).transpose()?,
+            acceptance_criteria: criteria,
+            ..Default::default()
+        })
+    }
+
+    async fn save(
+        self,
+        state: &AppState,
+        person: Person,
+        ws: &WorkspaceId,
+        key: Uuid,
+    ) -> Result<Value> {
+        let mut req = call(
+            state,
+            "updateWorkItem",
+            Some(ws),
+            Some(Resource::Item(&self.item)),
+        )?
+        .at_revision(self.revision)?;
+        req.request = req
+            .request
+            .header(
+                "Idempotency-Key",
+                Uuid::new_v5(&key, b"updateWorkItem").to_string(),
+            )
+            .json(&self.patch()?);
+        let bytes = req.send(state, person).await?;
+        let agent = match parse::<guidance::Saved>(&bytes) {
+            Ok(saved) if saved.id == self.item => {
+                let Some(run) = saved.run_id.clone().or_else(|| saved.paused_run_id.clone()) else {
+                    return Ok(json!({"ok":true,"agent":"none"}));
+                };
+                let note = guidance::Note::Edit {
+                    saved,
+                    restart: self.restart,
+                };
+                match guidance::send(
+                    state,
+                    person,
+                    ws,
+                    self.item,
+                    run,
+                    note,
+                    Uuid::new_v5(&key, b"sendGuidance"),
+                )
+                .await
+                {
+                    Ok(_) => "told",
+                    Err(_) => "not_told",
+                }
+            }
+            _ => "not_told",
+        };
+        Ok(json!({"ok":true,"agent":agent}))
     }
 }
 
@@ -1864,6 +1959,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                     workspace.as_ref().ok_or(Error::Invalid)?,
                     &detail.id,
                     run,
+                    None,
                 ))
                 .await
                 .ok();
@@ -1881,6 +1977,13 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 .ok();
             }
             let mut row = value(&detail)?;
+            row["edit_work"] = json!(if detail.run_id.is_some() {
+                "active"
+            } else if detail.paused_run_id.is_some() {
+                "paused"
+            } else {
+                "idle"
+            });
             if contract::available(state).await {
                 row["can_mention_agents"] = json!(true);
             }
@@ -2301,6 +2404,9 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             contract::checked(state, start.send(state, person).await).await?;
             return Ok(json!({"ok":true}));
         }
+        Action::EditWork(edit) => {
+            return Box::pin(edit.save(state, person, ws.ok_or(Error::Invalid)?, key)).await;
+        }
         Action::SetReview {
             item,
             revision,
@@ -2496,14 +2602,18 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             .map_err(|_| Error::Invalid)?;
             (call(state, "createWorkItem", ws, None)?, value(body)?)
         }
-        Action::Guidance { item, run, text } => {
+        Action::Guidance {
+            item,
+            run,
+            text: message,
+        } => {
             return Box::pin(guidance::send(
                 state,
                 person,
                 ws.ok_or(Error::Invalid)?,
                 item,
                 run,
-                text,
+                guidance::Note::Direct(text(message, 8000)?),
                 key,
             ))
             .await;

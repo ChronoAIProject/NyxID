@@ -739,7 +739,9 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     if name == "workspace_action" {
         return object(
             json!({"workspace_id":string(30),
-            "operation":{"type":"string","enum":["archive","restore","repeat","remove_agent","restore_agent"]},
+            "operation":{"type":"string","enum":["archive","restore","repeat","remove_agent","restore_agent","edit_work"]},
+            "title":string(200),"goal":string(20000),"restart":{"type":"boolean"},
+            "acceptance_criteria":{"type":"array","maxItems":50,"items":string(1000)},
             "item":string(64),"agent_id":string(30),"revision":{"type":"integer","minimum":1,"maximum":guild_client::contract::common::HIGHEST}}),
             json!(["workspace_id", "operation"]),
         );
