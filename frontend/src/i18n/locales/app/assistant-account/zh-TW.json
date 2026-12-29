@@ -454,6 +454,7 @@
   "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.": "組織代理程式未能在 24 小時內提交結果。請檢查代理程式設定，然後重新啟動工作。",
   "The organization wallet is suspended.": "組織錢包已暫停。",
   "The organization’s credit or billing setup needs attention.": "組織需要檢查點數或帳單設定。",
+  "The original reviewer is unavailable. Go back to the workspace and choose “Create work” to start a new item.": "原審核人目前無法審核。請返回工作區，選擇「建立工作」來新增工作。",
   "The plan calls for editing. Choose Read and edit to allow it.": "計畫需要編輯檔案。請選擇「讀取和編輯」以允許編輯。",
   "The plan calls for read-only access.": "計畫只需要讀取檔案。",
   "The question changed. Check the current question in Workspaces.": "問題已變更。請到工作區查看最新問題。",

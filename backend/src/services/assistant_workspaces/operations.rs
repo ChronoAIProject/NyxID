@@ -91,9 +91,15 @@ impl From<AppError> for Error {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReviewSource {
+    SetReview,
+    Copy,
+}
+
 impl Error {
     // The remote detail is developer text. Only public problem codes may reach the UI.
-    fn problem(status: StatusCode, bytes: &[u8]) -> Self {
+    fn problem(status: StatusCode, bytes: &[u8], review: Option<ReviewSource>) -> Self {
         #[derive(Deserialize)]
         struct Problem {
             code: String,
@@ -126,15 +132,21 @@ impl Error {
                 .filter(|n| *n <= guild_client::contract::common::HIGHEST);
             return Self::SpendCeiling(maximum);
         }
+        if matches!(status.as_u16(), 400 | 422)
+            && let Some(source) = review
+            && problem
+                .errors
+                .iter()
+                .any(|e| e.field == "/review" || e.field.starts_with("/review/"))
+        {
+            return match source {
+                ReviewSource::SetReview => Self::Reason(status, "reviewer_unavailable"),
+                ReviewSource::Copy => {
+                    Self::Reason(StatusCode::BAD_REQUEST, "copy_reviewer_unavailable")
+                }
+            };
+        }
         let reason = match (status.as_u16(), problem.code.as_str()) {
-            (400 | 422, _)
-                if problem
-                    .errors
-                    .iter()
-                    .any(|e| e.field == "/review" || e.field.starts_with("/review/")) =>
-            {
-                "reviewer_unavailable"
-            }
             (400 | 422, _) if problem.errors.iter().any(|e| e.field == "/source/cron") => {
                 "schedule_cron"
             }
@@ -1100,14 +1112,14 @@ impl Call {
     }
 
     pub(super) async fn send_with(self, bearer: header::HeaderValue) -> Result<Vec<u8>> {
-        self.send_checked(bearer, None).await
+        self.send_checked(bearer, None, None).await
     }
 
     async fn send_directory(self, token: &DirectoryToken) -> Result<Vec<u8>> {
         if token.invalid.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Unavailable);
         }
-        self.send_checked(token.header.clone(), Some(&token.invalid))
+        self.send_checked(token.header.clone(), Some(&token.invalid), None)
             .await
     }
 
@@ -1115,6 +1127,7 @@ impl Call {
         self,
         bearer: header::HeaderValue,
         invalid: Option<&std::sync::atomic::AtomicBool>,
+        review: Option<ReviewSource>,
     ) -> Result<Vec<u8>> {
         let (client, request) = self
             .request
@@ -1134,7 +1147,8 @@ impl Call {
                     .execute(request)
                     .await
                     .map_err(|_| Error::Unavailable)?;
-                if let Some(bytes) = Self::bounded(response, self.success, &bearer, invalid).await?
+                if let Some(bytes) =
+                    Self::bounded(response, self.success, &bearer, invalid, review).await?
                 {
                     return Ok(bytes);
                 }
@@ -1165,6 +1179,7 @@ impl Call {
         success: u16,
         bearer: &header::HeaderValue,
         invalid: Option<&std::sync::atomic::AtomicBool>,
+        review: Option<ReviewSource>,
     ) -> Result<Option<Vec<u8>>> {
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED
@@ -1192,7 +1207,7 @@ impl Call {
             bytes.extend_from_slice(&chunk);
         }
         if failure {
-            let error = Error::problem(status, &bytes);
+            let error = Error::problem(status, &bytes, review);
             if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
                 let delay = crate::services::pool_failover::parse_retry_after(
                     response.headers(),
@@ -2022,6 +2037,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     let directed =
         matches!(&action,Action::Comment{mentioned_agents,..} if !mentioned_agents.is_empty());
     let creating = matches!(action, Action::Create { .. });
+    let review = matches!(action, Action::SetReview { .. }).then_some(ReviewSource::SetReview);
     let restore = matches!(action, Action::RestoreAgent { .. });
     let (mut request, body) = match action {
         Action::LinkAgentKey { agent, key_id } => {
@@ -2590,7 +2606,9 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         .request
         .header("Idempotency-Key", key.to_string())
         .json(&body);
-    let answer = request.send(state, person).await;
+    let answer = request
+        .send_checked(person.bearer(state).await?, None, review)
+        .await;
     let bytes = if directed || conditional {
         contract::checked(state, answer).await?
     } else {
@@ -2612,7 +2630,7 @@ mod contract_tests {
     #[test]
     fn workspace_conflicts_and_named_limits_use_only_known_fields() {
         let read =
-            |v: Value| Error::problem(StatusCode::CONFLICT, &serde_json::to_vec(&v).unwrap());
+            |v: Value| Error::problem(StatusCode::CONFLICT, &serde_json::to_vec(&v).unwrap(), None);
         let reason = |key| Error::Reason(StatusCode::CONFLICT, key);
         for body in [
             json!({"code":"invalid_state","current":"stopped"}),
@@ -2659,7 +2677,8 @@ mod contract_tests {
             assert_eq!(
                 Error::problem(
                     StatusCode::BAD_REQUEST,
-                    &serde_json::to_vec(&problem).unwrap()
+                    &serde_json::to_vec(&problem).unwrap(),
+                    None
                 ),
                 Error::SpendCeiling(expected)
             );

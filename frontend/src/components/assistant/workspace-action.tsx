@@ -34,9 +34,11 @@ type Card = { proposal: string; conversation?: string; disabled?: boolean; deny?
 
 function Outcome({ error }: { error: unknown }) {
   const { t } = useCardTranslation();
-  const limit = error instanceof ApiError && workspaceLimit(error.errorResponse.error);
+  const code = error instanceof ApiError ? error.errorResponse.error : "";
   return <p role="alert" className="type-secondary text-destructive">
-    {limit || t("Check the current workspace and work before trying again.")}
+    {code === "copy_reviewer_unavailable"
+      ? t("The original reviewer is unavailable. Go back to the workspace and choose “Create work” to start a new item.")
+      : workspaceLimit(code) || t("Check the current workspace and work before trying again.")}
   </p>;
 }
 

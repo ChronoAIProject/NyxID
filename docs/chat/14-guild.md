@@ -2580,7 +2580,10 @@ planning rights, agent access and independence. During `in_review`, Guild
 cancels the open request and asks the replacement in the same round.
 It refuses `none` with 409 `invalid_state`. A stale revision returns 412
 `changed` and the page reads the item again. A 400 or 422 field error under
-`/review` returns `reviewer_unavailable`. A conflict of interest returns
+`/review` returns `reviewer_unavailable` only for `set_review`. When a copy
+inherits an unavailable reviewer, the same field error returns 400
+`copy_reviewer_unavailable` so older pages show a validation message.
+Other actions keep their usual error handling. A conflict of interest returns
 `not_independent`. A permission denial returns 403 `refused` and a missing
 person returns 403 `person_required`.
 

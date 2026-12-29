@@ -1498,6 +1498,8 @@ Resume both warn that actions the agent already took may repeat. An open decisio
 offers only its supplied choices. Reassignment and routing require a worker.
 **Use as new work** on a closed item shows the goal, criteria, review
 and expected values. Choose a fresh recipient and optional due date.
+If the original reviewer is unavailable, return to the workspace and
+choose **Create work**. A fresh item does not inherit the review.
 The new item links to its source when that reference can be read.
 The private chat review uses the same form or offers **Start again**
 for eligible failures.
