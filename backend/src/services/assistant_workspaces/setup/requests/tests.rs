@@ -1662,3 +1662,31 @@ async fn a_list_updates_each_department_at_most_once() {
     other["department_id"] = json!("dep_00000000000000000000000001");
     c.start(json!([update(), other])).await;
 }
+
+#[tokio::test]
+async fn review_numbers_stay_exact_in_limits_and_nested_extensions() {
+    let c = Case::new().await;
+    let mut entry = update();
+    for number in [
+        json!(9007199254740992_u64),
+        json!(-9007199254740992_i64),
+        json!(9007199254740993_u64),
+        json!(1e20),
+        json!(-1e20),
+    ] {
+        entry["body"]["extensions"] = json!({"acme/data":[{"value":number}]});
+        c.reject(json!([entry]), "requests[0].body.extensions")
+            .await;
+    }
+    entry["body"] = json!({"limits":{"max_spend_micros_per_root":9007199254740992_u64}});
+    c.reject(json!([entry]), "requests[0].body.limits").await;
+    entry["body"] =
+        json!({"extensions":{"acme/data":[9007199254740991_u64, -9007199254740991_i64, 1.5]}});
+    let id = c.start(json!([entry])).await;
+    let row = stored(&c, &id).await;
+    let data = open(&c.state, &row).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&data.entries[0].body).unwrap(),
+        entry["body"]
+    );
+}

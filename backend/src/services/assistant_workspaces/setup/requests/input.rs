@@ -46,6 +46,9 @@ fn reviewable(value: &Value) -> bool {
     let safe = |s: &str| schema::valid_department_text(s, usize::MAX);
     match value {
         Value::String(s) => safe(s),
+        // Values outside this range are integral even in the floating-point
+        // representation used by JSON decimals and exponents.
+        Value::Number(n) => n.as_f64().is_some_and(|v| v.abs() <= HIGHEST as f64),
         Value::Array(items) => items.iter().all(reviewable),
         Value::Object(fields) => fields.iter().all(|(k, v)| safe(k) && reviewable(v)),
         _ => true,

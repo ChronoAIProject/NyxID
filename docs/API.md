@@ -10814,6 +10814,9 @@ Each entry takes an `operation`, the fields below and a `body` object that
 matches the corresponding Guild contract. Text, including external IDs, push
 URLs and nested extension keys and values, must pass the
 [workspace text checks](chat/14-guild.md#workspace-setup-requests).
+Integers anywhere in the body, including nested extension values, must
+be between −9,007,199,254,740,991 and 9,007,199,254,740,991 inclusive
+so the review page can display them exactly.
 
 | Operation | Required target fields |
 |---|---|
