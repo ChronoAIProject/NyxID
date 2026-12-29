@@ -1386,9 +1386,10 @@ With no coordinator, show unplaced requests above the departments.
 For a personal request, **Waiting for you** opens the same **Review**
 action as the List, even when the work is outside the recent pages.
 Keep the worker's own task and agent-directed waits on the worker.
-In both Team views, an agent with no higher priority status shows the oldest
-open request addressed to it, with the same time and handoff as List and a
-count of additional requests. A running job or active run takes precedence.
+In both Team views, show the oldest open request addressed to an agent
+below its state, with the same time and handoff as List and a count of
+additional requests. Keep the request visible while the agent is busy,
+waiting, disabled, disconnected or offline. Omit **Idle** on a request.
 An agent without its own task links to the requested item. A review count
 alone shows **Review requested**.
 

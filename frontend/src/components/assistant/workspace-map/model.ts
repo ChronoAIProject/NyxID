@@ -187,11 +187,7 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
       text: pending ?? label(item?.waiting_for?.type ?? item?.status ?? "waiting"), tone: "waiting",
     };
     else if (agent.active_runs) activity = { text: t("In progress"), tone: "working" };
-    else if (request) activity = {
-      text: agentAskLine(request.oldest, askedItem?.key, contact, now) + (request.count > 1 ? " +" + (request.count - 1) : ""),
-      tone: "waiting",
-    };
-    else if (agent.local_wait) activity = undefined;
+    else if (agent.local_wait || request) activity = undefined;
     else if (reviewing) activity = { text: t("Review requested"), tone: "waiting" };
     else activity = { text: t("Idle"), tone: "idle" };
     if (task) tasks.set(agent.id, task.id);
@@ -200,6 +196,8 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     rows.push({
       id: agent.id, name: agent.name, kind: agent.chat?.kind, role, computer: row?.computer, product,
       task: task && (jobItem ? task.key + " · " : "") + task.title + more, activity, job,
+      request: request && agentAskLine(request.oldest, askedItem?.key, contact, now) +
+        (request.count > 1 ? " +" + (request.count - 1) : ""),
       wait: personWait && permissionWait ? undefined : agent.local_wait,
     });
   }
