@@ -3241,7 +3241,12 @@ async fn execute_turn_inner(
         None
     };
     let mut continuations = crate::services::assistant_continuation::Continuations::new(
-        if row.guest_model_setup || super::guild::requester::report_only(row) {
+        if row.guest_model_setup
+            || super::guild::requester::report_only(row)
+            || (turn.origin == TurnOrigin::Orchestrator
+                && turn.report_to.is_none()
+                && turn.initiating_message_seq.is_none())
+        {
             0
         } else {
             settings.max_auto_continuations

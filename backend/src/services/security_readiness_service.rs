@@ -175,6 +175,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::guild::READINESS,
     super::guild::VALUES_READINESS,
     super::guild::RESULT_CORRECTION_READINESS,
+    super::guild::TOOL_CHECK_READINESS,
     super::guild::SERVICE_JOBS_READINESS,
     super::guild::JOB_CONTINUATION_READINESS,
     super::guild::CARD_READINESS,

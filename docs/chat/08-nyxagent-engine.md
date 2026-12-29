@@ -1329,6 +1329,19 @@ turns, revokes every thread key and ciphertext, expires cards, disconnects the
 agent's channel bots and keeps read-only threads; a destroyed specialist can be
 deleted with its threads. Deleting a thread deletes only that thread.
 
+For a [standing employee](09-nyxbot-orchestrator.md#7-native-tools),
+only successful creation can start one introduction. It requires a fresh
+positive personal balance or eligible credits for the model. Unknown,
+stale or suspended funding, a personal key and an allowance alone do
+not start it. The ordinary model billing checks still apply.
+
+The specialist pool admits this server turn as an orchestrator start
+with no task or report target. Its transaction requires the exact owned
+home to be empty, idle and free of pending events. The introduction
+instruction is transient. The specialist reply is the first stored
+message. There is no automatic continuation, restart, queued wake-up
+or report to NyxBot. A later visit only reads the existing conversation.
+
 Group chats (`assistant_groups`, `assistant_group_messages`, routes
 `/assistant/nyxagent/groups[/{id}[/messages]]`) hold the owner plus 1–8 agents.
 Server-issued `/assistant?c=<group>` links select the same crew as `?g=<group>`.

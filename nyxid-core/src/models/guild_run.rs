@@ -116,6 +116,9 @@ pub struct Run {
     /// Definite refusals of a structured result, separate from open children.
     #[serde(default)]
     pub value_attempt: i32,
+    /// The single discovery retry is pending until admission advances round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_check_round: Option<i32>,
     /// Only a definite open_children refusal advances this part of the finish key.
     #[serde(default)]
     pub finish_attempt: u32,

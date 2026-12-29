@@ -53,7 +53,8 @@ pub(crate) async fn admit(
         filter.extend(
             doc! {"phase":"settled","conversation_id":thread,"round":m.round-1,
             "has_children":{"$ne":true},"sealed":{"$type":"binData"},
-            "$or":[{"expects_values":true,"value_attempt":{"$gte":1,"$lte":values::MAX_CORRECTIONS}},
+            "$or":[{"tool_check_round":m.round},
+                   {"expects_values":true,"value_attempt":{"$gte":1,"$lte":values::MAX_CORRECTIONS}},
                    {"expects_values":false,"value_attempt":1}]},
         );
         let prior = jobs(db)

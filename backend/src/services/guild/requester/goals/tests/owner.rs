@@ -18,6 +18,10 @@ pub(super) struct Directory {
     left: bool,
     leave_on_read: bool,
     failed: bool,
+    closed_root: bool,
+    missing_team: bool,
+    paged: bool,
+    asks_failed: bool,
     calls: usize,
     hold: Option<(
         tokio::sync::oneshot::Sender<()>,
@@ -165,6 +169,7 @@ impl Directory {
             ]})),
             "/members" => ok(json!({"items":[{"id":id("mem"),"display_name":"Me","active":true}]})),
             "/agents" => ok(json!({"items":[agent]})),
+            "/team" if self.missing_team => ResponseTemplate::new(503),
             "/team" => ok(
                 json!({"coordinator":other(),"agents":[agent],"departments":[],"partial":false,"as_of":"0000000000000000001"}),
             ),
@@ -189,6 +194,8 @@ impl Directory {
                     "from":party(),"to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":now}));
                 ok(json!({"items":items}))
             }
+            "/asks" if self.asks_failed => ResponseTemplate::new(503),
+            "/asks" if self.closed_root => ok(json!({"items":[]})),
             "/asks" => ok(
                 json!({"items":[{"id":id("ask"),"revision":1,"state":"open","work_item_id":id("wrk"),"from":party(),
                 "to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":now}]}),
@@ -209,6 +216,15 @@ impl Directory {
                     return ResponseTemplate::new(503);
                 }
                 match &*status {
+                    "working" if self.paged => {
+                        if !params.contains_key("cursor") {
+                            return ok(json!({"items":[],"next_cursor":"resume"}));
+                        }
+                        assert_eq!(params["cursor"], "resume");
+                        job["assignee"] = json!({"type":"department","id":id("dep")});
+                        ok(json!({"items":[job]}))
+                    }
+                    "working" if self.closed_root => ok(json!({"items":[]})),
                     "working" => ok(json!({"items":[job]})),
                     "completed" => {
                         job["status"] = json!("completed");
@@ -243,6 +259,61 @@ pub(super) async fn service(c: &mut Case) -> (MockServer, Arc<Mutex<Directory>>)
 
 const OPEN: &str = "guild_list_open_work";
 const GET: &str = "guild_get_work";
+
+#[tokio::test]
+async fn open_work_follows_an_empty_page_and_marks_a_missing_department_partial() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let mut query = json!({"workspace":c.goal().await["workspace"]});
+        remote.lock().unwrap().paged = true;
+        let page = c.ok(OPEN, &query).await;
+        assert_eq!(page["items"][0]["key"], "T-1");
+        assert!(page["items"][0]["assigned_to"]["department"].is_null());
+        assert_eq!(page["details_incomplete"], true);
+        assert_eq!(page["partial"], true);
+        assert!(page["next_cursor"].is_string());
+        query["cursor"] = page["next_cursor"].clone();
+        let rest = c.ok(OPEN, &query).await;
+        assert_eq!(rest["items"], json!([]));
+        assert_eq!(rest["waiting_for_you"][0]["question"], "Which option?");
+        assert!(rest["next_cursor"].is_null());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn finished_root_does_not_need_a_team_read_to_verify_an_empty_open_list() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let args = c.goal().await;
+        let selection = args["workspace"].clone();
+        c.ok(CREATE, &args).await;
+        remote.lock().unwrap().closed_root = true;
+        let finished = c
+            .ok(OPEN, &json!({"workspace":selection,"finished":true}))
+            .await;
+        assert_eq!(finished["items"][0]["result"], "Sent.");
+        remote.lock().unwrap().missing_team = true;
+        let query = json!({"workspace":selection});
+        let (result, failed) = c.call(OPEN, &query).await;
+        assert!(!failed, "an empty open page must not depend on team labels");
+        assert_eq!(result["items"], json!([]));
+        assert_eq!(result["waiting_for_you"], json!([]));
+        assert_eq!(result["partial"], false);
+        let history = c
+            .ok(OPEN, &json!({"workspace":selection,"finished":true}))
+            .await;
+        assert_eq!(history["items"][0]["result"], "Sent.");
+        assert!(history["items"][0]["assigned_to"]["name"].is_null());
+        assert_eq!(history["details_incomplete"], true);
+        remote.lock().unwrap().asks_failed = true;
+        assert!(c.call(OPEN, &query).await.1);
+        remote.lock().unwrap().asks_failed = false;
+        remote.lock().unwrap().failed = true;
+        assert!(c.call(OPEN, &query).await.1);
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn open_status_puts_a_question_for_the_person_first_even_on_a_crowded_board() {

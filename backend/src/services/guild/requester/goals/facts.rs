@@ -111,15 +111,27 @@ impl View<'_> {
             Self::Member(m, _) => m.asks(query).await.map_err(|_| unavailable()),
         }
     }
-    async fn details(&self, page: &AgentQuery, query: &AskQuery) -> AppResult<(Team, Page<Ask>)> {
+    async fn details(
+        &self,
+        page: &AgentQuery,
+        query: &AskQuery,
+        empty: bool,
+    ) -> AppResult<(Option<Team>, Page<Ask>)> {
         match self {
             Self::Agent(a) => tokio::try_join!(
                 a.client.get_team(&a.workspace, page),
                 a.client.list_asks(&a.workspace, query)
             )
+            .map(|(team, asks)| (Some(team), asks))
             .map_err(|e| a.error(e)),
+            // Labels are optional for the person's report. The inbox is
+            // independent of the work page and remains a required read.
+            Self::Member(m, _) if empty => {
+                Ok((None, m.asks(query).await.map_err(|_| unavailable())?))
+            }
             Self::Member(m, _) => {
-                tokio::try_join!(m.team(), m.asks(query)).map_err(|_| unavailable())
+                let (team, asks) = tokio::join!(m.team(), m.asks(query));
+                Ok((team.ok(), asks.map_err(|_| unavailable())?))
             }
         }
     }
@@ -712,7 +724,12 @@ pub(super) async fn read(
             items
         } else {
             let mut items = Vec::new();
-            while let Some(status) = OPEN.get(pos.state) {
+            // Short or empty service pages can have a continuation. Keep
+            // the same upper bound of five reads and return any remainder.
+            for _ in 0..OPEN.len() {
+                let Some(status) = OPEN.get(pos.state) else {
+                    break;
+                };
                 let query = WorkItemQuery {
                     status: Some(*status),
                     limit: Some(limit - items.len() as u32),
@@ -733,10 +750,9 @@ pub(super) async fn read(
                     }
                 }
                 pos.cursor = page.next_cursor;
-                if pos.cursor.is_some() {
-                    break;
+                if pos.cursor.is_none() {
+                    pos.state += 1;
                 }
-                pos.state += 1;
                 if items.len() >= limit as usize {
                     break;
                 }
@@ -860,15 +876,20 @@ pub(in crate::services::guild) fn agent_name(
 
 // Only the owner's private view uses "you" and actionable agent IDs.
 // The coordinator can be answering another person or agent.
-fn agent(team: &Team, id: &AgentId, owner: Option<&str>, partial: &mut bool) -> Value {
-    let mut value = json!({"name":agent_name(team,id,partial)});
+fn agent(team: Option<&Team>, id: &AgentId, owner: Option<&str>, partial: &mut bool) -> Value {
+    let mut value = json!({"name":team.and_then(|t|agent_name(t,id,partial))});
     if owner.is_some() {
         value["agent"] = json!(id);
     }
     value
 }
 
-fn participant(team: &Team, owner: Option<&str>, party: &Party, partial: &mut bool) -> Value {
+fn participant(
+    team: Option<&Team>,
+    owner: Option<&str>,
+    party: &Party,
+    partial: &mut bool,
+) -> Value {
     match party {
         Party::Agent(id) => agent(team, id, owner, partial),
         Party::Member(id) if owner == Some(id.as_str()) => json!("you"),
@@ -929,13 +950,20 @@ async fn describe(
         limit: Some(200),
         ..Default::default()
     };
-    let (team, asks) = view.details(&page, &query).await?;
-    if team.coordinator != view.info().coordinator {
+    let (team, asks) = view.details(&page, &query, items.is_empty()).await?;
+    if team
+        .as_ref()
+        .is_some_and(|t| t.coordinator != view.info().coordinator)
+    {
         return Err(unavailable());
     }
-    let mut incomplete = team.partial || team.next_cursor.is_some() || asks.next_cursor.is_some();
+    let mut incomplete = asks.next_cursor.is_some()
+        || (!items.is_empty()
+            && team
+                .as_ref()
+                .is_none_or(|t| t.partial || t.next_cursor.is_some()));
     let mut rows = work_rows(
-        &team,
+        team.as_ref(),
         &asks.items,
         items,
         Some(view.member()),
@@ -995,7 +1023,9 @@ async fn describe(
     }
     // Team snapshots identify participants but do not necessarily include
     // their owners. Join just the visible IDs against one bounded roster.
-    if let Ok(page) = view.agents(&page).await {
+    if !items.is_empty()
+        && let Ok(page) = view.agents(&page).await
+    {
         if matches!(view, View::Member(..)) {
             incomplete |= page.next_cursor.is_some();
         }
@@ -1034,7 +1064,7 @@ async fn describe(
                 qualify(&mut ask["waiting_for"]);
             }
         }
-    } else if matches!(view, View::Member(..)) {
+    } else if !items.is_empty() && matches!(view, View::Member(..)) {
         incomplete = true;
     }
     let mut data = json!({"items":rows,"visibility":view.visibility()});
@@ -1146,7 +1176,7 @@ async fn limit_details(
 }
 
 pub(in crate::services::guild) fn work_rows(
-    team: &Team,
+    team: Option<&Team>,
     asks: &[Ask],
     items: &[WorkItem],
     owner: Option<&str>,
@@ -1159,7 +1189,7 @@ pub(in crate::services::guild) fn work_rows(
         let assigned = match &w.assignee {
             Some(Assignee::Agent(id)) => agent(team, id, owner, partial),
             Some(Assignee::Department(id)) => {
-                let dept = team.departments.iter().find(|d| d.id == *id);
+                let dept = team.and_then(|t| t.departments.iter().find(|d| d.id == *id));
                 *partial |= dept.is_none();
                 json!({"department":dept.map(|d|label(&d.name,80,partial))})
             }

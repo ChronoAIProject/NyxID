@@ -164,7 +164,7 @@ impl Roster {
                     })
                     .collect();
                 for (m, role) in chunk.iter_mut().zip(
-                    organization_directory::check(&state.db, &checks, &[])
+                    organization_directory::check(&state.db, &checks, &[], &[])
                         .await?
                         .roles,
                 ) {

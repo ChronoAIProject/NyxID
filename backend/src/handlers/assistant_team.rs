@@ -1481,6 +1481,9 @@ pub(super) fn action_title(name: &str, decision: Option<&str>) -> &'static str {
 fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String {
     let what = action_title(name, Some(text_arg(args, "decision")));
     let mut details = Vec::new();
+    if name == "spawn_subagent" && args["standing_employee"] == true {
+        details.push("one paid introduction if credits are available".to_owned());
+    }
     for field in [
         "subagent",
         "agent",
@@ -1787,6 +1790,9 @@ async fn execute_authorized_tool_impl(
             Some(prepared)
         } else { None };
         let args = &normalized;
+        if name == "spawn_subagent" && args["standing_employee"] == true {
+            Box::pin(employee::require_owner_request(state, chat, args)).await?;
+        }
         if name == "update_settings" {
             engine::require_enabled(&state.db, &chat.user_id).await?;
             let before = settings::get(&state.db, &chat.user_id).await?;
@@ -2351,6 +2357,9 @@ fn team_services(args: &Value) -> Vec<String> {
         .collect()
 }
 
+#[path = "assistant_team_employee.rs"]
+mod employee;
+
 async fn dispatch_specialists(
     state: &AppState,
     chat: &ChatAuthority,
@@ -2497,11 +2506,15 @@ async fn dispatch_specialists(
                         .0,
                     true,
                 ),
+                Err(TeamRefusal::NameTaken) if args["standing_employee"] == true => refusal(
+                    "name_taken",
+                    "This name is already in use. Use nyxid__list_subagents to check the existing specialist and chat link. Do not create a duplicate or restart the introduction.",
+                ),
                 Err(TeamRefusal::NameTaken) => refusal(
                     "name_taken",
                     "A live specialist already uses this name; message it or pick another name.",
                 ),
-                Ok((agent, _)) => {
+                Ok((agent, home)) => {
                     let task = match args["task"].as_str() {
                         Some(task) => started_for_work(
                             Box::pin(assign(
@@ -2516,11 +2529,16 @@ async fn dispatch_specialists(
                             .await?,
                             chat,
                         )?,
+                        None if args["standing_employee"] == true => {
+                            Box::pin(employee::introduce(state, &agent, &home)).await
+                        }
                         None => json!({"status": "idle",
                             "note": "Give it work with nyxid__message_subagent."}),
                     };
                     (
                         json!({"subagent": {"id": agent.id, "name": agent.name,
+                            "display_name":agent.display_name.as_deref().unwrap_or(&agent.name),
+                            "chat_url":employee::chat_url(state,&home.id),
                             "services": targets.slugs, "machines": agent.machine_node_ids, "logins": agent.saved_login_ids, "account_read": agent.grants.account_read},
                             "task": task}),
                         false,
@@ -2576,6 +2594,11 @@ async fn dispatch_specialists(
                             json!(r)
                         };
                     row["qualified_name"] = qualified_name.into();
+                    if r.owner_id == owner
+                        && let Some(id) = &r.home_conversation_id
+                    {
+                        row["chat_url"] = json!(employee::chat_url(state, id));
+                    }
                     row
                 })
                 .collect();

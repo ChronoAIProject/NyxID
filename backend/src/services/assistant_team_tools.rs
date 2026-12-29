@@ -443,6 +443,8 @@ pub fn schema(name: &str) -> Value {
                     "description": "Friendly name the user chose, e.g. Luna"},
                 "persona": {"type": "string", "minLength": 1, "maxLength": 2000,
                     "description": "Personality and tone the user asked for"},
+                "standing_employee": {"type":"boolean",
+                    "description":"Only when the person explicitly asks for an ongoing personal employee. Include known work context and the person's language in description. Incompatible with task, organization or team setup. Starts one paid introduction in the new chat if funded."},
                 "task": {"type": "string", "minLength": 1, "maxLength": 32768,
                     "description": "First instruction; starts the subagent immediately"},
             }),
@@ -926,7 +928,8 @@ pub(crate) fn description(name: &str) -> &'static str {
             preview and propose attaching existing skills with set_agent_skills first. Never package \
             or publish skills through Ornn Playground, sandboxes, machines or raw Ornn upload APIs. With task it starts working \
             immediately and NyxID wakes you when it reports. The user can open it, talk to \
-            it directly, and link a chat app to it."
+            it directly, and link a chat app to it. Only for a requested standing personal employee, use standing_employee:true without task. \
+            Give the returned chat_url with display_name and the actual introduction status. Leave the work questions to the employee. Never scrape the site for a chat link."
         }
         "message_subagent" => {
             "Give a specialist work in its home thread. Never blocks: returns started, busy \
@@ -1396,6 +1399,14 @@ pub fn validate_against(name: &str, args: &Value, schema: &Value) -> AppResult<(
         if !object.contains_key(required.as_str().unwrap_or_default()) {
             return Err(invalid());
         }
+    }
+    if name == "spawn_subagent"
+        && args["standing_employee"] == true
+        && (object.contains_key("org") || object.contains_key("task"))
+    {
+        return Err(AppError::ValidationError(
+            "A standing personal employee cannot include a task or organization.".into(),
+        ));
     }
     if name == "remember"
         && let Some(text) = object.get("text").and_then(Value::as_str)

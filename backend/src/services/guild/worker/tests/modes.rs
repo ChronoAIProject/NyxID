@@ -1062,6 +1062,30 @@ async fn a_blocked_model_result_fails_the_item_instead_of_submitting_it() {
                     let (row, thread) =
                         Box::pin(start(&state, &Driver::default(), &held, &session)).await;
                     response(db, &thread).await;
+                    // Cover both kinds of evidence with the same blocked reason.
+                    let search = reply != plain.as_str();
+                    let turn = row.turn_id.as_deref().unwrap();
+                    let activity = engine::activity_started_for_turn(
+                        db,
+                        &row.user_id,
+                        &thread.id,
+                        turn,
+                        if search { "nyx__search_tools" } else { "tool" },
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    engine::activity_finished_for_turn(
+                        db,
+                        &row.user_id,
+                        &thread.id,
+                        turn,
+                        &activity,
+                        search,
+                        None,
+                    )
+                    .await
+                    .unwrap();
                     Box::pin(finish_model(db, &thread, reply)).await;
                     Box::pin(remote::settle(
                         &state,
