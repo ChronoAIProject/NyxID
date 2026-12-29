@@ -145,6 +145,70 @@ async fn product_roster() {
 }
 
 #[tokio::test]
+async fn workspace_coordinator_reads_many_departments_in_a_few_full_pages() {
+    registration::TEST_READY
+        .scope((), Box::pin(full_pages()))
+        .await;
+}
+
+async fn full_pages() {
+    let (state, _, stub, server) = guild::sync::tests::fixture().await;
+    let (held, chat, workspace) = Box::pin(coordinator_chat(&state)).await;
+    let now = Utc::now().to_rfc3339();
+    let agents: Vec<_> = (0..12)
+        .map(|n| roster_agent(&held, &format!("agt_{:026}", n + 2), &"Build. ".repeat(40)))
+        .collect();
+    let departments: Vec<_> = (0..16)
+        .map(|n| {
+            json!({"id":format!("dep_{n:026}"),"revision":1,"name":format!("Department {n}"),
+            "description":"Work \"in order\".\n".repeat(12),"instructions":format!("{n} {}", "Rule.\n".repeat(370)),
+            "leader":{"type":"agent","id":agents[n % 12]["id"]},"members":[],"state":"active","routing":"leader",
+            "limits":{},"max_concurrent_runs":1,"created_at":now,"updated_at":now})
+        })
+        .collect();
+    // Guild returns ten departments at a time. This stand-in ignores the size.
+    roster_response(&stub, "departments", json!({"items":departments}));
+    roster_response(&stub, "agents", json!({"items":agents}));
+    let mut args = json!({"workspace":workspace,"limit":25});
+    let (mut texts, mut seen, mut pages) = (vec![String::new(); 16], Vec::new(), 0);
+    loop {
+        let (page, error) = Box::pin(execute_tool(
+            &state,
+            &chat,
+            "nyxid__guild_list_agents",
+            &args,
+        ))
+        .await;
+        assert!(!error, "{page}");
+        pages += 1;
+        // NyxAgent cuts a longer answer, together with its cursor.
+        assert!(json!(page.to_string()).to_string().len() < 10_000);
+        for d in page["departments"].as_array().unwrap() {
+            let n = departments.iter().position(|v| v["id"] == d["id"]).unwrap();
+            texts[n].push_str(d["description"].as_str().unwrap());
+            texts[n].push_str(d["instructions"].as_str().unwrap());
+        }
+        for a in page["agents"].as_array().unwrap() {
+            seen.push(a["id"].clone());
+        }
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert!(pages <= 10, "{pages} pages");
+    for (d, text) in departments.iter().zip(&texts) {
+        let whole = [&d["description"], &d["instructions"]].map(|v| v.as_str().unwrap());
+        // The roster shows a line break as a space.
+        assert_eq!(*text, whole.concat().replace('\n', " "));
+    }
+    let all: Vec<_> = agents.iter().map(|a| a["id"].clone()).collect();
+    assert_eq!(seen, all);
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn workspace_coordinator_routes_a_part_from_the_public_roster() {
     registration::TEST_READY
         .scope((), Box::pin(route_part()))
@@ -164,7 +228,7 @@ async fn route_part() {
         "agents",
         json!({"items":[roster_agent(&held,&agent,&description)]}),
     );
-    let instructions = format!("{}Use the existing branch.", "例".repeat(1500));
+    let instructions = format!("{}Use the existing branch.", "例".repeat(2500));
     let mut engineering = json!({"id":dep,"revision":1,"name":"Engineering","description":"Change code",
              "instructions":instructions,"leader":{"type":"agent","id":agent},
              "members":[party(),{"type":"member","id":id("mem")}],"state":"active","routing":"leader","limits":{},
@@ -205,16 +269,14 @@ async fn route_part() {
             let mut changed = engineering.clone();
             changed["revision"] = json!(2);
             set("departments", json!({"items":[archived,changed]}));
-            assert!(
-                Box::pin(execute_tool(
-                    &state,
-                    &chat,
-                    "nyxid__guild_list_agents",
-                    &args
-                ))
-                .await
-                .1
-            );
+            let (told, error) = Box::pin(execute_tool(
+                &state,
+                &chat,
+                "nyxid__guild_list_agents",
+                &args,
+            ))
+            .await;
+            assert!(error && told.to_string().contains("without a cursor"));
             set("departments", json!({"items":[archived,engineering]}));
         }
     }

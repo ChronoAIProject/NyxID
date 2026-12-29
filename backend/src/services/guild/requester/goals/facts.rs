@@ -207,7 +207,9 @@ async fn routing(
     if let Some((id, revision, start)) = at.fragment.take() {
         let d = page.items.get(at.skip).ok_or_else(unavailable)?;
         if d.id.as_str() != id || d.revision.0 != revision || d.state != Lifecycle::Active {
-            return Err(unavailable());
+            return Err(AppError::ValidationError(
+                "A department changed. Read the list again without a cursor.".into(),
+            ));
         }
         offset = start;
     }
@@ -229,24 +231,29 @@ async fn routing(
         let description = routing_text(&d.description, 2000);
         let instructions = routing_text(&d.instructions, 20000);
         let boundary = description.chars().count();
-        let continued = boundary + instructions.chars().count() > offset + CHUNK;
-        let description_chars = boundary.saturating_sub(offset).min(CHUNK);
-        let row = json!({"id":d.id,"name":text(&d.name,100),"eligible_agents":members,
-            "description":description.chars().skip(offset).take(CHUNK).collect::<String>(),
-            "instructions":instructions.chars().skip(offset.saturating_sub(boundary))
-                .take(CHUNK - description_chars).collect::<String>(),
-            "offset":offset,"continued":continued});
-        let Some(remaining) = budget.checked_sub(row.to_string().len() + 1) else {
-            if rows.is_empty() {
-                return Err(unavailable());
+        let total = boundary + instructions.chars().count();
+        loop {
+            let continued = total > offset + CHUNK;
+            let description_chars = boundary.saturating_sub(offset).min(CHUNK);
+            let row = json!({"id":d.id,"name":text(&d.name,100),"eligible_agents":members,
+                "description":description.chars().skip(offset).take(CHUNK).collect::<String>(),
+                "instructions":instructions.chars().skip(offset.saturating_sub(boundary))
+                    .take(CHUNK - description_chars).collect::<String>(),
+                "offset":offset,"continued":continued});
+            let size = row.to_string().len() + 1;
+            // The first part always fits, so every page makes progress.
+            if size > *budget && !rows.is_empty() {
+                if offset > 0 {
+                    at.fragment = Some((d.id.to_string(), d.revision.0, offset));
+                }
+                return Ok(rows);
             }
-            return Ok(rows);
-        };
-        *budget = remaining;
-        rows.push(row);
-        if continued {
-            at.fragment = Some((d.id.to_string(), d.revision.0, offset + CHUNK));
-            return Ok(rows);
+            *budget = budget.saturating_sub(size);
+            rows.push(row);
+            if !continued {
+                break;
+            }
+            offset += CHUNK;
         }
         offset = 0;
         at.skip += 1;
@@ -575,7 +582,8 @@ pub(super) async fn read(
                 page.items
             }
         };
-        let mut budget = MAX_BYTES - 2048;
+        // NyxAgent passes 10,000 bytes of a result to its model, with every quote escaped.
+        let mut budget = 7 * 1024;
         let departments = match view {
             View::Agent(a) if matches!(c.guild, Some(Authority::Worker(_))) => {
                 // A change in availability must not move a worker across the cursor.
