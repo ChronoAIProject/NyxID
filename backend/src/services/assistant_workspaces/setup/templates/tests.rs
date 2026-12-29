@@ -616,6 +616,38 @@ async fn template_page_edits_keep_grants_but_copies_and_private_chat_drafts_are_
 }
 
 #[tokio::test]
+async fn a_shared_template_shows_all_its_text_before_another_person_uses_it() {
+    let (f, person) = fixture().await;
+    let state = &f.state;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let (other, recipient) = Box::pin(super::super::tests::template_recipient(state)).await;
+    for field in [
+        "/plan/agents/1/instructions",
+        "/plan/departments/0/instructions",
+    ] {
+        let mut content = json!(Content::builtin().unwrap());
+        *content.pointer_mut(field).unwrap() = json!("   ");
+        let preview = json!({"action":"preview","content":content});
+        let preview = request(state, person, preview).await.unwrap();
+        let id = save_reviewed(state, person, &preview).await.unwrap()["template_id"].take();
+        let own = json!({"action":"use","template_id":id,"version":1});
+        request(state, person, own).await.unwrap();
+        let link = json!({"template_id":id,"version":1,"operation":"link"});
+        let link = page_change(state, person, link).await;
+        let secret = request(state, person, link).await.unwrap()["secret"].take();
+        let redeem = json!({"action":"redeem","secret":secret});
+        let shared = request(state, recipient, redeem).await.unwrap();
+        for action in ["copy", "use"] {
+            let action = json!({"action":action,"template_id":shared["template_id"],"version":1});
+            assert!(request(state, recipient, action).await.is_err(), "{field}");
+        }
+        let draft = json!({"template_id":shared["template_id"],"version":1});
+        let draft = Box::pin(propose(state, &other.chat, "draft_workspace", &draft)).await;
+        assert!(draft.is_err(), "{field}");
+    }
+}
+
+#[tokio::test]
 async fn template_organization_shares_require_live_membership_and_publisher_authority() {
     use crate::{models::org_membership, test_utils::test_user};
     let (f, person) = fixture().await;

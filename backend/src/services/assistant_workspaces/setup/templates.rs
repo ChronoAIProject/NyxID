@@ -146,6 +146,9 @@ async fn draft(
     let mut entry = sharing::read(state, &owner, id, Some(version)).await?;
     let content: Content =
         serde_json::from_value(entry["content"].take()).map_err(|_| Error::Unavailable)?;
+    // This person never approved the words of another person's template.
+    let own = entry.get("shared_by").is_none();
+    content.validate(own)?;
     let new_thread = conversation.is_none();
     let conversation = conversation
         .map(str::to_owned)
@@ -167,7 +170,7 @@ async fn draft(
             &human_bot.id
         }
     };
-    let mut plan = content.expand(bot, true)?;
+    let mut plan = content.expand(bot, own)?;
     let resolved = Box::pin(inventory::author(state, actor, &mut plan, None)).await?;
     security_readiness_service::require_serving(&state.db, CREATE_READY).await?;
     let daily = content.daily_starts.as_ref().and_then(schema::starts);

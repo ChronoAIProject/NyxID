@@ -102,7 +102,7 @@ impl Content {
         Ok(plan)
     }
 
-    fn validate(&self, human: bool) -> Result<()> {
+    pub(super) fn validate(&self, human: bool) -> Result<()> {
         let valid = if human {
             schema::valid_department_text
         } else {

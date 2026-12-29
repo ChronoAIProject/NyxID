@@ -242,10 +242,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn http_inner(
                 return Err(Error::Changed);
             }
             if let Some(ws) = workspace_id {
-                let current = source::workspace(state, actor, &ws)
-                    .await?
-                    .review(true)?
-                    .0;
+                let current = source::workspace(state, actor, &ws).await?.review(true)?.0;
                 if current != value {
                     return Err(Error::Changed);
                 }
