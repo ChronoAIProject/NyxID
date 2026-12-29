@@ -322,7 +322,7 @@ async fn coordinating_one_workspace_keeps_the_agents_view_of_another() {
             Some(assistant_workspaces::Config::for_test(&server.uri()).with_answers());
         remote.lock().unwrap().specialist = true;
         let auth = crate::test_utils::test_auth_user(&c.chat.user_id);
-        let choice = json!({"workspace_id":format!("wsp_{:026}", 2)});
+        let choice = json!({"workspace_id":format!("wsp_{:026}", 2),"tools":"read_and_create"});
         let choice = Some(serde_json::from_value(choice).unwrap());
         registration::update(&c.state, &auth, &c.chat.agent_id, choice)
             .await
