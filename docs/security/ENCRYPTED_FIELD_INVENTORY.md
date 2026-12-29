@@ -16,7 +16,7 @@ must retain their established dimensions during rewrap.
 
 ## Registered fields
 
-The registry has 58 entries for 56 collections, with 58 implemented adapters
+The registry has 59 entries for 57 collections, with 59 implemented adapters
 and 0 Pending entries. Each row lists the exact BSON paths for one adapter.
 A collection may use separate adapters for different fields.
 
@@ -80,6 +80,7 @@ A collection may use separate adapters for different fields.
 | `guild_answers` | `sealed` | [Workspace answers](../chat/14-guild.md#answering-workspace-asks) | Implemented |
 | `guild_reviews` | `sealed` | [Organization workspace actions](../chat/14-guild.md#organization-ownership) | Implemented |
 | `workspace_templates` | `sealed` | [Workspace templates](../chat/14-guild.md#workspace-templates) | Implemented |
+| `workspace_requests` | `sealed` | [Workspace setup requests](../chat/14-guild.md#workspace-setup-requests) | Implemented |
 
 The workspace worker binds each envelope to the row, owner (the organization ID for an organization agent), share generation and purpose. On a running or settled run, `question_pending` identifies a sealed question to the person who gave the goal. Once the ask is confirmed the sealed pause replaces the question. The worker clears the envelope on consumption or termination.
 

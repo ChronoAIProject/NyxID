@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-use crate::services::assistant_workspaces::setup::{self, Request};
+use crate::services::assistant_workspaces::setup::{self, Request, requests};
 use axum::extract::Path;
 use serde::Deserialize;
 
@@ -39,13 +39,37 @@ pub async fn post_plan(
     headers: axum::http::HeaderMap,
     payload: Result<Json<Box<serde_json::value::RawValue>>, JsonRejection>,
 ) -> Response {
+    let key = idempotency_key(&headers);
+    let body = payload.as_ref().ok().map(|Json(raw)| raw.as_ref());
+    submission(
+        Box::pin(setup::plans::post(&state, &auth, key, body)).await,
+        "plan",
+    )
+}
+
+pub async fn post_request(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    headers: axum::http::HeaderMap,
+    payload: Result<Json<Box<serde_json::value::RawValue>>, JsonRejection>,
+) -> Response {
+    let key = idempotency_key(&headers);
+    let body = payload.as_ref().ok().map(|Json(raw)| raw.as_ref());
+    submission(
+        Box::pin(requests::post(&state, &auth, key, body)).await,
+        "requests",
+    )
+}
+
+fn idempotency_key(headers: &axum::http::HeaderMap) -> Option<&str> {
     let values = headers.get_all("idempotency-key");
     let mut keys = values.iter();
-    let key = keys
-        .next()
+    keys.next()
         .and_then(|v| v.to_str().ok())
-        .filter(|_| keys.next().is_none());
-    let body = payload.as_ref().ok().map(|Json(raw)| raw.as_ref());
+        .filter(|_| keys.next().is_none())
+}
+
+fn submission(result: Result<Value, Error>, field: &str) -> Response {
     let problem = |path: &str, reason: &str| {
         private(
             (
@@ -55,12 +79,46 @@ pub async fn post_plan(
                 .into_response(),
         )
     };
-    match Box::pin(setup::plans::post(&state, &auth, key, body)).await {
+    match result {
         Ok(value) => private((StatusCode::CREATED, Json(value)).into_response()),
         Err(Error::Plan { path, reason, .. }) => problem(&path, reason),
-        Err(Error::Invalid) => problem("plan", "invalid_value"),
+        Err(Error::Invalid) => problem(field, "invalid_value"),
         Err(e) => reply(Err(e)),
     }
+}
+
+pub async fn get_request(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    reply(Box::pin(requests::get(&state, &auth, &id)).await)
+}
+
+pub async fn read_request(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    reply(Box::pin(requests::page(&state, person, &id, None)).await)
+}
+
+pub async fn decide_request(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<requests::Decision>, JsonRejection>,
+) -> Response {
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let Ok(Json(decision)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(requests::page(&state, person, &id, Some(decision))).await)
 }
 
 pub async fn get_plan(

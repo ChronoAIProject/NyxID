@@ -107,7 +107,7 @@ async fn inspection(app: &Router, caller: &str, secret: &str, token: &str) -> Re
         .body(Body::from(format!("client_id={caller}&client_secret={secret}&token={token}&token_type_hint=access_token"))).unwrap()).await.unwrap()
 }
 
-async fn inspect(app: &Router, caller: &str, secret: &str, token: &str) -> Value {
+pub(super) async fn inspect(app: &Router, caller: &str, secret: &str, token: &str) -> Value {
     let response = inspection(app, caller, secret, token).await;
     assert_eq!(response.status(), StatusCode::OK);
     body(response).await

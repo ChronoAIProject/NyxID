@@ -406,6 +406,7 @@ async fn acceptance_account(
         m::workspace_github_hook::COLLECTION_NAME,
         m::workspace_cma_link::COLLECTION_NAME,
         m::workspace_proposal::COLLECTION_NAME,
+        m::workspace_request::COLLECTION_NAME,
         m::workspace_template::COLLECTION_NAME,
     ]
     .into_iter()

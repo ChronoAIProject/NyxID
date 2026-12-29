@@ -885,6 +885,34 @@ Creation, assignment and decision reassignment accept an agent or department
 ID in `assignee`. The receiver associates work with the selected department.
 A routing answer names an individual agent. No assignment accepts a person ID.
 
+### Workspace setup requests
+
+The personal `assistant:workspace-requests` flag follows `assistant:guild`.
+Require Workspaces, setup, NyxAgent, Guild, the
+[request client](../ENV.md#workspaces) and
+[fleet readiness](../SECURITY_ROLLOUT_READINESS.md). The
+[app API](../API.md#workspace-setup-requests) prepares an ordered list for
+one person. No conversation, model turn or agent decision is involved.
+
+Bind the caller’s kind, ID and name at submission. Seal the targets, exact
+body bytes, return link and later results together in `workspace_requests`.
+Render the review from the sealed bytes. Resolve external IDs only from a
+preceding registration or the signed-in person’s own runtime. Check the
+department revision, resolve the targets again and compare the review
+digest at approval. Fence the decision against erasure and recheck the
+owner’s session in the same transaction. Audit the caller, decision maker
+and targets without request bodies or answers.
+
+Only a transition from waiting to sending authorizes work. A leased
+worker sends one entry at a time with its [confirmation](../OIDC.md#first-party-workspaces-token).
+Every attempt checks the active owner, flags and lease. A restart resumes
+the first unresolved entry with a fresh token, identical bytes and key.
+A transport failure, HTTP 429, server failure or `idempotency_in_flight`
+leaves the entry in progress. After seven days from the first attempt,
+stop with an unknown outcome. Stop immediately on a definite refusal.
+Never dispatch later entries after either stop. Account erasure removes
+the document even during delivery. A late response cannot recreate it.
+
 ### Workspace setup in chat
 
 The personal flag `assistant:workspace-setup` follows

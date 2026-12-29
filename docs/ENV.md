@@ -215,6 +215,16 @@ for the complete limits, failure behavior and deployment contract.
 
 ### Workspaces
 
+[Setup requests](API.md#workspace-setup-requests) are off by default.
+Set `GUILD_REQUEST_CLIENT_ID` to a reserved `nyxid-workspaces-` client
+distinct from the page and private answer clients. Configure Guild to
+accept this client for confirmed requests only. Missing, invalid or
+duplicate values disable the request routes. Set `GUILD_REQUEST_OPERATOR_ROLE`
+to the platform role slug that Guild checks for public runtimes. Use 1–64
+ASCII letters, digits, hyphens or underscores. If missing or invalid, the
+introspection role list stays empty. This setting is independent of
+`GUILD_ERASURE_OPERATOR_ROLE`.
+
 Private chat answers are off by default. Set `GUILD_ANSWER_CLIENT_ID` to
 a distinct reserved `nyxid-workspaces-` client only after all replicas
 support confirmed answers and Guild has the confirmation check. Add that

@@ -1,0 +1,868 @@
+use super::*;
+use crate::{
+    handlers::assistant_workspaces as http,
+    services::{
+        assistant_authority_tests::ordinary_key,
+        assistant_workspaces::{self as ws, tests::client},
+        role_service,
+    },
+    test_utils::test_auth_user,
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path},
+};
+
+const WS: &str = "wsp_00000000000000000000000000";
+const RT: &str = "rtm_00000000000000000000000001";
+const DEPT: &str = "dep_00000000000000000000000000";
+
+fn create() -> Value {
+    json!({"operation":"createRuntime","body":{"name":"Studio","external_id":"desk",
+        "delivery":{"type":"push","url":"https://example.org/push"},"visibility":"public"}})
+}
+fn connect() -> Value {
+    json!({"operation":"putConnection","workspace_id":WS,"runtime_id":{"external_id":"desk"},
+        "body":{"scopes":["work_perform","workspace_read"]}})
+}
+fn update() -> Value {
+    json!({"operation":"updateDepartment","workspace_id":WS,"department_id":DEPT,
+        "revision":3,"body":{"instructions":"First line\nSecond line"}})
+}
+
+struct Case {
+    state: AppState,
+    person: Person,
+    app: AuthUser,
+    server: MockServer,
+}
+impl Case {
+    async fn new() -> Self {
+        let (mut f, person) = super::super::tests::fixture().await;
+        let server = MockServer::start().await;
+        let config = f.state.workspaces.as_mut().unwrap();
+        config.base = server.uri();
+        config.request_client = Some("nyxid-workspaces-requests".into());
+        config.request_operator_role = Some("admin".into());
+        let mut app = test_auth_user(&f.owner);
+        app.auth_method = AuthMethod::ApiKey;
+        app.api_key_id = Some(ordinary_key(&f).await);
+        app.scope = "proxy".into();
+        Self {
+            state: f.state,
+            person,
+            app,
+            server,
+        }
+    }
+    async fn submit(&self, requests: Value) -> Result<Value> {
+        let raw = RawValue::from_string(json!({"requests":requests}).to_string()).unwrap();
+        post(&self.state, &self.app, Some("same"), Some(&raw)).await
+    }
+    async fn start(&self, requests: Value) -> String {
+        let saved = self.submit(requests).await.unwrap();
+        assert_eq!(saved["status"], "waiting");
+        saved["id"].as_str().unwrap().into()
+    }
+    async fn review(&self, id: &str) -> Value {
+        page(&self.state, self.person, id, None).await.unwrap()
+    }
+    async fn approve(&self, id: &str) -> Value {
+        let digest = self.review(id).await["digest"].as_str().unwrap().to_owned();
+        page(
+            &self.state,
+            self.person,
+            id,
+            Some(Decision::Approve { digest }),
+        )
+        .await
+        .unwrap()
+    }
+    async fn result(&self, id: &str) -> Value {
+        get(&self.state, &self.app, id).await.unwrap()
+    }
+    async fn change(&self, id: &str, fields: Document) {
+        self.state
+            .db
+            .collection::<Document>(COLLECTION_NAME)
+            .update_one(doc! {"_id":id}, doc! {"$set":fields})
+            .await
+            .unwrap();
+    }
+    async fn wake(&self, id: &str) {
+        self.change(id, doc! {"due_at":bson::DateTime::now()}).await;
+        sweep(&self.state).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_personal_proxy_callers_can_stage_and_only_the_owner_session_can_decide() {
+    let mut c = Case::new().await;
+    let id = c.start(json!([create()])).await;
+    let view = c.review(&id).await;
+    assert_eq!(view["requester"]["kind"], "agent_key");
+    assert_eq!(view["requester"]["id"], json!(c.app.api_key_id));
+    let (_, other) = super::super::tests::template_recipient(&c.state).await;
+    assert!(matches!(
+        page(&c.state, other, &id, None).await,
+        Err(Error::Missing)
+    ));
+    let decision = || Decision::Approve {
+        digest: view["digest"].as_str().unwrap().to_owned(),
+    };
+    assert!(matches!(
+        page(&c.state, other, &id, Some(decision())).await,
+        Err(Error::Missing)
+    ));
+    for method in [
+        AuthMethod::ApiKey,
+        AuthMethod::ServiceAccount,
+        AuthMethod::Delegated,
+        AuthMethod::AccessToken,
+    ] {
+        let mut auth = test_auth_user(&c.person.user.to_string());
+        auth.auth_method = method.clone();
+        auth.session_id = Some(c.person.sid);
+        if matches!(method, AuthMethod::AccessToken) {
+            auth.oauth_client_id = Some("app".into());
+        }
+        let response = http::decide_request(
+            State(c.state.clone()),
+            auth,
+            Path(id.clone()),
+            Ok(Json(decision())),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    c.app.scope.clear();
+    assert!(matches!(
+        c.submit(json!([create()])).await,
+        Err(Error::Refused)
+    ));
+    c.app.scope = "proxy".into();
+    c.app.api_key_id = None;
+    c.app.auth_method = AuthMethod::AccessToken;
+    assert!(matches!(
+        get(&c.state, &c.app, &id).await,
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        get(&c.state, &c.app, "missing").await,
+        Err(Error::Missing)
+    ));
+    let own = c.start(json!([create()])).await;
+    assert_ne!(own, id);
+    flags::set_platform_override(
+        &c.state.db,
+        flags::WORKSPACE_REQUESTS_FLAG_KEY,
+        &flags::FlagTarget::User(c.person.user.to_string()),
+        false,
+        &c.person.user.to_string(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        c.submit(json!([create()])).await,
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        get(&c.state, &c.app, &own).await,
+        Err(Error::Missing)
+    ));
+    assert!(c.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_deployment_bad_targets_and_forward_references_do_not_stage() {
+    let mut c = Case::new().await;
+    for bad in [
+        json!([]),
+        json!([connect(), create()]),
+        json!([{"operation":"putMember","body":{}}]),
+        json!([{"operation":"updateDepartment","department_id":DEPT,"workspace_id":WS,"revision":1,"body":{"limits":{"max_depth":11}}}]),
+        json!([{"operation":"updateDepartment","department_id":DEPT,"workspace_id":WS,"revision":1,"body":{"extensions":{"bad":1}}}]),
+        json!([{"operation":"createRuntime","body":{"name":"test","delivery":{"type":"stream","url":"unused"}}}]),
+        json!([{"operation":"rotateRuntimeSecret","runtime_id":{"external_id":"desk"},"body":{}}]),
+        json!([{"operation":"createRuntime","body":{"name":"","delivery":{"type":"stream"}}}]),
+        json!([{"operation":"putConnection","workspace_id":WS,"runtime_id":RT,"body":{"scopes":["unknown"]}}]),
+        json!([{"operation":"updateDepartment","department_id":DEPT,"workspace_id":WS,"body":{}}]),
+    ] {
+        assert!(
+            matches!(c.submit(bad.clone()).await, Err(Error::Plan { .. })),
+            "{bad}"
+        );
+    }
+    c.state.workspaces.as_mut().unwrap().request_client = None;
+    assert!(matches!(
+        c.submit(json!([create()])).await,
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        get(&c.state, &c.app, "missing").await,
+        Err(Error::Missing)
+    ));
+}
+
+#[tokio::test]
+async fn decline_and_expiry_are_final_without_sending() {
+    for expire in [false, true] {
+        let c = Case::new().await;
+        let id = c.start(json!([create()])).await;
+        let view = c.review(&id).await;
+        let expiry =
+            chrono::DateTime::parse_from_rfc3339(view["expires_at"].as_str().unwrap()).unwrap();
+        assert!((86390..=86400).contains(&(expiry.with_timezone(&Utc) - Utc::now()).num_seconds()));
+        if expire {
+            c.change(&id, doc! {"expires_at":bson::DateTime::now()})
+                .await;
+        } else {
+            page(&c.state, c.person, &id, Some(Decision::Decline))
+                .await
+                .unwrap();
+        }
+        let _ = page(
+            &c.state,
+            c.person,
+            &id,
+            Some(Decision::Approve {
+                digest: view["digest"].as_str().unwrap().to_owned(),
+            }),
+        )
+        .await;
+        sweep(&c.state).await.unwrap();
+        assert_eq!(
+            c.result(&id).await["status"],
+            if expire { "expired" } else { "declined" }
+        );
+        assert!(c.server.received_requests().await.unwrap().is_empty());
+    }
+}
+
+fn runtime_answer() -> Value {
+    json!({"runtime":{"id":RT,"name":"Studio","external_id":"desk"},"signing_secret":{"secret":"one-time"}})
+}
+
+#[tokio::test]
+async fn ordered_once_stop_at_refusal_and_take_secret_atomically() {
+    let c = Case::new().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/runtimes"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(runtime_answer()))
+        .mount(&c.server)
+        .await;
+    let connection = format!("/v1/workspaces/{WS}/runtimes/{RT}");
+    Mock::given(method("PUT"))
+        .and(path(connection.clone()))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"code":"forbidden"})))
+        .mount(&c.server)
+        .await;
+    let list =
+        json!([create(),connect(),{"operation":"rotateRuntimeSecret","runtime_id":RT,"body":{}}]);
+    let id = c.start(list.clone()).await;
+    let review = c.review(&id).await;
+    assert_eq!(review["requests"][1]["runtime"]["source"], "new");
+    let press = || {
+        page(
+            &c.state,
+            c.person,
+            &id,
+            Some(Decision::Approve {
+                digest: review["digest"].as_str().unwrap().into(),
+            }),
+        )
+    };
+    let (first, second) = tokio::join!(press(), press());
+    assert!(first.is_ok() || second.is_ok());
+    sweep(&c.state).await.unwrap();
+    sweep(&c.state).await.unwrap();
+    let replay = c.submit(list).await.unwrap();
+    assert_eq!(replay["id"], id);
+    assert!(!replay.to_string().contains("one-time"));
+    assert!(matches!(
+        c.submit(json!([create()])).await,
+        Err(Error::Conflict)
+    ));
+    let requests = c.server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].headers["idempotency-key"], format!("{id}-1"));
+    assert_eq!(requests[1].headers["idempotency-key"], format!("{id}-2"));
+    assert_eq!(requests[1].url.path(), connection);
+    assert_eq!(
+        requests[0].body_json::<Value>().unwrap(),
+        review["requests"][0]["body"]
+    );
+    let (a, b) = tokio::join!(c.result(&id), c.result(&id));
+    assert_eq!(
+        usize::from(a.to_string().contains("one-time"))
+            + usize::from(b.to_string().contains("one-time")),
+        1
+    );
+    let first = if a.to_string().contains("one-time") {
+        &a
+    } else {
+        &b
+    };
+    assert_eq!(first["results"][0]["answer"], runtime_answer());
+    assert!(first["results"][0].get("secret_read").is_none());
+    let after = c.result(&id).await;
+    assert_eq!(after["status"], "failed");
+    assert_eq!(after["reason_code"], "request_refused");
+    let results = &after["results"];
+    assert_eq!(results[0]["status"], "sent");
+    assert_eq!(results[0]["answer"]["runtime"]["id"], RT);
+    assert_eq!(results[0]["secret_read"], true);
+    assert!(!after.to_string().contains("one-time"));
+    assert_eq!(results[1]["status"], "refused");
+    assert_eq!(results[1]["error"], "forbidden");
+    assert!(results[1].get("secret_read").is_none());
+    assert_eq!(results[2]["status"], "not_sent");
+    assert!(!c.review(&id).await.to_string().contains("one-time"));
+}
+
+#[tokio::test]
+async fn lost_response_restarts_from_sealed_bytes_and_rechecks_current_entry_and_roles() {
+    let c = Case::new().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&c.server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(runtime_answer()))
+        .mount(&c.server)
+        .await;
+    let id = c.start(json!([create()])).await;
+    c.approve(&id).await;
+    sweep(&c.state).await.unwrap();
+    let pending = c.result(&id).await;
+    assert_eq!(pending["status"], "sending");
+    assert_eq!(pending["results"][0]["status"], "in_progress");
+    let sent = c.server.received_requests().await.unwrap();
+    let token = sent[0].headers["authorization"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    let (caller, secret) = client(&c.state, "receiver").await.unwrap();
+    let (public, private) = crate::routes::build_router_with_state(c.state.clone());
+    let router = public.merge(private).with_state(c.state.clone());
+    let secret = secret.unwrap();
+    let check = || ws::tests::inspect(&router, "receiver", &secret, token);
+    role_service::seed_system_roles(&c.state.db).await.unwrap();
+    let roles = role_service::get_platform_role_ids(&c.state.db)
+        .await
+        .unwrap();
+    let people = c.state.db.collection::<Document>(user::COLLECTION_NAME);
+    let owner = doc! {"_id":c.person.user.to_string()};
+    people
+        .update_one(
+            owner.clone(),
+            doc! {"$set":{"role_ids":[roles.admin],"is_admin":true}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(check().await["roles"], json!(["admin"]));
+    people
+        .update_one(owner, doc! {"$set":{"role_ids":[],"is_admin":false}})
+        .await
+        .unwrap();
+    assert_eq!(check().await["roles"], json!([]));
+    let claims = ws::introspect(&c.state, &caller, token)
+        .await
+        .unwrap()
+        .unwrap();
+    let claims = json!(claims);
+    assert!(
+        claims.get("roles").is_none()
+            && claims.get("name").is_none()
+            && claims.get("sid").is_none()
+    );
+    let detail = &claims["authorization_details"][0];
+    assert_eq!(detail["path"], "/v1/runtimes");
+    assert_eq!(
+        detail["body_sha256"],
+        guild_client::contract::confirmation::body_digest(&sent[0].body)
+    );
+    for (key, value) in [
+        ("path", "/v1/elsewhere".into()),
+        ("body_sha256", "0".repeat(64)),
+        ("confirmation_id", format!("{id}-2")),
+    ] {
+        let mut other = claims.clone();
+        other["authorization_details"][0][key] = json!(value);
+        let signed = ws::sign(&c.state, &serde_json::from_value(other).unwrap()).unwrap();
+        assert!(
+            ws::introspect(&c.state, &caller, &signed)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    c.wake(&id).await;
+    assert_eq!(check().await["active"], false);
+    let sent = c.server.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].body, sent[1].body);
+    assert_eq!(
+        sent[0].headers["idempotency-key"],
+        sent[1].headers["idempotency-key"]
+    );
+    assert!(sent[0].headers["authorization"] != sent[1].headers["authorization"]);
+    let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
+        .await
+        .unwrap();
+    let mut data = open(&c.state, &row).await.unwrap();
+    let Outcome::Sent { secret_until, .. } = &mut data.entries[0].outcome else {
+        panic!()
+    };
+    assert!((590_000..=600_000).contains(&(secret_until.unwrap() - Utc::now().timestamp_millis())));
+    *secret_until = Some(0);
+    save(&c.state, &mut row, &data, None).await.unwrap();
+    let result = c.result(&id).await;
+    assert_eq!(result["status"], "sent");
+    assert_eq!(result["results"][0]["secret_read"], true);
+    assert!(!result.to_string().contains("one-time"));
+}
+
+#[tokio::test]
+async fn seven_day_unknown_outcome_never_becomes_a_refusal_or_restarts() {
+    let c = Case::new().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(409).set_body_json(json!({"code":"idempotency_in_flight"})),
+        )
+        .mount(&c.server)
+        .await;
+    let id = c.start(json!([create(), connect()])).await;
+    c.approve(&id).await;
+    sweep(&c.state).await.unwrap();
+    let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
+        .await
+        .unwrap();
+    let mut data = open(&c.state, &row).await.unwrap();
+    let Outcome::InProgress { until } = &mut data.entries[0].outcome else {
+        panic!()
+    };
+    assert!((604790000..=604800000).contains(&(*until - Utc::now().timestamp_millis())));
+    *until = 0;
+    save(&c.state, &mut row, &data, None).await.unwrap();
+    c.wake(&id).await;
+    let answer = c.result(&id).await;
+    assert_eq!(answer["status"], "failed");
+    assert_eq!(answer["reason_code"], "outcome_unknown");
+    assert_eq!(answer["results"][0]["status"], "outcome_unknown");
+    assert_eq!(answer["results"][1]["status"], "not_sent");
+    assert_eq!(c.server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn own_runtime_only_and_review_digest_binds_resolution() {
+    let c = Case::new().await;
+    let id = c.start(json!([connect()])).await;
+    for owner in ["other".to_string(), c.person.user.to_string()] {
+        Mock::given(method("GET")).and(path("/v1/runtimes")).and(wiremock::matchers::query_param("external_id","desk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{"id":RT,"external_id":"desk","name":"My laptop","owner_subject":owner}]})))
+            .up_to_n_times(1).mount(&c.server).await;
+    }
+    let missing = c.review(&id).await;
+    assert_eq!(missing["requests"][0]["runtime"]["source"], "missing");
+    assert!(missing.get("digest").is_none());
+    let view = c.review(&id).await;
+    assert_eq!(view["requests"][0]["runtime"]["name"], "My laptop");
+    Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{"id":RT,"external_id":"desk","name":"Renamed","owner_subject":c.person.user}]}))).mount(&c.server).await;
+    let old = Decision::Approve {
+        digest: view["digest"].as_str().unwrap().into(),
+    };
+    assert!(matches!(
+        page(&c.state, c.person, &id, Some(old)).await,
+        Err(Error::Changed)
+    ));
+    c.approve(&id).await;
+    sweep(&c.state).await.unwrap();
+    let sent = c.server.received_requests().await.unwrap();
+    assert_eq!(
+        sent.last().unwrap().url.path(),
+        format!("/v1/workspaces/{WS}/runtimes/{RT}")
+    );
+}
+
+#[tokio::test]
+async fn changed_department_revision_prevents_approval_or_stops_delivery() {
+    for revision in [3, 4] {
+        let c = Case::new().await;
+        let id = c.start(json!([update()])).await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id":DEPT,"name":"Review","revision":revision})),
+            )
+            .mount(&c.server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(wiremock::matchers::header("if-match", "\"3\""))
+            .respond_with(
+                ResponseTemplate::new(412).set_body_json(json!({"code":"revision_mismatch"})),
+            )
+            .mount(&c.server)
+            .await;
+        if revision == 3 {
+            c.approve(&id).await;
+            sweep(&c.state).await.unwrap();
+        }
+        let view = c.review(&id).await;
+        assert!(view.get("digest").is_none());
+        assert_eq!(view["reason_code"], "revision_changed");
+        assert_eq!(c.result(&id).await["status"], "failed");
+        let calls = c.server.received_requests().await.unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| r.method.as_str() == "PATCH")
+                .count(),
+            usize::from(revision == 3)
+        );
+    }
+}
+
+#[tokio::test]
+async fn proxy_only_key_uses_http_routes_and_never_receives_page_content() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let c = Case::new().await;
+    let key = crate::services::key_service::create_api_key(
+        &c.state.db,
+        &c.person.user.to_string(),
+        "Planner",
+        "proxy",
+        None,
+        None,
+        None,
+        None,
+        Some(true),
+        Some(false),
+        Some(true),
+        None,
+        None,
+        Some("codex"),
+        None,
+    )
+    .await
+    .unwrap();
+    let (public, private) = crate::routes::build_router_with_state(c.state.clone());
+    let router = public.merge(private).with_state(c.state.clone());
+    let call = |method: &str, path: &str, body: Value| {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", key.full_key))
+            .header("content-type", "application/json")
+            .header("idempotency-key", "setup")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let pending = router.clone().oneshot(request);
+        async move {
+            let response = pending.await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 100_000).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    let path = "/api/v1/workspace-requests";
+    let (status, problem) = call(
+        "POST",
+        path,
+        json!({"requests":[create(),{"operation":"createRuntime","body":{"name":""}}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(problem["problems"][0]["path"], "requests[1].body.name");
+    let (status, reply) = call("POST", path, json!({"requests":[create()]})).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = reply["id"].as_str().unwrap();
+    assert!(
+        reply["url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/assistant/workspace-requests/{id}"))
+    );
+    let route = format!("{path}/{id}");
+    let (status, answer) = call("GET", &route, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["status"], "waiting");
+    assert!(!answer.to_string().contains("Studio"));
+    let review = format!("/api/v1/assistant/nyxagent/workspaces/requests/{id}");
+    assert_eq!(
+        call("GET", &review, Value::Null).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            "POST",
+            &format!("{review}/decide"),
+            json!({"decision":"decline"})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call("GET", &format!("{path}/unknown"), Value::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    flags::set_platform_override(
+        &c.state.db,
+        flags::WORKSPACE_REQUESTS_FLAG_KEY,
+        &flags::FlagTarget::User(c.person.user.to_string()),
+        false,
+        &c.person.user.to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call("GET", &route, Value::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(call("POST", path, json!({})).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn full_department_answer_without_secret_and_rotation_secret_only_once() {
+    let c = Case::new().await;
+    let create = json!({"operation":"createDepartment","workspace_id":WS,
+        "body":{"name":"Review","instructions":"Read all fields.","routing":"open",
+        "leader":{"type":"agent","id":"agt_00000000000000000000000000"}}});
+    let rotate =
+        json!({"operation":"rotateRuntimeSecret","runtime_id":RT,"body":{"overlap_seconds":1}});
+    let id = c.start(json!([create, rotate])).await;
+    let answer = json!({"id":DEPT,"name":"Review","revision":1});
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/workspaces/{WS}/departments")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(&answer))
+        .mount(&c.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/runtimes/{RT}/rotate-secret")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"secret":"temporary"})))
+        .mount(&c.server)
+        .await;
+    c.approve(&id).await;
+    let (a, b) = tokio::join!(sweep(&c.state), sweep(&c.state));
+    a.unwrap();
+    b.unwrap();
+    let first = c.result(&id).await;
+    assert_eq!(first["status"], "sent");
+    assert_eq!(first["results"][0]["answer"], answer);
+    assert_eq!(first["results"][1]["answer"]["secret"], "temporary");
+    let next = c.result(&id).await;
+    assert!(next["results"][0].get("secret_read").is_none());
+    assert_eq!(next["results"][1]["secret_read"], true);
+    assert!(!next.to_string().contains("temporary"));
+    assert_eq!(c.server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn reading_a_secret_while_the_next_answer_arrives_preserves_both_updates() {
+    let c = Case::new().await;
+    let id = c.start(json!([create(), connect()])).await;
+    c.approve(&id).await;
+    let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
+        .await
+        .unwrap();
+    let mut worker = open(&c.state, &row).await.unwrap();
+    worker.entries[0].outcome = Outcome::Sent {
+        answer: runtime_answer(),
+        secret_until: Some((Utc::now() + Duration::minutes(10)).timestamp_millis()),
+    };
+    worker.entries[1].outcome = Outcome::InProgress {
+        until: (Utc::now() + RETENTION).timestamp_millis(),
+    };
+    save(&c.state, &mut row, &worker, None).await.unwrap();
+    assert_eq!(
+        c.result(&id).await["results"][0]["answer"],
+        runtime_answer()
+    );
+    row.state = super::State::Sent;
+    worker.entries[1].outcome = Outcome::Sent {
+        answer: json!({"runtime_id":RT,"workspace_id":WS}),
+        secret_until: None,
+    };
+    send::save_answer(&c.state, &mut row, &mut worker, 1)
+        .await
+        .unwrap();
+    let after = c.result(&id).await;
+    assert_eq!(after["results"][0]["secret_read"], true);
+    assert_eq!(after["results"][1]["status"], "sent");
+    assert!(!after.to_string().contains("one-time"));
+}
+
+#[tokio::test]
+async fn sending_requires_a_sealed_approval_and_an_active_owner() {
+    let c = Case::new().await;
+    let id = c.start(json!([create()])).await;
+    c.change(&id, doc! {"state":"sending","due_at":bson::DateTime::now()})
+        .await;
+    assert!(sweep(&c.state).await.is_err());
+    c.change(&id, doc! {"state":"waiting"}).await;
+    c.approve(&id).await;
+    c.state
+        .db
+        .collection::<Document>(user::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":c.person.user.to_string()},
+            doc! {"$set":{"is_active":false}},
+        )
+        .await
+        .unwrap();
+    let _ = sweep(&c.state).await;
+    assert!(c.server.received_requests().await.unwrap().is_empty());
+    let rows = c.state.db.collection::<Approval>(COLLECTION_NAME);
+    let mut row = rows.find_one(doc! {"_id":&id}).await.unwrap().unwrap();
+    let data = open(&c.state, &row).await.unwrap();
+    assert!(matches!(data.entries[0].outcome, Outcome::NotSent));
+    rows.delete_one(doc! {"_id":&id}).await.unwrap();
+    assert!(matches!(
+        save(&c.state, &mut row, &data, None).await,
+        Err(Error::Conflict)
+    ));
+    sweep(&c.state).await.unwrap();
+    assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn transient_responses_and_malformed_success_do_not_advance_the_list() {
+    let c = Case::new().await;
+    for reply in [
+        ResponseTemplate::new(429).insert_header("Retry-After", "60"),
+        ResponseTemplate::new(500),
+        ResponseTemplate::new(201).set_body_json(json!({})),
+        ResponseTemplate::new(201).set_body_json(runtime_answer()),
+    ] {
+        Mock::given(method("POST"))
+            .respond_with(reply)
+            .up_to_n_times(1)
+            .mount(&c.server)
+            .await;
+    }
+    let id = c.start(json!([create()])).await;
+    c.approve(&id).await;
+    for _ in 0..3 {
+        c.wake(&id).await;
+        assert_eq!(c.result(&id).await["results"][0]["status"], "in_progress");
+    }
+    c.wake(&id).await;
+    assert_eq!(c.result(&id).await["status"], "sent");
+    let calls = c.server.received_requests().await.unwrap();
+    assert_eq!(calls.len(), 4);
+    for call in &calls {
+        assert_eq!(
+            call.headers["idempotency-key"],
+            calls[0].headers["idempotency-key"]
+        );
+        assert_eq!(call.body, calls[0].body);
+    }
+}
+
+#[tokio::test]
+async fn an_unread_expired_secret_is_removed_even_without_a_request_client() {
+    let mut c = Case::new().await;
+    let id = c.start(json!([create()])).await;
+    c.approve(&id).await;
+    let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
+        .await
+        .unwrap();
+    let mut data = open(&c.state, &row).await.unwrap();
+    row.state = super::State::Sent;
+    data.entries[0].outcome = Outcome::Sent {
+        answer: runtime_answer(),
+        secret_until: Some(0),
+    };
+    save(&c.state, &mut row, &data, None).await.unwrap();
+    c.state.workspaces = None;
+    sweep(&c.state).await.unwrap();
+    let row = load(&c.state, &c.person.user.to_string(), &id, None)
+        .await
+        .unwrap();
+    assert!(row.secret_until.is_none());
+    let data = unseal(&c.state, &row).await.unwrap();
+    assert!(!json!(data).to_string().contains("one-time"));
+}
+
+#[tokio::test]
+async fn app_return_link_and_key_limits_match_plans() {
+    let mut c = Case::new().await;
+    let (app, _) = client(&c.state, "planner").await.unwrap();
+    let body = |uri: &str| {
+        RawValue::from_string(json!({"requests":[create()],"return_to":uri}).to_string()).unwrap()
+    };
+    let raw = body("https://example.com/cb");
+    assert!(matches!(
+        post(&c.state, &c.app, Some("a"), Some(&raw)).await,
+        Err(Error::Refused)
+    ));
+    c.app.api_key_id = None;
+    c.app.auth_method = AuthMethod::AccessToken;
+    c.app.oauth_client_id = Some(app.id);
+    for key in [None, Some(""), Some("two keys")] {
+        assert!(matches!(
+            post(&c.state, &c.app, key, Some(&raw)).await,
+            Err(Error::Plan { .. })
+        ));
+    }
+    assert!(matches!(
+        post(
+            &c.state,
+            &c.app,
+            Some("a"),
+            Some(&body("https://example.com/other"))
+        )
+        .await,
+        Err(Error::Plan { .. })
+    ));
+    let ambiguous=RawValue::from_string(r#"{"requests":[{"operation":"rotateRuntimeSecret","runtime_id":"rtm_00000000000000000000000001","body":{"overlap_seconds":1,"overlap_seconds":2}}]}"#.into()).unwrap();
+    assert!(matches!(
+        post(&c.state, &c.app, Some("a"), Some(&ambiguous)).await,
+        Err(Error::Invalid)
+    ));
+    for group in 0..2 {
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let value = post(&c.state, &c.app, Some(&format!("{group}-{i}")), Some(&raw))
+                .await
+                .unwrap();
+            ids.push(value["id"].as_str().unwrap().to_owned());
+        }
+        assert!(matches!(
+            post(&c.state, &c.app, Some("next"), Some(&raw)).await,
+            Err(Error::Busy)
+        ));
+        let view = c.review(&ids[0]).await;
+        assert_eq!(view["return_to"], "https://example.com/cb");
+        assert_eq!(view["requester"]["name"], "Receiver");
+        for id in ids {
+            page(&c.state, c.person, &id, Some(Decision::Decline))
+                .await
+                .unwrap();
+        }
+    }
+    assert!(matches!(
+        post(&c.state, &c.app, Some("next"), Some(&raw)).await,
+        Err(Error::Busy)
+    ));
+    assert!(
+        post(&c.state, &c.app, Some("0-0"), Some(&raw))
+            .await
+            .is_ok()
+    );
+}

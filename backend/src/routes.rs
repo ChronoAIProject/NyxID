@@ -3501,6 +3501,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/nyxagent/workspaces/requests/{id}",
+            get(handlers::assistant_workspaces::read_request),
+        )
+        .route(
+            "/nyxagent/workspaces/requests/{id}/decide",
+            post(handlers::assistant_workspaces::decide_request).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/nyxagent/workspaces/templates",
             post(handlers::assistant_workspaces::templates)
                 .layer(DefaultBodyLimit::max(128 * 1024)),
@@ -4416,8 +4424,14 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route_layer(middleware::from_fn(reject_relay_tokens));
 
     let api_v1 = api_v1_public
-        // App access ends at submitting and tracking the caller's own plan.
-        // Reviewing and creating remain on the first-party assistant routes.
+        .route(
+            "/workspace-requests",
+            post(handlers::assistant_workspaces::post_request),
+        )
+        .route(
+            "/workspace-requests/{id}",
+            get(handlers::assistant_workspaces::get_request),
+        )
         .route(
             "/workspace-plans",
             post(handlers::assistant_workspaces::post_plan),

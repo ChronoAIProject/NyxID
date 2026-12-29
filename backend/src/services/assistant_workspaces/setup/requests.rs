@@ -1,0 +1,509 @@
+use super::*;
+use crate::{
+    crypto::aes::RecordContext,
+    models::workspace_request::{Approval, COLLECTION_NAME, State},
+    mw::auth::{AuthMethod, AuthUser, PROXY_SCOPE},
+    services::{
+        assistant_continuation::canonical_digest,
+        assistant_links::AssistantPage,
+        assistant_team_service as team,
+        assistant_workspaces::{self as workspaces, operations},
+        audit_service, erasure_admission,
+        guild::record,
+        transaction_service,
+    },
+};
+use chrono::Duration;
+use guild_client::contract::{
+    common::Revision,
+    ids::{DepartmentId, RuntimeId, WorkspaceId},
+};
+use mongodb::ClientSession;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use zeroize::Zeroizing;
+
+mod input;
+use input::{RuntimeRef, Target};
+mod review;
+pub(crate) use review::{Decision, page};
+mod send;
+pub(crate) use send::{confirmed, roles, sweep};
+mod confirmation;
+pub(crate) use confirmation::{Details, PURPOSE};
+#[cfg(test)]
+mod tests;
+
+pub(crate) const READY: &str = "assistant:workspace-requests-v1";
+const RETENTION: Duration = Duration::days(7);
+
+#[derive(Serialize, Deserialize)]
+struct Requester {
+    kind: String,
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Payload {
+    requester: Requester,
+    return_to: Option<String>,
+    deployment: String,
+    entries: Vec<Entry>,
+    reason_code: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    target: Target,
+    body: String,
+    review: Value,
+    outcome: Outcome,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Outcome {
+    NotSent,
+    InProgress {
+        until: i64,
+    },
+    Sent {
+        answer: Value,
+        secret_until: Option<i64>,
+    },
+    Refused {
+        error: String,
+    },
+    OutcomeUnknown,
+}
+
+impl Outcome {
+    fn status(&self) -> &'static str {
+        match self {
+            Self::NotSent => "not_sent",
+            Self::InProgress { .. } => "in_progress",
+            Self::Sent { .. } => "sent",
+            Self::Refused { .. } => "refused",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
+}
+
+fn deployment(state: &AppState) -> Result<String> {
+    let cfg = state.workspaces.as_ref().ok_or(Error::Missing)?;
+    let client = cfg.request_client.as_ref().ok_or(Error::Missing)?;
+    Ok(canonical_digest(&json!([cfg.base, client])))
+}
+
+async fn active(state: &AppState, owner: &str) -> Result<()> {
+    deployment(state)?;
+    plans::active(state, owner, Some(flags::WORKSPACE_REQUESTS_FLAG_KEY)).await?;
+    security_readiness_service::require_serving(&state.db, READY).await?;
+    Ok(())
+}
+
+async fn caller(state: &AppState, auth: &AuthUser) -> Result<Requester> {
+    let owner = auth.user_id.to_string();
+    active(state, &owner).await?;
+    if !auth.has_scope(PROXY_SCOPE) || auth.acting_client_id.is_some() {
+        return Err(Error::Refused);
+    }
+    match (&auth.auth_method, &auth.api_key_id, &auth.oauth_client_id) {
+        (AuthMethod::ApiKey, Some(id), None) if auth.org_agent_access.is_none() => {
+            let key = inventory::connected(&state.db, &owner)
+                .await?
+                .remove(id)
+                .filter(|k| k.agent_key())
+                .ok_or(Error::Refused)?;
+            let name = if team::looks_secret(&key.name)
+                || key.name.contains("whsec_")
+                || guild_client::contract::common::name_problem(&key.name).is_some()
+            {
+                "Agent key".to_owned()
+            } else {
+                key.name
+            };
+            Ok(Requester {
+                kind: "agent_key".into(),
+                id: id.clone(),
+                name,
+            })
+        }
+        (AuthMethod::AccessToken, None, client) => {
+            let name = plans::app_name(&state.db, client.as_deref()).await?;
+            Ok(Requester {
+                kind: if client.is_some() { "app" } else { "nyxid" }.into(),
+                id: client.clone().unwrap_or_else(|| "nyxid".into()),
+                name,
+            })
+        }
+        _ => Err(Error::Refused),
+    }
+}
+
+impl Requester {
+    fn client(&self) -> String {
+        canonical_digest(&json!([self.kind, self.id]))
+    }
+}
+
+async fn seal(state: &AppState, row: &mut Approval, data: &Payload) -> Result<()> {
+    row.generation += 1;
+    row.secret_until = data
+        .entries
+        .iter()
+        .filter_map(|e| match &e.outcome {
+            Outcome::Sent {
+                secret_until: Some(t),
+                answer,
+            } if secret_present(answer) => Some(bson::DateTime::from_millis(*t)),
+            _ => None,
+        })
+        .min();
+    let plain = Zeroizing::new(serde_json::to_vec(data).map_err(|_| Error::Invalid)?);
+    let path = row.generation.to_string();
+    let parts = record::path(record::request_purpose(row.state), &path);
+    let context = RecordContext::new(COLLECTION_NAME, &row.id, &row.user_id, &parts)?;
+    row.sealed.bytes = state
+        .encryption_keys
+        .encrypt_record(&plain, &context)
+        .await?;
+    Ok(())
+}
+
+async fn open(state: &AppState, row: &Approval) -> Result<Payload> {
+    let data = unseal(state, row).await?;
+    if data.deployment != deployment(state)? {
+        return Err(Error::Missing);
+    }
+    Ok(data)
+}
+
+async fn unseal(state: &AppState, row: &Approval) -> Result<Payload> {
+    let generation = row.generation.to_string();
+    let parts = record::path(record::request_purpose(row.state), &generation);
+    let context = RecordContext::new(COLLECTION_NAME, &row.id, &row.user_id, &parts)?;
+    let plain = state
+        .encryption_keys
+        .decrypt_record(&row.sealed.bytes, &context)
+        .await?;
+    let data: Payload = serde_json::from_slice(&plain).map_err(|_| Error::Unavailable)?;
+    if data.requester.client() != row.client {
+        return Err(Error::Missing);
+    }
+    Ok(data)
+}
+
+async fn load(state: &AppState, owner: &str, id: &str, client: Option<&str>) -> Result<Approval> {
+    let mut filter = doc! {"_id":id,"user_id":owner};
+    if let Some(client) = client {
+        filter.insert("client", client);
+    }
+    let mut row = state
+        .db
+        .collection::<Approval>(COLLECTION_NAME)
+        .find_one(filter)
+        .await?
+        .ok_or(Error::Missing)?;
+    if row.state == State::Waiting && row.expires_at <= Utc::now() {
+        let updated = state
+            .db
+            .collection::<Approval>(COLLECTION_NAME)
+            .find_one_and_update(
+                doc! { "_id": id, "user_id": owner, "state": "waiting",
+                "expires_at": {"$lte": bson::DateTime::now()} },
+                doc! {"$set":{"state":"expired"}},
+            )
+            .return_document(mongodb::options::ReturnDocument::After)
+            .await?;
+        row = updated.ok_or(Error::Conflict)?;
+    }
+    if row.purge_at.is_some_and(|t| t <= bson::DateTime::now()) {
+        return Err(Error::Missing);
+    }
+    Ok(row)
+}
+
+async fn audit(
+    tx: &mut ClientSession,
+    db: &Database,
+    row: &Approval,
+    data: &Payload,
+    event: &str,
+) -> AppResult<()> {
+    let requester = &data.requester;
+    let actor = audit_service::AuditActor {
+        user_id: row.user_id.clone(),
+        ip_address: None,
+        user_agent: None,
+        api_key_id: (requester.kind == "agent_key").then(|| requester.id.clone()),
+        api_key_name: None,
+    };
+    let key = audit_service::audit_chain_hmac_key().ok_or_else(workspaces::refused)?;
+    let targets = data
+        .entries
+        .iter()
+        .map(|entry| {
+            let mut target = json!(entry.target);
+            if let Some(external) = target["runtime_id"].get("external_id") {
+                target["runtime_id"] = entry.review["runtime"]
+                    .get("id")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"external_id_digest":canonical_digest(external)}));
+            }
+            target
+        })
+        .collect::<Vec<_>>();
+    let mut details = json!({
+        "request_id":row.id, "requester_kind":requester.kind,
+        "requester_id":requester.id, "targets":targets
+    });
+    if matches!(row.state, State::Sending | State::Declined) {
+        details["decided_by"] = json!(row.user_id);
+    }
+    audit_service::log_actor_event_in_session(db, tx, key, &actor, event, details).await
+}
+
+async fn save(
+    state: &AppState,
+    row: &mut Approval,
+    data: &Payload,
+    decision: Option<(Person, &'static str)>,
+) -> Result<()> {
+    let mut filter =
+        doc! {"_id":&row.id,"user_id":&row.user_id,"generation":row.generation,"epoch":row.epoch};
+    seal(state, row, data).await?;
+    let db = &state.db;
+    let changed = if let Some((person, event)) = decision {
+        filter.insert("state", "waiting");
+        let inputs = (db, &*row, data, &filter, person, event);
+        transaction_service::run_db_only(
+            db,
+            &inputs,
+            |tx, &(db, row, data, filter, person, event)| {
+                Box::pin(async move {
+                    store::recheck(tx, db, &row.user_id, Actor::Human(person)).await?;
+                    let mut guard = filter.clone();
+                    guard.insert("expires_at", doc! {"$gt":bson::DateTime::now()});
+                    let result = db
+                        .collection::<Approval>(COLLECTION_NAME)
+                        .replace_one(guard, row)
+                        .session(&mut *tx)
+                        .await?;
+                    if result.matched_count == 1 {
+                        audit(tx, db, row, data, event).await?;
+                    }
+                    Ok(result.matched_count)
+                })
+            },
+        )
+        .await?
+    } else {
+        transaction_service::durable_database(db)
+            .collection::<Approval>(COLLECTION_NAME)
+            .replace_one(filter, &*row)
+            .await?
+            .matched_count
+    };
+    if changed == 0 {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+pub(crate) async fn post(
+    state: &AppState,
+    auth: &AuthUser,
+    key: Option<&str>,
+    raw: Option<&RawValue>,
+) -> Result<Value> {
+    let requester = caller(state, auth).await?;
+    let owner = auth.user_id.to_string();
+    let key = canonical_digest(&json!(plans::valid_key(key)?));
+    let client = requester.client();
+    let lookup = doc! {"user_id":&owner,"client":&client,"key":&key};
+    let db = &state.db;
+    let rows = db.collection::<Approval>(COLLECTION_NAME);
+    let prior = rows.find_one(lookup.clone()).await?;
+    let raw = raw
+        .ok_or(if prior.is_some() {
+            Error::Conflict
+        } else {
+            Error::Invalid
+        })?
+        .get();
+    let invalid = || {
+        if prior.is_some() {
+            Error::Conflict
+        } else {
+            Error::Invalid
+        }
+    };
+    let value = crate::unique_json::from_slice(raw.as_bytes()).map_err(|_| invalid())?;
+    let digest = canonical_digest(&value);
+    if let Some(row) = prior {
+        if row.digest != digest {
+            return Err(Error::Conflict);
+        }
+        let saved = load(state, &owner, &row.id, Some(&client)).await?;
+        open(state, &saved).await?;
+        return Ok(receipt(state, &saved));
+    }
+    let decoded = value.to_string();
+    if team::looks_secret(&decoded) || decoded.contains("whsec_") {
+        return Err(schema::issue("requests", "invalid_value"));
+    }
+    if value.get("return_to").is_some_and(|uri| {
+        uri.as_str()
+            .is_none_or(|s| s.is_empty() || s.chars().count() > 2048)
+    }) {
+        return Err(schema::issue("return_to", "invalid_value"));
+    }
+    let submission: input::Submission =
+        serde_json::from_value(value).map_err(|_| Error::Invalid)?;
+    if let Some(uri) = &submission.return_to {
+        let id = auth.oauth_client_id.as_deref().ok_or(Error::Refused)?;
+        plans::registered(db, id, uri).await?;
+    }
+    let data = Payload {
+        requester,
+        return_to: submission.return_to,
+        entries: input::entries(submission.requests)?,
+        deployment: deployment(state)?,
+        reason_code: None,
+    };
+    let created_at = bson::DateTime::now().to_chrono();
+    let expires_at = created_at + Duration::hours(24);
+    let mut row = Approval {
+        id: Uuid::new_v4().to_string(),
+        user_id: owner,
+        client,
+        key,
+        digest,
+        state: State::Waiting,
+        generation: 0,
+        epoch: 0,
+        created_at,
+        expires_at,
+        due_at: None,
+        secret_until: None,
+        purge_at: Some(bson::DateTime::from_chrono(expires_at + RETENTION)),
+        sealed: bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: vec![],
+        },
+    };
+    seal(state, &mut row, &data).await?;
+    let inputs = (db, &row, &data, &lookup);
+    let saved = transaction_service::run_db_only(db, &inputs, |tx, &(db, row, data, lookup)| {
+        Box::pin(async move {
+            let owner = &row.user_id;
+            erasure_admission::fence_in_session(db, owner, tx).await?;
+            let rows = db.collection::<Approval>(COLLECTION_NAME);
+            if let Some(old) = rows.find_one(lookup.clone()).session(&mut *tx).await? {
+                return Ok(Some(old));
+            }
+            let waiting = doc! {
+                "user_id": owner, "client": &row.client, "state": "waiting",
+                "expires_at": {"$gt": bson::DateTime::now()}
+            };
+            if !plans::room_for(db, tx, COLLECTION_NAME, doc! {"user_id":owner}, waiting).await? {
+                return Ok(None);
+            }
+            rows.insert_one(row).session(&mut *tx).await?;
+            audit(tx, db, row, data, "workspace_request_received").await?;
+            Ok(Some(row.clone()))
+        })
+    })
+    .await?
+    .ok_or(Error::Busy)?;
+    if saved.digest != row.digest {
+        return Err(Error::Conflict);
+    }
+    Ok(receipt(state, &saved))
+}
+
+fn receipt(state: &AppState, row: &Approval) -> Value {
+    let url = AssistantPage::WorkspaceRequest { id: &row.id }.url(&state.config.frontend_url);
+    json!({"id":row.id,"url":url,"status":row.state,"expires_at":row.expires_at})
+}
+
+fn secret_present(answer: &Value) -> bool {
+    answer["secret"].is_string() || answer["signing_secret"]["secret"].is_string()
+}
+
+fn remove_secret(answer: &mut Value) {
+    if let Some(map) = answer.as_object_mut() {
+        map.remove("secret");
+        if let Some(nested) = map.get_mut("signing_secret").and_then(Value::as_object_mut) {
+            nested.remove("secret");
+        }
+    }
+}
+
+async fn purge_secrets(state: &AppState, row: &mut Approval) -> Result<()> {
+    let mut data = unseal(state, row).await?;
+    for entry in &mut data.entries {
+        if let Outcome::Sent {
+            answer,
+            secret_until: Some(until),
+        } = &mut entry.outcome
+            && *until <= Utc::now().timestamp_millis()
+        {
+            remove_secret(answer);
+        }
+    }
+    save(state, row, &data, None).await
+}
+
+pub(crate) async fn get(state: &AppState, auth: &AuthUser, id: &str) -> Result<Value> {
+    let client = caller(state, auth).await?.client();
+    for _ in 0..4 {
+        let mut row = load(state, &auth.user_id.to_string(), id, Some(&client)).await?;
+        let mut data = open(state, &row).await?;
+        let mut reply = receipt(state, &row);
+        if let Some(reason) = &data.reason_code {
+            reply["reason_code"] = json!(reason);
+        }
+        let mut results = Vec::new();
+        let mut changed = false;
+        for entry in &mut data.entries {
+            let mut result = json!({"operation":entry.target.operation(),"status":entry.outcome.status(),"answer":null,"error":null});
+            match &mut entry.outcome {
+                Outcome::Sent {
+                    answer,
+                    secret_until,
+                } => {
+                    if let Some(until) = secret_until {
+                        if secret_present(answer) {
+                            changed = true;
+                            if *until <= Utc::now().timestamp_millis() {
+                                remove_secret(answer);
+                            }
+                        }
+                        if !secret_present(answer) {
+                            result["secret_read"] = json!(true);
+                        }
+                    }
+                    result["answer"] = answer.clone();
+                    if secret_until.is_some() {
+                        remove_secret(answer);
+                    }
+                }
+                Outcome::Refused { error } => result["error"] = json!(error),
+                _ => {}
+            }
+            results.push(result);
+        }
+        if changed {
+            match save(state, &mut row, &data, None).await {
+                Err(Error::Conflict) => continue,
+                other => other?,
+            }
+        }
+        reply["results"] = Value::Array(results);
+        return Ok(reply);
+    }
+    Err(Error::Unavailable)
+}

@@ -10780,6 +10780,54 @@ continue. The stable codes are `selection_unavailable` (review),
 
 ## Workspace setup requests
 
+### Submission and results
+
+Use a [workspace plan](#workspace-plans-from-a-connected-app) caller or a
+personal general agent key with `proxy`. The caller can only read results
+it submitted for that person. Responses are private and uncached. Missing
+[configuration](ENV.md#workspaces), disabled features and foreign or
+unknown IDs return 404.
+
+`POST /api/v1/workspace-requests` accepts a JSON object with `requests`,
+an ordered list of 1–10 entries, and optional `return_to`. Only a connected
+app can supply a return address. It must match an active registered URI
+exactly. Send one `Idempotency-Key` with 1–256 visible ASCII characters.
+Repeating the same submission returns its receipt. Different input under
+the same key returns 409. The limit is ten new requests per person per
+rolling hour and five waiting per person and caller. Invalid input returns
+400 with `problems` including a path such as `requests[1].body.name`.
+
+Each entry takes an `operation`, the fields below and a `body` object that
+matches the corresponding Guild contract.
+
+| Operation | Required target fields |
+|---|---|
+| `createRuntime` | None |
+| `rotateRuntimeSecret` | `runtime_id` |
+| `putConnection` | `workspace_id`, `runtime_id` |
+| `createDepartment` | `workspace_id` |
+| `updateDepartment` | `workspace_id`, `department_id`, `revision` for If-Match |
+
+Only `putConnection` also accepts `{"external_id":"…"}` as `runtime_id`.
+It selects an earlier `createRuntime` with that external ID, otherwise
+the owner’s existing runtime. A later registration is invalid. A missing
+runtime leaves the request waiting until the person can review it.
+
+The 201 receipt contains `id`, `url`, `status` and `expires_at`. Open `url`
+for the owner. A request waits up to 24 hours. NyxID retains the decision
+for seven days. `GET /api/v1/workspace-requests/{id}` adds `results` in
+submission order. Each has `operation`, `status`, `answer` (the full service
+response or null) and `error` (the refusal code or null). The first successful
+read within ten minutes receives any issued secret. Later reads omit the
+secret and include `secret_read: true`. Results that never had a secret
+omit this field. A repeated POST never consumes a secret.
+
+Request status is `waiting`, `sending`, `sent`, `declined`, `expired` or
+`failed`. Entries progress from `not_sent` to `in_progress` and then
+`sent`, `refused` or `outcome_unknown`. On failure, `reason_code` is
+`request_refused`, `revision_changed` or `outcome_unknown`. Later entries
+stay `not_sent`. Poll the same ID while sending, including during retries.
+
 ### Review and decision
 
 The signed-in owner opens `/assistant/workspace-requests/{id}`.

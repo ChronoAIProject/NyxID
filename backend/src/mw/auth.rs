@@ -622,6 +622,9 @@ fn api_key_management_write_requires_scope(method: &Method, path: &str) -> bool 
     if *method == Method::DELETE && path == "/api/v1/auth/agent-key/self" {
         return false;
     }
+    if *method == Method::POST && path == "/api/v1/workspace-requests" {
+        return false;
+    }
     // Diagnostic redemption is an operational follow-up to a failed proxy
     // call. The handler still enforces proxy scope, caller identity, exact
     // service authorization, and handle binding.
@@ -5142,6 +5145,7 @@ mod tests {
             (Method::POST, "/api/v1/channel-events/conversation-1"),
             (Method::POST, "/api/v1/ssh/service-1/exec"),
             (Method::POST, "/api/v1/monitoring/invocation-diagnostics"),
+            (Method::POST, "/api/v1/workspace-requests"),
             (Method::POST, "/oauth/token"),
         ];
 

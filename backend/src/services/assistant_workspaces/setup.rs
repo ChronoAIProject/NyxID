@@ -17,6 +17,7 @@ pub(crate) mod reconnect;
 pub(super) mod recurring;
 #[cfg(test)]
 mod recurring_tests;
+pub(crate) mod requests;
 mod review;
 #[cfg(test)]
 mod role_tests;

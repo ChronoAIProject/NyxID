@@ -43,6 +43,8 @@ pub struct Config {
     client_id: String,
     introspector: String,
     answer_client: Option<String>,
+    request_client: Option<String>,
+    request_operator_role: Option<String>,
     operator_role: Option<String>,
     http: reqwest::Client,
     // Per configured address. A version never conveys user authority.
@@ -58,27 +60,35 @@ impl Config {
             std::env::var("GUILD_WORKSPACES_CLIENT_ID").ok()?,
             std::env::var("GUILD_INTROSPECTION_CLIENT_ID").ok()?,
         )?;
-        config.answer_client = std::env::var("GUILD_ANSWER_CLIENT_ID").ok().filter(|id| {
-            id != &config.client_id
-                && id.strip_prefix(PREFIX).is_some_and(|s| {
-                    (1..=64).contains(&s.len())
-                        && s.bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-                })
-        });
+        let confirmation_client = |name| {
+            std::env::var(name).ok().filter(|id| {
+                id != &config.client_id
+                    && id.strip_prefix(PREFIX).is_some_and(|s| {
+                        (1..=64).contains(&s.len())
+                            && s.bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+                    })
+            })
+        };
+        config.answer_client = confirmation_client("GUILD_ANSWER_CLIENT_ID");
+        config.request_client = confirmation_client("GUILD_REQUEST_CLIENT_ID")
+            .filter(|id| Some(id) != config.answer_client.as_ref());
+        config.request_operator_role = Self::role("GUILD_REQUEST_OPERATOR_ROLE");
         config.operator_role = Self::erasure_operator_role();
         Some(config)
     }
 
     pub(super) fn erasure_operator_role() -> Option<String> {
-        std::env::var("GUILD_ERASURE_OPERATOR_ROLE")
-            .ok()
-            .filter(|role| {
-                (1..=64).contains(&role.len())
-                    && role
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            })
+        Self::role("GUILD_ERASURE_OPERATOR_ROLE")
+    }
+
+    fn role(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|role| {
+            (1..=64).contains(&role.len())
+                && role
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        })
     }
 
     #[cfg(test)]
@@ -108,6 +118,8 @@ impl Config {
             client_id,
             introspector,
             answer_client: None,
+            request_client: None,
+            request_operator_role: None,
             operator_role: None,
             contract: Default::default(),
             http: reqwest::Client::builder()
@@ -119,6 +131,13 @@ impl Config {
                 .ok()?,
         })
     }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Confirmation {
+    Answer(setup::answer::Details),
+    Request(setup::requests::Details),
 }
 
 // Deliberately lacks scope. Even an older ordinary Claims reader fails closed.
@@ -143,7 +162,7 @@ pub(crate) struct Claims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) roles: Option<[String; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) authorization_details: Option<[setup::answer::Details; 1]>,
+    pub(crate) authorization_details: Option<[Confirmation; 1]>,
 }
 
 #[derive(Clone, Copy)]
@@ -293,6 +312,32 @@ impl Person {
     }
 }
 
+fn confirmation_claims(
+    state: &AppState,
+    owner: &str,
+    client: String,
+    purpose: &str,
+    detail: Confirmation,
+) -> Claims {
+    let iat = Utc::now().timestamp();
+    Claims {
+        iss: state.config.jwt_issuer.clone(),
+        aud: state.config.jwt_audience().to_owned(),
+        sub: owner.to_owned(),
+        name: None,
+        sid: None,
+        delegated: Some(true),
+        client_id: client,
+        iat,
+        exp: iat + 60,
+        jti: Uuid::new_v4(),
+        token_type: "access".into(),
+        purpose: purpose.into(),
+        roles: None,
+        authorization_details: Some([detail]),
+    }
+}
+
 fn sign(state: &AppState, claims: &Claims) -> AppResult<Zeroizing<String>> {
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some(state.jwt_keys.kid.clone());
@@ -433,22 +478,31 @@ pub(crate) async fn introspect(
         }
         return Ok((c.exp > Utc::now().timestamp()).then_some(c));
     }
-    if c.purpose == setup::answer::PURPOSE {
-        if config.answer_client.as_ref() != Some(&c.client_id)
-            || c.delegated != Some(true)
+    if let Some([detail]) = &c.authorization_details {
+        if c.delegated != Some(true)
             || c.sid.is_some()
             || c.name.is_some()
             || c.exp.saturating_sub(c.iat) > 60
-            || !Box::pin(setup::answer::confirmed(state, &c)).await?
         {
             return Ok(None);
+        }
+        match detail {
+            Confirmation::Answer(_)
+                if c.purpose == setup::answer::PURPOSE
+                    && config.answer_client.as_ref() == Some(&c.client_id)
+                    && Box::pin(setup::answer::confirmed(state, &c)).await? => {}
+            Confirmation::Request(request)
+                if c.purpose == setup::requests::PURPOSE
+                    && config.request_client.as_ref() == Some(&c.client_id)
+                    && Box::pin(setup::requests::confirmed(state, &c.sub, request)).await? => {}
+            _ => return Ok(None),
         }
         if state.shutdown.is_draining() {
             return Err(AppError::OAuthAuthorityUnavailable);
         }
         return Ok((c.exp > Utc::now().timestamp()).then_some(c));
     }
-    if c.client_id != config.client_id || c.authorization_details.is_some() {
+    if c.client_id != config.client_id {
         return Ok(None);
     }
     // A delegated read has no human session. Never accept either profile

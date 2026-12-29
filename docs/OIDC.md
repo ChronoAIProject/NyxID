@@ -613,9 +613,20 @@ a separate reserved client, purpose `guild_answer`, delegated true and a
 `authorization_details` entry has type `guild_answer`, `workspace_id`,
 `ask_id`, `ask_revision`, `body_sha256` (lowercase SHA-256 of the exact
 request bytes), `confirmed_by` equal to `private_chat` and an opaque
-`confirmation_id`. Only this profile carries details. Verify the live
+`confirmation_id`. Verify the live
 owner, private chat and sealed user decision on every introspection.
 Return the identical entry to Guild. The token is only for answerAsk.
+
+An [approved setup request](chat/14-guild.md#workspace-setup-requests)
+uses the same 60-second delegated profile with its own reserved client
+and purpose `guild_request`. Its sole details entry has type `guild_request`,
+`operation`, concrete `path` without query, `revision` only for
+`updateDepartment`, `body_sha256`, `confirmed_by` equal to `page` and
+`confirmation_id` equal to the request ID plus a hyphen and the one-based
+entry number. The token has no roles. Introspection rebuilds the entry
+from the owner’s sealed request and accepts only the entry in progress.
+It returns the identical entry and a `roles` array with only the configured
+request operator slug when currently held, or an empty array.
 
 ## Token Revocation
 

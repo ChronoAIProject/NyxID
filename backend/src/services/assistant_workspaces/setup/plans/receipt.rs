@@ -35,30 +35,37 @@ pub(super) async fn room(
     tx: &mut ClientSession,
     lookup: &Document,
 ) -> AppResult<bool> {
-    let rows = db.collection::<Document>(COLLECTION_NAME);
     let owner = lookup
         .get_str("user_id")
         .map_err(|_| AppError::AssistantTurnRequired)?;
     let client = lookup
         .get_str("plan_client")
         .map_err(|_| AppError::AssistantTurnRequired)?;
+    room_for(db,tx,COLLECTION_NAME,
+        doc! {"user_id":owner,"plan_client":{"$exists":true}},
+        doc! {"user_id":owner,"plan_client":client,"plan_status":"waiting","draft_expires_at":{"$gt":bson::DateTime::now()}}
+    ).await
+}
+
+pub(in crate::services::assistant_workspaces::setup) async fn room_for(
+    db: &Database,
+    tx: &mut ClientSession,
+    collection: &str,
+    mut recent: Document,
+    pending: Document,
+) -> AppResult<bool> {
+    let rows = db.collection::<Document>(collection);
     let hour = bson::DateTime::from_chrono(Utc::now() - chrono::Duration::hours(1));
+    recent.insert("created_at", doc! {"$gt":hour});
     let count = rows
-        .count_documents(
-            doc! {"user_id":owner,"plan_client":{"$exists":true},"created_at":{"$gt":hour}},
-        )
+        .count_documents(recent)
         .limit(10)
         .session(&mut *tx)
         .await?;
     if count >= 10 {
         return Ok(false);
     }
-    let waiting = rows
-        .count_documents(doc! {"user_id":owner,"plan_client":client,
-        "plan_status":"waiting","draft_expires_at":{"$gt":bson::DateTime::now()}})
-        .limit(5)
-        .session(tx)
-        .await?;
+    let waiting = rows.count_documents(pending).limit(5).session(tx).await?;
     Ok(waiting < 5)
 }
 

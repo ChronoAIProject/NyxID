@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 mod receipt;
-pub(super) use receipt::{decided, finished};
+pub(super) use receipt::{decided, finished, room_for};
 
 pub(crate) const READY: &str = "assistant:workspace-plans-v1";
 pub(crate) const AGENT_NAMES_READY: &str = "assistant:workspace-plan-agent-names-v1";
@@ -55,10 +55,21 @@ async fn caller(state: &AppState, auth: &AuthUser) -> Result<Caller> {
         return Err(Error::Refused);
     }
     let owner = auth.user_id.to_string();
+    active(state, &owner, None).await?;
+    let name = app_name(&state.db, auth.oauth_client_id.as_deref()).await?;
+    Ok(Caller {
+        owner,
+        name,
+        client: canonical_digest(&json!(auth.oauth_client_id)),
+    })
+}
+
+pub(super) async fn active(state: &AppState, owner: &str, extra: Option<&str>) -> Result<()> {
     let db = &state.db;
-    let features = flags::personal_feature_snapshot(db, &owner).await?.enabled;
+    let features = flags::personal_feature_snapshot(db, owner).await?.enabled;
     if state.workspaces.is_none()
         || !features_enabled(&features)
+        || extra.is_some_and(|key| !features.iter().any(|f| f == key))
         || !features
             .iter()
             .any(|f| f == flags::ASSISTANT_GUILD_FLAG_KEY)
@@ -73,7 +84,11 @@ async fn caller(state: &AppState, auth: &AuthUser) -> Result<Caller> {
     {
         return Err(Error::Refused);
     }
-    let name = if let Some(id) = &auth.oauth_client_id {
+    Ok(())
+}
+
+pub(super) async fn app_name(db: &Database, client: Option<&str>) -> Result<String> {
+    Ok(if let Some(id) = client {
         let client = db
             .collection::<Document>(oauth_client::COLLECTION_NAME)
             .find_one(doc! {"_id":id,"is_active":true})
@@ -88,16 +103,12 @@ async fn caller(state: &AppState, auth: &AuthUser) -> Result<Caller> {
                     && s.chars().count() <= 100
                     && guild_client::contract::common::name_problem(s).is_none()
                     && !team::looks_secret(s)
+                    && !s.contains("whsec_")
             })
             .unwrap_or("A connected app")
             .to_owned()
     } else {
         "NyxID".to_owned()
-    };
-    Ok(Caller {
-        owner,
-        name,
-        client: canonical_digest(&json!(auth.oauth_client_id)),
     })
 }
 
@@ -157,7 +168,7 @@ pub(crate) async fn get(state: &AppState, auth: &AuthUser, id: &str) -> Result<V
 
 // Use the registration exactly as stored. OAuth loopback port substitutions
 // do not apply to this optional navigation link.
-async fn registered(db: &Database, client: &str, uri: &str) -> Result<()> {
+pub(super) async fn registered(db: &Database, client: &str, uri: &str) -> Result<()> {
     if crate::services::oauth_service::validate_redirect_uri_scheme(uri).is_err()
         || db
             .collection::<Document>(oauth_client::COLLECTION_NAME)
@@ -179,6 +190,11 @@ pub(super) async fn return_link(state: &AppState, payload: &Value) -> Result<Val
     Ok(json!({"return_to":uri}))
 }
 
+pub(super) fn valid_key(key: Option<&str>) -> Result<&str> {
+    key.filter(|s| !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(|| schema::issue("idempotency_key", "missing_or_invalid"))
+}
+
 pub(crate) async fn post(
     state: &AppState,
     auth: &AuthUser,
@@ -186,9 +202,7 @@ pub(crate) async fn post(
     raw: Option<&RawValue>,
 ) -> Result<Value> {
     let app = caller(state, auth).await?;
-    let key = key
-        .filter(|s| !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic()))
-        .ok_or_else(|| schema::issue("idempotency_key", "missing_or_invalid"))?;
+    let key = valid_key(key)?;
     let lookup = doc! {"user_id":&app.owner,"plan_client":&app.client,"plan_key":canonical_digest(&json!(key))};
     let db = &state.db;
     // A replay survives revocation of a key, expiration of the review, and
