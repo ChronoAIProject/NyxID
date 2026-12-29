@@ -160,6 +160,7 @@ beforeEach(() => {
       const sent = JSON.parse(String(init.body));
       keys.push(sent.key);
       actions.push(sent.action);
+      if (sent.action.kind === "edit_work" && response === 0) throw new TypeError("Lost reply");
       if (sent.action.kind === "edit_work") return Response.json(response === 200 ? { ok: true, agent: delivery } : { error: refusal }, { status: response });
       if (sent.action.kind === "set_review" || (sent.action.kind === "copy" && response !== 200))
         return Response.json(response === 200 ? { ok: true } : { error: refusal }, { status: response });
@@ -681,6 +682,40 @@ it("saves at a newer revision without another look when nobody changed the text"
   await waitFor(() => expect(actions[1]).toEqual({ kind: "edit_work", item, revision: 8, goal: "Draft two" }));
 });
 
+it.each([true, false])("recovers a lost save reply after a live read with restart %s", async restart => {
+  status = "working";
+  response = 0;
+  const dialog = await openEdit();
+  if (!restart) await userEvent.click(dialog.getByRole("checkbox"));
+  await userEvent.type(dialog.getByLabelText("Goal"), " again");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await dialog.findByRole("alert");
+  planning = { ...planning, revision: 8, goal: "Draft again" };
+  event("changed", next);
+  expect(await dialog.findByText(/The text was saved/)).toBeVisible();
+  expect(dialog.queryByText("Latest version")).toBeNull();
+  expect(actions).toHaveLength(1);
+  response = 200;
+  delivery = "told";
+  await userEvent.click(dialog.getByRole("button", { name: restart ? "Start again with the new text" : "Tell the agent again" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const patch = { kind: "edit_work", item, revision: 7, goal: "Draft again", ...(restart && { restart: true }) };
+  expect(actions).toEqual([patch, patch]);
+  expect(keys[1]).toBe(keys[0]);
+});
+
+it("keeps the conflict if another field changes after a lost save reply", async () => {
+  response = 503;
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " again");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await dialog.findByRole("alert");
+  planning = { ...planning, revision: 8, goal: "Draft again", acceptance_criteria: ["New check"] };
+  event("changed", next);
+  expect(await dialog.findByText("New check")).toBeVisible();
+  expect(dialog.getByLabelText("Criterion 1")).toHaveValue("First\nline");
+});
+
 it("retries the saved edit with the original key and only the changed field", async () => {
   delivery = "not_told";
   let dialog = await openEdit();
@@ -693,7 +728,7 @@ it("retries the saved edit with the original key and only the changed field", as
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   await userEvent.click(screen.getByRole("button", { name: "Edit" }));
   dialog = within(await screen.findByRole("dialog", { name: "Edit work" }));
-  const retry = dialog.getByRole("button", { name: "Tell the agent again" });
+  const retry = dialog.getByRole("button", { name: "Start again with the new text" });
   await userEvent.click(retry);
   await waitFor(() => expect(actions).toHaveLength(2));
   await waitFor(() => expect(retry).toBeEnabled());

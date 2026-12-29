@@ -1051,8 +1051,12 @@ continues. If the agent takes no messages, say that it gets the new text on
 its next run. Offer no new start when a person holds the run.
 A newer revision with the same text needs no review.
 For a paused run explain that the agent gets the change on its next run.
-If delivery fails after saving, say the text was saved and offer **Tell
-the agent again** with the original request and key. See
+If the save reply is lost and a newer revision matches the submitted
+title, goal and criteria, the dialog confirms the save and leaves delivery
+unconfirmed. Further changes to the draft or the item still need review.
+For unconfirmed or failed delivery, the dialog offers **Tell the agent
+again** or **Start again with the new text** according to the original
+choice. Both reuse the original request and key. See
 [Messages to a working agent](14-guild.md#messages-to-a-working-agent).
 
 A private chat edit shows the work key, revision, exact proposed text and
