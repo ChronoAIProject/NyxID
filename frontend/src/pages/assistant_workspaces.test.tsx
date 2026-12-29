@@ -71,7 +71,7 @@ const link = { id: "inv_00000000000000000000000000", role: "member", expires_at:
 const secret = "b".repeat(43);
 let refusal: string;
 let response: number;
-let itemStatus: number;
+let failing: Partial<Record<string, number>>;
 let delivery: "none" | "told" | "not_told";
 let stream: ReadableStreamDefaultController<Uint8Array>;
 let signal: AbortSignal | null | undefined;
@@ -134,7 +134,7 @@ beforeEach(() => {
   options = [];
   actions = [];
   response = 200;
-  itemStatus = 200;
+  failing = {};
   delivery = "none";
   refusal = "already_answered";
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
@@ -184,6 +184,8 @@ beforeEach(() => {
       can_create_for: [{ id: "org", name: "North" }], organizations: { org: "North" },
     });
     if (view === "period_use") return Response.json({ used_up: false, limits: [] });
+    if (view && failing[view] === 0) throw new TypeError("Connection lost");
+    if (view && failing[view]) return Response.json({ error: "unavailable" }, { status: failing[view] });
     if (view === "departments") return Response.json({ items: departments });
     if (view === "members") return Response.json({ items: [
       { id: member, display_name: "Taylor", active: true },
@@ -199,7 +201,6 @@ beforeEach(() => {
       : { items: [schedule, { ...schedule, id: schedule.id.slice(0, -1) + "2", enabled: false, name: "Paused triage",
         originator: member.slice(0, -1) + "1", switched_off: { reason: "admin", by: person, at: "2026-12-26T14:00:00Z" } }] });
 
-    if (view === "item" && itemStatus !== 200) return Response.json({ error: "unavailable" }, { status: itemStatus });
     if (view === "item") return Response.json({ ...entry, status, resume_run: pausedRun,
       waiting_for: pausedRun ? { type: "authorization", reason: "Work was interrupted" } : undefined, ...planning });
     if (view === "questions" && location.ask && !endpoint.includes("ask=")) {
@@ -596,18 +597,19 @@ it("does not promise a message to an agent that takes none while it works", asyn
   expect(dialog.getByText("This agent takes no messages while it works. It gets the new text on its next run.")).toBeVisible();
 });
 
-it("keeps the draft when the work cannot be read again after a stale edit", async () => {
+it.each([{ item: 503 }, { workspace: 503 }, { work: 429 }, { item: 0, workspace: 0, work: 0 }])("keeps the draft when a read fails after a stale edit %j", async reads => {
   response = 412;
   refusal = "changed";
   const dialog = await openEdit();
   await userEvent.type(dialog.getByLabelText("Goal"), " kept");
-  itemStatus = 503;
+  failing = reads;
+  if (reads.item !== undefined) planning = { ...planning, revision: 8, goal: "Current goal" };
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
-  const retry = await screen.findByRole("button", { name: "Retry", hidden: true });
+  await screen.findAllByRole("button", { name: "Retry", hidden: true });
   expect(dialog.getByLabelText("Goal")).toHaveValue("Draft kept");
-  itemStatus = 200;
-  planning = { ...planning, revision: 8, goal: "Current goal" };
-  fireEvent.click(retry);
+  failing = {};
+  if (reads.item === undefined) return;
+  await userEvent.click(dialog.getByRole("button", { name: "Retry" }));
   expect(await dialog.findByText("Current goal")).toBeVisible();
   expect(dialog.getByLabelText("Goal")).toHaveValue("Draft kept");
 });
@@ -617,7 +619,7 @@ it("closes the work when its next read is refused", async () => {
   refusal = "changed";
   const dialog = await openEdit();
   await userEvent.type(dialog.getByLabelText("Goal"), " gone");
-  itemStatus = 404;
+  failing = { item: 404 };
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(screen.queryByRole("heading", { name: entry.title })).toBeNull();
@@ -666,12 +668,16 @@ it("saves at a newer revision without another look when nobody changed the text"
 
 it("retries the saved edit with the original key and only the changed field", async () => {
   delivery = "not_told";
-  const dialog = await openEdit();
+  let dialog = await openEdit();
   await userEvent.type(dialog.getByLabelText("Goal"), " again");
   planning = { ...planning, revision: 8, goal: "Draft again" };
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
   expect(await dialog.findByRole("alert")).toHaveTextContent("The text was saved, but the agent wasn’t told.");
   response = 409;
+  await userEvent.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+  dialog = within(await screen.findByRole("dialog", { name: "Edit work" }));
   const retry = dialog.getByRole("button", { name: "Tell the agent again" });
   await userEvent.click(retry);
   await waitFor(() => expect(actions).toHaveLength(2));
