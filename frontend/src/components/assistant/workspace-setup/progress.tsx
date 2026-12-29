@@ -7,7 +7,7 @@ import { useState } from "react";
 import { CheckCircle2, Circle, AlertCircle, LoaderCircle } from "lucide-react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Proposal, Reference } from "@/schemas/workspace-setup";
-import { usePendingSetups, useProposal, useProposalChange, type Scope } from "@/hooks/use-workspace-setup";
+import { requiresRemovalReview, usePendingSetups, useProposal, useProposalChange, type Scope } from "@/hooks/use-workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
 import { useOpenWorkspaceChat } from "../workspace-chat-context";
 import { isNyxAgentConversationId } from "@/lib/assistant/conversation-ids";
@@ -143,7 +143,7 @@ export function Progress({ card, scope, onStopped, refresh }: { card: Proposal; 
         {coordinator_unavailable && <p>{t("Removal is unavailable until the current coordinator can be checked.")}</p>}
         {change.data?.progress?.status === "paused" && change.variables && "remove" in change.variables &&
           <p role="status">{t("The team changed. Review the updated list before removing anyone.")}</p>}
-        {removal_review && !coordinator_unavailable && !!removable.length && <>
+        {(!requiresRemovalReview(card) || removal_review) && !coordinator_unavailable && !!removable.length && <>
           <p>{t("Removal deletes these specialists and withdraws their shares.")} <bdi>{removable.join(", ")}</bdi></p>
           <Button variant="quiet" disabled={change.isPending} onClick={() => change.mutate({ remove: true }, {
             onSuccess: next => { if (next.progress?.status === "stopped") onStopped?.(next); },

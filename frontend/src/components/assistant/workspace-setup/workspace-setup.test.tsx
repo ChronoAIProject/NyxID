@@ -1524,12 +1524,12 @@ it("declines without sending any private explanation", async () => {
   expect(writes).toEqual([{ path: "/" + id + "/stop", data: { version: 1, digest: "server-1" } }]);
 });
 
-it("shows a partial hire and offers resume or removal with no agent ID from the page", async () => {
+it.each([undefined, "review-1"])("keeps department hire removal compatible with the previous server (review %s)", async review => {
   current = hiring();
   current.status = "approved";
   current.can_return = true;
   current.confirm_team = false;
-  current.progress = { status: "paused", removal_review: "review-1", workspace_id: current.audience.id, start_goal: false, steps: [
+  current.progress = { status: "paused", removal_review: review, workspace_id: current.audience.id, start_goal: false, steps: [
     { kind: "agent", index: 0, status: "done" },
     { kind: "department_membership", index: 0, status: "blocked", reason: "access" },
     { kind: "hire_ready", index: null, status: "pending" },
@@ -1539,7 +1539,26 @@ it("shows a partial hire and offers resume or removal with no agent ID from the 
   expect(click("Continue")).toBeEnabled();
   expect(click("Return to the connected app")).toBeEnabled();
   await u.click(click("Remove created specialists"));
-  expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1", removal_review: "review-1" } }]);
+  expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1" } }]);
+});
+
+it("protects a department hire who became coordinator after publication", async () => {
+  current = hiring();
+  current.status = "approved";
+  current.confirm_team = false;
+  current.plan.agents.push({ ...current.plan.agents[0]!, ref: "editor", name: "Editor" });
+  current.agents.push({ ...current.agents[0]!, ref: "editor", name: "Editor" });
+  current.progress = { status: "paused", removal_review: "editor-only", workspace_id: current.audience.id, start_goal: false, steps: [
+    { kind: "agent", index: 0, status: "done", live_coordinator: true },
+    { kind: "agent", index: 1, status: "done" },
+    { kind: "hire_ready", index: null, status: "blocked", reason: "access" },
+  ] };
+  const u = mount();
+  const warning = await screen.findByText(/Removal deletes these specialists/);
+  expect(warning).toHaveTextContent("Editor");
+  expect(warning).not.toHaveTextContent("Writer");
+  await u.click(click("Remove created specialists"));
+  expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1", removal_review: "editor-only" } }]);
 });
 
 it("rejects hires with a different department, an owner-only share, or a disguised new workspace", () => {

@@ -1271,7 +1271,10 @@ is unknown, the card says it may have succeeded. **Open workspace settings**
 opens the coordinator choice for an owner or administrator without saving
 a change. List each new specialist eligible for removal.
 Exclude the live coordinator and explain that the person must choose
-another coordinator first. If the coordinator cannot be checked, keep
+another coordinator first. The page requires and sends the removal review
+only for an appointment plan or a list that excludes a live coordinator.
+Ordinary department hires keep the version-and-digest request even when
+the server supplies a review. If the coordinator cannot be checked, keep
 Stop available and let the person refresh the card. After removal, show a
 missing coordinator or an unavailable check separately from the completed
 appointment. Link to **Workspace settings** to check or choose a coordinator.

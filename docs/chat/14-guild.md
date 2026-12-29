@@ -1065,7 +1065,7 @@ On a paused job, removal uses the sealed creation keys and the ordinary
 share withdrawal path. It excludes pre-existing specialists and the
 workspace's live coordinator. Read the appointment again at removal, even
 for department-only hires. If the coordinator cannot be checked, removal
-is unavailable. If the displayed removal list changes, return the updated
+is unavailable. If the supplied removal review no longer matches, return the updated
 card without removing anyone. The person must choose another coordinator
 before removing the current one. If an administrator appoints a reviewed
 specialist after that check, the owner's removal still takes effect.
