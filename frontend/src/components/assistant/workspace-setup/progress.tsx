@@ -104,6 +104,7 @@ export function Progress({ card, scope, onStopped, refresh }: { card: Proposal; 
     const removed = agents.filter(({ step }) => step.reason === "removed").map(({ agent }) => agent.name);
     const appointed = steps.some(s => s.kind === "coordinator" && s.status === "done")
       && card.agents.find(agent => agent.ref === card.plan.coordinator);
+    const uncertain = stopped && steps.some(s => s.kind === "coordinator" && s.reason === "unknown");
     const tools = { off: t("Receive work only"), read: t("Read work and agents"), read_and_create: t("Read and create work") };
     const title = {
       running: card.plan.coordinator && !appointed ? t("Appointing coordinator…") : t("Adding specialists…"),
@@ -113,6 +114,7 @@ export function Progress({ card, scope, onStopped, refresh }: { card: Proposal; 
     return <section className="space-y-3">
       <p role="status" className="type-body-strong">{title}</p>
       {appointed && <p>{t("{{name}} was appointed coordinator.", { name: appointed.name })}</p>}
+      {uncertain && <p className="text-ask">{t("The appointment may have succeeded. Check the coordinator in Workspace settings.")}</p>}
       {!!made.length && status !== "complete" && <p>{t("Created in your account")} · <bdi>{made.map(({ agent }) => agent.name).join(", ")}</bdi></p>}
       {!!removed.length && <p>{t("Specialists removed")} · <bdi>{removed.join(", ")}</bdi></p>}
       {agents.map(({ agent, step: { active_share, share_pending } }) => active_share
@@ -146,7 +148,10 @@ export function Progress({ card, scope, onStopped, refresh }: { card: Proposal; 
         </>}
         {refresh && <Button variant="text" disabled={change.isPending} onClick={refresh}>{t("Refresh")}</Button>}
       </div>}
-      {workspace && status !== "running" && <a className="type-action-link text-violet-deep" href={"/assistant/workspaces?workspace=" + workspace + "&map=team"}>{t("Open workspace")}</a>}
+      {workspace && status !== "running" && <a className="type-action-link text-violet-deep"
+        href={"/assistant/workspaces?workspace=" + workspace + (uncertain ? "&settings=1" : "&map=team")}>
+        {uncertain ? t("Open workspace settings") : t("Open workspace")}
+      </a>}
       {change.error && <Problem error={change.error} />}
     </section>;
   }

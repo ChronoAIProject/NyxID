@@ -1266,7 +1266,10 @@ After confirmation, fold the reviewed access into details. Show the
 completed appointment even if a later check fails. Keep active shares,
 tool grants and assignment choices visible on paused and stopped cards.
 Offer **Continue** for retryable pauses and **Stop setup** separately to
-preserve completed work. List each new specialist eligible for removal.
+preserve completed work. If the person stops while the appointment result
+is unknown, the card says it may have succeeded. **Open workspace settings**
+opens the coordinator choice for an owner or administrator without saving
+a change. List each new specialist eligible for removal.
 Exclude the live coordinator and explain that the person must choose
 another coordinator first. If the coordinator cannot be checked, keep
 Stop available and let the person refresh the card. After a decision, only

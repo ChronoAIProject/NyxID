@@ -1458,16 +1458,36 @@ it("keeps stop available when the live coordinator cannot be checked", async () 
   expect(screen.queryByRole("button", { name: "Remove created specialists" })).toBeNull();
 });
 
+it("points to Workspace settings when setup stopped during an appointment", async () => {
+  current = pausedAppointment();
+  current.progress!.status = "running";
+  current.progress!.steps[0]!.live_coordinator = undefined;
+  current.progress!.steps[1] = { kind: "coordinator", index: null, status: "running" };
+  current.progress!.steps[2] = { kind: "hire_ready", index: null, status: "pending" };
+  const u = mount();
+  const stop = await screen.findByRole("button", { name: "Stop setup" });
+  current.progress!.steps[1] = { kind: "coordinator", index: null, status: "blocked", reason: "unknown" };
+  await u.click(stop);
+  expect(await screen.findByText("The appointment may have succeeded. Check the coordinator in Workspace settings.")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Open workspace settings" })).toHaveAttribute("href",
+    "/assistant/workspaces?workspace=" + current.audience.id + "&settings=1");
+  expect(screen.getByText("Clara is still shared.")).toBeVisible();
+  expect(screen.queryByText("Clara was appointed coordinator.")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+});
+
 it("reports a surviving share separately from a refused appointment on the stopped card", async () => {
   current = pausedAppointment();
   current.progress!.status = "stopped";
   current.progress!.steps[0]!.live_coordinator = undefined;
   current.progress!.steps[1]!.status = "blocked";
+  current.progress!.steps[1]!.reason = "access";
   mount();
   expect(await screen.findByText("Clara is still shared.")).toBeVisible();
   expect(screen.getByText(/Workspace tools · Read and create work/)).toBeVisible();
   expect(screen.queryByText("Clara was appointed coordinator.")).toBeNull();
   expect(screen.queryByRole("button", { name: "Stop setup" })).toBeNull();
+  expect(screen.queryByText(/appointment may have succeeded/)).toBeNull();
 });
 
 it("refuses an incomplete or mismatched appointment review", () => {

@@ -452,7 +452,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   workspace: WorkspaceInfo; role?: string; places: Membership[]; activity: boolean; tasks: boolean; organization?: string;
 }) {
   const { name, owner } = workspace;
-  const { ask } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { ask, settings } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const manage = role === "admin" || role === "owner";
   const participant = (manage || role === "member") && workspace.state === "active";
   const writable = participant && !workspace.stopped;
@@ -541,7 +541,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
         <div className="min-w-0"><div className={secondary}>{(activity && organization) || ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
         <BoardSwitch workspace={board.workspace} activity={activity} tasks={tasks} />
         {!activity && <div className="flex flex-wrap items-center gap-2">
-          {manage && <WorkspaceForm session={board} workspace={workspace} picker={picker}>
+          {manage && <WorkspaceForm session={board} workspace={workspace} picker={picker} initiallyOpen={settings === 1}>
             {role === "owner" && writable && <WorkspaceLifecycle board={board} workspace={workspace} />}
             <section className="border-t border-hairline pb-4 pt-4 [overflow-wrap:anywhere] md:pb-0">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -1426,13 +1426,18 @@ function suggestedPrefix(name: string, rejected: string[] = []) {
   }
 }
 
-function WorkspaceForm({ session, organizations = [], workspace, picker, children, first }: {
+function WorkspaceForm({ session, organizations = [], workspace, picker, children, first, initiallyOpen = false }: {
+  initiallyOpen?: boolean;
   first?: boolean;
   picker?: Picker;
   session: Session; organizations?: { id: string; name: string }[]; workspace?: WorkspaceInfo; children?: ReactNode;
 }) {
   const navigate = useNavigate();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen);
+  function close() {
+    setOpen(false);
+    if (initiallyOpen && workspace) void navigate({ to: route, search: { workspace: workspace.id }, replace: true });
+  }
   const [manualPrefix, setManualPrefix] = useState(false);
   const [more, setMore] = useState(false);
   const [rejected, setRejected] = useState<string[]>([]);
@@ -1519,7 +1524,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
       }
       if (error instanceof ApiError && [403, 404].includes(error.status)) toast.error(translateErrorMessage(problem(error)));
     }, onSuccess: (id) => {
-      setOpen(false);
+      close();
       if (id) void navigate({ to: route, search: { workspace: id } });
     } });
   });
@@ -1534,7 +1539,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
       submit.reset();
       setOpen(true);
     }}>{!workspace && <Plus />}{first ? translateUi("Create it myself") : title}</Button>
-    <Dialog open={open} onOpenChange={(next) => { if (!submit.isPending) setOpen(next); }}>
+    <Dialog open={open} onOpenChange={(next) => { if (!next && !submit.isPending) close(); }}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
@@ -1629,7 +1634,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
             : changed ? <p role="alert" className={secondary}>{translateUi("Settings changed. Reopen this dialog to review them.")}</p>
             : submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error, workspace ? undefined : "new_workspace")}</p>}
           <DialogFooter>
-            <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
+            <Button type="button" variant="ghost" disabled={submit.isPending} onClick={close}>{translateUi("Back")}</Button>
             <Button variant="primary" type="submit" disabled={!name.trim() || submit.isPending || changed || appoint?.blocked || spend.invalid}>{workspace ? translateUi("Save") : title}</Button>
           </DialogFooter>
         </form>}

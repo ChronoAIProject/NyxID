@@ -1054,7 +1054,9 @@ a positive assignment decision without a known refusal. Retry transient
 failures under the existing setup policy. The person can resume a paused
 job or stop without withdrawing any share or undoing any appointment.
 A paused or stopped card lists completed appointments and the current
-personal shares with their tool grants and assignment settings.
+personal shares with their tool grants and assignment settings. If Stop
+leaves an appointment unconfirmed after dispatch, the stopped card says
+that the appointment may have succeeded and links to Workspace settings.
 
 On a paused job, removal uses the sealed creation keys and the ordinary
 share withdrawal path. It excludes pre-existing specialists and the
