@@ -256,7 +256,7 @@ function Computer({ name }: { name: string }) {
 function Status({ activity }: { activity: Activity }) {
   const { tone, text } = activity;
   const Icon = { working: CircleDot, waiting: Clock3, idle: Circle, paused: PauseCircle, offline: Unplug }[tone];
-  return <span className={`flex min-w-0 items-center gap-1 type-secondary ${tone === "working" ? "text-done" : tone === "waiting" ? "text-ask" : "text-text-tertiary"}`}>
-    <Icon className="size-3.5 shrink-0" /><span className="truncate" title={text}>{text}</span>
+  return <span className={`flex min-w-0 items-start gap-1 type-secondary ${tone === "working" ? "text-done" : tone === "waiting" ? "text-ask" : "text-text-tertiary"}`}>
+    <Icon className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 [overflow-wrap:anywhere]">{text}</span>
   </span>;
 }

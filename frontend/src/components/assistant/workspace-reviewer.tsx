@@ -29,7 +29,8 @@ export function WorkspaceReviewer({ board, item, revision, inReview, canReview, 
   const choice = form.watch("reviewer");
   const agent = agents.find(a => a.id === choice);
   const valid = !!agent || (canReview && choice === "me") || (!inReview && choice === "none");
-  const changed = openedAt !== undefined && openedAt !== revision;
+  // The own change arrives as a new revision before the dialog closes.
+  const changed = !submit.isPending && openedAt !== undefined && openedAt !== revision;
   const confirm = form.handleSubmit(() => {
     if (!valid || changed || openedAt === undefined) return;
     submit.mutate({

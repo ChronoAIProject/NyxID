@@ -158,7 +158,6 @@ function problem(error: unknown, command?: Command | "new_workspace" | "reviewer
       case "workspace_stopped": return translateUi("This workspace is stopped by a platform administrator.");
       case "reviewer_unavailable": return translateUi("This reviewer is not available. Choose another one.");
       case "invalid_state":
-        if (command === "reviewer") return translateUi("A result is waiting for review, so this work needs a reviewer. Choose another reviewer.");
         return command === "start" ? translateUi("This workspace can’t start this item in its current state.") : translateUi("This action is unavailable at the current stage of work.");
       case "already_exists": return command === "new_workspace"
         ? translateUi("You already have a workspace with this prefix. Choose another one.")
@@ -1008,6 +1007,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const reviewer = current?.to ?? item.reviewer ?? last?.to;
   const currentReviewer = current?.to ?? item.reviewer ?? (item.leader_review ? item.leader : undefined);
   const canPlan = writable && planner(item, picker);
+  const workers = new Set([item.assignee, item.guidance && { id: item.guidance.agent }, ...runs.rows.map(run => run.holder)].map(actor => actor?.id));
   const away = offlineAssignee(item, picker);
   const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
   const open = !finished.includes(workStatus(item));
@@ -1053,8 +1053,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         </p>
         {canPlan && open && item.revision != null && (item.reviewer || item.leader_review) &&
           <WorkspaceReviewer board={board} item={id} revision={item.revision} inReview={item.status === "in_review"}
-            canReview={!!member && currentReviewer?.id !== member} problem={problem}
-            agents={reviewerChoices(picker, currentReviewer, item.assignee)}
+            canReview={!!member && currentReviewer?.id !== member && !workers.has(member)} problem={problem}
+            agents={reviewerChoices(picker, workers, item.status === "in_review", currentReviewer)}
             directory={<DirectoryStatus query={picker.agents} kind="agents" />} />}
       </div>}
       {current?.to.type === "agent" && current.created_at && <p className={secondary}>
@@ -1192,8 +1192,17 @@ function duplicateNames(agents: Agent[]) {
   return duplicates;
 }
 
-function reviewerChoices(picker: Picker, current?: Actor | null, assignee?: Actor | null) {
-  const agents = agentChoices(picker, current).filter(a => a.id !== assignee?.id);
+/** Who may review. What only keeps an agent from doing the work does not count: that it reviews the work above, or returns no values. */
+function reviewerChoices(picker: Picker, workers: Set<string | null | undefined>, inReview: boolean, current?: Actor | null) {
+  const waits = ["paused", "disconnected", "offline"];
+  const agents = picker.agents.rows.flatMap(a => {
+    const obstacles = a.may_start?.obstacles.filter(code => code !== "reviewer" && code !== "values") ?? [];
+    const accepts = a.may_start?.allowed || (a.may_start && obstacles.every(code => waits.includes(code)));
+    // An open request moves on at once when its agent is paused.
+    const free = a.state === "active" ? !inReview || !obstacles.includes("paused") : a.state === "paused" && !inReview;
+    return !a.removed && accepts && free && !workers.has(a.id) && a.id !== current?.id
+      ? [{ ...a, may_start: { allowed: true, obstacles } }] : [];
+  }).sort((a, b) => Number(!!a.may_start.obstacles.length) - Number(!!b.may_start.obstacles.length));
   const duplicates = duplicateNames(agents);
   return agents.map(a => ({
     id: a.id, label: agentLabel(a, picker, duplicates.has(a.name)), owner: picker.labels.lines.get(a.id),

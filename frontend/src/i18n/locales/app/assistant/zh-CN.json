@@ -63,7 +63,6 @@
   "A previous desktop control session is still active. Try Take control again in {{count}} seconds. If its viewer is still open, hand back there first; otherwise the wait may be extended.": "先前的桌面控制会话仍有效。请在 {{count}} 秒后再次尝试接管控制。如果原查看页面仍打开，请先在那里交还控制，否则等待时间可能延长。",
   "A previous desktop control session is still active. Try Take control again in {{count}} seconds. If its viewer is still open, hand back there first; otherwise the wait may be extended._one": "先前的桌面控制会话仍有效。请在 {{count}} 秒后再次尝试接管控制。如果原查看页面仍打开，请先在那里交还控制，否则等待时间可能延长。",
   "A previous desktop control session is still active. Try Take control again in {{count}} seconds. If its viewer is still open, hand back there first; otherwise the wait may be extended._other": "先前的桌面控制会话仍有效。请在 {{count}} 秒后再次尝试接管控制。如果原查看页面仍打开，请先在那里交还控制，否则等待时间可能延长。",
-  "A result is waiting for review, so this work needs a reviewer. Choose another reviewer.": "结果正在等待审核，这项工作必须有审核人。请另选审核人。",
   "A role and scope you set: only the services and access you grant.": "由你设置角色与范围：仅使用你授予的服务和访问权限。",
   "A run failed, was skipped, could not deliver its result or paused the automation.": "运行失败、被跳过、无法发送结果，或导致自动化暂停。",
   "A scheduled or webhook automation finished its task.": "定时或 Webhook 自动化已完成任务。",

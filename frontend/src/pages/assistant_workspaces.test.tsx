@@ -582,7 +582,7 @@ it("offers removal before hand-in and names the replacement agent's owner", asyn
 
 it.each([
   [412, "changed", "The work changed. Review the latest version before trying again."],
-  [409, "invalid_state", "A result is waiting for review, so this work needs a reviewer. Choose another reviewer."],
+  [409, "invalid_state", "This action is unavailable at the current stage of work."],
   [409, "not_independent", "Someone who didn’t work on this item must review it."],
   [422, "reviewer_unavailable", "This reviewer is not available. Choose another one."],
   [403, "refused", "Only the person who started the work, its department lead or an administrator can change the reviewer, and the agent must accept requests from you."],
@@ -596,6 +596,63 @@ it.each([
   expect(await dialog.findByRole("alert")).toHaveTextContent(message);
   expect(actions).toEqual([{ kind: "set_review", item, revision: 7, reviewer: { type: "none" } }]);
   await waitFor(() => expect(seen.filter(url => url.includes("view=item"))).toHaveLength(2));
+});
+
+it("offers as reviewer whoever may review, and nobody who works on it", async () => {
+  const holder = "agt_00000000000000000000000004", above = "agt_00000000000000000000000005", paused = "agt_00000000000000000000000006";
+  const refused = "agt_00000000000000000000000007";
+  planning = { reviewer: person, assignee: { type: "department", id: department.id } };
+  mapResponses(view => view === "agents" ? { items: [agent,
+    { ...pixel, id: holder, name: "Holder" },
+    { ...pixel, id: above, name: "Above", may_start: { allowed: false, obstacles: ["reviewer", "values"] } },
+    { ...pixel, id: paused, name: "Resting", state: "paused", may_start: { allowed: true, obstacles: ["paused"] } },
+    { ...pixel, id: refused, name: "Refused", may_start: { allowed: false, obstacles: ["values", "giver"] } },
+  ] } : view === "runs" ? { items: [{ id: guidance.run, holder: { type: "agent", id: holder }, state: "active", started_at: receipt.created_at }] } : undefined);
+  const dialog = await openReviewer();
+  await waitFor(() => expect(dialog.queryByRole("option", { name: /Holder/ })).toBeNull());
+  expect(dialog.getByRole("option", { name: /Editor/ })).toBeInTheDocument();
+  expect(dialog.getByRole("option", { name: /^Above/ })).not.toHaveTextContent("Work may have to wait");
+  expect(dialog.getByRole("option", { name: /Resting.*Paused/ })).toBeInTheDocument();
+  expect(dialog.queryByRole("option", { name: /Refused/ })).toBeNull();
+});
+
+it("leaves out a paused agent and the person who did the work during a review", async () => {
+  status = "in_review";
+  planning = { assignee: person };
+  mapResponses(view => view === "agents" ? { items: [agent, { ...pixel, id: "agt_00000000000000000000000006", name: "Resting", state: "paused" }] } : undefined);
+  const dialog = await openReviewer();
+  expect(dialog.getByRole("option", { name: /Editor/ })).toBeInTheDocument();
+  expect(dialog.queryByRole("option", { name: /Resting|Review it myself/ })).toBeNull();
+});
+
+it("never changes the reviewer of a state the person has not seen", async () => {
+  const dialog = await openReviewer();
+  await userEvent.selectOptions(dialog.getByRole("combobox"), "No review");
+  planning = { ...planning, revision: 8 };
+  await client.invalidateQueries();
+  expect(await dialog.findByRole("alert")).toHaveTextContent("The work changed. Review the latest version before trying again.");
+  expect(dialog.getByRole("button", { name: "Change reviewer" })).toBeDisabled();
+  expect(actions).toEqual([]);
+});
+
+it("shows no warning while the person's own change arrives", async () => {
+  let release = () => {};
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (actions.length && args.endpoint.includes("view=item")) planning = { ...planning, revision: 8 };
+    return actions.length && args.endpoint.includes("view=comments") ? slow.then(() => request(args)) : request(args);
+  };
+  const dialog = await openReviewer();
+  await userEvent.selectOptions(dialog.getByRole("combobox"), "No review");
+  await userEvent.click(dialog.getByRole("button", { name: "Change reviewer" }));
+  await waitFor(() => expect(client.getQueryCache().getAll()
+    .some(query => JSON.stringify(query.state.data ?? null).includes('"revision":8'))).toBe(true));
+  await act(async () => {});
+  expect(screen.getByRole("dialog", { name: "Change reviewer" })).toBeVisible();
+  expect(screen.queryByText("The work changed. Review the latest version before trying again.")).toBeNull();
+  release();
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
 
 it.each(["unknown", "review"])("shows an unfamiliar review and open %s ask without approving", async kind => {
