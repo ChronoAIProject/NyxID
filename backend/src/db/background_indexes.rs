@@ -11,7 +11,7 @@ use mongodb::{
     options::IndexOptions,
 };
 
-use crate::services::billing::usage_rollup::allowance_index;
+use crate::services::billing::{recovery_indexes, usage_rollup::allowance_index};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Index {
@@ -32,7 +32,31 @@ pub(crate) const PRE_CHAIN: Index = Index {
     partial: || doc! {"seq": null},
 };
 
-const INDEXES: &[Index] = &[PRE_CHAIN, allowance_index::INDEX];
+const LEDGER_ANCHOR: Index = Index {
+    name: "audit_log_ledger_anchor",
+    collection: crate::models::audit_log::COLLECTION_NAME,
+    lease: "audit:ledger-anchor-index",
+    job: DbJob::ChainVerify,
+    keys: || doc! {"event_type":1,"seq":-1},
+    partial: || {
+        doc! {"event_type":crate::services::billing::ledger::HEAD_ANCHOR_EVENT_TYPE,
+        "seq":{"$exists":true}}
+    },
+};
+
+const INDEXES: &[Index] = &[
+    LEDGER_ANCHOR,
+    PRE_CHAIN,
+    allowance_index::INDEX,
+    recovery_indexes::PUSH,
+    recovery_indexes::TERMINAL,
+    recovery_indexes::GRANT_LOCKS,
+    recovery_indexes::PERIOD_LOCKS,
+    recovery_indexes::GRANT_LEDGER,
+    recovery_indexes::STRIPE_VERIFICATION,
+    recovery_indexes::STRIPE_PENDING,
+    recovery_indexes::STRIPE_RECENT,
+];
 
 pub(crate) fn start(db: Database, shutdown: &Runtime) {
     for index in INDEXES {
@@ -226,3 +250,6 @@ mod tests {
         assert!(INDEX.status(&[spec.into()]) == Status::Ready);
     }
 }
+
+#[cfg(test)]
+mod maintenance_tests;

@@ -1532,8 +1532,12 @@ query strings.
   send to reply, excluding [pool checkout](#mongodb-pool-saturation). It
   skips `getMore`, which change streams and tailable cursors use to wait for
   new data up to their await time; a slow query still reports its initial
-  command. This warning omits database and collection names, command
-  contents, replies and error details.
+  command. When the start event matches, the warning includes the collection
+  name (up to 96 ASCII letters, digits, dots, underscores or hyphens). For
+  aggregates, `stages` lists the first two pipeline operators in order, each
+  a dollar sign followed by up to 32 ASCII letters or digits. Invalid fields
+  are omitted. The warning excludes database names, stage arguments, filters,
+  replies and error details.
 
 ### Audit Log
 

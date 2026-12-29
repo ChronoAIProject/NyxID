@@ -793,14 +793,6 @@ impl BillingReconciler {
             tracing::warn!(error = %error, "usage delivery receipt repair deferred");
         }
         let cutoff = Utc::now() - Duration::seconds(PUSH_GRACE_SECS);
-        let mut filter = doc! {
-            "status": "finalized",
-            "released": true,
-            "lago_acked": false,
-            "wallet_id": { "$ne": null },
-            "quantity": { "$ne": null },
-            "updated_at": { "$lt": bson::DateTime::from_chrono(cutoff) },
-        };
         let mut allow_raw = false;
         if self.config.sandbox_usage.debit_enabled() {
             match fleet::require_raw_financial_fleet(&self.db).await {
@@ -810,13 +802,13 @@ impl BillingReconciler {
                 }
             }
         }
-        if !allow_raw {
-            filter.insert("$nor", vec![delivery::raw_usage_filter()]);
-        }
         let rows: Vec<Document> = self
             .db
             .collection::<Document>(USAGE_METER)
-            .find(filter)
+            .find(super::recovery_indexes::push_filter(
+                bson::DateTime::from_chrono(cutoff),
+                allow_raw,
+            ))
             .sort(doc! { "updated_at": 1 })
             .limit(MAX_RECONCILE_PUSH_BATCH)
             .await?

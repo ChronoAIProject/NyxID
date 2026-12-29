@@ -1015,17 +1015,7 @@ pub(crate) async fn recover_retryable_settlements_at(
     failures.absorb(super::meter::recover_pending_resale_intents(db).await)?;
 
     let due = settlement_due_filter(now);
-    let mut query = due.clone();
-    query.insert("released", false);
-    query.insert("quantity", doc! { "$ne": Bson::Null });
-    let rows: Vec<Document> = db
-        .collection::<Document>(USAGE_METER)
-        .find(query)
-        .sort(doc! {"settlement_next_retry_at":1,"finalized_at":1})
-        .limit(recovery_batch::limit(RECOVERY_BATCH_SIZE))
-        .await?
-        .try_collect()
-        .await?;
+    let rows = settlement_batch(db, &due, recovery_batch::limit(RECOVERY_BATCH_SIZE)).await?;
 
     let mut stats = failures
         .absorb(dead_letters::recover_dead_letters(db).await)?
@@ -1070,6 +1060,58 @@ pub(crate) async fn recover_retryable_settlements_at(
     }
     failures.absorb(super::stuck_requests::recover(db).await)?;
     failures.finish(stats)
+}
+
+fn settlement_filter(mut due: Document) -> Document {
+    due.insert("released", false);
+    due.insert("quantity", doc! {"$ne":null});
+    due
+}
+
+pub(crate) fn settlement_candidates(due: Document) -> Document {
+    // Expose both leading keys of the retry index outside the deadline branches.
+    let mut filter = settlement_filter(due);
+    filter.insert("status", doc! {"$in":["failed","finalized"]});
+    filter
+}
+
+pub(crate) async fn settlement_batch(
+    db: &mongodb::Database,
+    due: &Document,
+    limit: i64,
+) -> AppResult<Vec<Document>> {
+    let meters = db.collection::<Document>(USAGE_METER);
+    let sort = doc! {"settlement_next_retry_at":1,"finalized_at":1};
+    let mut rows: Vec<Document> = meters
+        .find(settlement_candidates(due.clone()))
+        .sort(sort.clone())
+        .limit(limit + 1)
+        .await?
+        .try_collect()
+        .await?;
+    // The indexed merge can interleave equal keys differently. Include the
+    // first row outside the batch and defer ambiguous order to the old query.
+    let ambiguous = rows.windows(2).any(|pair| {
+        ["settlement_next_retry_at", "finalized_at"]
+            .iter()
+            .all(|key| match (pair[0].get(key), pair[1].get(key)) {
+                (Some(Bson::DateTime(a)), Some(Bson::DateTime(b))) => a == b,
+                (Some(Bson::DateTime(_)), None | Some(Bson::Null))
+                | (None | Some(Bson::Null), Some(Bson::DateTime(_))) => false,
+                _ => true,
+            })
+    });
+    if ambiguous {
+        return Ok(meters
+            .find(settlement_filter(due.clone()))
+            .sort(sort)
+            .limit(limit)
+            .await?
+            .try_collect()
+            .await?);
+    }
+    rows.truncate(limit as usize);
+    Ok(rows)
 }
 
 fn settlement_due_filter(now: chrono::DateTime<Utc>) -> Document {
