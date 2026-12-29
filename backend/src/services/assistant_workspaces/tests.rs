@@ -896,6 +896,81 @@ async fn workspace_creation_and_settings_use_the_person_and_revision() {
 }
 
 #[tokio::test]
+async fn workspace_split_limits_preserve_explicit_values_and_default_missing_ones() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for (limits, depth, children) in [
+        (None, 4, 20),
+        (Some(json!({"max_depth":7})), 7, 20),
+        (Some(json!({"max_depth":0,"max_children":101})), 0, 101),
+    ] {
+        let mut place = json!({"id":WS,"name":"Studio","state":"active","revision":7,
+            "owner":{"type":"person","id":auth.user_id}});
+        if let Some(limits) = limits {
+            place["limits"] = limits;
+        }
+        server.reset().await;
+        Mock::given(path(format!("/v1/workspaces/{WS}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(place))
+            .mount(&server)
+            .await;
+        let read = serde_json::from_value(json!({"workspace":WS,"view":"workspace"})).unwrap();
+        let info = operations::read(&state, person, read).await.unwrap();
+        assert_eq!(info["limits"]["max_depth"], depth);
+        assert_eq!(info["limits"]["max_children"], children);
+        assert_eq!(
+            info["agent_limits"],
+            json!({"max_depth":6,"max_children":20})
+        );
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_split_limits_patch_only_valid_changes_at_the_seen_revision() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    Mock::given(method("PATCH"))
+        .and(path(format!("/v1/workspaces/{WS}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    for (fields, valid) in [
+        (json!({"max_depth":10,"max_children":100}), true),
+        (json!({"max_depth":1}), true),
+        (json!({"max_children":1}), true),
+        (json!({"max_depth":0}), false),
+        (json!({"max_depth":11}), false),
+        (json!({"max_children":0}), false),
+        (json!({"max_children":101}), false),
+    ] {
+        let mut action = json!({"kind":"settings","revision":7,"name":"Studio"});
+        action
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let result =
+            operations::change(&state, person, request_change(action, Uuid::new_v4())).await;
+        if !valid {
+            assert_eq!(result, Err(operations::Error::Invalid));
+            continue;
+        }
+        result.unwrap();
+        let calls = server.received_requests().await.unwrap();
+        let write = calls.last().unwrap();
+        assert_eq!(write.headers["if-match"], r#""7""#);
+        assert_eq!(
+            write.body_json::<Value>().unwrap(),
+            json!({"name":"Studio","limits":fields})
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn spending_changes_preserve_other_limits_and_only_apply_to_credit_workspaces() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;

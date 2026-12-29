@@ -1268,6 +1268,12 @@ Invalid edits keep the form open. Show localized reasons beside the affected
 field, selecting the agent and expanding access when needed. Only schema
 paths and known reason codes determine these messages.
 
+In **Workspace settings**, owners and administrators see **Levels below a
+goal** and **Parts of one step** for each [split limit](14-guild.md#workspace-setup-in-chat)
+the server supplies. Explain each field and show the agent limit in the
+same help text when the entered value exceeds it. Show existing values
+outside the editor range as received. Save only edited limits.
+
 ### Activity
 
 **Activity** (`activity=1`) shows [costs and events](14-guild.md#activity-and-costs)

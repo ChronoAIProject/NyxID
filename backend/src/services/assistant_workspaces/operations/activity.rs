@@ -32,8 +32,12 @@ fn decimal<S: Serializer>(n: &Option<u64>, s: S) -> std::result::Result<S::Ok, S
     n.map(|n| n.to_string()).serialize(s)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub(super) struct Ceilings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_children: Option<u32>,
     #[serde(default)]
     pub period_seconds: Option<u32>,
     #[serde(default)]

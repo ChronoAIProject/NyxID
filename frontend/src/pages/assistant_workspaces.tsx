@@ -1436,6 +1436,8 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
     name: workspace?.name ?? "", prefix: "", organization: workspace?.owner.type === "organization" ? workspace.owner.id : "",
     spending: initial,
     starts: String(workspace ? workspace.limits?.max_runs_per_period ?? "" : 200),
+    max_depth: String(workspace?.limits?.max_depth ?? ""),
+    max_children: String(workspace?.limits?.max_children ?? ""),
     access: initialAccess, revision: workspace?.revision ?? 0, coordinator: workspace?.coordinator ?? "",
   };
   const form = useAppForm({ defaultValues: defaults });
@@ -1457,6 +1459,14 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
   }
   const organization = form.watch("organization");
   const startCount = form.watch("starts");
+  const split = [
+    { field: "max_depth", value: form.watch("max_depth"), max: 10,
+      title: translateUi("Levels below a goal"),
+      help: translateUi("Choose how many levels a goal can have below it, from 1 to 10.") },
+    { field: "max_children", value: form.watch("max_children"), max: 100,
+      title: translateUi("Parts of one step"),
+      help: translateUi("Set a limit of 1 to 100 direct parts per step, including open and closed parts.") },
+  ] as const;
   const endless = startCount === String(unlimitedStarts);
   // Preserve existing counts outside the editor's range on spend-only changes.
   const keepStarts = credits && startCount === defaults.starts;
@@ -1477,8 +1487,11 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
       return;
     }
     const starts = values.starts && values.starts !== defaults.starts ? Number(values.starts) : undefined;
+    const edited = (field: "max_depth" | "max_children") =>
+      defaults[field] && values[field] && Number(values[field]) !== Number(defaults[field]) ? Number(values[field]) : undefined;
     const action: Action = workspace
       ? { kind: "settings", name, access, starts, ...limits, revision: values.revision,
+        max_depth: edited("max_depth"), max_children: edited("max_children"),
         coordinator: !changing ? undefined : selected
           ? { action: "appoint", agent: selected, reads_all: true, grant: appoint?.grant }
           : { action: "remove" } }
@@ -1559,6 +1572,26 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
                 onChange={e => form.setValue("starts", String(e.target.checked ? unlimitedStarts : 200))} />{translateUi("No limit")}</Label>}
               <p className={secondary}>{translateUi("Each run and each question to an agent counts as one start. Raising this limit can increase costs.")}</p>
             </div>}
+            {split.map(({ field, value, max, title, help }) => {
+              const current = workspace?.limits?.[field];
+              if (current == null) return null;
+              const unchanged = Number(value) === current;
+              const limit = workspace?.agent_limits?.[field];
+              const description = rangeId + field;
+              return <div key={field} className="space-y-1">
+                <Label className="block space-y-2">
+                  <span>{title}</span>
+                  <Input type="number" required step={1} readOnly={submit.isPending} aria-describedby={description}
+                    min={unchanged ? Math.min(1, current) : 1} max={unchanged ? Math.max(max, current) : max}
+                    {...form.register(field)} />
+                </Label>
+                <p id={description} className={secondary}>{help}
+                  {limit != null && Number(value) > limit && <> {field === "max_depth"
+                    ? translateUi("NyxID agents can split work into at most {{limit}} levels below a goal.", { limit })
+                    : translateUi("NyxID agents can create at most {{limit}} parts per step.", { limit })}</>}
+                </p>
+              </div>;
+            })}
             {credits && <WorkspaceSpendLimits values={amounts} checks={spend} maximum={refused ?? spending}
               seconds={workspace?.limits?.period_seconds} disabled={submit.isPending}
               change={value => {

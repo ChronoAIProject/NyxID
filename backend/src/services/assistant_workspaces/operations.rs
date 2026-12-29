@@ -346,6 +346,8 @@ enum Action {
     Settings {
         coordinator: Option<CoordinatorChange>,
         starts: Option<u32>,
+        max_depth: Option<u32>,
+        max_children: Option<u32>,
         #[serde(default)]
         goal_credits: Credits,
         #[serde(default)]
@@ -1759,18 +1761,22 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             if Some(&place.id) != workspace.as_ref() {
                 return Err(Error::Unavailable);
             }
-            if let Some(limits) = &mut place.limits {
-                let spend = Spend::effective(limits.goal, limits.period);
-                limits.goal = spend.goal.0;
-                limits.period = spend.period.0;
-                limits.max_runs_per_period = limits
-                    .max_runs_per_period
-                    .or(WorkspaceLimits::DEFAULTS.ceilings.max_runs_per_period);
-                limits.period_seconds = limits
-                    .period_seconds
-                    .or(WorkspaceLimits::DEFAULTS.period_seconds);
-            }
+            let limits = place.limits.get_or_insert_default();
+            let spend = Spend::effective(limits.goal, limits.period);
+            limits.goal = spend.goal.0;
+            limits.period = spend.period.0;
+            let defaults = WorkspaceLimits::DEFAULTS;
+            limits.max_runs_per_period = limits
+                .max_runs_per_period
+                .or(defaults.ceilings.max_runs_per_period);
+            limits.period_seconds = limits.period_seconds.or(defaults.period_seconds);
+            limits.max_depth = limits.max_depth.or(defaults.ceilings.max_depth);
+            limits.max_children = limits.max_children.or(defaults.ceilings.max_children);
             let mut result = value(&place)?;
+            result["agent_limits"] = json!({
+                "max_depth":crate::services::guild::MAX_DEPTH,
+                "max_children":crate::services::guild::CHILDREN_PER_PARENT,
+            });
             if actions::agent_changes(state, &person.user.to_string())
                 .await
                 .unwrap_or(false)
@@ -2419,6 +2425,8 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         Action::Settings {
             goal_credits,
             period_credits,
+            max_depth,
+            max_children,
             name,
             starts,
             revision,
@@ -2431,7 +2439,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 goal: goal_credits,
                 period: period_credits,
             };
-            let limits = starts::update(starts, spend)?;
+            let limits = starts::update(starts, spend, max_depth, max_children)?;
             if spend != Spend::default() {
                 let info = Box::pin(starts::current(
                     state,

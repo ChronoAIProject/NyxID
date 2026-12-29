@@ -23,7 +23,11 @@ export const directory = z.object({
   organizations: z.record(z.string(), z.string()),
 });
 export const counter = z.string().regex(/^(0|[1-9]\d{0,19})$/);
-const limits = z.object({ period_seconds: z.number().int().positive().nullish(), max_runs_per_period: z.number().int().nonnegative().nullish(), period: counter.nullish(), goal: counter.nullish() }).optional();
+const limits = z.object({
+  period_seconds: z.number().int().positive().nullish(), max_runs_per_period: z.number().int().nonnegative().nullish(),
+  max_depth: z.number().int().nonnegative().nullish(), max_children: z.number().int().nonnegative().nullish(),
+  period: counter.nullish(), goal: counter.nullish(),
+}).optional();
 export const sharingIssue = z.object({
   organization_id: z.string().optional(), belongs_to: z.string().nullish(),
   agent_id: z.string(), name: z.string(), reason: z.string(), generation: z.number().int().positive(),
@@ -35,6 +39,7 @@ export const workspace = z.object({
   sharing_issues: sharingIssue.array().optional(),
   stopped: z.object({ at: z.string(), reason: z.string() }).nullish(),
   limits,
+  agent_limits: z.object({ max_depth: z.number().int().positive(), max_children: z.number().int().positive() }).optional(),
   computer_runtimes: id("rtm").array().optional(),
   key_runtimes: id("rtm").array().optional(),
   nyxid_runtime: id("rtm").nullish(), spend_unit: z.string().nullish(),
@@ -265,6 +270,7 @@ export type Action =
   | { kind: "edit_department"; grant?: string; department: string; revision: number; fields: Partial<DepartmentFields> }
   | { kind: "archive_department"; department: string; revision: number }
   | { kind: "settings"; starts?: number; goal_credits?: string; period_credits?: string; name: string; revision: number; access?: Access;
+      max_depth?: number; max_children?: number;
       coordinator?: { action: "remove" } | { action: "appoint"; agent: string; reads_all: true; grant?: string } }
   | { kind: "create"; title: string; goal: string; assignee?: string }
   | { kind: "comment"; item: string; text: string; mentioned_agents?: string[] }

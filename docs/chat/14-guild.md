@@ -1107,8 +1107,13 @@ defaults on the page.
 Both draft tools accept optional daily_starts, a number up to 100,000 or
 `unlimited`. Omission preserves an existing draft's choice. The page uses the
 same default on creation. Owners and admins can change the start count and
-credit limits in workspace settings at the current revision. Preserve the
-rolling window and all other limits.
+credit limits in workspace settings at the current revision. They can
+also set `limits.max_depth` (1 to 10 levels below a goal) and
+`limits.max_children` (1 to 100 direct parts per step, open and closed).
+For unset fields the workspace view uses the service defaults of 4 and 20.
+It reports the limits for work created by NyxID agents
+separately in `agent_limits`. Send only edited limits to `updateWorkspace`.
+Preserve the rolling window and all other limits.
 
 In private chat `nyxid__workspace_settings` reads the current limits for
 an entered workspace. Changes use a sealed ten-minute review. The signed-in
@@ -2924,10 +2929,11 @@ It seals the request with the link, owner and generation, retains the same
 key across retries and clears the ciphertext after binding. The owner
 erasure fence serializes reservations. Count the immutable links themselves
 toward 20 direct children per parent and 100 descendants per root across
-rounds. A goal has at most six levels below it, enough for departments
-below departments and a part that a second department takes over. A new
-workspace gets the same limit; one made earlier keeps its own, narrower
-one. Explain an exhausted part allowance before
+rounds. NyxID agents create work with at most six levels below a goal
+and 20 direct parts per step. The lower of the workspace and item limits
+applies. New workspaces created here start at six levels. Raising the
+workspace limits does not raise the agents' own limits.
+Explain an exhausted part allowance before
 asking for another part. The service can still enforce narrower limits on
 existing items. A repeat of the last reservation on the same turn can
 still retrieve its receipt. Require consistent ancestry and reject an

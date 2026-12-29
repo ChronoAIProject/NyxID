@@ -1643,6 +1643,63 @@ it("keeps an unfamiliar work status open without enabling start or reassignment"
   expect(screen.queryByRole("button", { name: /Start work|Assign work/ })).toBeNull();
 });
 
+it.each(["owner", "admin"])("edits split limits at the displayed revision as %s and explains agent limits", async access => {
+  role = access;
+  mapResponses(view => view === "workspace" ? { ...place, limits: { max_depth: 4, max_children: 20 },
+    agent_limits: { max_depth: 7, max_children: 25 } } : undefined);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  const level = screen.getByRole("spinbutton", { name: "Levels below a goal" });
+  const parts = screen.getByRole("spinbutton", { name: "Parts of one step" });
+  expect(level).toHaveValue(4);
+  expect(parts).toHaveValue(20);
+  expect(level).toHaveAccessibleDescription(/1 to 10/);
+  expect(parts).toHaveAccessibleDescription(/open and closed parts/);
+  expect(level).not.toHaveAccessibleDescription(/NyxID agents/);
+  expect(parts).not.toHaveAccessibleDescription(/NyxID agents/);
+  for (const [input, max] of [[level, 10], [parts, 100]] as const) {
+    for (const value of [0, max + 1, 1.5, 1, max]) {
+      await user.clear(input);
+      await user.type(input, String(value));
+      if (value === 1 || value === max) expect(input).toBeValid();
+      else expect(input).toBeInvalid();
+    }
+  }
+  expect(level).toHaveAccessibleDescription(/NyxID agents.*7 levels/);
+  expect(parts).toHaveAccessibleDescription(/NyxID agents.*25 parts/);
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "settings", revision: 5, name: place.name,
+    max_depth: 10, max_children: 100 }]));
+});
+
+it("preserves split limits outside the editor ranges when changing only the name", async () => {
+  role = "owner";
+  mapResponses(view => view === "workspace" ? { ...place, limits: { max_depth: 0, max_children: 101 } } : undefined);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  expect(screen.getByLabelText("Levels below a goal")).toHaveValue(0);
+  expect(screen.getByLabelText("Parts of one step")).toHaveValue(101);
+  await user.type(screen.getByLabelText("Workspace name"), " B");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "settings", revision: 5, name: place.name + " B" }]));
+});
+
+it("sends only the split limit the server supplied and the person changed", async () => {
+  role = "admin";
+  mapResponses(view => view === "workspace" ? { ...place, limits: { max_children: 15 } } : undefined);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  expect(screen.queryByLabelText("Levels below a goal")).toBeNull();
+  const parts = screen.getByLabelText("Parts of one step");
+  await user.clear(parts);
+  await user.type(parts, "8");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "settings", revision: 5, name: place.name, max_children: 8 }]));
+});
+
 it("updates both limits exactly and explains a service refusal", async () => {
   role = "owner";
   mapResponses(view => view === "workspace" ? { ...place, spend_unit: "credit",
@@ -1721,6 +1778,8 @@ it.each([12, 400])("changes only the start limit to %s at the displayed revision
   await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
   const field = screen.getByRole("spinbutton", { name: "Starts in 24 hours" });
   expect(field).toHaveValue(30);
+  expect(screen.queryByLabelText("Levels below a goal")).toBeNull();
+  expect(screen.queryByLabelText("Parts of one step")).toBeNull();
   await user.clear(field);
   await user.type(field, String(starts));
   await user.click(screen.getByRole("button", { name: "Save" }));

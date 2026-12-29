@@ -15,15 +15,29 @@ pub(super) fn deployment(state: &AppState) -> Result<String> {
     Ok(canonical_digest(&json!([config.base, config.client_id])))
 }
 
-pub(super) fn update(starts: Option<u32>, spend: Spend) -> Result<Option<UpdateWorkspaceLimits>> {
-    if starts.is_some_and(|n| !schema::valid_starts(n)) {
+pub(super) fn update(
+    starts: Option<u32>,
+    spend: Spend,
+    max_depth: Option<u32>,
+    max_children: Option<u32>,
+) -> Result<Option<UpdateWorkspaceLimits>> {
+    if starts.is_some_and(|n| !schema::valid_starts(n))
+        || max_depth.is_some_and(|n| !(1..=10).contains(&n))
+        || max_children.is_some_and(|n| !(1..=100).contains(&n))
+    {
         return Err(Error::Invalid);
     }
-    if starts.is_none() && spend == Spend::default() {
+    if starts.is_none()
+        && spend == Spend::default()
+        && max_depth.is_none()
+        && max_children.is_none()
+    {
         return Ok(None);
     }
     Ok(Some(UpdateWorkspaceLimits {
         ceilings: UpdateLimits {
+            max_depth: max_depth.map(Some),
+            max_children: max_children.map(Some),
             max_runs_per_period: starts.map(Some),
             max_spend_micros_per_root: spend.goal.0.map(Some),
             max_spend_micros_per_period: spend.period.0.map(Some),
@@ -61,7 +75,7 @@ struct Settings {
 impl Change {
     fn patch(&self) -> Result<Option<UpdateWorkspaceLimits>> {
         match self {
-            Self::Starts { starts, .. } => update(Some(*starts), Spend::default()),
+            Self::Starts { starts, .. } => update(Some(*starts), Spend::default(), None, None),
             Self::Spending { before, after } => {
                 let changed = |a: Credits, b: Credits| if a == b { Credits::default() } else { b };
                 update(
@@ -70,6 +84,8 @@ impl Change {
                         goal: changed(before.spend.goal, after.spend.goal),
                         period: changed(before.spend.period, after.spend.period),
                     },
+                    None,
+                    None,
                 )
             }
         }

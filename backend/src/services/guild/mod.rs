@@ -31,6 +31,8 @@ pub(crate) use config::tests::configured;
 pub(crate) use limits::{MAX_DEPTH, MAX_LIVE_INPUTS, MAX_NOTE_CHARS, MAX_PUSH_BYTES, PUSH_TIMEOUT};
 pub(crate) use sync::spawn;
 
+pub(crate) const CHILDREN_PER_PARENT: u32 = limits::CHILDREN_PER_PARENT;
+
 #[cfg(test)]
 pub(crate) fn configure_for_setup_tests(state: &crate::AppState) {
     organization::configure(&state.guild.as_ref().unwrap().runtime_id);
