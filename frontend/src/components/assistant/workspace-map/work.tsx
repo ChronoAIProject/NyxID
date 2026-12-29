@@ -8,16 +8,16 @@ import { AssistantButton as Button } from "../ui/button";
 import { Canvas, card, focus } from "./canvas";
 import type { Vertex } from "./layout";
 import { WorkReview } from "../workspace-reviews";
-import { askedParties, awaitedParts, finishedParts, myAsk, waiting } from "./model";
+import { askedParties, awaitedParts, finishedParts, myAsk, waiting, type WaitViewer } from "./model";
 import { Capacity, ServiceWait } from "../workspace-capacity";
 import type { Board } from "@/hooks/use-assistant-workspaces";
 import { WorkspaceMessages } from "../workspace-messages";
 import { limitSummary } from "../workspace-activity/format";
 import { Avatar } from "./team";
 
-export function WorkDiagram({ pages, owners, board, writable, workspace, outline, incomplete, toolbar, actions, label, me, who, chat }: {
+export function WorkDiagram({ pages, owners, board, viewer, workspace, outline, incomplete, toolbar, actions, label, who, chat }: {
   board: Board;
-  writable: boolean;
+  viewer: WaitViewer;
   pages: WorkTree[];
   workspace: string;
   outline: boolean;
@@ -25,7 +25,6 @@ export function WorkDiagram({ pages, owners, board, writable, workspace, outline
   toolbar: ReactNode;
   actions: ReactNode;
   label: (code: string) => string;
-  me?: string | null;
   who: (a: Actor) => string;
   owners?: Map<string, string>;
   chat: (agent: Named) => ReactNode;
@@ -42,8 +41,8 @@ export function WorkDiagram({ pages, owners, board, writable, workspace, outline
   const nodes: Vertex[] = [];
   const added = new Set<string>();
   const parents = new Set(rows.map(i => i.parent_id));
-  const reviewAsk = (i: TreeItem) => myAsk(i.asks.slice(-20), me);
-  const canReview = (i: TreeItem) => writable && !!(i.approval_review || reviewAsk(i));
+  const reviewAsk = (i: TreeItem) => myAsk(i.asks.slice(-20), viewer.member);
+  const canReview = (i: TreeItem) => viewer.writable && !!(i.approval_review || reviewAsk(i));
   const visible = (id: string) => !hidden.has(id) || !finished.has(id);
   let missing = incomplete || items.size !== rows.length || pages.some(p => p.partial || p.left_out || p.root_id !== root);
   if (root && !items.has(root)) missing = true;
@@ -110,7 +109,7 @@ export function WorkDiagram({ pages, owners, board, writable, workspace, outline
     const by = [name, dept && dept !== assignee?.id && who({ type: "department", id: dept })].filter(Boolean).join(" · ");
     const coordinator = split && holder?.type === "agent" ? t("Coordinator · {{name}}", { name: who(holder) }) : null;
     const review = asks.some(a => a.kind === "review");
-    const ask = waiting(asks, me, who);
+    const ask = waiting(asks, viewer, who);
     const needsAnswer = asks.some(a => a.kind === "decision");
     const blocker = item.blocked_by.length && t("Waits for {{name}}", { name: blockedBy(item) });
     const held = item.used_up_limit;
@@ -118,7 +117,7 @@ export function WorkDiagram({ pages, owners, board, writable, workspace, outline
     const scope = held?.work_item_id && limit?.known ? items.get(held.work_item_id)?.key : undefined;
     const markers = [
       item.approval_owner && t("Waiting for {{name}}", { name: item.approval_owner }),
-      item.approval_review && t("Waiting for you"),
+      item.approval_review && (viewer.writable ? t("Waiting for you") : t("Waiting for a person")),
       ask, needsAnswer && label("decision"), review && label("review"),
       asks.some(a => a.kind === "routing") && label("routing"),
       asks.some(a => a.kind === "question") && label("asks"), blocker, !!handoffs && t("Handoffs · {{number}}", { number: handoffs }), coordinator,
