@@ -3413,6 +3413,14 @@ connection/authority change refuses with HTTP 403, `model_authority_changed`
 failure instead of a retryable generic 409. Old replicas retain their former
 mode-change behavior until upgraded; storage remains readable by both versions.
 
+For direct model callbacks, local `service_priority_required`,
+`service_selection_required` and `service_target_selection_required` refusals
+return HTTP 403 before provider dispatch. The current attempt records the
+closed reason. A matching generic engine failure becomes
+`model_connection_required` with instructions for selecting a connection.
+Provider 409s and consent cards retain their existing handling.
+See [connection order](../NYXBOT_SERVICE_EXECUTION.md#order-and-exact-targets).
+
 Visible voice results retain the hidden reply's exact activity count and retry
 ancestry. Retry accepts a voice input only through its owner/thread/turn-bound
 VoiceRequest and exact published result identity. A shared transactional request

@@ -1165,6 +1165,7 @@
   "Retry {{value1}}": "重试 {{value1}}",
   "Return to the original conversation and explicitly request the task again. This expired operation will not be sent.": "请返回原来的对话，并明确再次请求该任务。此已过期的操作不会被发送。",
   "Returned values": "返回值",
+  "Review the model connection in Connections. Start a new message with /service followed by its connection ID and your request.": "请在“连接”中检查模型连接。新消息请以 /service 开头，后接连接 ID 和你的请求。",
   "Review and finish this cleanup in User Management after deletion.": "删除后，请在用户管理中检查并完成清理。",
   "Review machine access approval": "查看机器访问审批",
   "Review requested": "等待审核",

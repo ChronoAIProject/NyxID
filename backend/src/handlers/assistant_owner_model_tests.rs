@@ -8,6 +8,24 @@ enum Route {
     Platform,
     Byok,
     Multiple,
+    Default,
+    Pinned,
+    Disabled,
+    Saved,
+    Mixed,
+}
+
+#[tokio::test]
+async fn nyxbot_4153_default_model_routing_and_refusal() {
+    for route in [
+        Route::Default,
+        Route::Pinned,
+        Route::Disabled,
+        Route::Saved,
+        Route::Mixed,
+    ] {
+        Box::pin(owner_pipeline_mode(route, false, "nyxmode")).await;
+    }
 }
 
 #[tokio::test]
@@ -162,7 +180,13 @@ async fn owner_pipeline(route: Route, continue_and_steer: bool) {
 }
 
 async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str) {
-    let mut f = Box::pin(direct_fixture("owner_1995_model_transport")).await;
+    let nyxbot = !matches!(route, Route::Platform | Route::Byok | Route::Multiple);
+    let refused = matches!(route, Route::Mixed);
+    let mut f = if nyxbot {
+        Box::pin(orchestrator_fixture("nyxbot_4153_model")).await
+    } else {
+        Box::pin(direct_fixture("owner_1995_model_transport")).await
+    };
     f.state
         .db
         .collection::<bson::Document>("assistant_agents")
@@ -186,7 +210,7 @@ async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str)
             .unwrap();
     }
     let provider = wiremock::MockServer::start().await;
-    let platform = matches!(route, Route::Platform);
+    let platform = nyxbot || matches!(route, Route::Platform);
     let slug = if platform {
         "chrono-llm-public"
     } else {
@@ -203,7 +227,7 @@ async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str)
             },
         ))
         .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
-            "id":"model-response","model":"gpt-5.6-sol","output":[],
+            "id":"model-response","model":"gpt-5.6-sol","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"42"}]}],
             "usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}
         })))
         .mount(&provider)
@@ -250,6 +274,33 @@ async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str)
     } else {
         byok_connection(&f, &catalog.id, slug, &provider.uri(), "test-byok").await
     };
+    let mut connection = connection;
+    if nyxbot {
+        let services = f.state.db.collection::<bson::Document>("user_services");
+        let mut ids = vec![connection.clone()];
+        for n in [2, 3] {
+            let name = format!("{slug}-{n}");
+            let id = if refused && n == 3 {
+                byok_connection(&f, &catalog.id, &name, &provider.uri(), "different-account").await
+            } else {
+                let id = connected(&f.state.db, &f.owner, &name, &provider.uri()).await;
+                services.update_one(doc!{"_id":&id},doc!{"$set":{"catalog_service_id":&catalog.id,
+                    "credential_binding":"platform","auth_method":"bearer","source":"platform_key",
+                    "is_active":!matches!(route, Route::Disabled)}}).await.unwrap();
+                id
+            };
+            services.update_one(doc!{"_id":&id},doc!{"$set":{"created_at":bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis()+n*1000)}}).await.unwrap();
+            ids.push(id);
+        }
+        if matches!(route, Route::Saved) {
+            connection.clone_from(&ids[1]);
+            f.state.db.collection::<bson::Document>("service_preferences").insert_one(doc!{
+                "_id":&f.owner, "ordered":[&connection],"created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()
+            }).await.unwrap();
+        } else if matches!(route, Route::Default) {
+            connection.clone_from(&ids[2]);
+        }
+    }
     if matches!(route, Route::Multiple) {
         let other = byok_connection(
             &f,
@@ -289,12 +340,18 @@ async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str)
     )
     .await
     .unwrap();
-    assert!(!key.allow_all_services && key.allowed_service_ids.is_empty());
+    if !nyxbot {
+        assert!(!key.allow_all_services && key.allowed_service_ids.is_empty());
+    }
     crate::billing_integration_tests::create_usage_index(&f.state.db).await;
-    let callbacks = Router::new()
+    let callbacks = Router::<AppState>::new()
         .route("/api/v1/proxy/s/{slug}/{*path}", any(callback_proxy))
         .layer(Extension(SERVER_TURN_POLICY))
         .with_state(f.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let callback_addr = listener.local_addr().unwrap();
+    let callback_server =
+        tokio::spawn(async move { axum::serve(listener, callbacks).await.unwrap() });
     let sent = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
     let steers = Arc::new(Mutex::new(Vec::<Value>::new()));
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -318,7 +375,7 @@ async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str)
             let sent = sent.clone(); let calls = calls.clone(); let steers = steers.clone();
             let ready = ready.clone(); let resume = resume.clone();
             move |headers: HeaderMap, Json(body): Json<Value>| {
-                let callbacks = callbacks.clone(); let sent = sent.clone(); let calls = calls.clone();
+                let sent = sent.clone(); let calls = calls.clone();
                 let ready = ready.clone(); let resume = resume.clone(); let steers = steers.clone();
                 let attempt = rounds.fetch_add(1, Ordering::SeqCst);
                 async move {
@@ -327,19 +384,28 @@ async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str)
                         let response = format!("resp_{}_{}", &SESSION[5..], if attempt == 0 {"a".repeat(32)} else {"b".repeat(32)});
                         yield Ok::<_, Infallible>(Event::default().data(json!({"type":"response.created","sequence_number":0,
                             "response":{"id":response,"conversation":{"id":SESSION},"status":"in_progress"}}).to_string()));
-                        for round in 0..if attempt == 0 { 2 } else { 1 } {
+                        let mut answer = "Done".to_owned();
+                        for round in 0..if attempt == 0 && !nyxbot { 2 } else { 1 } {
                             let guidance = steers.lock().await.last().map(|body| body["input"].as_str().unwrap().to_owned()).unwrap_or_default();
-                            let model = generation(&format!("round {attempt}/{round}: {guidance}"));
+                            let model = if nyxbot {generation("What is 17 + 25? Reply with only the number.")} else {generation(&format!("round {attempt}/{round}: {guidance}"))};
                             let bytes = serde_json::to_vec_pretty(&model).unwrap();
                             sent.lock().await.push(bytes.clone());
-                            let callback = callbacks.clone().oneshot(Request::builder().method("POST")
-                                .uri(format!("/api/v1/proxy/s/{slug}/responses"))
-                                .header("authorization", headers["authorization"].clone())
-                                .header("content-type","application/json").header("accept","*/*")
-                                .body(Body::from(bytes)).unwrap()).await.unwrap();
+                            let callback = reqwest::Client::new().post(format!("http://{callback_addr}/api/v1/proxy/s/{slug}/responses"))
+                                .header("authorization",headers["authorization"].clone()).header("content-type","application/json")
+                                .body(bytes).send().await.unwrap();
                             let status = callback.status();
-                            let result = axum::body::to_bytes(callback.into_body(), 1024*1024).await.unwrap();
+                            let result = callback.bytes().await.unwrap();
+                            if refused {
+                                assert_eq!(status, StatusCode::FORBIDDEN, "{}",String::from_utf8_lossy(&result));
+                                assert_eq!(serde_json::from_slice::<Value>(&result).unwrap()["error"], "service_priority_required");
+                                yield Ok(Event::default().data(json!({"type":"response.failed","sequence_number":1,
+                                    "response":{"id":response,"conversation":{"id":SESSION},"status":"failed","error":{"code":"turn_failed"},"output":[]}}).to_string()));
+                                return;
+                            }
                             assert_eq!(status, StatusCode::OK, "owner callback: {}", String::from_utf8_lossy(&result));
+                            if nyxbot {
+                                answer = serde_json::from_slice::<Value>(&result).unwrap()["output"][0]["content"][0]["text"].as_str().unwrap().to_owned();
+                            }
                             if continue_and_steer && attempt == 0 && round == 0 {
                                 ready.add_permits(1);
                                 resume.acquire().await.unwrap().forget();
@@ -350,7 +416,7 @@ async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str)
                             "type":if continuing {"response.failed"} else {"response.completed"},"sequence_number":1,
                             "response":{"id":response,"conversation":{"id":SESSION},"status":if continuing {"failed"} else {"completed"},
                                 "error":if continuing {json!({"code":"tool_budget_exhausted"})} else {Value::Null},
-                                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}]}
+                                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer}]}]}
                         }).to_string()));
                     };
                     Sse::new(stream)
@@ -367,9 +433,19 @@ async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str)
         )
         .await
         .unwrap();
+    let text = if matches!(route, Route::Pinned) {
+        "/service chrono-llm-public What is 17 + 25? Reply with only the number."
+    } else if nyxbot {
+        "What is 17 + 25? Reply with only the number."
+    } else {
+        "Hello"
+    };
     let input: engine::TurnRequest =
-        serde_json::from_value(json!({"conversation_id":f.row.id,"text":"Hello"})).unwrap();
-    let start = engine::TurnStart::from(&input);
+        serde_json::from_value(json!({"conversation_id":f.row.id,"text":text})).unwrap();
+    let mut start = engine::TurnStart::from(&input);
+    if nyxbot {
+        start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+    }
     let permit = f
         .state
         .direct_chat_limiter
@@ -426,8 +502,42 @@ async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str)
     })
     .await
     .unwrap();
+    callback_server.abort();
+    if refused {
+        assert_eq!(completed["status"], "failed", "{completed}");
+        let reply = engine::messages(&f.state.db, &f.owner, &row.id, 20, None)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            reply.error_code.as_deref(),
+            Some("model_connection_required"),
+            "{completed}"
+        );
+        assert_eq!(sent.lock().await.len(), 1);
+        assert!(provider.received_requests().await.unwrap().is_empty());
+        assert_eq!(
+            f.state
+                .db
+                .collection::<bson::Document>(crate::models::usage_meter::COLLECTION_NAME)
+                .count_documents(doc! {"service_id":&catalog.id})
+                .await
+                .unwrap(),
+            0
+        );
+        server.abort();
+        f.state.db.drop().await.unwrap();
+        return;
+    }
     assert_eq!(completed["status"], "completed", "{completed}");
-    let model_calls = if continue_and_steer { 3 } else { 2 };
+    let model_calls = if nyxbot {
+        1
+    } else if continue_and_steer {
+        3
+    } else {
+        2
+    };
     let received = provider.received_requests().await.unwrap();
     let sent = sent.lock().await;
     assert_eq!(received.len(), model_calls);
@@ -445,6 +555,9 @@ async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str)
         .rev()
         .find(|message| message.role == "assistant")
         .unwrap();
+    if nyxbot {
+        assert_eq!(reply.text, "42");
+    }
     assert!(reply.error_code.is_none() && reply.activities.is_empty());
     assert_eq!(
         calls.lock().await.len(),
@@ -473,7 +586,7 @@ async fn owner_pipeline_mode(route: Route, continue_and_steer: bool, mode: &str)
     }
     assert_eq!(f.state.db.collection::<bson::Document>("assistant_service_execution")
         .count_documents(doc!{"conversation_id":&row.id,"kind":{"$in":["selection","card_binding","unavailable_bucket"]}})
-        .await.unwrap(),0,"no new selection, card or fallback bucket");
+        .await.unwrap(),u64::from(matches!(route, Route::Pinned)),"only the explicit owner selection is allowed");
     assert_eq!(
         f.state
             .db

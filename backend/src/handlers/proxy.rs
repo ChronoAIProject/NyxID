@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::AppState;
+use crate::services::assistant_service_execution::{ModelChoice, default_model_choice};
 #[cfg(test)]
 use crate::services::proxy_http_response::{
     ALLOWED_RESPONSE_HEADERS, STREAMING_CONTENT_TYPES, nyxagent_refusal,
@@ -2655,6 +2656,11 @@ async fn proxy_request_by_selected_member(
     resolution.finish();
     if let Some(mut resolved) = resolved {
         let mut request = request;
+        if let Some(choice) = request.extensions().get::<ModelChoice>()
+            && !choice.matches(&resolved)
+        {
+            return Err(AppError::AssistantModelAuthorityChanged);
+        }
         if let Some(transfer) = request
             .extensions()
             .get::<crate::services::zoho_lark_transfer::provider::ExactRequest>(
@@ -2985,13 +2991,68 @@ pub(crate) async fn proxy_request_by_slug_inner(
     }
 
     if let SlugMetadataRoute::Service(id) = route {
+        // Only bare canonical model callbacks can propose a platform sibling.
+        // Explicit via, pool and machine requests retain exact routing.
+        let choice = if request.method() == Method::POST
+            && request.uri().query().is_none()
+            && !is_ws_upgrade_request(&request)
+            && matches!(
+                path.trim_matches('/'),
+                "responses"
+                    | "v1/responses"
+                    | "chat/completions"
+                    | "v1/chat/completions"
+                    | "messages"
+                    | "v1/messages"
+            )
+            && !request
+                .headers()
+                .contains_key(crate::services::assistant_service_execution::ACK_HEADER)
+            && request
+                .extensions()
+                .get::<crate::services::machine_gateway_service::Ingress>()
+                .is_none()
+            && request
+                .extensions()
+                .get::<crate::services::assistant_platform_model::own::Dispatch>()
+                .is_none()
+            && auth_user.org_agent_access.is_none()
+            && auth_user.assistant_chat.as_deref().is_some_and(|chat| {
+                chat.is_orchestrator()
+                    && chat.turn_live
+                    && !chat.guest
+                    && chat.org_agent_access.is_none()
+                    && !chat.collaboration_thread
+                    && !chat.platform_thread
+                    && chat.guild.is_none()
+                    && chat.user_id == user_id_str
+            }) {
+            let (parts, body) = request.into_parts();
+            let bytes =
+                super::body_limit::read_body(body, state.config.proxy_max_body_size, "Proxy")
+                    .await?;
+            let choice = box_proxy_future(|| {
+                default_model_choice(state, auth_user, &id, slug, path, &parts.headers, &bytes)
+            })
+            .await?;
+            request = Request::from_parts(parts, Body::from(bytes));
+            choice
+        } else {
+            None
+        };
+        let (slug, id) = if let Some(choice) = choice {
+            request.extensions_mut().insert(choice.clone());
+            (choice.slug, choice.id)
+        } else {
+            (slug.to_owned(), id)
+        };
         // Reuse the metadata selection for ordinary routes; exact resolution
         // rechecks live authority without repeating the personal/org cascade.
         return box_proxy_future(|| {
             proxy_request_by_selected_member(
                 state,
                 auth_user,
-                slug,
+                &slug,
                 path,
                 request,
                 resolved_slug,
@@ -4096,6 +4157,11 @@ async fn resolve_proxy_execution_inner(
             )
             .await?
             .is_some();
+        }
+        if request.extensions().get::<ModelChoice>().is_some()
+            && (agent_override_applied || node_route.is_some())
+        {
+            return Err(AppError::AssistantModelAuthorityChanged);
         }
         override_audit.dismiss();
         let required = pre.node_id.is_some();
@@ -5607,6 +5673,22 @@ async fn execute_resolved_proxy_inner<'a>(
     if let Some(refusal) = assistant_decision.refusal.as_ref() {
         if let Some(target) = &invocation_diagnostic_target {
             target.record(None);
+        }
+        // A local selection refusal cannot be repaired by replaying the same
+        // callback. Do not classify upstream 409s or consent cards here.
+        if let Some(model) = &model_request
+            && !is_pool_attempt
+            && pool_authority.is_none()
+            && let Some(reason) = crate::services::assistant_model_observer::selection_reason(
+                refusal["error"].as_str().unwrap_or_default(),
+            )
+        {
+            request_audit.denied(StatusCode::FORBIDDEN.as_u16());
+            tracing::info!(reason, "Assistant model connection refused before dispatch");
+            model.selection_refused(reason).await?;
+            return Ok(ProxyExecutionPhase::Complete(
+                (StatusCode::FORBIDDEN, axum::Json(refusal.clone())).into_response(),
+            ));
         }
         request_audit.denied(axum::http::StatusCode::CONFLICT.as_u16());
         // A native reader must distinguish this decision from an Ornn 409.
