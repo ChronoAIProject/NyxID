@@ -2174,6 +2174,13 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     let creating = matches!(action, Action::Create { .. });
     let review = matches!(action, Action::SetReview { .. }).then_some(ReviewSource::SetReview);
     let restore = matches!(action, Action::RestoreAgent { .. });
+    let coordinator = matches!(
+        action,
+        Action::Settings {
+            coordinator: Some(_),
+            ..
+        }
+    );
     let (mut request, body) = match action {
         Action::LinkAgentKey { agent, key_id } => {
             return Box::pin(computer::keys::change(
@@ -2753,6 +2760,10 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     let answer = request
         .send_checked(person.bearer(state).await?, None, review)
         .await;
+    // Also after a lost reply, because Guild may have saved the change.
+    if let (true, Some(ws)) = (coordinator, ws) {
+        crate::services::guild::coordinator_changed(state, ws.as_str()).await;
+    }
     let bytes = if directed || conditional {
         contract::checked(state, answer).await?
     } else {

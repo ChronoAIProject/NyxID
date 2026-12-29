@@ -971,6 +971,59 @@ async fn workspace_split_limits_patch_only_valid_changes_at_the_seen_revision() 
 }
 
 #[tokio::test]
+async fn a_coordinator_change_registers_this_workspaces_agents_again() {
+    use crate::{models::guild_share, services::guild};
+    let server = MockServer::start().await;
+    let (mut state, auth) = fixture(&server.uri()).await;
+    let config = guild::configured();
+    let runtime = config.runtime_id.clone();
+    state.guild = Some(std::sync::Arc::new(config));
+    let person = Person::authenticated(&auth).unwrap();
+    let shares = state
+        .db
+        .collection::<bson::Document>(guild_share::COLLECTION_NAME);
+    let other = "wsp_00000000000000000000000009";
+    for (change, status, marked) in [
+        (json!(null), 200, false),
+        (json!({"action":"remove"}), 200, true),
+        // The reply can be lost after Guild saved the change.
+        (json!({"action":"remove"}), 503, true),
+    ] {
+        server.reset().await;
+        Mock::given(method("PATCH"))
+            .and(path(format!("/v1/workspaces/{WS}")))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        shares.delete_many(doc! {}).await.unwrap();
+        shares
+            .insert_many([
+                doc! {"_id":"here","runtime_id":&runtime,"workspace_id":WS,"organization":null,
+                "desired":true,"status":"active","due_at":null,"sync_revision":4_i64},
+                doc! {"_id":"elsewhere","runtime_id":&runtime,"workspace_id":other,"organization":null,
+                "desired":true,"status":"active","due_at":null,"sync_revision":4_i64},
+            ])
+            .await
+            .unwrap();
+        let mut action = json!({"kind":"settings","revision":7,"name":"Studio"});
+        if !change.is_null() {
+            action["coordinator"] = change;
+        }
+        let result =
+            operations::change(&state, person, request_change(action, Uuid::new_v4())).await;
+        assert_eq!(result.is_ok(), status == 200);
+        for (id, marked) in [("here", marked), ("elsewhere", false)] {
+            let row = shares.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+            assert_eq!(row.get_datetime("due_at").is_ok(), marked, "{id} {status}");
+            assert_eq!(row.get_i64("sync_revision"), Ok(4 + i64::from(marked)));
+            // The agent keeps working until it is registered again.
+            assert_eq!(row.get_str("status"), Ok("active"));
+        }
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn spending_changes_preserve_other_limits_and_only_apply_to_credit_workspaces() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;

@@ -2975,7 +2975,9 @@ Where it only works, the specialist keeps the ordinary agent's list entry
 and reads, also while it coordinates another workspace. Mark the list and
 the questions incomplete when an appointment could not be checked.
 The local list of possible appointments on the agent is a discovery hint.
-Share reconciliation refreshes it on startup and workspace changes.
+Share reconciliation refreshes it. A change of coordinator through NyxID
+starts it for the workspace's agents, because the connection gets no event
+for that change. A server start covers changes made elsewhere.
 Only verified appointments add a short note to the private turn.
 The turn starts without it when the service does not answer within
 three seconds.

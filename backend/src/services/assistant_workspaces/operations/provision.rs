@@ -772,6 +772,7 @@ pub(in crate::services::assistant_workspaces) async fn execute(
         "coordinator" => {
             let target = agent(w, &w.plan.coordinator)?;
             if place["coordinator"] == target.as_str() {
+                crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
                 return Ok(target.to_string());
             }
             require(place["coordinator"].is_null())?;
@@ -787,6 +788,7 @@ pub(in crate::services::assistant_workspaces) async fn execute(
             });
             let updated = keyed(w, ticket, s, req).await?;
             require(updated["id"] == ws.as_str() && updated["coordinator"] == target.as_str())?;
+            crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
             Ok(target.to_string())
         }
         "limits" => {
