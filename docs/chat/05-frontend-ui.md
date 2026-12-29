@@ -850,12 +850,13 @@ The assistant sidebar and collapsed rail show **Workspaces** beside Machines
 when the [personal feature](14-guild.md#assistant-workspaces) is available.
 `/assistant/workspaces` lists memberships with role and ownership. The
 `workspace` search parameter opens the List. It groups work by status
-and shows agents and connection health. List, Board, Map and Activity
-share the same page width, including when Map shows a selected work item.
+and shows agents and connection health. List, Board, Map, Activity
+and an individual work page share the same page width. A work page puts
+goal, result, questions and messages beside plan parts, costs and runs.
 The switch between them has a row of its own under the workspace name and
 keeps its place in every view. From 1280 px the buttons of a view sit beside
 the name, below that they follow the switch.
-The directory and individual work pages use a narrower layout.
+The directory uses a narrower layout.
 The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. **Facts to report** lists the
 [expected values](14-guild.md#expected-values) of open work with readable

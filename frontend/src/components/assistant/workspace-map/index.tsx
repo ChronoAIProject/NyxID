@@ -237,7 +237,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     </section>
     {showCost && plans.isSuccess && detail.isSuccess && detail.data.id === item && detail.data.cost && <section className="space-y-3">
       <h2 className="type-section-heading">{t("Costs")} · {detail.data.key}</h2>
-      <WorkCost cost={detail.data.cost} unit={workspace.spend_unit} />
+      <div className="max-w-md"><WorkCost cost={detail.data.cost} unit={workspace.spend_unit} /></div>
     </section>}
     {editable && create && isTeam && <CreateDepartment board={board} agents={directory} who={who} owners={labels.lines} close={() => setCreate(false)} />}
   </>;
