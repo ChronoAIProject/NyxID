@@ -463,9 +463,9 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     { enabled: !!q && !item && !activity && !tasks });
   const visible = q ? matches : work;
   const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
-  const listWaits = guild && writable && !activity && (!!item || !tasks);
+  const listWaits = guild && !activity && (!!item || !tasks);
   const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage, listWaits);
-  const needs = personalNeeds(waits.data?.pages[0]?.needs_you, identity.isSuccess ? identity.data : null);
+  const needs = writable && personalNeeds(waits.data?.pages[0]?.needs_you, identity.isSuccess ? identity.data : null);
   const { fetchNextPage, isFetching, hasNextPage, isError } = waits;
   const moreWaits = listWaits && hasNextPage && !isFetching && !isError && (waits.data?.pages.length ?? 0) < 5;
   useEffect(() => {
@@ -564,7 +564,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           members={members} departments={departments} me={picker.member} problem={problem} />
       </Suspense> : tasks ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
         <WorkspaceBoard writable={writable} board={board} work={work} agents={agents} departments={departments} me={picker.member} who={who} label={label} problem={problem}
-          reason={(entry) => [waitFor(entry, picker), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
+          reason={(entry) => [waitFor(entry, picker, writable), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
           approves={(entry) => !!picker.member && approver(entry, picker)?.id === picker.member} />
       </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-6">
@@ -754,16 +754,17 @@ function approver(item: Item, picker: Picker) {
   return agent && agent.runtime_id === picker.runtime && agent.owner.type === "member" && agent.owner.id ? agent.owner : null;
 }
 
-function waitFor(item: Item, picker: Picker) {
+function waitFor(item: Item, picker: Picker, writable: boolean) {
   const wait = item.waiting_for;
   if (item.approval_owner) return translateUi("Waiting for {{name}}", { name: item.approval_owner });
-  if (item.approval_review) return translateUi("Waiting for you");
+  const approval = writable ? translateUi("Waiting for you") : translateUi("Waiting for approval");
+  if (item.approval_review) return approval;
   if (item.local_wait?.reason === "review" || item.local_wait?.reason === "approval") return null;
   const owner = approver(item, picker);
   if (owner !== undefined) {
     if (!owner) return translateUi("Decision needed");
     return owner.id === picker.member
-      ? translateUi("Waiting for you")
+      ? approval
       : translateUi("Waiting for {{value1}}", { value1: picker.who(owner) });
   }
   return [wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until), ...item.holds.map(label)].filter(Boolean).join(" · ");
@@ -805,7 +806,7 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
     <Link to={route} search={{ workspace: board.workspace, item: item.id }} className="flex min-w-0 flex-1 items-center gap-3 py-3.5 hover:bg-overlay">
       <div className="min-w-0 flex-1 [&>*]:max-w-[80ch]">
         <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
-        <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
+        <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker, writable)].filter(Boolean).join(" · ")}</p>
         {away && <OfflineWork label={away} until={item.unclaimed_until} />}
         {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
         {!item.approval_review && <Capacity wait={item.local_wait} />}
@@ -1016,6 +1017,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const open = !finished.includes(workStatus(item));
   const mine = myAsk(rows.filter(q => q.state === "open").map(q => ({ id: q.id, kind: q.body.kind, to: q.to })), member, item.unknown_review);
   const pending = mine ?? myAsk(picker.waits.filter(q => q.item === id && !rows.some(row => row.id === q.id)), member, item.unknown_review);
+  const waiting = waitFor(item, picker, writable);
   const round = current?.body.round ?? (open && item.waiting_for?.type !== "decision" && item.revisions_requested != null
     ? item.revisions_requested + 1 : last?.body.round);
   const shownWorker = item.service_wait ? { type: "agent" as const, id: item.service_wait.agent } : item.assignee;
@@ -1034,7 +1036,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         to={route} search={{ workspace: board.workspace, item: item.started_from.id }}>
         {translateUi("Started from {{key}}", { key: item.started_from.key })}
       </Link>}
-      {waitFor(item, picker) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item, picker)}</p>}
+      {waiting && <p className="mt-2 type-secondary text-primary-text">{waiting}</p>}
       {writable && open && (item.approval_review || pending) && <div className="mt-2">
         <WorkReview key={item.approval_review?.card} board={board} item={id} approval={item.approval_review}
           ask={pending} fromBoard={!!fromBoard} focus={mine ? () => {
@@ -1156,7 +1158,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
     </p>}
     <Capacity wait={q.local_wait} />
     {reason && <p className="type-secondary-emphasis">{[
-      q.state === "open" && (q.to.type === "member" && q.to.id === picker.member
+      q.state === "open" && (answerable
         ? translateUi("Waiting for you")
         : translateUi("Waiting for {{value1}}", { value1: who(q.to) })),
       previous && (q.state === "canceled"

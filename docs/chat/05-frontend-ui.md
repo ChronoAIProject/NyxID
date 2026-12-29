@@ -1303,6 +1303,9 @@ or decision addressed to this person links to its action on the work page.
 The decision dialog shows the reason, including a spending limit, and any
 details before the person chooses an option.
 The List shares the Board's open question read and automatic page limit.
+Everyone who can read the workspace sees open requests to agents in List,
+including viewers and readers of stopped workspaces. Only people who can
+act see **Needs you**, **Waiting for you** and the response controls.
 
 At the top of List, **Needs you** shows each request once, oldest first.
 It closes when empty. Each row gives the request, when it arrived, any
