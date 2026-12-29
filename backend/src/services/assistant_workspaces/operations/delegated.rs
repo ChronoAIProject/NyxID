@@ -197,6 +197,7 @@ fn allowed(operation: &str) -> bool {
             | "getAsk"
             | "listMembers"
             | "listAgents"
+            | "listDepartments"
             | "getTeam"
             | "listWorkItems"
             | "getWorkItem"
@@ -385,6 +386,42 @@ impl WorkspaceFacts<'_> {
         )
         .await
     }
+    // Only the private template import can ask for full department text.
+    pub(super) async fn template_roster(&self) -> Result<(Vec<Value>, Vec<Value>)> {
+        if !self.can_manage {
+            return Err(Error::Missing);
+        }
+        let mut result = (vec![], vec![]);
+        for (op, items, max) in [
+            ("listAgents", &mut result.0, 32),
+            ("listDepartments", &mut result.1, 16),
+        ] {
+            let mut query = json!({"limit":PAGE_SIZE});
+            for _ in 0..100 {
+                let page: Page<Value> = self.page(op, &query).await?;
+                if page.items.len() > PAGE_SIZE {
+                    return Err(Error::Unavailable);
+                }
+                items.extend(page.items.into_iter().filter(|v| v["state"] == "active"));
+                if items.len() > max {
+                    return Err(Error::Invalid);
+                }
+                let Some(next) = page.next_cursor else {
+                    query = Value::Null;
+                    break;
+                };
+                if next.is_empty() || next.len() > 512 || query["cursor"] == next {
+                    return Err(Error::Unavailable);
+                }
+                query["cursor"] = json!(next);
+            }
+            if !query.is_null() {
+                return Err(Error::Unavailable);
+            }
+        }
+        Ok(result)
+    }
+
     pub(crate) async fn team(&self) -> Result<Team> {
         self.page("getTeam", &[("limit", 200)]).await
     }

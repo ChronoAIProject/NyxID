@@ -621,11 +621,17 @@ pub(super) async fn inspect(
 
 pub(super) fn assigners(plan: &Plan, agent: &Agent) -> Vec<String> {
     let mut result = vec![];
-    if !plan.coordinator.is_empty() && agent.reference != plan.coordinator {
+    if !plan.coordinator.is_empty()
+        && !plan.vacant(&plan.coordinator)
+        && agent.reference != plan.coordinator
+    {
         result.push(plan.coordinator.clone());
     }
     for department in &plan.departments {
-        if department.agents.contains(&agent.reference) && !result.contains(&department.lead) {
+        if !plan.vacant(&department.lead)
+            && department.agents.contains(&agent.reference)
+            && !result.contains(&department.lead)
+        {
             result.push(department.lead.clone());
         }
     }
@@ -661,6 +667,11 @@ async fn resolve_agent(
         "existing":empty,"added":empty,"payer":owner,"ready":false,"mode":null,"model":null});
     if let Some(choice) = a.access {
         row["access"] = json!(choice);
+    }
+    if a.open {
+        row["open"] = json!(true);
+        row["name"] = json!(a.reference);
+        return Ok((row, Value::Null));
     }
     if a.kind == Kind::Cma {
         row["name"] = json!(a.name);
@@ -989,6 +1000,7 @@ pub(super) async fn author(
     previous: Option<&Value>,
 ) -> Result<Value> {
     plan.validate(true)?;
+    super::templates::plan_ready(state, plan).await?;
     let inv = Box::pin(load(state, actor, plan.organization_id.is_some())).await?;
     normalize(&state.db, plan, &inv.services).await?;
     resolve_inner(state, actor, plan, &inv, Resolution::Draft(previous)).await

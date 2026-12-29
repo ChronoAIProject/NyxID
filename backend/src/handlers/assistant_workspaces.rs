@@ -71,6 +71,20 @@ pub async fn get_plan(
     reply(Box::pin(setup::plans::get(&state, &auth, &id)).await)
 }
 
+pub async fn templates(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    payload: Result<Json<setup::templates::Action>, JsonRejection>,
+) -> Response {
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let Ok(Json(body)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(setup::templates::http(&state, person, body)).await)
+}
+
 async fn proposal(
     state: AppState,
     auth: AuthUser,

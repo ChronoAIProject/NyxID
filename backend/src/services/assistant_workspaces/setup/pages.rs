@@ -75,7 +75,7 @@ pub(super) fn compact(value: &mut Value) {
     }
 }
 
-fn bytes(value: &Value) -> usize {
+pub(super) fn bytes(value: &Value) -> usize {
     json!({"jsonrpc":"2.0","id":Uuid::nil(),"result":{"content":[{"type":"text","text":value.to_string()}],"isError":false}})
         .to_string()
         .len()

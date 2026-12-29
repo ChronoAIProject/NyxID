@@ -449,6 +449,7 @@ fn department_input(w: &Work<'_>, s: &Step) -> Result<CreateDepartment> {
         members: Some(
             d.agents
                 .iter()
+                .filter(|r| !w.plan.vacant(r))
                 .map(|r| agent(w, r))
                 .collect::<Result<_>>()?,
         ),

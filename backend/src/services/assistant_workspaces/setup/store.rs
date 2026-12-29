@@ -36,6 +36,15 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
                 .build(),
         )
         .await?;
+    db.collection::<Document>(crate::models::workspace_template::COLLECTION_NAME)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"user_id":1,"template_id":1,"generation":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            index(doc! {"user_id":1,"current":1,"template_id":1}),
+        ])
+        .await?;
     db.collection::<Proposal>(COLLECTION_NAME)
         .create_indexes([
             index(doc! {"user_id":1,"_id":1}),
@@ -96,7 +105,15 @@ pub(super) async fn list(db: &Database, owner: &str, conversation: &str) -> Resu
     let proposals: Vec<_> = db.collection::<Proposal>(COLLECTION_NAME)
         .find(doc!{"user_id":owner,"conversation_id":conversation,"phase":"head","expires_at":{"$gt":bson::DateTime::now()}})
         .sort(doc!{"created_at":-1,"_id":-1}).limit(MAX_LIST).await?.try_collect().await?;
+    let mut proposals = proposals;
+    filter_visible(db, owner, &mut proposals).await;
     Ok(json!({"proposals":proposals.iter().map(reference).collect::<Vec<_>>()}))
+}
+
+pub(super) async fn filter_visible(db: &Database, owner: &str, rows: &mut Vec<Proposal>) {
+    if rows.iter().any(|r| r.from_template == Some(true)) && !templates::visible(db, owner).await {
+        rows.retain(|r| r.from_template != Some(true));
+    }
 }
 
 pub(super) async fn current(db: &Database, owner: &str, id: &str) -> Result<Proposal> {
@@ -229,6 +246,7 @@ pub(super) fn initial_for(owner: &str, conversation: &str, turn: &str) -> Result
         write_attempts: Default::default(),
         reconnect: None,
         app_plan: None,
+        from_template: None,
         approved_at: None,
         created_at: now,
         expires_at: now + chrono::Duration::days(7),
@@ -257,6 +275,17 @@ pub(super) async fn save(
     }
     let event = match write {
         Write::Revision(payload) => {
+            if payload.get("template").is_some() {
+                if !templates::visible(&state.db, &old.user_id).await {
+                    return Err(Error::Missing);
+                }
+                next.from_template = Some(true);
+            } else if payload["plan"]["departments"]
+                .as_array()
+                .is_some_and(|d| d.len() > 12)
+            {
+                security_readiness_service::require_serving(&state.db, templates::READY).await?;
+            }
             if next.generation >= MAX_VERSIONS {
                 return Err(schema::issue("version", "version_limit"));
             }
@@ -416,6 +445,25 @@ async fn persist(
             .await?;
         rows.insert_one(next).session(&mut *tx).await?;
     } else if old.generation == 0 {
+        if matches!(actor, Actor::Human(_)) && old.app_plan.is_none() {
+            let thread=db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+                .find_one(doc!{"_id":&old.conversation_id,"user_id":owner,"role":"orchestrator",
+                "guest_turn":{"$ne":true},"shared_agent_thread":{"$ne":true},"automation_thread":{"$ne":true},
+                "invocation_controlled":{"$ne":true},"guest_model_setup":{"$ne":true},"platform_thread":null,
+                "collaboration":null,"group_id":null,"agent_owner_id":{"$in":[null,owner]},"deliver_also.0":{"$exists":false},
+                "guild_run_id":null,"guild_continuation":null,"channel":null,"reply_channel":null,
+                "voice_parent_conversation_id":null,"credential_invocation_id":null,"report_to":null})
+                .projection(doc!{"agent_id":1}).session(&mut *tx).await?.ok_or_else(super::super::refused)?;
+            let bot = thread
+                .get_str("agent_id")
+                .map_err(|_| super::super::refused())?;
+            db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+                .find_one(doc! {"_id":bot,"user_id":owner,"kind":"nyxbot","destroyed_at":null})
+                .projection(doc! {"_id":1})
+                .session(&mut *tx)
+                .await?
+                .ok_or_else(super::super::refused)?;
+        }
         // The chat fence above serializes admissions from all replicas.
         let open = rows
             .count_documents(doc! {

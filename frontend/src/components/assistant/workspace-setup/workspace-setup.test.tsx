@@ -1309,3 +1309,117 @@ it("checks the return address on demand and refuses an unsafe response", async (
   expect(reads).toContain("/" + id + "/return");
   expect(writes).toHaveLength(0);
 });
+
+it("shows a full 16-department map and 32 roles on the setup card", async () => {
+  const large = structuredClone(plan);
+  large.agents = [large.agents[0]!, ...Array.from({ length: 31 }, (_, i) => ({
+    ref: "r" + i, name: "Agent" + i, job: "Task " + i, kind: "new_specialist" as const,
+    services: [], skill_ids: [], machine_ids: [],
+  }))];
+  large.departments = Array.from({ length: 16 }, (_, i) => ({
+    name: "Group " + i, lead: "r" + i,
+    agents: i < 4 ? [4, 5, 6].map(j => "r" + (3 * i + j)) : ["r" + (i + 12)],
+  }));
+  current = fixture(1, large);
+  mount();
+  expect(await screen.findByText("Studio")).toBeVisible();
+  for (const d of large.departments) expect(screen.getAllByText(d.name).length).toBeGreaterThan(0);
+  for (let i = 0; i < 31; i++) expect(screen.getAllByTitle("Task " + i).length).toBeGreaterThan(0);
+  large.departments.push({ name: "Extra", lead: "r30", agents: [] });
+  expect(proposal.safeParse({ ...current, plan: large }).success).toBe(false);
+});
+
+it("keeps open roles optional and offers specialists only for roles without a computer", async () => {
+  const input = structuredClone(plan);
+  input.agents = [plan.agents[0]!, ...["lead", "writer"].map(ref => ({
+    ref, kind: "connected" as const, job: "Review " + ref, services: [], skill_ids: [], machine_ids: [],
+  }))];
+  current = fixture(1, input);
+  current.confirmed_agents = ["chief"];
+  current.create_ready = current.can_approve = true;
+  current.open_roles = current.agents.slice(1).map((a, i) => {
+    a.ready = false;
+    a.open = true;
+    return { ref: a.ref, title: i ? "Writer" : "Art lead", job: a.job, needs: ["Checks proofs"], name: "June",
+      departments: [{ name: "Design", lead: !i }], coordinator: false, needs_computer: !i, can_create_specialist: !!i };
+  });
+  const u = mount();
+  expect(await screen.findByText("Open roles")).toBeVisible();
+  expect(click("Review approval")).toBeEnabled();
+  expect(screen.getByText(/Design · Checks proofs · Needs a computer/)).toBeVisible();
+  await u.click(screen.getAllByRole("button", { name: "Fill role" })[0]!);
+  const replace = await screen.findByLabelText("Replace agent");
+  expect(within(replace).queryByText("New specialist")).toBeNull();
+  expect(within(replace).getByText("Agent on your computer")).toBeInTheDocument();
+  await u.type(screen.getByLabelText("Agent job"), " work");
+  expect(screen.getByRole("button", { name: "Save new draft" })).toBeEnabled();
+  await u.click(screen.getByRole("button", { name: /Writer · Open role/ }));
+  await u.selectOptions(screen.getByLabelText("Replace agent"), "new");
+  expect(screen.getByLabelText("Agent handle")).toHaveValue("June");
+});
+
+it("reviews every template finding on the private card and cannot retain credentials", async () => {
+  const button = "template-" + id;
+  let full = true;
+  useAuthStore.setState({ user: { ...user(), capabilities: { ...user().capabilities!,
+    enabled_features: [...flags, "assistant:workspace-templates", "assistant:guild"] } } });
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (endpoint.startsWith(base + "?")) return Response.json({ proposals: [], template_button: button });
+    const data = JSON.parse(String(init.body));
+    writes.push({ path: endpoint, data });
+    if (data.action === "decide") return full
+      ? Response.json({ error: "invalid", path: "template_id", reason: "template_limit" }, { status: 400 })
+      : Response.json({ template_id: id });
+    return Response.json({
+      decision: "save", digest: "reviewed", requires_confirmation: true,
+      content: {
+        plan: { name: "Design", key_prefix: "DES", coordinator: "chief", departments: [],
+          agents: [{ ref: "chief", title: "Director", kind: "nyxbot", job: "Plan", instructions: "Removed", needs: [], skills: [] }] },
+        purpose: "Ask a@example.org and b@example.org", coordinating: ["Review work"], daily_starts: "unlimited",
+      },
+      findings: [
+        { path: "content.purpose", kind: "identifier", text: "a@example.org", start: 4, end: 17, choices: ["remove", "keep"] },
+        { path: "content.purpose", kind: "identifier", text: "b@example.org", start: 22, end: 35, choices: ["remove", "keep"] },
+        { path: "content.plan.agents[0].instructions", kind: "credential", action: "remove" },
+      ],
+    });
+  };
+  const u = mount();
+  const save = await screen.findByRole("button", { name: "Save template" });
+  expect(save).toBeDisabled();
+  expect(screen.getAllByRole("radio")).toHaveLength(4);
+  expect(screen.getByText(/Credential removed/)).toBeVisible();
+  await u.click(screen.getAllByRole("radio", { name: "Remove" })[0]!);
+  expect(save).toBeDisabled();
+  await u.click(screen.getAllByRole("radio", { name: "Keep" })[1]!);
+  await u.click(save);
+  expect(await screen.findByText("You already have 100 templates. Delete one first.")).toBeVisible();
+  full = false;
+  writes.splice(1);
+  await u.click(save);
+  expect(await screen.findByText("Template saved")).toBeVisible();
+  expect(writes.map(w => w.data)).toEqual([
+    { action: "review", button_id: button, conversation_id: conversation },
+    { action: "decide", button_id: button, conversation_id: conversation, digest: "reviewed", confirm: true, remove: [0], keep: [1] },
+  ]);
+});
+
+it("keeps the template rules available on a filled draft and hides it when access changes", async () => {
+  useAuthStore.setState({ user: { ...user(), capabilities: { ...user().capabilities!,
+    enabled_features: [...flags, "assistant:workspace-templates", "assistant:guild"] } } });
+  current.template = {
+    coordinating: ["Review the outcome"], purpose: "Build a team",
+    plan: {
+      name: "Studio", key_prefix: "ST", coordinator: "chief", departments: plan.departments,
+      agents: plan.agents.map(a => ({ ref: a.ref, title: a.ref, job: a.job, instructions: "Report progress",
+        kind: a.kind === "nyxbot" ? "nyxbot" : "specialist", needs: [], skills: [] })),
+    },
+  };
+  const u = mount();
+  await u.click(await screen.findByText("Review template"));
+  expect(screen.getByText("Review the outcome")).toBeVisible();
+  expect(screen.getAllByText("Report progress")).toHaveLength(3);
+  act(() => useAuthStore.setState({ user: { ...user(), capabilities: { ...user().capabilities!, enabled_features: flags } } }));
+  expect(screen.queryByText("Review template")).toBeNull();
+  expect(screen.queryByText("Review the outcome")).toBeNull();
+});

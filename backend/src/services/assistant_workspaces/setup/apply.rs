@@ -62,18 +62,18 @@ fn steps_for(
     if plan
         .agents
         .iter()
-        .any(|a| !matches!(a.kind, Kind::Connected | Kind::Cma))
+        .any(|a| !a.open && !matches!(a.kind, Kind::Connected | Kind::Cma))
     {
         add("connection", None);
     }
     for (i, a) in plan.agents.iter().enumerate() {
-        if !matches!(a.kind, Kind::Connected | Kind::Cma) {
+        if !a.open && !matches!(a.kind, Kind::Connected | Kind::Cma) {
             add("agent", Some(i as i32));
         }
     }
     for kind in ["consent", "share"] {
         for (i, a) in plan.agents.iter().enumerate() {
-            if !matches!(a.kind, Kind::Connected | Kind::Cma) {
+            if !a.open && !matches!(a.kind, Kind::Connected | Kind::Cma) {
                 add(kind, Some(i as i32));
             }
         }
@@ -85,11 +85,15 @@ fn steps_for(
             }
         }
     }
-    if plan.agents.iter().any(|a| a.kind == Kind::Connected) {
+    if plan
+        .agents
+        .iter()
+        .any(|a| a.kind == Kind::Connected && !a.open)
+    {
         add("runtime", None);
         add("connect_runtime", None);
         for (i, a) in plan.agents.iter().enumerate() {
-            if a.kind == Kind::Connected {
+            if a.kind == Kind::Connected && !a.open {
                 add("register", Some(i as i32));
                 if a.id.is_some() {
                     add("bind", Some(i as i32));
@@ -103,13 +107,17 @@ fn steps_for(
             add("cma_registration", Some(i as i32));
         }
     }
-    for i in 0..plan.departments.len() {
-        add("department", Some(i as i32));
+    for (i, department) in plan.departments.iter().enumerate() {
+        if !plan.vacant(&department.lead) {
+            add("department", Some(i as i32));
+        }
     }
     if plan.workspace_id.is_some() {
         add("hire_ready", None);
     } else {
-        add("coordinator", None);
+        if !plan.vacant(&plan.coordinator) {
+            add("coordinator", None);
+        }
         add("limits", None);
         if start_goal {
             add("goal", None);
@@ -165,13 +173,17 @@ pub(in crate::services::assistant_workspaces) fn dependencies(plan: &Plan, s: &S
                 .collect::<Vec<_>>()
         }
         "coordinator" => vec![&plan.coordinator],
-        "goal" | "hire_ready" => return (0..plan.agents.len()).collect(),
+        "goal" | "hire_ready" => {
+            return (0..plan.agents.len())
+                .filter(|&i| !plan.agents[i].open)
+                .collect();
+        }
         _ => return s.index.map(|i| i as usize).into_iter().collect(),
     };
     plan.agents
         .iter()
         .enumerate()
-        .filter_map(|(i, a)| refs.contains(&&a.reference).then_some(i))
+        .filter_map(|(i, a)| (!a.open && refs.contains(&&a.reference)).then_some(i))
         .collect()
 }
 
@@ -245,7 +257,7 @@ pub(super) fn progress(row: &Proposal) -> Value {
 }
 
 pub(super) async fn pending(db: &Database, owner: &str) -> Result<Value> {
-    let rows: Vec<_> = db
+    let mut rows: Vec<_> = db
         .collection::<Proposal>(COLLECTION_NAME)
         .find(doc! {"user_id":owner,"phase":"head","creation.complete":false})
         .sort(doc! {"created_at":-1,"_id":-1})
@@ -253,6 +265,7 @@ pub(super) async fn pending(db: &Database, owner: &str) -> Result<Value> {
         .await?
         .try_collect()
         .await?;
+    store::filter_visible(db, owner, &mut rows).await;
     let proposals: Vec<_> = rows
         .iter()
         .map(|r| {
@@ -297,8 +310,9 @@ pub(super) async fn stop(
     let head = job(state, person, id, &request).await?;
     if head.creation.is_none() || remove {
         let (_, payload) = store::open(state, &head, head.generation).await?;
-        let plan: Plan =
+        let mut plan: Plan =
             serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+        templates::restore(state, &mut plan, &payload, &head.user_id).await?;
         if plan.workspace_id.is_none() || json!(head.app_plan) != payload["receipt"] {
             return Err(Error::Conflict);
         }
@@ -513,8 +527,9 @@ async fn change_prefix(
     payload["plan"]["key_prefix"] = json!(prefix);
     payload["changes"] = json!(["key_prefix"]);
     payload["revision_turn_id"] = Value::Null;
-    let plan =
+    let mut plan =
         serde_json::from_value::<Plan>(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+    templates::restore(state, &mut plan, &payload, &head.user_id).await?;
     plan.validate(true)?;
     let mut next = head.clone();
     next.generation += 1;
@@ -592,7 +607,10 @@ pub(super) async fn resume(
     if r.key_prefix.is_some() {
         return Err(Error::Conflict);
     }
-    let plan: Plan = serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+    let mut plan: Plan =
+        serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+    templates::restore(state, &mut plan, &payload, &head.user_id).await?;
+    plan.validate(true)?;
     if plan.workspace_id.is_some() {
         Box::pin(provision::hire::recheck(
             state,
@@ -602,11 +620,13 @@ pub(super) async fn resume(
         ))
         .await?;
     }
-    if !run.steps.iter().any(|s| {
-        s.result.is_none()
-            && !matches!(s.reason.as_deref(), Some("changed" | "unknown"))
-            && runnable(&plan, &run, s)
-    }) {
+    if run.steps.iter().any(|s| s.result.is_none())
+        && !run.steps.iter().any(|s| {
+            s.result.is_none()
+                && !matches!(s.reason.as_deref(), Some("changed" | "unknown"))
+                && runnable(&plan, &run, s)
+        })
+    {
         return Err(Error::Conflict);
     }
     let mut filter = identity(&head);
@@ -1069,6 +1089,7 @@ async fn finish(
     run: &Creation,
     person: Person,
     payload: &Value,
+    vacancies: Option<&templates::VacancyChange>,
 ) -> Result<()> {
     let proposed = suggestion(head, run, payload);
     let context = (
@@ -1076,13 +1097,20 @@ async fn finish(
         head,
         run,
         person,
+        vacancies,
         payload["plan"]["key_prefix"]
             .as_str()
             .zip(proposed.as_deref()),
     );
-    transaction_service::run_db_only(db, &context, |tx, &(db, head, run, person, proposed)| {
-        Box::pin(finish_in_session(db, tx, head, run, person, proposed))
-    })
+    transaction_service::run_db_only(
+        db,
+        &context,
+        |tx, &(db, head, run, person, vacancies, proposed)| {
+            Box::pin(finish_in_session(
+                db, tx, head, run, person, vacancies, proposed,
+            ))
+        },
+    )
     .await?;
     Ok(())
 }
@@ -1093,6 +1121,7 @@ async fn finish_in_session(
     head: &Proposal,
     run: &Creation,
     person: Person,
+    vacancies: Option<&templates::VacancyChange>,
     proposed: Option<(&str, &str)>,
 ) -> AppResult<()> {
     store::recheck(tx, db, &head.user_id, Actor::Human(person)).await?;
@@ -1113,6 +1142,9 @@ async fn finish_in_session(
         set.insert("creation.notified", true);
     }
     if complete {
+        if let Some(row) = vacancies {
+            row.persist(db, tx, &head.user_id).await?;
+        }
         plans::finished(db, tx, head, run).await?;
         set.insert("expires_at", expire_version(db, tx, head).await?);
     }
@@ -1137,7 +1169,9 @@ async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
     };
     authorize(state, person).await?;
     let (_, payload) = store::open(state, head, head.generation).await?;
-    let plan: Plan = serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+    let mut plan: Plan =
+        serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+    templates::restore(state, &mut plan, &payload, &head.user_id).await?;
     plan.validate(true)?;
     if json!(head.app_plan) != payload["receipt"]
         || payload["create_ready"] != true
@@ -1255,7 +1289,16 @@ async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
             return Err(Error::Changed);
         }
     }
-    Box::pin(finish(&db, head, &run, person, &payload)).await
+    let vacancies = templates::snapshot(state, &head.user_id, &plan, &run, &payload).await?;
+    Box::pin(finish(
+        &db,
+        head,
+        &run,
+        person,
+        &payload,
+        vacancies.as_ref(),
+    ))
+    .await
 }
 
 async fn process(state: &AppState, id: Option<&str>) -> Result<()> {

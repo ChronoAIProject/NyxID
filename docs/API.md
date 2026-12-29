@@ -10776,6 +10776,37 @@ handling, `reason` for display and `can_retry` for whether the person can
 continue. The stable codes are `selection_unavailable` (review),
 `setup_paused` (job), `decision_stopped` and `review_expired`.
 
+## Workspace templates
+
+A signed-in person with Workspaces, sharing, setup and the independent
+`assistant:workspace-templates` flag enabled
+can call `POST /api/v1/assistant/nyxagent/workspaces/templates` with one
+of the following JSON actions. Responses are private and uncached. Only
+the person's own templates and the built-in `engineering` template are
+available. Template IDs and versions are metadata outside the content.
+
+| Action | Input and result |
+|---|---|
+| `list` | Optional `after` from the preceding page. Returns `templates` with name, purpose, version, role, department and computer counts, and `next`. |
+| `read` | Supply `template_id` and optionally `version` to read the complete content. A stale version requires a fresh read. |
+| `preview` | Supply either `workspace_id` or `content`. A workspace requires current owner or admin access. For an edit include `template_id` and `version`. Returns the exact proposed `content`, `findings` and a `digest`. No template is stored. |
+| `save` | Supply the reviewed `content`, `digest`, `confirm: true` and `keep` containing the indexes of findings the person chose to retain. Include the same workspace or edit metadata as at preview. To remove a finding, edit the content and preview it again. Credentials can only be removed. Returns the saved version, which replaces the former one. A person keeps at most 100 templates (`template_limit`). |
+| `delete` | Supply `template_id`, current `version` and `confirm: true`. Deletes the person's template. |
+| `use` | Supply `template_id`, current `version` and a private NyxBot `conversation_id`. Returns an ordinary [setup proposal](#workspace-setup-proposals) reference and `open_roles`. |
+| `review` | Supply the private proposal list's `template_button` as `button_id` and the matching `conversation_id`. Returns a fresh save preview or the name of the template to delete and a decision digest. |
+| `decide` | Send the same button and conversation, the review `digest` and `confirm: true`. For a save, partition the non-credential finding indexes between `keep` and `remove`. A successful decision consumes the button atomically. |
+| `open_roles` | Supply `workspace_id`. The creator with current owner or administrator rights can retrieve outstanding roles after the setup card expires. |
+
+Content includes `purpose`, `coordinating` (an array of rules), optional
+`daily_starts` and a `plan` containing `name`, `key_prefix`, `coordinator`,
+`agents` and `departments`. Departments use setup's `name`, `description`,
+`instructions`, `lead` and `agents`. Role entries carry local `ref`, `kind`,
+suggested `name`, `title`, `job`, `instructions`, `needs`, `model_wish` and
+public skill names in `skills`. A `connected` role needs a computer.
+References are labels local to this diagram. Account bindings, access,
+services and model selections are outside the template. See
+[template review and use](chat/14-guild.md#workspace-templates).
+
 ## Workspace setup proposals
 
 All routes under `/api/v1/assistant/nyxagent/workspaces/proposals` require

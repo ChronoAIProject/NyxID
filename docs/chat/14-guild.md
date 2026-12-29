@@ -922,7 +922,7 @@ Show only skills available to the workspace. At publication, compare the
 complete stored specialist with the row observed during revalidation.
 Recheck each explicit assignment choice when resuming setup.
 The proposal cannot change organization grants, model, memory or direct chat. The coordinator sits above up to
-12 departments. A lead belongs automatically and may join another department.
+16 departments after template reader readiness. A lead belongs automatically and may join another department.
 Each agent except the coordinator can appear once in each department.
 Reject cycles between leads. People are outside the hierarchy. The owner
 can originate goals and direct their agents. In a personal workspace the
@@ -1101,6 +1101,51 @@ Every 15 seconds the recovery sweep looks for a due job using the creation
 index. Only a hit requires a serving-readiness check and a claim attempt.
 The owner export includes version and decision metadata. Erasure removes
 the entire record set.
+
+### Workspace templates
+
+The [template library](../API.md#workspace-templates) uses the
+same private setup and Workspaces authority and requires the independent,
+default-off `assistant:workspace-templates` flag. Require current serving
+support for `assistant:workspace-templates-v1` before writing templates
+or drafts from them. Never expose a private template to another person.
+The engineering example comes from the [development team](#development-team)
+plan. Saving a copy leaves the built-in example unchanged.
+
+Only an active workspace owner or administrator can prepare a copy from
+workspace data. Read the roster and active departments, preserving each
+lead as a member of its parent department. Copy roles and working rules.
+Leave out identities, account and runtime identifiers, grants, project
+locations, work and history. Present all retained words on the preview.
+Scan free text, remove credentials and require a decision for each other
+suspected address, path or identifier. Preview is stateless. Only a
+signed-in decision can persist an encrypted version or delete a template.
+
+Use the plan's reference, name, job, text, cycle, 32-role and 64 KiB bounds.
+Require template reader readiness for all plans above 12 departments,
+up to 16. Use creates an independent snapshot with empty roles.
+Skip unfilled roles at creation. Defer departments with an unfilled lead
+and preserve their intended membership in the private role list. Computer
+roles require computers. Offer new specialists only for other roles.
+All agent choices, services, machine access and sharing decisions belong
+to the person in ordinary setup. Changing or deleting a template never
+changes the resulting drafts or workspaces.
+
+The private chat save or delete request prepares a ten-minute, single-use
+button. For a workspace import the button holds a reference. Review and
+confirmation read the source again with the person's current rights.
+For a text edit the button holds the sanitized proposal encrypted.
+The review shows the diagram, all words and the findings. The decision
+binds the button, the current version and the reviewed content.
+
+When setup finishes, store an encrypted list of the creator's unfilled
+roles with their duties, needs, department names and leadership positions.
+The setup card records the vacancies at creation. For the current list,
+inspect the workspace for hiring or request `open_roles` with the workspace
+ID. A completed hire closes a single-department member vacancy with the
+same role reference, duty and department ID. A computer, a vacant lead,
+the coordinator or a role across several departments needs separate setup.
+Hiring a specialist alone cannot supply that computer or assign leadership.
 
 ### Development team
 

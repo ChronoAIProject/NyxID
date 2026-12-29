@@ -56,6 +56,7 @@ export const FEATURE_FLAG = {
   ASSISTANT_WORKSPACE_ORG_AGENTS: "assistant:workspace-org-agents",
   ASSISTANT_WORKSPACES: "assistant:workspaces",
   ASSISTANT_WORKSPACE_SETUP: "assistant:workspace-setup",
+  ASSISTANT_WORKSPACE_TEMPLATES: "assistant:workspace-templates",
   ASSISTANT_WORKSPACE_CMA_AGENTS: "assistant:workspace-cma-agents",
   // Default off: personalised blob avatars, moods and the avatar editor.
   ASSISTANT_AVATARS: "assistant:avatars",

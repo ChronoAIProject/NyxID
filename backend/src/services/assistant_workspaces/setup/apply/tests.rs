@@ -202,7 +202,14 @@ fn respond(
                     row.as_object_mut().unwrap().remove("last_seen_at");
                 }
             }
-            json!({"items":items})
+            let offset = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "cursor")
+                .map(|(_, n)| n.parse::<usize>().unwrap())
+                .unwrap_or(0);
+            let end = (offset + 30).min(items.len());
+            json!({"items":&items[offset..end],"next_cursor":(end<items.len()).then(||end.to_string())})
         }
         ("GET", p) if p.contains("/agents/") => {
             let mut row = r
@@ -279,6 +286,7 @@ fn respond(
         ("POST", p) if p.ends_with("/departments") => {
             code = 201;
             body["id"] = json!(format!("dep_{:026}", r.departments.len() + 1));
+            body["revision"] = json!(1);
             body["state"] = json!("active");
             let leader = body["leader"].clone();
             body.as_object_mut()
@@ -1604,3 +1612,42 @@ mod computer;
 mod leadership;
 
 mod mounted;
+
+#[tokio::test]
+async fn workspace_setup_creates_sixteen_departments_with_thirty_two_agents() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    Arc::get_mut(f.state.guild.as_mut().unwrap())
+        .unwrap()
+        .runner_client_id = Some("computer-app".into());
+    let mut input = plan(&f.chat.agent_id);
+    input["coordinator"] = json!("r0");
+    input["agents"] = json!((0..32).map(|i|json!({
+        "kind":"connected","ref":format!("r{i}"),"name":format!("Worker{i}"),"job":"Check changes"
+    })).collect::<Vec<_>>());
+    input["departments"]=json!((1..=16).map(|i|json!({
+        "name":format!("Group {i}"), "lead":format!("r{i}"),
+        "agents":if i<=4 {(0..3).map(|j|format!("r{}",5+(i-1)*3+j)).collect::<Vec<_>>()}else{vec![format!("r{}",i+12)]}
+    })).collect::<Vec<_>>());
+    let card = Box::pin(reviewed(&f, person, &input)).await;
+    let id = proposal_id(&card);
+    Box::pin(prepared(&f, person, &card, false)).await;
+    Box::pin(process(&f.state, Some(id))).await.unwrap();
+    let done = Box::pin(human(&f.state, person, id, Request::Read(None)))
+        .await
+        .unwrap();
+    assert_eq!(
+        done["progress"]["status"], "complete",
+        "{}",
+        done["progress"]
+    );
+    let r = records.lock().unwrap();
+    assert_eq!(r.agents.len(), 32);
+    assert_eq!(r.departments.len(), 16);
+    assert!(
+        r.departments[0]["members"]
+            .as_array()
+            .unwrap()
+            .contains(&r.departments[4]["leader"])
+    );
+}

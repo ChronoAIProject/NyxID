@@ -176,6 +176,7 @@ pub mod user_service_connection;
 pub mod workspace_cma_link;
 pub mod workspace_github_hook;
 pub mod workspace_proposal;
+pub mod workspace_template;
 pub mod ws_frame_injection;
 
 pub mod accepted_answer;

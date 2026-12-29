@@ -188,6 +188,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_workspaces::setup::plans::HIRE_READY,
     super::assistant_workspaces::setup::SPEND_READY,
     super::assistant_workspaces::setup::CREATE_READY,
+    super::assistant_workspaces::setup::templates::READY,
     super::assistant_workspaces::setup::cma::READY,
     super::assistant_workspaces::setup::cma::planning::READY,
     super::assistant_workspaces::setup::reconnect::READY,
@@ -1107,6 +1108,8 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
             super::guild::ORG_EXECUTION_READINESS,
             super::guild::ORG_CONSENT_READINESS,
         ][..]
+    } else if key == super::feature_flag_service::WORKSPACE_TEMPLATES_FLAG_KEY {
+        &[super::assistant_workspaces::setup::templates::READY][..]
     } else if key == super::feature_flag_service::WORKSPACE_SETUP_FLAG_KEY {
         &[super::assistant_workspaces::setup::READINESS][..]
     } else if key == super::feature_flag_service::ASSISTANT_GUILD_FLAG_KEY {

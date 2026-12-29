@@ -450,6 +450,13 @@ const WORKSPACE_SETUP_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const WORKSPACE_TEMPLATES_FLAG_KEY: &str = "assistant:workspace-templates";
+const WORKSPACE_TEMPLATES_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACE_TEMPLATES_FLAG_KEY,
+    description: "Allow people to save and reuse private workspace templates.",
+    default_enabled: false,
+};
+
 // Independent rollout. CMA must accept signed personal principals first.
 pub const WORKSPACE_CMA_FLAG_KEY: &str = "assistant:workspace-cma-agents";
 const WORKSPACE_CMA_FLAG: FeatureFlagDef = FeatureFlagDef {
@@ -693,6 +700,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_GUILD_FLAG,
     WORKSPACES_FLAG,
     WORKSPACE_SETUP_FLAG,
+    WORKSPACE_TEMPLATES_FLAG,
     WORKSPACE_CMA_FLAG,
     WORKSPACE_ORG_AGENTS_FLAG,
     ORG_AGENTS_FLAG,
@@ -791,6 +799,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_GUILD_FLAG,
     WORKSPACES_FLAG,
     WORKSPACE_SETUP_FLAG,
+    WORKSPACE_TEMPLATES_FLAG,
     WORKSPACE_CMA_FLAG,
     WORKSPACE_ORG_AGENTS_FLAG,
     ORG_AGENTS_FLAG,
@@ -3551,6 +3560,7 @@ mod tests {
         let others = [
             ASSISTANT_GUILD_FLAG_KEY,
             ASSISTANT_WORKSPACE_PREVIEW_FLAG_KEY,
+            WORKSPACE_TEMPLATES_FLAG_KEY,
             WORKSPACE_CMA_FLAG_KEY,
         ];
         assert!(!find_flag(WORKSPACE_CMA_FLAG_KEY).unwrap().default_enabled);
@@ -4406,6 +4416,7 @@ mod tests {
                 "assistant:guild",
                 "assistant:workspaces",
                 "assistant:workspace-setup",
+                "assistant:workspace-templates",
                 "assistant:workspace-cma-agents",
                 "assistant:workspace-org-agents",
                 "assistant:org-agents",

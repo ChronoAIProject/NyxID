@@ -50,6 +50,9 @@ pub(in crate::services::assistant_workspaces) enum Kind {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::services::assistant_workspaces) struct Agent {
+    // Set only from a sealed template snapshot, never by the client.
+    #[serde(skip)]
+    pub open: bool,
     #[serde(rename = "ref")]
     pub reference: String,
     pub kind: Kind,
@@ -313,6 +316,7 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
         }
         "scopes_disabled" => "Operation selection is unavailable. Do not request broader access.",
         "too_large" => "Shorten the plan to at most 65536 bytes.",
+        "template_limit" => "A person keeps at most 100 templates. Delete one first.",
         _ => "Use the type, choices and limits in expected.",
     };
     reply["fix"] = json!(fix);
@@ -403,6 +407,12 @@ pub(super) fn shape_error(args: &Value, spec: &Value) -> (String, &'static str) 
 }
 
 impl Plan {
+    pub(in crate::services::assistant_workspaces) fn vacant(&self, reference: &str) -> bool {
+        self.agents
+            .iter()
+            .any(|a| a.reference == reference && a.open)
+    }
+
     // The public shape contains no access choice. The card proposes team
     // assignment at the person's expense. Only the person can grant it.
     pub(super) fn default_hire(&mut self) {
@@ -457,7 +467,7 @@ impl Plan {
         if !(1..=32).contains(&self.agents.len()) {
             return Err(issue("agents", "invalid_count"));
         }
-        if self.departments.len() > 12 {
+        if self.departments.len() > 16 {
             return Err(issue("departments", "invalid_count"));
         }
         let mut refs = HashSet::new();
@@ -559,7 +569,7 @@ impl Plan {
                 }
                 // Previously staged, unbound key requests stay blocked.
                 Kind::Connected if a.id.is_none() => {
-                    if !human {
+                    if !human && !a.open {
                         return Err(bad("name", "computer_name"));
                     }
                 }
@@ -785,7 +795,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!({
             "name":string(100),"key_prefix":{"type":"string","minLength":2,"maxLength":10,"pattern":"^[A-Z][A-Z0-9]{1,9}$","description":"2–10 uppercase letters or digits, starting with a letter."},"organization_id":{"type":["string","null"],"maxLength":36},"goal":goal,
             "coordinator":coordinator,"agents":{"type":"array","minItems":1,"maxItems":32,"items":agent},
-            "departments":{"type":"array","maxItems":12,"items":department}
+            "departments":{"type":"array","maxItems":16,"items":department}
         }),
         json!(["name", "key_prefix", "coordinator", "agents", "departments"]),
     );

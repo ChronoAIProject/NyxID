@@ -46,6 +46,9 @@ pub struct Proposal {
     /// Present only on the pending or reviewed head of a connected app plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_plan: Option<String>,
+    /// Allows list and pending views to hide gated drafts without opening their text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_template: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

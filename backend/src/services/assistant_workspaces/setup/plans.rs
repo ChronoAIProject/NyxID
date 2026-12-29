@@ -276,6 +276,7 @@ pub(crate) async fn post(
         }
     }
     plan.validate(false)?;
+    templates::plan_ready(state, &plan).await?;
     if team::looks_secret(&json!(plan).to_string()) {
         return Err(schema::issue("plan", "invalid_value"));
     }

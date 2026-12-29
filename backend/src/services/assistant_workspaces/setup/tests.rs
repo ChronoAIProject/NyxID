@@ -190,7 +190,7 @@ fn workspace_setup_closed_shape_tree_modes_and_bounds() {
         ("/agents", json!(vec![valid["agents"][0].clone(); 33])),
         (
             "/departments",
-            json!(vec![valid["departments"][0].clone(); 13]),
+            json!(vec![valid["departments"][0].clone(); 17]),
         ),
     ] {
         let mut bad = valid.clone();

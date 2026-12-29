@@ -45,6 +45,7 @@ async fn retained_fixture(f: &Family, k: &EncryptionKeys, current: bool) -> (Doc
             }
             Adapter::GuildRun => {
                 let (phase, empty, purpose) = match f.entry.collection {
+                    "workspace_templates" => ("template", "template", "template"),
                     "workspace_proposals" => ("proposal", "head", "proposal"),
                     "guild_reviews" => ("pending", "decided", "review"),
                     "guild_answers" => ("sending", "ended", "answer"),
@@ -249,7 +250,10 @@ async fn retained_storage_registry_matrix() {
                     | Adapter::Attachment
                     | Adapter::ToolResult
                     | Adapter::GeminiCallSignature
-            ) || f.collection() == "platform_public_turns";
+            ) || matches!(
+                f.collection(),
+                "platform_public_turns" | "workspace_templates"
+            );
             assert_eq!(!cleared.findings.is_empty(), required, "{}", f.collection());
             for &field in f.entry.fields {
                 if !row.contains_key(field) {
@@ -281,7 +285,8 @@ async fn retained_storage_registry_matrix() {
             }
         }
     }
-    assert_eq!(seen.len(), 16);
+    assert_eq!(seen.len(), 17);
+    assert!(seen.contains("workspace_templates"));
     assert!(seen.contains("guild_reviews"));
     assert!(seen.contains("guild_answers"));
     assert!(seen.contains("guild_links"));

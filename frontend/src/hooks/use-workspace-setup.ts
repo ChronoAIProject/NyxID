@@ -21,11 +21,11 @@ export class PlanIssue extends Error {
     this.reason = reason;
   }
 }
-function planIssue(body: unknown) {
+export function planIssue(body: unknown) {
   if (!body || typeof body !== "object") return;
   const { path, reason, error } = body as Record<string, unknown>;
   if (error !== "invalid" || typeof path !== "string" || typeof reason !== "string") return;
-  if (!/^(plan|version|name|goal|coordinator|key_prefix|organization_id|daily_starts|agents|departments)(\[\d{1,5}\](\.(ref|kind|name|job|id|mode|model|department_id|services|skill_ids|machine_ids|lead|agents|description|instructions)(\[\d{1,5}\](\.(id|endpoint_ids)(\[\d{1,5}\])?)?)?)?)?$/.test(path)) return;
+  if (!/^(plan|version|template_id|name|goal|coordinator|key_prefix|organization_id|daily_starts|agents|departments)(\[\d{1,5}\](\.(ref|kind|name|job|id|mode|model|department_id|services|skill_ids|machine_ids|lead|agents|description|instructions)(\[\d{1,5}\](\.(id|endpoint_ids)(\[\d{1,5}\])?)?)?)?)?$/.test(path)) return;
   if (/^[a-z_]{1,36}$/.test(reason)) return new PlanIssue(path, reason);
 }
 

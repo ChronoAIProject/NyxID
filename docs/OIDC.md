@@ -602,7 +602,8 @@ does not see the requested operation. NyxID confines the bearer to the
 first-party GET reader for that purpose. The facts reader allows only
 `getMe`, `getWorkspace`, `getPeriodUse`, `getUsage`, `listMembers`, `listAgents`, `getTeam`,
 `listWorkItems`, `getWorkItem`, `getAsk`, `listAsks` and `getRuntime`.
-Use `getRuntime` only to verify the private runtime of the person's own
+The private template preview also permits `listDepartments` after checking
+active owner or administrator membership. Use `getRuntime` only to verify the private runtime of the person's own
 computer agent before preparing settings lines. Neither reader gives the
 credential to an agent or accepts a destination from chat.
 

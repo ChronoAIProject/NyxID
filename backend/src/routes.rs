@@ -3501,6 +3501,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/nyxagent/workspaces/templates",
+            post(handlers::assistant_workspaces::templates)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
             "/nyxagent/workspaces/proposals",
             get(handlers::assistant_workspaces::proposals),
         )

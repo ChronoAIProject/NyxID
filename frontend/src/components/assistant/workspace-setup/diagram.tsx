@@ -22,7 +22,8 @@ export function Diagram({ card, review }: { card: Proposal; review: (ref: string
       name: plan.name, coordinator: plan.coordinator,
       departments: plan.departments.map((d, i) => ({ ...d, id: String(i) })),
       agents: card.agents.map(a => ({
-        id: a.ref, name: a.name, role: kindName(a.kind), task: a.job,
+        id: a.ref, name: card.open_roles?.find(r => r.ref === a.ref)?.title ?? a.name,
+        role: a.open ? t("Open role") : kindName(a.kind), task: a.job,
         kind: a.kind === "nyxbot" ? "nyxbot" : "specialist",
       })),
     }} compactAgent={(agent, badge, also) => {

@@ -1359,6 +1359,9 @@ fn settings_properties() -> Value {
 /// Strict validation mirroring the schemas: unknown keys, wrong types and
 /// out-of-range values are rejected before any state is read.
 pub fn validate(name: &str, args: &Value) -> AppResult<()> {
+    if let Some(spec) = setup::templates::validation(name, args) {
+        return validate_against(name, args, &spec);
+    }
     validate_against(name, args, &schema(name))
 }
 

@@ -443,9 +443,15 @@ pub async fn virtual_service_with_computer(
             })
             .filter(|name| *name != "draft_workspace_share" || sharing)
             .collect();
-        service
-            .endpoints
-            .extend(super::assistant_team_tools::endpoints_for(&visible));
+        let mut tools = super::assistant_team_tools::endpoints_for(&visible);
+        if super::assistant_workspaces::setup::templates::visible(db, &chat.user_id).await {
+            for tool in &mut tools {
+                if let Some(spec) = &mut tool.request_body_schema {
+                    super::assistant_workspaces::setup::templates::extend(&tool.name, spec);
+                }
+            }
+        }
+        service.endpoints.extend(tools);
     }
     if super::assistant_group_task::proposal::visible(db, chat)
         .await
