@@ -2306,6 +2306,20 @@ pub(crate) async fn bound_thread_for_key(
         ))
         .await?
     };
+    validate_bound_thread(conversation, agent, key, authenticated_version)
+}
+
+type BoundThread = (
+    AssistantConversation,
+    crate::models::assistant_agent::AssistantAgent,
+);
+
+fn validate_bound_thread(
+    conversation: AssistantConversation,
+    agent: crate::models::assistant_agent::AssistantAgent,
+    key: &str,
+    authenticated_version: i64,
+) -> AppResult<Option<BoundThread>> {
     if agent.destroyed_at.is_some() {
         return Err(not_found());
     }
@@ -2318,6 +2332,89 @@ pub(crate) async fn bound_thread_for_key(
         ));
     }
     Ok(Some((conversation, agent)))
+}
+
+/// One live read for an ordinary owner NyxBot thread. Anything requiring
+/// delegated authority, legacy provisioning or a larger BSON result goes
+/// through the existing thread resolver. Never cache across admission fences.
+async fn model_thread_for_key(
+    db: &Database,
+    user: &str,
+    key: &str,
+    version: i64,
+) -> AppResult<Option<BoundThread>> {
+    use crate::models::assistant_agent::{AssistantAgent, COLLECTION_NAME as AGENTS};
+    #[derive(serde::Deserialize)]
+    struct Joined {
+        conversation_id: String,
+        thread: AssistantConversation,
+        agent: AssistantAgent,
+    }
+    let pipeline = [
+        doc! {"$match":{"user_id":user,"api_key_id":key}},
+        doc! {"$limit":1},
+        doc! {"$match":{"collaboration":{"$ne":true},
+        "$expr":{"$eq":[{"$type":"$conversation_id"},"string"]}}},
+        doc! {"$project":{"conversation_id":1,"_id":0}},
+        doc! {"$lookup":{"from":CONVERSATIONS,"localField":"conversation_id","foreignField":"_id",
+        "pipeline":[{"$match":{"user_id":user,"credential_api_key_id":key,
+            "channel":null,"collaboration":null,"group_id":null,
+            "guest_turn":{"$ne":true},"shared_agent_thread":{"$ne":true},
+            "$expr":{"$eq":[{"$type":"$agent_id"},"string"]}}}],"as":"thread"}},
+        doc! {"$unwind":"$thread"},
+        doc! {"$lookup":{"from":AGENTS,"localField":"thread.agent_id","foreignField":"_id",
+        "pipeline":[{"$match":{"user_id":user}}],"as":"agent"}},
+        doc! {"$unwind":"$agent"},
+        doc! {"$match":{"$expr":{"$lt":[{"$bsonSize":"$$ROOT"},16 * 1024 * 1024]}}},
+    ];
+    let joined = db
+        .collection::<bson::Document>(CREDENTIALS)
+        .aggregate(pipeline)
+        .with_type::<Joined>()
+        .await?
+        .try_next()
+        .await?;
+    if let Some(Joined {
+        conversation_id,
+        thread,
+        agent,
+    }) = joined
+        && thread.id == conversation_id
+        && super::assistant_nyxagent::valid_id(&thread.id)
+        && !super::channel_guest_access::is_hosted_conversation(&thread.id)
+        && thread.user_id == user
+        && thread.credential_api_key_id == key
+        && thread.owns_agent(&agent.id)
+        && !thread.automation_thread
+        && !super::guild::requires_authority(&thread)
+        && agent.user_id == user
+        && agent.is_nyxbot()
+        && Uuid::parse_str(&agent.id).is_ok()
+    {
+        super::assistant_nyxagent::authorize_thread_read(db, &thread).await?;
+        return validate_bound_thread(thread, agent, key, version);
+    }
+    Box::pin(bound_thread_for_key(db, user, key, version, None)).await
+}
+
+pub(crate) async fn chat_for_model_revalidation(
+    db: &Database,
+    key: &crate::models::api_key::ApiKey,
+    original_version: i64,
+) -> AppResult<Option<ChatAuthority>> {
+    // Both versions must meet the same thread_secret_fence minimum.
+    let version = original_version.min(key.state_version);
+    Ok(Box::pin(chat_with_override(
+        db,
+        &key.user_id,
+        Some(&key.id),
+        version,
+        None,
+        None,
+        true,
+    ))
+    .await?
+    .map(|(chat, _)| chat))
 }
 
 #[cfg(test)]
@@ -2366,11 +2463,11 @@ pub(crate) async fn chat_for_key_version(
     version: i64,
     access: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
 ) -> AppResult<Option<ChatAuthority>> {
-    Ok(
-        Box::pin(chat_with_override(db, user, key, version, access, None))
-            .await?
-            .map(|(chat, _)| chat),
-    )
+    Ok(Box::pin(chat_with_override(
+        db, user, key, version, access, None, false,
+    ))
+    .await?
+    .map(|(chat, _)| chat))
 }
 
 /// Resolve the mode with the agent read for this binding. Shared agents
@@ -2387,6 +2484,7 @@ pub(super) async fn binding_access_mode(
         key.state_version,
         None,
         None,
+        personal_model_comparison,
     ))
     .await?;
     // Always reload the thread, agent and credential fence above, even when
@@ -2432,6 +2530,7 @@ pub(crate) async fn workspace_watch_chat(
         key.state_version,
         None,
         Some(Box::new(binding)),
+        false,
     ))
     .await?
     .ok_or(AppError::AssistantTurnRequired)?;
@@ -2451,12 +2550,8 @@ async fn chat_with_override(
     key: Option<&str>,
     version: i64,
     access: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
-    polling: Option<
-        Box<(
-            AssistantConversation,
-            crate::models::assistant_agent::AssistantAgent,
-        )>,
-    >,
+    polling: Option<Box<BoundThread>>,
+    personal_model: bool,
 ) -> AppResult<
     Option<(
         ChatAuthority,
@@ -2467,6 +2562,9 @@ async fn chat_with_override(
     let watch = polling.is_some();
     let Some((conversation, agent)) = (match polling {
         Some(binding) => Some(*binding),
+        None if personal_model && access.is_none() => {
+            Box::pin(model_thread_for_key(db, user, key, version)).await?
+        }
         None => Box::pin(bound_thread_for_key(db, user, key, version, access)).await?,
     }) else {
         return Ok(None);

@@ -30,6 +30,56 @@ fn connection_projection<'a>(
     })
 }
 
+/// Read only the inputs of one platform projection. The credential override,
+/// key expiry and chat checks still run afterwards against current rows.
+#[derive(serde::Deserialize)]
+struct ModelInputs {
+    endpoint: UserEndpoint,
+    catalog: Document,
+    binding: Option<Document>,
+    nodes: Vec<crate::models::node_service_binding::NodeServiceBinding>,
+}
+
+async fn model_inputs(
+    db: &Database,
+    service: &UserService,
+    catalog: &str,
+    key: &str,
+) -> AppResult<Option<ModelInputs>> {
+    // Use indexed constant predicates. Keep the catalog isolated from the
+    // temporary fields, and never join a retained, inactive BYOK credential.
+    let pipeline = [
+        doc! {"$match":{"_id":catalog,"is_active":true}},
+        doc! {"$project":{"execution_dispatch_fence":0}},
+        doc! {"$replaceWith":{"catalog":"$$ROOT"}},
+        doc! {"$lookup":{"from":"user_endpoints","pipeline":[
+            {"$match":{"_id":&service.endpoint_id,"user_id":&service.user_id}}
+        ],"as":"endpoint"}},
+        doc! {"$unwind":"$endpoint"},
+        doc! {"$lookup":{"from":"agent_service_bindings","pipeline":[
+            {"$match":{"api_key_id":key,"user_service_id":&service.id}},
+            {"$limit":1},{"$project":{"execution_dispatch_fence":0}}
+        ],"as":"bindings"}},
+        doc! {"$lookup":{"from":"node_service_bindings","pipeline":[
+            {"$match":{"user_id":&service.user_id,"service_id":catalog,"is_active":true}},
+            {"$sort":{"priority":1}},{"$limit":65}
+        ],"as":"nodes"}},
+        doc! {"$project":{"catalog":1,"endpoint":1,"nodes":1,
+        "binding":{"$arrayElemAt":["$bindings",0]}}},
+        // Oversized projections and long node lists use the original readers.
+        // Never hash a truncated route or return a document above BSON's limit.
+        doc! {"$match":{"nodes.64":{"$exists":false},
+        "$expr":{"$lt":[{"$bsonSize":"$$ROOT"},16 * 1024 * 1024]}}},
+    ];
+    Ok(db
+        .collection::<Document>("downstream_services")
+        .aggregate(pipeline)
+        .with_type::<ModelInputs>()
+        .await?
+        .try_next()
+        .await?)
+}
+
 fn projection_for_service<'a>(
     db: &'a Database,
     service: UserService,
@@ -103,13 +153,30 @@ fn projection_for_service<'a>(
         };
         // Rebuild every binding from live rows. Only the override depends on
         // another read here. Check the chat key and expiry after these reads.
-        let (endpoint, credential, catalog, agent_binding, configured_nodes) = tokio::try_join!(
-            endpoint,
-            credential,
-            catalog,
-            agent_binding,
-            configured_nodes
-        )?;
+        let joined = if matches!(purpose, Projection::ModelComparison)
+            && platform
+            && let Some(catalog_id) = service.catalog_service_id.as_deref()
+        {
+            Box::pin(model_inputs(db, &service, catalog_id, api_key_id)).await?
+        } else {
+            None
+        };
+        let (endpoint, credential, catalog, agent_binding, configured_nodes) = match joined {
+            Some(rows) => (
+                rows.endpoint,
+                Value::Null,
+                rows.catalog,
+                rows.binding,
+                crate::services::node_routing_service::collect_ordered_node_ids(None, rows.nodes),
+            ),
+            None => tokio::try_join!(
+                endpoint,
+                credential,
+                catalog,
+                agent_binding,
+                configured_nodes
+            )?,
+        };
         let override_key = if let Some(key) = agent_binding
             .as_ref()
             .and_then(|row| row.get_str("user_api_key_id").ok())
@@ -186,7 +253,7 @@ fn projection_for_service<'a>(
         };
         let authority = json!({"owner":key.user_id,"expires":key.expires_at,"scopes":key.assistant_operation_scopes,
         "allowed":allowed,"all_services":key.allow_all_services,"nodes":nodes,"mode":mode});
-        let mut service = serde_json::to_value(service)
+        let mut service = serde_json::to_value(&service)
             .map_err(|_| AppError::Internal("Connection projection failed".into()))?;
         if platform {
             service["api_key_id"] = Value::Null;
@@ -279,6 +346,18 @@ pub fn org_card_binding<'a>(
         }
         Ok(digest(projection))
     })
+}
+
+/// Only compare these ephemeral digests to each other across credential
+/// resolution. Persisted consent and action digests retain their legacy format.
+pub(super) async fn model_resolution_digest(
+    db: &Database,
+    id: &str,
+    key: &str,
+) -> AppResult<String> {
+    let mut projection = connection_projection(db, id, key, Projection::ModelComparison).await?;
+    projection["authority"]["mode"] = Value::Null;
+    Ok(digest(projection))
 }
 
 /// Model consent is independent of the owner's action-confirmation mode. Compare

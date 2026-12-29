@@ -738,6 +738,22 @@ async fn admission_commands_live_platform_model() {
     }
     // Authentication through the final send guards, including both consent
     // and owner route persistence. Pool scheduling can vary the depth.
-    assert!(observed.started.len() <= 304, "{observed:?}");
+    assert!(observed.started.len() <= 230, "{observed:?}");
+    // Only persisted consent needs a mode. Budget both find and aggregate
+    // commands so a return to repeated standalone reads is visible.
+    for (name, budget) in [
+        ("find assistant_settings", 1),
+        ("find assistant_agent_credentials", 2),
+        ("aggregate assistant_agent_credentials", 14),
+        ("aggregate downstream_services", 10),
+        ("find user_endpoints", 7),
+    ] {
+        let reads = observed
+            .started
+            .iter()
+            .filter(|(_, cmd)| cmd == name)
+            .count();
+        assert!(reads <= budget, "{name}: {reads} > {budget}");
+    }
     eprintln!("{observed:?}");
 }
