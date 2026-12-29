@@ -151,6 +151,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   cleanup();
   client.clear();
@@ -1308,6 +1309,53 @@ it("checks the return address on demand and refuses an unsafe response", async (
   expect(await screen.findByText("The return address is unavailable.")).toBeVisible();
   expect(reads).toContain("/" + id + "/return");
   expect(writes).toHaveLength(0);
+});
+
+it("opens large proposals as graphs with connected department boxes and review buttons", async () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  const team = structuredClone(plan);
+  team.agents.push({ ...team.agents[2]!, ref: "editor", name: "Editor", job: "Edit" });
+  team.departments.push(
+    { name: "Design Content", lead: "writer", agents: [] },
+    { name: "Publishing", lead: "editor", agents: [] },
+  );
+  current = fixture(1, team);
+  current.confirmed_agents = ["chief"];
+  current.agents[3]!.ready = false;
+  const u = mount();
+  const map = await screen.findByRole("region", { name: "Map" });
+  const parent = within(map).getByRole("region", { name: "Design" });
+  const child = within(map).getByRole("region", { name: "Design Content" });
+  expect(parent).not.toContainElement(child);
+  expect(child).toHaveAccessibleDescription("Part of Design");
+  expect(child.previousElementSibling).toHaveAttribute("aria-hidden", "true");
+  expect(within(map).getByRole("button", { name: /NyxBot.*Coordinator.*Ask every time.*Confirmed/ })).toBeVisible();
+  expect(within(map).getByRole("button", { name: /Editor.*Lead/ })).toHaveClass("border-ask!");
+  expect(click("Zoom in")).toBeEnabled();
+
+  await u.click(click("Tree view"));
+  expect(screen.queryByRole("region", { name: "Map" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Zoom in" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Design" })).toContainElement(screen.getByRole("region", { name: "Design Content" }));
+  await u.click(click("Graph view"));
+  const graph = screen.getByRole("region", { name: "Map" });
+  await u.click(within(graph).getByRole("button", { name: /Writer.*Lead/ }));
+  expect(await screen.findByRole("dialog", { name: /Writer/ })).toBeVisible();
+});
+
+it("shows the phone tree without controls until the card reaches desktop width", async () => {
+  const media = Object.assign(new EventTarget(), { matches: false });
+  vi.stubGlobal("matchMedia", () => media);
+  mount();
+  const group = await screen.findByRole("region", { name: "Design" });
+  expect(within(group).getByRole("button", { name: /Writer.*Write/ })).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Map" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Tree view|Graph view|Zoom in|Collapse all/ })).toBeNull();
+
+  media.matches = true;
+  act(() => { media.dispatchEvent(new Event("change")); });
+  expect(click("Tree view")).toBeVisible();
+  expect(screen.getByRole("region", { name: "Map" })).toBeVisible();
 });
 
 it("shows a full 16-department map and 32 roles on the setup card", async () => {
