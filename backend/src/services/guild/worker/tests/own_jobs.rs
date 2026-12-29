@@ -170,6 +170,7 @@ async fn park(state: &AppState, row: &Run, session: &remote::Session, driver: &D
     let mut wake = state.guild.as_ref().unwrap().wake.subscribe();
     let draft = store::owned(db, row).await.unwrap();
     assert!(draft.has_children && draft.phase == "settled");
+    assert_eq!(draft.parked.as_deref(), Some(draft.id.as_str()));
     assert!(draft.deadline.unwrap().to_chrono() > Utc::now() + chrono::Duration::hours(23));
     let mut waiting = Box::pin(execute(state, db, draft, driver, &mut wake, current))
         .await
@@ -435,6 +436,58 @@ async fn scenario(case: Case) {
     assert_eq!(stub.claims.lock().unwrap().len(), 1);
     server.abort();
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_goal_waiting_for_its_job_lets_another_goal_return() {
+    guild::registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                let _mock = Box::pin(service_fixture(db, &owner, Case::Answer)).await;
+                let agent = stub.agent.lock().unwrap().clone();
+                db.collection::<Document>("assistant_agents")
+                    .update_one(
+                        doc! {"_id":&agent},
+                        doc! {"$set":{"kind":"specialist","name":"atlas",
+                        "access_mode_override":"autopilot","grants.service_ids":["first"]}},
+                    )
+                    .await
+                    .unwrap();
+                let driver = Driver::default();
+                let (first, _, mut returning) = parents::park(&state, &driver).await;
+                let step = async || {
+                    let child = requester::acquire(db, &first.runtime_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    Box::pin(requester::drive(&state, db, child, &driver)).await;
+                };
+                step().await;
+                let (held, session) =
+                    parents::claim_goal(&state, &stub, &first.workspace_id, 10).await;
+                let (second, thread) = start(&state, &driver, &held, &session).await;
+                parents::complete_part(&state, &stub, &first.workspace_id, 12).await;
+                step().await;
+                assert!(matches!(
+                    returning.check(&state, db).await.unwrap(),
+                    Step::Sleep
+                ));
+                response(db, &thread).await;
+                Box::pin(submit(&state, &thread, "candidate")).await;
+                modes::finish_model(db, &thread, BLOCK).await;
+                Box::pin(park(&state, &second, &session, &driver)).await;
+                assert!(matches!(
+                    returning.check(&state, db).await.unwrap(),
+                    Step::Start(_)
+                ));
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
 }
 
 #[tokio::test]

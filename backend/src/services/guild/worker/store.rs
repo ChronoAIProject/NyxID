@@ -304,6 +304,14 @@ pub(super) async fn renew(db: &Database, row: &Run) -> AppResult<()> {
     Ok(())
 }
 
+pub(super) async fn leads_another(db: &Database, row: &Run) -> AppResult<bool> {
+    Ok(jobs(db)
+        .find_one(doc! {"active":true,"agent_id":&row.agent_id,"_id":{"$ne":&row.id}})
+        .projection(doc! {"_id":1})
+        .await?
+        .is_some())
+}
+
 pub(super) async fn defer(db: &Database, row: &Run, delay: Duration) -> AppResult<()> {
     jobs(db)
         .update_one(

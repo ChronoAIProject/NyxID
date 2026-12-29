@@ -115,7 +115,7 @@ async fn workspace_waiting_parents_leave_room_for_a_fresh_offer() {
     db.drop().await.unwrap();
 }
 
-async fn park(state: &AppState, driver: &Driver) -> (Run, remote::Session, Wait) {
+pub(super) async fn park(state: &AppState, driver: &Driver) -> (Run, remote::Session, Wait) {
     park_claim(state, driver, ready(state).await).await
 }
 
@@ -165,7 +165,7 @@ async fn another_offer(state: &AppState, stub: &Remote, workspace: &str, n: u64)
     acquire(state).await
 }
 
-async fn claim_goal(
+pub(super) async fn claim_goal(
     state: &AppState,
     stub: &Remote,
     workspace: &str,
@@ -184,6 +184,81 @@ async fn claim_goal(
         .unwrap()
         .unwrap();
     (claim, session)
+}
+
+pub(super) async fn complete_part(state: &AppState, stub: &Remote, workspace: &str, n: u64) {
+    let mut part = stub.stored.lock().unwrap().values().next().unwrap().clone();
+    part["revision"] = json!(3);
+    part["status"] = json!("completed");
+    part["result"] = json!({"summary":"Part complete"});
+    stub.ask_data.lock().unwrap().insert(
+        format!(
+            "/v1/workspaces/{workspace}/work-items/{}",
+            part["id"].as_str().unwrap()
+        ),
+        part.clone(),
+    );
+    push(
+        state,
+        n,
+        "work_item.moved",
+        json!({"work_item":part,"from":"working","cause":"submit"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn workspace_second_goal_waits_until_the_registration_allows_it() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                let driver = Driver::default();
+                let (first, _, _) = park(&state, &driver).await;
+                let taken = stub.taken.load(SeqCst);
+                let mut wake = state.guild.as_ref().unwrap().wake.subscribe();
+                let offer = another_offer(&state, &stub, &first.workspace_id, 2).await;
+                stub.max_concurrent_runs.store(1, SeqCst);
+                Box::pin(drive(&state, db, offer.clone(), &driver, &mut wake))
+                    .await
+                    .unwrap();
+                let waiting = store::owned(db, &offer).await;
+                assert!(waiting.is_err(), "the lease goes back until the next look");
+                let row = jobs(db)
+                    .find_one(doc! {"_id":&offer.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.phase, "offered");
+                assert!(row.run_id.is_none() && row.reason.is_none());
+                assert_eq!(stub.taken.load(SeqCst), taken);
+
+                jobs(db)
+                    .update_one(
+                        doc! {"_id":&offer.id},
+                        doc! {"$currentDate":{"due_at":true}},
+                    )
+                    .await
+                    .unwrap();
+                stub.max_concurrent_runs.store(20, SeqCst);
+                let retry = acquire(&state).await;
+                assert_eq!(retry.id, offer.id);
+                let (eligible, fits) = remote::eligible_offer(
+                    db,
+                    &retry,
+                    &Directory::connect(&state).await.ok().unwrap(),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(eligible, remote::Eligibility::Ready) && fits);
+                assert!(store::reserve(db, &retry).await.unwrap().is_some());
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
 }
 
 #[tokio::test]
@@ -545,25 +620,7 @@ async fn workspace_returning_goal_waits_for_its_agent_then_precedes_older_offers
                 .unwrap();
                 assert_eq!(page["local_wait"], json!({"work":"start","reason":"busy"}));
 
-                let mut part = stub.stored.lock().unwrap().values().next().unwrap().clone();
-                part["revision"] = json!(3);
-                part["status"] = json!("completed");
-                part["result"] = json!({"summary":"Part complete"});
-                stub.ask_data.lock().unwrap().insert(
-                    format!(
-                        "/v1/workspaces/{}/work-items/{}",
-                        draft.workspace_id,
-                        part["id"].as_str().unwrap()
-                    ),
-                    part.clone(),
-                );
-                push(
-                    &state,
-                    12,
-                    "work_item.moved",
-                    json!({"work_item":part,"from":"working","cause":"submit"}),
-                )
-                .await;
+                complete_part(&state, &stub, &draft.workspace_id, 12).await;
                 step().await;
                 assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
                 let queued = store::owned(db, &draft).await.unwrap();

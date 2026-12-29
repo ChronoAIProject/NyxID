@@ -70,7 +70,7 @@ pub(super) async fn settle(
         .update_one(
             doc! {"_id":&row.id,"phase":"settled"},
             vec![
-                doc! {"$set":{"has_children":true,"service_jobs":{"$literal":ids},
+                doc! {"$set":{"has_children":true,"parked":"$_id","service_jobs":{"$literal":ids},
                 "wait_signal":{"$concat":["$workspace_id","/jobs"]},
                 "deadline":{"$add":["$$NOW",limits::CHILD_WAIT.num_milliseconds()]},
                 "due_at":"$lease_until"}},

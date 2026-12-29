@@ -2313,7 +2313,8 @@ apply. A deliberate new start after a completed or permanently failed
 attempt counts again.
 
 Startup adds a unique `(agent_id, parked)` index on active `guild_runs`.
-A goal waiting for parts stores its own row ID in `parked`. Admission
+A goal waiting for parts or its own service job stores its own row ID in
+`parked`. Admission
 removes the field in the same transaction that starts the next turn.
 An active row without it holds the agent's turn. A stopped waiting goal
 keeps it through final delivery. The active item stays unique.
@@ -2326,7 +2327,9 @@ of one. Accept both one and 20 on directory reads. Once ready, the
 local sweep republishes each share once with 20. The first offer for an
 already active agent verifies the new index, repairs missing or stale
 markers from older workers and checks readiness again before dropping
-the old index. See [rollback steps](../SECURITY_ROLLOUT_READINESS.md#feature-configuration-and-execution).
+the old index. While the directory still shows one for an agent with an
+active goal, keep further offers waiting and look again on the next sweep.
+See [rollback steps](../SECURITY_ROLLOUT_READINESS.md#feature-configuration-and-execution).
 
 If every eligible offer fits, each can start immediately. Otherwise take
 the oldest eligible offer from the workspace waiting longest. Its wait
