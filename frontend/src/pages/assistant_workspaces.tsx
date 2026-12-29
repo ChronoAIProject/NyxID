@@ -194,7 +194,7 @@ function Feedback({ query }: { query: Load }) {
   if (!query.isError) return null;
   return <div role="alert" className="flex flex-wrap items-center gap-2 type-secondary">
     {problem(query.error)}
-    <Button size="sm" onClick={() => void query.refetch()}>{translateUi("Retry")}</Button>
+    <Button type="button" size="sm" onClick={() => void query.refetch()}>{translateUi("Retry")}</Button>
   </div>;
 }
 
@@ -431,7 +431,7 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
   return <>
     <Feedback query={directory} />
     {info.isError && <Feedback query={info} />}
-    {work.isError && !nextPage && <Feedback query={work} />}
+    {work.isError && !nextPage && !map && !activity && <Feedback query={work} />}
     <CapacityVisible value={!info.data.stopped && info.data.state === "active"}>
     {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
       <WorkspaceMap organization={directory.data?.organizations[info.data.owner.id ?? ""]} board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}

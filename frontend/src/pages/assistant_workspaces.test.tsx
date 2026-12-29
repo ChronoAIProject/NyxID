@@ -614,6 +614,21 @@ it.each([{ item: 503 }, { workspace: 503 }, { work: 429 }, { item: 0, workspace:
   expect(dialog.getByLabelText("Goal")).toHaveValue("Draft kept");
 });
 
+it("reads again from the dialog without saving the draft", async () => {
+  status = "working";
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " half a sen");
+  failing = { item: 503 };
+  event("changed", next);
+  const retry = await dialog.findByRole("button", { name: "Retry" });
+  expect(dialog.getByRole("button", { name: "Save" })).toBeEnabled();
+  failing = {};
+  await userEvent.click(retry);
+  await waitFor(() => expect(dialog.queryByRole("button", { name: "Retry" })).toBeNull());
+  expect(actions).toEqual([]);
+  expect(dialog.getByLabelText("Goal")).toHaveValue("Draft half a sen");
+});
+
 it("closes the work when its next read is refused", async () => {
   response = 412;
   refusal = "changed";
