@@ -573,6 +573,171 @@ fn assert_remaining(value: &Value, days: i64) {
     );
 }
 
+async fn stored(c: &Case, id: &str) -> Approval {
+    c.state
+        .db
+        .collection::<Approval>(COLLECTION_NAME)
+        .find_one(doc! {"_id": id})
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn approval_ends_even_when_delivery_is_disabled_and_never_restarts() {
+    for disabled in [
+        "flag",
+        "owner",
+        "readiness",
+        "client",
+        "changed",
+        "base",
+        "reader",
+    ] {
+        let c = Case::new().await;
+        let id = c.start(json!([create()])).await;
+        assert_remaining(&c.approve(&id).await, 7);
+        let mut row = stored(&c, &id).await;
+        let mut data = open(&c.state, &row).await.unwrap();
+        assert_eq!(data.start_until, Some(row.expires_at.timestamp_millis()));
+        assert_eq!(
+            row.purge_at.unwrap().to_chrono(),
+            row.expires_at + RETENTION
+        );
+
+        let mut paused = c.state.clone();
+        let owner = c.person.user.to_string();
+        let db = &c.state.db;
+        let replica = security_readiness_service::overlapping_test_replica(db).await;
+        for enabled in [false, true] {
+            let config = paused.workspaces.as_mut().unwrap();
+            match disabled {
+                "flag" => {
+                    flags::set_platform_override(
+                        db,
+                        flags::WORKSPACE_REQUESTS_FLAG_KEY,
+                        &flags::FlagTarget::User(owner.clone()),
+                        enabled,
+                        &owner,
+                    )
+                    .await
+                    .unwrap();
+                }
+                "owner" => {
+                    db.collection::<Document>(user::COLLECTION_NAME)
+                        .update_one(doc! {"_id": &owner}, doc! {"$set":{"is_active":enabled}})
+                        .await
+                        .unwrap();
+                }
+                "readiness" if !enabled => {
+                    security_readiness_service::remove_test_replica_capability(db, &replica, READY)
+                        .await;
+                }
+                "readiness" => {
+                    db.collection::<Document>(crate::models::security_replica::COLLECTION_NAME)
+                        .delete_one(doc! {"_id":&replica.id})
+                        .await
+                        .unwrap();
+                }
+                "client" => config.request_client = None,
+                "changed" => config.request_client = Some("another".into()),
+                "base" => config.base.push_str("/changed"),
+                _ => {}
+            }
+            if enabled {
+                break;
+            }
+            if disabled != "reader" {
+                let _ = sweep(&paused).await;
+                row = stored(&c, &id).await;
+                data = unseal(&c.state, &row).await.unwrap();
+                assert!(matches!(data.entries[0].outcome, Outcome::NotSent));
+            }
+            // Simulate a long outage with the worker still holding its lease.
+            let end = bson::DateTime::from_chrono(Utc::now() - Duration::days(2));
+            data.start_until = Some(end.timestamp_millis());
+            row.expires_at = end.to_chrono();
+            row.purge_at = Some(bson::DateTime::from_chrono(row.expires_at + RETENTION));
+            row.due_at = Some(bson::DateTime::from_chrono(
+                Utc::now() + Duration::seconds(120),
+            ));
+            save(&c.state, &mut row, &data, None).await.unwrap();
+            if disabled == "reader" {
+                assert_eq!(c.result(&id).await["status"], "failed");
+            } else {
+                sweep(&paused).await.unwrap();
+            }
+            let failed = stored(&c, &id).await;
+            assert!(failed.state == super::State::Failed, "{disabled}");
+            assert_eq!(failed.purge_at, row.purge_at);
+            assert_eq!(failed.expires_at, row.purge_at.unwrap().to_chrono());
+            assert!(failed.due_at.is_none());
+        }
+        sweep(&c.state).await.unwrap();
+        let answer = c.result(&id).await;
+        assert_eq!(answer["reason_code"], APPROVAL_EXPIRED);
+        assert_eq!(answer["results"][0]["status"], "not_sent");
+        assert!(c.server.received_requests().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn successful_replay_after_start_cutoff_keeps_the_answer_and_stops_the_suffix() {
+    let c = Case::new().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&c.server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(runtime_answer()))
+        .mount(&c.server)
+        .await;
+    let id = c.start(json!([create(), connect()])).await;
+    c.approve(&id).await;
+    sweep(&c.state).await.unwrap();
+    let mut row = stored(&c, &id).await;
+    let mut data = open(&c.state, &row).await.unwrap();
+    let Outcome::InProgress { until } = data.entries[0].outcome else {
+        panic!()
+    };
+    assert_eq!(row.expires_at.timestamp_millis(), until);
+    assert_eq!(
+        row.purge_at.unwrap().to_chrono(),
+        row.expires_at + RETENTION
+    );
+    data.start_until = Some((Utc::now() - Duration::hours(2)).timestamp_millis());
+    save(&c.state, &mut row, &data, None).await.unwrap();
+    c.wake(&id).await;
+    let failed = stored(&c, &id).await;
+    assert!(failed.state == super::State::Failed && failed.due_at.is_none());
+    let answer = c.result(&id).await;
+    assert_eq!(answer["reason_code"], APPROVAL_EXPIRED);
+    assert_eq!(answer["results"][0]["answer"], runtime_answer());
+    assert_eq!(answer["results"][1]["status"], "not_sent");
+    assert_eq!(c.server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn first_token_checks_the_cutoff_after_eligibility() {
+    let c = Case::new().await;
+    let id = c.start(json!([create()])).await;
+    c.approve(&id).await;
+    let mut row = stored(&c, &id).await;
+    let mut data = open(&c.state, &row).await.unwrap();
+    let now = Utc::now().timestamp_millis();
+    // A lease was eligible, but its worker reaches issuance too late.
+    data.start_until = Some(now);
+    save(&c.state, &mut row, &data, None).await.unwrap();
+    sweep(&c.state).await.unwrap();
+    assert_eq!(c.result(&id).await["reason_code"], APPROVAL_EXPIRED);
+    assert!(c.server.received_requests().await.unwrap().is_empty());
+    assert!(!refresh_sending(&mut row, &mut data, now - 1).unwrap());
+    assert!(refresh_sending(&mut row, &mut data, now).unwrap());
+    assert!(matches!(data.entries[0].outcome, Outcome::NotSent));
+    assert_eq!(data.reason_code.as_deref(), Some(APPROVAL_EXPIRED));
+}
+
 #[tokio::test]
 async fn late_success_keeps_seven_days_from_completion_and_reads_check_expiry_before_ttl() {
     let c = Case::new().await;
@@ -586,14 +751,9 @@ async fn late_success_keeps_seven_days_from_completion_and_reads_check_expiry_be
         .mount(&c.server)
         .await;
     let id = c.start(json!([create()])).await;
-    assert_remaining(&c.approve(&id).await, 14);
-    c.change(
-        &id,
-        doc! {"expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::days(13))},
-    )
-    .await;
+    assert_remaining(&c.approve(&id).await, 7);
     sweep(&c.state).await.unwrap();
-    assert_remaining(&c.result(&id).await, 14);
+    assert_remaining(&c.result(&id).await, 7);
     let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
         .await
         .unwrap();
@@ -603,7 +763,7 @@ async fn late_success_keeps_seven_days_from_completion_and_reads_check_expiry_be
     };
     *until = (Utc::now() + Duration::minutes(90)).timestamp_millis();
     row.created_at -= RETENTION - Duration::minutes(10);
-    row.expires_at = Utc::now() + RETENTION + Duration::minutes(90);
+    row.expires_at = bson::DateTime::from_millis(*until).to_chrono();
     save(&c.state, &mut row, &data, None).await.unwrap();
     c.wake(&id).await;
     let result = c.result(&id).await;
@@ -655,7 +815,7 @@ async fn seven_day_unknown_outcome_never_becomes_a_refusal_or_restarts() {
     assert!((604790000..=604800000).contains(&(*until - Utc::now().timestamp_millis())));
     *until = (Utc::now() + Duration::minutes(30)).timestamp_millis();
     row.created_at -= Duration::days(8);
-    row.expires_at = Utc::now() + RETENTION + Duration::minutes(30);
+    row.expires_at = bson::DateTime::from_millis(*until).to_chrono();
     save(&c.state, &mut row, &data, None).await.unwrap();
     c.wake(&id).await;
     let progress = c.result(&id).await;
@@ -671,7 +831,7 @@ async fn seven_day_unknown_outcome_never_becomes_a_refusal_or_restarts() {
     };
     assert_eq!(row.due_at.unwrap().timestamp_millis(), *until);
     *until = Utc::now().timestamp_millis() - 1;
-    row.expires_at -= Duration::hours(1);
+    row.expires_at = bson::DateTime::from_millis(*until).to_chrono();
     save(&c.state, &mut row, &data, None).await.unwrap();
     c.wake(&id).await;
     let answer = c.result(&id).await;

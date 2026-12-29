@@ -146,37 +146,34 @@ pub(crate) async fn confirmed(state: &AppState, owner: &str, detail: &Details) -
     }
 }
 
-async fn attempt(
-    state: &AppState,
-    row: &Approval,
-    data: &Payload,
-    index: usize,
-) -> Result<Outcome> {
-    let (request, detail) = outgoing(state, &row.id, data, index)?;
-    let key = detail.confirmation_id.clone();
-    let config = state.workspaces.as_ref().ok_or(Error::Missing)?;
-    let client = config.request_client.clone().ok_or(Error::Missing)?;
+async fn preflight(state: &AppState, row: &Approval) -> Result<()> {
     active(state, &row.user_id).await?;
-    if state.shutdown.is_draining()
-        || state
-            .db
-            .collection::<Document>(COLLECTION_NAME)
-            .find_one(
-                doc! {"_id":&row.id,"user_id":&row.user_id,"state":"sending","epoch":row.epoch,
-                "generation":row.generation,"due_at":{"$gt":bson::DateTime::now()}},
-            )
-            .projection(doc! {"_id":1})
-            .await?
-            .is_none()
+    if state
+        .db
+        .collection::<Document>(COLLECTION_NAME)
+        .find_one(
+            doc! {"_id":&row.id,"user_id":&row.user_id,"state":"sending","epoch":row.epoch,
+            "generation":row.generation,"due_at":{"$gt":bson::DateTime::now()}},
+        )
+        .projection(doc! {"_id":1})
+        .await?
+        .is_none()
+        || state.shutdown.is_draining()
+        || row.due_at.is_none_or(|t| t <= bson::DateTime::now())
     {
         return Err(Error::Unavailable);
     }
-    let Outcome::InProgress { until } = data.entries[index].outcome else {
-        return Err(Error::Changed);
-    };
-    if until <= (Utc::now() + REPLAY_MARGIN).timestamp_millis() {
-        return Err(Error::Unavailable);
-    }
+    Ok(())
+}
+
+fn issue(
+    state: &AppState,
+    row: &Approval,
+    detail: Details,
+    until: i64,
+) -> Result<Zeroizing<String>> {
+    let config = state.workspaces.as_ref().ok_or(Error::Missing)?;
+    let client = config.request_client.clone().ok_or(Error::Missing)?;
     let claims = workspaces::confirmation_claims(
         state,
         &row.user_id,
@@ -187,7 +184,31 @@ async fn attempt(
     if claims.exp * 1000 > until {
         return Err(Error::Unavailable);
     }
-    let token = workspaces::sign(state, &claims)?;
+    Ok(workspaces::sign(state, &claims)?)
+}
+
+async fn attempt(
+    state: &AppState,
+    row: &Approval,
+    data: &Payload,
+    index: usize,
+    request: RequestToConfirm<Box<RawValue>>,
+    detail: Details,
+    first_token: Option<Zeroizing<String>>,
+) -> Result<Outcome> {
+    let key = detail.confirmation_id.clone();
+    let config = state.workspaces.as_ref().ok_or(Error::Missing)?;
+    preflight(state, row).await?;
+    let Outcome::InProgress { until } = data.entries[index].outcome else {
+        return Err(Error::Changed);
+    };
+    if until <= (Utc::now() + REPLAY_MARGIN).timestamp_millis() {
+        return Err(Error::Unavailable);
+    }
+    let token = match first_token {
+        Some(token) => token,
+        None => issue(state, row, detail, until)?,
+    };
     let service = Client::new(
         config.http.clone(),
         &config.base,
@@ -292,35 +313,57 @@ pub(super) async fn save_answer(
 }
 
 async fn deliver(state: &AppState, mut row: Approval) -> Result<()> {
+    if row.expires_at <= Utc::now() {
+        load(state, &row.user_id, &row.id, None).await?;
+        return Ok(());
+    }
     let mut data = open(state, &row).await?;
     for index in 0..data.entries.len() {
-        let until = match data.entries[index].outcome {
-            Outcome::Sent { .. } => continue,
-            Outcome::NotSent => {
-                active(state, &row.user_id).await?;
-                let now = Utc::now();
-                set_expiry(&mut row, now);
-                let until = (now + RETENTION).timestamp_millis();
-                data.entries[index].outcome = Outcome::InProgress { until };
-                save(state, &mut row, &data, None).await?;
-                until
-            }
-            Outcome::InProgress { until } => until,
-            _ => return Err(Error::Changed),
-        };
+        if matches!(data.entries[index].outcome, Outcome::Sent { .. }) {
+            continue;
+        }
+        let (request, detail) = outgoing(state, &row.id, &data, index)?;
+        let first = matches!(data.entries[index].outcome, Outcome::NotSent);
+        if first {
+            preflight(state, &row).await?;
+        }
         let now = Utc::now();
-        let result = if now.timestamp_millis() >= until {
-            Ok(Outcome::Unknown)
-        } else if (now + REPLAY_MARGIN).timestamp_millis() >= until {
-            row.due_at = Some(bson::DateTime::from_millis(until));
+        if refresh_sending(&mut row, &mut data, now.timestamp_millis())? {
             return save(state, &mut row, &data, None).await;
+        }
+        let first_token = if first {
+            // Sign under the lease. A pause during signing or a lost checkpoint
+            // must discard the prepared token before any request goes out.
+            let until = (now + RETENTION).timestamp_millis();
+            let token = issue(state, &row, detail.clone(), until)?;
+            if refresh_sending(&mut row, &mut data, Utc::now().timestamp_millis())? {
+                return save(state, &mut row, &data, None).await;
+            }
+            data.entries[index].outcome = Outcome::InProgress { until };
+            set_deadline(&mut row, now + RETENTION);
+            save(state, &mut row, &data, None).await?;
+            Some(token)
         } else {
-            Box::pin(attempt(state, &row, &data, index)).await
+            if now + REPLAY_MARGIN >= row.expires_at {
+                row.due_at = Some(bson::DateTime::from_chrono(row.expires_at));
+                return save(state, &mut row, &data, None).await;
+            }
+            None
         };
+        let result = Box::pin(attempt(
+            state,
+            &row,
+            &data,
+            index,
+            request,
+            detail,
+            first_token,
+        ))
+        .await;
         match &result {
             Ok(Outcome::Sent { .. }) => {
                 if index + 1 == data.entries.len() {
-                    row.state = State::Sent;
+                    finish(&mut row, State::Sent, Utc::now());
                 }
             }
             Ok(Outcome::Refused { error }) => {
@@ -332,11 +375,7 @@ async fn deliver(state: &AppState, mut row: Approval) -> Result<()> {
                     }
                     .into(),
                 );
-                row.state = State::Failed;
-            }
-            Ok(Outcome::Unknown) => {
-                data.reason_code = Some("outcome_unknown".into());
-                row.state = State::Failed;
+                finish(&mut row, State::Failed, Utc::now());
             }
             Err(error) => {
                 let delay = match error {
@@ -349,16 +388,15 @@ async fn deliver(state: &AppState, mut row: Approval) -> Result<()> {
                     Utc::now()
                         .timestamp_millis()
                         .saturating_add(delay.max(15000))
-                        .min(until),
+                        .min(row.expires_at.timestamp_millis()),
                 ));
                 return save(state, &mut row, &data, None).await;
             }
             _ => return Err(Error::Changed),
         }
         data.entries[index].outcome = result?;
-        if row.state != State::Sending {
-            row.due_at = None;
-            set_expiry(&mut row, Utc::now());
+        if row.state == State::Sending {
+            refresh_sending(&mut row, &mut data, Utc::now().timestamp_millis())?;
         }
         save_answer(state, &mut row, &mut data, index).await?;
         if row.state != State::Sending {
@@ -383,10 +421,20 @@ pub(crate) async fn sweep(state: &AppState) -> Result<()> {
         doc! {"$set":{"state":"expired"}},
     )
     .await?;
+    let now = bson::DateTime::now();
+    let mut overdue = rows
+        .find(doc! {"state":"sending","expires_at":{"$lte":now},
+        "purge_at":{"$gt":now}})
+        .limit(50)
+        .await?;
+    while let Some(row) = overdue.try_next().await? {
+        let _ = load(state, &row.user_id, &row.id, None).await;
+    }
     if deployment(state).is_err() || state.shutdown.is_draining() {
         return Ok(());
     }
-    let due = doc! {"state":"sending","due_at":{"$lte":bson::DateTime::now()}};
+    let now = bson::DateTime::now();
+    let due = doc! {"state":"sending","due_at":{"$lte":now},"expires_at":{"$gt":now}};
     let lease = bson::DateTime::from_chrono(Utc::now() + Duration::seconds(120));
     if let Some(row) = rows
         .find_one_and_update(due, doc! {"$inc":{"epoch":1_i64},"$set":{"due_at":lease}})

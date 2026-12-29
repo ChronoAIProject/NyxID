@@ -10828,7 +10828,10 @@ runtime leaves the request waiting until the person can review it.
 
 The 201 receipt contains `id`, `url`, `status` and `expires_at`. Open `url`
 for the owner. A request waits up to 24 hours. During delivery, `expires_at`
-reserves fourteen days from approval or the latest entry’s first attempt.
+is the deadline for the first unresolved entry. Each entry must start less
+than seven days after approval. An entry in progress has seven days from
+its first token, with no retries in the final hour. A retry does not extend
+either deadline. If delivery times out, retention starts at the missed deadline.
 NyxID keeps the result for seven days from completion or decline.
 `GET /api/v1/workspace-requests/{id}` adds `results` in submission order.
 Each has `operation`, `status`, `answer` (the full service
@@ -10847,7 +10850,9 @@ route rejects HEAD with 405 so a metadata check cannot consume a secret.
 Request status is `waiting`, `sending`, `sent`, `declined`, `expired` or
 `failed`. Entries progress from `not_sent` to `in_progress` and then
 `sent`, `refused` or `outcome_unknown`. On failure, `reason_code` is
-`request_refused`, `revision_changed` or `outcome_unknown`. Later entries
+`request_refused`, `revision_changed`, `approval_expired` (no time to start
+the next entry) or `outcome_unknown` (an entry in progress timed out).
+Previously sent entries keep their answers. Unstarted entries
 stay `not_sent`. Poll the same ID while sending, including during retries.
 
 ### Review and decision

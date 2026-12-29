@@ -169,12 +169,19 @@ pub(crate) async fn page(
                 return Err(Error::Changed);
             }
             row.state = State::Sending;
-            row.due_at = Some(bson::DateTime::now());
             "workspace_request_approved"
         }
     };
     active(state, &owner).await?;
-    set_expiry(&mut row, Utc::now());
+    let now = Utc::now();
+    if row.state == State::Sending {
+        data.start_until = Some((now + RETENTION).timestamp_millis());
+        row.due_at = Some(bson::DateTime::from_chrono(now));
+        set_deadline(&mut row, now + RETENTION);
+    } else {
+        let state = row.state;
+        finish(&mut row, state, now);
+    }
     save(state, &mut row, &data, Some((person, event))).await?;
     view(&row, &data, link)
 }

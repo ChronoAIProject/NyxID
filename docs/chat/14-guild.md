@@ -918,15 +918,21 @@ and targets without request bodies or answers.
 
 Only a transition from waiting to sending authorizes work. A leased
 worker sends one entry at a time with its [confirmation](../OIDC.md#first-party-workspaces-token).
-Every attempt checks the active owner, flags and lease. A restart resumes
+Every attempt checks the active owner, flags and lease. Seal one cutoff
+seven days after approval. Issue each first token before that cutoff and
+save the in-progress entry before sending it. A restart resumes
 the first unresolved entry with a fresh token, identical bytes and key.
 A transport failure, HTTP 429, server failure or `idempotency_in_flight`
 leaves the entry in progress. Reserve the final hour of the seven-day
 replay window to avoid sending a repeat after Guild forgets the key.
 Keep the entry in progress until the full seven days from its first
-attempt have elapsed, then stop with an unknown outcome. Stop
-immediately on a definite refusal. Retain results for seven days
-after completion or an owner stop. Never dispatch later entries after
+token have elapsed, then stop with an unknown outcome. If the cutoff
+passes before the next entry starts, keep all completed answers and
+fail with `approval_expired`. Stop immediately on a definite refusal.
+Reads and the sweep enforce the active deadline. Cleanup works even
+without the original deployment or an active owner. Set the TTL deadline
+seven days after the active deadline, completion or an owner stop.
+Late cleanup never restarts retention. Never dispatch later entries after
 a refusal or an unknown outcome. Guild checks access at each attempt.
 It refuses approved department updates that raise or remove ceilings,
 and creation with more than ten concurrent runs. Account erasure removes

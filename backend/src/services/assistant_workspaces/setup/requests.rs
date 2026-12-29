@@ -37,11 +37,48 @@ mod tests;
 pub(crate) const READY: &str = "assistant:workspace-requests-v1";
 const RETENTION: Duration = Duration::days(7);
 
-fn set_expiry(row: &mut Approval, now: chrono::DateTime<Utc>) {
-    let sending = row.state == State::Sending;
-    let expiry = bson::DateTime::from_chrono(now + if sending { RETENTION * 2 } else { RETENTION });
-    row.expires_at = expiry.to_chrono();
-    row.purge_at = (!sending).then_some(expiry);
+const APPROVAL_EXPIRED: &str = "approval_expired";
+
+fn finish(row: &mut Approval, state: State, at: chrono::DateTime<Utc>) {
+    row.state = state;
+    row.due_at = None;
+    let purge = bson::DateTime::from_chrono(at + RETENTION);
+    row.expires_at = purge.to_chrono();
+    row.purge_at = Some(purge);
+}
+
+fn set_deadline(row: &mut Approval, deadline: chrono::DateTime<Utc>) {
+    row.expires_at = bson::DateTime::from_chrono(deadline).to_chrono();
+    row.purge_at = Some(bson::DateTime::from_chrono(deadline + RETENTION));
+}
+
+// Project the first unresolved entry's sealed deadline onto the sweep and TTL indexes.
+// A successful replay never extends the approval for starting the next entry.
+fn refresh_sending(row: &mut Approval, data: &mut Payload, now: i64) -> Result<bool> {
+    let next = data
+        .entries
+        .iter_mut()
+        .find(|e| !matches!(e.outcome, Outcome::Sent { .. }))
+        .ok_or(Error::Changed)?;
+    let until = match next.outcome {
+        Outcome::NotSent => data.start_until.ok_or(Error::Changed)?,
+        Outcome::InProgress { until } => until,
+        _ => return Err(Error::Changed),
+    };
+    let deadline = bson::DateTime::from_millis(until).to_chrono();
+    if now < until {
+        set_deadline(row, deadline);
+        return Ok(false);
+    }
+    let reason = if matches!(next.outcome, Outcome::InProgress { .. }) {
+        next.outcome = Outcome::Unknown;
+        next.outcome.status()
+    } else {
+        APPROVAL_EXPIRED
+    };
+    data.reason_code = Some(reason.into());
+    finish(row, State::Failed, deadline);
+    Ok(true)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,6 +94,7 @@ struct Payload {
     return_to: Option<String>,
     deployment: String,
     entries: Vec<Entry>,
+    start_until: Option<i64>,
     reason_code: Option<String>,
 }
 
@@ -208,32 +246,47 @@ async fn load(state: &AppState, owner: &str, id: &str, client: Option<&str>) -> 
     if let Some(client) = client {
         filter.insert("client", client);
     }
-    let mut row = state
-        .db
-        .collection::<Approval>(COLLECTION_NAME)
-        .find_one(filter)
-        .await?
-        .ok_or(Error::Missing)?;
-    if row.state == State::Waiting && row.expires_at <= Utc::now() {
-        let updated = state
-            .db
-            .collection::<Approval>(COLLECTION_NAME)
-            .find_one_and_update(
-                doc! { "_id": id, "user_id": owner, "state": "waiting",
-                "expires_at": {"$lte": bson::DateTime::now()} },
-                doc! {"$set":{"state":"expired"}},
-            )
-            .return_document(mongodb::options::ReturnDocument::After)
-            .await?;
-        row = updated.ok_or(Error::Conflict)?;
+    let rows = state.db.collection::<Approval>(COLLECTION_NAME);
+    for _ in 0..4 {
+        let mut row = rows.find_one(filter.clone()).await?.ok_or(Error::Missing)?;
+        let now = bson::DateTime::now();
+        if row.purge_at.is_some_and(|t| t <= now) {
+            return Err(Error::Missing);
+        }
+        if row.expires_at > now.to_chrono() || row.state == State::Expired {
+            return Ok(row);
+        }
+        match row.state {
+            State::Waiting => {
+                let updated = rows
+                    .find_one_and_update(
+                        doc! { "_id": id, "user_id": owner, "state": "waiting",
+                        "expires_at": {"$lte": now} },
+                        doc! {"$set":{"state":"expired"}},
+                    )
+                    .return_document(mongodb::options::ReturnDocument::After)
+                    .await?;
+                if let Some(row) = updated {
+                    return Ok(row);
+                }
+            }
+            State::Sending => {
+                // Expiry needs neither a working deployment nor an active owner.
+                let mut data = unseal(state, &row).await?;
+                refresh_sending(&mut row, &mut data, now.timestamp_millis())?;
+                match save(state, &mut row, &data, None).await {
+                    Err(Error::Conflict) => continue,
+                    result => result?,
+                }
+                if row.purge_at.is_some_and(|t| t <= bson::DateTime::now()) {
+                    return Err(Error::Missing);
+                }
+                return Ok(row);
+            }
+            _ => return Err(Error::Missing),
+        }
     }
-    if row.purge_at.is_some_and(|t| t <= bson::DateTime::now())
-        || (matches!(row.state, State::Sent | State::Failed | State::Declined)
-            && row.expires_at <= Utc::now())
-    {
-        return Err(Error::Missing);
-    }
-    Ok(row)
+    Err(Error::Conflict)
 }
 
 async fn audit(
@@ -377,6 +430,7 @@ pub(crate) async fn post(
         return_to: submission.return_to,
         entries: input::entries(submission.requests)?,
         deployment: deployment(state)?,
+        start_until: None,
         reason_code: None,
     };
     let created_at = bson::DateTime::now().to_chrono();
