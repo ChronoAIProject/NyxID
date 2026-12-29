@@ -3644,19 +3644,21 @@ async fn turns_inner(
     start.execution_enrollment = auth.execution_enrolled;
     start.org_access = org_access;
     let first_party = super::login_client_context::require_first_party_human(&auth).is_ok();
+    let mut browser_zone = None;
     if first_party {
         start.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
-        if parts
+        if let Some(capabilities) = parts
             .headers
             .get("x-nyxid-chat-capabilities")
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|part| part.trim() == "nyxbot-handoff-v1")
-            })
         {
-            start.note = Some(engine::HANDOFF_UI_NOTE.into());
+            for part in capabilities.split(',').map(str::trim) {
+                if part == "nyxbot-handoff-v1" {
+                    start.note = Some(engine::HANDOFF_UI_NOTE.into());
+                } else if let Some(zone) = part.strip_prefix("timezone=") {
+                    browser_zone = zone.parse().ok();
+                }
+            }
         }
         start.title_language = parts
             .headers
@@ -3679,7 +3681,19 @@ async fn turns_inner(
     let (row, receiver) = policies::with_request_cohort(
         user_id,
         policy_enabled,
-        start_turn(&state, auth, &start, policy, permit),
+        box_nyxagent_future(|| {
+            start_turn_inner(
+                &state,
+                auth,
+                &start,
+                policy,
+                permit,
+                TurnContext {
+                    browser_zone,
+                    ..Default::default()
+                },
+            )
+        }),
     )
     .await?;
     state
@@ -3784,6 +3798,40 @@ pub(crate) async fn start_turn_with_handoff(
     voice_request_id: Option<&str>,
     handoff: Option<crate::services::machine_desktop_service::handoff::Continuation>,
 ) -> AppResult<(AssistantConversation, broadcast::Receiver<Value>)> {
+    Box::pin(start_turn_inner(
+        state,
+        auth,
+        start,
+        policy,
+        permit,
+        TurnContext {
+            voice_request_id,
+            handoff,
+            browser_zone: None,
+        },
+    ))
+    .await
+}
+
+#[derive(Default)]
+struct TurnContext<'a> {
+    voice_request_id: Option<&'a str>,
+    handoff: Option<crate::services::machine_desktop_service::handoff::Continuation>,
+    browser_zone: Option<chrono_tz::Tz>,
+}
+
+async fn start_turn_inner(
+    state: &AppState,
+    auth: AuthUser,
+    start: &engine::TurnStart,
+    policy: Option<BillingRoutePolicy>,
+    permit: DirectChatPermit,
+    TurnContext {
+        voice_request_id,
+        handoff,
+        browser_zone,
+    }: TurnContext<'_>,
+) -> AppResult<(AssistantConversation, broadcast::Receiver<Value>)> {
     let user_id = auth.user_id.to_string();
     let mut admitted = start.clone();
     admitted.capacity = permit.token().cloned();
@@ -3842,6 +3890,24 @@ pub(crate) async fn start_turn_with_handoff(
     .await?;
     let mut row = claim.conversation;
     let credential = claim.credential;
+    // Only the authenticated person's admitted web turn can initialize
+    // their own setting. A missing or stale hint must never block chat.
+    if let Some(zone) = browser_zone
+        && can_track_reply(&auth, start, voice_request_id)
+        && row.user_id == user_id
+        && !row.guest_turn
+        && !row.guest_model_setup
+        && row.channel.is_none()
+        && row.group_id.is_none()
+        && row.agent_id.as_deref().is_some_and(|id| row.owns_agent(id))
+    {
+        let _ = Box::pin(
+            crate::services::assistant_settings_service::initialize_timezone(
+                &state.db, &user_id, zone, None,
+            ),
+        )
+        .await;
+    }
     #[cfg(test)]
     crate::test_utils::pause_committed_admission(&state.db).await;
     let (sender, receiver) = broadcast::channel(256);

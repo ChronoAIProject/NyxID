@@ -1921,7 +1921,9 @@ these general tools. In the person's own chat, use
 [`nyxid__reminder`](../NYXBOT_SCHEDULES.md#one-time-reminders-in-the-current-chat)
 to set, move or cancel a one-time plain message from the answering agent.
 NyxBot uses `create_schedule` with `reminder:true` for that same delivery.
-Use the saved zone or report UTC when unset. Guests cannot discover or
+Use the saved zone for local times. When the person supplies neither an
+offset nor a zone and none is saved, ask for their city before scheduling
+a clock time or day. Elapsed minutes need no zone. Guests cannot discover or
 execute reminder or schedule tools. The web
 Automations page (`/assistant/automations`) exposes the same configuration and run history,
 and an agent's details show its automations.

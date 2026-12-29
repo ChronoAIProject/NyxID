@@ -344,10 +344,12 @@ instructions, tool arguments and delivery content stay out of the export.
   extended with a server-stored, owner-authenticated setup watch). There the owner sees the URL and secret
   once. The page is watched, so NyxBot is told when the trigger exists and can
   explain how to connect it (e.g. the GitHub webhook settings).
-- **Timezone.** Owners have a timezone: an existing setting if there is one,
-  otherwise an additive `timezone` in NyxBot settings, defaulted from the
-  browser. With no saved zone, NyxBot uses UTC for same-chat reminders
-  and asks for a zone for other scheduled work.
+- **Timezone.** NyxBot and specialists share the person's saved IANA
+  timezone. An admitted first-party web turn in the owner's personal chat
+  fills an empty preference from the [browser](chat/08-nyxagent-engine.md#session-instructions-and-per-turn-context)
+  before the first reply. A display fallback, a guest or a later device
+  cannot replace a preference. Channels and older clients can use the same
+  saved timezone. For other scheduled work NyxBot asks if it is unknown.
 - **Instructions.** NyxBot's instructions explain schedules and triggers
   briefly: when to offer them, confirming times, and preferring `deliver_to`
   for things the owner wants pushed. NyxBot manages general automations.
@@ -372,10 +374,22 @@ These are ordinary changes under the effective access mode. Confirm only
 after saving and include the returned time and zone. A receipt confirms
 scheduling. Run history reports delivery separately.
 
-The server resolves local wall times in the person's saved zone (UTC if
-unset, without changing the setting). An explicit RFC3339 offset selects
-an instant. Ambiguous or nonexistent local times need an explicit offset.
-Relative times start at the original request, including after approval.
+Both tools accept elapsed `in_minutes` without a zone, measured from the
+original request even after approval. For a clock time or a calendar day
+use a local `at` (`YYYY-MM-DDTHH:MM`, optionally with seconds). An explicit
+RFC3339 offset selects an instant. A city named for this reminder can supply
+a one-off IANA `timezone`. Neither changes the preference. NyxBot places
+these time fields inside `schedule` with `kind: "at"`.
+
+Without a supplied or saved zone a local time creates no reminder or card.
+Ask “Which city are you in?” and retry with the local time and the answer's
+IANA name in top-level `owner_timezone`. Both tools can fill an empty setting
+for the acting person in the reminder transaction. Neither reminder path
+can replace a saved zone. A specialist has no general settings access.
+Ambiguous or nonexistent local times need an explicit offset. Confirm the
+returned local date and time with the city or zone. With only an explicit
+offset, the receipt preserves it. For elapsed time alone, UTC can label
+the receipt without becoming a default for calendar requests.
 The instant must be in the future and at most one calendar year away.
 The schedule belongs to the owner or to the member using an organization
 specialist in their own conversation. Personal groups require the original

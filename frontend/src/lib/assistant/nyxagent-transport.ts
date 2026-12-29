@@ -6,6 +6,7 @@ import { parseHistoryResponse } from "@/schemas/assistant-history-compat";
 import { useAssistantPinsStore } from "@/stores/assistant-pins-store";
 import { settledInterruptedTurn } from "./interrupted-turn";
 import { assistantTitleLanguage } from "@/lib/assistant/title-language";
+import { detectedBrowserTimezone } from "@/lib/automation-time";
 import { formatCapacityWait } from "./capacity-wait";
 import { ApiError } from "@/lib/api-client";
 import { AssistantHttpError, assistantHttp, assistantJson } from "@/lib/assistant/assistant-http";
@@ -1406,6 +1407,7 @@ export class NyxAgentTransport {
       }, error);
     };
     try {
+      const zone = detectedBrowserTimezone();
       const response = await subscriptionDeadline(
         assistantHttp(`${ROOT}/turns`, {
           method: "POST",
@@ -1423,7 +1425,11 @@ export class NyxAgentTransport {
             ...(options.acknowledgementId ? { acknowledgement_id: options.acknowledgementId } : {}),
             ...(options.attachmentIds?.length ? { attachment_ids: options.attachmentIds } : {}),
           },
-          headers: { Accept: "text/event-stream", "Accept-Language": assistantTitleLanguage(), "X-NyxID-Chat-Capabilities": "nyxbot-handoff-v1" },
+          headers: {
+            Accept: "text/event-stream",
+            "Accept-Language": assistantTitleLanguage(),
+            "X-NyxID-Chat-Capabilities": zone ? `nyxbot-handoff-v1, timezone=${zone}` : "nyxbot-handoff-v1",
+          },
           signal: controller.signal,
           creditsDenial: {
             key: `assistant:nyxagent:${key}:${userMessageId}`,

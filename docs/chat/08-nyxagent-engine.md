@@ -2325,7 +2325,14 @@ loaded for a private message to the owner's personal NyxBot. It adds no database
 commands. Discovery and tool calls still check live authority.
 
 First-party human clients advertise setup-card support on `POST /turns` through
-`X-NyxID-Chat-Capabilities: nyxbot-handoff-v1`; private CORS allows this header.
+`X-NyxID-Chat-Capabilities: nyxbot-handoff-v1`. Private CORS allows this header.
+Web clients append `, timezone=Asia/Singapore` (using the IANA name from
+`Intl.DateTimeFormat().resolvedOptions().timeZone` when available). Only
+a first-party human's admitted personal turn can initialize their own
+empty timezone preference. A malformed or missing hint leaves chat usable.
+Earlier replicas ignore this extra token. The raw header stays on NyxID.
+See [same-chat reminders](../NYXBOT_SCHEDULES.md#one-time-reminders-in-the-current-chat).
+
 The handler records the capability in the admitted turn. An eligible direct
 user turn supplies the exact fact `NyxID client capability: nyxbot-handoff-v1.`
 in its context only when it has no voice, invocation, trigger, delegation,

@@ -303,6 +303,204 @@ async fn nyxbot_plain_reminder_needs_no_timezone_setup_or_card() {
 
 const TOOL: &str = "nyxid__reminder";
 
+async fn zone_chat(state: &AppState, nyxbot: bool, channel: bool) -> acks::ChatAuthority {
+    let agent = if nyxbot {
+        team::ensure_nyxbot(&state.db, OWNER).await.unwrap()
+    } else {
+        specialist(state).await
+    };
+    let chat = chat(state, &agent.id, AccessMode::Nyxmode).await;
+    if channel {
+        let (bot, channel, _) =
+            result_chat(state, &agent.id, &chat.conversation_id, "telegram").await;
+        state.db.collection::<Document>(CONVERSATIONS).update_one(doc!{"_id":&chat.conversation_id},doc!{"$set":{
+            "active_turn.origin":"channel",
+            "active_turn.asked_from":{"nyxbot_channel_id":&channel,"partition":"private:42","platform":"telegram"},
+            "active_turn.channel_context":{"source_event_id":"event","channel_id":&channel,"channel_bot_id":&bot,
+                "conversation_kind":"private","sender_kind":"human","guest":false,"original_message":true}
+        }}).await.unwrap();
+    }
+    chat
+}
+
+#[tokio::test]
+async fn private_and_channel_clocks_ask_once_but_elapsed_or_explicit_times_need_no_zone() {
+    for (nyxbot, channel) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (state, _, server) = setup("reminder_zone").await;
+        let chat = zone_chat(&state, nyxbot, channel).await;
+        let tool = if nyxbot {
+            "nyxid__create_schedule"
+        } else {
+            TOOL
+        };
+        let args = |mut time: Value| {
+            if nyxbot {
+                time["kind"] = json!("at");
+                json!({"label":"Reminder","instruction":"Offer","reminder":true,"schedule":time})
+            } else {
+                time["text"] = json!("Offer");
+                time
+            }
+        };
+        let local = (Utc::now() + Duration::days(2))
+            .format("%Y-%m-%dT17:00")
+            .to_string();
+        let clock = args(json!({"at":local}));
+        let (reason, error) = execute_tool(&state, &chat, tool, &clock).await;
+        assert!(
+            error && reason.to_string().contains("Which city are you in?"),
+            "{reason}"
+        );
+        assert!(
+            trigger_service::list_for_owner(&state.db, OWNER)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let elapsed = args(json!({"in_minutes":20}));
+        assert!(!execute_tool(&state, &chat, tool, &elapsed).await.1);
+        let offset = args(json!({"at":format!("{local}:00+05:30")}));
+        let (receipt, error) = execute_tool(&state, &chat, tool, &offset).await;
+        assert!(!error, "{receipt}");
+        assert_eq!(receipt["at"], format!("{local}:00+05:30"));
+        assert_eq!(receipt["timezone"], "UTC+05:30");
+        let explicit = args(json!({"at":local,"timezone":"Asia/Tokyo"}));
+        let (receipt, error) = execute_tool(&state, &chat, tool, &explicit).await;
+        assert!(!error, "{receipt}");
+        assert_eq!(receipt["at"], format!("{local}:00+09:00"));
+        assert_eq!(receipt["timezone"], "Asia/Tokyo");
+        let chat = if channel {
+            chat
+        } else {
+            next_message(&state, &chat, "Singapore", None).await
+        };
+        let mut answer = clock.clone();
+        answer["owner_timezone"] = json!("Invalid/City");
+        assert!(execute_tool(&state, &chat, tool, &answer).await.1);
+        answer["owner_timezone"] = json!("Asia/Singapore");
+        let mut guest = chat.clone();
+        guest.guest = true;
+        assert!(execute_tool(&state, &guest, tool, &answer).await.1);
+        assert!(
+            settings::get(&state.db, OWNER)
+                .await
+                .unwrap()
+                .timezone
+                .is_none()
+        );
+        let (receipt, error) = execute_tool(&state, &chat, tool, &answer).await;
+        assert!(!error, "{receipt}");
+        assert_eq!(receipt["at"], format!("{local}:00+08:00"));
+        assert_eq!(receipt["timezone"], "Asia/Singapore");
+        let trigger = saved(&state, receipt["id"].as_str().unwrap()).await;
+        assert_eq!(trigger.reminder.unwrap().channel.is_some(), channel);
+        assert_eq!(
+            trigger.schedule_state.next_due_at.unwrap().to_rfc3339(),
+            format!("{}T09:00:00+00:00", &local[..10])
+        );
+        answer["owner_timezone"] = json!("Europe/Paris");
+        assert!(execute_tool(&state, &chat, tool, &answer).await.1);
+        assert_eq!(
+            settings::get(&state.db, OWNER)
+                .await
+                .unwrap()
+                .timezone
+                .as_deref(),
+            Some("Asia/Singapore")
+        );
+        assert_eq!(execute_tool(&state, &chat, tool, &clock).await.0, receipt);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn private_and_channel_reminders_use_the_browser_zone_and_keep_manual_edits() {
+    for channel in [false, true] {
+        let (state, _, server) = setup("reminder_browser").await;
+        settings::initialize_timezone(&state.db, OWNER, chrono_tz::Asia::Singapore, None)
+            .await
+            .unwrap();
+        let chat = zone_chat(&state, false, channel).await;
+        let local = (Utc::now() + Duration::days(2))
+            .format("%Y-%m-%dT17:00")
+            .to_string();
+        let args = json!({"text":"Offer","at":local});
+        let (result, error) = execute_tool(&state, &chat, TOOL, &args).await;
+        assert!(!error, "{result}");
+        assert_eq!(result["at"], format!("{local}:00+08:00"));
+        settings::update(
+            &state.db,
+            OWNER,
+            settings::Update {
+                timezone: Some("Asia/Tokyo".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        settings::initialize_timezone(&state.db, OWNER, chrono_tz::Asia::Singapore, None)
+            .await
+            .unwrap();
+        let (result, error) = execute_tool(&state, &chat, TOOL, &args).await;
+        assert!(!error, "{result}");
+        assert_eq!(result["at"], format!("{local}:00+09:00"));
+        assert_eq!(result["timezone"], "Asia/Tokyo");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_pending_card_or_a_concurrent_owner_edit_cannot_save_the_proposed_zone() {
+    let (state, _, server) = setup("reminder_zone_race").await;
+    let agent = specialist(&state).await;
+    let chat = chat(&state, &agent.id, AccessMode::AskEveryTime).await;
+    let local = (Utc::now() + Duration::days(2))
+        .format("%Y-%m-%dT17:00")
+        .to_string();
+    let mut args = json!({"text":"Offer","at":local,"owner_timezone":"Asia/Singapore"});
+    let (card, error) = execute_tool(&state, &chat, TOOL, &args).await;
+    assert!(error && card["acknowledgement_id"].is_string());
+    assert!(
+        settings::get(&state.db, OWNER)
+            .await
+            .unwrap()
+            .timezone
+            .is_none()
+    );
+    let prepared = reminder::prepare(&state.db, &chat, "reminder", &mut args)
+        .await
+        .unwrap();
+    settings::update(
+        &state.db,
+        OWNER,
+        settings::Update {
+            timezone: Some("Asia/Tokyo".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        reminder::execute(&state.db, &chat, &prepared).await,
+        Err(crate::errors::AppError::Conflict(_))
+    ));
+    assert_eq!(
+        settings::get(&state.db, OWNER)
+            .await
+            .unwrap()
+            .timezone
+            .as_deref(),
+        Some("Asia/Tokyo")
+    );
+    assert!(
+        trigger_service::list_for_owner(&state.db, OWNER)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.abort();
+}
+
 async fn saved(state: &AppState, id: &str) -> Trigger {
     trigger_service::get_for_actor(&state.db, OWNER, id)
         .await
