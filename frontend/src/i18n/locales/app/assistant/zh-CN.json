@@ -1025,7 +1025,7 @@
   "NyxBot, your chief of staff, sits here with the specialists you create and all of your chats. Open an agent to talk to it directly. Automations, Machines, Plugins and Approvals are here as well.": "这里汇集了你的幕僚长 NyxBot、你创建的专员和所有聊天。打开智能体即可与它交谈。自动化、机器、插件和审批也在这里。",
   "NyxID account ID": "NyxID 账号 ID",
   "NyxID agents can create at most {{limit}} parts per step.": "NyxID 智能体每一步最多可以创建 {{limit}} 个子任务。",
-  "NyxID agents can split work into at most {{limit}} levels below a goal.": "NyxID 智能体最多可以将目标拆分为 {{limit}} 层。",
+  "NyxID agents can split work into at most {{limit}} levels below a goal.": "NyxID 智能体拆分工作时，目标下最多 {{limit}} 层。",
   "NyxID bound this agent key to the chosen credential. The assistant receives only the safe key reference.": "NyxID 已将此智能体密钥绑定到所选凭据。助手只会收到安全的密钥引用。",
   "NyxID cleared this connection's stored credential.": "NyxID 已清除此连接存储的凭据。",
   "NyxID has securely stored the replacement key for the assistant.": "NyxID 已为助手安全存储替换密钥。",
