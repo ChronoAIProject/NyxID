@@ -420,7 +420,7 @@ pub(super) async fn add(
         state,
         person,
         &ws,
-        Some(&runtime),
+        connection::Target::Private(&runtime),
         None,
         admin,
     ))
