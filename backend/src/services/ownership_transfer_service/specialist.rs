@@ -981,6 +981,7 @@ fn destination_agent(
     a.org_maintainer_user_ids = plan.organization.then(|| vec![recipient.to_owned()]);
     a.org_user_ids = a.org_maintainer_user_ids.clone();
     a.channel_link_revision = 0;
+    a.coordinator_workspaces.clear();
     a.org_access_revision = 0;
     a.org_use_revision = 0;
     a.org_maintain_revision = 0;

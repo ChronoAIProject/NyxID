@@ -19,10 +19,16 @@ const base = z.object({
   workspace: workspaceId, name: z.string(), conversation: z.string(), button: z.boolean(),
   seconds: z.number().int().positive(),
 });
-const preview = z.union([
-  base.extend({ before: settings, after: settings }),
-  base.extend({ previous: z.number().int().nonnegative(), starts: z.number().int().positive() }),
+const count = z.number().int().nonnegative();
+const split = z.object({ max_depth: count, max_children: count });
+const usage = z.union([
+  z.object({ before: settings, after: settings }),
+  z.object({ previous: count, starts: count }),
 ]);
+const preview = base.and(z.union([
+  z.object({ split_before: split, split_after: split, agent_limits: split, usage }),
+  usage,
+]));
 type Props = { onResult?: (text: string) => void; proposal: string; conversation?: string; disabled?: boolean; deny?: () => Promise<unknown> };
 
 function Review({ session, proposal, conversation, deny, disabled, onResult }: Props & { session: Session }) {
@@ -31,11 +37,11 @@ function Review({ session, proposal, conversation, deny, disabled, onResult }: P
   const [declining, decline] = useState(false);
   const [failed, fail] = useState(false);
   const query = useWorkspaceRead({ ...session, view: "start_limit", filters: { proposal } }, preview, { staleTime: Infinity });
-  const spending = query.data && "before" in query.data ? query.data : undefined;
-  const success = spending ? t("Workspace limits changed.") : t("Start limit changed.");
+  const row = query.data;
+  const multiple = row && !("previous" in row);
+  const success = multiple ? t("Workspace limits changed.") : t("Start limit changed.");
   const submit = useWorkspaceChange(session, { onConfirmed: () => onResult?.(success) });
   const busy = useContext(DecisionCardInteractionBlocked) || disabled || declining || submit.isPending || query.isFetching;
-  const row = query.data;
   if (submit.isSuccess) return <p role="status">{success}</p>;
   if (query.isPending) return <p role="status">{t("Loading…")}</p>;
   const cancel = deny && <Button variant="secondary" disabled={busy} onClick={async () => {
@@ -50,9 +56,23 @@ function Review({ session, proposal, conversation, deny, disabled, onResult }: P
         {maximum != null && t("Maximum for this period is {{amount}} credits.", { amount: creditsFromMicros(maximum) })}</>
       : t("Check the current limits in Workspace settings before trying again.")}</p>{cancel}</>;
   }
-  const starts = "before" in row ? [row.before.starts, row.after.starts] : [row.previous, row.starts];
+  const changes = "usage" in row ? row.usage : row;
+  const spending = "before" in changes ? changes : undefined;
+  const starts = "before" in changes ? [changes.before.starts, changes.after.starts] : [changes.previous, changes.starts];
   return <section className="space-y-2">
     <p className="type-body-strong"><bdi>{row.name}</bdi></p>
+    {"usage" in row && (["max_depth", "max_children"] as const).map(field => {
+      const before = row.split_before[field];
+      const after = row.split_after[field];
+      if (before === after) return null;
+      const limit = row.agent_limits[field];
+      return <div key={field}>
+        <p>{field === "max_depth" ? t("Levels below a goal") : t("Parts of one step")} · {before} → {after}</p>
+        {after > limit && <p>{field === "max_depth"
+          ? t("NyxID agents can split work into at most {{limit}} levels below a goal.", { limit })
+          : t("NyxID agents can create at most {{limit}} parts per step.", { limit })}</p>}
+      </div>;
+    })}
     {starts[0] !== starts[1] && <>
       <p>{row.seconds === 86400 ? t("Starts in 24 hours") : t("Starts in {{seconds}} seconds", { seconds: row.seconds })} · {starts.map(n => n < unlimitedStarts ? n : t("No limit")).join(" → ")}</p>
       <p>{t("Each run and each question to an agent counts as one start. Raising this limit can increase costs.")}</p>
@@ -74,7 +94,7 @@ function Review({ session, proposal, conversation, deny, disabled, onResult }: P
             void client.invalidateQueries({ queryKey: nyxBotQueryKeys.threads(session.user) });
           }
         },
-      })}>{spending ? t("Change workspace limits") : t("Change start limit")}</Button>
+      })}>{multiple ? t("Change workspace limits") : t("Change start limit")}</Button>
     </div>
   </section>;
 }

@@ -1515,6 +1515,17 @@ async fn workspace_sharing_draft_is_private_replaceable_and_never_consent() {
                 .is_err()
         );
     }
+    for field in ["tools", "mode"] {
+        let value = if field == "tools" { "read" } else { "nyxmode" };
+        let args = json!({"agent_id":f.chat.agent_id,"description":"text",(field):value});
+        let Err(Error::Plan { path, reason, hint }) =
+            propose(state, &f.chat, "draft_workspace_share", &args).await
+        else {
+            panic!("{field}")
+        };
+        assert_eq!((path.as_str(), reason), (field, "organization_agents_only"));
+        assert!(hint.is_some());
+    }
     flag(&f, flags::ASSISTANT_GUILD_FLAG_KEY, false).await;
     assert!(
         propose(state, &f.chat, "draft_workspace_share", &request("private"))

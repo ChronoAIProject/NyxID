@@ -33,6 +33,9 @@ pub(crate) enum Preset {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Decision {
+    Connect {
+        workspace: WorkspaceId,
+    },
     Link {
         workspace: WorkspaceId,
         agent: String,
@@ -77,7 +80,7 @@ struct Context<'a> {
     state: &'a AppState,
     person: Person,
     workspace: &'a WorkspaceId,
-    member: MemberId,
+    member: Membership,
     links: Links<'a>,
 }
 
@@ -99,7 +102,7 @@ async fn membership(
     person: Person,
     ws: &WorkspaceId,
     publishing: bool,
-) -> Result<MemberId> {
+) -> Result<Membership> {
     let me: Me = parse(
         &call(state, "getMe", None, None)?
             .send(state, person)
@@ -114,7 +117,6 @@ async fn membership(
             m.workspace_id == *ws
                 && (!publishing || matches!(m.role, Some(Role::Admin | Role::Member | Role::Owner)))
         })
-        .map(|m| m.member_id)
         .ok_or(if me.partial {
             Error::Reason(StatusCode::CONFLICT, "partial")
         } else {
@@ -152,23 +154,51 @@ impl<'a> Context<'a> {
         })
     }
 
-    async fn writable(&self) -> Result<()> {
-        enabled(self.state, self.person).await?;
-        if membership(self.state, self.person, self.workspace, true).await? != self.member {
-            return Err(Error::Changed);
+    // A true result means confirmation would connect CMA. Preview never writes.
+    async fn connection(&self, preview: bool) -> Result<bool> {
+        let runtime = self
+            .state
+            .workspaces
+            .as_ref()
+            .and_then(|config| config.cma_runtime.as_ref())
+            .ok_or(Error::Reason(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cma_not_available",
+            ))?;
+        let role = if preview {
+            self.member.role
+        } else {
+            enabled(self.state, self.person).await?;
+            let current = membership(self.state, self.person, self.workspace, true).await?;
+            if current.member_id != self.member.member_id {
+                return Err(Error::Changed);
+            }
+            current.role
+        };
+        let admin = matches!(role, Some(Role::Owner | Role::Admin));
+        match Box::pin(connection::connect_inner(
+            self.state,
+            self.person,
+            self.workspace,
+            connection::Target::Cma(runtime),
+            None,
+            admin && !preview,
+        ))
+        .await
+        {
+            Ok(_) => Ok(false),
+            Err(Error::Reason(_, "connection_admin")) if preview && admin => Ok(true),
+            Err(
+                e @ Error::Reason(
+                    _,
+                    "connection_admin" | "connection_disabled" | "workspace_stopped",
+                ),
+            ) => Err(e),
+            Err(_) => Err(Error::Reason(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "connection_failed",
+            )),
         }
-        let place: Workspace = parse(
-            &call(self.state, "getWorkspace", Some(self.workspace), None)?
-                .send(self.state, self.person)
-                .await?,
-        )?;
-        if place.id != *self.workspace || place.state != Lifecycle::Active {
-            return Err(Error::Refused);
-        }
-        if place.stopped.is_some() {
-            return Err(Error::Reason(StatusCode::CONFLICT, "workspace_stopped"));
-        }
-        Ok(())
     }
 
     // Only display the receiver's own answer for the exact owner and external
@@ -202,7 +232,7 @@ impl<'a> Context<'a> {
                 cursor.as_deref(),
             )?;
             for row in page.items {
-                if row.owner == AgentOwner::Member(self.member.clone())
+                if row.owner == AgentOwner::Member(self.member.member_id.clone())
                     && let Some(id) = row.external_id.filter(|id| validate_remote_id(id).is_ok())
                 {
                     result
@@ -262,7 +292,7 @@ impl<'a> Context<'a> {
             self.person.user,
             self.links.deployment,
             self.workspace,
-            self.member,
+            self.member.member_id,
             agent,
             share,
             grant.map(|g| (&g.grant_id, g.state, g.stopping(), g.unavailable()))
@@ -299,6 +329,13 @@ pub(crate) async fn list(state: &AppState, auth: &AuthUser, list: List) -> Resul
     } else {
         ctx.registrations().await?
     };
+    // A connection problem must not hide existing stop and unlink controls.
+    let connection = match ctx.connection(true).await {
+        Ok(false) => None,
+        Ok(true) => Some("connect"),
+        Err(Error::Reason(_, reason)) => Some(reason),
+        Err(e) => return Err(e),
+    };
     let ctx = &ctx;
     let shares = &shares;
     let registrations = &registrations;
@@ -333,7 +370,9 @@ pub(crate) async fn list(state: &AppState, auth: &AuthUser, list: List) -> Resul
         .buffered(4)
         .try_collect()
         .await?;
-    Ok(json!({"items":items,"next_cursor":page.next_cursor,"now":Utc::now()}))
+    Ok(
+        json!({"items":items,"next_cursor":page.next_cursor,"now":Utc::now(),"connection":connection}),
+    )
 }
 
 // The bool is true only when CMA confirms this request changed the mapping.
@@ -436,6 +475,8 @@ pub(crate) async fn preview(
     if !ending && workspace.stopped.is_some() {
         return Err(Error::Reason(StatusCode::CONFLICT, "workspace_stopped"));
     }
+    // Return the reason before the owner can accept or consume a chat card.
+    let connects = !ending && ctx.connection(true).await?;
     let agent = ctx.links.agent(id).await?;
     let share = ctx.shares().await?.take(id)?;
     let grant = match &share {
@@ -446,6 +487,7 @@ pub(crate) async fn preview(
     Ok(
         json!({"workspace_name":label(&workspace.name), "agent_name":label(agent.name.as_deref().unwrap_or(id)),
         "review":review,"preset":preset(&agent),"share":share,"grant":grant,
+        "connects":connects,
         "unavailable":share.as_ref().is_some_and(|s| s.state == State::Unknown) || grant.as_ref().is_some_and(Grant::unavailable),
         "can_use":share.as_ref().zip(grant.as_ref()).is_some_and(|(s,g)| g.permits_start(s)),
         "can_give":can_give(share.as_ref(),grant.as_ref())}),
@@ -464,6 +506,11 @@ pub(crate) async fn change_from(
 ) -> Result<Value> {
     use Decision::*;
     let (ws, agent, review, grant) = match &decision {
+        Connect { workspace } => {
+            let ctx = Context::open(state, auth, workspace, Intent::Give).await?;
+            ctx.connection(false).await?;
+            return Ok(json!({"ok":true}));
+        }
         Link {
             workspace,
             agent,
@@ -562,7 +609,7 @@ pub(crate) async fn change_from(
     if preset(&exact) != Some(choice) || exact.status == "deleted" {
         return Err(Error::Changed);
     }
-    ctx.writable().await?;
+    ctx.connection(false).await?;
     let (opened, share) = match share {
         None => match links.create(ws.as_str(), agent).await {
             Ok((true, s)) => (true, s),

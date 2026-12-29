@@ -122,6 +122,8 @@ pub(crate) struct Entry {
 pub(crate) struct Agent {
     pub(super) kind: AgentKind,
     pub name: String,
+    #[serde(default)]
+    pub(super) coordinator_workspaces: Vec<String>,
 }
 
 fn absent() -> AppError {
@@ -147,7 +149,7 @@ pub(crate) async fn agent(db: &Database, owner: &str, id: &str) -> AppResult<Opt
     let row = db
         .collection::<Agent>(AGENTS)
         .find_one(live_agent(owner, id))
-        .projection(doc! {"name":1, "kind":1})
+        .projection(doc! {"name":1, "kind":1, "coordinator_workspaces":1})
         .await?;
     Ok(row.filter(valid_agent))
 }
@@ -704,6 +706,7 @@ async fn update_as(
             let agent = Agent {
                 kind: specialist.kind,
                 name: specialist.name.clone(),
+                coordinator_workspaces: Vec::new(),
             };
             let approval = Box::pin(governance::Approval::new(
                 db,

@@ -1959,6 +1959,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         credential_api_key_id: "key".into(),
         message_count: 0,
         active_turn: Some(ActiveTurn {
+            first_party_owner: false,
             workspace_actions: None,
             connect_links: Vec::new(),
             supervisor_source: None,
@@ -9498,6 +9499,7 @@ fn owner_tool_map_names_real_operations_and_limits_lookup() {
         "Never use chat or nyxid__task_status",
         "nyxid__guild_create_work",
         "Remove/restore agents: nyxid__workspace_action",
+        "edit_work",
     ] {
         assert!(SYSTEM_PROMPT.contains(rule), "{rule}");
     }

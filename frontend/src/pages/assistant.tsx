@@ -47,6 +47,7 @@ import {
 import { UnavailableChat } from "@/components/assistant/unavailable-chat";
 
 const loadChat = () => import("@/components/assistant/assistant-chat-page");
+const WorkspaceRequestPage = lazy(() => import("@/components/assistant/workspace-request"));
 const DirectAssistantChatPage = lazy(async () => ({ default: (await loadChat()).DirectAssistantChatPage }));
 const NyxAgentAssistantChatPage = lazy(async () => ({ default: (await loadChat()).NyxAgentAssistantChatPage }));
 const SkillTemplateChat = lazy(() => import("@/components/assistant/skill-template-chat").then((module) => ({ default: module.SkillTemplateChat })));
@@ -118,6 +119,7 @@ type WorkspaceView =
   | "workspaces"
   | "workspace-share"
   | "workspace-agent"
+  | "workspace-request"
   | "sandboxes"
   | "sandbox-detail"
   | "cma-agent"
@@ -132,6 +134,7 @@ const workspaceTitles: Record<WorkspaceView, string> = {
   machines: "Machines",
   get workspaces() { return translateUi("Workspaces"); },
   get "workspace-agent"() { return translateUi("Agent details"); },
+  get "workspace-request"() { return translateUi("Approvals"); },
   get "workspace-share"() { return translateUi("Workspaces"); },
   sandboxes: "Sandboxes",
   "sandbox-detail": "Sandbox",
@@ -141,6 +144,7 @@ const workspaceTitles: Record<WorkspaceView, string> = {
 };
 
 function workspaceActiveView(view: WorkspaceView) {
+  if (view === "workspace-request") return "approvals";
   if (view === "workspace-share" || view === "workspace-agent") return "workspaces";
   if (view === "sandbox-detail" || view === "cma-agent") return "sandboxes";
   return view === "machine-setup" || view === "machine-pair"
@@ -167,6 +171,8 @@ function WorkspaceContent({ view }: { readonly view: WorkspaceView }) {
           <PluginsView />
         ) : view === "approvals" ? (
           <ApprovalsView />
+        ) : view === "workspace-request" ? (
+          <WorkspaceRequestPage />
         ) : view === "automations" ? (
           <AutomationsPage />
         ) : view === "machines" ? (

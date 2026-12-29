@@ -335,7 +335,7 @@ const COMPONENTS: Components = {
   tr: ({ children }) => <tr>{children}</tr>,
   th: ({ children, style, align }) => (
     <th
-      className="px-3 py-2 text-left font-medium text-foreground"
+      className="px-3 py-2 text-left font-medium text-foreground [overflow-wrap:break-word]"
       style={tableCellStyle(style, align)}
     >
       {children}

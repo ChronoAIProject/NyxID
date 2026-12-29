@@ -149,7 +149,13 @@ procedure).
 [Workspace goals and live facts](14-guild.md#work-and-return-routing) use
 the actor-specific workspace tools. In a private chat, personal NyxBot can
 report on all the owner's workspace memberships even when another agent
-coordinates them. Tell the owner when a read failed or was cut. For stuck work, call
+coordinates them. The owner's personal specialist can report as the owner
+on the workspaces it currently coordinates. In the app and a verified
+private owner channel, both can use `nyxid__workspace_answer` within
+that same scope to [list requests and draft answers](14-guild.md#answers-from-a-private-chat).
+Only the person confirms. A coordinator's private turn names its workspaces,
+starts reports with what needs the person and gives work with
+`nyxid__guild_create_work`. Tell the owner when a read failed or was cut. For stuck work, call
 `nyxid__guild_list_workspaces` first and `nyxid__guild_list_open_work` for
 the selected workspace. For a report of what got done or failed, read the
 same list with `finished`. Use `nyxid__guild_get_work` for detail. Only a
@@ -293,12 +299,13 @@ the card. Never request or return a link in chat. Use `nyxid__draft_workspace`
 with `template_id` and `version` to create a private draft. Report empty
 roles and which require a computer.
 With `workspace_id` alone, `nyxid__workspace_settings` reads
-the start count, rolling period, unit and spending limits, including the
-deployment ceiling when available. Supply only requested changes to
-`starts`, `goal_credits` or `period_credits`. The last two take decimal strings
-in a credit workspace. Only the signed-in owner or administrator can apply
-a change, including an increase in Full access. Preparing a review never
-changes the workspace.
+the start count, rolling period, unit, spending limits and split limits
+(`max_depth`, `max_children`), including the deployment ceiling and
+`agent_limits` when available. Supply only requested changes to `starts`,
+`goal_credits`, `period_credits`, `max_depth` or `max_children`. The two
+credit fields take decimal strings in a credit workspace. Only the
+signed-in owner or administrator can apply a change, including an increase
+in Full access. Preparing a review never changes the workspace.
 With personal sharing available, `nyxid__draft_workspace_share` prepares
 the [sharing dialog](14-guild.md#personal-sharing-and-consent) for an owned
 agent. Supply its ID and at least one of a public description (blank to
@@ -338,6 +345,8 @@ Inspect lists setup status and returns per-step progress for a proposal ID.
 When setup is stopped and the owner asks, inspect current workspace state
 before helping with unfinished steps using ordinary tools and their normal
 approvals. Verify uncertain outcomes first. Never restart a stopped job.
+`tools` and `mode` apply to organization agents only. For a personal agent
+the draft is refused with `organization_agents_only` and what to do instead.
 
 ### Notifications and owner digests
 

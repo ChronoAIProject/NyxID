@@ -3839,12 +3839,24 @@ pub async fn introspect(
         let answer =
             crate::services::assistant_workspaces::introspect(&state, &client, &body.token).await;
         let response = match answer {
-            Ok(Some(person)) if person.authorization_details.is_some() => Json(serde_json::json!({
-                "active":true,"sub":person.sub,"client_id":person.client_id,
-                "token_type":person.token_type,"exp":person.exp,"iat":person.iat,
-                "authorization_details":person.authorization_details
-            }))
-            .into_response(),
+            Ok(Some(person)) if person.authorization_details.is_some() => {
+                use crate::services::assistant_workspaces::{Confirmation, setup::requests};
+                let mut reply = serde_json::json!({
+                    "active":true,"sub":person.sub,"client_id":person.client_id,
+                    "token_type":person.token_type,"exp":person.exp,"iat":person.iat,
+                    "authorization_details":person.authorization_details
+                });
+                if matches!(
+                    person.authorization_details,
+                    Some([Confirmation::Request(_)])
+                ) {
+                    match requests::roles(&state, &person.sub).await {
+                        Ok(roles) => reply["roles"] = serde_json::json!(roles),
+                        Err(_) => return AppError::OAuthAuthorityUnavailable.into_response(),
+                    }
+                }
+                Json(reply).into_response()
+            }
             Ok(Some(person)) => Json(IntrospectResponse {
                 active: true,
                 sub: Some(person.sub),

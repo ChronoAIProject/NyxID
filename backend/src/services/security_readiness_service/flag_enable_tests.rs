@@ -56,6 +56,10 @@ async fn recorded_flags_enable_globally_for_users_and_orgs_under_overlap_but_ref
             vec![crate::services::guild::READINESS],
         ),
         (
+            flags::WORKSPACE_REQUESTS_FLAG_KEY,
+            vec![crate::services::assistant_workspaces::setup::requests::READY],
+        ),
+        (
             flags::WORKSPACE_ORG_AGENTS_FLAG_KEY,
             vec![
                 crate::services::guild::ORG_STORAGE_READINESS,

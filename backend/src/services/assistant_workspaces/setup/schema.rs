@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 use super::{Error, Result};
 use crate::{models::assistant_settings::AccessMode, services::assistant_team_service as team};
@@ -102,6 +102,8 @@ fn selected_operations<'de, D: serde::Deserializer<'de>>(
 
 /// Guild's highest number. A workspace can never use it up, so it means no limit.
 pub(crate) const NO_LIMIT: u32 = u32::MAX;
+pub(in crate::services::assistant_workspaces) const MAX_DEPTH: u32 = 10;
+pub(in crate::services::assistant_workspaces) const MAX_CHILDREN: u32 = 100;
 
 /// Daily starts as people and apps write them: a number, or "unlimited".
 pub(crate) fn starts(value: &Value) -> Option<u32> {
@@ -174,15 +176,30 @@ fn label(text: &str, max: usize) -> bool {
         && guild_client::contract::common::name_problem(text).is_none()
 }
 
+// England, Scotland and Wales. Only these emoji are spelled with tag
+// characters, which hide text everywhere else.
+const TAG_FLAGS: [&str; 3] = [
+    "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+    "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+    "\u{1f3f4}\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
+];
+
 pub(in crate::services::assistant_workspaces) fn valid_department_text(
     text: &str,
     max: usize,
 ) -> bool {
+    // A space in place of each flag keeps its neighbours from forming another.
+    let plain = TAG_FLAGS
+        .iter()
+        .fold(Cow::Borrowed(text), |t, flag| match t.contains(flag) {
+            true => Cow::Owned(t.replace(flag, " ")),
+            false => t,
+        });
     text.chars().count() <= max
         && !team::looks_secret(text)
-        && !text.chars().any(|c| {
+        && !plain.chars().any(|c| {
             (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
         })
 }
 
@@ -698,8 +715,8 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     if name == "draft_workspace_share" {
         let fields = json!({"reconnect":{"type":"boolean","description":"Review the existing share and continue this request after the owner saves. Supply only agent_id and workspace_id with this option."},"access":access,"agent_id":string(64),"workspace_id":string(30),"workspace_name":string(200),
             "description":{"type":"string","maxLength":2000},
-            "tools":{"type":"string","enum":["off","read","read_and_create"],"description":"What the agent can do with the workspace's work. A coordinator or lead needs read_and_create to give work to others. Defaults to off."},
-            "mode":{"type":"string","enum":["nyxmode","ask_every_time"]},
+            "tools":{"type":"string","enum":["off","read","read_and_create"],"description":"Organization agents only. What the agent can do with the workspace's work. A coordinator or lead needs read_and_create to give work to others. Defaults to off."},
+            "mode":{"type":"string","enum":["nyxmode","ask_every_time"],"description":"Organization agents only."},
             "show_skills":{"type":"boolean"},"show_model":{"type":"boolean"}});
         return object(fields, json!(["agent_id"]));
     }
@@ -722,7 +739,9 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     if name == "workspace_action" {
         return object(
             json!({"workspace_id":string(30),
-            "operation":{"type":"string","enum":["archive","restore","repeat","remove_agent","restore_agent"]},
+            "operation":{"type":"string","enum":["archive","restore","repeat","remove_agent","restore_agent","edit_work"]},
+            "title":string(200),"goal":string(20000),"restart":{"type":"boolean"},
+            "acceptance_criteria":{"type":"array","maxItems":50,"items":string(1000)},
             "item":string(64),"agent_id":string(30),"revision":{"type":"integer","minimum":1,"maximum":guild_client::contract::common::HIGHEST}}),
             json!(["workspace_id", "operation"]),
         );
@@ -736,6 +755,8 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     if name == "workspace_settings" {
         return object(
             json!({"workspace_id":string(30),"starts":starts_spec(),
+                "max_depth":{"type":"integer","minimum":1,"maximum":MAX_DEPTH,"description":"Levels below a goal."},
+                "max_children":{"type":"integer","minimum":1,"maximum":MAX_CHILDREN,"description":"Direct parts of one step, open and closed."},
                 "goal_credits":credits_spec("One goal and its parts."),
                 "period_credits":credits_spec("Across the workspace in its current rolling period.")}),
             json!(["workspace_id"]),

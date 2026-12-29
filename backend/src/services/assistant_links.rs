@@ -56,6 +56,9 @@ pub enum AssistantPage<'a> {
     KeyRequest {
         id: &'a str,
     },
+    WorkspaceRequest {
+        id: &'a str,
+    },
     Approvals,
     ApprovalSettings,
     Conversation {
@@ -131,6 +134,7 @@ impl AssistantPage<'_> {
                     .append_pair("keyRequest", id);
                 "/keys".into()
             }
+            Self::WorkspaceRequest { id } => format!("/assistant/workspace-requests/{id}"),
             Self::Approvals => "/assistant/approvals".into(),
             Self::ApprovalSettings => "/approvals/settings".into(),
             Self::Conversation { conversation } => {

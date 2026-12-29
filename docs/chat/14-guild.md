@@ -161,7 +161,7 @@ messages during the archive are lost. Restore can reach the owner's
 active workspace limit.
 
 In a private chat, `nyxid__workspace_action` prepares workspace archive,
-restore, repeat or [agent removal and restoration](#leaving-and-switching-agents).
+restore, repeat, `edit_work` or [agent removal and restoration](#leaving-and-switching-agents).
 Repeat takes the work key or ID. A failed item restarts when
 the member can plan it and its parent is open or absent. Warn that
 actions can repeat. Otherwise offer a new assignment from closed work.
@@ -169,7 +169,13 @@ Use a ten-minute sealed proposal bound to the person, conversation,
 deployment, membership and workspace and item revisions. The signed-in
 review and submission both check those facts and the operation. Consume
 once before sending. Archive is destructive. Restore and repeat are
-changes. The approval itself sends the request when the mode calls for
+changes. For `edit_work`, supply an open item's key or ID, the revision
+read and only the changed title, goal or acceptance criteria. Seal those
+exact values and the restart choice. Show them in full before submission.
+Refuse proposed text with credentials or with characters that hide or
+reorder it.
+Auto and Full access show a single button. Ask every time requires an
+approval card. The approval itself sends the request when the mode calls for
 approval. In other modes the person uses a single action button.
 
 Assignment, start, resume and cancellation take the revision shown when
@@ -266,8 +272,8 @@ The [discussion reader](#discussion-during-a-held-run) marks comments
 that name the reading agent with `for_you` within the existing budget.
 A mention grants no additional access.
 
-Use the person's current membership and check the displayed run in that
-workspace again before sending. It must still be active on the same item,
+For a direct message, use the person's current membership. Check the
+displayed run in that workspace again before sending. It must still be active on the same item,
 held by an agent and accepting guidance. Send up to 8,000 characters via
 `sendGuidance` to the worker with `restart: false`. Never start or restart
 work. Follow the [request key rules](#planning-and-invitations) on retry.
@@ -280,6 +286,19 @@ message can wait for a later briefing. Show the returned message immediately
 and reconcile by ID with the message list. Only the receiver's `taken`
 state confirms pickup. A named recipient takes precedence over the legacy
 `to` field. For worker messages, use the taking run's holder when known.
+
+An edit to an open work item can also send guidance. The saved revision,
+edit time and member ID identify the change. The message says that the new
+assignment replaces the earlier text and a higher revision takes precedence.
+Include the saved goal if the entire message fits in 8,000 characters.
+Otherwise ask the worker to read it on the item. A worker verifies the
+assignment on the item. A message alone cannot replace it.
+
+When the saved item has an active or paused run, send the message to the
+worker. A requested restart ends an active run and offers the item again.
+A paused run stays paused even with `restart: true`. Its message waits for
+the next briefing, as does a message to a run without live guidance.
+Without either run, skip the message. The next briefing has the saved text.
 
 ### Recurring work
 
@@ -494,6 +513,19 @@ personal CMA catalog deployment receives a fresh signed assertion with the owner
 delegations, automation and service identities before any CMA request. If the
 catalog lacks `identity_include_principal`, send nothing. A missing route or
 `guild_share_owner_session_required` also means linking is unavailable.
+
+On the page, on a NyxBot card and during setup, check the
+[configured CMA runtime](../ENV.md#workspaces) without writing in preview.
+Members can reuse a healthy or retrying connection with `agents_manage` and
+`work_perform`. Only a workspace owner or administrator can connect CMA or
+add missing scopes. Keep existing scopes and never add `work_create` for CMA.
+Leave suspended or unrecognized delivery states alone.
+
+Check again on confirmation. Connect before creating or restoring a share or
+issuing a grant. A failed connection leaves shares, grants and receipts alone.
+An administrator can also connect CMA without changing any link. CMA retries
+registration of existing active grants after the workspace connects. Stop and
+unlink remain available independently of the connection.
 
 Read the owner's current agents and shares, including cancelled and closed
 mappings. A prior agent in a mapping's `agent_lineage` is replaced. Display that
@@ -885,6 +917,62 @@ Creation, assignment and decision reassignment accept an agent or department
 ID in `assignee`. The receiver associates work with the selected department.
 A routing answer names an individual agent. No assignment accepts a person ID.
 
+### Workspace setup requests
+
+The personal `assistant:workspace-requests` flag follows `assistant:guild`.
+Require Workspaces, setup, NyxAgent, Guild, the
+[request client](../ENV.md#workspaces) and
+[fleet readiness](../SECURITY_ROLLOUT_READINESS.md). The
+[app API](../API.md#workspace-setup-requests) prepares an ordered list for
+one person. No conversation, model turn or agent decision is involved.
+
+Reject Unicode tag characters (U+E0000 through U+E007F), bidirectional
+formatting controls and control characters other than tabs, carriage returns
+and newlines in reviewed text. Check nested extension keys and values,
+external IDs, URLs before parsing and names returned by Guild. Keep the
+stricter single-line checks for names. The shared check also covers setup
+plan department descriptions and instructions, direct instruction edits
+and template attribution.
+
+Bind the caller’s kind, ID and name at submission. Seal the targets, exact
+body bytes, return link and later results together in `workspace_requests`.
+Render the review from the sealed bytes. Resolve external IDs only from a
+preceding registration or the signed-in person’s own runtime. Read workspace,
+runtime and department names with the owner’s sign-in and verify the IDs.
+Read each workspace once and all other targets concurrently.
+Bind the names and current department revision into the review digest.
+An unreadable target blocks approval until a fresh review succeeds. Only
+a verified revision mismatch ends review. Resolve the targets again and
+compare the digest at approval. Fence the decision against erasure and recheck the
+owner’s session in the same transaction. Audit the caller, decision maker
+and targets without request bodies or answers.
+
+Only a transition from waiting to sending authorizes work. Immediately
+after the approval transaction commits, schedule delivery for that request
+ID. The periodic sweep recovers missed starts and retries. Both claim a due,
+unexpired request with the same 120-second lease and increment its epoch.
+A leased worker sends one entry at a time with its [confirmation](../OIDC.md#first-party-workspaces-token).
+Every attempt checks the active owner, flags and lease. Seal one cutoff
+seven days after approval. Issue each first token before that cutoff and
+save the in-progress entry before sending it. A restart resumes
+the first unresolved entry with a fresh token, identical bytes and key.
+A transport failure, HTTP 401 or 429, server failure or `idempotency_in_flight`
+leaves the entry in progress. Reserve the final hour of the seven-day
+replay window to avoid sending a repeat after Guild forgets the key.
+Keep the entry in progress until the full seven days from its first
+token have elapsed, then stop with an unknown outcome. If the cutoff
+passes before the next entry starts, keep all completed answers and
+fail with `approval_expired`. Stop immediately on a definite refusal.
+Reads and the sweep enforce the active deadline. Cleanup works even
+without the original deployment or an active owner. Set the TTL deadline
+seven days after the active deadline, completion or an owner stop. An
+answer that arrives after the cutoff counts as completion.
+Late cleanup never restarts retention. Never dispatch later entries after
+a refusal or an unknown outcome. Guild checks access at each attempt.
+It refuses approved department updates that raise or remove ceilings,
+and creation with more than ten concurrent runs. Account erasure removes
+the document even during delivery. A late response cannot recreate it.
+
 ### Workspace setup in chat
 
 The personal flag `assistant:workspace-setup` follows
@@ -1094,11 +1182,18 @@ defaults on the page.
 Both draft tools accept optional daily_starts, a number up to 100,000 or
 `unlimited`. Omission preserves an existing draft's choice. The page uses the
 same default on creation. Owners and admins can change the start count and
-credit limits in workspace settings at the current revision. Preserve the
-rolling window and all other limits.
+credit limits in workspace settings at the current revision. They can
+also set `limits.max_depth` (1 to 10 levels below a goal) and
+`limits.max_children` (1 to 100 direct parts per step, open and closed).
+For unset fields the workspace view uses the service defaults of 4 and 20.
+It reports the limits for work created by NyxID agents
+separately in `agent_limits`. Send only edited limits to `updateWorkspace`.
+Preserve the rolling window and all other limits.
 
 In private chat `nyxid__workspace_settings` reads the current limits for
-an entered workspace. Changes use a sealed ten-minute review. The signed-in
+an entered workspace. It accepts `max_depth` and `max_children` in the
+same ranges as the page, alongside starts and spending. Changes use
+a sealed ten-minute review. The signed-in
 owner or administrator clicks once to change any combination of limits.
 In Ask every time this is the approval itself. Auto and Full access show a
 button. The delegated reader can only read, including for decreases.
@@ -1111,6 +1206,9 @@ Require `assistant:workspace-spending-v1` across serving replicas before
 preparing a change to spending in chat. A spending review has separate
 before and after settings without the top-level count fields required by
 older readers. Older reviews of starts retain their original format.
+A review that changes a split limit keeps `split_before` and `split_after`
+alongside a nested `usage` change. Neither of the older formats can read
+that review, so older servers and pages cannot apply only part of it.
 Neither plan storage nor workspace settings need migration.
 
 The server sets the limit when creating the workspace,
@@ -1406,7 +1504,7 @@ on that part share one receipt in the destination chat.
 
 ## Answers from a private chat
 
-Only the owner in the original private NyxBot chat can answer. A human
+Only the owner in the original private chat can answer. A human
 reply to the exact question notice or a new message starting with its
 code supplies the question answer verbatim. The server handles it before
 model admission. No mode or approval is involved. Exclude guest, group,
@@ -1423,7 +1521,11 @@ question, or to Workspaces if the record has gone.
 In the app or a verified private owner channel,
 `nyxid__workspace_answer` with `{}` lists open questions, reviews, routing
 requests and decisions addressed to the person across their active
-memberships. Include workspace-wide questions passed to the member.
+memberships with NyxBot. With a personal specialist the list and drafts
+cover only [workspaces it coordinates](#work-and-return-routing). Recheck
+the share, member and appointment when showing a draft, confirming it,
+sending it and checking the token. Include workspace-wide questions
+passed to the member.
 With agent sharing enabled, use the same request sentences, work,
 department, attribution and creation times as **Needs you**. Combine
 pages oldest first. A permission links to review on the work page.
@@ -1466,7 +1568,8 @@ unavailable and include the direct link to that question.
 Show the workspace, item key and title where applicable, who asked,
 the whole question and the exact proposed answer. For a decision require
 the listed revision and an offered choice. Take the note verbatim from
-the current owner-authored message. Reject retries, forwarded, truncated
+the current owner-authored message. In a specialist chat use that message
+verbatim for questions, review feedback and routing notes too. Reject retries, forwarded, truncated
 and media input. Repeating the same proposal in one turn reuses its
 pending review. Show the consequences of the choice, including the limit and
 reported cost for continuing. Distinguish hidden spend from zero and use
@@ -2559,6 +2662,22 @@ round and verdict separately. Chat joins a single newest-first page of up to
 history and omit feedback from that summary. The page shows newest asks
 first and keeps earlier rounds available through pagination.
 
+The item page sends `edit_work` with the item ID, displayed revision, optional
+`restart` and at least one changed field from `title`, `goal` and
+`acceptance_criteria`. An empty list removes all criteria. Send only these
+text changes to `updateWorkItem` with the revision in `If-Match`. Guild
+checks planning rights and refuses closed work. A signed-in planner may
+edit during an open decision. A stale write returns 412 `changed`.
+The item read reports `edit_work` as `active` while an agent holds the
+run (also when that run cannot be read), `paused` for a paused run and
+`idle` when nobody or a person holds it.
+
+Derive distinct keys for the update and [guidance](#messages-to-a-working-agent)
+from one action key. A successful save returns `ok: true` with `agent` set to
+`none` when no agent holds a run any more, `told` for accepted guidance or
+`not_told` for a delivery failure. Retry the exact edit with the same key. The replayed save supplies
+the same goal, revision and timestamp for the message.
+
 The item page sends `set_review` to replace an existing reviewer or lead
 review. NyxID calls `updateWorkItem` with only `review`, the item revision
 in `If-Match` and the action's idempotency key. The choice is an agent ID,
@@ -2567,7 +2686,10 @@ planning rights, agent access and independence. During `in_review`, Guild
 cancels the open request and asks the replacement in the same round.
 It refuses `none` with 409 `invalid_state`. A stale revision returns 412
 `changed` and the page reads the item again. A 400 or 422 field error under
-`/review` returns `reviewer_unavailable`. A conflict of interest returns
+`/review` returns `reviewer_unavailable` only for `set_review`. When a copy
+inherits an unavailable reviewer, the same field error returns 400
+`copy_reviewer_unavailable` so older pages show a validation message.
+Other actions keep their usual error handling. A conflict of interest returns
 `not_independent`. A permission denial returns 403 `refused` and a missing
 person returns 403 `person_required`.
 
@@ -2816,7 +2938,7 @@ overrides. Do not publish different agent names to the workspace.
 | `nyxid__guild_list_workspaces` | Show up to 25 desired shares with audience, coordinator and a selection tied to the chat, agent, generation and destination. For personal reads include other active memberships with a read-only selection. Include archived memberships after active ones only with `include_archived: true`. Report state and exclude archived memberships from reconnection suggestions. Follow `next_cursor` for more. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. During held work follow `next_cursor` for public descriptions, active departments, their guidance and eligible agents. Page held agents by ID after the last ID shown, independently of live availability. Join continued text in order by department ID. Restart the read if its revision changes between fragments. Never return private resources or key references. |
 | `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. With `q`, search all states by title words or exact key and state what was searched. Normalize keys to uppercase. Both board and chat fill a page across up to five service reads, keeping the cursor even on empty pages. With `month`, read [monthly costs](#activity-and-costs). Keep the same filters for every cursor. |
-| `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure, and separate item and parts costs in private. Missing and inaccessible work look alike. During a held run use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
+| `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure, and separate item and parts costs in private. Missing and inaccessible work look alike. During a held run use `assignment_offset` starting at zero on your own item to read its current title, goal and criteria. Join `assignment_json` pages using `next_assignment_offset` until null. Start over if the revision changes. Use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
 | `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID and optionally its `department_id`. For a part that builds on a completed sibling, set `predecessor` to that part’s key or ID. Show the dependency on the approval. Resolve only a completed direct child of the held parent and seal its ID in `blocked_by`. Its result is available in the next part’s briefing and through the direct blocker read. Show the department on the approval. Verify active membership including the lead before first dispatch. Keep both IDs on the exact request through replay. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
 | `nyxid__guild_send_message` | Send text to one listed contact. During held work this needs no card in any mode. In private chat and a W19 return this is a Change. Auto and Full access send directly. Ask every time shows the recipient, workspace and exact message on one owner card. A message cannot restart work or change access. |
@@ -2843,8 +2965,24 @@ item key, title, ask revision, choices and direct link for
 spending holds and recent outcomes from the visible data. No read grants
 a share, a write or access to an unentered workspace.
 
-Specialists, workers, returns and other eligible turns continue to read
-as the agent. The appointed coordinator has a workspace view.
+In the same private owner turns, the person's own specialist reads as
+the person only in active workspaces where it is the appointed coordinator.
+Intersect its live personal shares with the person's entered memberships
+before listing workspaces, work, agents or questions. Verify the matching
+member, registration and appointment before reading and before release.
+Losing the share, membership or appointment ends access immediately.
+Where it only works, the specialist keeps the ordinary agent's list entry
+and reads, also while it coordinates another workspace. Mark the list and
+the questions incomplete when an appointment could not be checked.
+The local list of possible appointments on the agent is a discovery hint.
+Share reconciliation refreshes it on startup and workspace changes.
+Only verified appointments add a short note to the private turn.
+The turn starts without it when the service does not answer within
+three seconds.
+Setup, settings and recurring work remain with NyxBot.
+
+Ordinary specialists, workers, returns and other eligible turns continue
+to read as the agent. The appointed coordinator has a workspace view.
 Other agents see their involved items and can inspect a direct child of
 their held item. Identify the narrower view even when a page is empty.
 Never request `workspace_read`. Tool listing and search make no calls to
@@ -2908,10 +3046,11 @@ It seals the request with the link, owner and generation, retains the same
 key across retries and clears the ciphertext after binding. The owner
 erasure fence serializes reservations. Count the immutable links themselves
 toward 20 direct children per parent and 100 descendants per root across
-rounds. A goal has at most six levels below it, enough for departments
-below departments and a part that a second department takes over. A new
-workspace gets the same limit; one made earlier keeps its own, narrower
-one. Explain an exhausted part allowance before
+rounds. NyxID agents create work with at most six levels below a goal
+and 20 direct parts per step. The lower of the workspace and item limits
+applies. New workspaces created here start at six levels. Raising the
+workspace limits does not raise the agents' own limits.
+Explain an exhausted part allowance before
 asking for another part. The service can still enforce narrower limits on
 existing items. A repeat of the last reservation on the same turn can
 still retrieve its receipt. Require consistent ancestry and reject an

@@ -850,12 +850,13 @@ The assistant sidebar and collapsed rail show **Workspaces** beside Machines
 when the [personal feature](14-guild.md#assistant-workspaces) is available.
 `/assistant/workspaces` lists memberships with role and ownership. The
 `workspace` search parameter opens the List. It groups work by status
-and shows agents and connection health. List, Board, Map and Activity
-share the same page width, including when Map shows a selected work item.
+and shows agents and connection health. List, Board, Map, Activity
+and an individual work page share the same page width. A work page puts
+goal, result, questions and messages beside plan parts, costs and runs.
 The switch between them has a row of its own under the workspace name and
 keeps its place in every view. From 1280 px the buttons of a view sit beside
 the name, below that they follow the switch.
-The directory and individual work pages use a narrower layout.
+The directory uses a narrower layout.
 The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. **Facts to report** lists the
 [expected values](14-guild.md#expected-values) of open work with readable
@@ -971,14 +972,20 @@ both let the last owner choose **Hand over and leave**. Show a single
 successor by name and leave multiple choices unselected. If only the
 promotion succeeds, say so and require a fresh review before another try.
 
-Workspace settings let an administrator or owner edit starts and, in a
-credit workspace, [spending limits](14-guild.md#assistant-workspaces).
+Workspace settings let an administrator or owner edit starts, how work
+can be split and, in a credit workspace, [spending limits](14-guild.md#assistant-workspaces).
+Show **Levels below a goal** and **Parts of one step** when the server
+supplies the respective [split limits](14-guild.md#workspace-setup-in-chat).
+Explain each field and show the agent limit in the same help text when
+the entered value exceeds it. Preserve existing values outside the editor
+range. Save only edited limits.
 Label the actual rolling window. Show the highest allowed value from the
 deployment meter when available. Only starts offer **No limit**, where
 supported. Manual creation and the setup editor use the existing starts
 range. Show the cost implication and every old and new value on the
-signed-in chat action. Keep a spending review distinct from a start-only
-review so an older page cannot confirm a change it did not display.
+signed-in chat action. Keep reviews that change split limits distinct
+from spending and start-only reviews. A page that cannot display the
+whole change offers no confirmation.
 For work held by a limit, prefer the item's reported limit, its scope, visible use and time
 when room returns. Fall back to the full meters in Activity and work
 details when a precise reason is absent.
@@ -1026,6 +1033,31 @@ the key is unavailable, the line refers to a work item. After ten minutes
 the line shows a future handoff time and the contact's name when available.
 If the contact made the request, the line says when it ends without an answer.
 The line updates at both deadlines without a reload.
+
+On open work, show **Edit** to a planner in a writable workspace when the
+item has a revision and the server reports `edit_work`. The dialog keeps
+the title, goal and individual acceptance criteria at the opened revision.
+On a conflict show the latest text alongside the draft. Let the person
+keep their changes against the new revision before saving again. Closing
+the dialog with Escape or a click beside it keeps the draft while the item
+stays open; **Back** drops it. If a later read of the item, the workspace
+or the work list fails, show the problem with **Retry** and keep the page
+and the draft. A refused read closes them. If the work ends meanwhile, say
+so and disable **Save**.
+
+**Start again with the new text** is available, and chosen at first, during an active
+run of an agent. Without it the agent gets the change as a message and
+continues. If the agent takes no messages, say that it gets the new text on
+its next run. Offer no new start when a person holds the run.
+A newer revision with the same text needs no review.
+For a paused run explain that the agent gets the change on its next run.
+If delivery fails after saving, say the text was saved and offer **Tell
+the agent again** with the original request and key. See
+[Messages to a working agent](14-guild.md#messages-to-a-working-agent).
+
+A private chat edit shows the work key, revision, exact proposed text and
+any restart request. Show an empty criteria list as removal. Only the
+signed-in person's click on the button or approval card saves the edit.
 
 On open work with a known reviewer or lead review and a revision, the
 originator, department lead, administrator or owner can **Change reviewer**
@@ -1098,6 +1130,12 @@ grant has ended and stopping is done. For other unknown values show **Unavailabl
 On the page and in chat, keep **Unlink** available for an active link and
 **Stop taking work** for a reported active grant, even with unfamiliar access.
 
+Before agent selection, explain when an administrator must connect CMA or
+when the connection is disabled. Keep stop and unlink available. Offer
+**Connect CMA** to workspace owners and administrators for earlier links.
+If confirmation will connect CMA, say so alongside the rules on the page,
+in chat and during setup.
+
 A CMA action card loads its review from the signed-in owner's session. Link and
 renewal require explicit agreement to the current preset and show the same
 expiry, owner-only access and two privacy notices as the page. In Ask every
@@ -1113,6 +1151,42 @@ requires its own publication decision. After the workspace is created, the propo
 the personal link decision with duration and date. Pending or paused registration
 is distinct from an outstanding permission. Retry only checks registration.
 
+### Workspace setup requests
+
+A signed-in person with `assistant:workspace-requests` opens
+`/assistant/workspace-requests/{id}` to [review a set of requests](../API.md#workspace-setup-requests).
+The page shows the same missing page for an unknown ID, another person’s
+ID or a disabled feature. It names the app or agent key that asks, or NyxID
+itself, and lists the requests in order. Each entry explains the change and
+shows its targets and every body field as plain text. The page pairs each
+workspace ID and direct computer ID with its name. For an external computer
+ID, the connection names the new or existing computer it refers to.
+The page shows permissions in words, push addresses and instructions in
+full, and unfamiliar fields by name with their original values. It receives
+no signing secrets or workspace responses.
+
+Department limits use readable labels with units for time and spending.
+Creating a department without a simultaneous run limit shows the default
+of 10. An update shows only the changes requested, including explicit
+`null` values that remove limits.
+
+While the request waits, **Approve** and **Decline** apply to the entire
+list. Waiting requests expire after 24 hours. If a workspace, computer or
+department cannot be read, the affected request identifies each unreadable
+target by ID. A missing registration shows the external computer ID.
+In either case, or whenever the review has no digest, the page offers
+**Reload** and **Decline** only. A confirmed change to a department’s
+revision ends the request as **Failed** with neither decision available.
+
+Approval sends the digest of the visible review. Both buttons stay disabled
+while the decision is in flight. A changed review loads again and needs a
+new decision. The page follows delivery while NyxID sends the requests and
+shows the status of each entry. A failure distinguishes a refusal, a changed
+revision, an unknown outcome and an expired approval. If approval expires,
+the page says whether anything was sent and asks for a new request only
+for the unsent entries. After a decision, a valid `return_to` offers
+**Return to the connected app**. Only a press leaves the page.
+
 ### Proposals in private NyxBot chat
 
 A [workspace answer](14-guild.md#answers-from-a-private-chat) shows its
@@ -1126,7 +1200,9 @@ Render only the server’s confirmed outcome as success.
 
 With the personal `assistant:workspace-setup`, Workspaces and NyxAgent
 features enabled, a private NyxBot thread shows its server proposals below
-the transcript. The most recent proposal opens first. Wait for history.
+the transcript. The most recent proposal opens first. A private personal
+specialist chat also shows the owner's [answer cards](14-guild.md#answers-from-a-private-chat)
+for workspaces the specialist coordinates. Wait for history.
 A negative `workspace_cards` hint skips the list until a new history or a
 workspace event indicates a possible card. Missing hints retain compatibility
 with older servers. Workspace changes wake the affected chat and pending
@@ -1297,6 +1373,9 @@ or decision addressed to this person links to its action on the work page.
 The decision dialog shows the reason, including a spending limit, and any
 details before the person chooses an option.
 The List shares the Board's open question read and automatic page limit.
+Everyone who can read the workspace sees open requests to agents in List,
+including viewers and readers of stopped workspaces. Only people who can
+act see **Needs you**, **Waiting for you** and the response controls.
 
 At the top of List, **Needs you** shows each request once, oldest first.
 It closes when empty. Each row gives the request, when it arrived, any
@@ -1377,9 +1456,10 @@ With no coordinator, show unplaced requests above the departments.
 For a personal request, **Waiting for you** opens the same **Review**
 action as the List, even when the work is outside the recent pages.
 Keep the worker's own task and agent-directed waits on the worker.
-In both Team views, an agent with no higher priority status shows the oldest
-open request addressed to it, with the same time and handoff as List and a
-count of additional requests. A running job or active run takes precedence.
+In both Team views, show the oldest open request addressed to an agent
+below its state, with the same time and handoff as List and a count of
+additional requests. Keep the request visible while the agent is busy,
+waiting, disabled, disconnected or offline. Omit **Idle** on a request.
 An agent without its own task links to the requested item. A review count
 alone shows **Review requested**.
 
@@ -1492,6 +1572,8 @@ Resume both warn that actions the agent already took may repeat. An open decisio
 offers only its supplied choices. Reassignment and routing require a worker.
 **Use as new work** on a closed item shows the goal, criteria, review
 and expected values. Choose a fresh recipient and optional due date.
+If the original reviewer is unavailable, return to the workspace and
+choose **Create work**. A fresh item does not inherit the review.
 The new item links to its source when that reference can be read.
 The private chat review uses the same form or offers **Start again**
 for eligible failures.

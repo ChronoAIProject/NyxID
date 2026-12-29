@@ -390,6 +390,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner},
         ),
         (
+            m::workspace_request::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
+        (
             m::workspace_proposal::COLLECTION_NAME,
             doc! {"user_id":owner},
         ),
@@ -589,8 +593,8 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     rows
 }
 
-// Transfer receipts, Guild registration, work attempts, GitHub hooks and templates each require inventory repair.
-pub(crate) const EFFECTIVE_LOCAL_INVENTORY_REVISION: u32 = LOCAL_INVENTORY_REVISION + 5;
+// Transfer receipts, Guild registration, work attempts, GitHub hooks, templates and setup requests each require inventory repair.
+pub(crate) const EFFECTIVE_LOCAL_INVENTORY_REVISION: u32 = LOCAL_INVENTORY_REVISION + 6;
 
 /// Return the owner field paths used by the inventory filters. This is kept
 /// next to the filters so registry drift cannot silently change the orphan

@@ -3,11 +3,12 @@
 //! For `wasm32-unknown-unknown`, turn off default features, enable `browser` and `rust-crypto`,
 //! and supply a [transport](Builder::transport) for your page. Use a [public client](Client::public).
 //!
-//! A server meets NyxID in up to four ways. Use the ones that you need.
+//! Use the checks that match your request.
 //!
 //! | The request has | Check it with |
 //! | --- | --- |
 //! | `X-NyxID-Identity-Token`, which NyxID's proxy adds | [`NyxId::identity`] |
+//! | `X-NyxID-Delegation-Token`, to act for the subject | [`NyxId::delegation`] |
 //! | `Authorization: Bearer` with an access token | [`NyxId::access_token`], then [`NyxId::confirm`] |
 //! | `Authorization: Bearer` with an agent key | [`NyxId::agent_key`] |
 //! | A browser that wants to sign in | [`NyxId::start_sign_in`] and [`NyxId::finish_sign_in`] |
@@ -52,7 +53,9 @@ mod transport;
 
 pub use ask::{AgentKeyAnswer, Check, LiveToken, Membership, Profile, Role};
 pub use error::{Error, NoAnswer, Refusal, SettingsError};
-pub use headers::{IDENTITY_HEADER, bearer, identity_token, is_agent_key};
+pub use headers::{
+    DELEGATION_HEADER, IDENTITY_HEADER, bearer, delegation_token, identity_token, is_agent_key,
+};
 pub use keys::Jwks;
 pub use nyxid::{Builder, Client, Endpoint, NyxId, Service};
 pub use once::{InMemory, SeenOnce, StoreUnavailable};
@@ -62,7 +65,7 @@ pub use sign_in::{
     Callback, Expected, IdToken, Person, Prompt, SignIn, SignInMemory, SignInRequest, SignedIn,
     Tokens, verify_id_token,
 };
-pub use tokens::{Accepted, AccessToken, Assertion, Identity};
+pub use tokens::{Accepted, AccessToken, Assertion, Delegation, DelegationOrigin, Identity};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use transport::on_page;
 pub use transport::{ResponseFuture, Transport};

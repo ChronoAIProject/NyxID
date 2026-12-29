@@ -1,4 +1,4 @@
-//! Shared proof for a private personal NyxBot turn. Neither delegated
+//! Shared proof for a private personal turn. Neither delegated
 //! credential ever leaves its GET reader.
 use super::*;
 use crate::services::{
@@ -41,11 +41,17 @@ pub(crate) async fn visible(db: &Database, chat: &ChatAuthority) -> AppResult<bo
 }
 
 pub(crate) async fn source(db: &Database, chat: &ChatAuthority) -> AppResult<Option<String>> {
-    if !chat.is_orchestrator()
-        || chat.guild.is_some()
-        || chat.guest
-        || !active(db, &chat.user_id).await?
-    {
+    if !chat.is_orchestrator() {
+        return Ok(None);
+    }
+    report_source(db, chat).await
+}
+
+pub(crate) async fn report_source(
+    db: &Database,
+    chat: &ChatAuthority,
+) -> AppResult<Option<String>> {
+    if chat.guild.is_some() || chat.guest || !active(db, &chat.user_id).await? {
         return Ok(None);
     }
     Box::pin(goals::private_owner(db, chat)).await
@@ -57,7 +63,12 @@ async fn check(
     expected: Option<&str>,
     purpose: &str,
 ) -> Result<String> {
-    let binding = source(&state.db, chat).await?.ok_or(Error::Refused)?;
+    let binding = if purpose == FACTS {
+        report_source(&state.db, chat).await?
+    } else {
+        source(&state.db, chat).await?
+    }
+    .ok_or(Error::Refused)?;
     if state.shutdown.is_draining() || expected.is_some_and(|prior| prior != binding) {
         return Err(Error::Refused);
     }
@@ -184,6 +195,9 @@ pub(crate) struct Facts<'a> {
     token: header::HeaderValue,
     binding: String,
     directory: Directory,
+    appointments: Option<Vec<goals::coordinator::Appointment>>,
+    /// A workspace whose appointment could not be checked is missing.
+    unchecked: bool,
 }
 
 fn allowed(operation: &str) -> bool {
@@ -213,14 +227,41 @@ impl<'a> Facts<'a> {
         chat: &'a ChatAuthority,
         expected: &str,
     ) -> Result<Self> {
+        // Setup, management and template callers never accept a specialist.
+        if !chat.is_orchestrator() {
+            return Err(Error::Refused);
+        }
+        Box::pin(Self::report(state, chat, expected)).await
+    }
+
+    pub(crate) async fn report(
+        state: &'a AppState,
+        chat: &'a ChatAuthority,
+        expected: &str,
+    ) -> Result<Self> {
         let binding = check(state, chat, Some(expected), FACTS).await?;
+        let mut unchecked = false;
+        let appointments = if chat.is_orchestrator() {
+            None
+        } else {
+            let (appointed, complete) = Box::pin(goals::coordinator::appointments(state, chat))
+                .await
+                .map_err(|_| Error::Refused)?;
+            if appointed.is_empty() {
+                return Err(Error::Missing);
+            }
+            unchecked = !complete;
+            Some(appointed)
+        };
         let token = bearer(state, chat, FACTS)?;
-        let directory = Self::directory(state, chat, &token).await?;
+        let directory = Self::directory(state, chat, &token, appointments.as_deref()).await?;
         Ok(Self {
             state,
             chat,
             token,
             binding,
+            appointments,
+            unchecked,
             directory,
         })
     }
@@ -252,6 +293,7 @@ impl<'a> Facts<'a> {
         state: &AppState,
         chat: &ChatAuthority,
         token: &header::HeaderValue,
+        appointments: Option<&[goals::coordinator::Appointment]>,
     ) -> Result<Directory> {
         let mut d: Directory = Self::get(state, token, "getMe", None, None, &()).await?;
         if d.person_present || d.subject != chat.user_id || d.memberships.len() > 1000 {
@@ -265,9 +307,44 @@ impl<'a> Facts<'a> {
         {
             return Err(Error::Refused);
         }
+        if let Some(allowed) = appointments {
+            d.memberships.retain(|m| {
+                allowed.iter().any(|a| {
+                    a.matches(m.workspace_id.as_str(), m.member_id.as_str())
+                        && a.info.name == m.workspace_name
+                })
+            });
+            if d.memberships.len() != allowed.len() {
+                return Err(Error::Refused);
+            }
+        }
         Ok(d)
     }
+
+    pub(crate) fn appointment(
+        &self,
+        workspace: &str,
+        member: &str,
+    ) -> Option<&goals::coordinator::Appointment> {
+        self.appointments
+            .as_ref()?
+            .iter()
+            .find(|a| a.matches(workspace, member))
+    }
+
     pub(crate) async fn choices(&self, include_archived: bool) -> Result<Choices<'_>> {
+        if self.appointments.is_some() {
+            // The runtime has already verified active membership and state.
+            return Ok(Choices {
+                rows: self
+                    .memberships()
+                    .iter()
+                    .map(|m| (m, Lifecycle::Active))
+                    .collect(),
+                partial: self.partial(),
+                skip_shares: Default::default(),
+            });
+        }
         self.directory.choices(self.state, include_archived).await
     }
 
@@ -275,12 +352,25 @@ impl<'a> Facts<'a> {
         &self.directory.memberships
     }
     pub(crate) fn partial(&self) -> bool {
-        self.directory.partial
+        self.directory.partial || self.unchecked
     }
     // Check membership again after collecting the data. In particular, a
     // leave and rejoin is a different member even if the subject is unchanged.
     pub(crate) async fn finish(self) -> Result<()> {
-        let now = Self::directory(self.state, self.chat, &self.token).await?;
+        if let Some(appointments) = &self.appointments {
+            for appointment in appointments {
+                Box::pin(appointment.recheck(self.state))
+                    .await
+                    .map_err(|_| Error::Refused)?;
+            }
+        }
+        let now = Self::directory(
+            self.state,
+            self.chat,
+            &self.token,
+            self.appointments.as_deref(),
+        )
+        .await?;
         if now != self.directory {
             return Err(Error::Refused);
         }
@@ -301,7 +391,16 @@ impl<'a> Facts<'a> {
             &(),
         )
         .await?;
-        if info.id != place.workspace_id || info.name != place.workspace_name {
+        if info.id != place.workspace_id
+            || info.name != place.workspace_name
+            || (self.appointments.is_some()
+                && (info.state != Lifecycle::Active
+                    || self
+                        .appointment(info.id.as_str(), place.member_id.as_str())
+                        .is_none_or(|a| {
+                            a.info.coordinator != info.coordinator || a.info.owner != info.owner
+                        })))
+        {
             return Err(Error::Refused);
         }
         Ok(WorkspaceFacts {

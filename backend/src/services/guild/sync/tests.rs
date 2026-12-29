@@ -245,6 +245,9 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 .collect();
             json!({"items":items})
         } else if path == format!("/v1/workspaces/{wsp}") {
+            if wsp == other && stub.worker.other_unreadable.load(Ordering::SeqCst) {
+                return Json(json!({"malformed":true}));
+            }
             let stopped = stub
                 .worker
                 .stopped
@@ -267,7 +270,7 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 None => json!({"type":"person","id":stub.owner}),
             };
             json!({"id":wsp,"revision":1,"name":if wsp==other{"Studio"}else{"Test"},"owner":owner,"stopped":stopped,
-                "coordinator":*stub.worker.coordinator.lock().unwrap(),
+                "coordinator":if wsp == other && stub.worker.split_coordinator.load(Ordering::SeqCst) { Some(format!("agt_{:026}", 2)) } else { stub.worker.coordinator.lock().unwrap().clone() },
                 "state":state,"key_prefix":"T","escalation_contact":member,"spend_unit":"credit",
                 "limits":{},"created_at":now,"updated_at":now})
         } else if path == format!("/v1/workspaces/{wsp}/members") {

@@ -48,6 +48,26 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
             index(doc! {"shares.organization_id":1}),
         ])
         .await?;
+    db.collection::<Document>(crate::models::workspace_request::COLLECTION_NAME)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"user_id":1,"client":1,"key":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            index(doc! {"user_id":1,"created_at":-1}),
+            index(doc! {"state":1,"due_at":1}),
+            index(doc! {"state":1,"expires_at":1}),
+            index(doc! {"secret_until":1}),
+            IndexModel::builder()
+                .keys(doc! {"purge_at":1})
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(std::time::Duration::ZERO)
+                        .build(),
+                )
+                .build(),
+        ])
+        .await?;
     db.collection::<Proposal>(COLLECTION_NAME)
         .create_indexes([
             index(doc! {"user_id":1,"_id":1}),
@@ -641,8 +661,18 @@ pub(super) async fn draft_share(
         return Err(Error::Refused);
     }
     let (name, policy) = if let Some(local) = registration::agent(db, owner, id).await? {
-        if args.get("mode").is_some() || args.get("tools").is_some() {
-            return Err(Error::Invalid);
+        if let Some(field) = ["tools", "mode"]
+            .into_iter()
+            .find(|f| args.get(f).is_some())
+        {
+            return Err(Error::Plan {
+                path: field.into(),
+                reason: "organization_agents_only",
+                hint: Some(
+                    "Leave this out for a personal agent. Its owner chooses it in the sharing dialog. A coordinator gets the right to create work when it is appointed."
+                        .into(),
+                ),
+            });
         }
         (local.name, None)
     } else {

@@ -12,7 +12,7 @@ import { useFeature } from "@/hooks/use-feature-flag";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
-import { date, result, actions, feedback, when, knownLink, ending } from "./workspace-cma-link";
+import { date, result, actions, connectionNotice, feedback, when, knownLink, ending } from "./workspace-cma-link";
 
 const path = "/assistant/nyxagent/workspaces/cma-agents";
 const row = result.extend({
@@ -24,7 +24,10 @@ const row = result.extend({
     may_start: z.object({ allowed: z.boolean(), obstacles: z.array(z.string()) }).nullable(),
   }).nullable(),
 });
-const page = z.object({ items: z.array(row).max(8), next_cursor: z.string().nullable(), now: date });
+const page = z.object({
+  items: z.array(row).max(8), next_cursor: z.string().nullable(), now: date, connection: z.string().nullish(),
+});
+const connected = z.object({ ok: z.literal(true) });
 type Agent = z.infer<typeof row>;
 type Action = "link" | "renew" | "stop" | "unlink";
 type Props = { board: Board; name: string; stopped: boolean };
@@ -66,13 +69,14 @@ function status(agent: Agent) {
   return t("May start work until {{date}}", { date: when(grant.expires_at) });
 }
 
-export function CmaTerms({ preset }: { preset: Agent["preset"] }) {
+export function CmaTerms({ preset, connects }: { preset: Agent["preset"]; connects?: boolean }) {
   return <>
     <div className="space-y-1">
       <p>{preset === "guarded" ? t("Guarded · Starts read-only and asks when an action needs more.")
         : preset === "autonomous" ? t("Full access · Never asks.") : t("CMA hasn’t reported this agent’s rules.")}</p>
       <p className="type-secondary text-text-secondary">{t("Change these rules in the agent’s settings in CMA. Auto and Ask every time aren’t available for CMA agents.")}</p>
     </div>
+    {connects && <p>{t("Confirming also connects CMA to this workspace.")}</p>}
     <p>{t("Only you can give this agent work.")}</p>
     <div className="space-y-2 rounded-xl border border-line p-3">
       <p>{t("Earlier chats with this agent can influence its work. Later chats can see it. Consider using a separate agent.")}</p>
@@ -81,7 +85,8 @@ export function CmaTerms({ preset }: { preset: Agent["preset"] }) {
   </>;
 }
 
-function Review({ agent, now, action, send, pending, back }: {
+function Review({ agent, now, action, send, pending, back, connects }: {
+  connects: boolean;
   agent: Agent; now: string; action: Action; send: (body: object) => void; pending: boolean; back: () => void;
 }) {
   const { register, watch, setValue, handleSubmit } = useAppForm({ defaultValues: { days: "30", accept: false } });
@@ -94,7 +99,7 @@ function Review({ agent, now, action, send, pending, back }: {
   })}>
     <p className="type-secondary-emphasis [overflow-wrap:anywhere]"><bdi>{agent.name}</bdi></p>
     {giving ? <>
-        <CmaTerms preset={agent.preset} />
+        <CmaTerms preset={agent.preset} connects={connects} />
         <Label className="block space-y-1">
           <span>{t("Permission lasts for")}</span>
           <NativeSelect {...register("days")}>
@@ -137,9 +142,12 @@ function Inventory({ board, stopped }: Props) {
   });
   const change = useMutation({
     retry: false, gcTime: 0,
-    mutationFn: async (body: object) => result.parse(await assistantJson(path, {
-      method: "POST", authorityGuard, reportErrors: false, body: { workspace: board.workspace, ...body },
-    })),
+    mutationFn: async (body: object) => {
+      const response = await assistantJson(path, {
+        method: "POST", authorityGuard, reportErrors: false, body: { workspace: board.workspace, ...body },
+      });
+      return "action" in body && body.action === "connect" ? connected.parse(response) : result.parse(response);
+    },
     onSuccess: async () => { choose(undefined); await query.refetch(); },
   });
   const error = change.error ?? query.error;
@@ -149,8 +157,15 @@ function Inventory({ board, stopped }: Props) {
   </div>;
   if (query.isPending || change.isPending || (query.isFetching && !query.isFetchingNextPage))
     return <p role="status">{t("Loading…")}</p>;
-  if (choice) return <Review {...choice} pending={change.isPending} back={() => choose(undefined)} send={change.mutate} />;
+  const connection = query.data?.pages.at(-1)?.connection;
+  if (choice) return <Review {...choice} connects={connection === "connect"} pending={change.isPending} back={() => choose(undefined)} send={change.mutate} />;
+  const blocked = connection && connection !== "connect";
   return <div className="space-y-4">
+    {blocked && <p role="status" className="type-body">{connectionNotice(connection) ?? t("Unavailable")}</p>}
+    {!stopped && connection === "connect" && <div className="space-y-2">
+      <p className="type-body">{t("Linking an agent connects CMA to this workspace. You can also connect CMA for agents already linked.")}</p>
+      <Button variant="secondary" size="sm" onClick={() => change.mutate({ action: "connect" })}>{t("Connect CMA")}</Button>
+    </div>}
     {query.data?.pages.map(({ items, now }) => items.map(agent => {
       const { share, grant } = agent;
       const known = knownLink(agent);
@@ -158,7 +173,7 @@ function Inventory({ board, stopped }: Props) {
       const active = known && grant?.state === "active";
       const controls: Action[] = [];
       if (!agent.replaced) {
-        if (known && !stopped && share?.state !== "closed" &&
+        if (known && !stopped && !blocked && share?.state !== "closed" &&
           (!grant || (grant.end?.phase === "done" && agent.renewable))) controls.push(linked && grant ? "renew" : "link");
         if (grant?.state === "active") controls.push("stop");
         if (linked) controls.push("unlink");

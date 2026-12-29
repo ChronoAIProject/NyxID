@@ -2328,6 +2328,21 @@
       }
     }
   ],
+  "workspace_requests": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "client": "fixture-value",
+      "key": "fixture-value",
+      "digest": "fixture-value",
+      "state": "waiting",
+      "generation": 1,
+      "epoch": 0,
+      "sealed": {"$binary": {"base64": "AQ==", "subType": "00"}},
+      "created_at": {"$date": {"$numberLong": "1700000000000"}},
+      "expires_at": {"$date": {"$numberLong": "1700086400000"}}
+    }
+  ],
   "workspace_templates": [
     {
       "_id": "fixture-value",

@@ -595,6 +595,10 @@ impl std::fmt::Debug for MachineHandoff {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveTurn {
+    /// Authenticated first-party human origin. Older and internally started
+    /// turns carry no evidence for a personal CMA decision.
+    #[serde(default)]
+    pub first_party_owner: bool,
     /// Hosted links issued during this turn, retained independently of activity eviction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connect_links: Vec<HostedConnectReference>,

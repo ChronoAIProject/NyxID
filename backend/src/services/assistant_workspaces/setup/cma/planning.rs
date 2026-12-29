@@ -196,7 +196,7 @@ pub(crate) async fn decision(
             json!({"review":review,"version":head.generation,"digest":head.digest,"workspace":ws,"agent":agent,
             "agent_name":current["agent_name"],"workspace_name":current["workspace_name"],"preset":current["preset"],
             "active_until":if active{current["grant"]["expires_at"].clone()}else{Value::Null},
-            "can_confirm":valid,"closed":current["share"]["state"]=="closed",
+            "can_confirm":valid,"connects":current["connects"],"closed":current["share"]["state"]=="closed",
             "stopping":current["grant"]["end"]["phase"]=="stopping","now":Utc::now()}),
         );
     };
@@ -209,6 +209,9 @@ pub(crate) async fn decision(
         format!("creation.steps.{slot}.result"):null},
     );
     let rows = state.db.collection::<Proposal>(COLLECTION_NAME);
+    if rows.find_one(fence.clone()).await?.is_none() {
+        return Err(Error::Changed);
+    }
     let result = if let Some(expires_at) = choice.expires_at {
         let action = if current["grant"].is_null() {
             "link"
@@ -220,11 +223,15 @@ pub(crate) async fn decision(
             "preset":approved["cma_preset"],"expires_at":expires_at}),
         )
         .map_err(|_| Error::Invalid)?;
-        if rows.find_one(fence.clone()).await?.is_none() {
-            return Err(Error::Changed);
-        }
         Box::pin(links::change_from(state, auth, request, Some(id))).await?
     } else {
+        // An older permission can still be waiting for its runtime.
+        Box::pin(links::change(
+            state,
+            auth,
+            links::Decision::Connect { workspace: ws },
+        ))
+        .await?;
         current
     };
     if result["share"]["state"] != "active"

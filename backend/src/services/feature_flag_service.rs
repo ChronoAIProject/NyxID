@@ -450,6 +450,13 @@ const WORKSPACE_SETUP_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const WORKSPACE_REQUESTS_FLAG_KEY: &str = "assistant:workspace-requests";
+const WORKSPACE_REQUESTS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACE_REQUESTS_FLAG_KEY,
+    description: "Review and approve exact workspace setup requests from apps and personal agent keys.",
+    default_enabled: false,
+};
+
 pub const WORKSPACE_TEMPLATES_FLAG_KEY: &str = "assistant:workspace-templates";
 const WORKSPACE_TEMPLATES_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: WORKSPACE_TEMPLATES_FLAG_KEY,
@@ -700,6 +707,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_GUILD_FLAG,
     WORKSPACES_FLAG,
     WORKSPACE_SETUP_FLAG,
+    WORKSPACE_REQUESTS_FLAG,
     WORKSPACE_TEMPLATES_FLAG,
     WORKSPACE_CMA_FLAG,
     WORKSPACE_ORG_AGENTS_FLAG,
@@ -799,6 +807,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_GUILD_FLAG,
     WORKSPACES_FLAG,
     WORKSPACE_SETUP_FLAG,
+    WORKSPACE_REQUESTS_FLAG,
     WORKSPACE_TEMPLATES_FLAG,
     WORKSPACE_CMA_FLAG,
     WORKSPACE_ORG_AGENTS_FLAG,
@@ -855,6 +864,7 @@ pub fn find_flag(key: &str) -> Option<&'static FeatureFlagDef> {
 const FOLLOWED_FLAGS: &[(&str, &str)] = &[
     (WORKSPACES_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
     (WORKSPACE_SETUP_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
+    (WORKSPACE_REQUESTS_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
     (WORKSPACE_ORG_AGENTS_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
 ];
 
@@ -3556,6 +3566,10 @@ mod tests {
 
     #[test]
     fn every_workspace_flag_follows_guild_and_no_chain_exists() {
+        assert_eq!(
+            followed_flag("assistant:workspace-requests"),
+            Some(ASSISTANT_GUILD_FLAG_KEY)
+        );
         // Chat previews and the separate CMA principal rollout are independent.
         let others = [
             ASSISTANT_GUILD_FLAG_KEY,
@@ -4416,6 +4430,7 @@ mod tests {
                 "assistant:guild",
                 "assistant:workspaces",
                 "assistant:workspace-setup",
+                "assistant:workspace-requests",
                 "assistant:workspace-templates",
                 "assistant:workspace-cma-agents",
                 "assistant:workspace-org-agents",

@@ -45,6 +45,7 @@ async fn retained_fixture(f: &Family, k: &EncryptionKeys, current: bool) -> (Doc
             }
             Adapter::GuildRun => {
                 let (phase, empty, purpose) = match f.entry.collection {
+                    "workspace_requests" => ("sending", "waiting", "approved"),
                     "workspace_templates" => ("template", "template", "template"),
                     "workspace_proposals" => ("proposal", "head", "proposal"),
                     "guild_reviews" => ("pending", "decided", "review"),
@@ -52,8 +53,14 @@ async fn retained_fixture(f: &Family, k: &EncryptionKeys, current: bool) -> (Doc
                     "guild_links" => ("creating", "ended", "create"),
                     _ => ("finishing", "ended", "finish"),
                 };
-                row.extend(doc! {"phase":phase, "generation":1_i64});
-                absent.insert("phase", empty);
+                let field = if f.collection() == "workspace_requests" {
+                    "state"
+                } else {
+                    "phase"
+                };
+                row.insert(field, phase);
+                row.insert("generation", 1_i64);
+                absent.insert(field, empty);
                 path.extend([purpose, "1"]);
                 plain = b"{}".to_vec();
             }
@@ -252,7 +259,7 @@ async fn retained_storage_registry_matrix() {
                     | Adapter::GeminiCallSignature
             ) || matches!(
                 f.collection(),
-                "platform_public_turns" | "workspace_templates"
+                "platform_public_turns" | "workspace_templates" | "workspace_requests"
             );
             assert_eq!(!cleared.findings.is_empty(), required, "{}", f.collection());
             for &field in f.entry.fields {
@@ -285,8 +292,14 @@ async fn retained_storage_registry_matrix() {
             }
         }
     }
-    assert_eq!(seen.len(), 17);
+    assert_eq!(seen.len(), 18);
     assert!(seen.contains("workspace_templates"));
+    assert!(seen.contains("workspace_requests"));
+    assert!(
+        family("workspace_requests", "sealed")
+            .source_companions
+            .contains(&"state")
+    );
     assert!(seen.contains("guild_reviews"));
     assert!(seen.contains("guild_answers"));
     assert!(seen.contains("guild_links"));
