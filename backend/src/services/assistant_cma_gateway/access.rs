@@ -191,21 +191,21 @@ impl Review {
         format!("{}|{context}", self.proposal(row))
     }
 
-    fn pending(&self, args: &Value, approve: bool) -> Result<&Request, ToolResult> {
+    fn pending(&self, args: &Value, approve: bool) -> Result<&Request, Box<ToolResult>> {
         let row = self
             .requests
             .iter()
             .find(|r| args["request_id"] == r.id)
-            .ok_or_else(changed)?;
+            .ok_or_else(|| Box::new(changed()))?;
         if row.status != "pending" {
             let proposal = args["snapshot"].as_str().and_then(|s| s.split_once('|'));
             if proposal.is_some_and(|(id, _)| id == self.proposal(row)) {
-                return Err(receipt(row, approve));
+                return Err(receipt(row, approve).into());
             }
-            return Err(changed());
+            return Err(changed().into());
         }
         if args["snapshot"] != self.snapshot(row) {
-            return Err(changed());
+            return Err(changed().into());
         }
         Ok(row)
     }
@@ -280,7 +280,7 @@ pub(in crate::services) async fn execute(
     let review = Review::read(gateway, owner, agent).await?;
     let row = match review.pending(args, approve) {
         Ok(row) => row,
-        Err(result) => return Ok(result),
+        Err(result) => return Ok(*result),
     };
     let action = if approve { "approve" } else { "deny" };
     let mut services = review.existing.clone();
@@ -355,7 +355,7 @@ pub(in crate::services) async fn execute(
     // the retry here, even if the card has already been consumed.
     let latest = Review::read(gateway, owner, agent).await?;
     if let Err(result) = latest.pending(args, approve) {
-        return Ok(result);
+        return Ok(*result);
     }
     // Recheck the private owner turn after the final read and immediately
     // before constructing the person-signed request.
