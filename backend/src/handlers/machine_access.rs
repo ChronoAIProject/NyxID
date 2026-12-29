@@ -280,17 +280,19 @@ pub async fn request_context(
     else {
         return Err(AppError::MachineBrowserUnavailable);
     };
+    use crate::services::assistant_card_text::label;
     let summary = if requested == "shared_legacy" {
         format!(
             "Approve shared legacy access for {} on {}. {}",
-            agent.name,
-            option.name,
+            label(&agent.name),
+            label(&option.name),
             nyxid_machine::context::SHARED_LEGACY_WARNING
         )
     } else {
         format!(
             "Separate workspace and browser for {} on {}. These contexts share the host kernel. Use a separate machine container or VM per agent for stronger isolation.",
-            agent.name, option.name
+            label(&agent.name),
+            label(&option.name)
         )
     };
     let row = crate::services::assistant_acknowledgement_service::request_machine_context(
@@ -518,6 +520,7 @@ pub async fn native(
             false
         };
         if !approved {
+            use crate::services::assistant_card_text as display;
             let login_scope = selection.saved_login_ids.as_ref().map_or_else(
                 || "inherit the agent's saved-login grants".to_owned(),
                 |ids| format!("limit saved logins to {} selected", ids.len()),
@@ -527,17 +530,43 @@ pub async fn native(
             } else {
                 ""
             };
+            let capabilities = selection.capabilities;
+            let allowed = [
+                ("commands", capabilities.shell),
+                ("files", capabilities.files),
+                ("browser", capabilities.browser),
+                ("computer control", capabilities.computer),
+                ("developer browser", capabilities.developer_browser),
+            ]
+            .into_iter()
+            .filter_map(|(name, enabled)| enabled.then_some(name))
+            .collect::<Vec<_>>();
+            let scope = if allowed.is_empty() {
+                "No capabilities".to_owned()
+            } else {
+                format!("Allow {}", allowed.join(", "))
+            };
             receipt_summary = format!(
-                "Change {} on machine {}: shell={}, files={}, browser={}, computer={}, developer browser={}; {}. Current work for this agent on this machine will stop.{mode_note}",
-                agent.name,
-                machine.name,
-                selection.capabilities.shell,
-                selection.capabilities.files,
-                selection.capabilities.browser,
-                selection.capabilities.computer,
-                selection.capabilities.developer_browser,
-                login_scope
+                "Change machine access for {}\nMachine · {}\n{scope}\n{login_scope}. Current work for this agent on this machine will stop.{mode_note}",
+                display::label(&agent.name),
+                display::label(&machine.name)
             );
+            if let Some(ids) = selection
+                .saved_login_ids
+                .as_ref()
+                .filter(|ids| !ids.is_empty())
+            {
+                let names = Box::pin(display::Names::load(
+                    &state.db,
+                    &chat.user_id,
+                    &json!({"logins":ids}),
+                ))
+                .await?;
+                for id in ids {
+                    let label = names.get("login", id).unwrap_or("Unavailable");
+                    receipt_summary.push_str(&format!("\nSign-in · {label}"));
+                }
+            }
             if chat.is_orchestrator() {
                 let gate = acks::confirmation_needed(
                     &state.db,
@@ -598,7 +627,7 @@ pub async fn native(
                         &state.db, chat, acks::Request {
                             kind: "machine", service: Some((node, node, &machine.name)),
                             tool: Some(tool), arguments: Some(args),
-                            summary: &format!("{receipt_summary} Desired selection: {}. After this request is decided, the current machine policy is inspected and these capabilities are applied with nyxid__machine_capabilities.", args["selection"]),
+                            summary: &format!("{receipt_summary}\nAfter this decision the agent must check the current machine policy before applying this selection."),
                             platform: false,
                         }).await?;
                     if created {

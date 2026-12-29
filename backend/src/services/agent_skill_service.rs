@@ -876,8 +876,8 @@ pub(crate) async fn review_label(
     let resolved =
         tokio::time::timeout(std::time::Duration::from_secs(2), name(reader, id, version)).await;
     match resolved {
-        Ok(Some(name)) => format!("{name}{suffix}\n  {id}"),
-        _ => format!("{id}{suffix}"),
+        Ok(Some(name)) => format!("{}{suffix}", super::assistant_card_text::label(&name)),
+        _ => format!("Skill unavailable{suffix}"),
     }
 }
 

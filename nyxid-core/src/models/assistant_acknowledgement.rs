@@ -175,10 +175,35 @@ pub enum MandatoryConfirmation {
     ZohoLarkArchive,
 }
 
+/// English summary lines with fixed translation keys and literal substitutions.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CardPresentation {
+    pub lines: Vec<CardLine>,
+    pub identifiers: Vec<String>,
+}
+
+impl std::fmt::Debug for CardPresentation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CardPresentation { [REDACTED] }")
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CardLine {
+    pub template: String,
+    pub name: String,
+    pub detail: String,
+}
+
 /// The server's classification of an action card: its risk class, the
 /// owner's access mode when the card was raised, and which policy asked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionConfirmation {
+    /// For display only. Never part of an execution binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<Box<CardPresentation>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_label: Option<Box<super::assistant_message::WorkspaceAgentLabel>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

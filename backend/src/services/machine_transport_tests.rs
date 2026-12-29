@@ -1201,7 +1201,7 @@ async fn machine_declared_services_are_bound_to_job_card_and_audit() {
         .await
         .unwrap()
         .unwrap();
-    assert!(row.summary.contains("declared services: declared-service"));
+    assert!(row.summary.contains("Service · ") && !row.summary.contains("nyx__machine_exec"));
     acks::decide(&f.state.db, &f.owner, &f.row.id, id, true)
         .await
         .unwrap();

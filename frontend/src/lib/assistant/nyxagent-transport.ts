@@ -508,7 +508,7 @@ export class NyxAgentTransport {
   /** Known threads, newest first; only `agentId`'s when given. */
   getConversations(agentId?: string) {
     return [...this.index.values()]
-      .filter((row) => agentId === undefined || row.agent?.id === agentId)
+      .filter((row) => !row.workspace_review && (agentId === undefined || row.agent?.id === agentId))
       .sort((a, b) => b.last_message_at.localeCompare(a.last_message_at));
   }
 

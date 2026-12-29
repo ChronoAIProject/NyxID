@@ -30,7 +30,9 @@ it("requires the full request and sends only the reviewed version and decision",
   api.get.mockResolvedValueOnce({ items: [row] }).mockResolvedValueOnce(card).mockResolvedValue({ items: [] });
   const user = mount();
   await user.click(await screen.findByText("Review full request"));
-  expect(await screen.findByText(/<script>test/)).toBeVisible();
+  expect(await screen.findByText(/<script>test/)).not.toBeVisible();
+  await user.click(screen.getByText("Details"));
+  expect(screen.getByText(/<script>test/)).toBeVisible();
   expect(screen.getByText(/9007199254740993/)).toBeVisible();
   await user.click(screen.getByText("Allow"));
   await waitFor(() => expect(api.write).toHaveBeenCalledWith("/assistant/nyxagent/workspaces/reviews/request",

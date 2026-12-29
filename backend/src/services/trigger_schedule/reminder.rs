@@ -458,6 +458,7 @@ pub async fn prepare(
     } else {
         (&*args, args["text"].as_str())
     };
+    let mut cancelled = None;
     let resolve = || {
         due(
             input,
@@ -508,6 +509,19 @@ pub async fn prepare(
                 {
                     return Err(invalid("Cancel with only cancel_id"));
                 }
+                if let Some(crate::models::trigger_schedule::ScheduleKind::At { at }) =
+                    target.schedule.map(|s| s.timing)
+                {
+                    let zone = saved
+                        .as_deref()
+                        .and_then(|zone| zone.parse::<Tz>().ok())
+                        .unwrap_or(Tz::UTC);
+                    cancelled = Some(format!(
+                        "{} ({})",
+                        at.with_timezone(&zone).fixed_offset(),
+                        zone.name()
+                    ));
+                }
                 (Change::Cancel, target.id, None)
             } else {
                 (Change::Move, target.id, Some(resolve()?))
@@ -527,7 +541,10 @@ pub async fn prepare(
         group_source_id
     ]);
     let summary = match (&change, &due) {
-        (Change::Cancel, _) => format!("Cancel reminder {id} in this chat"),
+        (Change::Cancel, _) => cancelled.map_or_else(
+            || "Cancel the reminder in this chat".to_owned(),
+            |when| format!("Cancel the reminder in this chat for {when}"),
+        ),
         (_, Some(at)) => format!(
             "{} a reminder in this chat for {} ({}){}",
             if matches!(change, Change::Move) {

@@ -95,6 +95,7 @@ struct Card {
     id: String,
     since: chrono::DateTime<chrono::Utc>,
     service: Option<String>,
+    operation: Option<crate::models::assistant_acknowledgement::CardLine>,
 }
 
 // Fetch only candidate identifiers and display fields. Recheck each against
@@ -125,7 +126,7 @@ async fn candidates(
             "$or":[{"user_id":viewer,"owner_kind":{"$ne":"organization"}},{"user_id":{"$in":orgs},"owner_kind":"organization"}]}},
         doc!{"$lookup":{"from":assistant_acknowledgement::COLLECTION_NAME,"localField":"card","foreignField":"_id",
             "as":"request","pipeline":[{"$match":{"status":"pending","expires_at":{"$gt":bson::DateTime::now()}}},
-                {"$project":{"created_at":1,"service_name":1}}]}},
+                {"$project":{"created_at":1,"service_name":1,"lines":{"$slice":[{"$ifNull":["$confirmation.presentation.lines",[]]},1]}}}]}},
         doc!{"$unwind":"$request"},
         doc!{"$project":{"item":1,"card":1,"workspace_id":1,"request":1}},
         doc!{"$sort":{"request.created_at":1,"_id":1}},
@@ -146,6 +147,11 @@ async fn candidates(
                     item: WorkItemId::try_from(row.get_str("item").ok()?.to_owned()).ok()?,
                     id: row.get_str("card").ok()?.to_owned(),
                     since: request.get_datetime("created_at").ok()?.to_chrono(),
+                    operation: request
+                        .get_array("lines")
+                        .ok()?
+                        .first()
+                        .and_then(|v| bson::from_bson(v.clone()).ok()),
                     service: request.get_str("service_name").ok().map(str::to_owned),
                 },
             ))
@@ -224,7 +230,13 @@ async fn permissions(
             continue;
         };
         let mut row = json!({"kind":"permission","created_at":card.since});
-        card_sentence(&mut row, None, card.service.as_deref(), partial);
+        card_sentence(
+            &mut row,
+            None,
+            card.service.as_deref(),
+            card.operation.as_ref(),
+            partial,
+        );
         work_fields(&mut row, w, partial);
         match reader {
             Reader::Page(_) => row["approval_review"] = review.clone(),
@@ -268,8 +280,17 @@ fn card_sentence(
     row: &mut Value,
     body: Option<&AskBody>,
     service: Option<&str>,
+    operation: Option<&crate::models::assistant_acknowledgement::CardLine>,
     partial: &mut bool,
 ) {
+    if let Some(op) =
+        operation.filter(|op| matches!(op.template.as_str(), "{{name}} · {{detail}}" | "{{name}}"))
+    {
+        row["values"] = json!({"name":op.name,"detail":op.detail});
+        row["template"] = json!(op.template);
+        row["sentence"] = json!(crate::services::assistant_card_text::render(op));
+        return;
+    }
     let template = match body {
         Some(AskBody::Question { text, .. }) => {
             row["sentence"] = json!(label(text, 180, partial));
@@ -321,7 +342,7 @@ pub(crate) fn stop(reason: StopReason) -> Result<&'static str> {
 
 pub(crate) fn ask_fields(row: &mut Value, ask: &Ask, partial: &mut bool) {
     row["created_at"] = json!(ask.created_at);
-    card_sentence(row, Some(&ask.body), None, partial);
+    card_sentence(row, Some(&ask.body), None, None, partial);
     if let Some(Party::Agent(id)) = &ask.escalated_from {
         row["previous_agent"] = json!(id);
     }
@@ -573,6 +594,7 @@ mod tests {
                 &mut row,
                 Some(&serde_json::from_value(body).unwrap()),
                 None,
+                None,
                 &mut partial,
             );
             assert_eq!(row["sentence"], expected);
@@ -580,11 +602,26 @@ mod tests {
         }
         let mut row = json!({});
         let mut partial = false;
-        card_sentence(&mut row, None, Some("GitHub"), &mut partial);
+        let op = crate::services::assistant_card_text::line(
+            "{{name}} · {{detail}}",
+            "List repository issues",
+            "acme/docs",
+        );
+        card_sentence(&mut row, None, None, Some(&op), &mut partial);
+        assert_eq!(row["sentence"], "List repository issues · acme/docs");
+        assert_eq!(row["values"]["detail"], "acme/docs");
+        let mut row = json!({});
+        card_sentence(&mut row, None, Some("GitHub"), None, &mut partial);
         assert_eq!(row["sentence"], "Permission to use GitHub");
         assert_eq!(row["template"], "Permission to use {{name}}");
         assert_eq!(row["values"]["name"], "GitHub");
-        card_sentence(&mut row, None, Some(&"a\nb".repeat(100)), &mut partial);
+        card_sentence(
+            &mut row,
+            None,
+            Some(&"a\nb".repeat(100)),
+            None,
+            &mut partial,
+        );
         assert!(!row["sentence"].as_str().unwrap().contains('\n'));
         assert!(partial);
     }

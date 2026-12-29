@@ -155,22 +155,36 @@ impl Choices {
     ) -> String {
         let mut text = format!(
             "Skills for {} at revision {}:",
-            skills::line(&agent.name, 128),
+            super::assistant_card_text::label(&agent.name),
             selection.expected_revision
         );
-        // At most sixteen pins. Keep the chosen order, even when a read fails.
+        // Preserve the existing four-at-a-time metadata reads and pin order.
+        let mut labels = Vec::new();
         for group in selection.skills.chunks(4) {
-            let labels = futures::future::join_all(
-                group
-                    .iter()
-                    .map(|pin| skills::review_label(reader, &pin.skill_id, Some(&pin.version))),
-            )
-            .await;
-            for (pin, label) in group.iter().zip(labels) {
-                text.push('\n');
-                text.push_str(&label);
-                self.append_settings(agent, pin, &mut text);
+            labels.extend(
+                futures::future::join_all(
+                    group
+                        .iter()
+                        .map(|pin| skills::review_label(reader, &pin.skill_id, Some(&pin.version))),
+                )
+                .await,
+            );
+        }
+        for (pin, label) in selection.skills.iter().zip(&labels) {
+            text.push('\n');
+            text.push_str(label);
+            if labels
+                .iter()
+                .filter(|other| *other == label)
+                .nth(1)
+                .is_some()
+            {
+                text.push_str(&format!(
+                    " ({})",
+                    super::assistant_card_text::label(&pin.skill_id)
+                ));
             }
+            self.append_settings(agent, pin, &mut text);
         }
         text
     }

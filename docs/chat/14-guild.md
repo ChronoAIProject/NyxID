@@ -556,7 +556,8 @@ funding reason. Other readers see that organization credit or billing setup
 needs attention. Show **Waiting for
 you** with directions to Approvals only to a current eligible reviewer and
 **Waiting for approval** to other readers. The approvals list carries no
-request body. Load the full request on demand. A funding wait has no decision.
+request body. Load the full request on demand and put exact arguments under
+collapsed **Details**. A funding wait has no decision.
 Show the workspace name and work title for checked requests. A page uses
 one directory connection and one shared deadline. Skip inaccessible requests,
 mark an incomplete read and allow paging past it. Hide an empty list.
@@ -1337,6 +1338,21 @@ Keep private card and conversation identifiers out of tool results.
 In a verified private channel include an existing unexpired Q code only
 for the same destination, person, member, workspace, item, ask and revision.
 Listing never creates an answer or exposes a draft confirmation code.
+The page and this answer share one server-side sentence projection for each
+card. Permission sentences use the connection name and workspace operation
+sentences use the operation name and safe target. Missing names produce neutral
+fixed wording. The server takes a repository or file target from the
+prepared route. The list carries no arguments, query or message body.
+
+A personal **Review** link opens a card-only history page. The server
+marks the response with `workspace_review`, supplies the thread agent and
+omits private execution history. A signed-in first-party owner can see
+the sealed call's arguments under **Details** only for a live pending action
+that passes the existing review and secret checks. Decided history omits
+the arguments. The page keeps the thread out of ordinary lists and skips
+the composer, machine controls, capabilities and model selection. Organization
+reviewers continue to use the separate versioned review endpoint.
+
 This read needs neither a prior notice in the chat nor a sending client.
 Read up to twelve active workspaces and four entries at a time. An
 archived workspace has no open request and is never opened. Follow

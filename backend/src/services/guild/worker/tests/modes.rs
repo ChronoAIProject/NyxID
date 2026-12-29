@@ -743,6 +743,17 @@ async fn workspace_card_history_omits_execution_reset_and_transcript() {
         let body = serde_json::to_value(response.0).unwrap();
         assert_eq!(body["messages"], json!([]));
         assert_eq!(body["acknowledgements"][0]["id"], card.id);
+        assert_eq!(body["conversation"]["workspace_review"], true);
+        assert_eq!(body["conversation"]["agent"]["id"], held.agent_id);
+        assert!(
+            body["conversation"]["agent"]["name"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(
+            body["acknowledgements"][0]["workspace_arguments"],
+            json!({"service_id":"fixture","enabled":false})
+        );
         assert!(body["conversation"]["context_reset_at"].is_null());
         assert!(body["conversation"]["context_reset_reason"].is_null());
         assert_eq!(

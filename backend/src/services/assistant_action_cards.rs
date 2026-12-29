@@ -33,6 +33,7 @@ struct Candidate {
     conversation_id: String,
     api_key_id: String,
     tool_name: Option<String>,
+    lines: Vec<crate::models::assistant_acknowledgement::CardLine>,
     status: String,
     decided_by: Option<String>,
     created_at: bson::DateTime,
@@ -41,6 +42,7 @@ struct Candidate {
 }
 
 pub(crate) struct Card {
+    pub lines: Vec<crate::models::assistant_acknowledgement::CardLine>,
     pub id: String,
     pub tool_name: Option<String>,
     pub agent: String,
@@ -104,6 +106,7 @@ async fn candidates(
         .find(filter)
         .projection(
             doc! {"conversation_id":1,"api_key_id":1,"tool_name":1,"status":1,
+            "lines":{"$ifNull":["$confirmation.presentation.lines",[]]},
             "decided_by":1,"created_at":1,"expires_at":1,"decided_at":1},
         )
         .sort(doc! {(field):direction,"_id":direction})
@@ -237,6 +240,7 @@ pub(crate) async fn list(
         .path();
         cards.push(Card {
             id: row.id,
+            lines: row.lines,
             tool_name: row.tool_name,
             agent: agent.clone(),
             status,

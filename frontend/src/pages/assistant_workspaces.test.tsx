@@ -5092,7 +5092,9 @@ it("opens the existing organization request in place and sends only the reviewed
   expect(screen.queryByText(/Open Approvals/)).toBeNull();
   await userEvent.click(button);
   const dialog = within(await screen.findByRole("dialog"));
-  expect(await dialog.findByText(/Full draft/)).toBeVisible();
+  expect(await dialog.findByText(/Full draft/)).not.toBeVisible();
+  await userEvent.click(dialog.getByText("Details"));
+  expect(dialog.getByText(/Full draft/)).toBeVisible();
   expect(dialog.getByText(/Your access mode/)).toBeVisible();
   expect(dialog.getByRole("button", { name: "Allow" })).toBeEnabled();
   await userEvent.click(dialog.getByRole("button", { name: "Deny" }));
@@ -5167,6 +5169,20 @@ const wideQuestion = {
   kind: "question", ask_id: askId, sentence: "Which branch?", created_at: "2026-12-28T15:00:00Z",
   passed_by: "Atlas", passed_role: "coordinator",
 };
+
+it("shows the published operation and its literal target in Needs you", async () => {
+  enableReviews();
+  mapResponses(view => {
+    if (view === "waits") return { items: [], needs_you: { member, partial: false, items: [{
+      ...oldPermission, sentence: "List repository issues · acme/docs",
+      template: "{{name}} · {{detail}}", values: { name: "List repository issues", detail: "acme/docs" },
+    }] } };
+  });
+  show();
+  const list = await screen.findByRole("list", { name: "Needs you" });
+  expect(list).toHaveTextContent("List repository issues · acme/docs");
+  expect(within(list).getByRole("link", { name: "Review" })).toHaveAttribute("href", reviewHref);
+});
 
 it("shows the number beside an entered active workspace only", async () => {
   enableReviews();

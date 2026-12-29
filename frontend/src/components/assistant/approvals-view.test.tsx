@@ -128,6 +128,24 @@ describe("ApprovalsView", () => {
     };
   }
 
+  it("uses the stored readable action on Approvals and retains the exact review link", async () => {
+    const card = { ...enableChat(), lines: [
+      { template: "Give {{name}} more access", name: "haiku-critic", detail: "" },
+      { template: "Service · {{name}}", name: "GitHub", detail: "" },
+    ] };
+    mockGet.mockImplementation(async (url: string) => {
+      if (url.startsWith("/assistant/nyxagent/action-cards?")) {
+        return { cards: url.endsWith("=pending") ? [card] : [], next_cursor: null };
+      }
+      if (url.startsWith("/approvals/service-configs")) return { configs: [] };
+      if (url.startsWith("/notifications/settings")) return { grant_expiry_days: 7 };
+      return listResponse([]);
+    });
+    render(<ApprovalsView />, { wrapper: createWrapper() });
+    expect(await screen.findByRole("heading", { name: /Give haiku-critic more access/ })).toHaveTextContent("Service · GitHub");
+    expect(screen.getByRole("link", { name: "Open in chat" })).toHaveAttribute("href", card.review_path);
+  });
+
   it("refreshes live lists on expiry without polling them while idle", async () => {
     vi.useFakeTimers();
     try {

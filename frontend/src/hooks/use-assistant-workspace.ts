@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
+import { cardLinesSchema } from "@/schemas/assistant-nyxagent";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { useNyxAgentLiveConnected } from "@/hooks/use-nyxagent-live-status";
@@ -27,6 +28,7 @@ const actionCardPage = z.object({
   cards: z.array(z.object({
     id: z.string().uuid(),
     title: z.string(),
+    lines: cardLinesSchema.optional(),
     agent: z.string(),
     status: z.enum(["pending", "approved", "denied", "expired"]),
     created_at: z.string(),
@@ -59,6 +61,7 @@ function useActionCards(status: "pending" | "history") {
   const entries = enabled ? (query.data?.pages ?? []).flatMap((page) => page.cards.map((card) => ({
     requestId: `chat:${card.id}`,
     reviewPath: card.review_path,
+    lines: card.lines,
     requestedAt: card.created_at,
     decidedAt: card.decided_at ?? (card.status === "expired" ? card.expires_at : null),
     requesterLabel: card.agent,

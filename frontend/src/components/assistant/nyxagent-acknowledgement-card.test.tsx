@@ -728,3 +728,48 @@ it("shows a short workspace question inline and keeps its line breaks", () => {
   expect(screen.getByRole("blockquote").textContent).toBe(text);
   expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
 });
+
+it.each([
+  ["en", "Give haiku-critic more access"],
+  ["zh-CN", "授予 haiku-critic 更多权限"],
+  ["zh-TW", "授予 haiku-critic 更多權限"],
+])("translates a named permission and keeps identifiers behind Details in %s", async (language, title) => {
+  await act(async () => { await appI18n.changeLanguage(language); });
+  const card = nyxAgentAcknowledgementSchema.parse({
+    ...acknowledgement, kind: "action", tool_name: "nyxid__grant_subagent",
+    summary: 'Give haiku-critic more access\nGitHub: only "List repository issues" and "Read and write"',
+    confirmation: { risk: "change", reason: "access_mode", presentation: {
+      identifiers: ["connection-id"], lines: [
+        { template: "Give {{name}} more access", name: "haiku-critic", detail: "" },
+        { template: "{{name}}: only {{detail}}", name: "GitHub", detail: '"List repository issues" and "Read and write"' },
+      ],
+    } },
+  });
+  const view = render(<NyxAgentAcknowledgementCard acknowledgement={card} deciding={false} onDecision={vi.fn()} />);
+  expect(screen.getByRole("heading")).toHaveTextContent(title);
+  expect(screen.getByRole("heading")).toHaveTextContent(language === "en"
+    ? 'GitHub: only "List repository issues" and "Read and write"'
+    : '"List repository issues"和"Read and write"');
+  expect(screen.getByText("connection-id")).not.toBeVisible();
+  view.rerender(<NyxAgentAcknowledgementCard acknowledgement={{ ...card, status: "used" }} deciding={false} onDecision={vi.fn()} />);
+  expect(screen.getByRole("status")).toHaveTextContent(title);
+  view.rerender(<NyxAgentAcknowledgementCard acknowledgement={{ ...card, summary: card.summary + "\nAdditional warning" }} deciding={false} onDecision={vi.fn()} />);
+  expect(screen.getByRole("heading")).toHaveTextContent("Additional warning");
+});
+
+it("keeps a workspace request closed until the person opens the full review and Details", () => {
+  const card = nyxAgentAcknowledgementSchema.parse({
+    ...acknowledgement, kind: "action", summary: "List repository issues · acme/docs",
+    review_ids: ["operation-id"], workspace_arguments: { repo: "docs", sort: "created" },
+  });
+  render(<DecisionStack items={[{ id: card.id, content:
+    <NyxAgentAcknowledgementCard acknowledgement={card} deciding={false} onDecision={vi.fn()} />,
+  }]} onEmptyFocus={vi.fn()} />);
+  expect(screen.queryByText("operation-id")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Review full request" }));
+  expect(screen.getByText("operation-id")).not.toBeVisible();
+  expect(screen.getByText(/"sort": "created"/)).not.toBeVisible();
+  fireEvent.click(screen.getByText("Details"));
+  expect(screen.getByText("operation-id")).toBeVisible();
+  expect(screen.getByText(/"sort": "created"/)).toBeVisible();
+});

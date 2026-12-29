@@ -16,7 +16,7 @@ const need = z.object({
   ask_id: id("ask").optional(), created_at: z.iso.datetime({ offset: true }), sentence: z.string(),
   item: itemId.optional(), key: z.string().optional(), title: z.string().optional(),
   department: z.string().optional(), department_id: id("dep").optional(),
-  template: z.string().optional(), values: z.object({ name: z.string() }).optional(), detail: z.string().optional(),
+  template: z.string().optional(), values: z.object({ name: z.string(), detail: z.string().optional() }).optional(), detail: z.string().optional(),
   passed_by: z.string().optional(), passed_role: z.enum(["lead", "coordinator"]).optional(),
   approval_review: approvalFields.approval_review,
 }).refine(row => row.kind === "permission" ? !!row.item && !!row.approval_review && !row.ask_id

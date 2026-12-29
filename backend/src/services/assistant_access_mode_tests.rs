@@ -271,7 +271,7 @@ async fn account_tools_follow_each_access_mode_with_risk_on_the_card() {
     assert_eq!(confirmation.access_mode, Some(AccessMode::Nyxmode));
     assert_eq!(confirmation.reason, "access_mode");
     assert!(
-        card.summary.starts_with("Change agent key 'ci-bot'"),
+        card.summary.starts_with("Change agent key ci-bot"),
         "card summary must mention Change agent key ci-bot"
     );
     let id = allow(&f, &refusal.value).await;
@@ -302,7 +302,7 @@ async fn account_tools_follow_each_access_mode_with_risk_on_the_card() {
         .find(|row| row.id == refusal.value["acknowledgement_id"])
         .unwrap();
     assert_eq!(card.confirmation.unwrap().risk, "change");
-    assert_eq!(card.summary, "Disable connected service 'matrix'");
+    assert_eq!(card.summary, "Disable connected service GitHub");
     f.state.db.drop().await.unwrap();
 }
 
@@ -570,7 +570,7 @@ async fn webhook_account_tool_card_satisfies_mode_and_policy_once() {
         Some(AccessMode::Nyxmode)
     );
     assert!(
-        card.summary.contains("Delete agent key 'ci-bot'"),
+        card.summary.contains("Delete agent key ci-bot"),
         "card summary must mention Delete agent key ci-bot"
     );
     let id = allow(&f, &refusal.value).await;
@@ -648,7 +648,7 @@ async fn every_changing_account_tool_has_a_card_summary() {
         (
             "create_key_request",
             json!({"name":"Reports","allowed_service_ids":[service]}),
-            "Prepare agent key 'Reports' for 90 days. Service access: summary-service (all operations).",
+            "Prepare agent key 'Reports' for 90 days\nGitHub (all operations)",
         ),
         (
             "request_key_rotation",
@@ -658,42 +658,42 @@ async fn every_changing_account_tool_has_a_card_summary() {
         (
             "update_agent_key",
             json!({"api_key_id": key, "name": "n"}),
-            "Change agent key 'ci-bot'",
+            "Change agent key ci-bot",
         ),
         (
             "delete_agent_key",
             json!({"api_key_id": key}),
-            "Delete agent key 'ci-bot'",
+            "Delete agent key ci-bot",
         ),
         (
             "bind_agent_key_credential",
             json!({"api_key_id": key, "user_service_id": service, "user_api_key_id": credential}),
-            "Make agent key 'ci-bot'",
+            "Give agent key ci-bot a credential\nCredential · Stored\nService · GitHub",
         ),
         (
             "unbind_agent_key_credential",
             json!({"api_key_id": key, "binding_id": binding.id}),
-            "Remove credential binding",
+            "Remove a credential from agent key",
         ),
         (
             "update_channel_bot",
             json!({"bot_id": bot, "label": "Deploy"}),
-            "Update channel bot 'Build bot'",
+            "Update channel bot \"Build bot\"",
         ),
         (
             "delete_channel_bot",
             json!({"bot_id": bot}),
-            "Delete channel bot 'Build bot'",
+            "Delete channel bot \"Build bot\"",
         ),
         (
             "delete_channel_route",
             json!({"route_id": route}),
-            "Delete channel route 'c2'",
+            "Stop forwarding the selected chat",
         ),
         (
             "set_channel_route",
             json!({"bot_id": bot, "agent_api_key_id": key, "platform_conversation_id": "c1"}),
-            "Send chat 'c1' on channel bot 'Build bot' to agent key 'ci-bot'",
+            "Send the selected chat to agent key ci-bot\nBot · \"Build bot\"",
         ),
         (
             "set_service_enabled",
@@ -708,12 +708,12 @@ async fn every_changing_account_tool_has_a_card_summary() {
         (
             "set_approval_mode",
             json!({"service_id": service, "approval_mode": "grant", "approval_required": true}),
-            "Set approvals for 'summary-service' to grant, approval required",
+            "Approve GitHub for a period of time\nRequire approval",
         ),
         (
             "delete_node",
             json!({"node_id": node}),
-            "Delete node 'Workstation'",
+            "Delete machine Workstation",
         ),
     ];
     let covered: Vec<&str> = cases.iter().map(|(name, _, _)| *name).collect();
@@ -1114,10 +1114,7 @@ async fn full_access_account_success_records_one_non_consumable_receipt_and_no_u
     );
     assert_eq!(
         receipt.summary,
-        format!(
-            "Change agent key 'ci-bot' ({}): name",
-            done.value["key_prefix"].as_str().unwrap()
-        )
+        "Change agent key ci-bot\nChange the name to receipt-key"
     );
     assert_eq!(receipt.created_at, receipt.decided_at.unwrap());
     assert_eq!(receipt.expires_at, receipt.created_at);

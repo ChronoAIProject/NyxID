@@ -733,7 +733,23 @@ async fn scoped_spawn_grant_and_changed_retry_use_one_exact_owner_card() {
             .await
             .unwrap()
             .unwrap();
-        assert!(card.get_str("summary").unwrap().contains("read_report"));
+        let summary = card.get_str("summary").unwrap();
+        assert!(summary.contains("Read report") && !summary.contains("read_report"));
+        let display = card
+            .get_document("confirmation")
+            .unwrap()
+            .get_document("presentation")
+            .unwrap();
+        assert!(
+            display
+                .get_array("identifiers")
+                .unwrap()
+                .iter()
+                .any(|entry| entry.as_str() == args["services"][0]["id"].as_str())
+        );
+        if tool == grant {
+            assert!(summary.starts_with("Give reporter more access\n"));
+        }
         acks::decide(db, &f.owner, &f.row.id, id, true)
             .await
             .unwrap();
@@ -956,7 +972,7 @@ async fn stored_grant_rejects_partial_selections_and_records_full_access_receipt
         .await
         .unwrap()
         .unwrap();
-    assert!(receipt.get_str("summary").unwrap().contains("catalog_name"));
+    assert!(receipt.get_str("summary").unwrap().contains("Catalog name"));
 
     // A restricted regrant may extend the set without removing input limits
     // on the existing read. Exercise remapping the name used as an input key.

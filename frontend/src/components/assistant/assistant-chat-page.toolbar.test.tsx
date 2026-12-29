@@ -1,4 +1,5 @@
 vi.mock("./composer-editor", () => import("./composer-editor.test-support"));
+import { appI18n } from "@/i18n";
 import { voicePreferences } from "@/test/voice-fixture";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
@@ -44,6 +45,9 @@ const state = vi.hoisted(() => ({
   savedVoice: true,
   voiceMounts: 0,
   voiceEnds: 0,
+  workspaceReview: false,
+  desktops: vi.fn(() => []),
+  capabilities: vi.fn(async () => ({ steer: null })),
 }));
 const agent = {
   id: "11111111-1111-4111-8111-111111111111",
@@ -58,6 +62,7 @@ const conversation = {
   active_turn: null,
 };
 function currentConversation() {
+  if (state.workspaceReview) return { ...conversation, workspace_review: true, agent: { ...agent, id: "22222222-2222-4222-8222-222222222222", kind: "specialist", name: "haiku-critic" } };
   return state.shared
     ? { ...conversation, agent: { ...agent, kind: "specialist", name: "researcher" } }
     : conversation;
@@ -104,7 +109,7 @@ vi.mock("@/hooks/use-shared-agents", async (importOriginal) => ({
 }));
 vi.mock("@/hooks/use-assistant-nyxagent", () => ({ useNyxAgentAssistantChat: () => ({
   conversation: state.search.c ? currentConversation() : undefined,
-  session: { title: "Thread", messages: state.approvalStatus ? [approvalMessage] : state.liveCards.length ? state.liveCards.map((card) => ({ id: `nyxagent-acknowledgement:${card.id}`, role: "system", content: card.summary })) : state.staleCard ? [{ id: `nyxagent-acknowledgement:${staleCard.id}`, role: "system", content: staleCard.summary }]
+  session: { conversationId: state.workspaceReview ? conversation.id : undefined, title: "Thread", messages: state.approvalStatus ? [approvalMessage] : state.liveCards.length ? state.liveCards.map((card) => ({ id: `nyxagent-acknowledgement:${card.id}`, role: "system", content: card.summary })) : state.staleCard ? [{ id: `nyxagent-acknowledgement:${staleCard.id}`, role: "system", content: staleCard.summary }]
     : state.search.c ? [{ id: "one", role: "assistant", content: "Hello" }] : [] },
   interruption: state.interruption,
   error: state.historyError,
@@ -118,13 +123,13 @@ vi.mock("@/hooks/use-assistant-nyxagent", () => ({ useNyxAgentAssistantChat: () 
 }) }));
 vi.mock("@/lib/assistant/nyxagent-transport", () => ({ nyxAgentTransport: {
   getConversation: (id?: string) => id && state.agentLoaded ? currentConversation() : undefined,
-  capabilities: () => Promise.resolve({ steer: null }),
+  capabilities: state.capabilities,
 } }));
 vi.mock("./assistant-shell", () => ({ AssistantShell: ({ children, contentTitle }: { children: ReactNode; contentTitle?: boolean }) => <main data-content-title={Boolean(contentTitle)}>{children}</main> }));
 vi.mock("./assistant-engine-sidebar", () => ({ AssistantEngineSidebar: () => null }));
 vi.mock("./nyxbot-agent-panels", () => ({
   ThreadPanels: ({ children }: { children: ReactNode }) => <>{children}</>,
-  ThreadHeader: ({ controls, title, loading, mood }: { controls?: ReactNode; title?: string; loading?: boolean; mood?: string }) => <header data-testid="thread-header" data-title={title} data-loading={loading} data-avatar-mood={mood}>{controls}</header>,
+  ThreadHeader: ({ controls, title, name, loading, mood }: { controls?: ReactNode; title?: string; name?: string; loading?: boolean; mood?: string }) => <header data-testid="thread-header" data-title={title} data-name={name} data-loading={loading} data-avatar-mood={mood}>{controls}</header>,
   PendingEventsNote: () => null, WaitingNote: () => null, ChannelBadge: () => null,
 }));
 vi.mock("./nyxbot-agent-details", () => ({ AgentDetailsSheet: () => null }));
@@ -135,6 +140,10 @@ vi.mock("@/hooks/use-assistant-onboarding", () => ({
   useShowSuggestions: () => ({ mutate: () => undefined }),
 }));
 vi.mock("./working-context-panel", () => ({ WorkingContextPanel: () => null }));
+vi.mock("@/hooks/use-machines", async (original) => ({
+  ...await original<typeof import("@/hooks/use-machines")>(),
+  useConversationDesktops: state.desktops,
+}));
 vi.mock("./machine-desktop-panel", () => ({ ConversationMachineDesktops: () => null, MachinePane: () => null, MachinePaneToggle: () => null }));
 vi.mock("./assistant-link-modals", () => ({ AssistantLinkModalHost: ({ children }: { children: ReactNode }) => children }));
 afterEach(() => vi.unstubAllGlobals());
@@ -155,6 +164,7 @@ beforeEach(() => {
   state.savedVoice = true;
   state.voiceMounts = 0;
   state.voiceEnds = 0;
+  state.workspaceReview = false;
   state.search = {};
   state.streaming = false;
   state.destroyed = false;
@@ -285,6 +295,40 @@ it("keeps organization maintenance requests hidden from members who cannot maint
   expect(screen.queryByRole("button", { name: /Review decision: Change/ })).not.toBeInTheDocument();
   expect(screen.getAllByRole("button", { name: "Allow" })).toHaveLength(1);
   expect(screen.queryByRole("button", { name: "Review full request" })).not.toBeInTheDocument();
+});
+it("translates the waiting line and its Review label using the same card as the stack", async () => {
+  state.search = { c: conversation.id };
+  state.liveCards = [{ ...staleCard, tool_name: "nyxid__grant_subagent",
+    summary: "Give haiku-critic more access",
+    confirmation: { reason: "access_mode", risk: "sensitive", presentation: {
+      identifiers: ["agent-id"], lines: [{ template: "Give {{name}} more access", name: "haiku-critic", detail: "" }],
+    } },
+  }];
+  await appI18n.changeLanguage("zh-CN");
+  try {
+    mount();
+    expect(screen.getByTitle("授予 haiku-critic 更多权限")).toBeVisible();
+    expect(screen.getByRole("button", { name: /授予 haiku-critic 更多权限/ })).toBeVisible();
+  } finally {
+    await act(() => appI18n.changeLanguage("en"));
+  }
+});
+
+it("renders a workspace review without the loading agent or machine composer", () => {
+  state.search = { c: conversation.id };
+  state.workspaceReview = true;
+  state.desktops.mockClear();
+  state.capabilities.mockClear();
+  state.liveCards = [staleCard];
+  state.agentLoaded = false;
+  mount();
+  expect(screen.getByTestId("thread-header")).toHaveAttribute("data-name", "haiku-critic");
+  expect(screen.getByTestId("thread-header")).toHaveAttribute("data-loading", "false");
+  expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Allow" })).toBeEnabled();
+  expect(state.desktops).toHaveBeenCalledWith("", false);
+  expect(state.capabilities).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: /machine|desktop|voice/i })).not.toBeInTheDocument();
 });
 it.each([
   { search: { draft: true }, desktop: true },

@@ -315,6 +315,7 @@ pub fn check<'a>(
         semantic_input,
         false,
         false,
+        None,
     ))
 }
 
@@ -322,7 +323,7 @@ pub fn check<'a>(
 /// implicit continuation. An explicit resource card still requires exact
 /// consumption and live authority, including the current access mode.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn check_source_resource<'a>(
+pub(crate) fn check_mcp<'a>(
     db: &'a Database,
     nodes: &'a super::node_ws_manager::NodeWsManager,
     chat: &'a acks::ChatAuthority,
@@ -334,6 +335,8 @@ pub(crate) fn check_source_resource<'a>(
     summary: &'a str,
     target: &'a super::proxy_service::ProxyTarget,
     semantic_input: Option<(&'a [u8], Option<&'a str>)>,
+    resource_replay: bool,
+    display: &'a crate::models::assistant_acknowledgement::CardPresentation,
 ) -> futures::future::BoxFuture<'a, AppResult<Decision>> {
     Box::pin(check_inner(
         db,
@@ -349,8 +352,9 @@ pub(crate) fn check_source_resource<'a>(
         Some(target),
         false,
         semantic_input,
-        true,
+        resource_replay,
         false,
+        Some(display),
     ))
 }
 
@@ -382,6 +386,7 @@ async fn check_inner(
     semantic_input: Option<(&[u8], Option<&str>)>,
     resource_replay: bool,
     archive_leg: bool,
+    display: Option<&crate::models::assistant_acknowledgement::CardPresentation>,
 ) -> AppResult<Decision> {
     chat.ensure_live_turn(db, None, None, "assistant.service_execution")
         .await?;
@@ -884,14 +889,12 @@ async fn check_inner(
                 .await?
                 .ok_or_else(|| AppError::Forbidden("Organization unavailable".into()))?;
             format!(
-                "Organization connection {} ({}) in {}: {}",
-                super::assistant_nyxagent::identifier(&service.slug),
-                connection_id,
-                super::assistant_nyxagent::identifier(
+                "Organization connection in {}: {}",
+                super::assistant_card_text::label(
                     owner
                         .display_name
                         .as_deref()
-                        .unwrap_or(owner.slug.as_deref().unwrap_or(&owner.id))
+                        .unwrap_or(owner.slug.as_deref().unwrap_or("this organization"))
                 ),
                 summary
             )
@@ -921,7 +924,13 @@ async fn check_inner(
         if let Some(need) = gate.ask()
             && let Some(refusal) =
                 super::guild::worker::authorization::reviews::service_card(chat, &args, semantic_input,
-                    Box::pin(acks::confirm_action(db, chat, "nyxid.service_execution", &args, &need, &summary)))
+                    Box::pin(async {
+                        if let Some(display)=display.filter(|_|chat.guild.is_some()) {
+                            acks::confirm_presented(db,chat,"nyxid.service_execution",&args,&need,&summary,display).await
+                        } else {
+                            acks::confirm_action(db,chat,"nyxid.service_execution",&args,&need,&summary).await
+                        }
+                    }))
                     .await?
         {
             if refusal["error"] == "acknowledgement_required"

@@ -1,3 +1,4 @@
+import { cardText } from "@/lib/assistant/card-text";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
@@ -94,7 +95,8 @@ function requesterOf(entry: ApprovalEntry): string | null {
 }
 
 function titleOf(entry: ApprovalEntry) {
-  return "reviewPath" in entry ? translateUi(entry.block.body) : entry.block.body;
+  if (!("reviewPath" in entry)) return entry.block.body;
+  return entry.lines?.length ? cardText(entry.lines, translateUi) : translateUi(entry.block.body);
 }
 
 const OUTCOME: Record<ApprovalDecision, { label: string; className: string }> = {
@@ -417,7 +419,7 @@ export function ApprovalsView() {
                         <p className="break-words type-secondary text-faint">
                           {chosen.requesterLabel} · <time dateTime={chosen.requestedAt}>{new Date(chosen.requestedAt).toLocaleString(getFormattingLocale())}</time>
                         </p>
-                        <h3 className="mt-4 break-words type-assistant-request-title text-foreground">{titleOf(chosen)}</h3>
+                        <h3 className="mt-4 whitespace-pre-wrap break-words type-assistant-request-title text-foreground">{titleOf(chosen)}</h3>
                         <AssistantButton asChild className="mt-5">
                           <a href={chosen.reviewPath}><MessageSquare aria-hidden />{translateUi("Open in chat")}</a>
                         </AssistantButton>

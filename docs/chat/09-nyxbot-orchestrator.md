@@ -2307,6 +2307,24 @@ words, including skill/version/agent after attachment. Channel modes that ask
 retain “yes NNNN”. Deploy the frontend accepting `decided_by: access_mode`,
 `continuation_of` and routed `machine`/`saved_login` requests first, or together
 with the backend.
+
+At creation the server writes an English action summary from authorized
+records. Team grants put the specialist in the title and give each service,
+machine and sign-in its own line. Restricted operations use readable names.
+Labels are bounded, single-line data. Quote ambiguous text and use identifiers
+to distinguish duplicate labels. Missing records get neutral wording. Reuse
+the resolved catalog and existing policy reads, with at most one bounded
+owner-scoped lookup for extra labels when creating a card or receipt.
+
+An optional `confirmation.presentation` carries fixed templates, literal
+substitutions and identifiers. The web app localizes these lines when they
+reproduce the stored summary exactly, preserving additional server warnings.
+Approvals receives the lines after the source visibility check. **Review full
+request** keeps identifiers in a collapsed **Details** section. Channels use
+the stored English text and the existing reply code. Older cards keep their
+text and older readers can ignore the optional field. Execution still uses
+the reviewed arguments, contract digests, policy and one-use decision.
+
 ### Editable skills and attached pins
 
 Attached Ornn skill pins are exact, bounded guidance. Each pin can be disabled

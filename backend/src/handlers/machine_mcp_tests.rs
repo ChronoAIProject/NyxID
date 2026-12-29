@@ -114,7 +114,10 @@ async fn machine_webhook_changes_share_one_exact_card_with_machine_confirmation(
             .unwrap();
         assert_eq!(history.len(), 1);
         assert!(history[0].trigger_run_id.is_some());
-        assert!(history[0].summary.contains("declared services"));
+        assert!(
+            history[0].summary.contains("Run a command")
+                && history[0].summary.contains("Machine · ")
+        );
         assert_eq!(history[0].decider, "user");
         acks::decide(&f.state.db, &f.owner, &f.row.id, id, true)
             .await

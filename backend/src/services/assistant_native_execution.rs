@@ -173,14 +173,13 @@ pub async fn resource(
     }
     let summary = if org {
         format!(
-            "Organization service {} ({}) in {}: {}",
-            super::assistant_nyxagent::identifier(row.get_str("slug").unwrap_or(id)),
-            id,
-            super::assistant_nyxagent::identifier(
+            "Organization service {} in {}: {}",
+            super::assistant_card_text::label(row.get_str("name").unwrap_or("Unavailable")),
+            super::assistant_card_text::label(
                 owner_row
                     .display_name
                     .as_deref()
-                    .unwrap_or(owner_row.slug.as_deref().unwrap_or(&owner_row.id))
+                    .unwrap_or(owner_row.slug.as_deref().unwrap_or("this organization"))
             ),
             summary
         )

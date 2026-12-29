@@ -1,3 +1,4 @@
+import { cardSummary } from "./card-text";
 import { translateUi } from "@/i18n/use-ui-translation";
 import type { ActivityDecision } from "./activity-decision";
 import type { NyxAgentAcknowledgement } from "@/schemas/assistant-nyxagent";
@@ -29,7 +30,8 @@ const RECORD_ID = /\s*\([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 
 /** The receipt's summary without the record IDs the server embeds in it. */
 export function decisionText(row: Decision): string {
-  return row.summary.replace(RECORD_ID, "").replace(/\s+/g, " ").trim();
+  const text = row.confirmation?.presentation?.lines.length ? cardSummary(row, translateUi) : row.summary.replace(RECORD_ID, "");
+  return text.replace(/\s+/g, " ").trim();
 }
 
 export interface DecisionCounts {
@@ -122,7 +124,7 @@ export function decisionTitle(row: Decision, t = translateUi): string {
   return [
     isAutomatic(row) ? t("Allowed automatically by Full access") : decisionLabel(row, t),
     bypass ? t("bypassed {{reason}}", { reason: t(bypass) }) : "",
-    row.summary,
+    cardSummary(row, t),
     row.reason?.trim() ?? "",
   ]
     .filter(Boolean)

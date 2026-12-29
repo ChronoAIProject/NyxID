@@ -361,18 +361,21 @@ pub async fn prepare(
                     } else {
                         "selected operations"
                     };
-                    format!("{} ({access})", s.slug)
+                    format!(
+                        "{} ({access})",
+                        super::assistant_card_text::service_label(&s.name)
+                    )
                 })
                 .collect::<Vec<_>>()
-                .join(", ");
+                .join("\n");
             format!(
-                "Prepare agent key '{}' for 90 days. Service access: {services}. No nodes. Issue and view it privately.",
-                review.name
+                "Prepare agent key '{}' for 90 days\n{services}\nNo machines. Issue and view it privately.",
+                super::assistant_card_text::label(&review.name)
             )
         }
         Plan::Rotate { .. } => format!(
             "Prepare to rotate agent key '{}'. Issuing the replacement disables the old key and keeps its access and expiry.",
-            review.name
+            super::assistant_card_text::label(&review.name)
         ),
     };
     let draft = Draft {

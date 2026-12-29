@@ -775,12 +775,12 @@ async fn check_http_projected_inner(
     {
         format!(
             "{review} using {}",
-            crate::services::assistant_nyxagent::identifier(&target.service.slug)
+            crate::services::assistant_card_text::label(&target.service.name)
         )
     } else if raw_inference {
         format!(
             "Use {} / {} for this turn",
-            crate::services::assistant_nyxagent::identifier(&target.service.slug),
+            crate::services::assistant_card_text::label(&target.service.name),
             Box::pin(crate::services::assistant_nyxagent::card_model_label(
                 &state.db,
                 &chat.user_id,
@@ -793,7 +793,7 @@ async fn check_http_projected_inner(
             "{} {} using {}",
             method,
             crate::services::assistant_nyxagent::identifier(path),
-            crate::services::assistant_nyxagent::identifier(&target.service.slug)
+            crate::services::assistant_card_text::label(&target.service.name)
         )
     };
     let mut decision = Box::pin(check_inner(
@@ -820,6 +820,7 @@ async fn check_http_projected_inner(
         )),
         false,
         projection.archive_leg,
+        None,
     ))
     .await?;
     if projection.skill_read.is_some()

@@ -34,7 +34,7 @@ use crate::{
     },
     services::{
         assistant_acknowledgement_service::{self as acks, ChatAuthority, Decider},
-        assistant_model_policy as model_policy,
+        assistant_card_text as display, assistant_model_policy as model_policy,
         assistant_nyxagent::{
             self as engine, TurnError, TurnStart, excerpt, identifier, live_turn,
         },
@@ -1475,39 +1475,89 @@ pub(super) fn action_title(name: &str, decision: Option<&str>) -> &'static str {
     }
 }
 
-/// The owner-facing description of a native team tool call for its action
-/// card: what it does and the identifiers it names, bounded and free of
-/// message text, instructions or other model-written prose.
-fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String {
-    let what = action_title(name, Some(text_arg(args, "decision")));
-    let mut details = Vec::new();
-    if name == "spawn_subagent" && args["standing_employee"] == true {
-        details.push("one paid introduction if credits are available".to_owned());
-    }
-    for field in [
-        "subagent",
-        "agent",
-        "name",
-        "request_id",
-        "bot",
-        "channel_agent_id",
-        "group_id",
-        "id",
-        "note_id",
-        "area",
-        "decision",
-    ] {
-        if let Some(value) = args[field].as_str() {
-            details.push(format!(
-                "{field} {}",
-                crate::services::assistant_nyxagent::identifier(value)
-            ));
+/// Build titles from resolved records, never from a message, note or instruction.
+fn action_summary(
+    name: &str,
+    args: &Value,
+    model_label: Option<&str>,
+    names: &display::Names,
+    operations: &team::operations::Prepared,
+) -> crate::models::assistant_acknowledgement::CardPresentation {
+    use display::line;
+    let mut text = display::identifiers(&format!("nyxid__{name}"), args);
+    names.remember(&mut text);
+    let mut agent = operations
+        .agent
+        .as_deref()
+        .or_else(|| names.get("agent", text_arg(args, "subagent")))
+        .or_else(|| names.get("agent", text_arg(args, "agent")));
+    let mut title = line(action_title(name, Some(text_arg(args, "decision"))), "", "");
+    if let Some(person) = agent {
+        let template = match name {
+            "grant_subagent" => Some("Give {{name}} more access"),
+            "revoke_subagent" => Some("Remove access from {{name}}"),
+            "destroy_subagent" => Some("Destroy {{name}}"),
+            "update_subagent" => Some("Change the profile of {{name}}"),
+            "message_subagent" => Some("Give {{name}} work"),
+            "set_guest_access" => Some("Change guest access for {{name}}"),
+            "remember" => Some("Save a memory note for {{name}}"),
+            "forget" => Some("Delete a memory note for {{name}}"),
+            _ => None,
+        };
+        if let Some(template) = template {
+            title = line(template, person, "");
+            agent = None;
         }
+    }
+    if let Some(schedule) = names.get("schedule", text_arg(args, "id")) {
+        let template = match name {
+            "update_schedule" => Some("Change automation {{name}}"),
+            "delete_schedule" => Some("Delete automation {{name}}"),
+            "run_schedule_now" => Some("Run automation {{name}} now"),
+            _ => None,
+        };
+        if let Some(template) = template {
+            title = line(template, schedule, "");
+        }
+    }
+    text.lines.push(title);
+    if let Some(person) = agent {
+        text.lines.push(line("Agent · {{name}}", person, ""));
+    }
+    for (key, kind, template) in [
+        ("group", "group", "Group · {{name}}"),
+        ("group_id", "group", "Group · {{name}}"),
+        ("bot", "bot", "Bot · {{name}}"),
+        ("bot_id", "bot", "Bot · {{name}}"),
+        ("channel_agent_id", "channel", "Bot · {{name}}"),
+    ] {
+        if let Some(label) = names.get(kind, text_arg(args, key)) {
+            text.lines.push(line(template, label, ""));
+        }
+    }
+    // A name the person has not seen before belongs on the card as quoted data.
+    for (key, template) in [
+        ("name", "Name · {{name}}"),
+        ("display_name", "Display name · {{name}}"),
+        ("label", "Name · {{name}}"),
+    ] {
+        if let Some(value) = args[key].as_str().filter(|v| !v.trim().is_empty()) {
+            text.lines.push(line(template, display::label(value), ""));
+        }
+    }
+    if name == "spawn_subagent" && args["standing_employee"] == true {
+        text.lines.push(line(
+            "One paid introduction if credits are available",
+            "",
+            "",
+        ));
     }
     if let Some(model) = args["model"].as_str() {
         let label = model_label.unwrap_or_else(|| engine::fallback_model_label(model));
-        details.push(format!("model {label}"));
+        text.lines
+            .push(line("Model · {{name}}", display::clean(label), ""));
     }
+    let mut details: Vec<String> = Vec::new();
     if matches!(name, "update_channel_access" | "update_channel_chat")
         && let Some(value) = args.get("listen_only")
     {
@@ -1551,21 +1601,44 @@ fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String
             details.push("apply to existing private chats".into());
         }
     }
-    for field in ["services", "machines", "logins"] {
-        let items: Vec<String> = args[field]
+    for (field, kind, template, missing) in [
+        (
+            "services",
+            "service",
+            "Service · {{name}}",
+            "Service unavailable",
+        ),
+        (
+            "machines",
+            "machine",
+            "Machine · {{name}}",
+            "Machine unavailable",
+        ),
+        (
+            "logins",
+            "login",
+            "Sign-in · {{name}}",
+            "Sign-in unavailable",
+        ),
+    ] {
+        for item in args[field]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(Value::as_str)
-            .take(if field == "services" {
-                team::MAX_GRANT_TARGETS
+            .take(team::MAX_GRANT_TARGETS)
+        {
+            let Some(id) = item.as_str().or_else(|| item["id"].as_str()).map(str::trim) else {
+                continue;
+            };
+            if kind == "service"
+                && let Some(selected) = operations.lines.get(id)
+            {
+                text.lines.push(selected.clone());
+            } else if let Some(label) = names.get(kind, id) {
+                text.lines.push(line(template, label, ""));
             } else {
-                16
-            })
-            .map(crate::services::assistant_nyxagent::identifier)
-            .collect();
-        if !items.is_empty() {
-            details.push(format!("{field} {}", items.join(", ")));
+                text.lines.push(line(missing, "", ""));
+            }
         }
     }
     if args["account_read"].as_bool() == Some(true) {
@@ -1577,11 +1650,12 @@ fn action_summary(name: &str, args: &Value, model_label: Option<&str>) -> String
             crate::services::assistant_nyxagent::identifier(access)
         ));
     }
-    if details.is_empty() {
-        what.into()
-    } else {
-        format!("{what}: {}", details.join("; "))
-    }
+    text.lines.extend(
+        details
+            .into_iter()
+            .map(|detail| line("{{name}}", detail, "")),
+    );
+    text
 }
 
 /// Dispatch one native NyxBot tool. Returns the MCP result value and whether
@@ -1848,13 +1922,7 @@ async fn execute_authorized_tool_impl(
         } else { None };
         let workspace_summary = goal.as_ref().and_then(|p|p.summary.clone());
         let workspace_target = goal.as_ref().and_then(|g|g.label.clone());
-        let describe = || workspace_summary.clone()
-            .or_else(|| reminder.as_ref().map(|r| r.summary.clone()))
-            .unwrap_or_else(|| {
-            let mut summary = action_summary(name, args, model_label.as_deref());
-            summary.push_str(&operations.summary);
-            summary
-        });
+        let mut receipt_summary=String::new();
         let mut auto_allowed = None;
         let mut delegation_approved = false;
         let mut approved_memory = false;
@@ -1941,11 +2009,23 @@ async fn execute_authorized_tool_impl(
                 acks::workspace_confirmation(&state.db,chat,facts,tool_name).await?
             }else{acks::confirmation_needed(&state.db, chat, facts, false).await?};
             auto_allowed = gate.auto_allowed();
-            let mut summary = sharing_preview
-                .as_ref()
-                .filter(|preview| preview.widening)
-                .map(|preview| preview.summary.clone())
-                .unwrap_or_else(|| if group_delegation { format!("Enable guest access for agent {} in group {}. Current and future participants without use rights may use the owner’s guest service policy; the owner pays. Membership revision {}, guest revision {}.",text_arg(&args["change"],"agent_id"),text_arg(args,"group"),args["expected_revision"],args["change"]["guest_revision"]) } else {describe()});
+            let names = if gate != acks::Gate::Proceed && schedule_update.is_none() && args.get("acknowledgement_id").is_none()
+                && goal.is_none() && reminder.is_none() && sharing_preview.is_none() {
+                Box::pin(display::Names::load(&state.db,&chat.user_id,args)).await?
+            } else {display::Names::default()};
+            let presentation=action_summary(name,args,model_label.as_deref(),&names,&operations);
+            let mut summary=if let Some(preview)=&sharing_preview {
+                preview.summary.clone()
+            } else if group_delegation {
+                let agent=names.get("agent",text_arg(&args["change"],"agent_id")).unwrap_or("the agent");
+                let group=names.get("group",text_arg(args,"group")).unwrap_or("this group");
+                format!("Enable guest access for {agent} in {group}. Current and future participants without use rights may use the owner’s guest service policy; the owner pays. Membership revision {}, guest revision {}.",args["expected_revision"],args["change"]["guest_revision"])
+            } else {
+                workspace_summary.clone().or_else(|| reminder.as_ref().map(|r|r.summary.clone())).unwrap_or_else(||display::summary(&presentation))
+            };
+            if let Some(prepared) = &schedule_update {
+                summary = format!("Change automation {}",display::label(&prepared.review.current.label));
+            }
             if let Some(preview) = &channel_preview { summary.push('\n'); summary.push_str(&preview.summary()); }
             let audience_readiness = if name == "update_channel_access" && args["private_chats"] == "everyone" {
                 let facts = super::nyxbot::chats::audience_readiness(state, &chat.user_id, text_arg(args, "channel_agent_id")).await?;
@@ -1953,6 +2033,7 @@ async fn execute_authorized_tool_impl(
                 summary.push_str(&facts.summary());
                 Some(facts)
             } else { None };
+            if auto_allowed.is_some() {receipt_summary.clone_from(&summary);}
             if let Some(need) = gate.ask() {
                 let mut workspace_label = workspace_target.clone();
                 if name == goals::SEND && args.get("acknowledgement_id").is_none() {
@@ -1993,9 +2074,10 @@ async fn execute_authorized_tool_impl(
                         .await?
                     } else if let Some(label) = workspace_label {
                         Box::pin(acks::confirm_workspace_action(&state.db, chat, tool_name, args, &need, &summary,label)).await?
-                    } else {
-                        acks::confirm_action(&state.db, chat, tool_name, args, &need, &summary)
-                            .await?
+                    } else if summary == display::summary(&presentation) {
+                            Box::pin(acks::confirm_presented(&state.db,chat,tool_name,args,&need,&summary,&presentation)).await?
+                        } else {
+                            acks::confirm_action(&state.db, chat, tool_name, args, &need, &summary).await?
                     };
                     if let Some(mut refusal) = refusal {
                         if let Some(preview) = &channel_preview {
@@ -2086,7 +2168,7 @@ async fn execute_authorized_tool_impl(
             && !settings_noop
             && let Some(auto) = auto_allowed
         {
-            let summary=channel_preview.as_ref().map(|p| format!("{}\n{}", describe(), p.summary())).unwrap_or_else(describe);
+            let summary=receipt_summary;
             if let Some(label)=workspace_target {
                 Box::pin(acks::record_workspace_action(&state.db,chat,tool_name,args,&auto,&summary,label)).await;
             } else {
@@ -2899,7 +2981,10 @@ async fn dispatch_operation_scopes(
                 db, owner, &agent.id, service, edit,
             ))
             .await?;
-            let summary = format!("{description} Contract {}.", &digest[..12]);
+            let summary = format!(
+                "Change operations for {}\n{description}",
+                display::label(&agent.name)
+            );
             let mut card_args = args.clone();
             card_args["subagent"] = json!(agent.id);
             card_args["selection"]["contract_digest"] = json!(digest);
@@ -3199,7 +3284,8 @@ async fn dispatch_permission_decisions(
             };
             // Refusals that do not depend on the owner's decision come first,
             // so a card is never raised for a decision that cannot apply.
-            let mut summary = action_summary("decide_permission", args, None);
+            let mut summary =
+                action_title("decide_permission", Some(text_arg(args, "decision"))).to_owned();
             if !confirmed
                 && let Some(request) =
                     acks::find_operation_request(db, owner, request_id, None).await?
