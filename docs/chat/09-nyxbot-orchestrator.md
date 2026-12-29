@@ -338,6 +338,8 @@ Inspect lists setup status and returns per-step progress for a proposal ID.
 When setup is stopped and the owner asks, inspect current workspace state
 before helping with unfinished steps using ordinary tools and their normal
 approvals. Verify uncertain outcomes first. Never restart a stopped job.
+`tools` and `mode` apply to organization agents only. For a personal agent
+the draft is refused with `organization_agents_only` and what to do instead.
 
 ### Notifications and owner digests
 

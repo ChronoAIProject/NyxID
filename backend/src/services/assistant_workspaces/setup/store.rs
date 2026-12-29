@@ -641,8 +641,18 @@ pub(super) async fn draft_share(
         return Err(Error::Refused);
     }
     let (name, policy) = if let Some(local) = registration::agent(db, owner, id).await? {
-        if args.get("mode").is_some() || args.get("tools").is_some() {
-            return Err(Error::Invalid);
+        if let Some(field) = ["tools", "mode"]
+            .into_iter()
+            .find(|f| args.get(f).is_some())
+        {
+            return Err(Error::Plan {
+                path: field.into(),
+                reason: "organization_agents_only",
+                hint: Some(
+                    "Leave this out for a personal agent. Its owner chooses it in the sharing dialog. A coordinator gets the right to create work when it is appointed."
+                        .into(),
+                ),
+            });
         }
         (local.name, None)
     } else {

@@ -698,8 +698,8 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     if name == "draft_workspace_share" {
         let fields = json!({"reconnect":{"type":"boolean","description":"Review the existing share and continue this request after the owner saves. Supply only agent_id and workspace_id with this option."},"access":access,"agent_id":string(64),"workspace_id":string(30),"workspace_name":string(200),
             "description":{"type":"string","maxLength":2000},
-            "tools":{"type":"string","enum":["off","read","read_and_create"],"description":"What the agent can do with the workspace's work. A coordinator or lead needs read_and_create to give work to others. Defaults to off."},
-            "mode":{"type":"string","enum":["nyxmode","ask_every_time"]},
+            "tools":{"type":"string","enum":["off","read","read_and_create"],"description":"Organization agents only. What the agent can do with the workspace's work. A coordinator or lead needs read_and_create to give work to others. Defaults to off."},
+            "mode":{"type":"string","enum":["nyxmode","ask_every_time"],"description":"Organization agents only."},
             "show_skills":{"type":"boolean"},"show_model":{"type":"boolean"}});
         return object(fields, json!(["agent_id"]));
     }
