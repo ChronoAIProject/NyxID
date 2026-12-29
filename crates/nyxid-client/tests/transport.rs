@@ -438,3 +438,27 @@ async fn the_key_lifetime_is_bounded_and_expired_keys_cannot_be_reused() {
     check(&long).await.unwrap();
     assert_eq!(server.asked("/.well-known/jwks.json").len(), 3);
 }
+
+#[tokio::test]
+async fn a_shared_key_fetch_keeps_the_initiators_local_context() {
+    tokio::task_local! { static TRACE: u64; }
+    struct Traced(StandIn);
+    impl Transport for Traced {
+        fn key_request_context(&self) -> http::Extensions {
+            let mut context = http::Extensions::new();
+            context.insert(TRACE.get());
+            context
+        }
+
+        fn send(&self, request: Request<Vec<u8>>, limit: usize) -> ResponseFuture<'_> {
+            assert_eq!(request.extensions().get::<u64>(), Some(&42));
+            self.0.send(request, limit)
+        }
+    }
+    let server = StandIn::start().await;
+    let client = NyxId::builder(ISSUER)
+        .transport(Traced(server))
+        .build()
+        .unwrap();
+    TRACE.scope(42, client.check_keys()).await.unwrap();
+}

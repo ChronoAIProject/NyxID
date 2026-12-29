@@ -255,7 +255,7 @@ pub(crate) struct Inner {
     endpoints: HashMap<Endpoint, Url>,
     user_agent: HeaderValue,
     pub keys: Keys,
-    transport: Box<dyn Transport>,
+    pub(crate) transport: Box<dyn Transport>,
     question_timeout: Duration,
     grant_timeout: Option<Duration>,
     pub key_cache_lifetime: Duration,

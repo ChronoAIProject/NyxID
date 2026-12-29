@@ -443,6 +443,8 @@ It keeps only NyxID's public keys, for 60 seconds by default from receipt. When 
 token can be checked, and every check returns `Error::Unavailable`. An unknown key id leads to a new
 question at most every 5 seconds. `forget_keys` ends the cache lifetime early. `check_keys` asks for them
 unless they came in the last 5 seconds. So it shows an outage before the kept keys run out, and its end.
+Refresh runs in a shared background task. To keep the initiating request's tracing context,
+return it as local HTTP extensions from `Transport::key_request_context` and read it in `send`.
 
 `confirm`, `agent_key`, `memberships`, `can_sign_in` and `profile` ask NyxID each time. If your server
 keeps an answer, choose how long, and drop it when an [identity event](SECURITY.md#identity-events) says
