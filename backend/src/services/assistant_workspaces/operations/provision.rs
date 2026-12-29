@@ -781,6 +781,7 @@ pub(in crate::services::assistant_workspaces) async fn execute(
         "coordinator" => {
             let target = agent(w, &w.plan.coordinator)?;
             if place["coordinator"] == target.as_str() {
+                crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
                 return Ok(target.to_string());
             }
             // Existing-workspace hires have pinned this exact incumbent and
@@ -796,7 +797,11 @@ pub(in crate::services::assistant_workspaces) async fn execute(
                 coordinator_reads_all: true,
                 ..Default::default()
             });
-            let updated = keyed(w, ticket, s, req).await?;
+            let updated = keyed(w, ticket, s, req).await;
+            if updated.as_ref().map_or_else(Error::uncertain, |_| true) {
+                crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
+            }
+            let updated = updated?;
             require(updated["id"] == ws.as_str() && updated["coordinator"] == target.as_str())?;
             Ok(target.to_string())
         }
