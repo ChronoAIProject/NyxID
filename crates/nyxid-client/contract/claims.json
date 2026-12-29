@@ -104,6 +104,7 @@
       "scope": "proxy",
       "token_type": "access",
       "act": { "sub": "app" },
+      "delegation_origin": "service",
       "delegated": true
     },
     "relay": {
