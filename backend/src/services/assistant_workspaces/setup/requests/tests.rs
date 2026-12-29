@@ -380,25 +380,37 @@ async fn hidden_review_text_is_rejected_with_safe_field_paths() {
         "👩🏽\u{200d}💻",
         "葛\u{e0100}城市",
         "क्\u{200d}ष",
+        // Word breaks, a final vowel and a single letter as these scripts write them.
+        "ภาษา\u{200b}ไทย",
+        "ភាសា\u{200b}ខ្មែរ",
+        "ᠬᠠ\u{180e}ᠠ",
+        "ㄱ\u{3164}",
+        "\u{115f}ᅡ",
+        // Text that came from another program.
+        "\u{feff}Ship it",
+        "co\u{ad}op\u{ad}er\u{ad}ate",
+        "10\u{2060}km",
     ] {
-        assert!(schema::valid_department_text(good, 100), "{good}");
-        assert!(schema::visible_name(good, 100), "{good}");
+        assert!(schema::visible_text(good, 100), "{good:?}");
+        assert!(schema::visible_name(good, 100), "{good:?}");
     }
     for hidden in [
-        "\u{200b}",
-        "\u{2060}",
-        "\u{feff}",
-        "\u{ad}",
-        "\u{3164}",
         "\u{206a}",
         "\u{e01f0}",
         "\u{fe00}\u{fe01}\u{fe02}",
         "\u{200d}\u{200c}\u{200d}",
+        "\u{200b}\u{2060}\u{feff}",
         "\u{e0100}\u{e0101}\u{e0102}",
     ] {
         let bad = format!("Ship{hidden}it");
-        assert!(!schema::valid_department_text(&bad, 100), "{bad:?}");
+        assert!(!schema::visible_text(&bad, 100), "{bad:?}");
+        // A plan that a person approved before this rule can still finish.
+        assert!(schema::valid_department_text(&bad, 100), "{bad:?}");
     }
+    for blank in ["\u{200b}", "\u{3164} \u{3164}", "\u{2800}\n\u{2800}"] {
+        assert!(!schema::visible_text(blank, 100), "{blank:?}");
+    }
+    assert!(schema::visible_text("", 100));
     for bad in ["whsec_name", "two\nlines", "", "nyxid_ag_name"] {
         assert!(!schema::visible_name(bad, 100), "{bad:?}");
     }

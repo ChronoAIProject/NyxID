@@ -67,7 +67,7 @@ async fn publisher(db: &Database, owner: &str) -> Result<String> {
             !s.is_empty()
                 && !s.contains('@')
                 && !s.contains("#workspace-template=")
-                && schema::valid_department_text(s, 100)
+                && schema::visible_text(s, 100)
         })
         .unwrap_or("NyxID user")
         .to_owned())

@@ -995,9 +995,9 @@ impl EditWork {
     /// and characters that hide or reorder what the person sees. Criteria that
     /// the item already has are nothing new.
     fn visible(&self, criteria: &[String]) -> Result<()> {
-        use super::setup::schema::{issue, valid_department_text};
+        use super::setup::schema::{issue, visible_text};
         let check = |field: String, text: &str| {
-            valid_department_text(text, usize::MAX)
+            visible_text(text, usize::MAX)
                 .then_some(())
                 .ok_or_else(|| issue(field, "invalid_value"))
         };

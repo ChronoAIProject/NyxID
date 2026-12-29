@@ -102,7 +102,7 @@ impl Content {
     }
 
     fn validate(&self) -> Result<()> {
-        let valid = schema::valid_department_text;
+        let valid = schema::visible_text;
         let strings = |items: &[String], max: usize| {
             items.len() <= 32 && items.iter().all(|s| !s.trim().is_empty() && valid(s, max))
         };

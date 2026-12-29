@@ -43,7 +43,7 @@ pub(super) enum RuntimeRef {
 // Check the submitted JSON before typed readers or URL parsing can normalize it.
 // Never include caller-defined keys (especially extension keys) in diagnostics.
 fn reviewable(value: &Value) -> bool {
-    let safe = |s: &str| schema::valid_department_text(s, usize::MAX);
+    let safe = |s: &str| schema::visible_text(s, usize::MAX);
     match value {
         Value::String(s) => safe(s),
         // Values outside this range are integral even in the floating-point
@@ -143,7 +143,7 @@ impl Target {
             Self::PutConnection { runtime_id, .. } => {
                 if let RuntimeRef::External { external_id } = runtime_id
                     && (name_problem(external_id).is_some()
-                        || !schema::valid_department_text(external_id, 200))
+                        || !schema::visible_text(external_id, 200))
                 {
                     return Err("runtime_id.external_id");
                 }
