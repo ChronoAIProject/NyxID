@@ -654,7 +654,11 @@ async fn template_organization_shares_require_live_membership_and_publisher_auth
     flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
     let state = &f.state;
     let (other, recipient) = Box::pin(super::super::tests::template_recipient(state)).await;
-    let id = design(state, person).await;
+    let mut content = json!(Content::builtin().unwrap());
+    content["plan"]["agents"][1]["instructions"] = json!("   ");
+    let preview = json!({"action":"preview","content":content});
+    let preview = request(state, person, preview).await.unwrap();
+    let id = save_reviewed(state, person, &preview).await.unwrap()["template_id"].take();
     let org = Uuid::new_v4().to_string();
     state
         .db
@@ -701,6 +705,12 @@ async fn template_organization_shares_require_live_membership_and_publisher_auth
     }
     let read = json!({"action":"read","template_id":row["template_id"]});
     request(state, recipient, read.clone()).await.unwrap();
+    // The publisher finds their own words in this list, everybody else new ones.
+    for action in ["copy", "use"] {
+        let action = json!({"action":action,"template_id":row["template_id"],"version":1});
+        request(state, person, action.clone()).await.unwrap();
+        assert!(request(state, recipient, action).await.is_err());
+    }
     let users = state.db.collection::<Document>(user::COLLECTION_NAME);
     users
         .update_one(

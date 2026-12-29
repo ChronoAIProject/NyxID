@@ -135,14 +135,15 @@ pub(in crate::services::assistant_workspaces::setup) async fn http_inner(
         } => {
             // Check publication, membership and version again at confirmation.
             // The new row gets no grants or references to its source.
-            let mut source = sharing::read(state, &owner, &template_id, Some(version)).await?;
+            let (mut source, own) =
+                sharing::open(state, &owner, &template_id, Some(version)).await?;
             if source.get("shared_by").is_none() && template_id != library::BUILTIN {
                 return Err(Error::Invalid);
             }
             let content: Content =
                 serde_json::from_value(source["content"].take()).map_err(|_| Error::Unavailable)?;
-            // Somebody else wrote this text, and this person sees it first here.
-            let (content, findings) = content.review(false)?;
+            // A person sees somebody else's words for the first time here.
+            let (content, findings) = content.review(own)?;
             let reviewed = canonical_digest(&json!([
                 "copy",
                 owner,

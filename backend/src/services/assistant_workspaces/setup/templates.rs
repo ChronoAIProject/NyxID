@@ -143,11 +143,10 @@ async fn draft(
     conversation: Option<&str>,
 ) -> Result<Value> {
     let owner = actor.owner();
-    let mut entry = sharing::read(state, &owner, id, Some(version)).await?;
+    let (mut entry, own) = sharing::open(state, &owner, id, Some(version)).await?;
     let content: Content =
         serde_json::from_value(entry["content"].take()).map_err(|_| Error::Unavailable)?;
     // This person never approved the words of another person's template.
-    let own = entry.get("shared_by").is_none();
     content.validate(own)?;
     let new_thread = conversation.is_none();
     let conversation = conversation
