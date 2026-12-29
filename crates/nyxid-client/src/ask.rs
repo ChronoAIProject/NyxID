@@ -186,6 +186,7 @@ impl Membership {
 
 #[derive(Deserialize)]
 struct Introspection {
+    iss: Option<String>,
     active: bool,
     sub: Option<String>,
     #[serde(default, deserialize_with = "name")]
@@ -232,6 +233,14 @@ impl NyxId {
         }
         if said.sub.as_deref() != Some(&token.subject) {
             return Err(Refusal::Subject.into());
+        }
+        if said
+            .iss
+            .as_ref()
+            .is_some_and(|issuer| !self.0.issuers.contains(issuer))
+            || said.exp.is_some_and(|end| end <= crate::platform::now())
+        {
+            return Err(NoAnswer::Status(StatusCode::OK).into());
         }
         // A NyxID that does not say it cannot have checked it either.
         if details(said.authorization_details)? != token.details {

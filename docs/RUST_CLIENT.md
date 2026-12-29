@@ -296,7 +296,8 @@ let nyxid = NyxId::builder("https://old-api.example.com")
   `Authorization` header. Refuse it, or decide which one counts and refuse the request if they disagree.
 - **End sessions yourself.** An access token works until it expires, at most 15 minutes by default,
   also after its person signs out. `confirm` notices a closed account, a removed client and withdrawn
-  consent. It does not notice a sign-out. End every session of the person on `Change::TokensRevoked`
+  consent. A contradictory active reply with a foreign issuer or a past expiry is unusable.
+  It does not notice a sign-out. End every session of the person on `Change::TokensRevoked`
   and `Change::UserDisabled`. `Change::SessionRevoked` means that one browser signed out of NyxID.
   Decide whether your server follows it.
 - **Limit wrong agent keys.** Each key that nobody knows costs a question to NyxID. Limit how many one
