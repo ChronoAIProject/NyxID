@@ -591,11 +591,27 @@ it("only tells the agent when the new start is not wanted", async () => {
   await waitFor(() => expect(actions).toEqual([{ kind: "edit_work", item, revision: 7, goal: "Draft." }]));
 });
 
-it("does not promise a message to an agent that takes none while it works", async () => {
+it("avoids claiming that messages are unavailable when guidance is unknown", async () => {
+  status = "working";
   planning = { guidance: undefined };
   const dialog = await openEdit();
   await userEvent.click(dialog.getByLabelText("Start again with the new text"));
-  expect(dialog.getByText("This agent takes no messages while it works. It gets the new text on its next run.")).toBeVisible();
+  expect(dialog.getByText("If the agent can’t take messages now, it gets the new text on its next run.")).toBeVisible();
+});
+
+it("lets a planner retry an identity read without losing the edit", async () => {
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " more");
+  failing = { identity: 503 };
+  event("changed", next);
+  expect(await dialog.findByRole("alert")).toHaveTextContent("Workspaces cannot be reached right now");
+  expect(dialog.queryByText(/unavailable at the current stage/)).toBeNull();
+  expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+  failing = {};
+  await userEvent.click(dialog.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(dialog.getByRole("button", { name: "Save" })).toBeEnabled());
+  expect(dialog.getByLabelText("Goal")).toHaveValue("Draft more");
+  expect(actions).toEqual([]);
 });
 
 it.each([{ item: 503 }, { workspace: 503 }, { work: 429 }, { item: 0, workspace: 0, work: 0 }])("keeps the draft when a read fails after a stale edit %j", async reads => {

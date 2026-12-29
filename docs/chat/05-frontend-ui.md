@@ -1037,6 +1037,8 @@ The line updates at both deadlines without a reload.
 On open work, show **Edit** to a planner in a writable workspace when the
 item has a revision and the server reports `edit_work`. The dialog keeps
 the title, goal and individual acceptance criteria at the opened revision.
+If the identity check for a planner fails, the dialog keeps the draft and
+offers **Retry**. **Save** stays disabled until the page confirms permission.
 On a conflict show the latest text alongside the draft. Let the person
 keep their changes against the new revision before saving again. Closing
 the dialog with Escape or a click beside it keeps the draft while the item
@@ -1047,8 +1049,9 @@ so and disable **Save**.
 
 **Start again with the new text** is available, and chosen at first, during an active
 run of an agent. Without it the agent gets the change as a message and
-continues. If the agent takes no messages, say that it gets the new text on
-its next run. Offer no new start when a person holds the run.
+continues. When the page cannot confirm that the agent accepts messages,
+it explains that the next run gets the text if the agent cannot receive
+it now. Offer no new start when a person holds the run.
 A newer revision with the same text needs no review.
 For a paused run explain that the agent gets the change on its next run.
 If the save reply is lost and a newer revision matches the submitted
