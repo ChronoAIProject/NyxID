@@ -43,6 +43,42 @@ async fn review(f: &fixtures::Fixture, person: Person, input: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn incumbent_on_second_team_page_is_named_in_the_review() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    incumbent(&f, &records);
+    records.lock().unwrap().later_coordinator = true;
+    let card = review(&f, person, &appoint()).await;
+    assert_eq!(records.lock().unwrap().team_pages, 2);
+    assert_eq!(card["agents"][0]["appointment"]["replaces"], "NyxBot");
+}
+
+#[tokio::test]
+async fn unnamed_incumbent_still_requires_the_same_reviewed_identity() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    incumbent(&f, &records);
+    {
+        let mut r = records.lock().unwrap();
+        r.later_coordinator = true;
+        r.missing_incumbent = true;
+    }
+    let card = review(&f, person, &appoint()).await;
+    assert_eq!(
+        card["agents"][0]["appointment"],
+        json!({"replaces":null,"replaces_unnamed":true})
+    );
+    let id = proposal_id(&card);
+    let old = records.lock().unwrap().place["coordinator"].take();
+    assert!(signed(&f, person, id, click(&card, false)).await.is_err());
+    assert_eq!(records.lock().unwrap().agents.len(), 1);
+    records.lock().unwrap().place["coordinator"] = old;
+    guild::ensure_indexes(&f.state.db).await.unwrap();
+    signed(&f, person, id, click(&card, false)).await.unwrap();
+    finish_hire(&f, id).await;
+}
+
+#[tokio::test]
 async fn one_private_click_replaces_nyxbot_and_reconciles_a_lost_response() {
     let (mut f, person) = fixture().await;
     let (_server, records) = serve(&mut f).await;

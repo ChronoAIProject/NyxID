@@ -701,6 +701,7 @@
   "{{name}} (coordinator)": "{{name}} (coordinator)",
   "{{name}} (lead)": "{{name}} (lead)",
   "{{name}} changed from {{from}} to {{to}}": "{{name}} changed from {{from}} to {{to}}",
+  "{{name}} replaces the current coordinator and can read all work in this workspace.": "{{name}} replaces the current coordinator and can read all work in this workspace.",
   "{{name}} replaces {{previous}} as coordinator and can read all work in this workspace.": "{{name}} replaces {{previous}} as coordinator and can read all work in this workspace.",
   "{{name}} will coordinate the team and can read all work in this workspace.": "{{name}} will coordinate the team and can read all work in this workspace.",
   "{{name}}’s computer": "{{name}}’s computer",

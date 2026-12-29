@@ -10981,7 +10981,9 @@ A private NyxBot proposal for an existing workspace can additionally set
 `plan.coordinator` to a single agent ref. That agent has no `department_id`.
 Use `new_specialist` with `name` or `specialist` with a personal inventory
 `id`. The resolved row includes `appointment.replaces` (previous name or
-null) and `sharing.tools=read_and_create`. The same signed-in team
+null) and `sharing.tools=read_and_create`. When there is an incumbent but
+no readable name, `appointment.replaces_unnamed=true` distinguishes the
+replacement from a vacancy. The same signed-in team
 confirmation authorizes sharing and the `coordinator` step, which checks
 the reviewed incumbent and workspace revision. Connected app submissions
 keep the department-only shape.

@@ -33,6 +33,9 @@ struct Receiver {
     fail_workspace: bool,
     lose_join: bool,
     lose_appointment: bool,
+    later_coordinator: bool,
+    missing_incumbent: bool,
+    team_pages: usize,
     start_decision: Option<Value>,
     transient: Option<u16>,
     refusal: Option<&'static str>,
@@ -188,6 +191,20 @@ fn respond(
             json!({"items":r.connections})
         }
         ("GET", p) if p.ends_with("/team") => {
+            r.team_pages += 1;
+            let later = req
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "cursor" && v == "second");
+            if r.later_coordinator && !later {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "departments":[],"agents":[],"coordinator":r.place["coordinator"],
+                    "partial":true,"as_of":"0000000000000000001","next_cursor":"second"
+                }));
+            }
+            if r.missing_incumbent {
+                return ResponseTemplate::new(503);
+            }
             let departments: Vec<_> = r
                 .departments
                 .iter()
@@ -254,6 +271,13 @@ fn respond(
             json!({"items":&items[offset..end],"next_cursor":(end<items.len()).then(||end.to_string())})
         }
         ("GET", p) if p.contains("/agents/") => {
+            if r.missing_incumbent
+                && r.place["coordinator"]
+                    .as_str()
+                    .is_some_and(|id| p.ends_with(id))
+            {
+                return ResponseTemplate::new(404);
+            }
             let mut row = r
                 .agents
                 .iter()

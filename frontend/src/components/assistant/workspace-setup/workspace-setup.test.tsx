@@ -1387,6 +1387,14 @@ it("reports the appointment without implying the team can assign work to an owne
   expect(screen.queryByText("The team can assign work now.")).toBeNull();
 });
 
+it("makes the replacement explicit when the current coordinator cannot be named", async () => {
+  current = appointment();
+  current.agents[0]!.appointment = { replaces: null, replaces_unnamed: true };
+  mount();
+  expect(await screen.findByText("Clara replaces the current coordinator and can read all work in this workspace.")).toBeVisible();
+  expect(click("Share and appoint")).toBeEnabled();
+});
+
 it("refuses an incomplete or mismatched appointment review", () => {
   const card = appointment(true);
   const row = card.agents[0]!;

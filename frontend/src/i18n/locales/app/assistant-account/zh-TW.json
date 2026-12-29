@@ -701,6 +701,7 @@
   "{{name}} (coordinator)": "{{name}}（協調代理）",
   "{{name}} (lead)": "{{name}}（主導代理）",
   "{{name}} changed from {{from}} to {{to}}": "{{name}} 已從{{from}}改為{{to}}",
+  "{{name}} replaces the current coordinator and can read all work in this workspace.": "{{name}} 將接替現任協調員，並可檢視此工作區的所有工作。",
   "{{name}} replaces {{previous}} as coordinator and can read all work in this workspace.": "{{name}} 將接替 {{previous}} 擔任協調員，並可檢視此工作區的所有工作。",
   "{{name}} will coordinate the team and can read all work in this workspace.": "{{name}} 將協調團隊，並可查看此工作區的所有工作。",
   "{{name}}’s computer": "{{name}} 的電腦",

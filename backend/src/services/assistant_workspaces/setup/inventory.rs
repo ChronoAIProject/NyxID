@@ -1061,7 +1061,13 @@ async fn resolve_inner(
     let target = if plan.workspace_id.is_some() {
         plans::hire_ready(state, &owner).await?;
         Box::pin(super::super::operations::provision::hire::target(
-            state, actor, plan,
+            state,
+            actor,
+            plan,
+            match source {
+                Resolution::Review(before) => Some(&before["membership"]),
+                _ => None,
+            },
         ))
         .await?
     } else {
@@ -1201,6 +1207,9 @@ async fn resolve_inner(
                     return Err(schema::issue("coordinator", "already_granted"));
                 }
                 resolved["appointment"] = json!({"replaces":target["coordinator_name"]});
+                if target["coordinator"].is_string() && target["coordinator_name"].is_null() {
+                    resolved["appointment"]["replaces_unnamed"] = json!(true);
+                }
                 if let Some(share) = inv.shares.iter().find(|s| {
                     Some(&s.agent_id) == agent.id.as_ref()
                         && Some(&s.workspace_id) == plan.workspace_id.as_ref()

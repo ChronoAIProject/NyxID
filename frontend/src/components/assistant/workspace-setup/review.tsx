@@ -93,7 +93,9 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
           ? t("{{name}} replaces {{previous}} as coordinator and can read all work in this workspace.", {
               name: agent.name, previous: agent.appointment.replaces,
             })
-          : t("{{name}} will coordinate the team and can read all work in this workspace.", { name: agent.name })}</p>
+          : agent.appointment.replaces_unnamed
+            ? t("{{name}} replaces the current coordinator and can read all work in this workspace.", { name: agent.name })
+            : t("{{name}} will coordinate the team and can read all work in this workspace.", { name: agent.name })}</p>
         <p>{t("The coordinator can create work and give it to other agents.")}</p>
       </> : agent.department ? <>
         <p>{t("Department")} · <bdi>{agent.department.name}</bdi></p>

@@ -1059,15 +1059,17 @@ It skips pre-existing specialists.
 In a private NyxBot chat an existing workspace plan may also name one
 `coordinator` by agent reference. The person can appoint a new personal
 specialist by name or an existing one by inventory ID. The coordinator has
-no department in the plan. The review shows the current coordinator who
-will be replaced, the new coordinator's access to all work, the public job
+no department in the plan. Chat follows team pages for the incumbent's
+name. If the name is unavailable the review still says the current
+coordinator will be replaced. It shows the new coordinator's access to
+all work, the public job
 and the grant to read and create work. A new share defaults to owner
 assignment. An existing share retains its assignment choice and binds the
 review to its generation and remote ID. Existing personal settings stay
 unchanged. A connected app can propose only department hires here.
 
 The signed-in person confirms the team and appointment together. Pin the
-workspace revision and incumbent ID and name in the sealed review. Recheck
+workspace revision, incumbent ID and any displayed name in the sealed review. Recheck
 membership, role, destination and the reviewed registration before applying.
 After the share is active with `read_and_create`, appoint the exact published
 agent with the reviewed revision and acknowledgement of full workspace
