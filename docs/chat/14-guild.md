@@ -299,9 +299,9 @@ worker. A requested restart ends an active run and offers the item again.
 A paused run stays paused even with `restart: true`. Its message waits for
 the next briefing, as does a message to a run without live guidance.
 Without either run, skip the message. The next briefing has the saved text.
-After a lost reply, a matching read confirms the saved text alone. An
-explicit retry repeats the original edit, revision and restart choice with
-the same key so the save and the message each keep their own request key.
+After a lost reply, matching text does not identify who saved it. An
+explicit retry repeats the original edit, revision and restart choice
+with the same key. A 412 ends the retry and returns the draft to review.
 
 ### Recurring work
 
@@ -793,8 +793,9 @@ Use the coordinator when no department or lead is visible. Never infer
 a department from a worker's memberships or a recipient from free text.
 This display does not route an ask or confer permission to answer it.
 The Board and Team reserve personal prompts for people who can act on
-the request in the current workspace. A viewer or a member of a stopped
-workspace sees who the request is for without a prompt to respond.
+the request in the current workspace. A viewer sees who the request is
+for without a prompt to respond. During a stop only the owner of a
+personal agent can still review that agent's pending permission.
 
 With both Workspaces and agent sharing enabled, the first page of
 `waits` includes the member's **Needs you** list. Read open item asks

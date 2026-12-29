@@ -28,9 +28,8 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   const { t } = useUiTranslation();
   const [open, setOpen] = useState(false);
   const [start, setStart] = useState<Item>();
-  // Progress of the work also raises its revision. Only a changed text needs another look.
-  const opened = start && sameText(item, start) ? item : start;
-  const [saved, setSaved] = useState<{ action: Edit; delivery: "unknown" | "not_told" }>();
+  const [recovery, setRecovery] = useState<"review" | { action: Edit; confirmed: boolean }>();
+  const opened = start && !recovery && sameText(item, start) ? item : start;
   const submit = useWorkspaceChange(board);
   const form = useAppForm({ defaultValues: fields(item) });
   const criteria = useFieldArray({ control: form.control, name: "criteria" });
@@ -43,14 +42,17 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     list.every(text => text.trim() && [...text].length <= 1000);
   const attempt = submit.isError && submit.variables?.kind === "edit_work" ? submit.variables : undefined;
   const status = submit.error instanceof ApiError ? submit.error.status : 0;
-  if (!saved && attempt && opened && (!status || status === 408 || status >= 500) &&
-      item.revision && item.revision > attempt.revision && sameText(item, { ...opened, ...attempt }) &&
-      sameText(item, { title: draft.title, goal: draft.goal, acceptance_criteria: list })) {
-    setSaved({ action: attempt, delivery: "unknown" });
+  const matchesDraft = sameText(item, { title: draft.title, goal: draft.goal, acceptance_criteria: list });
+  const retry = recovery === "review" ? undefined : recovery;
+  if (retry && item.revision !== retry.action.revision && !matchesDraft) {
+    setRecovery("review");
+  } else if (!recovery && attempt && opened && (!status || status === 408 || status >= 500) &&
+      item.revision && item.revision > attempt.revision && matchesDraft && sameText(item, { ...opened, ...attempt })) {
+    setRecovery({ action: attempt, confirmed: false });
   }
   const failed = attempt && attempt.revision === opened?.revision;
-  const stale = !submit.isPending && (item.revision !== opened?.revision || (failed && status === 412));
-  const restart = opened?.edit_work === "active" && draft.restart;
+  const stale = !submit.isPending && (item.revision !== opened?.revision || recovery === "review");
+  const restart = retry ? retry.action.restart : opened?.edit_work === "active" && draft.restart;
   const canSave = allowed && valid && !stale && !submit.isPending && (titleChanged || goalChanged || listChanged);
 
   function close() {
@@ -58,10 +60,15 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     setStart(undefined);
   }
   function send(action: Edit) {
-    submit.mutate(action, { onSuccess: outcome => {
-      if (outcome === "not_told") setSaved({ action, delivery: outcome });
-      else close();
-    } });
+    submit.mutate(action, {
+      onError: error => {
+        if (error instanceof ApiError && error.status === 412) setRecovery("review");
+      },
+      onSuccess: outcome => {
+        if (outcome === "not_told") setRecovery({ action, confirmed: true });
+        else close();
+      },
+    });
   }
   const confirm = form.handleSubmit(() => {
     if (!canSave || !opened?.revision) return;
@@ -74,6 +81,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     form.reset({ title: titleChanged ? draft.title : latest.title, goal: goalChanged ? draft.goal : latest.goal,
       criteria: listChanged ? draft.criteria : latest.criteria, restart: item.edit_work === "active" && draft.restart });
     submit.reset();
+    setRecovery(undefined);
     setStart(item);
   }
   return <Dialog open={open} onOpenChange={next => {
@@ -82,29 +90,29 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     if (next && (!start || !(titleChanged || goalChanged || listChanged))) {
       submit.reset();
       form.reset(fields(item));
-      setSaved(undefined);
+      setRecovery(undefined);
       setStart(item);
     }
     setOpen(next);
   }}>
     {allowed && <DialogTrigger asChild><Button size="sm" variant="ghost">{t("Edit")}</Button></DialogTrigger>}
-    <DialogContent className={saved ? undefined : "md:max-w-3xl"}>
+    <DialogContent className={retry ? undefined : "md:max-w-3xl"}>
       <DialogHeader>
         <DialogTitle>{t("Edit work")}</DialogTitle>
-        <DialogDescription>{opened?.edit_work === "paused" ? t("The work stays paused. The agent gets the new text on its next run.")
+        <DialogDescription>{restart ? t("The agent stops and starts again with the new text.")
+          : opened?.edit_work === "paused" ? t("The work stays paused. The agent gets the new text on its next run.")
           : opened?.edit_work !== "active" ? t("The next run uses the new text.")
-          : restart ? t("The agent stops and starts again with the new text.")
           : opened.guidance ? t("The agent will get the new text and continue working.")
           : t("If the agent can’t take messages now, it gets the new text on its next run.")}</DialogDescription>
       </DialogHeader>
       {notice}
-      {saved ? <>
-        <p role="alert">{saved.delivery === "unknown" ? t("The text was saved. We couldn’t confirm whether the agent got it.")
-          : t("The text was saved, but the agent wasn’t told.")}</p>
+      {retry ? <>
+        <p role="alert">{retry.confirmed ? t("The text was saved, but the agent wasn’t told.")
+          : t("The text matches your draft. We couldn’t confirm your save or whether the agent got it.")}</p>
         <DialogFooter>
           <Button variant="ghost" disabled={submit.isPending} onClick={close}>{t("Close")}</Button>
-          <Button variant="primary" disabled={!allowed || submit.isPending} onClick={() => send(saved.action)}>
-            {saved.action.restart ? t("Start again with the new text") : t("Tell the agent again")}
+          <Button variant="primary" disabled={!allowed || submit.isPending} onClick={() => send(retry.action)}>
+            {restart ? t("Start again with the new text") : t("Tell the agent again")}
           </Button>
         </DialogFooter>
       </> : <form className="space-y-4" onSubmit={event => void confirm(event)}>

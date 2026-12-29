@@ -24,11 +24,16 @@ export function myAsk(asks: Ask[], me?: string | null, unknownReview?: boolean) 
   return asks.find(a => a.id && canAnswer(a, me, unknownReview))?.id;
 }
 
-export type WaitViewer = { member: string | null; writable: boolean; people: ReadonlyMap<string, string> };
+export type WaitViewer = {
+  member: string | null;
+  people: ReadonlyMap<string, string>;
+  canRespond: (approval?: Item["approval_review"]) => boolean;
+};
 
 export function waiting(asks: Ask[], viewer: WaitViewer, who: (a: Actor) => string, unknownReview?: boolean) {
   if (!asks.length) return undefined;
-  const { member, writable, people } = viewer;
+  const { member, people } = viewer;
+  const writable = viewer.canRespond();
   const mine = asks.filter(a => writable && canAnswer(a, member, unknownReview));
   const names = [...new Set(asks.map(({ to }) => to.type === "member" ? people.get(to.id ?? "") : who(to)).filter(Boolean))];
   const person = mine.length ? t("Waiting for you")
@@ -129,7 +134,7 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     place({ item: need.item, key: need.key, text: t("Waiting for you"), ask: need.ask_id, card: need.approval_review?.card },
       need.department_id);
   }
-  const mine = new Set(waits.filter(a => viewer.writable && canAnswer(a, viewer.member, items.get(a.item)?.unknown_review)).map(a => a.item));
+  const mine = new Set(waits.filter(a => viewer.canRespond() && canAnswer(a, viewer.member, items.get(a.item)?.unknown_review)).map(a => a.item));
   // Keep the viewer's items first, preserving service order within each group.
   for (const id of new Set([...mine, ...asks.keys(), ...items.keys()])) {
     if (shown.has(id)) continue;
@@ -138,7 +143,7 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     const members = open.filter(a => a.to.type === "member");
     const decision = item?.status === "waiting" && item.waiting_for?.type === "decision" &&
       !open.some(a => a.kind === "decision" && a.to.type === "agent");
-    const permission = item?.status === "waiting" && (item.approval_review ? (viewer.writable ? t("Waiting for you") : t("Waiting for a person")) :
+    const permission = item?.status === "waiting" && (item.approval_review ? (viewer.canRespond(item.approval_review) ? t("Waiting for you") : t("Waiting for a person")) :
       item.approval_owner && t("Waiting for {{name}}", { name: item.approval_owner }));
     if (!members.length && !decision && !permission) continue;
     const text = permission || waiting(members, viewer, who, item?.unknown_review) || t("Decision needed");

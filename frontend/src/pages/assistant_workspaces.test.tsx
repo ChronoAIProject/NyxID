@@ -5663,13 +5663,16 @@ for (const code of [403, 404]) {
       show();
     }
     expect(await screen.findByText(title)).toBeVisible();
-    for (failure of [code, 503]) {
-      await act(() => client.invalidateQueries());
-      await screen.findByRole("alert");
-      await waitFor(() => expect(screen.queryByText(title)).toBeNull());
-    }
+    failure = code;
+    event("gap", next);
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.queryByText(title)).toBeNull();
+    failure = 503;
+    await userEvent.click(retry);
+    await screen.findByText(/Workspaces cannot be reached right now/);
+    expect(screen.queryByText(title)).toBeNull();
     failure = 0;
-    await act(() => client.invalidateQueries());
+    await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText(title)).toBeVisible();
   });
 }
@@ -5909,6 +5912,18 @@ it("opens the addressed question without granting other writes when the director
   expect(screen.queryByRole("button", { name: "Add comment", hidden: true })).toBeNull();
 });
 
+it("withdraws the partial directory prompt if the identity read fails", async () => {
+  enableReviews();
+  const row = boardWork(1, { status: "waiting", approval_review: review });
+  boardResponses(() => [row], view => view === "mine" ? partialDirectory : undefined);
+  await showBoard(true);
+  expect(await lane("Needs you").findByRole("link", { name: "Review" })).toHaveAttribute("href", reviewHref);
+  failing = { identity: 503 };
+  event("gap", next);
+  expect(await lane("Waiting").findByText("Waiting for a person")).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Review" })).toBeNull();
+});
+
 it("uses a neutral wait without a name when the directory lacks the recipient", async () => {
   role = "viewer";
   const row = boardWork(1, { status: "waiting" });
@@ -6105,6 +6120,20 @@ const wideQuestion = {
   kind: "question", ask_id: askId, sentence: "Which branch?", created_at: "2026-12-28T15:00:00Z",
   passed_by: "Atlas", passed_role: "coordinator",
 };
+
+it("shows only the personal permission in Needs you during a stop", async () => {
+  enableReviews();
+  const organization = { ...oldPermission, approval_review: { ...orgReview, card: "b".repeat(8) + review.card.slice(8) } };
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, stopped };
+    if (view === "waits") return { items: [], needs_you: { member, partial: false, items: [wideQuestion, oldPermission, organization] } };
+  });
+  show();
+  const list = within(await screen.findByRole("list", { name: "Needs you" }));
+  expect(list.getAllByRole("listitem")).toHaveLength(1);
+  expect(list.getByRole("link", { name: "Review" })).toHaveAttribute("href", reviewHref);
+  expect(list.queryByRole("button", { name: "Review" })).toBeNull();
+});
 
 it("shows the published operation and its literal target in Needs you", async () => {
   enableReviews();
