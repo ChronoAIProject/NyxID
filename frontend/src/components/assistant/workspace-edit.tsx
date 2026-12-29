@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { useFieldArray } from "react-hook-form";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -28,7 +28,8 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   const { t } = useUiTranslation();
   const [open, setOpen] = useState(false);
   const [start, setStart] = useState<Item>();
-  const [recovery, setRecovery] = useState<"review" | { action: Edit; confirmed: boolean }>();
+  const [recovery, setRecovery] = useState<"review" | { action: Edit; outcome: "unknown" | "not_told" | "cannot_hear" }>();
+  const warningId = useId();
   const opened = start && !recovery && sameText(item, start) ? item : start;
   const submit = useWorkspaceChange(board);
   const form = useAppForm({ defaultValues: fields(item) });
@@ -48,11 +49,12 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     setRecovery("review");
   } else if (!recovery && attempt && opened && (!status || status === 408 || status >= 500) &&
       item.revision && item.revision > attempt.revision && matchesDraft && sameText(item, { ...opened, ...attempt })) {
-    setRecovery({ action: attempt, confirmed: false });
+    setRecovery({ action: attempt, outcome: "unknown" });
   }
   const failed = attempt && attempt.revision === opened?.revision;
   const stale = !submit.isPending && (item.revision !== opened?.revision || recovery === "review");
   const restart = retry ? retry.action.restart : opened?.edit_work === "active" && draft.restart;
+  const cannotHear = retry?.outcome === "cannot_hear";
   const canSave = allowed && valid && !stale && !submit.isPending && (titleChanged || goalChanged || listChanged);
 
   function close() {
@@ -65,7 +67,8 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
         if (error instanceof ApiError && error.status === 412) setRecovery("review");
       },
       onSuccess: outcome => {
-        if (outcome === "not_told") setRecovery({ action, confirmed: true });
+        if (outcome === "cannot_hear") setRecovery({ action: { ...action, restart: true }, outcome });
+        else if (outcome === "not_told") setRecovery({ action, outcome });
         else close();
       },
     });
@@ -86,6 +89,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
   }
   return <Dialog open={open} onOpenChange={next => {
     if (submit.isPending) return;
+    if (!next && cannotHear) return close();
     // Escape or a click beside the dialog keeps a draft. Only Back drops it.
     if (next && (!start || !(titleChanged || goalChanged || listChanged))) {
       submit.reset();
@@ -99,18 +103,20 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
     <DialogContent className={retry ? undefined : "md:max-w-3xl"}>
       <DialogHeader>
         <DialogTitle>{t("Edit work")}</DialogTitle>
-        <DialogDescription>{restart ? t("The agent stops and starts again with the new text.")
+        <DialogDescription role={cannotHear ? "alert" : undefined}>{cannotHear
+          ? t("The new text was saved. This agent can’t take messages while it works. It will keep using the old text unless you start again.")
+          : restart ? t("The agent stops and starts again with the new text.")
           : opened?.edit_work === "paused" ? t("The work stays paused. The agent gets the new text on its next run.")
-          : opened?.edit_work !== "active" ? t("The next run uses the new text.")
+          : opened?.edit_work !== "active" || opened.accepts_guidance === false ? t("The next run uses the new text.")
           : opened.guidance ? t("The agent will get the new text and continue working.")
           : t("If the agent can’t take messages now, it gets the new text on its next run.")}</DialogDescription>
       </DialogHeader>
       {notice}
       {retry ? <>
-        <p role="alert">{retry.confirmed ? t("The text was saved, but the agent wasn’t told.")
-          : t("The text matches your draft. We couldn’t confirm your save or whether the agent got it.")}</p>
+        {!cannotHear && <p role="alert">{retry.outcome === "not_told" ? t("The text was saved, but the agent wasn’t told.")
+          : t("The text matches your draft. We couldn’t confirm your save or whether the agent got it.")}</p>}
         <DialogFooter>
-          <Button variant="ghost" disabled={submit.isPending} onClick={close}>{t("Close")}</Button>
+          {!cannotHear && <Button variant="ghost" disabled={submit.isPending} onClick={close}>{t("Close")}</Button>}
           <Button variant="primary" disabled={!allowed || submit.isPending} onClick={() => send(retry.action)}>
             {restart ? t("Start again with the new text") : t("Tell the agent again")}
           </Button>
@@ -132,9 +138,15 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
                 onClick={() => criteria.remove(i)}>{t("Remove")}</Button>
             </div>)}
             <Button type="button" size="sm" disabled={list.length >= 50} onClick={() => criteria.append({ text: "" })}>{t("Add criterion")}</Button>
-            {opened?.edit_work === "active" && <Label className="flex items-center gap-2">
-              <input type="checkbox" {...form.register("restart")} />{t("Start again with the new text")}
-            </Label>}
+            {opened?.edit_work === "active" && <div className="space-y-1">
+              <Label className="flex items-center gap-2">
+                <input type="checkbox" {...form.register("restart")} aria-describedby={opened.accepts_guidance === false ? warningId : undefined} />
+                {t("Start again with the new text")}
+              </Label>
+              {opened.accepts_guidance === false && <p id={warningId} className="type-secondary text-warning">
+                {t("This agent can’t take messages while it works. Start again to use the new text now.")}
+              </p>}
+            </div>}
             {!valid && <p className="type-secondary text-destructive">{t("Use 1–200 characters for the title, 1–20,000 for the goal and 1–1,000 for each criterion.")}</p>}
           </fieldset>
           {stale && item.revision !== opened?.revision && <section className="min-w-0 space-y-3 whitespace-pre-wrap break-words rounded-lg bg-muted p-3 type-body">

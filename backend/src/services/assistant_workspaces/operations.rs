@@ -762,6 +762,8 @@ struct Item {
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     guidance: Option<guidance::Target>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    accepts_guidance: Option<bool>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     resume_run: Option<RunId>,
     holds: Vec<Hold>,
     blocked_by: Vec<WorkItemId>,
@@ -1043,7 +1045,8 @@ impl EditWork {
                 Uuid::new_v5(&key, b"updateWorkItem").to_string(),
             )
             .json(&self.patch()?);
-        let bytes = req.send(state, person).await?;
+        let bearer = person.bearer(state).await?;
+        let bytes = req.send_with(bearer.clone()).await?;
         let agent = match parse::<guidance::Saved>(&bytes) {
             Ok(saved) if saved.id == self.item => {
                 let Some(run) = saved.run_id.clone().or_else(|| saved.paused_run_id.clone()) else {
@@ -1057,14 +1060,15 @@ impl EditWork {
                     state,
                     person,
                     ws,
-                    self.item,
-                    run,
+                    (self.item, run),
                     note,
                     Uuid::new_v5(&key, b"sendGuidance"),
+                    Some(bearer),
                 )
                 .await
                 {
                     Ok(_) => "told",
+                    Err(Error::Reason(_, "cannot_hear")) => "cannot_hear",
                     // No agent works on the old text. The next one reads the new.
                     Err(Error::Reason(_, "guidance_ended")) => "none",
                     Err(_) => "not_told",
@@ -1981,24 +1985,36 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                         .ok()
                         .flatten();
             }
-            // A person can hold a run too. An edit restarts or tells nobody then.
-            let mut agent_works = detail.run_id.is_some();
+            let mut edit_work = if detail.run_id.is_some() {
+                "active"
+            } else if detail.paused_run_id.is_some() {
+                "paused"
+            } else {
+                "idle"
+            };
             if detail.status == Status::Working
                 && let Some(run) = &detail.run_id
+                && let Ok(bearer) = person.bearer(state).await
             {
                 // The run may be beyond the first page of history. A missing
                 // or unreadable capability must not block the rest of the item.
                 let listener = Box::pin(guidance::listener(
                     state,
-                    person,
+                    bearer,
                     workspace.as_ref().ok_or(Error::Invalid)?,
                     &detail.id,
                     run,
                 ))
                 .await;
-                if let Ok((target, agent)) = listener {
-                    detail.guidance = target;
-                    agent_works = agent;
+                match listener {
+                    Ok(guidance::Listener::Ready(target)) => {
+                        detail.guidance = Some(target);
+                        detail.accepts_guidance = Some(true);
+                    }
+                    Ok(guidance::Listener::CannotHear) => detail.accepts_guidance = Some(false),
+                    Ok(guidance::Listener::Paused) => edit_work = "paused",
+                    Ok(guidance::Listener::Gone) => edit_work = "idle",
+                    Err(_) => {}
                 }
             }
             if matches!(detail.status, Status::Failed)
@@ -2014,13 +2030,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 .ok();
             }
             let mut row = value(&detail)?;
-            row["edit_work"] = json!(if agent_works {
-                "active"
-            } else if detail.paused_run_id.is_some() {
-                "paused"
-            } else {
-                "idle"
-            });
+            row["edit_work"] = json!(edit_work);
             if contract::available(state).await {
                 row["can_mention_agents"] = json!(true);
             }
@@ -2655,10 +2665,10 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 state,
                 person,
                 ws.ok_or(Error::Invalid)?,
-                item,
-                run,
+                (item, run),
                 guidance::Note::Direct(text(message, 8000)?),
                 key,
+                None,
             ))
             .await;
         }

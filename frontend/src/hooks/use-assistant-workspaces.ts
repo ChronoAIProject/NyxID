@@ -201,7 +201,7 @@ function reserveWork(digest: string) {
 // Keep only a non-secret action identity here, including for invitation acceptance.
 export function useWorkspaceKey() {
   const pending = useRef<{ payload: string; key: string; until?: number; retained?: boolean } | null>(null);
-  return async <T>(payload: string, send: (key: string) => Promise<T>, workDigest?: string, retain?: (result: T) => boolean) => {
+  return async <T>(payload: string, send: (key: string) => Promise<T>, workDigest?: string, retryPayload?: (result: T) => string | undefined) => {
     if (pending.current?.payload !== payload || (pending.current.until ?? Infinity) <= Date.now()) {
       const key = workDigest ? reserveWork(workDigest) : { key: crypto.randomUUID() };
       pending.current = { payload, ...key };
@@ -213,8 +213,11 @@ export function useWorkspaceKey() {
     }
     try {
       const result = await send(attempt.key);
-      attempt.retained = retain?.(result);
-      if (!attempt.retained) forget();
+      const retry = retryPayload?.(result);
+      if (retry) {
+        attempt.payload = retry;
+        attempt.retained = true;
+      } else forget();
       return result;
     } catch (error) {
       if (!attempt.retained && error instanceof ApiError && error.status >= 400 && error.status < 500 &&
@@ -248,10 +251,11 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
 } = {}) {
   const client = useQueryClient();
   const withKey = useWorkspaceKey();
+  const payload = (action: Action) => JSON.stringify([board, requestIdentity(action)]);
   const refresh = () => client.invalidateQueries({ queryKey: accountKey(board) });
   return useMutation({
     retry: false, gcTime: 0,
-    mutationFn: (action: Action) => withKey(JSON.stringify([board, requestIdentity(action)]), async key => {
+    mutationFn: (action: Action) => withKey(payload(action), async key => {
       const authorityGuard = guard(board);
       let response: unknown;
       try {
@@ -261,8 +265,8 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
         });
         authorityGuard();
         if (action.kind === "edit_work" || (action.kind === "workspace_action" && action.expected === "edit_work")) {
-          const { agent } = z.object({ ok: z.literal(true), agent: z.enum(["none", "told", "not_told"]) }).parse(response);
-          if (action.kind === "workspace_action") return agent === "not_told" ? key : undefined;
+          const { agent } = z.object({ ok: z.literal(true), agent: z.enum(["none", "told", "not_told", "cannot_hear"]) }).parse(response);
+          if (action.kind === "workspace_action" && agent !== "cannot_hear") return agent === "not_told" ? key : undefined;
           return agent;
         }
         if (action.kind === "guidance") {
@@ -314,7 +318,12 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
       return action.kind === "create" || action.kind === "copy" || (action.kind === "workspace_action" && action.expected === "copy") ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
     }, action.kind === "create" || action.kind === "copy" ? createDigest(board, action) : undefined,
-      result => action.kind === "edit_work" && result === "not_told"),
+      result => {
+        if (action.kind !== "edit_work") return;
+        if (result === "not_told") return payload(action);
+        // The save is identical and no message used the delivery key.
+        if (result === "cannot_hear") return payload({ ...action, restart: true });
+      }),
     onSuccess: (value, action) => {
       onConfirmed?.(value);
       if (action.kind === "link_agent_key" || action.kind === "remove_agent_key") {

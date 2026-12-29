@@ -145,6 +145,7 @@ export const workItem = z.object({
   acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
   holds: z.array(z.string()), resume_run: id("run").nullish(),
   edit_work: z.enum(["active", "paused", "idle"]).optional(),
+  accepts_guidance: z.boolean().optional(),
   guidance: z.object({ run: id("run"), agent: id("agt") }).optional(),
   waiting_for: z.object({ type: z.string(), reason: z.string().nullish(), until: z.string().nullish() }).nullish(),
 });
