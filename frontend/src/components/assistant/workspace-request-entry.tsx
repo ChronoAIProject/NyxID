@@ -129,7 +129,8 @@ function BodyField({ name, value }: { name: string; value: unknown }) {
     </Field>;
     case "limits": return <Field label={t("Limits")}>
       {isRecord(value) && Object.keys(value).length
-        ? Object.entries(value).map(([key, limit]) => <div key={key}><bdi>{limitLabel(key)}</bdi> · {raw(limit)}</div>)
+        ? Object.entries(value).map(([key, limit]) =>
+          <div key={key} className="text-balance"><bdi>{limitLabel(key)}</bdi> · {raw(limit)}</div>)
         : raw(value)}
     </Field>;
     case "max_concurrent_runs": return <Field label={t("Maximum simultaneous runs")}>{raw(value)}</Field>;
