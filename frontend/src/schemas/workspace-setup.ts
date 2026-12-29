@@ -76,7 +76,7 @@ const resolved = availability.extend({
   sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean(), tools: tools.optional() }).optional(),
 });
 const progress = z.object({
-  removal_review: id.optional(), coordinator_unavailable: z.boolean().optional(),
+  removal_review: id.optional(), coordinator_unavailable: z.boolean().optional(), coordinator_missing: z.boolean().optional(),
   suggested_prefix: z.string().regex(/^[A-Z][A-Z0-9]{1,9}$/).optional(),
   status: z.enum(["running","paused","complete","stopped"]), start_goal: z.boolean(),
   workspace_id: z.string().regex(/^wsp_[0-7][0-9a-hjkmnp-tv-z]{25}$/).nullable(),

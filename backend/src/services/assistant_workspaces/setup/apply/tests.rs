@@ -34,6 +34,7 @@ struct Receiver {
     deny_workspace_read: bool,
     lose_join: bool,
     lose_appointment: bool,
+    next_appointment: Option<Value>,
     signal_list: Option<Arc<tokio::sync::Notify>>,
     later_coordinator: bool,
     missing_incumbent: bool,
@@ -165,7 +166,14 @@ fn respond(
         ("GET", p) if p.ends_with(WS) && r.deny_workspace_read => {
             return ResponseTemplate::new(403);
         }
-        ("GET", p) if p.ends_with(WS) => r.place.clone(),
+        ("GET", p) if p.ends_with(WS) => {
+            let read = r.place.clone();
+            if let Some(new) = r.next_appointment.take() {
+                r.place["coordinator"] = new;
+                r.place["revision"] = json!(3);
+            }
+            read
+        }
         ("PATCH", p) if p.ends_with(WS) => {
             assert_eq!(req.headers["if-match"], "\"1\"");
             assert_eq!(body["coordinator_reads_all"], true);

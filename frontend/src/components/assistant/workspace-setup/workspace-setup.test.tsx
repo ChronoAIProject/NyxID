@@ -1476,6 +1476,23 @@ it("points to Workspace settings when setup stopped during an appointment", asyn
   expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
 });
 
+it("directs the owner to choose a coordinator after removing the newly appointed hire", async () => {
+  const other = hiring();
+  current = pausedAppointment();
+  current.plan.agents.push(other.plan.agents[0]!);
+  current.agents.push(other.agents[0]!);
+  current.progress!.steps[0]!.live_coordinator = undefined;
+  current.progress!.steps.push({ kind: "agent", index: 1, status: "done", reason: "removed" });
+  current.progress!.status = "stopped";
+  current.progress!.coordinator_missing = true;
+  mount();
+  expect(await screen.findByText("This workspace has no coordinator. Choose one in Workspace settings.")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Open workspace settings" })).toHaveAttribute("href",
+    "/assistant/workspaces?workspace=" + current.audience.id + "&settings=1");
+  expect(screen.getByText(/Specialists removed/)).toHaveTextContent("Writer");
+  expect(screen.getByText("Clara was appointed coordinator.")).toBeVisible();
+});
+
 it("reports a surviving share separately from a refused appointment on the stopped card", async () => {
   current = pausedAppointment();
   current.progress!.status = "stopped";

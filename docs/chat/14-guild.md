@@ -1067,7 +1067,12 @@ workspace's live coordinator. Read the appointment again at removal, even
 for department-only hires. If the coordinator cannot be checked, removal
 is unavailable. If the displayed removal list changes, return the updated
 card without removing anyone. The person must choose another coordinator
-before removing the current one.
+before removing the current one. If an administrator appoints a reviewed
+specialist after that check, the owner's removal still takes effect.
+The signed-in stopped card reads the workspace again after removal. An
+empty appointment or one pointing to a retired hire leaves the workspace
+without a coordinator. The card links to Workspace settings to choose one.
+If the read fails, the card reports that the coordinator is unverified.
 
 In a private NyxBot chat an existing workspace plan may also name one
 `coordinator` by agent reference. The person can appoint a new personal

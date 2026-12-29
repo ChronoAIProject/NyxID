@@ -70,26 +70,41 @@ async fn personal(
     Ok((place, member, rows))
 }
 
+pub(in crate::services::assistant_workspaces) enum LiveCoordinator {
+    Vacant,
+    Hire(i32),
+    Other,
+}
+
+impl LiveCoordinator {
+    pub(in crate::services::assistant_workspaces) fn hire_index(self) -> Option<i32> {
+        match self {
+            Self::Hire(index) => Some(index),
+            _ => None,
+        }
+    }
+}
+
 // Resolve the current appointment even if a registration or appointment
 // reply was lost, or an administrator appointed a different hire manually.
 // The person can stop without this read. Removal must fail closed.
-pub(in crate::services::assistant_workspaces) async fn coordinating_hire(
+pub(in crate::services::assistant_workspaces) async fn live_coordinator(
     state: &AppState,
     person: Person,
     workspace: &str,
     run: &crate::models::workspace_proposal::Creation,
-) -> Result<Option<i32>> {
+) -> Result<LiveCoordinator> {
     let ws = WorkspaceId::try_from(workspace.to_owned()).map_err(|_| Error::Changed)?;
     require(result(run, "workspace", None) == Some(workspace))?;
     let Some(coordinator) = workspace_info(state, person, &ws).await?.coordinator else {
-        return Ok(None);
+        return Ok(LiveCoordinator::Vacant);
     };
     if let Some(share) = run
         .steps
         .iter()
         .find(|s| s.kind == "share" && s.result.as_deref() == Some(coordinator.as_str()))
     {
-        return share.index.map(Some).ok_or(Error::Changed);
+        return share.index.map(LiveCoordinator::Hire).ok_or(Error::Changed);
     }
     let row: Value = parse(
         &call(
@@ -104,7 +119,7 @@ pub(in crate::services::assistant_workspaces) async fn coordinating_hire(
     require(row["id"] == coordinator.as_str())?;
     let runtime: RuntimeId = id(&row["runtime_id"])?;
     if runtime.as_str() != state.guild.as_ref().ok_or(Error::Unavailable)?.runtime_id {
-        return Ok(None);
+        return Ok(LiveCoordinator::Other);
     }
     let local = row["external_id"]
         .as_str()
@@ -114,7 +129,8 @@ pub(in crate::services::assistant_workspaces) async fn coordinating_hire(
         .steps
         .iter()
         .find(|s| s.kind == "agent" && s.result.as_deref() == Some(local))
-        .and_then(|s| s.index))
+        .and_then(|s| s.index)
+        .map_or(LiveCoordinator::Other, LiveCoordinator::Hire))
 }
 
 async fn chat_target(

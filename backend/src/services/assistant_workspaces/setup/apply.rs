@@ -296,6 +296,32 @@ pub(super) async fn hire_progress(
     let Some(ws) = plan.workspace_id.as_deref() else {
         return Ok(());
     };
+    // The workspace may have appointed a removed specialist since the
+    // pre-removal check. Its old registration can outlive local retirement.
+    if run.stopped
+        && run
+            .steps
+            .iter()
+            .any(|s| s.kind == "agent" && s.reason.as_deref() == Some("removed"))
+    {
+        use provision::hire::LiveCoordinator;
+        let missing = match provision::hire::live_coordinator(state, person, ws, run).await {
+            Ok(LiveCoordinator::Vacant) => true,
+            Ok(LiveCoordinator::Hire(index)) => run.steps.iter().any(|s| {
+                s.kind == "agent"
+                    && s.index == Some(index)
+                    && s.reason.as_deref() == Some("removed")
+            }),
+            Ok(LiveCoordinator::Other) => false,
+            Err(_) => {
+                progress["coordinator_unavailable"] = json!(true);
+                false
+            }
+        };
+        if missing {
+            progress["coordinator_missing"] = json!(true);
+        }
+    }
     let ids: Vec<_> = run
         .steps
         .iter()
@@ -316,8 +342,9 @@ pub(super) async fn hire_progress(
         .try_collect()
         .await?;
     let coordinator = if run.paused && !removable(plan, run, None).is_empty() {
-        match provision::hire::coordinating_hire(state, person, ws, run).await {
-            Ok(current) => {
+        match provision::hire::live_coordinator(state, person, ws, run).await {
+            Ok(live) => {
+                let current = live.hire_index();
                 let created = removable(plan, run, current);
                 if !created.is_empty() {
                     progress["removal_review"] = json!(removal_review(run, &created));
@@ -439,7 +466,9 @@ pub(super) async fn stop(
             return Err(Error::Conflict);
         }
         let ws = plan.workspace_id.as_deref().ok_or(Error::Conflict)?;
-        let current = provision::hire::coordinating_hire(state, person, ws, run).await?;
+        let current = provision::hire::live_coordinator(state, person, ws, run)
+            .await?
+            .hire_index();
         created = removable(&plan, run, current);
         // If the set shown to the person changed, return a refreshed card
         // without retiring anyone. Older pages still get the live exclusion.

@@ -10983,8 +10983,12 @@ On a pause, `live_coordinator` marks an agent excluded from removal.
 `progress.coordinator_unavailable` prevents offering removal if this check
 fails. The optional opaque `progress.removal_review` binds the displayed
 list of eligible new specialists to the paused job. Removal checks the
-current coordinator again. Stop works independently and keeps completed
-appointments and shares.
+current coordinator again. If another administrator appoints a specialist
+after that check, the reviewed removal proceeds. On a stopped card after
+removal, a fresh workspace read sets `progress.coordinator_missing` when
+the role is empty or still points to a removed hire. A failed read sets
+`progress.coordinator_unavailable` instead. Stop works independently and
+keeps completed appointments and shares.
 
 A private NyxBot proposal for an existing workspace can additionally set
 `plan.coordinator` to a single agent ref. That agent has no `department_id`.

@@ -1272,7 +1272,10 @@ opens the coordinator choice for an owner or administrator without saving
 a change. List each new specialist eligible for removal.
 Exclude the live coordinator and explain that the person must choose
 another coordinator first. If the coordinator cannot be checked, keep
-Stop available and let the person refresh the card. After a decision, only
+Stop available and let the person refresh the card. After removal, show a
+missing coordinator or an unavailable check separately from the completed
+appointment. Link to **Workspace settings** to check or choose a coordinator.
+After a decision, only
 show the return action when offered by NyxID. Fetch the checked address
 at the time of the click.
 

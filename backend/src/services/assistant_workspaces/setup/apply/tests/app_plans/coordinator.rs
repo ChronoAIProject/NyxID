@@ -934,3 +934,61 @@ async fn appointment_fills_the_role_while_the_template_library_is_hidden() {
     let v = templates::vacancies(&f.state, &f.owner, WS).await.unwrap();
     assert_eq!(v, json!([]));
 }
+
+#[tokio::test]
+async fn removal_reports_a_coordinator_appointed_during_retirement() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let db = &f.state.db;
+    guild::ensure_indexes(db).await.unwrap();
+    studio(&f, &records);
+    let card = review(&f, person, &mixed_appointment()).await;
+    let (head, _, _, _) = Box::pin(advance_to(&f, person, &card, "hire_ready")).await;
+    let id = &head.id;
+    let run = head.creation.as_ref().unwrap();
+    let local = result(run, "agent", Some(1)).unwrap();
+    let incoming = json!(remote(run, 1));
+    records.lock().unwrap().start_decision = Some(json!({"allowed":false,"obstacles":[]}));
+    Box::pin(drive(&f.state, &head)).await.unwrap();
+    let paused = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert!(paused["progress"]["removal_review"].is_string());
+    records.lock().unwrap().start_decision = None;
+    // The last check sees Clara. Another manager appoints Writer before
+    // the reviewed removal commits, leaving an unusable appointment.
+    records.lock().unwrap().next_appointment = Some(incoming.clone());
+    let stopped = signed(&f, person, id, Request::Remove(decision(&paused)))
+        .await
+        .unwrap();
+    assert_eq!(records.lock().unwrap().place["coordinator"], incoming);
+    let row = db
+        .collection::<Document>(assistant_agent::COLLECTION_NAME)
+        .find_one(doc! {"_id":local})
+        .await
+        .unwrap()
+        .unwrap();
+    let share = db
+        .collection::<Document>(crate::models::guild_share::COLLECTION_NAME)
+        .find_one(doc! {"agent_id":local,"workspace_id":WS})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.get_datetime("destroyed_at").is_ok());
+    assert!(!share.get_bool("desired").unwrap());
+    assert_eq!(stopped["progress"]["status"], "stopped");
+    assert_eq!(
+        progress_step(&stopped, "agent", Some(1))["reason"],
+        "removed"
+    );
+    assert_eq!(stopped["progress"]["coordinator_missing"], true);
+    records.lock().unwrap().place["coordinator"] = Value::Null;
+    let vacant = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(vacant["progress"]["coordinator_missing"], true);
+    records.lock().unwrap().deny_workspace_read = true;
+    let unknown = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(unknown["progress"]["coordinator_unavailable"], true);
+    assert!(unknown["progress"].get("coordinator_missing").is_none());
+    records.lock().unwrap().deny_workspace_read = false;
+    records.lock().unwrap().place["coordinator"] = json!(remote(run, 0));
+    let restored = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert!(restored["progress"].get("coordinator_missing").is_none());
+}
