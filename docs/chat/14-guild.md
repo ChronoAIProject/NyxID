@@ -908,8 +908,12 @@ worker sends one entry at a time with its [confirmation](../OIDC.md#first-party-
 Every attempt checks the active owner, flags and lease. A restart resumes
 the first unresolved entry with a fresh token, identical bytes and key.
 A transport failure, HTTP 429, server failure or `idempotency_in_flight`
-leaves the entry in progress. After seven days from the first attempt,
-stop with an unknown outcome. Stop immediately on a definite refusal.
+leaves the entry in progress. Reserve the final hour of the seven-day
+replay window to avoid sending a repeat after Guild forgets the key.
+Keep the entry in progress until the full seven days from its first
+attempt have elapsed, then stop with an unknown outcome. Stop
+immediately on a definite refusal. Retain results for seven days
+after completion or an owner stop.
 Never dispatch later entries after either stop. Account erasure removes
 the document even during delivery. A late response cannot recreate it.
 

@@ -173,10 +173,8 @@ pub(crate) async fn page(
             "workspace_request_approved"
         }
     };
-    row.expires_at = bson::DateTime::from_chrono(Utc::now() + RETENTION).to_chrono();
-    row.purge_at =
-        (row.state != State::Sending).then(|| bson::DateTime::from_chrono(row.expires_at));
     active(state, &owner).await?;
+    set_expiry(&mut row, Utc::now());
     save(state, &mut row, &data, Some((person, event))).await?;
     view(&row, &data, link)
 }

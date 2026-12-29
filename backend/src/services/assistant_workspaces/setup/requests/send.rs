@@ -4,6 +4,9 @@ use mongodb::options::ReturnDocument;
 use operations::{Call, Resource};
 use reqwest::header;
 
+// Leave room for clock differences and transport delays before Guild forgets the key.
+const REPLAY_MARGIN: Duration = Duration::hours(1);
+
 pub(crate) async fn roles(state: &AppState, owner: &str) -> AppResult<Vec<String>> {
     let Some(role) = state
         .workspaces
@@ -156,9 +159,11 @@ async fn attempt(
     {
         return Err(Error::Unavailable);
     }
-    if !matches!(data.entries[index].outcome, Outcome::InProgress {until} if until > Utc::now().timestamp_millis())
-    {
-        return Ok(Outcome::OutcomeUnknown);
+    let Outcome::InProgress { until } = data.entries[index].outcome else {
+        return Err(Error::Changed);
+    };
+    if until <= (Utc::now() + REPLAY_MARGIN).timestamp_millis() {
+        return Err(Error::Unavailable);
     }
     let claims = workspaces::confirmation_claims(
         state,
@@ -276,7 +281,9 @@ async fn deliver(state: &AppState, mut row: Approval) -> Result<()> {
             Outcome::Sent { .. } => continue,
             Outcome::NotSent => {
                 active(state, &row.user_id).await?;
-                let until = (Utc::now() + RETENTION).timestamp_millis();
+                let now = Utc::now();
+                set_expiry(&mut row, now);
+                let until = (now + RETENTION).timestamp_millis();
                 data.entries[index].outcome = Outcome::InProgress { until };
                 save(state, &mut row, &data, None).await?;
                 until
@@ -284,8 +291,12 @@ async fn deliver(state: &AppState, mut row: Approval) -> Result<()> {
             Outcome::InProgress { until } => until,
             _ => return Err(Error::Changed),
         };
-        let result = if Utc::now().timestamp_millis() >= until {
+        let now = Utc::now();
+        let result = if now.timestamp_millis() >= until {
             Ok(Outcome::OutcomeUnknown)
+        } else if (now + REPLAY_MARGIN).timestamp_millis() >= until {
+            row.due_at = Some(bson::DateTime::from_millis(until));
+            return save(state, &mut row, &data, None).await;
         } else {
             Box::pin(attempt(state, &row, &data, index)).await
         };
@@ -330,10 +341,7 @@ async fn deliver(state: &AppState, mut row: Approval) -> Result<()> {
         data.entries[index].outcome = result?;
         if row.state != State::Sending {
             row.due_at = None;
-            if row.expires_at <= Utc::now() {
-                row.expires_at = Utc::now() + RETENTION;
-            }
-            row.purge_at = Some(bson::DateTime::from_chrono(row.expires_at));
+            set_expiry(&mut row, Utc::now());
         }
         save_answer(state, &mut row, &mut data, index).await?;
         if row.state != State::Sending {

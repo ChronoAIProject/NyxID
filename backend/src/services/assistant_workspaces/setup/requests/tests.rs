@@ -496,6 +496,79 @@ async fn lost_response_restarts_from_sealed_bytes_and_rechecks_current_entry_and
     assert!(!result.to_string().contains("one-time"));
 }
 
+fn assert_remaining(value: &Value, days: i64) {
+    let expires = chrono::DateTime::parse_from_rfc3339(value["expires_at"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    let seconds = (expires - Utc::now()).num_seconds();
+    assert!(
+        (days * 86400 - 15..=days * 86400).contains(&seconds),
+        "{seconds}"
+    );
+}
+
+#[tokio::test]
+async fn late_success_keeps_seven_days_from_completion_and_reads_check_expiry_before_ttl() {
+    let c = Case::new().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&c.server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(runtime_answer()))
+        .mount(&c.server)
+        .await;
+    let id = c.start(json!([create()])).await;
+    assert_remaining(&c.approve(&id).await, 14);
+    c.change(
+        &id,
+        doc! {"expires_at":bson::DateTime::from_chrono(Utc::now()+Duration::days(13))},
+    )
+    .await;
+    sweep(&c.state).await.unwrap();
+    assert_remaining(&c.result(&id).await, 14);
+    let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
+        .await
+        .unwrap();
+    let mut data = open(&c.state, &row).await.unwrap();
+    let Outcome::InProgress { until } = &mut data.entries[0].outcome else {
+        panic!()
+    };
+    *until = (Utc::now() + Duration::minutes(90)).timestamp_millis();
+    row.created_at -= RETENTION - Duration::minutes(10);
+    row.expires_at = Utc::now() + RETENTION + Duration::minutes(90);
+    save(&c.state, &mut row, &data, None).await.unwrap();
+    c.wake(&id).await;
+    let result = c.result(&id).await;
+    assert_eq!(result["status"], "sent");
+    assert_remaining(&result, 7);
+    let row = load(&c.state, &c.person.user.to_string(), &id, None)
+        .await
+        .unwrap();
+    assert_eq!(row.purge_at.unwrap().to_chrono(), row.expires_at);
+    c.change(
+        &id,
+        doc! {"expires_at":bson::DateTime::from_chrono(row.expires_at-Duration::days(6))},
+    )
+    .await;
+    assert_remaining(&c.result(&id).await, 1);
+    c.change(&id, doc! {"expires_at":bson::DateTime::now()})
+        .await;
+    assert!(matches!(
+        get(&c.state, &c.app, &id).await,
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        page(&c.state, c.person, &id, None).await,
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        c.submit(json!([create()])).await,
+        Err(Error::Missing)
+    ));
+}
+
 #[tokio::test]
 async fn seven_day_unknown_outcome_never_becomes_a_refusal_or_restarts() {
     let c = Case::new().await;
@@ -516,12 +589,31 @@ async fn seven_day_unknown_outcome_never_becomes_a_refusal_or_restarts() {
         panic!()
     };
     assert!((604790000..=604800000).contains(&(*until - Utc::now().timestamp_millis())));
-    *until = 0;
+    *until = (Utc::now() + Duration::minutes(30)).timestamp_millis();
+    row.created_at -= Duration::days(8);
+    row.expires_at = Utc::now() + RETENTION + Duration::minutes(30);
+    save(&c.state, &mut row, &data, None).await.unwrap();
+    c.wake(&id).await;
+    let progress = c.result(&id).await;
+    assert_eq!(progress["status"], "sending");
+    assert_eq!(progress["results"][0]["status"], "in_progress");
+    assert_eq!(c.server.received_requests().await.unwrap().len(), 1);
+    let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
+        .await
+        .unwrap();
+    let mut data = open(&c.state, &row).await.unwrap();
+    let Outcome::InProgress { until } = &mut data.entries[0].outcome else {
+        panic!()
+    };
+    assert_eq!(row.due_at.unwrap().timestamp_millis(), *until);
+    *until = Utc::now().timestamp_millis() - 1;
+    row.expires_at -= Duration::hours(1);
     save(&c.state, &mut row, &data, None).await.unwrap();
     c.wake(&id).await;
     let answer = c.result(&id).await;
     assert_eq!(answer["status"], "failed");
     assert_eq!(answer["reason_code"], "outcome_unknown");
+    assert_remaining(&answer, 7);
     assert_eq!(answer["results"][0]["status"], "outcome_unknown");
     assert_eq!(answer["results"][1]["status"], "not_sent");
     assert_eq!(c.server.received_requests().await.unwrap().len(), 1);

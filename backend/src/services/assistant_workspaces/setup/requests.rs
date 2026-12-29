@@ -37,6 +37,13 @@ mod tests;
 pub(crate) const READY: &str = "assistant:workspace-requests-v1";
 const RETENTION: Duration = Duration::days(7);
 
+fn set_expiry(row: &mut Approval, now: chrono::DateTime<Utc>) {
+    let sending = row.state == State::Sending;
+    let expiry = bson::DateTime::from_chrono(now + if sending { RETENTION * 2 } else { RETENTION });
+    row.expires_at = expiry.to_chrono();
+    row.purge_at = (!sending).then_some(expiry);
+}
+
 #[derive(Serialize, Deserialize)]
 struct Requester {
     kind: String,
@@ -219,7 +226,10 @@ async fn load(state: &AppState, owner: &str, id: &str, client: Option<&str>) -> 
             .await?;
         row = updated.ok_or(Error::Conflict)?;
     }
-    if row.purge_at.is_some_and(|t| t <= bson::DateTime::now()) {
+    if row.purge_at.is_some_and(|t| t <= bson::DateTime::now())
+        || (matches!(row.state, State::Sent | State::Failed | State::Declined)
+            && row.expires_at <= Utc::now())
+    {
         return Err(Error::Missing);
     }
     Ok(row)
