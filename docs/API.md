@@ -5418,9 +5418,10 @@ curl http://localhost:3001/oauth/userinfo \
 
 An active confidential client with platform approval authenticates with HTTP
 Basic and sends JSON. This server-to-server check requires no user token.
-Send a required `checks` array of organization and subject pairs and an
-optional `people` array of subject IDs. The two arrays together must contain
-1–100 entries. Each identifier must be nonblank and at most 128 bytes.
+Send a required `checks` array of organization and subject pairs, an
+optional `people` array of subject IDs and an optional `service_accounts`
+array of pairs. The arrays together must contain 1–100 entries. Each
+identifier must be nonblank and at most 128 bytes.
 
 ```json
 {"checks":[{"organization_id":"org-id","subject":"user-id"}]}
@@ -5458,6 +5459,31 @@ active never have the field. It is also absent when NyxID has no recorded time.
 ```json
 {"subject":"user-id","active":true,"last_disabled_at":"2026-12-24T16:00:00Z"}
 ```
+
+`service_accounts` asks whether an organization owns a service account.
+Use it when a [General service account](SERVICE_ACCOUNTS.md) calls your
+application and its organization decides what it may do. `subject` is the
+`sub` of the verified token. The answer has one entry per pair, in request
+order with duplicates.
+
+```json
+{"checks":[],"service_accounts":[{"organization_id":"org-id","subject":"service-account-id"}]}
+```
+
+```json
+{"memberships":[],"service_accounts":[{"organization_id":"org-id","subject":"service-account-id","owned":true}]}
+```
+
+`owned` is `true` only for an active General account whose current owner is
+that active organization. Another owner, a personal account, a Curation or
+catalog editor account and an unknown, deleted or disabled account all
+return `false`, so the answer never names another owner. It says nothing
+about the token or its scopes: verify those first.
+
+A request with only `service_accounts` needs no platform approval when every
+pair names one of the client's own organizations: its owning organization or
+one in its [`org_ids`](OIDC.md#organization-memberships). Any other request
+from an unapproved client returns 403.
 
 Invalid requests return 400, invalid credentials or inactive or public
 clients return 401 `invalid_client`, and unapproved clients return 403.

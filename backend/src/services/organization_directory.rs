@@ -14,7 +14,7 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         org_membership::{self, OrgRole},
-        user,
+        service_account, user,
     },
 };
 
@@ -48,21 +48,54 @@ pub(crate) struct Answers {
     pub roles: Vec<Option<OrgRole>>,
     /// People who can sign in, with the time their account was last disabled.
     pub active: HashMap<String, Option<DateTime<Utc>>>,
+    /// Whether each asked service account belongs to the named organization.
+    pub owned: Vec<bool>,
+}
+
+#[derive(Deserialize)]
+struct Owned {
+    #[serde(rename = "_id")]
+    id: String,
+    owner: String,
 }
 
 pub(crate) async fn check(
     db: &Database,
     checks: &[Check],
     people: &[String],
+    service_accounts: &[Check],
 ) -> AppResult<Answers> {
     let valid = |s: &str| !s.trim().is_empty() && s.len() <= 128;
-    if !(1..=100).contains(&(checks.len() + people.len()))
+    if !(1..=100).contains(&(checks.len() + people.len() + service_accounts.len()))
         || people.iter().any(|s| !valid(s))
         || checks
             .iter()
+            .chain(service_accounts)
             .any(|c| !valid(&c.organization_id) || !valid(&c.subject))
     {
         return Err(AppError::BadRequest("Invalid membership checks".into()));
+    }
+    let (people_answers, owned) = futures::try_join!(
+        people_and_members(db, checks, people),
+        owned(db, service_accounts),
+    )?;
+    let (roles, active) = people_answers;
+    Ok(Answers {
+        roles,
+        active,
+        owned,
+    })
+}
+
+type PeopleAnswers = (Vec<Option<OrgRole>>, HashMap<String, Option<DateTime<Utc>>>);
+
+async fn people_and_members(
+    db: &Database,
+    checks: &[Check],
+    people: &[String],
+) -> AppResult<PeopleAnswers> {
+    if checks.is_empty() && people.is_empty() {
+        return Ok(Default::default());
     }
     // One primary aggregation, even for a mixed call. The two projections
     // are disjoint: only the people branch returns _id.
@@ -111,7 +144,44 @@ pub(crate) async fn check(
         .iter()
         .map(|c| roles.get(&(&c.organization_id, &c.subject)).copied())
         .collect();
-    Ok(Answers { roles, active })
+    Ok((roles, active))
+}
+
+/// The answer names no owner: it only confirms or denies the organization
+/// that the caller already knows.
+async fn owned(db: &Database, checks: &[Check]) -> AppResult<Vec<bool>> {
+    if checks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<_> = checks.iter().map(|c| c.subject.as_str()).collect();
+    let organizations: Vec<_> = checks.iter().map(|c| c.organization_id.as_str()).collect();
+    let rows = read::<Owned>(
+        db,
+        service_account::COLLECTION_NAME,
+        vec![
+            doc! {"$match":{"_id":{"$in":ids},"is_active":true,"purpose":{"$in":["general",null]}}},
+            doc! {"$project":{"owner":{"$ifNull":["$owner_user_id","$created_by"]}}},
+            doc! {"$match":{"owner":{"$in":organizations}}},
+            doc! {"$lookup":{
+                "from":user::COLLECTION_NAME,"localField":"owner","foreignField":"_id",
+                "pipeline":[
+                    {"$match":{"user_type":"org","is_active":true}},
+                    {"$project":{"_id":1}}
+                ],"as":"org"
+            }},
+            doc! {"$match":{"org.0":{"$exists":true}}},
+            doc! {"$project":{"owner":1}},
+        ],
+    )
+    .await?;
+    let owners: HashMap<_, _> = rows
+        .iter()
+        .map(|row| (row.id.as_str(), row.owner.as_str()))
+        .collect();
+    Ok(checks
+        .iter()
+        .map(|c| owners.get(c.subject.as_str()) == Some(&c.organization_id.as_str()))
+        .collect())
 }
 
 pub(super) enum Audience {

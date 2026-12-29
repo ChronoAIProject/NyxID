@@ -534,6 +534,17 @@ Service accounts cannot access human-only endpoints:
 - `/api/v1/services/*` (service definition management)
 - `/api/v1/keys` without catalog editor authority or a live connection grant; slug reads and `/keys/{id}/authorization` are unavailable to SAs. Writes are unavailable except for the CatalogEditor exact-catalog-UUID PUT above.
 
+### Checks by an Application
+
+An application that a service account calls verifies the token and its
+scopes with UserInfo or introspection. Neither names the owner. To grant an
+action to every account of one organization, the application asks
+[`POST /oauth/organization-memberships`](API.md#post-oauthorganization-memberships)
+whether that organization owns the account. A confidential application that
+belongs to the organization can ask without platform approval. New accounts
+need no enrollment, and the next check reflects a changed owner or a disabled
+account.
+
 ---
 
 ## Token Revocation
