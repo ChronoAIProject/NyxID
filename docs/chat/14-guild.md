@@ -2870,6 +2870,8 @@ Losing the share, membership or appointment ends access immediately.
 The local list of possible appointments on the agent is a discovery hint.
 Share reconciliation refreshes it on startup and workspace changes.
 Only verified appointments add a short note to the private turn.
+The turn starts without it when the service does not answer within
+three seconds.
 Setup, settings and recurring work remain with NyxBot.
 
 Ordinary specialists, workers, returns and other eligible turns continue

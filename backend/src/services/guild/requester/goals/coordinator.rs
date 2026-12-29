@@ -5,6 +5,10 @@ use super::*;
 use crate::models::assistant_agent::AssistantAgent;
 use guild_client::contract::org::Workspace;
 
+/// A slow service must not hold up the turn. Without the note the tools
+/// still name the workspaces.
+const NOTE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub(crate) struct Appointment {
     share: Share,
     pub(crate) info: Workspace,
@@ -161,7 +165,10 @@ pub(crate) async fn note(
     let source = Box::pin(delegated::report_source(&state.db, &chat))
         .await
         .ok()??;
-    let appointments = Box::pin(appointments(state, &chat)).await.ok()?;
+    let appointments = tokio::time::timeout(NOTE_WAIT, Box::pin(appointments(state, &chat)))
+        .await
+        .ok()?
+        .ok()?;
     if Box::pin(delegated::report_source(&state.db, &chat))
         .await
         .ok()??
