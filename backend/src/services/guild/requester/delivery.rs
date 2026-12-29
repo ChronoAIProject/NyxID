@@ -664,7 +664,15 @@ pub(super) async fn process(
             return Ok(None);
         };
         let offer = if render::answerable(&text, &ask, &url, language) {
-            Box::pin(answer::question(state, row, &ask)).await.ok()
+            let binding = thread.is_subagent().then(|| {
+                super::goals::selector(
+                    [&row.user_id, &row.agent_id, &row.conversation_id],
+                    &a.share,
+                )
+            });
+            Box::pin(answer::question(state, row, &ask, binding))
+                .await
+                .ok()
         } else {
             None
         };

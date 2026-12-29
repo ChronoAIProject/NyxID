@@ -1758,6 +1758,9 @@ async fn execute_tool_inner(
     }
     if !chat.is_orchestrator()
         && !assistant_team_tools::is_agent_tool(name)
+        // The answer reader validates a live personal appointment before
+        // reading any request. No other setup operation is available here.
+        && name != "workspace_answer"
         && !(name == "list_channel_chats"
             && chat
                 .org_agent_access

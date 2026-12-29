@@ -177,6 +177,17 @@ pub(crate) fn features_enabled(features: &[String]) -> bool {
     .all(|key| features.iter().any(|f| f == key))
 }
 
+pub(crate) fn cards_enabled(features: &[String]) -> bool {
+    features_enabled(features)
+        || [
+            flags::ASSISTANT_GUILD_FLAG_KEY,
+            flags::WORKSPACES_FLAG_KEY,
+            flags::NYXAGENT_ENGINE_FLAG_KEY,
+        ]
+        .iter()
+        .all(|key| features.iter().any(|f| f == key))
+}
+
 // History only needs a hint. The list endpoint still checks the caller
 // and resolves each eligible review, button, draft and answer.
 pub(crate) fn card_lookup(owner: &str, conversation: &str) -> Document {
@@ -359,6 +370,26 @@ pub(crate) async fn human(
     request: Request,
 ) -> Result<Value> {
     let actor = Actor::Human(person);
+    // A specialist thread can only have answer reviews. Do not grant the
+    // setup inventory or other proposals through the answer-only path.
+    if let Request::List(conversation) = &request
+        && state
+            .db
+            .collection::<Document>(assistant_conversation::COLLECTION_NAME)
+            .find_one(doc! {"_id":conversation,"user_id":actor.owner(),"role":"subagent"})
+            .projection(doc! {"_id":1})
+            .await?
+            .is_some()
+    {
+        person.admit(state).await?;
+        person.revalidate(state).await?;
+        if !crate::services::guild::registration::enabled(&state.db, &actor.owner()).await? {
+            return Err(Error::Refused);
+        }
+        let answers = Box::pin(answer::cards(state, &actor.owner(), conversation)).await?;
+        person.revalidate(state).await?;
+        return Ok(json!({"proposals":[],"answers":answers}));
+    }
     actor.check(state, false).await?;
     let result = match request {
         Request::Pending => apply::pending(&state.db, &actor.owner()).await?,

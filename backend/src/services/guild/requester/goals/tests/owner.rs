@@ -6,6 +6,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 #[derive(Default)]
 pub(super) struct Directory {
     pub(super) organization: Option<String>,
+    specialist: bool,
+    sent: Vec<Value>,
     held_by_limit: bool,
     offline: bool,
     admin: bool,
@@ -33,6 +35,28 @@ impl Directory {
     fn answer(&mut self, r: &Request, owner: &str) -> ResponseTemplate {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         self.calls += 1;
+        let coordinator = if self.specialist { id("agt") } else { other() };
+        let question = || {
+            json!({"id":id("ask"),"revision":1,"state":"open","work_item_id":id("wrk"),
+            "from":{"type":"system"},"to":{"type":"member","id":id("mem")},
+            "body":{"kind":"question","text":"Which option?","choices":[]},"created_at":Utc::now()})
+        };
+        if self.specialist && r.url.path() == "/readyz" {
+            return ResponseTemplate::new(200).insert_header("x-guild-version", "1.0.0-draft.10");
+        }
+        if self.specialist
+            && r.url.path() == format!("/v1/workspaces/{}/asks/{}/answer", id("wsp"), id("ask"))
+        {
+            assert_eq!(r.method, "POST");
+            assert!(!r.headers.contains_key("acting-as"));
+            let mut reply = question();
+            let body = r.body_json::<Value>().unwrap();
+            reply["state"] = json!("answered");
+            reply["answered_by"] = reply["to"].clone();
+            reply["answer"] = body["answer"].clone();
+            self.sent.push(body);
+            return ResponseTemplate::new(200).set_body_json(reply);
+        }
         if r.url.path() == "/v1/people/workspaces" {
             assert_eq!(r.method, "POST");
             assert_eq!(r.body_json::<Value>().unwrap()["subject"], owner);
@@ -159,7 +183,7 @@ impl Directory {
                 ok(json!({"items":[job,child]}))
             }
             "" => ok(
-                json!({"id":ws,"revision":1,"name":"Test","owner":workspace_owner,"coordinator":other(),
+                json!({"id":ws,"revision":1,"name":"Test","owner":workspace_owner,"coordinator":coordinator,
                     "state":"active","key_prefix":"T","escalation_contact":id("mem"),"spend_unit":"credit","limits":{},"created_at":now,"updated_at":now}),
             ),
             "/period-use" if self.held_by_limit => ok(json!({"used_up":true,"limits":[
@@ -171,7 +195,7 @@ impl Directory {
             "/agents" => ok(json!({"items":[agent]})),
             "/team" if self.missing_team => ResponseTemplate::new(503),
             "/team" => ok(
-                json!({"coordinator":other(),"agents":[agent],"departments":[],"partial":false,"as_of":"0000000000000000001"}),
+                json!({"coordinator":coordinator,"agents":[agent],"departments":[],"partial":false,"as_of":"0000000000000000001"}),
             ),
             "/asks"
                 if self.crowded
@@ -194,6 +218,12 @@ impl Directory {
                     "from":party(),"to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":[]},"created_at":now}));
                 ok(json!({"items":items}))
             }
+            "/asks" if self.specialist && params.contains_key("to_coordinator") => {
+                ok(json!({"items":[]}))
+            }
+            "/asks" if self.specialist => ok(json!({"items":[question()]})),
+            path if self.specialist && path == format!("/asks/{}", id("ask")) => ok(question()),
+            path if self.specialist && path == format!("/work-items/{}", id("wrk")) => ok(job),
             "/asks" if self.asks_failed => ResponseTemplate::new(503),
             "/asks" if self.closed_root => ok(json!({"items":[]})),
             "/asks" => ok(
@@ -664,3 +694,5 @@ async fn owner_decision_has_the_same_target_on_and_off_the_work_page() {
     })
     .await;
 }
+
+mod specialist;

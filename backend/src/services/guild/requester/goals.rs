@@ -11,6 +11,7 @@ use guild_client::contract::{org::Owner, runtime::AgentOwner};
 pub(crate) mod decision;
 pub(in crate::services::guild) mod facts;
 pub(crate) use facts::{inbox, label};
+pub(crate) mod coordinator;
 mod owner;
 #[cfg(test)]
 mod tests;
@@ -229,6 +230,7 @@ pub(super) struct Scope {
     pub(super) request_turn: Option<String>,
     pub(super) destination: Option<Destination>,
     shares: Vec<Share>,
+    coordinator_hint: bool,
     unavailable: Vec<Share>,
     truncated: bool,
     message_card: Option<String>,
@@ -257,7 +259,7 @@ fn private_turn(thread: &AssistantConversation, c: &ChatAuthority) -> bool {
 /// Personal reads and scheduling are independent of sharing an agent.
 /// Reuse the live workspace source check, including channel binding and retries.
 pub(crate) async fn private_owner(db: &Database, c: &ChatAuthority) -> AppResult<Option<String>> {
-    if !eligible(c) || !c.is_orchestrator() || c.guild.is_some() || c.org_agent_access.is_some() {
+    if !eligible(c) || c.guild.is_some() || c.org_agent_access.is_some() {
         return Ok(None);
     }
     let Some(thread) = db
@@ -277,7 +279,10 @@ pub(crate) async fn private_owner(db: &Database, c: &ChatAuthority) -> AppResult
         })
         || !registration::agent(db, &c.user_id, &c.agent_id)
             .await?
-            .is_some_and(|agent| agent.kind == crate::models::assistant_agent::AgentKind::Nyxbot)
+            .is_some_and(|agent| {
+                (agent.kind == crate::models::assistant_agent::AgentKind::Nyxbot)
+                    == c.is_orchestrator()
+            })
     {
         return Ok(None);
     }
@@ -299,19 +304,24 @@ async fn scope(
     action: Option<decision::Action<'_>>,
 ) -> AppResult<Scope> {
     let organization = c.org_agent_access.as_ref().and_then(|a| a.workspace());
-    if !eligible(c)
-        || !registration::capability_ready(db, GOALS_READINESS).await?
-        || (organization.is_none()
-            && (!registration::enabled(db, &c.user_id).await?
-                || registration::agent(db, &c.user_id, &c.agent_id)
-                    .await?
-                    .is_none_or(|agent| {
-                        (agent.kind == crate::models::assistant_agent::AgentKind::Nyxbot)
-                            != c.is_orchestrator()
-                    })))
-    {
+    if !eligible(c) || !registration::capability_ready(db, GOALS_READINESS).await? {
         return Err(invalid());
     }
+    let hints = if organization.is_none() {
+        if !registration::enabled(db, &c.user_id).await? {
+            return Err(invalid());
+        }
+        let agent = registration::agent(db, &c.user_id, &c.agent_id)
+            .await?
+            .ok_or_else(invalid)?;
+        if (agent.kind == crate::models::assistant_agent::AgentKind::Nyxbot) != c.is_orchestrator()
+        {
+            return Err(invalid());
+        }
+        agent.coordinator_workspaces
+    } else {
+        Vec::new()
+    };
     ready(db).await?;
     let thread = db
         .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
@@ -385,7 +395,16 @@ async fn scope(
     if shares.is_empty() && (!c.is_orchestrator() || c.guild.is_some() || prior.is_some()) {
         return Err(invalid());
     }
+    let coordinator_hint = !c.is_orchestrator()
+        && c.guild.is_none()
+        && prior.is_none()
+        && message_card.is_none()
+        && thread.guild_continuation.is_none()
+        && matches!(t.origin, TurnOrigin::User | TurnOrigin::Channel)
+        && t.events.is_empty()
+        && shares.iter().any(|s| hints.contains(&s.workspace_id));
     Ok(Scope {
+        coordinator_hint,
         message_card,
         prior,
         request_turn,
@@ -405,7 +424,15 @@ fn personal_read(name: &str) -> bool {
 }
 
 pub(crate) async fn visible(db: &Database, c: &ChatAuthority) -> AppResult<Vec<&'static str>> {
+    Ok(catalog(db, c).await?.0)
+}
+
+pub(crate) async fn catalog(
+    db: &Database,
+    c: &ChatAuthority,
+) -> AppResult<(Vec<&'static str>, bool)> {
     let s = Box::pin(scope(db, c, None)).await?;
+    let answer = s.coordinator_hint && delegated::active(db, &c.user_id).await?;
     let enabled = live(db).await?;
     let owner = s.shares.is_empty() && Box::pin(delegated::visible(db, c)).await?;
     let person = if let Some(Authority::Worker(m)) = &c.guild {
@@ -423,25 +450,29 @@ pub(crate) async fn visible(db: &Database, c: &ChatAuthority) -> AppResult<Vec<&
     } else {
         false
     };
-    Ok(TOOLS
-        .iter()
-        .copied()
-        .filter(|&name| {
-            if (name == PERSON && !person) || (s.message_card.is_some() && name != SEND) {
-                return false;
-            }
-            if collaboration(name)
-                && (!enabled || (name == ASK && !matches!(&c.guild, Some(Authority::Worker(_)))))
-            {
-                return false;
-            }
-            name == LIST
-                || (owner && personal_read(name))
-                || s.shares
-                    .iter()
-                    .any(|share| !writes(name) || share.tools == Tools::ReadAndCreate)
-        })
-        .collect())
+    Ok((
+        TOOLS
+            .iter()
+            .copied()
+            .filter(|&name| {
+                if (name == PERSON && !person) || (s.message_card.is_some() && name != SEND) {
+                    return false;
+                }
+                if collaboration(name)
+                    && (!enabled
+                        || (name == ASK && !matches!(&c.guild, Some(Authority::Worker(_)))))
+                {
+                    return false;
+                }
+                name == LIST
+                    || (owner && personal_read(name))
+                    || s.shares
+                        .iter()
+                        .any(|share| !writes(name) || share.tools == Tools::ReadAndCreate)
+            })
+            .collect(),
+        answer,
+    ))
 }
 
 type Chat<'a> = [&'a str; 3];
@@ -450,7 +481,7 @@ fn chat_of(c: &ChatAuthority) -> Chat<'_> {
     [&c.user_id, &c.agent_id, &c.conversation_id]
 }
 
-fn selector([user, agent, conversation]: Chat, share: &Share) -> String {
+pub(super) fn selector([user, agent, conversation]: Chat, share: &Share) -> String {
     digest(
         &json!([
             user,
@@ -522,32 +553,55 @@ async fn workspaces(
         if skip(share) {
             continue;
         }
-        let Ok(a) = Access::for_share(state, share).await else {
-            partial = true;
-            missing.push(share);
-            continue;
+        let (info, creator) = if let Some(reader) = owner
+            && !c.is_orchestrator()
+        {
+            let Some(a) = reader.appointment(&share.workspace_id, &share.member_id) else {
+                continue;
+            };
+            (
+                a.info.clone(),
+                a.info.coordinator.clone().ok_or_else(unavailable)?,
+            )
+        } else {
+            let Ok(a) = Access::for_share(state, share).await else {
+                partial = true;
+                missing.push(share);
+                continue;
+            };
+            (a.info, a.creator)
         };
-        let organization = matches!(a.info.owner, Owner::Organization(_));
+        let organization = matches!(info.owner, Owner::Organization(_));
         if organization {
             organizations.push(share);
         }
-        let stopped = a.info.stopped.is_some();
+        let stopped = info.stopped.is_some();
         let create = share.tools == Tools::ReadAndCreate
             && !stopped
             && !matches!(&c.guild, Some(Authority::Worker(_)))
-            && (c.is_orchestrator() || a.info.coordinator.is_some());
-        let mut row = json!({"workspace":selection(chat_of(c),&a),"name":facts::text(&a.info.name,64),
-            "key_prefix":a.info.key_prefix, "audience":if organization {"organization"}else{"personal"},
-            "coordinator":a.info.coordinator,"this_agent":a.creator,
+            && (c.is_orchestrator() || info.coordinator.is_some());
+        let mut row = json!({"workspace":route(selector(chat_of(c), share), &info),"name":facts::text(&info.name,64),
+            "key_prefix":info.key_prefix, "audience":if organization {"organization"}else{"personal"},
+            "coordinator":info.coordinator,"this_agent":creator,
             "creation_granted":share.tools==Tools::ReadAndCreate,
-            "can_start_goal":create,"stopped":stopped,"visibility":visibility(&a)});
+            "can_start_goal":create,"stopped":stopped,"visibility":if info.coordinator.as_ref() == Some(&creator) {"workspace"} else {"only this agent's visible work"}});
         if create && owner.is_some() {
-            row["goal_recipient"] = json!(a.info.coordinator.as_ref().unwrap_or(&a.creator));
+            row["goal_recipient"] = json!(info.coordinator.as_ref().unwrap_or(&creator));
         }
         if stopped {
             row["message"] = json!(crate::services::guild::sharing::Reason::Stopped.message());
         }
         rows.push((share, row));
+    }
+    if !c.is_orchestrator()
+        && c.guild.is_none()
+        && s.prior.is_none()
+        && state.workspaces.is_some()
+        && rows
+            .iter()
+            .any(|(_, r)| r["coordinator"] == r["this_agent"])
+    {
+        rows.retain(|(_, r)| r["coordinator"] == r["this_agent"]);
     }
     let mut issues = vec![];
     if s.prior.is_none()
@@ -734,8 +788,11 @@ pub(crate) async fn prepare(
             "This confirmation only allows the exact message that was reviewed.".into(),
         ));
     }
-    let private_source = if state.workspaces.is_some() && personal_read(name) {
-        Box::pin(delegated::source(&state.db, c)).await?
+    let private_source = if state.workspaces.is_some()
+        && personal_read(name)
+        && (c.is_orchestrator() || scope.coordinator_hint)
+    {
+        Box::pin(delegated::report_source(&state.db, c)).await?
     } else {
         None
     };
@@ -782,6 +839,16 @@ pub(crate) async fn prepare(
     .map_err(|_| unavailable())?;
     if key != route(selected(share), &a.info) {
         return Err(unavailable());
+    }
+    // An appointment may have changed since the last local publication.
+    if !c.is_orchestrator()
+        && personal_read(name)
+        && state.workspaces.is_some()
+        && a.info.coordinator.as_ref() == Some(&a.creator)
+        && let Some(binding) = Box::pin(delegated::report_source(&state.db, c)).await?
+    {
+        prepared.private_source = Some(binding);
+        return Ok(prepared);
     }
     if a.info.stopped.is_some() && writes(name) {
         return Err(AppError::ValidationError(

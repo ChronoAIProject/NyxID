@@ -149,7 +149,13 @@ procedure).
 [Workspace goals and live facts](14-guild.md#work-and-return-routing) use
 the actor-specific workspace tools. In a private chat, personal NyxBot can
 report on all the owner's workspace memberships even when another agent
-coordinates them. Tell the owner when a read failed or was cut. For stuck work, call
+coordinates them. The owner's personal specialist can report as the owner
+on the workspaces it currently coordinates. In the app and a verified
+private owner channel, both can use `nyxid__workspace_answer` within
+that same scope to [list requests and draft answers](14-guild.md#answers-from-a-private-chat).
+Only the person confirms. A coordinator's private turn names its workspaces,
+starts reports with what needs the person and gives work with
+`nyxid__guild_create_work`. Tell the owner when a read failed or was cut. For stuck work, call
 `nyxid__guild_list_workspaces` first and `nyxid__guild_list_open_work` for
 the selected workspace. For a report of what got done or failed, read the
 same list with `finished`. Use `nyxid__guild_get_work` for detail. Only a

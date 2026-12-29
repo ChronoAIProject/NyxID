@@ -129,6 +129,30 @@ impl Case {
         .await
         .unwrap();
     }
+    async fn specialist(&mut self) {
+        let db = &self.state.db;
+        db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&self.chat.agent_id},
+                doc! {"$set":{"kind":"specialist","name":"analyst"}},
+            )
+            .await
+            .unwrap();
+        db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&self.thread.id},
+                doc! {"$set":{"role":"subagent"}},
+            )
+            .await
+            .unwrap();
+        self.thread = chat::get(db, &self.chat.user_id, &self.thread.id)
+            .await
+            .unwrap();
+        self.chat = acks::chat_for_conversation(db, &self.thread)
+            .await
+            .unwrap()
+            .unwrap();
+    }
     async fn mode(&self, mode: &str) {
         self.state
             .db
@@ -1543,28 +1567,14 @@ async fn workspace_decision_rechecks_owner_agent_chat_key_expiry_and_live_access
 #[tokio::test]
 async fn approved_coordinator_question_in_a_specialists_own_chat_runs_once() {
     scenario_with("Ask our coordinator", async |c| {
-        let db = &c.state.db;
-        db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
-            .update_one(
-                doc! {"_id":&c.chat.agent_id},
-                doc! {"$set":{"kind":"specialist","name":"analyst"}},
-            )
-            .await
-            .unwrap();
-        db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
-            .update_one(doc! {"_id":&c.thread.id}, doc! {"$set":{"role":"subagent"}})
-            .await
-            .unwrap();
-        c.thread = chat::get(db, &c.chat.user_id, &c.thread.id).await.unwrap();
-        c.chat = acks::chat_for_conversation(db, &c.thread)
-            .await
-            .unwrap()
-            .unwrap();
+        c.specialist().await;
         *c.remote.coordinator.lock().unwrap() = Some(other());
         c.mode("ask_every_time").await;
         let mut args = json!({"workspace":c.goal().await["workspace"],"text":"What is waiting?"});
         let card = c.pending(COORDINATOR, &args).await;
-        let saved = db
+        let saved = c
+            .state
+            .db
             .collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
             .find_one(doc! {"_id":&card})
             .await

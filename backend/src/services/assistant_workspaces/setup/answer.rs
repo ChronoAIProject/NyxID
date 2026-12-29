@@ -126,7 +126,6 @@ impl Offer {
         let offer: Self = serde_json::from_value(payload).map_err(|_| Error::Refused)?;
         if !row.proposal_id.starts_with(PREFIX)
             || !row.id.starts_with(PREFIX)
-            || offer.deployment != deployment(state)?
             || row.phase != "proposal"
             || row.generation != 1
             || row.approved_at.is_some() != offer.decision.is_some()
@@ -144,24 +143,37 @@ impl Offer {
 
     async fn live(&self, state: &AppState, row: &Proposal) -> Result<AssistantConversation> {
         let db = &state.db;
-        if self.deployment != deployment(state)?
-            || !delegated::active(db, &row.user_id).await?
-            || (self.channel.is_none()
-                && self.draft.is_some()
-                && !super::enabled(db, &row.user_id).await?)
-        {
+        if !delegated::active(db, &row.user_id).await? {
             return Err(Error::Refused);
         }
         let thread = db
             .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
             .find_one(doc! {
                 "_id": &row.conversation_id, "user_id": &row.user_id, "agent_id": &self.agent,
-                "role": "orchestrator", "guild_run_id": null, "report_to": null,
-                "deliver_also.0": {"$exists":false}
             })
             .await?
             .ok_or(Error::Refused)?;
-        if !guild::requester::answer_chat(db, &thread, self.channel.as_ref()).await? {
+        if (!thread.is_subagent()
+            && self.channel.is_none()
+            && self.draft.is_some()
+            && !super::enabled(db, &row.user_id).await?)
+            || !guild::requester::answer_chat(db, &thread, self.channel.as_ref()).await?
+        {
+            return Err(Error::Refused);
+        }
+        let mut expected = deployment(state)?;
+        if thread.is_subagent() {
+            let binding = Box::pin(guild::requester::goals::coordinator::answer_binding(
+                state,
+                &thread,
+                self.workspace.as_str(),
+                self.member.as_str(),
+            ))
+            .await
+            .map_err(|_| Error::Refused)?;
+            expected = canonical_digest(&json!([expected, binding]));
+        }
+        if self.deployment != expected {
             return Err(Error::Refused);
         }
         Ok(thread)
@@ -337,6 +349,7 @@ pub(crate) async fn question(
     state: &AppState,
     link: &crate::models::guild_link::Link,
     ask: &Ask,
+    binding: Option<String>,
 ) -> Result<Proposal> {
     let member = MemberId::try_from(link.member_id.clone()).map_err(|_| Error::Invalid)?;
     if !link.owner_kind.is_person()
@@ -353,8 +366,12 @@ pub(crate) async fn question(
         store::initial_for(&link.user_id, &link.conversation_id, &link.turn_id)?,
         false,
     );
+    let mut deployment = deployment(state)?;
+    if let Some(binding) = binding {
+        deployment = canonical_digest(&json!([deployment, binding]));
+    }
     let offer = Offer {
-        deployment: deployment(state)?,
+        deployment,
         agent: link.agent_id.clone(),
         channel: link.destination.clone(),
         workspace: WorkspaceId::try_from(link.workspace_id.clone()).map_err(|_| Error::Invalid)?,

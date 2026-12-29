@@ -34,9 +34,19 @@ function enabled(user: User) {
     userHasFeature(user, FEATURE_FLAG.ASSISTANT_WORKSPACES) && userHasFeature(user, FEATURE_FLAG.NYXAGENT_ENGINE);
 }
 
+function answersEnabled(user: User) {
+  return userHasFeature(user, FEATURE_FLAG.ASSISTANT_GUILD) &&
+    userHasFeature(user, FEATURE_FLAG.ASSISTANT_WORKSPACES) && userHasFeature(user, FEATURE_FLAG.NYXAGENT_ENGINE);
+}
+
 export function workspaceSetupEnabled(user: User, thread: NyxAgentConversation) {
-  return enabled(user) && thread.role === "orchestrator" && thread.agent?.kind === "nyxbot" &&
-    !thread.agent.destroyed && !thread.channel && !thread.platform_thread;
+  if (!thread.agent || thread.agent.destroyed || thread.channel || thread.platform_thread) return false;
+  if (thread.role === "subagent" && thread.agent.kind === "specialist") {
+    // History only signals a possible card. The server verifies the live
+    // appointment and private source before returning an answer draft.
+    return answersEnabled(user);
+  }
+  return enabled(user) && thread.role === "orchestrator" && thread.agent.kind === "nyxbot";
 }
 
 const base = "/assistant/nyxagent/workspaces/proposals";
@@ -46,21 +56,22 @@ export const pendingKey = (s: Scope) => [...nyxBotQueryKeys.root(s.owner), "work
 export const cardKey = (s: Scope, id: string, version?: number) =>
   [...nyxBotQueryKeys.root(s.owner), "workspace-card", s.conversation, s.revision, id, version ?? "current"];
 
-export function guard(scope: Scope) {
+export function guard(scope: Scope, listing = false) {
   const user = useAuthStore.getState().user;
-  if (!user || user.id !== scope.owner || !enabled(user) || getAssistantIdentityRevision() !== scope.revision)
+  if (!user || user.id !== scope.owner || (!enabled(user) && !(listing && answersEnabled(user))) || getAssistantIdentityRevision() !== scope.revision)
     throw new Error("403");
 }
 
 async function request(scope: Scope, path: string, signal?: AbortSignal, body?: unknown) {
+  const listing = !body && path.startsWith("?conversation_id=");
   try {
     return await assistantJson<unknown>(base + path, {
-      signal, authorityGuard: () => guard(scope), reportErrors: false,
+      signal, authorityGuard: () => guard(scope, listing), reportErrors: false,
       ...(body ? { method: "POST", body } : {}),
     });
   } catch (error) {
     // Keep untrusted response text and request data out of UI and diagnostics.
-    guard(scope);
+    guard(scope, listing);
     if (error instanceof ApiError && error.status === 400) {
       const problem = planIssue(error.errorResponse);
       if (problem) throw problem;
