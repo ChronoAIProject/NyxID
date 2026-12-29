@@ -1,0 +1,60 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ApiError } from "@/lib/api-error";
+import { assistantJson } from "@/lib/assistant/assistant-http";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
+import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
+import { workspaceRequest, type WorkspaceDecision, type WorkspaceRequest } from "@/schemas/workspace-request";
+import { useAuthStore } from "@/stores/auth-store";
+
+export function useWorkspaceRequest(id: string) {
+  const owner = useAuthStore(state => state.user?.id);
+  const revision = getAssistantIdentityRevision();
+  const client = useQueryClient();
+  const queryKey = ["assistant", "workspace-request", owner, revision, id];
+  const path = "/assistant/nyxagent/workspaces/requests/" + encodeURIComponent(id);
+
+  function authorityGuard() {
+    const { user, isAuthenticated } = useAuthStore.getState();
+    if (!isAuthenticated || !user || user.id !== owner || revision !== getAssistantIdentityRevision()
+      || !userHasFeature(user, FEATURE_FLAG.ASSISTANT_WORKSPACE_REQUESTS)) {
+      throw new DOMException("Session ended", "AbortError");
+    }
+  }
+
+  async function request(signal?: AbortSignal, body?: WorkspaceDecision) {
+    const data = await assistantJson<unknown>(body ? path + "/decide" : path, {
+      signal, authorityGuard, reportErrors: false,
+      ...(body && { method: "POST", body }),
+    });
+    authorityGuard();
+    const result = workspaceRequest.safeParse(data);
+    if (!result.success || result.data.id !== id) throw new Error("Invalid review");
+    return result.data;
+  }
+
+  const review = useQuery<WorkspaceRequest>({
+    queryKey, gcTime: 0, retry: false, staleTime: Infinity,
+    refetchInterval: query => query.state.data?.status === "sending" && !query.state.error ? 1500 : false,
+    queryFn: ({ signal }) => request(signal),
+  });
+  const decision = useMutation({
+    mutationKey: queryKey, gcTime: 0, retry: false, networkMode: "always",
+    mutationFn: (body: WorkspaceDecision) => request(undefined, body),
+    onSuccess: async next => {
+      if (next.status === "waiting") await review.refetch();
+      else client.setQueryData<WorkspaceRequest>(queryKey, current => current && next);
+    },
+    onError: async error => {
+      if (error instanceof ApiError && error.status !== 404) await review.refetch();
+    },
+  });
+
+  function decide(body: WorkspaceDecision) {
+    const current = review.data;
+    if (!current || current.status !== "waiting" || Date.parse(current.expires_at) <= Date.now()
+      || client.isMutating({ mutationKey: queryKey }) || client.getQueryData(queryKey) !== current) return;
+    decision.mutate(body);
+  }
+
+  return { review, decision, decide };
+}

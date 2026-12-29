@@ -11,13 +11,19 @@ import {
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   screen,
   within,
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { WorkspaceRequest } from "@/schemas/workspace-request";
+import type { AssistantHttpMockRequest } from "@/lib/assistant/assistant-http";
+import enRequests from "@/i18n/locales/app/assistant-account/en.json";
+import cnRequests from "@/i18n/locales/app/assistant-account/zh-CN.json";
+import twRequests from "@/i18n/locales/app/assistant-account/zh-TW.json";
 import { router as appRouter } from "@/router";
 import { appI18n } from "@/i18n/instance";
 import { translateUi } from "@/i18n/use-ui-translation";
@@ -444,6 +450,7 @@ it("keeps desktop standalone and all assistant workspace routes under the shared
   const routes = appRouter.routesByPath;
   for (const path of [
     "/assistant/learn",
+    "/assistant/workspace-requests/$id",
     "/assistant/automations",
     "/assistant/machines",
     "/assistant/machines/new",
@@ -863,3 +870,275 @@ it("omits a disabled push setting from workspace search", async () => {
   await user.type(input, "Automation results");
   expect(within(dialog).queryByRole("option", { name: "Notifications NyxBot settings" })).not.toBeInTheDocument();
 }, SEARCH_JOURNEY_TIMEOUT);
+
+describe("workspace setup requests", () => {
+  type Entry = WorkspaceRequest["requests"][number];
+  const path = "/assistant/workspace-requests/review";
+  const endpoint = "/assistant/nyxagent/workspaces/requests/review";
+  const computer: Entry = {
+    operation: "createRuntime", status: "not_sent",
+    body: { name: "Studio", delivery: { type: "stream" }, external_id: "desk" },
+  };
+  const connection: Entry = {
+    operation: "putConnection", status: "not_sent", workspace_id: "team",
+    runtime_id: { external_id: "desk" }, runtime: { source: "new", name: "Studio" },
+    body: { scopes: ["agents_manage", "work_perform", "work_create", "workspace_read"], spend_reporter: "accounting" },
+  };
+  const update: Entry = {
+    operation: "updateDepartment", status: "not_sent", workspace_id: "team",
+    department_id: "design", department_name: "Design", revision: 2, current_revision: 2,
+    body: { name: "Illustration", instructions: "Sketch in pencil." },
+  };
+  const approve = () => screen.queryByRole("button", { name: "Approve" });
+  const decline = () => screen.queryByRole("button", { name: "Decline" });
+  let review: WorkspaceRequest;
+  let writes: unknown[];
+  let reads: string[];
+  let decide: () => Response | Promise<Response>;
+
+  beforeEach(() => {
+    useAuthStore.getState().setUser({ ...person, capabilities: {
+      billing_available: false, enabled_features: ["assistant:workspace-requests"],
+    } });
+    review = {
+      id: "review", status: "waiting", expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+      requester: { kind: "app", id: "app", name: "Team builder" },
+      digest: "first-review", requests: [computer],
+    };
+    writes = [];
+    reads = [];
+    decide = () => Response.json({ ...review, status: "sent" });
+    vi.stubGlobal("__nyxidAssistantHttpMock", ({ endpoint: url, init }: AssistantHttpMockRequest) => {
+      if (init.method === "POST") {
+        writes.push({ url, body: JSON.parse(String(init.body)) });
+        return decide();
+      }
+      reads.push(url);
+      return Response.json(review);
+    });
+  });
+
+  it("preserves the request through sign-in without fetching it", async () => {
+    useAuthStore.getState().setUser(null);
+    const router = await open(path);
+    expect(router.state.location.pathname).toBe("/login");
+    expect(router.state.location.search).toEqual({ return_to: window.location.origin + path });
+    expect(reads).toEqual([]);
+  });
+
+  it("shows the unknown address page without the flag and never reads the request", async () => {
+    useAuthStore.getState().setUser(person);
+    await open(path);
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeVisible();
+    expect(reads).toEqual([]);
+  });
+
+  it.each(["unknown", "foreign"])("shows the same 404 for a request with a %s id", async id => {
+    const read = vi.fn(() => Response.json({ error: id, message: "private detail" }, { status: 404 }));
+    vi.stubGlobal("__nyxidAssistantHttpMock", read);
+    await open("/assistant/workspace-requests/" + id);
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeVisible();
+    expect(read).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "/assistant/nyxagent/workspaces/requests/" + id }));
+    expect(screen.queryByText("private detail")).toBeNull();
+    expect(approve()).toBeNull();
+  });
+
+  it("shows all five operations in order with full instructions, push address and permissions", async () => {
+    const url = "https://push.example/" + "a".repeat(600) + "?queue=one&group=two";
+    const instructions = "Read the whole text.\n" + "x".repeat(10_000) + " End.";
+    review.requests = [
+      { ...computer, body: { ...computer.body, visibility: "public", principal: "service",
+        delivery: { type: "push", url, max_batch: 35 } } },
+      { operation: "rotateRuntimeSecret", status: "not_sent", runtime_id: "other-computer", body: { overlap_seconds: 360 } },
+      connection,
+      { operation: "createDepartment", workspace_id: "team", status: "not_sent",
+        body: { name: "Review", description: "Read drafts", instructions, leader: { type: "agent", id: "editor" },
+          members: [{ type: "member", id: "reader" }], routing: "leader", limits: { max_runs_per_period: 13 },
+          max_concurrent_runs: 8, external_id: "proofs" } },
+      update,
+    ];
+    await open(path);
+    expect(await screen.findByText(/Team builder/)).toBeVisible();
+    const entries = screen.getAllByRole("article");
+    expect(entries).toHaveLength(5);
+    const facts = [
+      ["Register", "Studio", "service", "Any workspace administrator", "platform administrator", "Push", url, "35", "desk"],
+      ["Replace", "signing secret", "other-computer", "360"],
+      ["Connect", "this new computer", "Studio", "desk", "team", "Register, change and archive its own agents",
+        "Act for its own agents", "Create top-level work", "all members", "receive its events", "accounting"],
+      ["Create", "Review", "Read drafts", instructions, "Agent · editor", "Member · reader", "leader", "Runs per period", "13", "8", "proofs"],
+      ["Update", "Design", "design", "Illustration", "Sketch in pencil."],
+    ];
+    facts.forEach((values, index) => values.forEach(value => expect(entries[index]?.textContent).toContain(value)));
+    expect(approve()).toBeEnabled();
+    expect(decline()).toBeEnabled();
+  });
+
+  it("names the agent key and an owned computer and shows default identity and visibility", async () => {
+    review.requester = { kind: "agent_key", id: "key", name: "Planner" };
+    review.requests = [computer, { ...connection, runtime: { source: "owned", id: "existing", name: "Office" } }];
+    await open(path);
+    expect(await screen.findByText(/Planner/)).toBeVisible();
+    const [first, second] = screen.getAllByRole("article");
+    for (const value of ["You", "Private", "Stream"]) expect(first).toHaveTextContent(value);
+    for (const value of ["Office", "existing", "desk"]) expect(second).toHaveTextContent(value);
+    expect(approve()).toBeEnabled();
+  });
+
+  it("shows unknown fields and untrusted words literally without HTML, Markdown or links", async () => {
+    const text = '<img src="sample"> **read** [open](https://example.org) <a href="/">here</a>';
+    review.requester.name = text;
+    review.requests = [{ ...computer, body: {
+      name: text, delivery: { type: "stream", future_option: false }, extra_setting: { label: text, value: 0 }, note: text,
+    } }];
+    await open(path);
+    const entry = await screen.findByRole("article");
+    expect(entry.textContent).toContain(text);
+    for (const word of ["future_option", "false", "extra_setting", "label", "value", "0", "note"]) expect(entry).toHaveTextContent(word);
+    expect(entry.querySelector("a, img, strong")).toBeNull();
+    expect(screen.getByRole("heading", { name: "Workspace setup requests" }).parentElement?.textContent).toContain(text);
+    expect(screen.queryByRole("link", { name: "here" })).toBeNull();
+    expect(screen.queryByText("first-review")).toBeNull();
+  });
+
+  it("rejects unexpected service answers without displaying their contents", async () => {
+    vi.stubGlobal("__nyxidAssistantHttpMock", () => Response.json({ ...review, requests: [{ ...computer, answer: "private detail" }] }));
+    await open(path);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load");
+    expect(screen.queryByText("private detail")).toBeNull();
+    expect(approve()).toBeNull();
+  });
+
+  it("hides a decision response for a different review instead of offering the old decision again", async () => {
+    decide = () => Response.json({ ...review, id: "other", requests: [update] });
+    await open(path);
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load");
+    expect(screen.queryByText("Illustration")).toBeNull();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeNull();
+  });
+
+  it("removes both decisions when the waiting period ends", async () => {
+    review.expires_at = new Date(Date.now() - 1).toISOString();
+    await open(path);
+    expect(await screen.findByText("Expired")).toBeVisible();
+    expect(screen.getByText(/24 hours/)).toBeVisible();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeNull();
+  });
+
+  it.each([
+    ["missing computer", { ...connection, runtime: { source: "missing" } }, /desk.*can’t approve/i],
+    ["changed revision", { ...update, current_revision: 3 }, /department has changed/i],
+    ["missing digest", computer, /can’t approve/i],
+  ] as const)("blocks approval for a %s but still allows decline", async (reason, entry, message) => {
+    review.requests = [computer, entry];
+    if (reason === "missing digest") delete review.digest;
+    await open(path);
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeEnabled();
+  });
+
+  it.each([
+    ["waiting", "Waiting for your decision", "not_sent", "Not sent"],
+    ["sending", "Sending", "in_progress", "In progress"],
+    ["sent", "Sent", "sent", "Sent"],
+    ["declined", "Declined", "not_sent", "Not sent"],
+    ["expired", "Expired", "not_sent", "Not sent"],
+    ["failed", "Failed", "refused", "Refused"],
+    ["failed", "Failed", "outcome_unknown", "Outcome unknown"],
+  ] as const)("shows %s and %s with entry status %s", async (status, label, entryStatus, entryLabel) => {
+    review.status = status;
+    review.requests = [{ ...computer, status: entryStatus }];
+    await open(path);
+    expect(await screen.findByRole("article")).toHaveTextContent(entryLabel);
+    expect(screen.getAllByText(label).some(element => !element.closest("article"))).toBe(true);
+    if (status === "waiting") {
+      expect(approve()).toBeEnabled();
+      expect(decline()).toBeEnabled();
+    } else {
+      expect(approve()).toBeNull();
+      expect(decline()).toBeNull();
+    }
+  });
+
+  it.each([
+    ["request_refused", /workspace refused/i],
+    ["revision_changed", /department has changed/i],
+    ["outcome_unknown", /could not confirm/i],
+  ] as const)("explains %s without equating an unknown outcome with refusal", async (reason, message) => {
+    review.status = "failed";
+    review.reason_code = reason;
+    await open(path);
+    expect(await screen.findByText(message)).toBeVisible();
+    if (reason === "outcome_unknown") expect(screen.queryByText(/refused/i)).toBeNull();
+  });
+
+  it("sends the visible digest once even if both decisions are pressed while pending", async () => {
+    let finish!: (value: Response) => void;
+    decide = () => new Promise(resolve => { finish = resolve; });
+    await open(path);
+    const button = await screen.findByRole("button", { name: "Approve" });
+    act(() => { fireEvent.click(button); fireEvent.click(button); fireEvent.click(decline()!); });
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(button).toBeDisabled();
+    expect(decline()).toBeDisabled();
+    expect(reads).toEqual([endpoint]);
+    expect(writes).toEqual([{ url: endpoint + "/decide", body: { decision: "approve", digest: "first-review" } }]);
+    finish(Response.json({ ...review, status: "sent", requests: [{ ...computer, status: "sent" }] }));
+    await waitFor(() => expect(approve()).toBeNull());
+    expect(screen.getByRole("article")).toHaveTextContent("Sent");
+    expect(writes).toHaveLength(1);
+  });
+
+  it.each([409, 412])("reads a changed review again after %i and waits for a fresh press with the new digest", async status => {
+    decide = () => {
+      review = { ...review, digest: "revised", requests: [update] };
+      return Response.json({ error: "review_changed" }, { status });
+    };
+    await open(path);
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    expect(await screen.findByText("Illustration")).toBeVisible();
+    expect(await screen.findByText(/review has changed/i)).toBeVisible();
+    expect(reads).toEqual([endpoint, endpoint]);
+    expect(writes).toHaveLength(1);
+    decide = () => Response.json({ ...review, status: "sent" });
+    await waitFor(() => expect(approve()).toBeEnabled());
+    fireEvent.click(approve()!);
+    await waitFor(() => expect(approve()).toBeNull());
+    expect(writes[1]).toEqual({ url: endpoint + "/decide", body: { decision: "approve", digest: "revised" } });
+  });
+
+  it("declines without a digest and returns to the app only after a separate press", async () => {
+    const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
+    review.return_to = "https://app.example/back";
+    review.requester = { kind: "nyxid", id: "self", name: "ignored" };
+    decide = () => Response.json({ ...review, status: "declined" });
+    await open(path);
+    const button = await screen.findByRole("button", { name: "Decline" });
+    expect(screen.getByText(/NyxID is asking/)).toBeVisible();
+    expect(screen.queryByText("Return to the connected app")).toBeNull();
+    fireEvent.click(button);
+    const back = await screen.findByRole("button", { name: "Return to the connected app" });
+    expect(writes).toEqual([{ url: endpoint + "/decide", body: { decision: "decline" } }]);
+    expect(assign).not.toHaveBeenCalled();
+    fireEvent.click(back);
+    expect(assign).toHaveBeenCalledWith(review.return_to);
+  });
+
+  it("never offers an unsafe return address", async () => {
+    review.status = "sent";
+    review.return_to = "javascript:alert(1)";
+    await open(path);
+    await screen.findByRole("article");
+    expect(screen.queryByText("Return to the connected app")).toBeNull();
+  });
+
+  it("includes workspace setup requests in matching English and Chinese catalogs", () => {
+    expect(enRequests).toHaveProperty("Workspace setup requests");
+    expect(Object.keys(cnRequests)).toEqual(Object.keys(enRequests));
+    expect(Object.keys(twRequests)).toEqual(Object.keys(enRequests));
+  });
+});

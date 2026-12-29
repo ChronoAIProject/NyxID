@@ -3,6 +3,7 @@ import { ApiError } from "@/lib/api-error";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
+import { isWorkspaceReturnTo } from "@/lib/oauth";
 import { useAuthStore } from "@/stores/auth-store";
 import type { NyxAgentConversation } from "@/schemas/assistant-nyxagent";
 import { inventory, proposal, proposalList, type Plan, type Proposal, type Reference } from "@/schemas/workspace-setup";
@@ -76,11 +77,7 @@ export function useReturnToApp(scope: Scope, card: Proposal) {
       if (!card.can_return || !card.progress || card.conversation_id !== scope.conversation) throw new Error("403");
       const link = await request(scope, "/" + card.proposal_id + "/return");
       if (!link || typeof link !== "object" || !("return_to" in link) || typeof link.return_to !== "string") throw new Error("unavailable");
-      let target: URL;
-      try { target = new URL(link.return_to); } catch { throw new Error("unavailable"); }
-      if (["javascript:", "vbscript:", "data:", "file:", "blob:", "filesystem:", "about:", "view-source:"].includes(target.protocol) || target.hash) {
-        throw new Error("unavailable");
-      }
+      if (!isWorkspaceReturnTo(link.return_to)) throw new Error("unavailable");
       guard(scope);
       window.location.assign(link.return_to);
     },

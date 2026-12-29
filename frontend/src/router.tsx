@@ -44,6 +44,7 @@ import { BillingRouteGuard } from "@/components/billing-route-guard";
 import { CreditsDeniedHost } from "@/components/billing/credits-denied-host";
 import { billingSearchSchema } from "@/schemas/billing";
 import { useAuthStore } from "@/stores/auth-store";
+import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import {
   canAdminWrite,
   canManageCatalog,
@@ -608,6 +609,18 @@ const assistantApprovalsRoute = createRoute({
   validateSearch: withAccountPanelSearch(() => ({})),
   beforeLoad: standaloneAuthBeforeLoad,
   component: () => <AssistantPage view="approvals" />,
+});
+
+const assistantWorkspaceRequestRoute = createRoute({
+  path: "/assistant/workspace-requests/$id",
+  getParentRoute: () => assistantLayout,
+  validateSearch: withAccountPanelSearch(() => ({})),
+  beforeLoad: standaloneAuthBeforeLoad,
+  component: function WorkspaceRequestRoute() {
+    const enabled = useAuthStore(state => state.isAuthenticated &&
+      userHasFeature(state.user, FEATURE_FLAG.ASSISTANT_WORKSPACE_REQUESTS));
+    return enabled ? <AssistantPage view="workspace-request" /> : <AppNotFound />;
+  },
 });
 
 const dashboardLayout = createRoute({
@@ -1570,6 +1583,7 @@ const routeTree = rootRoute.addChildren([
     assistantLearnRoute,
     assistantPluginsRoute,
     assistantApprovalsRoute,
+    assistantWorkspaceRequestRoute,
     assistantAutomationsRoute,
     assistantMachinesRoute,
     assistantWorkspacesRoute,

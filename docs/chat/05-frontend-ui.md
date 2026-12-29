@@ -1109,6 +1109,31 @@ requires its own publication decision. After the workspace is created, the propo
 the personal link decision with duration and date. Pending or paused registration
 is distinct from an outstanding permission. Retry only checks registration.
 
+### Workspace setup requests
+
+A signed-in person with `assistant:workspace-requests` opens
+`/assistant/workspace-requests/{id}` to [review a set of requests](../API.md#workspace-setup-requests).
+The page shows the same missing page for an unknown ID, another person’s
+ID or a disabled feature. It names the app or agent key that asks, or NyxID
+itself, and lists the requests in order. Each entry explains the change and
+shows its targets and every body field as plain text. Show permissions in
+words, push addresses and instructions in full, and unfamiliar fields by
+name with their original values. The page receives no signing secrets or
+workspace responses.
+
+While the request waits, **Approve** and **Decline** apply to the entire
+list. Waiting requests expire after 24 hours. A connection identifies a new
+or existing computer by name. If the computer is missing, show its external
+ID and withhold approval. A changed department revision or missing review
+digest also prevents approval. Decline remains available.
+
+Approval sends the digest of the visible review. Both buttons stay disabled
+while the decision is in flight. A changed review loads again and needs a
+new decision. The page follows delivery while NyxID sends the requests and
+shows the status of each entry. A failure distinguishes a refusal, a changed
+revision and an unknown outcome. After a decision, a valid `return_to` offers
+**Return to the connected app**. Only a press leaves the page.
+
 ### Proposals in private NyxBot chat
 
 A [workspace answer](14-guild.md#answers-from-a-private-chat) shows its
