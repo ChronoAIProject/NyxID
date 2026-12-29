@@ -3249,7 +3249,7 @@ it.each(["graph", "tree"])("shows the oldest open ask per agent in the Team %s a
     expect(within(card).getByText(entry.title).closest("a")?.search).toContain("item=" + item);
   }
   for (const name of [mapAgent.name, busy.name]) {
-    expect(screen.getByText(name).closest("article")).toHaveTextContent("In progress");
+    expect(screen.getAllByText(name)[0]!.closest("article")).toHaveTextContent("In progress");
   }
 });
 
