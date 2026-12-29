@@ -10811,7 +10811,9 @@ rolling hour and five waiting per person and caller. Invalid input returns
 400 with `problems` including a path such as `requests[1].body.name`.
 
 Each entry takes an `operation`, the fields below and a `body` object that
-matches the corresponding Guild contract.
+matches the corresponding Guild contract. Text, including external IDs, push
+URLs and nested extension keys and values, must pass the
+[workspace text checks](chat/14-guild.md#workspace-setup-requests).
 
 | Operation | Required target fields |
 |---|---|

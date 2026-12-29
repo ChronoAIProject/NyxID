@@ -10,7 +10,7 @@ pub(crate) enum Decision {
 }
 
 fn label(name: String) -> Result<String> {
-    if team::looks_secret(&name)
+    if !schema::valid_department_text(&name, 100)
         || name.contains("whsec_")
         || guild_client::contract::common::name_problem(&name).is_some()
     {

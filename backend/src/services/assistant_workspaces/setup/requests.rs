@@ -162,7 +162,7 @@ async fn caller(state: &AppState, auth: &AuthUser) -> Result<Requester> {
                 .remove(id)
                 .filter(|k| k.agent_key())
                 .ok_or(Error::Refused)?;
-            let name = if team::looks_secret(&key.name)
+            let name = if !schema::valid_department_text(&key.name, 100)
                 || key.name.contains("whsec_")
                 || guild_client::contract::common::name_problem(&key.name).is_some()
             {
@@ -415,7 +415,7 @@ pub(crate) async fn post(
     }
     if value.get("return_to").is_some_and(|uri| {
         uri.as_str()
-            .is_none_or(|s| s.is_empty() || s.chars().count() > 2048)
+            .is_none_or(|s| s.is_empty() || !schema::valid_department_text(s, 2048))
     }) {
         return Err(schema::issue("return_to", "invalid_value"));
     }

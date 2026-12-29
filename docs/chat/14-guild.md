@@ -907,6 +907,14 @@ Require Workspaces, setup, NyxAgent, Guild, the
 [app API](../API.md#workspace-setup-requests) prepares an ordered list for
 one person. No conversation, model turn or agent decision is involved.
 
+Reject Unicode tag characters (U+E0000 through U+E007F), bidirectional
+formatting controls and control characters other than tabs, carriage returns
+and newlines in reviewed text. Check nested extension keys and values,
+external IDs, URLs before parsing and names returned by Guild. Keep the
+stricter single-line checks for names. The shared check also covers setup
+plan department descriptions and instructions, direct instruction edits
+and template attribution.
+
 Bind the caller’s kind, ID and name at submission. Seal the targets, exact
 body bytes, return link and later results together in `workspace_requests`.
 Render the review from the sealed bytes. Resolve external IDs only from a

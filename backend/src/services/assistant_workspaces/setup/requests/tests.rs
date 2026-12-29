@@ -119,6 +119,24 @@ impl Case {
         let raw = RawValue::from_string(json!({"requests":requests}).to_string()).unwrap();
         post(&self.state, &self.app, Some("same"), Some(&raw)).await
     }
+    async fn reject(&self, requests: Value, path: &str) {
+        let raw = RawValue::from_string(json!({"requests":requests}).to_string()).unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("idempotency-key", "same".parse().unwrap());
+        let response = http::post_request(
+            State(self.state.clone()),
+            self.app.clone(),
+            headers,
+            Ok(Json(raw)),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["problems"][0]["path"], path);
+    }
     async fn start(&self, requests: Value) -> String {
         let saved = self.submit(requests).await.unwrap();
         assert_eq!(saved["status"], "waiting");
@@ -231,6 +249,57 @@ async fn only_personal_proxy_callers_can_stage_and_only_the_owner_session_can_de
         Err(Error::Missing)
     ));
     assert!(c.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hidden_review_text_is_rejected_with_safe_field_paths() {
+    let c = Case::new().await;
+    for hidden in [
+        '\u{e0000}',
+        '\u{e0061}',
+        '\u{e007f}',
+        '\u{202e}',
+        '\u{2066}',
+    ] {
+        for field in ["name", "instructions"] {
+            let mut entry = update();
+            entry["body"][field] = json!(format!("Review{hidden}team"));
+            c.reject(json!([entry]), &format!("requests[0].body.{field}"))
+                .await;
+        }
+        assert!(!schema::valid_department_text(
+            &format!("Lead{hidden}"),
+            100
+        ));
+    }
+    let bad = "hidden\u{e0041}";
+    for (mut entry, field) in [
+        (create(), "external_id"),
+        (create(), "principal"),
+        (connect(), "spend_reporter"),
+        (update(), "description"),
+    ] {
+        entry["body"][field] = json!(bad);
+        c.reject(json!([entry]), &format!("requests[0].body.{field}"))
+            .await;
+    }
+    let mut runtime = create();
+    runtime["body"]["delivery"]["url"] = json!(format!("https://example.org/{bad}"));
+    c.reject(json!([runtime]), "requests[0].body.delivery.url")
+        .await;
+    let mut connection = connect();
+    connection["runtime_id"]["external_id"] = json!(bad);
+    c.reject(json!([connection]), "requests[0].runtime_id.external_id")
+        .await;
+    for nested in [json!([{(bad):true}]), json!({"private":[bad]})] {
+        let mut entry = update();
+        entry["body"]["extensions"] = json!({"acme/test":nested});
+        c.reject(json!([entry]), "requests[0].body.extensions")
+            .await;
+    }
+    let mut good = update();
+    good["body"]["instructions"] = json!("检查\nمراجعة\tRévision");
+    c.start(json!([good])).await;
 }
 
 #[tokio::test]

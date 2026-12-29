@@ -100,9 +100,8 @@ pub(super) async fn app_name(db: &Database, client: Option<&str>) -> Result<Stri
             .ok()
             .filter(|s| {
                 !s.is_empty()
-                    && s.chars().count() <= 100
+                    && schema::valid_department_text(s, 100)
                     && guild_client::contract::common::name_problem(s).is_none()
-                    && !team::looks_secret(s)
                     && !s.contains("whsec_")
             })
             .unwrap_or("A connected app")

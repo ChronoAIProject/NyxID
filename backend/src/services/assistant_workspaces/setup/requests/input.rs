@@ -40,6 +40,18 @@ pub(super) enum RuntimeRef {
     External { external_id: String },
 }
 
+// Check the submitted JSON before typed readers or URL parsing can normalize it.
+// Never include caller-defined keys (especially extension keys) in diagnostics.
+fn reviewable(value: &Value) -> bool {
+    let safe = |s: &str| schema::valid_department_text(s, usize::MAX);
+    match value {
+        Value::String(s) => safe(s),
+        Value::Array(items) => items.iter().all(reviewable),
+        Value::Object(fields) => fields.iter().all(|(k, v)| safe(k) && reviewable(v)),
+        _ => true,
+    }
+}
+
 impl Target {
     pub(super) fn operation(&self) -> &'static str {
         match self {
@@ -52,6 +64,22 @@ impl Target {
     }
 
     fn validate(&self, body: &Value) -> std::result::Result<(), &'static str> {
+        for (key, value) in body.as_object().ok_or("body")? {
+            if !reviewable(value) {
+                return Err(match key.as_str() {
+                    "name" => "body.name",
+                    "description" => "body.description",
+                    "instructions" => "body.instructions",
+                    "external_id" => "body.external_id",
+                    "principal" => "body.principal",
+                    "spend_reporter" => "body.spend_reporter",
+                    "delivery" => "body.delivery.url",
+                    "extensions" => "body.extensions",
+                    "limits" => "body.limits",
+                    _ => "body",
+                });
+            }
+        }
         let read = |v: &Value| {
             v.as_str()
                 .is_some_and(|s| !s.is_empty() && s.chars().count() <= 200)
@@ -107,7 +135,7 @@ impl Target {
             }
             Self::PutConnection { runtime_id, .. } => {
                 if let RuntimeRef::External { external_id } = runtime_id
-                    && (external_id.is_empty() || external_id.chars().count() > 200)
+                    && (external_id.is_empty() || !schema::valid_department_text(external_id, 200))
                 {
                     return Err("runtime_id.external_id");
                 }
