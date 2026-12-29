@@ -101,7 +101,9 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
       {agent.mode === "autopilot" && <p className="text-ask">
         {t("For incoming workspace work, this agent can use its permissions and spend credits without asking you first, even when another agent assigns the work. Protected connections can still require approval.")}
       </p>}
-      {agent.model && <p>{t("Model")} · {agent.model}</p>}
+      {(agent.model || agent.kind === "new_specialist") && <p>{t("Model")} · {
+        !agent.model || agent.model === "nyxagent/chat" || agent.model === "Default model" ? t("Default model") : agent.model
+      }</p>}
       {!agent.department && <details open={agent.existing.all_services || agent.existing.all_nodes}>
         <summary className="cursor-pointer type-secondary-emphasis text-foreground">{t("Existing access")}</summary>
         <Grants access={agent.existing} />

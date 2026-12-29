@@ -1261,8 +1261,9 @@ Hide **Start the goal now** when no goal was supplied. After creation,
 show **Open workspace** without a computer connection step for the app's agents.
 
 When the plan names an existing workspace, keep one card visible throughout.
-Show the destination and each new specialist's name, duty, department,
-access, assignment rules and payer. **Edit access** opens the person's
+The card shows the destination and each new specialist's name, duty,
+department, access, assignment rules, payer and model. It shows **Default
+model** when no model was chosen. **Edit access** opens the person's
 choices. **Create and share** authorizes the displayed team in one click.
 **Decline** stops the plan. Show which specialists exist and which steps
 remain. Offer **Continue** for retryable pauses and removal of the specialists
