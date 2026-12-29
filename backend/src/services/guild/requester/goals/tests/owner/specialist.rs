@@ -360,6 +360,17 @@ async fn coordinating_one_workspace_keeps_the_agents_view_of_another() {
         assert_eq!(c.ok(OPEN, &query).await["visibility"], read["visibility"]);
         let own = json!({"workspace":list["workspaces"][0]["workspace"]});
         assert_eq!(c.ok(OPEN, &own).await["visibility"], "workspace");
+        assert_eq!(c.ok(ANSWER, &json!({})).await["partial"], false);
+        // It might coordinate a workspace that cannot be checked. Never
+        // report that nothing waits there.
+        c.remote.other_unreadable.store(true, SeqCst);
+        let inbox = c.ok(ANSWER, &json!({})).await;
+        assert_eq!(inbox["waiting_for_you"].as_array().unwrap().len(), 1);
+        assert_eq!(inbox["partial"], true);
+        let list = c.ok(LIST, &json!({})).await;
+        assert_eq!(names(&list), ["Test"]);
+        assert_eq!(list["partial"], true);
+        c.remote.other_unreadable.store(false, SeqCst);
         // Only the coordinated workspace opens the person's questions.
         let mut elsewhere = draft();
         elsewhere["workspace_id"] = json!(format!("wsp_{:026}", 2));

@@ -196,6 +196,8 @@ pub(crate) struct Facts<'a> {
     binding: String,
     directory: Directory,
     appointments: Option<Vec<goals::coordinator::Appointment>>,
+    /// A workspace whose appointment could not be checked is missing.
+    unchecked: bool,
 }
 
 fn allowed(operation: &str) -> bool {
@@ -238,15 +240,17 @@ impl<'a> Facts<'a> {
         expected: &str,
     ) -> Result<Self> {
         let binding = check(state, chat, Some(expected), FACTS).await?;
+        let mut unchecked = false;
         let appointments = if chat.is_orchestrator() {
             None
         } else {
-            let appointed = Box::pin(goals::coordinator::appointments(state, chat))
+            let (appointed, complete) = Box::pin(goals::coordinator::appointments(state, chat))
                 .await
                 .map_err(|_| Error::Refused)?;
             if appointed.is_empty() {
                 return Err(Error::Missing);
             }
+            unchecked = !complete;
             Some(appointed)
         };
         let token = bearer(state, chat, FACTS)?;
@@ -257,6 +261,7 @@ impl<'a> Facts<'a> {
             token,
             binding,
             appointments,
+            unchecked,
             directory,
         })
     }
@@ -347,7 +352,7 @@ impl<'a> Facts<'a> {
         &self.directory.memberships
     }
     pub(crate) fn partial(&self) -> bool {
-        self.directory.partial
+        self.directory.partial || self.unchecked
     }
     // Check membership again after collecting the data. In particular, a
     // leave and rejoin is a different member even if the subject is unchanged.
