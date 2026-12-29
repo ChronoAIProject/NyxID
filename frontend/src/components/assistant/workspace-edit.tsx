@@ -95,8 +95,9 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
           : opened?.edit_work !== "active" ? t("The next run uses the new text.")
           : restart ? t("The agent stops and starts again with the new text.")
           : opened.guidance ? t("The agent will get the new text and continue working.")
-          : t("This agent takes no messages while it works. It gets the new text on its next run.")}</DialogDescription>
+          : t("If the agent can’t take messages now, it gets the new text on its next run.")}</DialogDescription>
       </DialogHeader>
+      {notice}
       {saved ? <>
         <p role="alert">{saved.delivery === "unknown" ? t("The text was saved. We couldn’t confirm whether the agent got it.")
           : t("The text was saved, but the agent wasn’t told.")}</p>
@@ -107,8 +108,7 @@ export function WorkspaceEdit({ board, item, allowed, notice, problem }: {
           </Button>
         </DialogFooter>
       </> : <form className="space-y-4" onSubmit={event => void confirm(event)}>
-        {notice}
-        {!allowed && <p role="alert" className="type-secondary text-destructive">{t("This action is unavailable at the current stage of work.")}</p>}
+        {!allowed && !notice && <p role="alert" className="type-secondary text-destructive">{t("This action is unavailable at the current stage of work.")}</p>}
         {allowed && (failed || stale) && <p role="alert" className="type-secondary text-destructive">
           {stale ? t("The work changed. Review the latest version before trying again.") : problem(submit.error)}
         </p>}

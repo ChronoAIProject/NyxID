@@ -536,7 +536,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     {participant && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
       opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
     <WorkspaceChatDirectory board={board}>
-    {item ? <Detail key={ask ?? item} board={board} id={item} picker={picker} writable={writable} /> : <>
+    {item ? <Detail key={ask ?? item} board={board} id={item} picker={picker} writable={writable} identity={identity} /> : <>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0"><div className={secondary}>{(activity && organization) || ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
         <BoardSwitch workspace={board.workspace} activity={activity} tasks={tasks} />
@@ -975,7 +975,7 @@ function Discussion({ board, item, start, who }: {
   </section>;
 }
 
-function Detail({ board, id, picker, writable }: { board: Board; id: string; picker: Picker; writable: boolean }) {
+function Detail({ board, id, picker, writable, identity }: { board: Board; id: string; picker: Picker; writable: boolean; identity: Load }) {
   const { who, member } = picker;
   const request = { ...board, item: id };
   const detail = useWorkspaceRead({ ...request, view: "item" }, schema.workItem);
@@ -1082,7 +1082,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       {away && <OfflineWork label={away} until={item.unclaimed_until} />}
       {writable && !open && item.revision && <div className="mt-3"><CopyWork board={board} item={item} member={member} /></div>}
       <div className="mt-3 flex flex-wrap gap-2 empty:hidden">
-        <WorkspaceEdit board={board} item={item} problem={problem} notice={detail.isError && <Feedback query={detail} />}
+        <WorkspaceEdit board={board} item={item} problem={problem}
+          notice={!picker.manage && identity.isError ? <Feedback query={identity} /> : detail.isError && <Feedback query={detail} />}
           allowed={canPlan && open && item.status !== "archived" && !!item.revision && !!item.edit_work} />
         {canPlan && canStart && <Change board={board} kind="start" item={item} target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
         {canPlan && ["queued", "backlog", "working"].includes(item.status) &&
