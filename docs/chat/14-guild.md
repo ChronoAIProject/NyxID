@@ -1306,6 +1306,9 @@ The owner can stop a running or paused
 job. Stop advances the epoch, clears the session, preserves receipts, removes
 the job from pending and records a metadata-only audit in one transaction.
 The final dispatch check and every local commit require an intact lease.
+The worker rechecks the plan's fleet requirements after preflight, before
+recording dispatch intent. Missing support schedules a retry with the
+same key and leaves the first dispatch time unset.
 A request already sent can finish. Report uncertain results for verification.
 Never retry a changed or unknown step. Completed and stopped records expire
 after seven days.

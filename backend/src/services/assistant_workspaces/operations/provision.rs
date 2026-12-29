@@ -63,6 +63,14 @@ async fn keyed(w: &Work<'_>, ticket: &Ticket, s: &Step, mut request: Call) -> Re
     let bearer = w.person.bearer(w.state).await?;
     ticket.check_dispatch(w.state).await?;
     let answer = request.send_with(bearer).await;
+    // Only a dispatched appointment can have a lost reply. A readiness
+    // failure during preflight must leave the shares alone.
+    if s.kind == "coordinator"
+        && answer.as_ref().map_or_else(Error::uncertain, |_| true)
+        && let Some(ws) = result(w.run, "workspace", None)
+    {
+        crate::services::guild::coordinator_changed(w.state, ws).await;
+    }
     let answer = if s.send_external_id {
         contract::checked(w.state, answer).await
     } else {
@@ -802,11 +810,7 @@ pub(in crate::services::assistant_workspaces) async fn execute(
                 coordinator_reads_all: true,
                 ..Default::default()
             });
-            let updated = keyed(w, ticket, s, req).await;
-            if updated.as_ref().map_or_else(Error::uncertain, |_| true) {
-                crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
-            }
-            let updated = updated?;
+            let updated = keyed(w, ticket, s, req).await?;
             require(updated["id"] == ws.as_str() && updated["coordinator"] == target.as_str())?;
             Ok(target.to_string())
         }

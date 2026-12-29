@@ -34,6 +34,7 @@ struct Receiver {
     deny_workspace_read: bool,
     lose_join: bool,
     lose_appointment: bool,
+    signal_list: Option<Arc<tokio::sync::Notify>>,
     later_coordinator: bool,
     missing_incumbent: bool,
     team_pages: usize,
@@ -255,6 +256,9 @@ fn respond(
                         .clone()
                         .unwrap_or_else(|| json!({"allowed":true,"obstacles":[]}));
                 }
+            }
+            if let Some(signal) = r.signal_list.take() {
+                signal.notify_one();
             }
             if !req
                 .url
@@ -663,7 +667,7 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
         // Kill this replica after commit, before the next step or lease release.
         expire(db, id).await;
         assert!(
-            Ticket::new(&mine, run, slot, person)
+            Ticket::new(&mine, run, slot, person, &plan)
                 .update(&f.state, doc! {"creation.paused":true})
                 .await
                 .is_err()
@@ -1557,7 +1561,7 @@ async fn creation_stop_fences_a_leased_worker_preserves_receipts_and_never_start
     Box::pin(execute(&initial, 0)).await.unwrap();
     let leased = store::current(db, &f.owner, id).await.unwrap();
     let run = leased.creation.as_ref().unwrap();
-    let ticket = Ticket::new(&leased, run, 1, person);
+    let ticket = Ticket::new(&leased, run, 1, person, &plan);
     let stranger = Person {
         user: Uuid::new_v4(),
         sid: person.sid,

@@ -853,3 +853,63 @@ async fn lost_appointment_reply_needs_no_new_permission_to_start_work() {
     assert_eq!(after["progress"]["status"], "complete");
     assert_eq!(v, json!([]));
 }
+
+#[tokio::test]
+async fn fleet_support_lost_during_preflight_defers_the_appointment() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let db = &f.state.db;
+    guild::ensure_indexes(db).await.unwrap();
+    studio(&f, &records);
+    let card = review(&f, person, &appoint()).await;
+    let (head, plan, payload, slot) = Box::pin(advance_to(&f, person, &card, "coordinator")).await;
+    let run = head.creation.as_ref().unwrap();
+    let w = Work {
+        state: &f.state,
+        person,
+        head: &head,
+        payload: &payload,
+        plan: &plan,
+        run,
+    };
+    let replica = security_readiness_service::overlapping_test_replica(db).await;
+    let shares = db.collection::<Document>(crate::models::guild_share::COLLECTION_NAME);
+    let share = doc! {"workspace_id":WS,"remote_id":remote(run,0).unwrap()};
+    let before = shares.find_one(share.clone()).await.unwrap().unwrap();
+    let listed = Arc::new(tokio::sync::Notify::new());
+    records.lock().unwrap().signal_list = Some(listed.clone());
+    // Suspend this worker at the receiver read until the fleet has changed.
+    let mut attempt = Box::pin(execute(&w, slot));
+    tokio::select! {
+        biased;
+        _ = listed.notified() => (),
+        _ = &mut attempt => panic!("missing assignment preflight"),
+    }
+    security_readiness_service::remove_test_replica_capability(
+        db,
+        &replica,
+        plans::COORDINATOR_READY,
+    )
+    .await;
+    assert!(templates::plan_ready(&f.state, &plan).await.is_err());
+    attempt.await.unwrap();
+    let after = store::current(db, &f.owner, &head.id).await.unwrap();
+    let step = &after.creation.as_ref().unwrap().steps[slot];
+    assert!(records.lock().unwrap().place["coordinator"].is_null());
+    assert!(step.attempted_at.is_none() && step.result.is_none() && step.retry.is_some());
+    let unchanged = shares.find_one(share).await.unwrap().unwrap();
+    assert_eq!(unchanged.get("sync_revision"), before.get("sync_revision"));
+    assert_eq!(unchanged.get("due_at"), before.get("due_at"));
+    db.collection::<Document>(crate::models::security_replica::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&replica.id},
+            doc! {"$addToSet":{"capabilities":plans::COORDINATOR_READY}},
+        )
+        .await
+        .unwrap();
+    Box::pin(drive(&f.state, &after)).await.unwrap();
+    assert_eq!(
+        records.lock().unwrap().place["coordinator"],
+        json!(remote(run, 0))
+    );
+}

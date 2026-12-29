@@ -826,6 +826,7 @@ async fn claim(db: &Database, id: Option<&str>) -> Result<Option<Proposal>> {
 // cannot leave grants or consent behind after the next epoch takes over.
 #[derive(Clone)]
 pub(crate) struct Ticket {
+    requirements: templates::PlanRequirements,
     filter: Document,
     observed: Option<String>,
     attempted_at: Option<bson::DateTime>,
@@ -833,11 +834,12 @@ pub(crate) struct Ticket {
     person: Person,
 }
 impl Ticket {
-    fn new(head: &Proposal, run: &Creation, slot: usize, person: Person) -> Self {
+    fn new(head: &Proposal, run: &Creation, slot: usize, person: Person, plan: &Plan) -> Self {
         let mut filter = identity(head);
         filter.extend(doc!{"creation.epoch":run.epoch,"creation.paused":false,"creation.session_id":&run.session_id,
             format!("creation.steps.{slot}.result"):null, format!("creation.steps.{slot}.key"):&run.steps[slot].key});
         Self {
+            requirements: templates::PlanRequirements::for_plan(plan),
             filter,
             observed: None,
             attempted_at: run.steps[slot].attempted_at,
@@ -856,6 +858,7 @@ impl Ticket {
         &self,
         state: &AppState,
     ) -> Result<()> {
+        self.requirements.check(state).await?;
         // Commit intent against the same document as Stop. An interrupted
         // read-only preflight must not start the seven-day replay window.
         self.update(
@@ -1017,13 +1020,13 @@ fn next_wait(run: &Creation, now: bson::DateTime) -> Option<Duration> {
 
 async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
     let s = &w.run.steps[slot];
-    let mut ticket = Ticket::new(w.head, w.run, slot, w.person);
+    let mut ticket = Ticket::new(w.head, w.run, slot, w.person, w.plan);
     let prefix = format!("creation.steps.{slot}");
     let attempt = async {
         Box::pin(authorize(w.state, w.person)).await?;
         // The worker can retain a lease across many steps and retries.
         // A new serving replica must gate the next write too.
-        templates::plan_ready(w.state, w.plan).await?;
+        ticket.requirements.check(w.state).await?;
         let dependencies = dependencies(w.plan, s);
         if s.kind != "hire_ready" || !dependencies.is_empty() {
             ticket.observed = Box::pin(inventory::check_step(
@@ -1061,6 +1064,7 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
         ticket.update(w.state, set).await?;
         if matches!(s.kind.as_str(), "agent" | "consent" | "share") {
             provision::existing(w).await?;
+            ticket.requirements.check(w.state).await?;
             Box::pin(local::execute(w, &ticket, s)).await
         } else {
             Box::pin(provision::execute(w, &ticket, s)).await.map(Some)
