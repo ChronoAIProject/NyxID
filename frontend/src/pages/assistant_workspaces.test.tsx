@@ -646,15 +646,25 @@ it("reads again from the dialog without saving the draft", async () => {
   expect(dialog.getByLabelText("Goal")).toHaveValue("Draft half a sen");
 });
 
-it("closes the work when its next read is refused", async () => {
+it.each([
+  ["item", 404], ["item", 403], ["workspace", 403], ["workspace", 404], ["work", 403], ["work", 404],
+] as const)("keeps refused work hidden until a successful %s read after %i", async (view, code) => {
   response = 412;
   refusal = "changed";
   const dialog = await openEdit();
   await userEvent.type(dialog.getByLabelText("Goal"), " gone");
-  failing = { item: 404 };
+  failing = { [view]: code };
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(screen.queryByRole("heading", { name: entry.title })).toBeNull();
+  failing = { [view]: 503 };
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await screen.findByText("Workspaces cannot be reached right now");
+  expect(screen.queryByRole("heading", { name: entry.title })).toBeNull();
+  failing = {};
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByRole("heading", { name: entry.title })).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
 
 it("keeps a draft on Escape and drops it with Back", async () => {

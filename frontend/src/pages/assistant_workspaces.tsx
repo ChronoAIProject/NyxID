@@ -198,9 +198,13 @@ function Feedback({ query }: { query: Load }) {
   </div>;
 }
 
-// One failed read keeps the page and what somebody types in it. A refusal closes both.
-function gone({ data, error }: { data: unknown; error: unknown }) {
-  return !data || (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 429);
+// A retry replaces the error but keeps the cached data, even after a refusal.
+function useReadRefused({ error, isSuccess }: { error: unknown; isSuccess: boolean }) {
+  const [refused, setRefused] = useState(false);
+  const denied = error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 429;
+  const hidden = denied || (refused && !isSuccess);
+  if (hidden !== refused) setRefused(hidden);
+  return hidden;
 }
 
 function More({ query }: { query: Pages }) {
@@ -422,9 +426,11 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
   const work = useWorkspacePages({ ...board, view: "work", cacheScope: map === "team" ? "team" : undefined }, schema.workItem);
+  const workspaceRefused = useReadRefused(info);
+  const workRefused = useReadRefused(work);
   // These views report a failed next page themselves.
   const nextPage = (map || activity || tasks) && work.isFetchNextPageError;
-  if (!info.data || gone(info) || (gone(work) && !nextPage)) return <>
+  if (!info.data || !work.data || workspaceRefused || workRefused) return <>
     <Back>{translateUi("Workspaces")}</Back><Feedback query={info} /><Feedback query={work} />
   </>;
   const role = directory.isSuccess ? directory.data.workspaces.find((place) => place.id === board.workspace)?.role : undefined;
@@ -992,7 +998,8 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
   const runs = useWorkspacePages({ ...request, view: "runs" }, schema.run);
   const messages = useWorkspacePages({ ...request, view: "messages" }, schema.message);
   const [sent, setSent] = useState<schema.WorkspaceMessage[]>([]);
-  if (!detail.data || gone(detail)) return <Feedback query={detail} />;
+  const itemRefused = useReadRefused(detail);
+  if (!detail.data || itemRefused) return <Feedback query={detail} />;
   const item = detail.data;
   const worker = item.guidance && who({ type: "agent", id: item.guidance.agent });
   function messageRow(m: schema.WorkspaceMessage) {
