@@ -1804,7 +1804,7 @@ it("sends guidance only on submit, retries the same key and shows pickup beyond 
   expect(field).toHaveValue(receipt.text);
   response = 200;
   await user.click(screen.getByRole("button", { name: "Send message" }));
-  const row = (await screen.findByText(receipt.text)).parentElement!;
+  const row = (await screen.findByText(receipt.text)).closest("div[dir]")!.parentElement!;
   expect(row).toHaveTextContent(/Taylor.*→.*Editor.*Not received yet/);
   expect(keys).toHaveLength(2);
   expect(keys[1]).toBe(keys[0]);
@@ -1813,7 +1813,7 @@ it("sends guidance only on submit, retries the same key and shows pickup beyond 
   expect(field).toHaveValue("");
   taken = true;
   await act(async () => { await client.invalidateQueries(); });
-  await waitFor(() => expect(screen.getByText(receipt.text).parentElement).toHaveTextContent("Message received"));
+  await waitFor(() => expect(screen.getByText(receipt.text).closest("div[dir]")!.parentElement).toHaveTextContent("Message received"));
   expect(screen.getAllByText(receipt.text)).toHaveLength(1);
 });
 
@@ -1918,8 +1918,8 @@ it("identifies named and legacy recipients without assuming pickup or an active 
     { ...receipt, id: receipt.id.slice(0, -1) + "1", text: "Legacy", to: agent.id, state: undefined },
   ] } : undefined);
   show();
-  await waitFor(() => expect(screen.getByText("For the lead").parentElement).toHaveTextContent(/→.*Pixel/));
-  expect(screen.getByText("Legacy").parentElement).toHaveTextContent(/→.*Editor/);
+  await waitFor(() => expect(screen.getByText("For the lead").closest("div[dir]")!.parentElement).toHaveTextContent(/→.*Pixel/));
+  expect(screen.getByText("Legacy").closest("div[dir]")!.parentElement).toHaveTextContent(/→.*Editor/);
   expect(screen.queryByText(/Message received|Not received yet|Tell the agent now/)).toBeNull();
   expect(screen.getByRole("button", { name: "Add comment" })).toBeVisible();
 });
@@ -4070,6 +4070,23 @@ it("shows the actual holder on a department assignment and links only readable b
   expect(await screen.findByText(/Waiting for you/)).toHaveTextContent("Decision needed");
   expect(screen.getByText("Confirm date").closest("a")?.search).toContain("item=" + outside);
   expect(screen.queryByText(/map is incomplete/)).toBeNull();
+});
+
+it("shows goals and results as Markdown and keeps HTML as text", async () => {
+  location.item = item;
+  planning = { goal: "Wanted:\n- Keep `input`\n- <b>No bold</b>", acceptance_criteria: ["`main` is green"], status: "completed",
+    result: { summary: "**Done.** See [#336](https://github.com/example/repo/pull/336).\n\n## What changed\n\n[open](javascript:alert)" } };
+  show();
+  const link = await screen.findByRole("link", { name: "#336" });
+  expect(link).toHaveAttribute("href", "https://github.com/example/repo/pull/336");
+  expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  expect(screen.getByText("input").tagName).toBe("CODE");
+  expect(screen.getByText("main").tagName).toBe("CODE");
+  expect(screen.getByText("Done.").tagName).toBe("STRONG");
+  expect(screen.getByText("<b>No bold</b>").closest("li")).not.toBeNull();
+  // The page's own sections are level 2, so a heading in the text goes below them.
+  expect(screen.getByRole("heading", { name: "What changed", level: 3 })).toBeVisible();
+  expect(screen.queryByRole("link", { name: "open" })).toBeNull();
 });
 
 it("keeps a complete goal's map free of warnings when the workspace has older goals", async () => {

@@ -1,3 +1,4 @@
+import { WorkspaceText } from "@/components/assistant/workspace-text";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { workspaceDraftKey } from "@/lib/assistant/search";
 import { cardText } from "@/lib/assistant/card-text";
@@ -955,7 +956,7 @@ function Discussion({ board, item, start, who }: {
     {comments.rows.map(c => <div key={c.id} ref={start === c.id ? showComment : undefined}>
       <p className={secondary}>{who(c.author)} · {date(c.created_at)}
         {!!c.mentioned_agents?.length && <> · {translateUi("For agents")} · <bdi>{c.mentioned_agents.map(id => who({ type: "agent", id })).join(", ")}</bdi></>}</p>
-      <p className={prose}>{c.text}</p>
+      <WorkspaceText text={c.text} />
       {count != null && start !== c.id && <Link className="type-action-link text-primary-text"
         to={route} search={{ ...destination, comment: c.id }}>{translateUi("Open at this comment")}</Link>}
     </div>)}
@@ -993,7 +994,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
     return <div key={m.id}>
       <p className={secondary}><bdi>{who(m.from)}</bdi> → <bdi>{target}</bdi> · {date(m.created_at)}
         {pickup && <> · {pickup}</>}</p>
-      <p className={prose}>{m.text}</p>
+      <WorkspaceText text={m.text} />
     </div>;
   }
   // A new message may be beyond the first page. Keep it visible here and
@@ -1080,15 +1081,15 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       <div className="min-w-0 space-y-6">
         <section className="space-y-2">
           <h2 className="type-section-heading">{translateUi("Goal")}</h2>
-          <p className={prose}>{item.goal}</p>
+          <WorkspaceText text={item.goal} />
           {item.acceptance_criteria.length > 0 && <ul className="list-disc space-y-1 pl-5 text-14">
-            {item.acceptance_criteria.map((line, i) => <li key={i}>{line}</li>)}
+            {item.acceptance_criteria.map((line, i) => <li key={i}><WorkspaceText text={line} className="text-14" /></li>)}
           </ul>}
         </section>
         {(item.result || item.failure) && <section className="space-y-2 rounded-lg bg-overlay p-4">
           <h2 className="type-section-heading">{item.failure?.code === "cannot_complete"
             ? translateUi("The agent couldn’t complete this work") : translateUi("Result")}</h2>
-          <p className={prose}>{item.failure ? failureMessage(item.failure) : item.result?.summary}</p>
+          <WorkspaceText text={item.failure ? failureMessage(item.failure) : item.result!.summary} />
         </section>}
         <ReportedFacts item={item} />
         {ask && <Feedback query={selected} />}
@@ -1117,10 +1118,10 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
             <p className={secondary}>{date(run.started_at)}</p>
             <ModelLabel model={run.model} />
             {run.progress && <p className={prose}>{run.progress.percent != null && `${run.progress.percent}% · `}{run.progress.message}</p>}
-            {run.note && <p className={prose}>{run.note}</p>}
-            {run.result && <p className={prose}>{run.result.summary}</p>}
+            {run.note && <WorkspaceText text={run.note} />}
+            {run.result && <WorkspaceText text={run.result.summary} />}
             {run.failure?.code === "cannot_complete" && <p className="type-secondary-emphasis">{translateUi("The agent couldn’t complete this work")}</p>}
-            {run.failure && <p className={prose}>{failureMessage(run.failure)}</p>}
+            {run.failure && <WorkspaceText text={failureMessage(run.failure)} />}
           </div>)}
         </Section>
         {writable && open && <Change board={board} kind="cancel" item={item} picker={picker} target={id} />}
@@ -1163,9 +1164,12 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
     {q.pass_note && <p className={prose}>{translateUi("Agent note")} · <bdi>{q.pass_note}</bdi></p>}
     {q.body.kind === "decision" && q.body.reason && <p className="type-secondary-emphasis">{stopReason(q.body.reason)}</p>}
     {q.body.kind === "routing" && q.body.unclaimed && <p className="type-secondary-emphasis">{stopReason("unclaimed")}</p>}
-    <p className={prose}>{q.body.text ?? q.body.detail ?? q.body.declined_reason ?? label(q.body.kind)}</p>
-    {q.answer && <p className={prose}>{[q.answer.verdict && label(q.answer.verdict), q.answer.text,
-      q.answer.feedback, q.answer.choice && label(q.answer.choice), q.answer.note, q.answer.assignee && who(q.answer.assignee)].filter(Boolean).join(" · ")}</p>}
+    <WorkspaceText text={q.body.text ?? q.body.detail ?? q.body.declined_reason ?? label(q.body.kind)} />
+    {q.answer && <>
+      <p className={prose}>{[q.answer.verdict && label(q.answer.verdict), q.answer.choice && label(q.answer.choice),
+        q.answer.assignee && who(q.answer.assignee)].filter(Boolean).join(" · ")}</p>
+      {[q.answer.text, q.answer.feedback, q.answer.note].map((text, i) => text && <WorkspaceText key={i} text={text} />)}
+    </>}
     {answerable && q.body.kind === "routing" && <Change board={board} kind="route" target={q.id} picker={picker}
       initialOpen={linked} dialog={dialog} question={[q.body.unclaimed && stopReason("unclaimed"), q.body.declined_reason].filter(Boolean).join("\n")} />}
     {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options}
@@ -1320,7 +1324,7 @@ function Change({ board, kind, item, target = "", picker, choices = [], options 
             working ? translateUi("Reassigning stops the current run.") :
             restart ? translateUi("Check what the agent already did. Starting again may repeat those actions.") : translateUi("Review the details before sending.")}</DialogDescription>
         </DialogHeader>
-        {question && <p className="max-h-48 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{question}</p>}
+        {question && <WorkspaceText text={question} className="max-h-48 overflow-auto" />}
         {pick && picker && !agents.length && !departments.length && !picker.agents.hasNextPage &&
           !picker.agents.isPending && !picker.agents.isError && <div className="space-y-2 rounded-lg bg-overlay p-3">
             {picker.setup}
