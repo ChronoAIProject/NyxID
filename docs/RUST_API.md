@@ -88,6 +88,21 @@ The server decides whether null clears a particular setting.
 Treat serialized values as sensitive. Debug output omits the payload,
 including unknown fields. Use `Secret::expose` only where the value is needed.
 
+The generated client also has typed reads for `get_me`, `get_account_authorization`, `list_orgs`,
+`get_org_authorization`, `get_member_authorization` and `get_service_account`. `get_me` returns the
+server's full account profile or its minimal Agent Key identity projection when `view=identity` is
+requested. The authorization projections preserve active state, roles, scope sources and revocation
+timestamps without exposing a secret. HTTP 403 and 404 remain `Error::Http` with their original status,
+while 5xx statuses, malformed 200 responses and transport failures are `Error::Unavailable`.
+
+The server's current OpenAPI document does not list these five GET operations, so the crate generator
+adds them from the handler contracts until the server publishes them: `/api/v1/users/me/authorization`,
+`/api/v1/orgs`, `/api/v1/orgs/{org_id}/authorization`,
+`/api/v1/orgs/{org_id}/members/{member_id}/authorization` and
+`/api/v1/admin/service-accounts/{sa_id}`. The document also lacks the management marker on
+`/api/v1/users/me`. The generator keeps the additions local to this crate and must be regenerated when
+the server document gains the routes.
+
 ## A write lost its answer
 
 For [keyed creation](API.md#creation-retries), generate a random UUID and

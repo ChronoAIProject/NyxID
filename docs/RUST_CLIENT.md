@@ -1,6 +1,6 @@
 # Rust client for NyxID
 
-`nyxid-client` 0.5.0 lets Rust apps sign people in with NyxID on a server, on a device or
+`nyxid-client` 0.6.0 lets Rust apps sign people in with NyxID on a server, on a device or
 [in a web page](#in-a-web-page). Servers can also check who is calling.
 NyxID's own backend does not use it.
 
@@ -34,7 +34,7 @@ Make one `NyxId` when the server starts and share it. [`check_client`](#what-nyx
 secret before the first person comes. After any other error of it, start anyway, because an outage ends by
 itself.
 
-NyxID sees `my-app/1.0 nyxid-client/0.5.0` as the user agent, so whoever runs it knows which product asks.
+NyxID sees `my-app/1.0 nyxid-client/0.6.0` as the user agent, so whoever runs it knows which product asks.
 Give a name and a version there and nothing else, above all nothing about a person or a computer.
 
 One feature chooses the library that checks signatures: `aws-lc-rs`, the default, or `rust-crypto`.
@@ -110,9 +110,11 @@ Use trusted configuration for all addresses. Each must use HTTPS or local HTTP
 (`localhost`, `127.0.0.1` or `[::1]`). Leave out credentials, queries and fragments.
 No answer can change these addresses.
 
-`grant_timeout(None)` leaves the sign-in and refresh exchanges to the transport's timer.
-Use `Some(duration)` to set a library deadline. Other requests, including the separate key lookup,
-keep the five-second limit. The queue still waits at most two seconds.
+`question_timeout` sets one deadline for every request, including public-key reads and the complete
+response body. It defaults to five seconds. `grant_timeout(None)` leaves only sign-in and refresh
+exchanges to the transport's timer. Use `Some(duration)` to override those exchanges. The queue still
+waits at most two seconds. `key_cache_lifetime` controls how long a successful public-key document is
+reused. It defaults to 60 seconds and accepts five seconds through five minutes.
 
 To verify an ID token offline, read a trusted, recent JWKS document with `Jwks::from_json`:
 
@@ -379,7 +381,23 @@ if let Err(Error::Refused(Refusal::Subject)) = id_token.check(&session.subject).
 are stable, and new fields have defaults. So a sign-in that begins on one version ends on another.
 
 An ID token needs an integer `iat`. Both `iat` and `nbf` may be up to five seconds ahead. Every token
-ends at `exp`, with no extra time.
+ends at `exp`, with no extra time. `Person::expires` is the ID token's end time, so an app can end its
+own session when that token no longer counts. A callback `iss`, when present, must name this NyxID.
+With more than one audience, `azp` is required and must name the client. If present with one audience,
+it must also name the client.
+
+## Delegation header and bearer access tokens
+
+Use `delegation_token` to read `X-NyxID-Delegation-Token`, then call
+[`NyxId::delegation`]. It accepts only NyxID's signed, current access token with `delegated: true` and
+the delegation origin. The result gives the subject, acting service or client, scopes, origin, optional
+receiving client and expiry. Service-origin tokens have no receiving client. Ordinary person,
+service-account, relay, forwarded, bound and proxy identity tokens are refused by this check.
+
+Use [`NyxId::access_token`] for `Authorization: Bearer`. It accepts a listed client, including a
+delegated token for that client, and returns `Holder::Delegated` for that case. It can also accept the
+listed service accounts, or every service account when `Accepted::all_service_accounts` is enabled.
+These two checks are separate and a result from one must not be used as the other.
 
 ## What it asks and what it keeps
 
