@@ -1025,8 +1025,10 @@ The line updates at both deadlines without a reload.
 
 On open work with a known reviewer or lead review and a revision, the
 originator, department lead, administrator or owner can **Change reviewer**
-in a writable workspace. The choices exclude the current reviewer and the
-agent doing the work. The dialog identifies the selected agent's owner.
+in a writable workspace. The choices exclude the current reviewer and
+whoever did the work, also from earlier runs. During an open review they
+also exclude paused agents. The dialog identifies the selected agent's owner.
+It asks the person to look again if the work changed while it was open.
 A member can choose themselves unless already reviewing. **No review** is
 available only before a result awaits review. See [Review rounds](14-guild.md#review-rounds).
 
