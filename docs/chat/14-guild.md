@@ -1326,7 +1326,10 @@ checking publication about every three seconds and releases it on drain.
 A temporary service failure, timeout, throttle or pending CMA registration
 gets five minutes per affected step before asking for attention. Retry after
 three seconds, doubling up to a minute, and respect a longer `Retry-After`.
-Store the deadline, next check and delay with the step. Independent steps
+Store the deadline, next check and delay with the step. A worker taking
+over an approved job checks plan support inside the same retry window.
+Missing coordinator support keeps the session and any existing deadline
+until the step can run or the window expires. Independent steps
 can proceed. A manual retry opens a fresh window and honors any outstanding
 service delay. A paused CMA agent still requires attention.
 Every 15 seconds the recovery sweep looks for a due job using the creation

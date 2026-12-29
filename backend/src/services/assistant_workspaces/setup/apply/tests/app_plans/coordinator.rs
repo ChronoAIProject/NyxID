@@ -1079,3 +1079,71 @@ async fn stop_distinguishes_a_lost_appointment_followed_by_a_denied_read_from_a_
         );
     }
 }
+
+#[tokio::test]
+async fn coordinator_takeover_waits_for_fleet_support_and_keeps_the_session() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let db = &f.state.db;
+    guild::ensure_indexes(db).await.unwrap();
+    studio(&f, &records);
+    let card = review(&f, person, &appoint()).await;
+    let (head, _, _, slot) = Box::pin(advance_to(&f, person, &card, "coordinator")).await;
+    let prior = head.creation.as_ref().unwrap();
+    let replica = security_readiness_service::overlapping_test_replica(db).await;
+    security_readiness_service::remove_test_replica_capability(
+        db,
+        &replica,
+        plans::COORDINATOR_READY,
+    )
+    .await;
+    expire(db, &head.id).await;
+
+    let before = bson::DateTime::now();
+    let mut worker = Box::pin(process(&f.state, Some(&head.id)));
+    let waiting = async {
+        loop {
+            let current = store::current(db, &f.owner, &head.id).await.unwrap();
+            let run = current.creation.unwrap();
+            if run.paused || run.steps[slot].retry.is_some() {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    let run = tokio::select! {
+        result = &mut worker => panic!("takeover ended before retry: {result:?}"),
+        run = tokio::time::timeout(Duration::from_secs(15), waiting) => run.unwrap(),
+    };
+    assert!(run.epoch > prior.epoch && !run.paused && !run.complete);
+    assert_eq!(run.session_id, prior.session_id);
+    let step = &run.steps[slot];
+    let retry = step.retry.as_ref().unwrap();
+    assert!(step.attempted_at.is_none() && step.result.is_none());
+    assert_eq!(retry.delay_seconds, 3);
+    assert!(
+        (before.timestamp_millis() + 300_000..=later(300).timestamp_millis())
+            .contains(&retry.deadline.timestamp_millis())
+    );
+    assert!(records.lock().unwrap().place["coordinator"].is_null());
+
+    db.collection::<Document>(crate::models::security_replica::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&replica.id},
+            doc! {"$addToSet":{"capabilities":plans::COORDINATOR_READY}},
+        )
+        .await
+        .unwrap();
+    worker.await.unwrap();
+    let done = store::current(db, &f.owner, &head.id)
+        .await
+        .unwrap()
+        .creation
+        .unwrap();
+    assert!(done.complete && !done.stopped);
+    assert_eq!(done.steps[slot].key, prior.steps[slot].key);
+    assert_eq!(
+        records.lock().unwrap().place["coordinator"],
+        json!(remote(&done, 0))
+    );
+}

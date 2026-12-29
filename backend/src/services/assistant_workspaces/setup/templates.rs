@@ -78,6 +78,15 @@ pub(super) async fn restore(
     owner: &str,
 ) -> Result<()> {
     plan_ready(state, plan).await?;
+    restore_template(state, plan, payload, owner).await
+}
+
+pub(super) async fn restore_template(
+    state: &AppState,
+    plan: &mut Plan,
+    payload: &Value,
+    owner: &str,
+) -> Result<()> {
     if let Some(value) = payload.get("template") {
         if !visible(&state.db, owner).await {
             return Err(Error::Missing);
