@@ -12,9 +12,6 @@ pub(crate) async fn answer_chat(
     };
     if !access::private(thread, false)
         || chat::is_phone_call_conversation(thread)
-        || thread.guild_run_id.is_some()
-        || thread.report_to.is_some()
-        || !thread.deliver_also.is_empty()
         || !registration::agent(db, &thread.user_id, agent)
             .await?
             .is_some_and(|a| {

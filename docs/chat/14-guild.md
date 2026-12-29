@@ -1527,6 +1527,11 @@ Accept a space, newline, colon or comma immediately after the code and
 keep everything after that separator verbatim. On expiry link back to the
 question, or to Workspaces if the record has gone.
 
+If an otherwise private NyxBot chat has a report target, a run ID or
+additional delivery destinations, a browser reply with a code records
+only the expired confirmation notice. It neither confirms nor sends an
+answer. Dedicated execution threads and automated chats remain excluded.
+
 In the app or a verified private owner channel,
 `nyxid__workspace_answer` with `{}` lists open questions, reviews, routing
 requests and decisions addressed to the person across their active

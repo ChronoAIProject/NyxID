@@ -107,6 +107,11 @@ struct Decision {
     by: String,
     id: String,
 }
+
+fn routed(thread: &AssistantConversation) -> bool {
+    thread.guild_run_id.is_some() || thread.report_to.is_some() || !thread.deliver_also.is_empty()
+}
+
 impl Offer {
     async fn seal(&self, state: &AppState, row: &mut Proposal) -> Result<()> {
         let payload = serde_json::to_value(self).map_err(|_| Error::Invalid)?;
@@ -143,9 +148,6 @@ impl Offer {
 
     async fn live(&self, state: &AppState, row: &Proposal) -> Result<AssistantConversation> {
         let db = &state.db;
-        if !delegated::active(db, &row.user_id).await? {
-            return Err(Error::Refused);
-        }
         let thread = db
             .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
             .find_one(doc! {
@@ -153,11 +155,20 @@ impl Offer {
             })
             .await?
             .ok_or(Error::Refused)?;
-        if (!thread.is_subagent()
-            && self.channel.is_none()
-            && self.draft.is_some()
-            && !super::enabled(db, &row.user_id).await?)
-            || !guild::requester::answer_chat(db, &thread, self.channel.as_ref()).await?
+        self.check_thread(state, &thread).await?;
+        Ok(thread)
+    }
+
+    async fn check_thread(&self, state: &AppState, thread: &AssistantConversation) -> Result<()> {
+        let db = &state.db;
+        if thread.agent_id.as_deref() != Some(&self.agent)
+            || routed(thread)
+            || !delegated::active(db, &thread.user_id).await?
+            || (!thread.is_subagent()
+                && self.channel.is_none()
+                && self.draft.is_some()
+                && !super::enabled(db, &thread.user_id).await?)
+            || !guild::requester::answer_chat(db, thread, self.channel.as_ref()).await?
         {
             return Err(Error::Refused);
         }
@@ -165,7 +176,7 @@ impl Offer {
         if thread.is_subagent() {
             let binding = Box::pin(guild::requester::goals::coordinator::answer_binding(
                 state,
-                &thread,
+                thread,
                 self.workspace.as_str(),
                 self.member.as_str(),
             ))
@@ -176,7 +187,7 @@ impl Offer {
         if self.deployment != expected {
             return Err(Error::Refused);
         }
-        Ok(thread)
+        Ok(())
     }
 }
 
@@ -388,14 +399,14 @@ pub(crate) async fn question(
     Ok(row)
 }
 
-pub(crate) async fn cards(state: &AppState, owner: &str, conversation: &str) -> Result<Vec<Value>> {
+pub(crate) async fn cards(state: &AppState, thread: &AssistantConversation) -> Result<Vec<Value>> {
     let mut cards = vec![];
     if enabled(state) {
         let mut rows = state
             .db
             .collection::<Proposal>(COLLECTION_NAME)
             .find(doc! {
-                "user_id": owner, "conversation_id": conversation, "phase": "proposal",
+                "user_id": &thread.user_id, "conversation_id": &thread.id, "phase": "proposal",
                 "proposal_id": {"$regex": "^answer-D"},
                 "expires_at": {"$gt": bson::DateTime::now()}
             })
@@ -407,7 +418,7 @@ pub(crate) async fn cards(state: &AppState, owner: &str, conversation: &str) -> 
                 continue;
             };
             if offer.channel.is_none()
-                && offer.live(state, &row).await.is_ok()
+                && offer.check_thread(state, thread).await.is_ok()
                 && let Some(display) = &offer.draft
             {
                 cards.push(json!({
@@ -526,14 +537,29 @@ pub(crate) async fn web(
     person.revalidate(state).await?;
     let owner = person.user.to_string();
     let db = &state.db;
-    let thread = assistant_nyxagent::get(db, &owner, conversation).await?;
-    if !guild::requester::answer_chat(db, &thread, None).await? {
+    assistant_nyxagent::require_public_conversation(conversation)?;
+    let thread = assistant_nyxagent::load_owned_thread(db, &owner, conversation).await?;
+    if thread
+        .active_turn
+        .as_ref()
+        .is_some_and(|turn| turn.guild.is_some())
+        || !guild::requester::answer_chat(db, &thread, None).await?
+        || (thread.guild_run_id.is_none()
+            && assistant_nyxagent::authorize_thread_read(db, &thread)
+                .await?
+                .is_some())
+    {
         return Err(workspaces::refused());
     }
-    let status = outcome(
-        state,
-        Box::pin(receive(state, &owner, conversation, None, id, reply)).await,
-    );
+    let result = if routed(&thread) {
+        if thread.is_subagent() {
+            return Err(workspaces::refused());
+        }
+        Err(Error::Refused)
+    } else {
+        Box::pin(receive(state, &owner, conversation, None, id, reply)).await
+    };
+    let status = outcome(state, result);
     let turn = Uuid::new_v4().to_string();
     let args = (
         db,
@@ -542,13 +568,14 @@ pub(crate) async fn web(
         conversation,
         turn.as_str(),
         status.as_str(),
+        thread.guild_run_id.as_deref(),
     );
-    transaction_service::run_db_only(db, &args, |tx, &(db, person, owner, conversation, turn, status)| {
+    transaction_service::run_db_only(db, &args, |tx, &(db, person, owner, conversation, turn, status, run)| {
         Box::pin(async move {
             store::recheck(tx, db, owner, Actor::Human(person)).await?;
             let row = db.collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
                 .find_one_and_update(
-                    doc! {"_id":conversation,"user_id":owner,"group_id":null,"guild_run_id":null},
+                    doc! {"_id":conversation,"user_id":owner,"group_id":null,"guild_run_id":run,"active_turn.guild":null,"automation_thread":{"$ne":true}},
                     doc! {"$inc":{"message_count":1_i64},"$currentDate":{"updated_at":true}},
                 )
                 .session(&mut *tx)
