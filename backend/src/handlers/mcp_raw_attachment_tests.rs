@@ -805,7 +805,7 @@ async fn raw_attachment_auto_and_ask_cards_bind_bytes_attachment_and_parameters(
                 .await
                 .unwrap();
             let summary = &history.iter().find(|c| c.id == id).unwrap().summary;
-            for expected in ["receipt.txt", "13", "receipts", "upload_file", "report.pdf"] {
+            for expected in ["receipt.txt", "13", "GitHub", "upload_file", "report.pdf"] {
                 assert!(summary.contains(expected), "{summary}");
             }
             acks::decide(&u.f.state.db, &u.f.owner, &u.f.row.id, id, true)
