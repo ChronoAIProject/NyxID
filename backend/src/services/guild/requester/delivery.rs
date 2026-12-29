@@ -161,7 +161,8 @@ pub(crate) async fn admit(
 }
 
 fn notice_only(row: &Link, d: &Delivery) -> bool {
-    d.kind == "wait" && row.waits >= limits::WAIT_STARTS
+    // W19 allows only named outcomes to start a chat turn.
+    d.status.as_deref() == Some("closed") || (d.kind == "wait" && row.waits >= limits::WAIT_STARTS)
 }
 
 fn part_question(row: &Link, d: &Delivery) -> bool {

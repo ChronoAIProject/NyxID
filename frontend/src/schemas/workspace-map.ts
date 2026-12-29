@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { actor, memberId, page as listPage, approvalFields, localWait, id, itemId, position, serviceWork } from "./assistant_workspaces";
+import { actor, heldLimit, memberId, page as listPage, approvalFields, localWait, id, itemId, position, serviceWork } from "./assistant_workspaces";
 
 const page = {
   partial: z.boolean(), next_cursor: z.string().min(1).max(512).nullish(), as_of: position,
@@ -50,7 +50,7 @@ export const team = z.object({
 });
 const item = z.object({
   ...serviceWork, ...approvalFields, local_wait: localWait,
-  id: itemId, key: z.string(), title: z.string(), status: z.string(),
+  id: itemId, key: z.string(), title: z.string(), status: z.string(), closed: z.boolean().optional(), used_up_limit: heldLimit.nullish(),
   parent_id: itemId.nullish(), department_id: id("dep").nullish(),
   assignee: actor.nullish(), holder: actor.nullish(), holds: z.array(z.string()),
   blocked_by: z.array(itemId).max(50), asks: z.array(ask), asks_left_out: count.optional(), handoffs: count,
@@ -58,7 +58,7 @@ const item = z.object({
 export const workTree = z.object({
   ...page, root_id: itemId, items: z.array(item).max(30), agents: z.array(named), left_out: count,
   outside: z.array(z.object({
-    id: itemId, key: z.string().nullish(), title: z.string().nullish(), status: z.string().nullish(),
+    id: itemId, key: z.string().nullish(), title: z.string().nullish(), status: z.string().nullish(), closed: z.boolean().optional(),
   })),
 });
 

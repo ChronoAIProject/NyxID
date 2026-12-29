@@ -298,7 +298,13 @@ pub(in crate::services::guild) async fn older(
         let (value, used) = [limit, limit / 2]
             .into_iter()
             .find_map(|bytes| {
-                let value = quoted(c, run.originator_hash.as_deref(), offset, bytes);
+                let value = quoted(
+                    c,
+                    &run.remote_id,
+                    run.originator_hash.as_deref(),
+                    offset,
+                    bytes,
+                );
                 // The two outer quotes also cover the comma between rows.
                 let used = json!(value.to_string()).to_string().len();
                 (used <= left).then_some((value, used))

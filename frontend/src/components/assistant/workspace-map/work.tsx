@@ -12,6 +12,7 @@ import { finishedParts, myAsk, waiting } from "./model";
 import { Capacity, ServiceWait } from "../workspace-capacity";
 import type { Board } from "@/hooks/use-assistant-workspaces";
 import { WorkspaceMessages } from "../workspace-messages";
+import { limitSummary } from "../workspace-activity/format";
 import { Avatar } from "./team";
 
 export function WorkDiagram({ pages, owners, board, writable, workspace, outline, incomplete, toolbar, actions, label, me, who, chat }: {
@@ -69,7 +70,7 @@ export function WorkDiagram({ pages, owners, board, writable, workspace, outline
         <div className="type-secondary-strong text-foreground">{out.title && out.key
           ? link(id, <span className={outline ? "" : "truncate block"} title={out.title}>{out.title}</span>)
           : t("Details unavailable")}</div>
-        {out.status && <p>{label(out.status)}</p>}
+        {out.status && <p>{label(out.closed && out.status === "unknown" ? "closed" : out.status)}</p>}
       </article>;
     }
     const { assignee, holder, department_id: dept, status, handoffs } = item;
@@ -92,13 +93,17 @@ export function WorkDiagram({ pages, owners, board, writable, workspace, outline
     const ask = waiting(asks, me, who);
     const needsAnswer = asks.some(a => a.kind === "decision");
     const blocker = item.blocked_by.length && t("Waits for {{name}}", { name: blockedBy(item) });
+    const held = item.used_up_limit;
+    const limit = held && limitSummary(held, who);
+    const scope = held?.work_item_id && limit?.known ? items.get(held.work_item_id)?.key : undefined;
     const markers = [
       item.approval_owner && t("Waiting for {{name}}", { name: item.approval_owner }),
       item.approval_review && t("Waiting for you"),
       ask, needsAnswer && label("decision"), review && label("review"),
       asks.some(a => a.kind === "routing") && label("routing"),
       asks.some(a => a.kind === "question") && label("asks"), blocker, !!handoffs && t("Handoffs · {{number}}", { number: handoffs }), coordinator,
-      ...item.holds.filter(h => h !== "blocked" || !blocker).map(label),
+      ...item.holds.filter(h => h !== "blocked" || !blocker).map(h => h === "limit" && limit
+        ? [limit.title, limit.owner, scope, limit.when].filter(Boolean).join(" · ") : label(h)),
     ].filter(Boolean).join(" · ");
     const Mark = review ? FileCheck2 : ask ? MessageCircleQuestion : blocker ? Link2 : handoffs ? ArrowRightLeft : GitFork;
     const active = item.local_working || status === "working";
@@ -109,7 +114,7 @@ export function WorkDiagram({ pages, owners, board, writable, workspace, outline
         <span className="type-assistant-eyebrow text-text-tertiary">{item.key}</span>
         {root === id && <span className="rounded-md bg-lilac-soft px-1.5 text-violet-deep">{t("Goal")}</span>}
         <span className={`ml-auto flex min-w-0 items-center gap-1.5 ${stuck ? "text-ask" : active || status === "completed" ? "text-done" : "text-text-tertiary"}`}>
-          <Icon className="size-3.5 shrink-0" /><span className="truncate">{item.local_working ? label("working") : item.holds.includes("blocked") ? label("blocked") : label(status)}</span></span>
+          <Icon className="size-3.5 shrink-0" /><span className="truncate">{item.local_working ? label("working") : item.holds.includes("blocked") ? label("blocked") : label(item.closed && status === "unknown" ? "closed" : status)}</span></span>
       </div>
       {link(id, <span className={`block type-body-strong ${outline ? "" : "truncate"}`} title={item.title}>{item.title}</span>)}
       <div className="flex min-w-0 items-center gap-1.5 type-secondary text-muted-foreground">

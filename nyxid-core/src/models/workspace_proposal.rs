@@ -81,6 +81,10 @@ pub struct Step {
     pub index: Option<i32>,
     pub key: String,
     pub attempted_at: Option<bson::DateTime>,
+    /// Pin the request shape before the first dispatch. A legacy step
+    /// must keep sending exactly the same bytes under its original key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_external_id: bool,
     pub revision: Option<i64>,
     pub result: Option<String>,
     pub reason: Option<String>,

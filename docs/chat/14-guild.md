@@ -228,6 +228,26 @@ Both choices use the same draft. Without a receptive
 run the page offers only a comment. The receiver decides who can send
 guidance. The page does not infer this from planning or assignment rights.
 
+Check the public readiness version once per configured service before
+using new request fields. Require 1.0.0-draft.10 or later in the same
+major version. Ignore the version header. A missing version keeps the old
+requests. A failed readiness read can be tried again. Invalidate the
+cached answer on invalid request or missing resource for a new operation.
+Optional facts in responses stand on their own.
+
+When the item reports a comment count, the discussion can search its
+text and link to a specific comment. A link contains only IDs. A lookup
+from that position remains bound to the workspace, item, filters and
+cursor. Continue past empty pages within the board's five-read budget,
+then offer more if a cursor remains. Never infer a count from its absence.
+
+A comment can name up to 20 distinct agents in `mentioned_agents`.
+The service checks access to this item. Never retry without the names.
+A mention creates no offer, session, steering input or conversation.
+The [discussion reader](#discussion-during-a-held-run) marks comments
+that name the reading agent with `for_you` within the existing budget.
+A mention grants no additional access.
+
 Use the person's current membership and check the displayed run in that
 workspace again before sending. It must still be active on the same item,
 held by an agent and accepting guidance. Send up to 8,000 characters via
@@ -624,8 +644,12 @@ failure or missing figure leaves the amount hidden. Never infer totals.
   next release and reset times when known. The combined reset covers all
   exhausted limits. Accept up to 30 meters. Project unfamiliar reasons as
   `unknown` and preserve the visible counters, scope and release times.
-  The work detail and Activity show exhausted meters, visible usage and
-  reset times for work held by a limit. NyxBot reports the same facts
+  For held work prefer the item's own `used_up_limit`, including an
+  agent, ancestor or department reference when supplied. A daily cap
+  belongs to the deployment. A root spend limit does not expire with
+  time. Never infer a scope for an unknown reason or zero for hidden use.
+  With no such fact, show exhausted period meters as context.
+  NyxBot reports the same facts
   under `waiting_for_limit` and `limits_reached`, reading at most four
   distinct department or workspace scopes per page. Only owners and admins
   get a settings link for an exhausted workspace start limit. If no meter
@@ -740,8 +764,11 @@ recipient became unavailable, lacked access, lost a connection that could
 take work, participated in the result under review or ceased to coordinate.
 A connection without the right scope also counts as disconnected. This
 says nothing about the computer being online. For an unfamiliar reason
-report only the move or cancellation. Keep free-form pass notes out of
-notices and model projections.
+report only the move or cancellation. A full question can also carry
+`pass_note`. Keep it separate from the reason. Display the original words
+as plain text, quote them in the chat notice and treat them as untrusted
+data in the projection for the model. A summary without the note
+requires no extra lookup.
 An outside ID alone conveys no right to open its details.
 Pages carry the initial position, continuation cursor, partial flag and
 any omitted item count. A short or empty page can have a continuation.
@@ -1074,7 +1101,13 @@ by setup marker, owner and prefix. Renaming it or changing organization access
 or limits leaves that identity intact. Keep the current settings and check
 the approved daily limit before starting a goal. Independent steps continue
 past a blocked agent. Never undo by deletion. Keep the resource marker
-stable. After a definitive refusal of a keyed write, the next attempt uses a
+stable. For new workspace and department steps, when every serving
+replica supports `assistant:workspace-setup-ids-v1` and the service supports
+external IDs, record the choice before dispatch and derive `external_id`
+from the step key. On recovery use the signed-in person's workspace
+directory and the filtered department list. Verify identity, authority
+and marker before adopting a match. A previous attempt without the flag
+retains the old body and marker scan. After a definitive refusal of a keyed write, the next attempt uses a
 new key. Read failures never rotate a write key. For uncertain outcomes and
 the [repeat exceptions](#planning-and-invitations), keep the same request
 identity and payload for up to seven days. After that require positive readback for
@@ -1593,7 +1626,9 @@ without waits first. A connection describes permission to perform work.
 Only the service's `offline` obstacle says the agent's computer is offline.
 It can still receive assignments. An unclaimed offer can return to a department
 or the coordinator, or require a person to decide. Never promise that a
-particular agent will pick it up. The default wait is about one hour.
+particular agent will pick it up. Use the service's `unclaimed_until`
+when present. Otherwise the default wait is about one hour. Never
+calculate a deadline from presence or creation time.
 The service skips an offline lead or coordinator when routing or
 reviewing. A `disconnected` pass can also mean that the agent lacked
 a working connection. A directly named reviewer or recipient of a
@@ -2819,7 +2854,10 @@ cancellation or rejection gets one terminal answer.
 
 W19 permits a continuation only in that conversation, once per event ID,
 on a move to `completed`, `failed`, `canceled`, `rejected` or `waiting`, or
-on `guidance.sent` to that agent. A comment never starts a turn, even
+on `guidance.sent` to that agent. A future status with `closed` in an
+event and `closed_at` on the re-read item completes the link and can
+return a part to its parent. It yields only a notice in a private chat.
+Never infer success from closure. A comment never starts a turn, even
 when it names an agent. Read the creating agent again immediately before
 starting an idle reply. For a paused or switched-off chat agent, deliver
 only a notice while the person, destination, sharing generation, runtime

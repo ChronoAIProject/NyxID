@@ -173,7 +173,7 @@ impl Case {
         self.set("team",json!({"coordinator":self.remote.coordinator.lock().unwrap().clone(),"agents":[agent],"departments":[],
             "as_of":"0000000000000000001","partial":false}));
         self.set("asks",json!({"items":[{"id":id("ask"),"work_item_id":id("wrk"),"revision":1,"state":"open","from":party(),
-            "to":{"type":"member","id":id("mem")},"pass_reason":"not_independent","body":{"kind":"question","text":"Which option?","choices":[]},"created_at":Utc::now().to_rfc3339()}]}));
+            "to":{"type":"member","id":id("mem")},"pass_reason":"not_independent","pass_note":"Ask a colleague","body":{"kind":"question","text":"Which option?","choices":[]},"created_at":Utc::now().to_rfc3339()}]}));
     }
 }
 
@@ -1016,6 +1016,7 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         assert_eq!(item["asks"][0]["waiting_for"],"you");
         assert_eq!(item["asks"][0]["question"],"Which option?");
         assert_eq!(item["asks"][0]["pass_reason"],"not_independent");
+        assert_eq!(item["asks"][0]["pass_note"],"Ask a colleague");
         assert_eq!(item["asks"][0]["previous_recipient"],"worked on the result and could not review it");
         assert_eq!(first["partial"],true);
         assert_eq!(first["visibility"],"only this agent's visible work");
@@ -1028,6 +1029,19 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         let limit=&next["items"][0]["limits_reached"][0];
         assert_eq!(limit["maximum"],30);
         assert!(limit.get("workspace_settings").is_none());
+        q["unclaimed_until"] = json!("2026-12-28T14:15:16Z");
+        q["used_up_limit"]=json!({"reason":"spend_per_root","limit":99,"work_item_id":id("wrk"),"agent_id":id("agt")});
+        c.set("work-items/queued",json!({"items":[q]}));
+        let precise=c.ok("guild_list_open_work",&read).await;
+        let second = &precise["items"][0];
+        assert!(second["unclaimed_until"].as_str().unwrap().contains("14:15:16"));
+        let held=&second["limits_reached"][0];
+        assert_eq!(held["scope"],"agent");
+        assert_eq!(held["agent_name"],"Ada");
+        assert_eq!(held["work_item"],id("wrk"));
+        assert_eq!(held["waiting_frees_room"],false);
+        assert!(held.get("used").is_none());
+        assert!(held.get("workspace_settings").is_none());
         assert!(c.remote.work_queries.lock().unwrap().iter().all(|v|v.contains("involves_id=agt_")));
         assert!(c.call("guild_list_agents",&read).await.1);
         let detail=c.ok("guild_get_work",&json!({"workspace":args["workspace"],"item":"T-1"})).await;

@@ -167,7 +167,8 @@ canceled work. It skips goal text and results.
 
 If a computer is **Offline**, an agent can still receive work. If no one
 picks it up, the department lead or coordinator can give it to someone
-else after about an hour by default. If neither can, the person who
+else. The item shows when that can happen. Without a specific time,
+allow about an hour by default. If neither can, the person who
 started the work decides. If you can change the assignment, choose
 **Reassign work** beside the queued item.
 
@@ -190,8 +191,15 @@ agent gets no new questions. A reply it already started can still arrive.
 
 A comment never starts a reply. NyxBot and its specialists read the
 discussion when they return from a question or finish waiting for parts.
-They check for new comments from people before finishing. To reach a
-working agent immediately, use **Tell the agent now**.
+They check for new comments from people before finishing.
+
+A question that changed hands can include a reason and a note from the
+agent. When the count is available, **Search comments** searches the discussion.
+**Open at this comment** opens a link starting at that comment without the
+search text. **Show all comments** returns to the whole discussion.
+To address a comment to an agent, choose **For agents** when
+adding the comment. It can read the note on a later run. To reach a
+working agent now, use **Tell the agent now**.
 
 For an agent on a personal computer, the picker says whose computer runs it.
 **Not connected yet** means the workspace hasn’t heard from the computer.
@@ -313,7 +321,9 @@ daily limit to 150 credits.” Review the old and new amounts and click
 
 **Activity** shows what happened, what it cost and how much of the
 limits is left. Open an item to see its own cost and the cost of all
-its parts separately. Ask NyxBot for this month’s total, or for costs by
+its parts separately. When a limit holds up work, look here for the
+limit and when there will be room again. A spend limit for the whole
+goal stays in force until someone changes it. Ask NyxBot for this month’s total, or for costs by
 goal or agent. Months use UTC. A hidden or unknown cost does not mean
 the work was free. Some agents report no cost, so totals can be low.
 

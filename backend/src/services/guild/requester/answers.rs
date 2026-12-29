@@ -42,7 +42,7 @@ async fn read(a: &Access, row: &Link) -> AppResult<Ask> {
 }
 
 // Only project contract facts. A future reason says that the question
-// moved, never why. Do not repeat the agent's free-form pass note.
+// moved, never why. Its note is separate, untrusted text.
 pub(super) fn reason(reason: PassReason) -> Option<&'static str> {
     use PassReason::*;
     Some(match reason {
@@ -64,6 +64,22 @@ pub(super) fn reason(reason: PassReason) -> Option<&'static str> {
     })
 }
 
+pub(super) fn movement(value: &mut Value, ask: &Ask) {
+    if ask.escalated_from.is_none() && ask.pass_reason.is_none() && ask.pass_note.is_none() {
+        return;
+    }
+    value["passed_on"] = json!(true);
+    if let Some(code) = ask.pass_reason
+        && let Some(why) = reason(code)
+    {
+        value["pass_reason"] = json!(code);
+        value["previous_recipient"] = json!(why);
+    }
+    if let Some(note) = &ask.pass_note {
+        value["pass_note"] = json!(goals::facts::text(note, 500));
+    }
+}
+
 pub(super) struct Reply {
     pub data: Value,
     // Keep the authenticated party distinct from its untrusted display name.
@@ -77,6 +93,8 @@ pub(super) async fn result(a: &Access, row: &Link) -> AppResult<Reply> {
     if i64::try_from(ask.revision.0).ok() != Some(row.revision) {
         return Err(deferred());
     }
+    let mut data = json!({"state":ask.state,"passed_on":false});
+    movement(&mut data, &ask);
     let answer = match ask.answer {
         Some(Answer::Question { text }) if ask.state == AskState::Answered => Some(text),
         None if matches!(ask.state, AskState::Canceled | AskState::Open) => None,
@@ -95,12 +113,10 @@ pub(super) async fn result(a: &Access, row: &Link) -> AppResult<Reply> {
     let projected = answer
         .as_deref()
         .map(|text| goals::facts::text(text, limits::MAX_SUMMARY_CHARS));
-    let mut data = json!({"state":ask.state,"from":name,"answer":projected,"passed_on":ask.escalated_from.is_some()});
-    if let Some(code) = ask.pass_reason
-        && let Some(why) = reason(code)
-    {
-        data["reason"] = json!(code);
-        data["previous_recipient"] = json!(why);
+    data["from"] = json!(name);
+    data["answer"] = json!(projected);
+    if data["pass_reason"].is_string() {
+        data["reason"] = data["pass_reason"].clone();
     }
     Ok(Reply {
         data,

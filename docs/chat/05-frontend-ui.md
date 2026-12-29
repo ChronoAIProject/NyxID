@@ -964,8 +964,10 @@ supported. Manual creation and the setup editor use the existing starts
 range. Show the cost implication and every old and new value on the
 signed-in chat action. Keep a spending review distinct from a start-only
 review so an older page cannot confirm a change it did not display.
-For work held by a limit, show the full meters and their reset times in
-Activity and work details. Offer settings only to workspace managers.
+For work held by a limit, prefer the item's reported limit, its scope, visible use and time
+when room returns. Fall back to the full meters in Activity and work
+details when a precise reason is absent.
+Offer settings only to people who can change the workspace start limit.
 When adding agents to an existing runner file, copy only the `[[agents]]`
 sections and restart the runner. For an existing agent, explain how
 to edit `name`, `description` and `offered_by` while keeping its ID.
@@ -986,9 +988,16 @@ then **Last seen a moment ago** for the first minute and the local date
 and time thereafter. **Create work** names the computer by its owner.
 Connection health and assignment obstacles remain separate.
 
-An open question or review offers a response to its recipient. Treat an
-unfamiliar work status as open. Start and assignment still require their
-specific statuses.
+An open question or review offers a response to its recipient. Translate
+the reason a question moved and keep any agent note in its original
+words. Show a queued offline assignment's reported deadline in local
+time, or the approximate default if absent. Use `closed_at` or the map's
+`closed` flag for an unfamiliar work status. Start and assignment still
+require their specific statuses. When the count is available, **Search comments** searches the discussion.
+**Open at this comment** opens a link starting at that comment without the
+search text. **Show all comments** returns to the whole discussion.
+A comment can name agents when the
+item offers that option. Keep the names distinct from live guidance.
 A [restart pause](14-guild.md#assistant-workspaces) offers **Resume work**
 with a warning that earlier actions can repeat. A new pause requires a new
 confirmation. The receiver enforces each action. A refusal explains the reason and refreshes

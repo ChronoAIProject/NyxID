@@ -201,6 +201,10 @@ impl Case {
         w["created_by"] = party();
         w["revision"] = json!(n);
         w["status"] = json!(status);
+        if status == "future_final" {
+            w["closed"] = json!(true);
+            w["closed_at"] = json!(chrono::Utc::now());
+        }
         if status == "completed" {
             w["result"] = json!({"summary":"Verified result"})
         }
@@ -403,10 +407,10 @@ async fn reply_notices_label_the_actual_agent_and_explain_a_pass_or_cancellation
             ("canceled", "unknown", "was canceled."),
         ] {
             let code = serde_json::from_value(json!(reason)).unwrap();
-            let change = reply(json!({"state":state,"previous_recipient":answers::reason(code)}));
+            let change = reply(json!({"state":state,"passed_on":true,"previous_recipient":answers::reason(code),"pass_note":"Make a choice"}));
             assert_eq!(
                 change.notice(a, &row, false).await,
-                format!("Your question about the workspace “Test” {expected}")
+                format!("Your question about the workspace “Test” {expected} Agent note: “Make a choice”")
             );
         }
     })
@@ -1543,4 +1547,20 @@ async fn work_notices_translate_fixed_text_and_keep_the_result_and_reason() {
         }
     })
     .await
+}
+
+#[tokio::test]
+async fn an_unknown_terminal_status_closes_the_link_without_starting_a_reply() {
+    registration::TEST_READY.scope((), Box::pin(async {
+        let c = Case::open().await;
+        c.step().await;
+        c.settle().await;
+        c.moved(3, "future_final").await;
+        c.step().await;
+        assert_eq!(c.driver.starts.load(SeqCst),0);
+        assert!(c.row().await.terminal);
+        assert_eq!(c.state.db.collection::<Document>(assistant_message::COLLECTION_NAME)
+            .count_documents(doc!{"conversation_id":&c.initial.id,"text":{"$regex":"has ended"},"role":"event"}).await.unwrap(),1);
+        c.close().await;
+    })).await;
 }

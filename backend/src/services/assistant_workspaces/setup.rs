@@ -66,6 +66,7 @@ pub(super) async fn computers_enabled(state: &AppState) -> bool {
 }
 
 pub(crate) const SPEND_READY: &str = "assistant:workspace-spending-v1";
+pub(crate) const SETUP_IDS_READY: &str = "assistant:workspace-setup-ids-v1";
 pub(crate) const CREATE_READY: &str = "assistant:workspace-create-v1";
 pub(crate) const READINESS: &str = "assistant:workspace-setup-v1";
 pub(crate) fn runner_client(state: &AppState) -> Result<&str> {

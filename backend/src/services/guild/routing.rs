@@ -46,9 +46,15 @@ fn work(w: &WorkState) -> Route {
         item: w.id.to_string(),
         creator_hash: w.creator_ref.as_deref().map(digest),
         revision: i64::try_from(w.revision.0).ok(),
-        status: serde_json::to_value(w.status)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned)),
+        // Route stores an optional string. Keep unknown open and unknown
+        // closed events distinct without inventing a successful outcome.
+        status: if w.is_over() && !w.status.is_terminal() {
+            Some("closed".into())
+        } else {
+            serde_json::to_value(w.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        },
         ..Default::default()
     }
 }

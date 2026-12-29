@@ -26,6 +26,10 @@ struct Receiver {
     departments: Vec<Value>,
     goals: Vec<Value>,
     attempts: Vec<(String, String)>,
+    modern: bool,
+    version_reads: usize,
+    workspace_lookups: usize,
+    filtered_departments: usize,
     fail_workspace: bool,
     lose_join: bool,
     start_decision: Option<Value>,
@@ -72,6 +76,15 @@ fn respond(
     let method = req.method.as_str();
     let mut body: Value = req.body_json().unwrap_or(Value::Null);
     let mut code = 200;
+    if path == "/readyz" {
+        assert!(req.headers.get("authorization").is_none());
+        r.version_reads += 1;
+        let mut answer = json!({"status":"ready"});
+        if r.modern {
+            answer["version"] = json!("1.0.0-draft.10");
+        }
+        return ResponseTemplate::new(200).set_body_json(answer);
+    }
     assert!(req.headers.get("authorization").is_some());
     if method != "GET" {
         r.writes.push(path.into());
@@ -81,6 +94,14 @@ fn respond(
         }
     }
     let response = match (method, path) {
+        ("GET", "/v1/me/workspaces") => {
+            assert!(r.modern);
+            r.workspace_lookups += 1;
+            let mut place = r.place.clone();
+            place["entered"] = json!(true);
+            place["role"] = json!("owner");
+            json!({"subject":owner,"workspaces":[place]})
+        }
         ("GET", "/v1/me") => {
             // Public worker uses the service identity. Private creation uses the person.
             use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -324,7 +345,14 @@ fn respond(
             .find(|d| p.ends_with(d["id"].as_str().unwrap()))
             .unwrap()
             .clone(),
-        ("GET", p) if p.ends_with("/departments") => json!({"items":r.departments}),
+        ("GET", p) if p.ends_with("/departments") => {
+            if let Some((_, key)) = req.url.query_pairs().find(|(k, _)| k == "external_id") {
+                assert!(r.modern);
+                assert_eq!(r.departments[0]["external_id"], key.as_ref());
+                r.filtered_departments += 1;
+            }
+            json!({"items":r.departments})
+        }
         ("POST", p) if p.ends_with("/work-items") => {
             code = 201;
             assert_eq!(body["start"], true);
@@ -426,6 +454,7 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
     let (mut f, person) = fixture().await;
     let (_server, records) = serve(&mut f).await;
     computer::enable(&mut f);
+    records.lock().unwrap().modern = true;
     let db = &f.state.db;
     set_agent_operation_scopes_enabled(db, &f.owner, true).await;
     let catalog = crate::test_utils::test_auto_connected_catalog_service();
@@ -697,6 +726,17 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
     assert_eq!(data.agents[2]["key_ids"], json!([key]));
     assert_eq!(data.agents[2]["name"], "ci-bot");
     assert_eq!(data.departments.len(), 1);
+    assert_eq!(data.version_reads, 1);
+    assert!(data.workspace_lookups > 0 && data.filtered_departments > 0);
+    for row in [&data.place, &data.departments[0]] {
+        assert_eq!(
+            row["external_id"],
+            format!(
+                "nyxid.ai:{}",
+                row["extensions"]["nyxid.ai/setup"].as_str().unwrap()
+            )
+        );
+    }
     assert_eq!(data.goals.len(), 1);
     assert_eq!(data.goals[0]["assignee"]["id"], data.place["coordinator"]);
 }
@@ -883,6 +923,8 @@ async fn creation_rotates_only_a_refused_write_key_and_keeps_the_resource_marker
         execute(&w, 0).await.unwrap();
     }
     let data = records.lock().unwrap();
+    assert_eq!(data.version_reads, 1);
+    assert!(data.place.get("external_id").is_none());
     assert_eq!(data.attempts.len(), 3);
     assert_ne!(data.attempts[0].0, data.attempts[1].0);
     assert_eq!(data.attempts[0].1, data.attempts[1].1);

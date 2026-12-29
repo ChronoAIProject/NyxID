@@ -52,6 +52,7 @@ fn steps_for(
             index,
             key: step_key(head, &nonce, kind, index),
             attempted_at: None,
+            send_external_id: false,
             retry: None,
             revision: None,
             result: None,
@@ -906,6 +907,24 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
         if local_step(s) && s.attempted_at.is_none() {
             set.insert(format!("{prefix}.attempted_at"), bson::DateTime::now());
         }
+        let mut step;
+        let s = if matches!(s.kind.as_str(), "workspace" | "department")
+            && s.attempted_at.is_none()
+            && !s.send_external_id
+            && crate::services::guild::registration::capability_ready(
+                &w.state.db,
+                super::SETUP_IDS_READY,
+            )
+            .await?
+            && crate::services::assistant_workspaces::operations::contract::available(w.state).await
+        {
+            step = s.clone();
+            step.send_external_id = true;
+            set.insert(format!("{prefix}.send_external_id"), true);
+            &step
+        } else {
+            s
+        };
         ticket.update(w.state, set).await?;
         if matches!(s.kind.as_str(), "agent" | "consent" | "share") {
             provision::existing(w).await?;

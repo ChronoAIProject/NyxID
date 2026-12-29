@@ -332,7 +332,7 @@ async fn label(
 fn check_assignment(item: &WorkItem, stamp: Option<&str>) -> AppResult<()> {
     // A queued goal can be claimed by the same assignee between list
     // and send. A contact for a live run cannot move to its successor.
-    if item.status.is_terminal()
+    if crate::services::guild::work_over(item)
         || stamp.is_some_and(|s| s != assignment(item, true) && s != assignment(item, false))
     {
         return Err(AppError::ValidationError(ENDED.into()));
@@ -427,7 +427,7 @@ pub(super) async fn list(
             .filter(|link| std::future::ready(!link.terminal))
             .map(|link| async move {
                 let item = match a.read(&link).await {
-                    Ok(w) if !w.status.is_terminal() => w,
+                    Ok(w) if !crate::services::guild::work_over(&w) => w,
                     Ok(_) | Err(AppError::AssistantTurnRequired) => return Ok(None),
                     Err(e) => return Err(e),
                 };
