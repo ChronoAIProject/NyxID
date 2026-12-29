@@ -269,6 +269,7 @@ pub(super) fn entries(requests: Vec<Value>) -> Result<Vec<Entry>> {
             ));
         }
     }
+    let mut departments = std::collections::HashSet::new();
     requests
         .into_iter()
         .enumerate()
@@ -282,6 +283,11 @@ pub(super) fn entries(requests: Vec<Value>) -> Result<Vec<Entry>> {
                 .ok_or_else(|| invalid("body"))?;
             let target: Target =
                 serde_json::from_value(request).map_err(|_| invalid("operation"))?;
+            if let Target::UpdateDepartment { department_id, .. } = &target
+                && !departments.insert(department_id.clone())
+            {
+                return Err(invalid("department_id"));
+            }
             target.validate(&body).map_err(invalid)?;
             let mut review = json!({});
             if let Target::PutConnection {

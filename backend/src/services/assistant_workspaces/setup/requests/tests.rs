@@ -1646,3 +1646,19 @@ async fn app_return_link_and_key_limits_match_plans() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn a_list_updates_each_department_at_most_once() {
+    let c = Case::new().await;
+    let mut other = update();
+    for revision in [3, 4] {
+        other["revision"] = json!(revision);
+        c.reject(
+            json!([update(), create(), other]),
+            "requests[2].department_id",
+        )
+        .await;
+    }
+    other["department_id"] = json!("dep_00000000000000000000000001");
+    c.start(json!([update(), other])).await;
+}

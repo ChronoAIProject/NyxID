@@ -10823,6 +10823,9 @@ URLs and nested extension keys and values, must pass the
 | `createDepartment` | `workspace_id` |
 | `updateDepartment` | `workspace_id`, `department_id`, `revision` for If-Match |
 
+A list can update a department only once, even with different revisions.
+A repeat returns 400 at the later entry’s `requests[i].department_id`.
+
 Only `putConnection` also accepts `{"external_id":"…"}` as `runtime_id`.
 It selects an earlier `createRuntime` with that external ID, otherwise
 the owner’s existing runtime. A later registration is invalid. A missing
