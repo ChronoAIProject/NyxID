@@ -1044,8 +1044,9 @@ keep their changes against the new revision before saving again. Closing
 the dialog with Escape or a click beside it keeps the draft while the item
 stays open; **Back** drops it. If a later read of the item, the workspace
 or the work list fails, show the problem with **Retry** and keep the page
-and the draft. A refused read closes them. If the work ends meanwhile, say
-so and disable **Save**.
+and the draft. A refusal closes both. The page keeps cached content hidden
+until the refused read succeeds, even if a retry fails for another reason.
+If the work ends meanwhile, the dialog says so and disables **Save**.
 
 **Start again with the new text** is available, and chosen at first, during an active
 run of an agent. Without it the agent gets the change as a message and
