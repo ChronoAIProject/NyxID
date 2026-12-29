@@ -408,7 +408,7 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
                     .acceptance_criteria
                     .filter(|v| v != &w.acceptance_criteria);
                 change.patch()?;
-                change.visible()?;
+                change.visible(&w.acceptance_criteria)?;
                 edit = Some(change);
                 None
             } else {

@@ -978,8 +978,9 @@ impl EditWork {
     }
 
     /// A model wrote this text and a person confirms it. Refuse credentials
-    /// and characters that hide or reorder what the person sees.
-    fn visible(&self) -> Result<()> {
+    /// and characters that hide or reorder what the person sees. Criteria that
+    /// the item already has are nothing new.
+    fn visible(&self, criteria: &[String]) -> Result<()> {
         use super::setup::schema::{issue, valid_department_text};
         let check = |field: String, text: &str| {
             valid_department_text(text, usize::MAX)
@@ -992,7 +993,9 @@ impl EditWork {
             }
         }
         for (i, text) in self.acceptance_criteria.iter().flatten().enumerate() {
-            check(format!("acceptance_criteria[{i}]"), text)?;
+            if !criteria.contains(text) {
+                check(format!("acceptance_criteria[{i}]"), text)?;
+            }
         }
         Ok(())
     }
