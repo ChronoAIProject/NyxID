@@ -88,7 +88,7 @@ pub(super) async fn eligible_if(
             && a.enabled
             && a.state == AgentState::Active
             && a.owner == binding.owner
-            && a.max_concurrent_runs == limits::active_per_agent()
+            && limits::accepts_open_goals(a.max_concurrent_runs)
             && store::share(db, row).await?.is_some_and(|s| {
                 binding.matches(&s) && a.access == super::super::assignment::remote(s.access)
             })

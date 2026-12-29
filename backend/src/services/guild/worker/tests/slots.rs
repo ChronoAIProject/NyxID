@@ -230,3 +230,152 @@ async fn workspace_raising_the_setting_wakes_work_in_backoff() {
     assert_eq!(next_offer(&db).await.id, waiting.id);
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn workspace_twenty_open_goals_block_the_next_offer_until_one_ends() {
+    registration::TEST_READY
+        .scope((), async {
+            let db = offered(&["a"; 21]).await;
+            jobs(&db)
+                .update_many(doc! {}, doc! {"$set":{"agent_id":"lead"}})
+                .await
+                .unwrap();
+            let mut leads = Vec::new();
+            for _ in 0..20 {
+                let row = lead(&db).await;
+                change(&db, &row, doc! {"parked":&row.id}).await.unwrap();
+                leads.push(row);
+            }
+            let extra = next_offer(&db).await;
+            assert!(store::reserve(&db, &extra).await.unwrap().is_none());
+            assert_eq!(
+                jobs(&db)
+                    .count_documents(doc! {"active":true})
+                    .await
+                    .unwrap(),
+                20
+            );
+            store::end(&db, &leads[0], "submitted").await.unwrap();
+            let retry = next_offer(&db).await;
+            assert_eq!(retry.id, extra.id);
+            assert!(store::reserve(&db, &retry).await.unwrap().is_some());
+            db.drop().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_agent_index_allows_only_one_unparked_turn() {
+    use mongodb::error::{ErrorKind, WriteFailure};
+
+    let db = offered(&["a", "b"]).await;
+    let runs = jobs(&db);
+    let turn = doc! {"$set":{"agent_id":"lead","active":true}};
+    runs.update_one(doc! {"_id":"0"}, turn.clone())
+        .await
+        .unwrap();
+    let error = runs
+        .update_one(doc! {"_id":"1"}, turn.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.kind.as_ref(), ErrorKind::Write(WriteFailure::WriteError(e)) if e.code == 11000)
+    );
+    runs.update_one(doc! {"_id":"0"}, doc! {"$set":{"parked":"0"}})
+        .await
+        .unwrap();
+    runs.update_one(doc! {"_id":"1"}, turn).await.unwrap();
+    assert_eq!(runs.count_documents(doc! {"active":true}).await.unwrap(), 2);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_open_goals_repair_both_generations_before_retiring_the_index() {
+    use mongodb::{IndexModel, options::IndexOptions};
+
+    let db = offered(&["a", "a", "a", "b"]).await;
+    let runs = jobs(&db);
+    runs.create_index(
+        IndexModel::builder()
+            .keys(doc! {"agent_id":1})
+            .options(
+                IndexOptions::builder()
+                    .unique(true)
+                    .partial_filter_expression(doc! {"active":true})
+                    .build(),
+            )
+            .build(),
+    )
+    .await
+    .unwrap();
+    let waiting = lead(&db).await;
+    runs.update_one(
+        doc! {"_id":"1"},
+        doc! {"$set":{"active":true,"phase":"running","parked":"1"},"$unset":{"due_at":1}},
+    )
+    .await
+    .unwrap();
+    runs.update_many(
+        doc! {"phase":"offered","active":false},
+        doc! {"$set":{"agent_id":&waiting.agent_id}},
+    )
+    .await
+    .unwrap();
+
+    let extra = next_offer(&db).await;
+    assert!(store::reserve(&db, &extra).await.unwrap().is_none());
+    assert!(
+        runs.list_index_names()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s == "agent_id_1")
+    );
+    assert!(store::owned(&db, &waiting).await.unwrap().parked.is_none());
+
+    registration::TEST_READY
+        .scope((), async {
+            let next = next_offer(&db).await;
+            let running = store::reserve(&db, &next).await.unwrap().unwrap();
+            assert!(
+                !runs
+                    .list_index_names()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "agent_id_1")
+            );
+            assert_eq!(
+                store::owned(&db, &waiting).await.unwrap().parked.as_ref(),
+                Some(&waiting.id)
+            );
+            assert!(
+                runs.find_one(doc! {"_id":"1","parked":{"$exists":false}})
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            change(&db, &waiting, doc! {"phase":"finishing"})
+                .await
+                .unwrap();
+            runs.update_one(
+                doc! {"_id":&extra.id},
+                doc! {"$currentDate":{"due_at":true}},
+            )
+            .await
+            .unwrap();
+            assert!(
+                store::reserve(&db, &next_offer(&db).await)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                store::owned(&db, &waiting).await.unwrap().parked.as_ref(),
+                Some(&waiting.id)
+            );
+            assert!(store::owned(&db, &running).await.unwrap().parked.is_none());
+        })
+        .await;
+    db.drop().await.unwrap();
+}

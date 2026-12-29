@@ -266,6 +266,12 @@ pub(crate) async fn multiple(db: &Database) -> AppResult<bool> {
     capability_ready(db, super::MULTI_SHARE_READINESS).await
 }
 
+pub(super) async fn open_goals(db: &Database) -> AppResult<u32> {
+    Ok(limits::open_goals(
+        capability_ready(db, super::OPEN_GOALS_READINESS).await?,
+    ))
+}
+
 fn single_only() -> AppError {
     AppError::Conflict(
         "Sharing this agent with another workspace is temporarily unavailable. Try again later."
@@ -409,6 +415,7 @@ struct Change<'a> {
     agent: Agent,
     workspace: String,
     additional: bool,
+    open_goals: u32,
     legacy_delete: bool,
     previous: Option<i64>,
     target: Option<Target>,
@@ -890,6 +897,7 @@ async fn update_as(
         reconnect,
         workspace,
         additional,
+        open_goals: open_goals(db).await?,
         legacy_delete,
         setup: setup.map(|p| p.0),
         db,
@@ -1127,7 +1135,8 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             "max_depth":limits::MAX_DEPTH, "max_children":limits::CHILDREN_PER_PARENT,
             "max_descendants":limits::DESCENDANTS_PER_ROOT, "starts_per_root":limits::STARTS_PER_ROOT,
             "starts_per_hour":allowance.work_hour, "starts_per_day":allowance.work_day,
-            "active_per_owner":slots, "active_per_agent":limits::active_per_agent(),
+            "active_per_owner":slots, "active_per_agent":limits::TURNS_PER_AGENT,
+            "open_goals_per_agent":change.open_goals,
             "run_minutes":limits::RUN_MINUTES,
         })),
     )?;

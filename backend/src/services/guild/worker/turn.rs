@@ -95,7 +95,7 @@ pub(crate) async fn admit(
                 .map_err(|_| invalid())?
                 .extend(doc! {"service_jobs":remaining,"wait_signal":&prior.workspace_id});
         }
-        update.insert("$unset", doc! {"synthesis_wait":1});
+        update.insert("$unset", doc! {"synthesis_wait":1,"parked":1});
         if claim.children.iter().any(requester::Batch::carried) {
             update
                 .get_document_mut("$set")
@@ -419,9 +419,11 @@ pub(crate) async fn settled(
     // may finish normally and keep its model session for continuation.
     let mut filter = execution(m, &thread.user_id, &thread.id, &turn.turn_id);
     filter.insert("reason", doc! {"$in":[null,authorization::WAIT]});
+    let waiting = doc! {"$and":["$has_children",{"$not":["$reason"]}]};
     let current = jobs(db)
         .find_one_and_update(filter, vec![doc! {"$set":{"phase":"settled",
-        "deadline":{"$cond":[{"$and":["$has_children",{"$not":["$reason"]}]},
+        "parked":{"$cond":[&waiting,"$_id","$parked"]},
+        "deadline":{"$cond":[waiting,
             {"$add":["$$NOW",limits::CHILD_WAIT.num_milliseconds()]},"$deadline"]},
         "due_at":"$lease_until",
         "pending_arguments":{"$cond":[{"$eq":["$reason",authorization::WAIT]},"$pending_arguments",null]}}}, store::schedule()])
