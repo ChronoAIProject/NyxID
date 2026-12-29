@@ -256,13 +256,29 @@ fn respond(
             if rt == PRIVATE {
                 assert_eq!(body["owner"], json!({"type":"person","id":owner}));
             }
-            let v = json!({"id":format!("agt_{:026}",r.agents.len()+1),"revision":1,"runtime_id":rt,"external_id":p.rsplit('/').next().unwrap(),
+            let external = p.rsplit('/').next().unwrap();
+            // Guild keeps an agent's id and keys when it is registered again.
+            let known = r
+                .agents
+                .iter()
+                .position(|a| a["runtime_id"] == rt && a["external_id"] == external);
+            if let Some(known) = known {
+                let v = &mut r.agents[known];
+                for field in ["name", "description", "access", "max_concurrent_runs"] {
+                    v[field] = body[field].clone();
+                }
+                v["supports"] = body.get("supports").cloned().unwrap_or(json!([]));
+                v["revision"] = json!(v["revision"].as_i64().unwrap() + 1);
+                v.clone()
+            } else {
+                let v = json!({"id":format!("agt_{:026}",r.agents.len()+1),"revision":1,"runtime_id":rt,"external_id":external,
                     "name":body["name"],"description":body["description"],"owner":{"type":"member","id":MEMBER},
                     "access":body["access"],"state":"active","enabled":true,"max_concurrent_runs":body["max_concurrent_runs"],"active_runs":0,
                     "key_ids":[],"supports":body.get("supports").cloned().unwrap_or(json!([])),
                     "capabilities":[],"skills":[],"created_at":NOW,"updated_at":NOW});
-            r.agents.push(v.clone());
-            v
+                r.agents.push(v.clone());
+                v
+            }
         }
         ("DELETE", p) if p.contains("/keys/") => {
             assert!(req.headers.get("acting-as").is_none() && req.body.is_empty());
