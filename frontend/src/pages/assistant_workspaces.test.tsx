@@ -72,7 +72,7 @@ const secret = "b".repeat(43);
 let refusal: string;
 let response: number;
 let failing: Partial<Record<string, number>>;
-let delivery: "none" | "told" | "not_told";
+let delivery: "none" | "told" | "not_told" | "cannot_hear";
 let stream: ReadableStreamDefaultController<Uint8Array>;
 let signal: AbortSignal | null | undefined;
 
@@ -583,12 +583,53 @@ it("edits the assignment at the opened revision and starts again by default", as
 });
 
 it("only tells the agent when the new start is not wanted", async () => {
+  delivery = "told";
   const dialog = await openEdit();
   await userEvent.type(dialog.getByLabelText("Goal"), ".");
   await userEvent.click(dialog.getByLabelText("Start again with the new text"));
   expect(dialog.getByText("The agent will get the new text and continue working.")).toBeVisible();
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "edit_work", item, revision: 7, goal: "Draft." }]));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
+it("warns beside the restart choice when the active agent takes no messages", async () => {
+  status = "working";
+  planning = { guidance: undefined, accepts_guidance: false };
+  const dialog = await openEdit();
+  const restart = dialog.getByRole("checkbox", { name: "Start again with the new text" });
+  expect(restart).toHaveAccessibleDescription(/can’t take messages while it works/);
+  await userEvent.click(restart);
+  expect(dialog.queryByText(/If the agent can’t take messages/)).toBeNull();
+  expect(restart).toHaveAccessibleDescription(/can’t take messages while it works/);
+});
+
+it.each(["close", "restart"])("lets the person %s after saving an edit the agent cannot hear", async choice => {
+  status = "working";
+  delivery = "cannot_hear";
+  const dialog = await openEdit();
+  await userEvent.click(dialog.getByRole("checkbox"));
+  await userEvent.type(dialog.getByLabelText("Goal"), " again");
+  planning = { ...planning, revision: 8, goal: "Draft again", guidance: undefined, accepts_guidance: false };
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("The new text was saved. This agent can’t take messages while it works. It will keep using the old text unless you start again.");
+  expect(dialog.queryByText(/continue working|Tell the agent again/)).toBeNull();
+  const restart = dialog.getByRole("button", { name: "Start again with the new text" });
+  const patch = { kind: "edit_work", item, revision: 7, goal: "Draft again" };
+  expect(actions).toEqual([patch]);
+  if (choice === "close") {
+    await userEvent.click(dialog.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(actions).toHaveLength(1);
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(await screen.findByLabelText("Goal")).toHaveValue("Draft again");
+    return;
+  }
+  delivery = "told";
+  await userEvent.click(restart);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(actions).toEqual([patch, { ...patch, restart: true }]);
+  expect(keys[1]).toBe(keys[0]);
 });
 
 it("avoids claiming that messages are unavailable when guidance is unknown", async () => {

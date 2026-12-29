@@ -246,6 +246,99 @@ fn receipt(request: &wiremock::Request) -> ResponseTemplate {
 }
 
 #[tokio::test]
+async fn edit_work_checks_the_active_run_once_before_telling_the_agent() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let server = MockServer::start().await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        "edit_reads",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Started(e) = event
+                && matches!(e.command_name.as_str(), "aggregate" | "find" | "getMore")
+            {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+    )
+    .await;
+    let mut state = test_app_state(db);
+    state.workspaces = Config::new(&server.uri(), CLIENT.into(), "receiver".into());
+    let auth = login(&state, false).await;
+    flag(&state, &auth, true).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for (status, accepts, restart, outcome) in [
+        ("active", false, false, "cannot_hear"),
+        ("active", false, true, "told"),
+        ("active", true, false, "told"),
+        ("submitted", false, false, "none"),
+    ] {
+        server.reset().await;
+        membership(&server, person.user, "member").await;
+        saved(&server, "New goal", json!({"run_id":RUN})).await;
+        run(&server, ITEM, status, accepts).await;
+        Mock::given(method("POST"))
+            .and(path(route()))
+            .respond_with(receipt)
+            .mount(&server)
+            .await;
+        let action = edit(json!({"goal":"New goal","restart":restart}));
+        reads.store(0, Ordering::Relaxed);
+        let result = change(&state, person, request_change(action, Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"ok":true,"agent":outcome}));
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let calls = server.received_requests().await.unwrap();
+        assert_eq!(calls[0].method, "PATCH");
+        assert_eq!(
+            calls[0].body_json::<Value>().unwrap(),
+            json!({"goal":"New goal"})
+        );
+        assert_eq!(
+            calls.iter().filter(|r| r.url.path().ends_with(RUN)).count(),
+            1
+        );
+        let posts: Vec<_> = calls.iter().filter(|r| r.method == "POST").collect();
+        assert_eq!(posts.len(), usize::from(outcome == "told"));
+        if let Some(post) = posts.first() {
+            assert_eq!(post.body_json::<Value>().unwrap()["restart"], restart);
+        }
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn edit_work_reports_a_failed_delivery_if_the_work_closes_after_the_run_check() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    membership(&server, person.user, "member").await;
+    saved(&server, "New goal", json!({"run_id":RUN})).await;
+    run(&server, ITEM, "active", true).await;
+    Mock::given(method("POST"))
+        .and(path(route()))
+        .respond_with(
+            ResponseTemplate::new(409)
+                .set_body_json(json!({"code":"invalid_state","current":"completed"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let action = edit(json!({"goal":"New goal"}));
+    let result = change(&state, person, request_change(action, Uuid::new_v4()))
+        .await
+        .unwrap();
+    assert_eq!(result, json!({"ok":true,"agent":"not_told"}));
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn edit_work_retries_identical_writes_after_guidance_fails() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;
@@ -390,10 +483,15 @@ async fn the_item_offers_a_new_start_only_while_an_agent_holds_the_run() {
         let detail = read(&state, person, query.unwrap()).await.unwrap();
         assert_eq!(detail["edit_work"], expected);
         assert_eq!(detail["guidance"].is_null(), !listens || expected == "idle");
+        assert_eq!(
+            detail["accepts_guidance"],
+            json!((expected == "active").then_some(listens))
+        );
     }
     let query = serde_json::from_value(json!({"workspace":WS,"view":"item","item":ITEM}));
     let detail = read(&state, person, query.unwrap()).await.unwrap();
     assert_eq!(detail["edit_work"], "active");
+    assert!(detail.get("accepts_guidance").is_none());
     state.db.drop().await.unwrap();
 }
 
