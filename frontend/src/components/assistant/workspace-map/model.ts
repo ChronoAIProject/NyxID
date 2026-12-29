@@ -1,4 +1,4 @@
-import { passReason } from "@/lib/assistant/workspace-question";
+import { agentAskLine, agentAsks, passReason, type EscalationContact } from "@/lib/assistant/workspace-question";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { Actor, Agent, Item } from "@/schemas/assistant_workspaces";
@@ -84,7 +84,8 @@ function roleFromDescription(name: string, description?: string) {
 }
 
 export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits: Wait[], me: string | null | undefined,
-  who: (actor: Actor) => string, label: (code: string) => string, nyxidRuntime?: string | null, needs: Need[] = []) {
+  who: (actor: Actor) => string, label: (code: string) => string, nyxidRuntime?: string | null, needs: Need[] = [],
+  contact?: EscalationContact, now = Date.now()) {
   const coordinator = pages[0]?.coordinator;
   const departments = new Map(pages.flatMap(p => p.departments).map(d =>
     [d.id, { ...d, lead: d.leader, agents: [] as string[], requests: [] as PersonRequest[] }]));
@@ -93,15 +94,14 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
   const hasComputers = directory.some(a => agents.has(a.id) && a.computer);
   const items = new Map(work.map(i => [i.id, i]));
   const asks = new Map<string, Wait[]>();
-  const reviews = new Map<string, string>();
   for (const wait of waits) {
     const item = items.get(wait.item);
     if (item && (legacyDone.has(item.status) || item.status === "failed" || item.closed_at)) continue;
-    if (wait.kind === "review" && wait.to.type === "agent" && wait.to.id) reviews.set(wait.to.id, wait.item);
     const list = asks.get(wait.item) ?? [];
     list.push(wait);
     asks.set(wait.item, list);
   }
+  const requested = agentAsks([...asks.values()].flat());
   // An open ask can outlive the three pages of recent work. Only an
   // explicit department on the item can place it in a particular branch.
   const requests: PersonRequest[] = [];
@@ -159,8 +159,9 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     const job = agent.service_wait ?? jobs.get(agent.id)?.service_wait;
     const jobItem = job && (active.find(i => i.id === job.item) ?? items.get(job.item));
     const assigned = jobItem ?? active.find(i => asks.has(i.id)) ?? active[0] ?? paused.get(agent.id);
-    const review = reviews.get(agent.id);
-    const task = assigned ?? (review ? items.get(review) : undefined);
+    const request = requested.get(agent.id);
+    const askedItem = request && items.get(request.oldest.item);
+    const task = assigned ?? askedItem;
     const item = assigned && items.get(assigned.id);
     const open = assigned && asks.get(assigned.id);
     const pending = open && waiting(open.filter(a => a.to.type !== "member"), me, who);
@@ -169,7 +170,7 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
         (open?.length && (!item.waiting_for || item.waiting_for.type === "asks"))));
     const permissionWait = agent.local_wait?.work === "start" &&
       (agent.local_wait.reason === "review" || agent.local_wait.reason === "approval");
-    const reviewing = review || agent.asks?.some(a => a.kind === "review" && a.count > 0);
+    const reviewing = agent.asks?.some(a => a.kind === "review" && a.count > 0);
     const row = records.get(agent.id);
     const role = roleFromDescription(agent.name, row?.description);
     const product = hasComputers && row && !row.computer
@@ -186,10 +187,15 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
       text: pending ?? label(item?.waiting_for?.type ?? item?.status ?? "waiting"), tone: "waiting",
     };
     else if (agent.active_runs) activity = { text: t("In progress"), tone: "working" };
+    else if (request) activity = {
+      text: agentAskLine(request.oldest, askedItem?.key, contact, now) + (request.count > 1 ? " +" + (request.count - 1) : ""),
+      tone: "waiting",
+    };
     else if (agent.local_wait) activity = undefined;
     else if (reviewing) activity = { text: t("Review requested"), tone: "waiting" };
     else activity = { text: t("Idle"), tone: "idle" };
     if (task) tasks.set(agent.id, task.id);
+    else if (request) tasks.set(agent.id, request.oldest.item);
     const more = agent.active_runs > 1 ? " +" + (agent.active_runs - 1) : "";
     rows.push({
       id: agent.id, name: agent.name, kind: agent.chat?.kind, role, computer: row?.computer, product,

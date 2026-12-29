@@ -30,7 +30,7 @@ export const sharingIssue = z.object({
 });
 export type SharingIssue = z.infer<typeof sharingIssue>;
 export const workspace = z.object({
-  coordinator: id("agt").nullish(),
+  coordinator: id("agt").nullish(), escalation_contact: memberId.optional(),
   sharing_issues: sharingIssue.array().optional(),
   stopped: z.object({ at: z.string(), reason: z.string() }).nullish(),
   limits,
@@ -151,7 +151,12 @@ export const message = z.object({
 });
 export type WorkspaceMessage = z.infer<typeof message>;
 export const comment = z.object({ mentioned_agents: z.array(id("agt")).optional(), id: id("cmt"), author: actor, text: z.string(), created_at: z.string() });
+export const askTimes = {
+  created_at: z.iso.datetime({ offset: true }).optional(),
+  escalates_at: z.iso.datetime({ offset: true }).optional(),
+};
 export const question = z.object({
+  ...askTimes,
   local_wait: localWait,
   id: id("ask"), from: actor, to: actor, state: z.string(), pass_reason: z.string().nullish(), pass_note: z.string().nullish(), escalated_from: actor.nullish(),
   body: z.object({
@@ -269,4 +274,5 @@ export type Action =
   | { kind: "resume"; item: string; run: string }
   | { kind: "cancel"; item: string; reason: string }
   | { kind: "answer"; ask: string; text: string }
+  | { kind: "set_review"; item: string; revision: number; reviewer: { type: "agent"; id: string } | { type: "me" } | { type: "none" } }
   | { kind: "review"; ask: string; approve: boolean; feedback: string };

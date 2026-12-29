@@ -3229,9 +3229,10 @@ it.each(["graph", "tree"])("shows the oldest open ask per agent in the Team %s a
   if (mode === "tree") location.tree = true;
   vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
   onTestFinished(() => { vi.unstubAllGlobals(); });
+  const running = { ...mapAgent, work: [{ ...entry, id: item.slice(0, -1) + "2", root_id: item }] };
   const busy = { ...chief, id: agent.id.slice(0, -1) + "8", name: "Busy", local_working: true };
   mapResponses(view => {
-    if (view === "team") return { ...mapTeam, agents: [chief, mapLead, mapAgent, busy] };
+    if (view === "team") return { ...mapTeam, agents: [chief, mapLead, running, busy] };
     if (view === "work") return { as_of: position, items: [{ ...entry, key: "KSF-7" }] };
     if (view === "waits") return { items: [
       { ...agentAsk, kind: "routing", created_at: "2026-12-24T00:01:00Z", item: item.slice(0, -1) + "1" },

@@ -18,7 +18,8 @@ import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
 import { WorkReview } from "@/components/assistant/workspace-reviews";
 import { waitPage, personalNeeds, type Need, type Wait } from "@/schemas/workspace-map";
 import { myAsk, offlineLabel } from "@/components/assistant/workspace-map/model";
-import { passReason } from "@/lib/assistant/workspace-question";
+import { agentAskLine, agentAsks, passReason, useAskTime, workspaceDate as date, type EscalationContact } from "@/lib/assistant/workspace-question";
+import { WorkspaceReviewer } from "@/components/assistant/workspace-reviewer";
 import { CreationNotice, CreationRepair } from "@/components/assistant/workspace-leadership";
 import { AgentKeys } from "@/components/assistant/workspace-agent-keys";
 import { AddComputer, ComputerStatus, ConnectComputer } from "@/components/assistant/workspace-computer";
@@ -52,7 +53,6 @@ import { ApiError } from "@/lib/api-error";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
-import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useAuthStore } from "@/stores/auth-store";
 import * as schema from "@/schemas/assistant_workspaces";
 import type { Access, Action, Actor, Agent, Decision, Department, Item, Membership, Question } from "@/schemas/assistant_workspaces";
@@ -145,7 +145,7 @@ function failureMessage(failure: NonNullable<Item["failure"]>) {
   }
 }
 
-function problem(error: unknown, command?: Command | "new_workspace") {
+function problem(error: unknown, command?: Command | "new_workspace" | "reviewer") {
   if (error instanceof ApiError) {
     const limit = workspaceLimit(error.errorResponse.error);
     if (limit) return limit;
@@ -153,7 +153,10 @@ function problem(error: unknown, command?: Command | "new_workspace") {
       case "already_answered": return translateUi("Someone already answered this question or the work closed.");
       case "open_children": return translateUi("Finish the open plan parts first.");
       case "workspace_stopped": return translateUi("This workspace is stopped by a platform administrator.");
-      case "invalid_state": return command === "start" ? translateUi("This workspace can’t start this item in its current state.") : translateUi("This action is unavailable at the current stage of work.");
+      case "reviewer_unavailable": return translateUi("This reviewer is not available. Choose another one.");
+      case "invalid_state":
+        if (command === "reviewer") return translateUi("A result is waiting for review, so this work needs a reviewer. Choose another reviewer.");
+        return command === "start" ? translateUi("This workspace can’t start this item in its current state.") : translateUi("This action is unavailable at the current stage of work.");
       case "already_exists": return command === "new_workspace"
         ? translateUi("You already have a workspace with this prefix. Choose another one.")
         : translateUi("This workspace already exists.");
@@ -169,6 +172,7 @@ function problem(error: unknown, command?: Command | "new_workspace") {
     case 400: return translateUi("Check the details and try again.");
     case 401: return translateUi("Sign in again to continue.");
     case 403:
+      if (command === "reviewer") return translateUi("Only the person who started the work, its department lead or an administrator can change the reviewer, and the agent must accept requests from you.");
       if (command === "cancel") return translateUi("Only the person who requested the work, a lead or an administrator can cancel it.");
       if (command && ["answer", "accept", "revise", "route", "decide"].includes(command)) return translateUi("Only the person asked can respond.");
       return translateUi("You don’t have access to this workspace or action.");
@@ -200,11 +204,6 @@ function More({ query }: { query: Pages }) {
 
 function ownerLabel(owner: Actor) {
   return owner.type === "organization" ? translateUi("Organization") : translateUi("Personal");
-}
-
-function date(raw: string) {
-  const value = new Date(raw);
-  return Number.isNaN(value.getTime()) ? "" : value.toLocaleString(getFormattingLocale(), { dateStyle: "medium", timeStyle: "short" });
 }
 
 function Back({ workspace, tasks, children }: { workspace?: string; tasks?: boolean; children: ReactNode }) {
@@ -484,12 +483,16 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     if (!found && actor.type === "member") return translateUi("A person");
     return found || [label(actor.type), actor.id?.slice(-6)].filter(Boolean).join(" · ");
   };
+  const contact = workspace.escalation_contact;
   const picker: Picker = {
+    contact: contact ? { id: contact, name: labels.people.get(contact) } : undefined,
     workspace, waits: listWaits ? waits.data?.pages.flatMap(p => p.items) ?? [] : [],
     agents, departments, who, labels, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
     computers: new Set([...(workspace.computer_runtimes ?? []), ...connections.rows.filter(c => c.computer).map(c => c.runtime_id)]),
     member: identity.isSuccess ? identity.data : null,
   };
+  const requests = agentAsks(picker.waits);
+  const now = useAskTime(item ? [] : picker.waits);
   if (live === "refused") return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p></>;
   return <>
     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -594,6 +597,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
             const connection = connections.rows.find((c) => c.runtime_id === a.runtime_id);
             const led = departments.rows.find(d => d.state === "active" && d.leader?.type === "agent" && d.leader.id === a.id);
             const coordinates = workspace.coordinator === a.id;
+            const request = requests.get(a.id)?.oldest;
+            const key = request && (work.rows.find(i => i.id === request.item) ?? matches.rows.find(i => i.id === request.item))?.key;
             return <div key={a.id} className={row}>
               <Bot className="size-4 shrink-0 text-text-tertiary" />
               <div className="min-w-0"><div className="flex flex-wrap items-center gap-x-1">
@@ -612,6 +617,10 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
                 <PublicDetails agent={a} />
                 <p className={secondary}>{offline(a) ?? <>{a.enabled || a.state !== "active" ? label(a.state) : translateUi("Disabled")} · {picker.computers.has(a.runtime_id)
                   ? <ComputerStatus key={a.last_seen_at} seen={a.last_seen_at} /> : connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</>}</p>
+                {request?.created_at && <Link className="block type-secondary text-primary-text hover:underline"
+                  to={route} search={{ workspace: board.workspace, item: request.item }}>
+                  {agentAskLine(request, key, picker.contact, now)}
+                </Link>}
                 {(coordinates || led) && <CreationRepair board={board} agent={a} department={coordinates ? undefined : led?.id}
                   writable={writable} problem={problem} />}
               </div>
@@ -792,6 +801,7 @@ function ResumeWork({ board, item, run }: { board: Board; item: string; run: str
 }
 
 type Picker = {
+  contact?: EscalationContact;
   waits: Wait[];
   workspace: WorkspaceInfo;
   computers: Set<string>;
@@ -892,6 +902,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const selected = useWorkspacePages({ ...request, view: "questions", filters: { ask } }, schema.question, { enabled: !!ask });
   const linked = selected.rows.find(q => q.id === ask);
   const rows = linked ? [linked, ...questions.rows.filter(q => q.id !== ask)] : questions.rows;
+  const now = useAskTime(rows.filter(q => q.state === "open" && q.to.type === "agent"));
   const parts = useWorkspacePages({ ...request, view: "parts" }, schema.workItem);
   const runs = useWorkspacePages({ ...request, view: "runs" }, schema.run);
   const messages = useWorkspacePages({ ...request, view: "messages" }, schema.message);
@@ -921,6 +932,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const last = reviews.filter(q => q.state === "answered" && q.answer?.verdict)
     .sort((a, b) => b.body.round! - a.body.round!)[0];
   const reviewer = current?.to ?? item.reviewer ?? last?.to;
+  const currentReviewer = current?.to ?? item.reviewer ?? (item.leader_review ? item.leader : undefined);
   const canPlan = writable && planner(item, picker);
   const away = offlineAssignee(item, picker);
   const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
@@ -956,13 +968,23 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       {item.holds.includes("limit") && <LimitHold board={board} item={item} who={who} unit={picker.workspace.spend_unit}
         settings={picker.manage && writable && <WorkspaceForm session={board} workspace={picker.workspace} picker={picker} />} />}
       {item.unknown_review && <p className={secondary}>{translateUi("Another kind of review")}</p>}
-      {!item.unknown_review && (reviewer || item.leader_review) && <p className={secondary}>{[
-        translateUi("Reviewer: {{name}}", { name: reviewer ? who(reviewer) : translateUi("Department lead") }),
-        round && translateUi("Round {{number}}", { number: round }),
-        last?.answer?.verdict && translateUi("Last review (round {{number}}): {{verdict}}",
-          { number: last.body.round, verdict: label(last.answer.verdict) }),
-      ].filter(Boolean).join(" · ")}{" "}
-        {reviewer?.type === "agent" && <WorkspaceAgentChat id={reviewer.id} name={who(reviewer)} />}
+      {!item.unknown_review && (reviewer || item.leader_review) && <div className="flex flex-wrap items-center gap-x-2">
+        <p className={secondary}>{[
+          translateUi("Reviewer: {{name}}", { name: reviewer ? who(reviewer) : translateUi("Department lead") }),
+          round && translateUi("Round {{number}}", { number: round }),
+          last?.answer?.verdict && translateUi("Last review (round {{number}}): {{verdict}}",
+            { number: last.body.round, verdict: label(last.answer.verdict) }),
+        ].filter(Boolean).join(" · ")}{" "}
+          {reviewer?.type === "agent" && <WorkspaceAgentChat id={reviewer.id} name={who(reviewer)} />}
+        </p>
+        {canPlan && open && item.revision != null && (item.reviewer || item.leader_review) &&
+          <WorkspaceReviewer board={board} item={id} revision={item.revision} inReview={item.status === "in_review"}
+            canReview={!!member && currentReviewer?.id !== member} problem={problem}
+            agents={reviewerChoices(picker, currentReviewer, item.assignee)}
+            directory={<DirectoryStatus query={picker.agents} kind="agents" />} />}
+      </div>}
+      {current?.to.type === "agent" && current.created_at && <p className={secondary}>
+        {agentAskLine({ ...current, kind: current.body.kind }, item.key, picker.contact, now)}
       </p>}
       {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
       <ServiceWait job={item.service_wait} />
@@ -995,7 +1017,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         </section>}
         {ask && <Feedback query={selected} />}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
-          {rows.map((q) => <Ask key={q.id} linked={q.id === ask} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
+          {rows.map((q) => <Ask key={q.id} itemKey={item.key} now={now} linked={q.id === ask} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
             dialog={{ open: activeAsk === q.id, onOpen: value => setActiveAsk(value ? q.id : undefined) }}
             answerable={writable && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
         </Section>
@@ -1033,7 +1055,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
 
 type AskDialog = { open: boolean; onOpen: (value: boolean) => void };
 
-function Ask({ board, question: q, picker, answerable, unknownReview, linked, dialog }: { dialog?: AskDialog; linked?: boolean; unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
+function Ask({ board, question: q, picker, answerable, unknownReview, linked, dialog, itemKey, now }: {
+  itemKey?: string; now?: number; dialog?: AskDialog; linked?: boolean; unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
   const { who } = picker;
   const reason = passReason(q.pass_reason);
   const previous = q.state === "canceled" && q.to.type === "agent" ? q.to : q.escalated_from;
@@ -1048,6 +1071,9 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
       {q.to.type === "agent" && <WorkspaceAgentChat id={q.to.id} name={who(q.to)} />}
       {" · "}{label(q.state)}
       {q.body.kind === "review" && q.body.round && <> · {translateUi("Round {{number}}", { number: q.body.round })}</>}</p>
+    {now != null && q.state === "open" && q.to.type === "agent" && q.created_at && <p className={secondary}>
+      {agentAskLine({ ...q, kind: q.body.kind }, itemKey, picker.contact, now)}
+    </p>}
     <Capacity wait={q.local_wait} />
     {reason && <p className="type-secondary-emphasis">{[
       q.state === "open" && (q.to.type === "member" && q.to.id === picker.member
@@ -1080,6 +1106,24 @@ type Command = "start" | "assign" | "route" | "decide" | "create" | "cancel" | "
 function agentChoices(picker: Picker, current?: Actor | null) {
   return picker.agents.rows.filter((a) => schema.mayReceiveWork(a) && current?.id !== a.id)
     .sort((a, b) => Number(!!a.may_start?.obstacles.length) - Number(!!b.may_start?.obstacles.length));
+}
+
+function duplicateNames(agents: Agent[]) {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const a of agents) {
+    if (seen.has(a.name)) duplicates.add(a.name);
+    seen.add(a.name);
+  }
+  return duplicates;
+}
+
+function reviewerChoices(picker: Picker, current?: Actor | null, assignee?: Actor | null) {
+  const agents = agentChoices(picker, current).filter(a => a.id !== assignee?.id);
+  const duplicates = duplicateNames(agents);
+  return agents.map(a => ({
+    id: a.id, label: agentLabel(a, picker, duplicates.has(a.name)), owner: picker.labels.lines.get(a.id),
+  }));
 }
 
 function agentLabel(agent: Agent, picker: Picker, duplicate: boolean) {
@@ -1123,12 +1167,7 @@ function Change({ board, kind, item, target = "", picker, choices = [], options 
   const choice = options.find((v) => v === requested);
   const pick = kind === "create" || kind === "assign" || kind === "route" || choice === "reassign";
   const agents = picker && pick ? agentChoices(picker, current) : [];
-  const seen = new Set<string>();
-  const duplicates = new Set<string>();
-  for (const a of agents) {
-    if (seen.has(a.name)) duplicates.add(a.name);
-    seen.add(a.name);
-  }
+  const duplicates = duplicateNames(agents);
   const startingAgent = kind === "start" && current?.type === "agent";
   const needsText = ["create","answer","cancel","accept","revise"].includes(kind);
   const assignee = form.watch("assignee");

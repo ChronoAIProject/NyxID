@@ -988,8 +988,23 @@ then **Last seen a moment ago** for the first minute and the local date
 and time thereafter. **Create work** names the computer by its owner.
 Connection health and assignment obstacles remain separate.
 
-An open question or review offers a response to its recipient. Translate
-the reason a question moved and keep any agent note in its original
+An open question or review offers a response to its recipient. For an open
+request to an agent, the item shows what the agent was asked and the local
+date and time of the request. The current review also appears under the
+reviewer. List links the agent's oldest loaded request to the item. When
+the key is unavailable, the line refers to a work item. After ten minutes
+the line shows a future handoff time and the contact's name when available.
+If the contact made the request, the line says when it ends without an answer.
+The line updates at both deadlines without a reload.
+
+On open work with a known reviewer or lead review and a revision, the
+originator, department lead, administrator or owner can **Change reviewer**
+in a writable workspace. The choices exclude the current reviewer and the
+agent doing the work. The dialog identifies the selected agent's owner.
+A member can choose themselves unless already reviewing. **No review** is
+available only before a result awaits review. See [Review rounds](14-guild.md#review-rounds).
+
+Translate the reason a question moved and keep any agent note in its original
 words. Show a queued offline assignment's reported deadline in local
 time, or the approximate default if absent. Use `closed_at` or the map's
 `closed` flag for an unfamiliar work status. Start and assignment still
@@ -1308,6 +1323,11 @@ With no coordinator, show unplaced requests above the departments.
 For a personal request, **Waiting for you** opens the same **Review**
 action as the List, even when the work is outside the recent pages.
 Keep the worker's own task and agent-directed waits on the worker.
+In both Team views, an agent with no higher priority status shows the oldest
+open request addressed to it, with the same time and handoff as List and a
+count of additional requests. A running job or active run takes precedence.
+An agent without its own task links to the requested item. A review count
+alone shows **Review requested**.
 
 Work connects a goal to its parts with solid arrows. Dashed arrows point
 from waiting work to what it waits for: its blockers, including outside
