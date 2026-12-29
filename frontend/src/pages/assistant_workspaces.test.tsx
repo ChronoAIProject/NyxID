@@ -156,7 +156,8 @@ beforeEach(() => {
       const sent = JSON.parse(String(init.body));
       keys.push(sent.key);
       actions.push(sent.action);
-      if (sent.action.kind === "set_review") return Response.json(response === 200 ? { ok: true } : { error: refusal }, { status: response });
+      if (sent.action.kind === "set_review" || (sent.action.kind === "copy" && response !== 200))
+        return Response.json(response === 200 ? { ok: true } : { error: refusal }, { status: response });
       if (sent.action.kind === "create" && response === 0) throw new TypeError("Lost reply");
       if (sent.action.kind === "recurring") return Response.json(response === 200 ?
         sent.action.command?.action === "delete" ? { deleted: true } : { id: schedule.id, enabled: true, revision: 4 } : { error: refusal }, { status: response });
@@ -4990,6 +4991,23 @@ it("separates the cost of the item from incomplete parts without displaying a fa
   show();
   expect(await screen.findByText(/0\.000001 credits/)).toBeVisible();
   expect(screen.getByText("Its parts").closest("div")).toHaveTextContent(/Unknown$/);
+});
+
+it("directs a failed copy to Create work when the original reviewer is unavailable", async () => {
+  location.item = item;
+  status = "completed";
+  planning = { revision: 12, reviewer: lead };
+  response = 400;
+  refusal = "copy_reviewer_unavailable";
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Use as new work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.selectOptions(await dialog.findByRole("combobox"), agent.id);
+  await user.click(dialog.getByRole("button", { name: "Create work" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent(
+    "The original reviewer is unavailable. Go back to the workspace and choose “Create work” to start a new item.",
+  );
 });
 
 it.each(["canceled", "completed", "rejected", "failed"])("offers %s work as a new item, with a fresh assignee", async state => {

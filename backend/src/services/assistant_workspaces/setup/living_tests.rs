@@ -374,6 +374,44 @@ async fn computer_edit_returns_quoted_lines_and_preserves_unspecified_settings()
 }
 
 #[tokio::test]
+async fn only_copy_reports_an_unavailable_inherited_reviewer() {
+    for (status, field) in [(400, "/review"), (422, "/review/reviewer/id")] {
+        let (mut f, person) = tests::fixture().await;
+        let (server, _) = mock(&mut f, AccessMode::Nyxmode).await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(format!(
+                "/v1/workspaces/{WS}/work-items"
+            )))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                "code":"invalid_request","errors":[{"field":field,"message":"private"}]
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let send = |action: Value| {
+            let change = serde_json::from_value(json!({
+                "workspace":WS, "key":Uuid::new_v4(), "action":action
+            }))
+            .unwrap();
+            Box::pin(operations::change(&f.state, person, change))
+        };
+        let copy = send(json!({"kind":"copy","item":ITEM,"revision":7,"assignee":AGENT})).await;
+        let create = send(json!({"kind":"create","title":"Write","goal":"Draft"})).await;
+        assert_eq!(
+            (copy, create),
+            (
+                Err(Error::Reason(
+                    reqwest::StatusCode::BAD_REQUEST,
+                    "copy_reviewer_unavailable"
+                )),
+                Err(Error::Invalid)
+            )
+        );
+        f.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn page_copy_checks_revision_recipient_and_new_date_and_resolves_the_source() {
     let (mut f, person) = tests::fixture().await;
     let (_server, remote) = mock(&mut f, AccessMode::Nyxmode).await;
