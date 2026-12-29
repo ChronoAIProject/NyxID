@@ -312,6 +312,52 @@ async fn edit_work_retries_identical_writes_after_guidance_fails() {
 }
 
 #[tokio::test]
+async fn edit_work_has_nobody_to_tell_once_no_agent_holds_the_run() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    // The restart was accepted, but its answer was lost.
+    membership(&server, person.user, "member").await;
+    saved(&server, "Revised goal", json!({"run_id":RUN})).await;
+    let holder = |state: &str, holder: Value| {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/workspaces/{WS}/runs/{RUN}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":RUN,"work_item_id":ITEM,"state":state,"accepts_guidance":false,"holder":holder
+            })))
+    };
+    let agent = json!({"type":"agent","id":AGENT});
+    holder("active", agent.clone())
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    holder("revoked", agent)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    holder("active", json!({"type":"member","id":MEMBER}))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(route()))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let key = Uuid::new_v4();
+    for (key, outcome) in [(key, "not_told"), (key, "none"), (Uuid::new_v4(), "none")] {
+        let mut action = edit(json!({"goal":"Revised goal"}));
+        action["restart"] = json!(true);
+        let result = change(&state, person, request_change(action, key))
+            .await
+            .unwrap();
+        assert_eq!(result, json!({"ok":true,"agent":outcome}));
+    }
+    let calls = server.received_requests().await.unwrap();
+    assert_eq!(calls.iter().filter(|r| r.method == "POST").count(), 1);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn edit_work_paused_queues_guidance_and_bounds_the_whole_message() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;

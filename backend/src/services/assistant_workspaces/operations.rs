@@ -991,6 +991,26 @@ impl EditWork {
         })
     }
 
+    /// A model wrote this text and a person confirms it. Refuse credentials
+    /// and characters that hide or reorder what the person sees.
+    fn visible(&self) -> Result<()> {
+        use super::setup::schema::{issue, valid_department_text};
+        let check = |field: String, text: &str| {
+            valid_department_text(text, usize::MAX)
+                .then_some(())
+                .ok_or_else(|| issue(field, "invalid_value"))
+        };
+        for (field, text) in [("title", &self.title), ("goal", &self.goal)] {
+            if let Some(text) = text {
+                check(field.into(), text)?;
+            }
+        }
+        for (i, text) in self.acceptance_criteria.iter().flatten().enumerate() {
+            check(format!("acceptance_criteria[{i}]"), text)?;
+        }
+        Ok(())
+    }
+
     async fn save(
         self,
         state: &AppState,
@@ -1034,6 +1054,8 @@ impl EditWork {
                 .await
                 {
                     Ok(_) => "told",
+                    // No agent works on the old text. The next one reads the new.
+                    Err(Error::Reason(_, "guidance_ended")) => "none",
                     Err(_) => "not_told",
                 }
             }
@@ -1959,7 +1981,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                     workspace.as_ref().ok_or(Error::Invalid)?,
                     &detail.id,
                     run,
-                    None,
+                    false,
                 ))
                 .await
                 .ok();

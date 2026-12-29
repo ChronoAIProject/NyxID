@@ -15,7 +15,7 @@ pub(super) async fn target(
     ws: &WorkspaceId,
     item: &WorkItemId,
     run: &RunId,
-    edited_run: Option<RunState>,
+    edited: bool,
 ) -> Result<Target> {
     #[derive(Deserialize)]
     struct Current {
@@ -32,9 +32,10 @@ pub(super) async fn target(
     if &current.id != run || &current.work_item_id != item {
         return Err(Error::Missing);
     }
-    let eligible = match edited_run {
-        Some(expected) => current.state == expected,
-        None => current.state == RunState::Active && current.accepts_guidance,
+    let eligible = if edited {
+        matches!(current.state, RunState::Active | RunState::Paused)
+    } else {
+        current.state == RunState::Active && current.accepts_guidance
     };
     match current.holder {
         Party::Agent(agent) if eligible => Ok(Target {
@@ -100,12 +101,8 @@ pub(super) async fn send(
 
     // Guild addresses the item, not a run. Recheck as late as possible.
     // A successful write still means pending until the worker takes it.
-    let edited_run = match &note {
-        Note::Direct(_) => None,
-        Note::Edit { saved, .. } if saved.run_id.is_some() => Some(RunState::Active),
-        Note::Edit { .. } => Some(RunState::Paused),
-    };
-    target(state, person, ws, &item, &run, edited_run).await?;
+    let edited = matches!(note, Note::Edit { .. });
+    target(state, person, ws, &item, &run, edited).await?;
     let body = note.body(&member.member_id);
     let mut request = call(state, "sendGuidance", Some(ws), Some(Resource::Item(&item)))?;
     request.request = request
