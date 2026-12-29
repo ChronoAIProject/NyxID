@@ -155,10 +155,10 @@ async fn full_pages() {
     let (state, _, stub, server) = guild::sync::tests::fixture().await;
     let (held, chat, workspace) = Box::pin(coordinator_chat(&state)).await;
     let now = Utc::now().to_rfc3339();
-    let agents: Vec<_> = (0..12)
+    let mut agents: Vec<_> = (0..12)
         .map(|n| roster_agent(&held, &format!("agt_{:026}", n + 2), &"Build. ".repeat(40)))
         .collect();
-    let departments: Vec<_> = (0..16)
+    let mut departments: Vec<_> = (0..16)
         .map(|n| {
             json!({"id":format!("dep_{n:026}"),"revision":1,"name":format!("Department {n}"),
             "description":"Work \"in order\".\n".repeat(12),"instructions":format!("{n} {}", "Rule.\n".repeat(370)),
@@ -166,44 +166,65 @@ async fn full_pages() {
             "limits":{},"max_concurrent_runs":1,"created_at":now,"updated_at":now})
         })
         .collect();
-    // Guild returns ten departments at a time. This stand-in ignores the size.
-    roster_response(&stub, "departments", json!({"items":departments}));
-    roster_response(&stub, "agents", json!({"items":agents}));
-    let mut args = json!({"workspace":workspace,"limit":25});
-    let (mut texts, mut seen, mut pages) = (vec![String::new(); 16], Vec::new(), 0);
-    loop {
-        let (page, error) = Box::pin(execute_tool(
-            &state,
-            &chat,
-            "nyxid__guild_list_agents",
-            &args,
-        ))
-        .await;
-        assert!(!error, "{page}");
-        pages += 1;
-        // NyxAgent cuts a longer answer, together with its cursor.
-        assert!(json!(page.to_string()).to_string().len() < 10_000);
-        for d in page["departments"].as_array().unwrap() {
-            let n = departments.iter().position(|v| v["id"] == d["id"]).unwrap();
-            texts[n].push_str(d["description"].as_str().unwrap());
-            texts[n].push_str(d["instructions"].as_str().unwrap());
+    let read = async |departments: &[Value], agents: &[Value]| {
+        // Guild returns ten departments at a time. This stand-in ignores the size.
+        roster_response(&stub, "departments", json!({"items":departments}));
+        roster_response(&stub, "agents", json!({"items":agents}));
+        let mut args = json!({"workspace":workspace,"limit":25});
+        let (mut texts, mut seen, mut pages) =
+            (vec![String::new(); departments.len()], Vec::new(), 0);
+        loop {
+            let (page, error) = Box::pin(execute_tool(
+                &state,
+                &chat,
+                "nyxid__guild_list_agents",
+                &args,
+            ))
+            .await;
+            assert!(!error, "{page}");
+            pages += 1;
+            // NyxAgent cuts a longer answer, together with its cursor.
+            let size = json!(page.to_string()).to_string().len();
+            assert!(size < 9_900, "{size}");
+            for d in page["departments"].as_array().unwrap() {
+                let n = departments.iter().position(|v| v["id"] == d["id"]).unwrap();
+                texts[n].push_str(d["description"].as_str().unwrap());
+                texts[n].push_str(d["instructions"].as_str().unwrap());
+            }
+            for a in page["agents"].as_array().unwrap() {
+                let cut = a["description"].as_str().unwrap().chars().count();
+                seen.push((a["id"].clone(), cut));
+            }
+            if page["next_cursor"].is_null() {
+                break;
+            }
+            args["cursor"] = page["next_cursor"].clone();
         }
-        for a in page["agents"].as_array().unwrap() {
-            seen.push(a["id"].clone());
+        for (d, text) in departments.iter().zip(&texts) {
+            let whole = [&d["description"], &d["instructions"]].map(|v| v.as_str().unwrap());
+            // The roster shows a line break as a space.
+            assert_eq!(*text, whole.concat().replace('\n', " "));
         }
-        if page["next_cursor"].is_null() {
-            break;
-        }
-        args["cursor"] = page["next_cursor"].clone();
-    }
+        assert!(
+            agents
+                .iter()
+                .map(|a| &a["id"])
+                .eq(seen.iter().map(|(id, _)| id))
+        );
+        (pages, seen)
+    };
+    let (pages, _) = read(&departments, &agents).await;
     assert!(pages <= 10, "{pages} pages");
-    for (d, text) in departments.iter().zip(&texts) {
-        let whole = [&d["description"], &d["instructions"]].map(|v| v.as_str().unwrap());
-        // The roster shows a line break as a space.
-        assert_eq!(*text, whole.concat().replace('\n', " "));
-    }
-    let all: Vec<_> = agents.iter().map(|a| a["id"].clone()).collect();
-    assert_eq!(seen, all);
+
+    // Quotes and wide characters cost more than their number says.
+    departments.truncate(2);
+    departments[0]["instructions"] = json!("\"A\",".repeat(1400));
+    departments[1]["instructions"] = json!("\"".repeat(3000));
+    agents.truncate(3);
+    agents[1]["description"] = json!("\u{1f980}".repeat(2000));
+    let (_, seen) = read(&departments, &agents).await;
+    // An agent that alone exceeds a page keeps the start of its text.
+    assert!((500..2000).contains(&seen[1].1), "{}", seen[1].1);
     server.abort();
     state.db.drop().await.unwrap();
 }
@@ -228,7 +249,7 @@ async fn route_part() {
         "agents",
         json!({"items":[roster_agent(&held,&agent,&description)]}),
     );
-    let instructions = format!("{}Use the existing branch.", "例".repeat(2500));
+    let instructions = format!("{}Use the existing branch.", "例".repeat(2700));
     let mut engineering = json!({"id":dep,"revision":1,"name":"Engineering","description":"Change code",
              "instructions":instructions,"leader":{"type":"agent","id":agent},
              "members":[party(),{"type":"member","id":id("mem")}],"state":"active","routing":"leader","limits":{},
