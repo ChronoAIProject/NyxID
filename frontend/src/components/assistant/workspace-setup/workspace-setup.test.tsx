@@ -1314,6 +1314,17 @@ function hiring() {
   });
 }
 
+it.each([["nyxagent/chat", "Default model"], [null, "Default model"], ["Mini", "Mini"]] as const)(
+  "labels the hiring card model %s without exposing the default route", async (model, label) => {
+    current = hiring();
+    current.agents[0]!.model = model;
+    mount();
+    const card = within(await screen.findByRole("article", { name: "Add specialists" }));
+    expect(card.getByText("Model · " + label)).toBeVisible();
+    expect(card.queryByText(/nyxagent\/chat/)).toBeNull();
+  },
+);
+
 it("reviews an existing department and billing before one create and share decision", async () => {
   current = hiring();
   const u = mount();
