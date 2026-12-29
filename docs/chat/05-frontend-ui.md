@@ -1141,7 +1141,9 @@ Approval sends the digest of the visible review. Both buttons stay disabled
 while the decision is in flight. A changed review loads again and needs a
 new decision. The page follows delivery while NyxID sends the requests and
 shows the status of each entry. A failure distinguishes a refusal, a changed
-revision and an unknown outcome. After a decision, a valid `return_to` offers
+revision, an unknown outcome and an expired approval. If approval expires,
+the page says whether anything was sent and asks for a new request only
+for the unsent entries. After a decision, a valid `return_to` offers
 **Return to the connected app**. Only a press leaves the page.
 
 ### Proposals in private NyxBot chat

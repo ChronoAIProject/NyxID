@@ -28,8 +28,11 @@ function blocker(entry: WorkspaceRequest["requests"][number]) {
   }
 }
 
-function failure(reason: WorkspaceRequest["reason_code"]) {
-  switch (reason) {
+function failure({ reason_code, requests }: WorkspaceRequest) {
+  switch (reason_code) {
+    case "approval_expired": return requests.some(entry => entry.status === "sent")
+      ? t("The approval has expired. The remaining requests were not sent. Make a new request for them.")
+      : t("The approval has expired. Nothing was sent. Make a new request.");
     case "request_refused": return t("The workspace refused a request.");
     case "revision_changed": return t("The department has changed since the request was made.");
     case "outcome_unknown": return t("NyxID could not confirm the outcome. Check the workspace before trying again.");
@@ -95,7 +98,7 @@ function Review({ id }: { id: string }) {
       <div role="status" className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 type-body">
         <span className={status === "sent" ? "text-done" : status === "failed" ? "text-stop" : undefined}>{labels[status]}</span>
         {waiting && <Deadline expires={data.expires_at} />}
-        {status === "failed" && <span>{failure(data.reason_code)}</span>}
+        {status === "failed" && <span>{failure(data)}</span>}
         {status === "expired" && <span>{t("Requests expire after 24 hours. Ask for a new link.")}</span>}
       </div>
       {waiting && (changed || decision.error) && <p role="alert" className="mt-3 type-body text-ask">

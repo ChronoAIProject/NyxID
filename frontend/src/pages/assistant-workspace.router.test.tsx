@@ -1076,6 +1076,24 @@ describe("workspace setup requests", () => {
     if (reason === "outcome_unknown") expect(screen.queryByText(/refused/i)).toBeNull();
   });
 
+  it.each([
+    ["not_sent", "The approval has expired. Nothing was sent. Make a new request."],
+    ["sent", "The approval has expired. The remaining requests were not sent. Make a new request for them."],
+  ] as const)("explains approval expiry when the first request was %s", async (status, message) => {
+    review.status = "failed";
+    review.reason_code = "approval_expired";
+    delete review.digest;
+    review.requests = [{ ...computer, status }, connection];
+    await open(path);
+    expect(await screen.findByText(message)).toBeVisible();
+    const [first, second] = screen.getAllByRole("article");
+    expect(first).toHaveTextContent(status === "sent" ? "Sent" : "Not sent");
+    expect(second).toHaveTextContent("Not sent");
+    expect(screen.queryByText(/24 hours/)).toBeNull();
+    expect(approve()).toBeNull();
+    expect(decline()).toBeNull();
+  });
+
   it("sends the visible digest once even if both decisions are pressed while pending", async () => {
     let finish!: (value: Response) => void;
     decide = () => new Promise(resolve => { finish = resolve; });

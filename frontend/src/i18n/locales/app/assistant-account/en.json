@@ -489,6 +489,8 @@
   "The agent reads this while it works.": "The agent reads this while it works.",
   "The app can see setup progress and the IDs of the workspace, agents and departments created here.": "The app can see setup progress and the IDs of the workspace, agents and departments created here.",
   "The app {{name}} is asking for these changes.": "The app {{name}} is asking for these changes.",
+  "The approval has expired. Nothing was sent. Make a new request.": "The approval has expired. Nothing was sent. Make a new request.",
+  "The approval has expired. The remaining requests were not sent. Make a new request for them.": "The approval has expired. The remaining requests were not sent. Make a new request for them.",
   "The canonical service-account projection confirms the change.": "The canonical service-account projection confirms the change.",
   "The computer reports its own costs.": "The computer reports its own costs.",
   "The connected app sees progress and gets the workspace agent IDs when the team can assign work.": "The connected app sees progress and gets the workspace agent IDs when the team can assign work.",

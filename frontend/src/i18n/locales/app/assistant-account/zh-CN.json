@@ -489,6 +489,8 @@
   "The agent reads this while it works.": "智能体会在工作时看到这条消息。",
   "The app can see setup progress and the IDs of the workspace, agents and departments created here.": "应用可以看到设置进度，以及在这里创建的工作区、智能体和部门的 ID。",
   "The app {{name}} is asking for these changes.": "应用 {{name}} 请求进行以下更改。",
+  "The approval has expired. Nothing was sent. Make a new request.": "本次批准已过期。未发送任何请求。请重新发起请求。",
+  "The approval has expired. The remaining requests were not sent. Make a new request for them.": "本次批准已过期。剩余的请求未发送。请只重新发起未发送的请求。",
   "The canonical service-account projection confirms the change.": "规范的服务账号记录已确认此更改。",
   "The computer reports its own costs.": "由这台电脑自行报告费用。",
   "The connected app sees progress and gets the workspace agent IDs when the team can assign work.": "已连接的应用可以查看进度。团队可以分配工作后，应用会收到工作区中的智能体 ID。",
