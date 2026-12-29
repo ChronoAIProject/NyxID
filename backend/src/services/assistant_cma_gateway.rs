@@ -1147,12 +1147,30 @@ impl CatalogCmaGateway {
         let (service, owner, base) = self.resolve(owner_id).await?;
         let url = endpoint_url_with_query(&base, segments, cursor, extra_query)?;
         let principal = super::identity_service::Principal::from(&owner);
-        if matches!(caller, super::identity_service::PrincipalClaims::Person)
-            && (!service.identity_include_principal
-                || self.native_authority.is_some()
-                || self.watch_authority.is_some())
-        {
-            return Err(CmaGatewayError::ConfigurationRequired);
+        if matches!(caller, super::identity_service::PrincipalClaims::Person) {
+            if !service.identity_include_principal || self.watch_authority.is_some() {
+                return Err(CmaGatewayError::ConfigurationRequired);
+            }
+            // The management workspace client has its own foreground session.
+            // A native chat may sign only a reviewed, exact access decision.
+            if let Some((chat, mode)) = &self.native_authority {
+                let path = format!("/{}", segments.join("/"));
+                if chat.user_id != owner_id
+                    || cursor.is_some()
+                    || !extra_query.is_empty()
+                    || idempotency_key.is_none()
+                    || !super::assistant_cma_admission::is_access_decision(
+                        method.as_str(),
+                        &path,
+                        body.as_deref().unwrap_or_default(),
+                    )
+                {
+                    return Err(CmaGatewayError::Forbidden);
+                }
+                access::require_owner(&self.db, chat, *mode)
+                    .await
+                    .map_err(|_| CmaGatewayError::Forbidden)?;
+            }
         }
         let assertion = zeroize::Zeroizing::new(
             super::identity_service::generate_identity_assertion(
@@ -3878,4 +3896,34 @@ mod tests {
     }
 }
 
+pub(super) mod access;
 pub(crate) mod workspace;
+
+#[cfg(test)]
+mod access_request_tests {
+    use super::access::parse_requests;
+    use serde_json::json;
+
+    #[test]
+    fn access_requests_bind_the_agent_and_pending_snapshot() {
+        let row = json!({"id":"req_1","agent_id":"agt_1","status":"pending",
+            "services":["github"],"reason":"read repository","github_approval":{"scope_revision":1}});
+        let mut body = json!({"items":[row]});
+        let rows = parse_requests(&body, "agt_1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(parse_requests(&body, "agt_2").is_err());
+        assert!(parse_requests(&json!({"items":[row,row]}), "agt_1").is_err());
+        for services in [json!([]), json!(["github", "github"]), json!(["/invalid"])] {
+            body["items"][0]["services"] = services;
+            assert!(parse_requests(&body, "agt_1").is_err());
+        }
+        for status in ["applying", "connecting", "denied", "failed", "succeeded"] {
+            let mut resolved = row.clone();
+            resolved["status"] = json!(status);
+            assert_eq!(
+                parse_requests(&json!({"items":[resolved]}), "agt_1").unwrap()[0].status,
+                status
+            );
+        }
+    }
+}

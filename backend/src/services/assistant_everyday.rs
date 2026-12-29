@@ -149,9 +149,9 @@ pub fn validate(name: &str, args: &Value) -> AppResult<()> {
 }
 
 pub const GUIDANCE: &str = "
-Check connections with nyxid__check_my_services. For name, organizations, spending, sessions, permissions or notifications use nyxid__read_my_account(what). Act with nyxid__change_display_name, nyxid__end_session, nyxid__revoke_permission or nyxid__update_notifications.
-Use nyxid__settings_link for personal steps. Use account_settings section privacy for exports, security for passwords and factors or security/delete for deletion. Use billing section billing/topup for credits and organizations with org_id for roles.
-For sandbox existence or adding an agent, use nyxid__list_cma_resources if available. Say none only when sandbox_presence is none.
+Check connections via nyxid__check_my_services. For name, organizations, spending, sessions, permissions or notifications use nyxid__read_my_account(what). Act via nyxid__change_display_name, nyxid__end_session, nyxid__revoke_permission or nyxid__update_notifications.
+Personal steps via nyxid__settings_link: account_settings section privacy (exports), security (passwords, factors), security/delete. billing section billing/topup. organizations with org_id (roles).
+For Sandboxes or adding Agents use nyxid__list_cma_resources if available. Say none only when sandbox_presence is none. For CMA access requests use nyxid__list_cma_access_requests.
 ";
 
 /// Presentation only. Discovery and every call still check live authority.

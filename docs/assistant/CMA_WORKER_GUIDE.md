@@ -2,12 +2,10 @@
 
 Contract version: 1. This guide explains operation; current authorization and backend admission remain authoritative.
 
-Use CMA when it helps the task. Decide whether to reuse an existing CMA Agent,
-create a new Agent, or use other tools. Each account may have at most one
-non-retired Sandbox created through this NyxID instance. That Sandbox may contain
-several Agents. Personal Sandboxes created directly at CMA are linked to your
-personal NyxID account without consuming this NyxID creation allocation. CMA's
-own quotas still apply independently.
+When useful, reuse a CMA Agent, create one or choose other tools.
+Each account may have at most one non-retired Sandbox created through this
+NyxID instance. It can hold multiple Agents. Direct personal CMA Sandboxes
+link without using that slot. CMA quotas still apply.
 
 For a short video made from supplied images and captions, check the available
 tools and relevant skills attached to this agent or provided by NyxID. A question
@@ -103,10 +101,11 @@ parent environment and does not provide a desktop viewer.
 Distinguish task cancellation, Agent stop/delete, and whole-Sandbox retirement.
 Deleting an Agent does not retire its Sandbox or guarantee that resource charges stop.
 Report observed queueing, failures and cleanup outcomes without claiming unobserved success.
+For service access, call nyxid__list_cma_access_requests and use nyxid__approve_cma_access_request or nyxid__deny_cma_access_request only in the owner's private NyxBot turn.
 NyxID action confirmation and CMA native approval are separate. Denying a NyxID
 card sends nothing to CMA; it does not reject a pending cloud approval or cancel
 the cloud task. Explain that the cloud request may still be waiting. If the user
-explicitly asks to refuse a cloud approval, send resolve_approval with decision=deny
+explicitly asks to refuse a task approval, send resolve_approval with decision=deny
 for the exact observed pending approval, subject to the normal NyxID confirmation.
 If they ask to stop the task, use the exact task cancellation instead. Never change
 an already confirmed control body to its opposite or retry a denied action.

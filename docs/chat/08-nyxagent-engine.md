@@ -1088,7 +1088,7 @@ account inventory is:
 | Connected services | `check_my_services`, `list_my_services`, `set_service_enabled`, `delete_service` | `delete_service` |
 | Nodes | `list_nodes`, `delete_node` | `delete_node` |
 | Approvals | `list_approval_configs`, `set_approval_mode`, `list_pending_approvals` | None |
-| CMA | `list_cma_resources`, `cma_save_attachment`, `cma_guide` | None |
+| CMA | `list_cma_resources`, `cma_save_attachment`, `cma_guide`, `list_cma_access_requests`, `approve_cma_access_request`, `deny_cma_access_request` | None |
 
 For both cloud Sandbox inventory and adding an Agent, use
 `list_cma_resources` with the [personal Sandbox management scope](../API.md#nyxbot-cma-sandbox-management-scope).

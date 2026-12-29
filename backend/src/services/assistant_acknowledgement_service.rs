@@ -535,7 +535,7 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
         return Some(Read);
     }
     use super::{assistant_account_tools as account, assistant_team_tools as team};
-    if name == "cma_save_attachment" {
+    if matches!(name, "cma_save_attachment" | "deny_cma_access_request") {
         return Some(Change);
     }
     if account::TOOL_NAMES.contains(&name) {
