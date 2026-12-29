@@ -933,7 +933,7 @@ Every attempt checks the active owner, flags and lease. Seal one cutoff
 seven days after approval. Issue each first token before that cutoff and
 save the in-progress entry before sending it. A restart resumes
 the first unresolved entry with a fresh token, identical bytes and key.
-A transport failure, HTTP 429, server failure or `idempotency_in_flight`
+A transport failure, HTTP 401 or 429, server failure or `idempotency_in_flight`
 leaves the entry in progress. Reserve the final hour of the seven-day
 replay window to avoid sending a repeat after Guild forgets the key.
 Keep the entry in progress until the full seven days from its first

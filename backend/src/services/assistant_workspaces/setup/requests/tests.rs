@@ -1423,6 +1423,7 @@ async fn broken_connection_after_submission_replays_the_same_call_from_storage()
 async fn transient_responses_and_malformed_success_do_not_advance_the_list() {
     let c = Case::new().await;
     for reply in [
+        refusal(401, "unauthenticated"),
         ResponseTemplate::new(429).insert_header("Retry-After", "60"),
         ResponseTemplate::new(500),
         ResponseTemplate::new(201).set_body_json(json!({})),
@@ -1436,14 +1437,14 @@ async fn transient_responses_and_malformed_success_do_not_advance_the_list() {
     }
     let id = c.start(json!([create()])).await;
     c.approve(&id).await;
-    for _ in 0..3 {
+    for _ in 0..4 {
         c.wake(&id).await;
         assert_eq!(c.result(&id).await["results"][0]["status"], "in_progress");
     }
     c.wake(&id).await;
     assert_eq!(c.result(&id).await["status"], "sent");
     let calls = c.server.received_requests().await.unwrap();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 5);
     for call in &calls {
         assert_eq!(
             call.headers["idempotency-key"],
