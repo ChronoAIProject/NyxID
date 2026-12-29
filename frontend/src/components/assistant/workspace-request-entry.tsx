@@ -46,6 +46,7 @@ function fields({ operation, body }: Entry) {
     case "createRuntime": return { ...body, principal: body.principal ?? null, visibility: body.visibility ?? "private" };
     case "rotateRuntimeSecret": return { ...body, overlap_seconds: body.overlap_seconds ?? 86_400 };
     case "putConnection": return { ...body, spend_reporter: body.spend_reporter };
+    case "createDepartment": return "max_concurrent_runs" in body ? body : { ...body, max_concurrent_runs: 10 };
     default: return body;
   }
 }
@@ -64,6 +65,17 @@ function party(value: unknown) {
 
 function limitLabel(key: string) {
   switch (key) {
+    case "max_depth": return t("Levels below the goal");
+    case "max_children": return t("Direct subtasks per work item");
+    case "max_descendants": return t("Total subtasks per goal");
+    case "max_handoffs": return t("Hand-offs per goal");
+    case "max_messages": return t("Agent messages per goal including follow-ups");
+    case "max_asks": return t("Agent questions per goal including follow-ups");
+    case "max_follow_ups": return t("Follow-up goals per original goal");
+    case "max_revisions": return t("Change requests per work item");
+    case "max_attempts": return t("Attempts per work item");
+    case "max_returns": return t("Returns to the queue without an attempt");
+    case "max_unclaimed_seconds": return t("Time to claim work in seconds");
     case "max_runs_per_period": return t("Runs per period");
     case "period_seconds": return t("Period length in seconds");
     case "max_spend_micros_per_period": return t("Spending per period in millionths");

@@ -888,6 +888,10 @@ describe("workspace setup requests", () => {
     operation: "putConnection", status: "not_sent", workspace_id: "wsp_team", runtime_id: "rtm_desk",
     body: { scopes: ["workspace_read"] },
   };
+  const department: Entry = {
+    operation: "createDepartment", status: "not_sent", workspace_id: "team",
+    body: { name: "Review", leader: { type: "agent", id: "editor" }, routing: "leader" },
+  };
   const update: Entry = {
     operation: "updateDepartment", status: "not_sent", workspace_id: "team",
     department_id: "design", department_name: "Design", revision: 2, current_revision: 2,
@@ -956,9 +960,8 @@ describe("workspace setup requests", () => {
       { operation: "rotateRuntimeSecret", status: "not_sent", runtime_id: "rtm_office", runtime_name: "Office",
         body: { overlap_seconds: 360 } },
       connection,
-      { operation: "createDepartment", workspace_id: "team", status: "not_sent",
-        body: { name: "Review", description: "Read drafts", instructions, leader: { type: "agent", id: "editor" },
-          members: [{ type: "member", id: "reader" }], routing: "leader", limits: { max_runs_per_period: 13 },
+      { ...department, body: { ...department.body, description: "Read drafts", instructions,
+          members: [{ type: "member", id: "reader" }], limits: { max_runs_per_period: 13 },
           max_concurrent_runs: 8, external_id: "proofs" } },
       update,
     ];
@@ -977,6 +980,54 @@ describe("workspace setup requests", () => {
     facts.forEach((values, index) => values.forEach(value => expect(entries[index]?.textContent).toContain(value)));
     expect(approve()).toBeEnabled();
     expect(decline()).toBeEnabled();
+  });
+
+  it("defaults simultaneous runs to 10 only for a department created without a limit", async () => {
+    review.requests = [
+      department,
+      { ...department, body: { ...department.body, name: "Editing", max_concurrent_runs: 8 } },
+      { ...update, body: { limits: { max_depth: null, future_limit: 0 } } },
+    ];
+    await open(path);
+    await screen.findByText("Review");
+    const [created, explicit, updated] = screen.getAllByRole("article");
+    const label = "Maximum simultaneous runs";
+    expect(within(created!).getByText(label).closest("dt")?.nextElementSibling).toHaveTextContent(/^10$/);
+    expect(within(explicit!).getByText(label).closest("dt")?.nextElementSibling).toHaveTextContent(/^8$/);
+    expect(updated).not.toHaveTextContent(label);
+    expect(updated).toHaveTextContent("Levels below the goal · null");
+    expect(updated).toHaveTextContent("future_limit · 0");
+  });
+
+  it.each([
+    ["en", enRequests], ["zh-CN", cnRequests], ["zh-TW", twRequests],
+  ] as const)("names all 14 department limits in %s and keeps their values", async (language, catalog) => {
+    const limits = [
+      ["max_depth", 2, "Levels below the goal"],
+      ["max_children", 5, "Direct subtasks per work item"],
+      ["max_descendants", 30, "Total subtasks per goal"],
+      ["max_handoffs", 4, "Hand-offs per goal"],
+      ["max_messages", 120, "Agent messages per goal including follow-ups"],
+      ["max_asks", 12, "Agent questions per goal including follow-ups"],
+      ["max_follow_ups", 6, "Follow-up goals per original goal"],
+      ["max_revisions", 3, "Change requests per work item"],
+      ["max_attempts", 7, "Attempts per work item"],
+      ["max_returns", 9, "Returns to the queue without an attempt"],
+      ["max_unclaimed_seconds", 600, "Time to claim work in seconds"],
+      ["max_runs_per_period", 50, "Runs per period"],
+      ["max_spend_micros_per_period", 1000000, "Spending per period in millionths"],
+      ["max_spend_micros_per_root", 250000, "Spending per goal in millionths"],
+    ] as const;
+    if (language !== "en") appI18n.addResourceBundle(language, "app", catalog, true, true);
+    await appI18n.changeLanguage(language);
+    const values = Object.fromEntries(limits.map(([key, value]) => [key, value]));
+    review.requests = [{ ...department, body: { ...department.body, limits: values } }];
+    await open(path);
+    const card = await screen.findByRole("article");
+    for (const [key, value, label] of limits) {
+      expect(card).not.toHaveTextContent(key);
+      expect(card).toHaveTextContent(`${catalog[label]} · ${value}`);
+    }
   });
 
   it("names the agent key and an owned computer and shows default identity and visibility", async () => {

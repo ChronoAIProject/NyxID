@@ -1133,6 +1133,11 @@ The page shows permissions in words, push addresses and instructions in
 full, and unfamiliar fields by name with their original values. It receives
 no signing secrets or workspace responses.
 
+Department limits use readable labels with units for time and spending.
+Creating a department without a simultaneous run limit shows the default
+of 10. An update shows only the changes requested, including explicit
+`null` values that remove limits.
+
 While the request waits, **Approve** and **Decline** apply to the entire
 list. Waiting requests expire after 24 hours. If a workspace, computer or
 department cannot be read, the affected request identifies each unreadable
