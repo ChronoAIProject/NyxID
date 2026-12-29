@@ -9075,6 +9075,12 @@ impl ToolSearch {
             .collect();
         Self { tokens }
     }
+    pub(crate) fn matches_all(&self, name: &str, description: &str) -> bool {
+        !self.tokens.is_empty()
+            && self
+                .rank(name, description)
+                .is_some_and(|(hits, _)| hits == self.tokens.len())
+    }
     pub fn rank(&self, name: &str, description: &str) -> Option<(usize, usize)> {
         let haystack = format!("{name}\n{description}").to_lowercase();
         let matched = self

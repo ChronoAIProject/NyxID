@@ -883,6 +883,12 @@ prompt tells the model that `acknowledgement_required` tools are callable and th
 the card, not settings, is how access is granted. Without this the model read the
 flag as "no permission" and never made the call that creates the card.
 
+Unrestricted owner chats can discover and call the
+[SSH tools](../SSH_REMOTE_EXEC.md#2-mcp-tools). For supported personal
+connections both `nyx__list_connected_services` and `nyxid__list_my_services`
+include `run_commands_with: "nyx__ssh_exec"`. Guests and keys with service,
+node or operation restrictions receive neither SSH discovery nor the hint.
+
 Platform-source services have a DownstreamService ID and no owner-visible
 UserService row. A subagent requests them the same way: the refusal is the ordinary
 `acknowledgement_required` result, the card summary reads "Allow this chat to use

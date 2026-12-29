@@ -9479,6 +9479,7 @@ fn owner_tool_map_names_real_operations_and_limits_lookup() {
         "nyxid__request_key_rotation",
         "only the owner can issue and see the key once",
         "nyxid__list_my_services",
+        "nyx__ssh_exec",
         "nyxid__list_notifications if available",
         "nyx__call_tool",
         "only for a missing tool or schema",

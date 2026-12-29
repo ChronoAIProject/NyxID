@@ -85,6 +85,18 @@ The caller must have access to the SSH service. The service must have `ssh_auth_
 
 NyxID exposes SSH command execution through its MCP transport at `/mcp`. Any MCP-compatible client (Claude Desktop, GPT agents, custom integrations) can call these tools after authenticating.
 
+For an unrestricted owner chat, `nyx__search_tools` finds both SSH tools
+by function or by a personal certificate connection's name or slug.
+Matching connections include the user-facing slug and allowed principals.
+Both tools also work through `nyx__call_tool`. A configured node can be
+offline. Relay the returned start instruction, including the computer's
+name when visible. No machine registration is required for SSH.
+
+Chat execution requires an exact certificate-mode connection. Node-key
+execution uses the REST API. The chat action is destructive even for a
+read-only command such as `uptime`, so Auto and Ask every time both show
+an action card. Service approval requirements still apply independently.
+
 ### `nyx__ssh_exec`
 
 Execute a command on a remote SSH service.

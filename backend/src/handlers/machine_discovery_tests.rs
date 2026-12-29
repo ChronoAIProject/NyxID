@@ -97,6 +97,18 @@ async fn machine_discovery_production_search_reaches_the_model() {
         );
         within_budget &= envelope["result"].to_string().len() <= 10_000;
         assert_eq!(result["matches"][0]["name"], expected, "{query}");
+        if query == "execute command" {
+            for name in SSH_META_TOOL_NAMES {
+                assert!(
+                    result["matches"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["name"] == *name),
+                    "{name}"
+                );
+            }
+        }
         assert!(
             result["matches"][0]["inputSchema"].is_object(),
             "keep complete schemas for these tools"
