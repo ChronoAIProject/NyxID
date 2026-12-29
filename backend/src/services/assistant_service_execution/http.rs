@@ -195,6 +195,7 @@ async fn resolve_projected(
     }
     // Use the same exact watch on both sides of credential resolution.
     // A later foreground turn cannot supply either snapshot.
+    let compare_model = model && continuation.is_none();
     let binding = async || {
         if let Some(w) = continuation.and_then(AsyncContinuation::workspace_watch) {
             if w.service_id != id
@@ -204,6 +205,8 @@ async fn resolve_projected(
                 return Err(AppError::AssistantTurnRequired);
             }
             watch_binding(db, w).await
+        } else if compare_model {
+            super::authority::model_resolution_digest(db, id, &chat.api_key_id).await
         } else {
             connection_binding(db, id, &chat.api_key_id).await
         }
@@ -277,7 +280,7 @@ async fn resolve_projected(
         )
         .await?;
     }
-    let binding_matches = if model {
+    let binding_matches = if model && !compare_model {
         super::authority::model_bindings_match(db, id, &chat.api_key_id, &[&before]).await?
     } else {
         before == binding().await?
