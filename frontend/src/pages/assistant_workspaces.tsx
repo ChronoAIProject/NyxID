@@ -1006,6 +1006,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
     .sort((a, b) => b.body.round! - a.body.round!)[0];
   const reviewer = current?.to ?? item.reviewer ?? last?.to;
   const currentReviewer = current?.to ?? item.reviewer ?? (item.leader_review ? item.leader : undefined);
+  // After an open review moved on, the item still names the first reviewer. Choosing them again changes nothing.
+  const asked = new Set([currentReviewer?.id, item.reviewer?.id]);
   const canPlan = writable && planner(item, picker);
   const workers = new Set([item.assignee, item.guidance && { id: item.guidance.agent }, ...runs.rows.map(run => run.holder)].map(actor => actor?.id));
   const away = offlineAssignee(item, picker);
@@ -1053,8 +1055,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         </p>
         {canPlan && open && item.revision != null && (item.reviewer || item.leader_review) &&
           <WorkspaceReviewer board={board} item={id} revision={item.revision} inReview={item.status === "in_review"}
-            canReview={!!member && currentReviewer?.id !== member && !workers.has(member)} problem={problem}
-            agents={reviewerChoices(picker, workers, item.status === "in_review", currentReviewer)}
+            canReview={!!member && !asked.has(member) && !workers.has(member)} problem={problem}
+            agents={reviewerChoices(picker, new Set([...workers, ...asked]), item.status === "in_review")}
             directory={<DirectoryStatus query={picker.agents} kind="agents" />} />}
       </div>}
       {current?.to.type === "agent" && current.created_at && <p className={secondary}>
@@ -1193,14 +1195,14 @@ function duplicateNames(agents: Agent[]) {
 }
 
 /** Who may review. What only keeps an agent from doing the work does not count: that it reviews the work above, or returns no values. */
-function reviewerChoices(picker: Picker, workers: Set<string | null | undefined>, inReview: boolean, current?: Actor | null) {
+function reviewerChoices(picker: Picker, excluded: Set<string | null | undefined>, inReview: boolean) {
   const waits = ["paused", "disconnected", "offline"];
   const agents = picker.agents.rows.flatMap(a => {
     const obstacles = a.may_start?.obstacles.filter(code => code !== "reviewer" && code !== "values") ?? [];
     const accepts = a.may_start?.allowed || (a.may_start && obstacles.every(code => waits.includes(code)));
     // An open request moves on at once when its agent is paused.
     const free = a.state === "active" ? !inReview || !obstacles.includes("paused") : a.state === "paused" && !inReview;
-    return !a.removed && accepts && free && !workers.has(a.id) && a.id !== current?.id
+    return !a.removed && accepts && free && !excluded.has(a.id)
       ? [{ ...a, may_start: { allowed: true, obstacles } }] : [];
   }).sort((a, b) => Number(!!a.may_start.obstacles.length) - Number(!!b.may_start.obstacles.length));
   const duplicates = duplicateNames(agents);

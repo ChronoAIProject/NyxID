@@ -625,6 +625,21 @@ it("leaves out a paused agent and the person who did the work during a review", 
   expect(dialog.queryByRole("option", { name: /Resting|Review it myself/ })).toBeNull();
 });
 
+it.each([
+  ["a person", editor, person],
+  ["an agent", person, editor],
+] as const)("leaves out both reviewers once an open review has moved on to %s", async (_, first, next) => {
+  status = "in_review";
+  planning = { reviewer: first };
+  const other = "agt_00000000000000000000000005";
+  mapResponses(view => view === "agents" ? { items: [agent, { ...pixel, id: other, name: "Somebody else" }] }
+    : view === "questions" ? { items: [{ id: "ask_00000000000000000000000000", state: "open", from: agent.owner, to: next,
+      created_at: receipt.created_at, body: { kind: "review", round: 1 } }] } : undefined);
+  const dialog = await openReviewer();
+  expect(dialog.getByRole("option", { name: /Somebody else/ })).toBeInTheDocument();
+  await waitFor(() => expect(dialog.queryByRole("option", { name: /Editor|Review it myself/ })).toBeNull());
+});
+
 it("never changes the reviewer of a state the person has not seen", async () => {
   const dialog = await openReviewer();
   await userEvent.selectOptions(dialog.getByRole("combobox"), "No review");
