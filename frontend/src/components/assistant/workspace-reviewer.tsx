@@ -8,6 +8,7 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { useWorkspaceChange, type Board } from "@/hooks/use-assistant-workspaces";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
+import { translateErrorMessage } from "@/lib/error-messages";
 
 type Props = {
   board: Board;
@@ -37,7 +38,7 @@ export function WorkspaceReviewer({ board, item, revision, inReview, canReview, 
     }, {
       onSuccess: () => setOpenedAt(undefined),
       onError: error => {
-        if (error instanceof ApiError && [403, 404, 409, 412].includes(error.status)) toast.error(problem(error, "reviewer"));
+        if (error instanceof ApiError && [403, 404, 409, 412].includes(error.status)) toast.error(translateErrorMessage(problem(error, "reviewer")));
       },
     });
   });

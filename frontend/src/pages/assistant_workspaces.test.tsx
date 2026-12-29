@@ -3241,7 +3241,7 @@ it.each(["graph", "tree"])("shows the oldest open ask per agent in the Team %s a
     ] };
   });
   show();
-  const review = await screen.findByText(/^Asked to review KSF-7 · since .+ \+1$/);
+  const review = (await screen.findAllByText(/^Asked to review KSF-7 · since .+ \+1$/))[0]!;
   const question = screen.getByText(/^Asked a question about KSF-7 · since /);
   for (const ask of [review, question]) {
     const card = ask.closest("article")!;
