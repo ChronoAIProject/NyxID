@@ -2532,7 +2532,12 @@ it("inherits a specialist's configured profile unless the owner explicitly selec
   expect(bodies[1]).toEqual({ agent_id: agent.id, model: "nyxagent/research", text: "Use this model" });
 });
 
-it("starts the owner's NyxBot on its configured model and advertises the browser artifact capability", async () => {
+it.each([
+  ["Asia/Singapore", "nyxbot-handoff-v1, timezone=Asia/Singapore"],
+  ["", "nyxbot-handoff-v1"],
+])("starts the owner's NyxBot with artifact support and only a detected browser zone (%s)", async (timeZone, expected) => {
+  const options = Intl.DateTimeFormat().resolvedOptions();
+  vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockReturnValue({ ...options, timeZone });
   const transport = new NyxAgentTransport();
   transport.setModel("nyxagent/stale-draft");
   let body: unknown;
@@ -2545,7 +2550,7 @@ it("starts the owner's NyxBot on its configured model and advertises the browser
   const agent = { id: "nyxbot-id", kind: "nyxbot" as const, name: "NyxBot", destroyed: false };
   await transport.send(undefined, "Continue setup", vi.fn(), undefined, { agent });
   expect(body).toEqual({ agent_id: agent.id, text: "Continue setup" });
-  expect(headers?.get("X-NyxID-Chat-Capabilities")).toBe("nyxbot-handoff-v1");
+  expect(headers?.get("X-NyxID-Chat-Capabilities")).toBe(expected);
 });
 
 it("keeps a pending handoff out of the ordinary draft composer", async () => {

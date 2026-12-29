@@ -4,7 +4,8 @@ use super::*;
 use crate::services::assistant_continuation::canonical_digest;
 
 const MAX_BYTES: usize = 9_600;
-const GROUPS: [&str; 8] = [
+const GROUPS: [&str; 9] = [
+    "departments",
     "services",
     "agents",
     "agent_services",

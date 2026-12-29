@@ -8,6 +8,7 @@ use guild_client::contract::{
     common::{Actor as Sender, Assignee, Used},
     ids::AgentId,
 };
+use operations::needs::stop;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,17 +152,6 @@ fn decision_reason(reason: StopReason, language: Language) -> Result<&'static st
         cn
     } else {
         tw
-    })
-}
-
-fn stop(reason: StopReason) -> Result<&'static str> {
-    use crate::services::guild::refusals;
-    Ok(match reason {
-        StopReason::BlockerFailed => "Work it depends on failed.",
-        StopReason::Declined => "The assignee declined this work.",
-        StopReason::AssigneeGone => "The assignee is no longer available.",
-        StopReason::NoReviewer => "No independent reviewer is available.",
-        _ => refusals::message(refusals::code(Some(reason))).ok_or(Error::Invalid)?,
     })
 }
 
@@ -379,7 +369,7 @@ pub(crate) async fn prepare(
         .as_object()
         .is_some_and(|a| a.keys().all(|k| k == "cursor"))
     {
-        let result = Box::pin(inbox::list(
+        let mut result = Box::pin(inbox::list(
             state,
             chat,
             &binding,
@@ -388,6 +378,19 @@ pub(crate) async fn prepare(
             can_answer,
         ))
         .await?;
+        if can_answer
+            && let Some(destination) = channel.as_ref()
+            && result.get("display").is_some()
+        {
+            Box::pin(question_codes(
+                state,
+                chat,
+                destination,
+                &reader,
+                &mut result,
+            ))
+            .await?;
+        }
         reader.finish().await?;
         return Ok((result, None));
     }
@@ -549,6 +552,61 @@ pub(crate) async fn prepare(
         None
     };
     Ok((pending, delivery))
+}
+
+// Reuse live notices from this private destination only. A list read never
+// creates an answer or discloses the confirmation code of a draft.
+async fn question_codes(
+    state: &AppState,
+    chat: &ChatAuthority,
+    destination: &Destination,
+    reader: &delegated::Facts<'_>,
+    result: &mut Value,
+) -> Result<()> {
+    let Some(entries) = result["waiting_for_you"].as_array_mut() else {
+        return Ok(());
+    };
+    if !entries.iter().any(|e| e["kind"] == "question") {
+        return Ok(());
+    }
+    let mut notices=state.db.collection::<Proposal>(COLLECTION_NAME).find(doc!{
+        "user_id":&chat.user_id,"conversation_id":&chat.conversation_id,"phase":"proposal",
+        "proposal_id":{"$regex":"^answer-Q"},"approved_at":null,"expires_at":{"$gt":bson::DateTime::now()}
+    }).sort(doc!{"created_at":-1}).limit(30).await?;
+    while let Some(row) = notices.try_next().await? {
+        let Ok(offer) = Offer::open(state, &row).await else {
+            continue;
+        };
+        let Some(to) = &offer.channel else {
+            continue;
+        };
+        if !reader
+            .memberships()
+            .iter()
+            .any(|m| m.workspace_id == offer.workspace && m.member_id == offer.member)
+            || offer.agent != chat.agent_id
+            || offer.draft.is_some()
+            || offer.body.is_some()
+            || to.binding_hash != destination.binding_hash
+            || to.origin.nyxbot_channel_id != destination.origin.nyxbot_channel_id
+            || to.origin.partition != destination.origin.partition
+            || to.origin.platform != destination.origin.platform
+        {
+            continue;
+        }
+        if let Some(entry) = entries.iter_mut().find(|e| {
+            e["kind"] == "question"
+                && e.get("question_code").is_none()
+                && e["workspace_id"] == offer.workspace.as_str()
+                && e["ask_id"] == offer.ask.as_str()
+                && e["revision"] == json!(offer.revision)
+                && e["item"] == json!(offer.item)
+        }) && offer.live(state, &row).await.is_ok()
+        {
+            entry["question_code"] = json!(code(&row));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

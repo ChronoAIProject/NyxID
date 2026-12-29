@@ -689,9 +689,20 @@ Both reads supply the waiting person or reviewer without a lookup per agent.
 Join member requests to the item's department ID or department assignee.
 A waiting item with an explicit decision wait can show a decision without
 naming a recipient. A known agent recipient is not a request to a person.
-Use the coordinator for an item outside the recent work pages. Never infer
+Use the coordinator when no department or lead is visible. Never infer
 a department from a worker's memberships or a recipient from free text.
 This display does not route an ask or confer permission to answer it.
+
+With both Workspaces and agent sharing enabled, the first page of
+`waits` includes the member's **Needs you** list. Read open item asks
+and workspace-wide questions for that member independently of recent
+work. Resolve the department from the work item and identify a previous
+recipient only when `escalated_from` matches its lead or the coordinator.
+Include a pending permission only after the same work and reviewer checks
+as on the [work item](#permission-modes-and-waiting-for-a-person).
+The directory counts distinct read and unread ask notices in the person's
+inbox plus these permissions for entered, active workspaces. Mark incomplete
+reads explicitly and keep the ordinary directory and waits pages usable.
 
 On the existing signed-in agent list, project only the string at
 `extensions["nyxid.ai/computer"]` as `computer`. Omit missing, blank,
@@ -814,7 +825,8 @@ Workspaces configuration, the personal Workspaces and NyxAgent flags, and
 [serving readiness](../SECURITY_ROLLOUT_READINESS.md) for proposal writes.
 Deploy readers first. Disable writers and drain proposals before downgrading.
 The private [NyxBot tools](09-nyxbot-orchestrator.md#7-native-tools) can
-read inventory and stage a new workspace. They work in a live turn that the
+read inventory and stage a new workspace or new specialists for an existing
+workspace. They work in a live turn that the
 owner started with their own message. With
 [execution permissions](../EXECUTION_PERMISSIONS.md) on, that includes a turn
 whose task is the owner's private message. A task from a channel, a group or
@@ -859,9 +871,33 @@ person and five waiting per person and app. Keep a separate receipt in
 still return the same plan. Retain only source and time metadata, digests,
 sealed agent refs and department names, status and assigned workspace
 service IDs. Keep instructions, review details and credentials out of this
-receipt. The receipt grants no authority. A private edit ends the app's
+receipt. The receipt grants no authority. Replacing the requested plan ends the app's
 tracking before any replacement can run. A prefix-only recovery keeps the
 same reviewed team. The card reports progress without waking a model.
+
+For an existing workspace, require `assistant:workspace-plan-hire-v1` on
+all serving replicas. Match the person's entered, active owner or admin
+membership through the service directory at submission. A chat draft uses
+the private delegated facts reader. Neither path grants workspace authority.
+The signed-in review binds the workspace, owner, member, names and active
+departments. Recheck these facts on the click, on resume and before each
+job step. Only the person chooses access, at their expense. Changing access
+alone keeps the receipt for the same ordered identities, duties and destinations.
+Declining records a stopped receipt. A return link stays in the sealed
+review and requires the active submitting client's exact registered URI
+both at submission and when the person chooses to return.
+
+Use the existing leased creation job, local specialist transaction and
+share publication worker. Skip workspace creation, coordinator, limits and
+goal writes. Merge each specialist into the current department roster at
+its revision, preserving the lead and other members. Reconcile a lost
+reply by reading membership before retrying. Check active registrations,
+runtime, owner, access, department membership and permission to start new
+work for the whole team before returning any agent ID to the app. Require
+a positive assignment decision without a known refusal. Retry transient
+failures under the existing setup policy. The person can resume a
+paused job or retire all personal specialists created by that job. Removal
+uses the sealed job's creation keys and the ordinary share withdrawal path.
 
 The [proposal routes](../API.md#workspace-setup-proposals) use a closed plan.
 An omitted NyxBot ID selects the owner's NyxBot. Omit `goal` to set up a
@@ -1249,6 +1285,13 @@ In the app or a verified private owner channel,
 `nyxid__workspace_answer` with `{}` lists open questions, reviews, routing
 requests and decisions addressed to the person across their active
 memberships. Include workspace-wide questions passed to the member.
+With agent sharing enabled, use the same request sentences, work,
+department, attribution and creation times as **Needs you**. Combine
+pages oldest first. A permission links to review on the work page.
+Keep private card and conversation identifiers out of tool results.
+In a verified private channel include an existing unexpired Q code only
+for the same destination, person, member, workspace, item, ask and revision.
+Listing never creates an answer or exposes a draft confirmation code.
 This read needs neither a prior notice in the chat nor a sending client.
 Read up to five workspaces and four entries at a time. Follow
 `next_cursor` even on an empty page. Bind the cursor to the person, chat,

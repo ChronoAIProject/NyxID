@@ -15,16 +15,17 @@ use crate::{
     },
     services::{
         assistant_acknowledgement_service::{self as acks, ChatAuthority},
-        assistant_group_task, assistant_nyxagent as engine, org_agent_service, org_channel_service,
-        transaction_service, trigger_service,
+        assistant_group_task, assistant_nyxagent as engine, assistant_settings_service as settings,
+        org_agent_service, org_channel_service, transaction_service, trigger_service,
     },
 };
-use chrono::{Months, NaiveDateTime, TimeZone};
+use chrono::{FixedOffset, Months, NaiveDateTime, TimeZone};
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 
 pub const TOOL: &str = "reminder";
 pub const DUE: &str = "reminder_at";
+const MAX_PER_MESSAGE: usize = 5;
 
 fn invalid(message: &str) -> AppError {
     AppError::ValidationError(message.into())
@@ -127,9 +128,12 @@ pub fn time_note(row: &AssistantConversation, timezone: Option<&str>) -> String 
     if source(row).is_err() {
         return String::new();
     }
-    let zone = timezone
-        .and_then(|z| z.parse::<Tz>().ok())
-        .unwrap_or(Tz::UTC);
+    let Some(zone) = timezone.and_then(|z| z.parse::<Tz>().ok()) else {
+        return format!(
+            "\nReminder reference time {} (UTC). Owner timezone unknown. Use in_minutes for elapsed time. For a clock time or day without an explicit zone or offset, ask “Which city are you in?” then use owner_timezone (IANA). Never assume UTC or invent an offset.",
+            Utc::now().to_rfc3339()
+        );
+    };
     format!(
         "\nReminder reference time {} ({}).",
         Utc::now().with_timezone(&zone).to_rfc3339(),
@@ -195,30 +199,78 @@ pub async fn transport_owner(
     }
 }
 
-fn due(args: &Value, zone: Tz, start: DateTime<Utc>) -> AppResult<DateTime<Utc>> {
+struct Due {
+    local: DateTime<FixedOffset>,
+    zone: String,
+    initialize: Option<Tz>,
+}
+
+fn due(
+    args: &Value,
+    owner: Option<&str>,
+    saved: Option<&str>,
+    start: DateTime<Utc>,
+) -> AppResult<Due> {
+    let saved = saved.map(compute::timezone).transpose()?;
+    let owner = owner.map(compute::timezone).transpose()?;
+    let explicit = args["timezone"]
+        .as_str()
+        .map(compute::timezone)
+        .transpose()?;
+    if owner.is_some() && saved.is_some() && owner != saved {
+        return Err(invalid(
+            "A timezone is already saved. Use timezone for a different clock zone on this reminder only.",
+        ));
+    }
+    if owner.is_some() && explicit.is_some() {
+        return Err(invalid("Use either owner_timezone or a one-off timezone"));
+    }
+    let zone = explicit.or(saved).or(owner);
     let at = match (args["at"].as_str(), args["in_minutes"].as_i64()) {
         (Some(s), None) => {
             match DateTime::parse_from_rfc3339(s) {
-                Ok(at) => at.with_timezone(&Utc),
+                Ok(at) => at,
                 Err(_) => {
+                    let zone = zone.ok_or_else(|| invalid(
+                        "No change saved. Ask only “Which city are you in?” Then retry with owner_timezone (IANA) and the local date and time. Never guess an offset."
+                    ))?;
                     let local = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
                         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
                         .map_err(|_| invalid("Use a local date and time or RFC3339 timestamp"))?;
                     zone.from_local_datetime(&local)
                         .single()
                         .ok_or_else(|| invalid("Ambiguous or nonexistent local time. Supply an explicit UTC offset"))?
-                        .with_timezone(&Utc)
+                        .fixed_offset()
                 }
             }
         }
+        (None, Some(_)) if owner.is_some() || explicit.is_some() => {
+            return Err(invalid("Use in_minutes without a timezone"));
+        }
         (None, Some(n)) => Duration::try_minutes(n)
             .and_then(|d| start.checked_add_signed(d))
-            .ok_or_else(|| invalid("A reminder cannot be more than one year away"))?,
+            .ok_or_else(|| invalid("A reminder cannot be more than one year away"))?
+            .fixed_offset(),
         _ => return Err(invalid("Specify exactly one of at or in_minutes")),
     };
-    let at = date(at).to_chrono();
-    check_time(at)?;
-    Ok(at)
+    let instant = date(at.to_utc()).to_chrono();
+    check_time(instant)?;
+    let (local, zone) = match zone {
+        Some(tz) => (
+            instant.with_timezone(&tz).fixed_offset(),
+            tz.name().to_owned(),
+        ),
+        None if at.offset().local_minus_utc() == 0 => (instant.fixed_offset(), "UTC".into()),
+        None => (
+            instant.with_timezone(at.offset()),
+            format!("UTC{}", at.offset()),
+        ),
+    };
+    Ok(Due {
+        local,
+        zone,
+        initialize: owner.filter(|_| saved.is_none()),
+    })
 }
 
 fn check_time(at: DateTime<Utc>) -> AppResult<()> {
@@ -251,10 +303,10 @@ enum Change {
 pub struct Prepared {
     request: String,
     group_source_id: Option<String>,
+    latest: bool,
     change: Change,
     id: String,
-    at: Option<DateTime<Utc>>,
-    zone: Tz,
+    due: Option<Due>,
     channel: Option<ReminderChat>,
     pub summary: String,
 }
@@ -319,13 +371,7 @@ pub async fn prepare(
     } else {
         None
     };
-    let zone = crate::services::assistant_settings_service::get(db, &chat.user_id)
-        .await?
-        .timezone
-        .as_deref()
-        .unwrap_or("UTC")
-        .parse::<Tz>()
-        .map_err(|_| invalid("Invalid reminder timezone"))?;
+    let saved = settings::get(db, &chat.user_id).await?.timezone;
     let mut request = turn.turn_id.clone();
     let mut start = turn.started_at;
     let mut group_source_id = turn
@@ -366,20 +412,42 @@ pub async fn prepare(
             .map_err(|_| unavailable())?
             .to_chrono();
     }
+    // Personal group responders have different turn IDs and start times.
+    // Their reference instant and request identity belong to the owner post.
+    if let Some(source) = &group_source_id {
+        let message = db
+            .collection::<Document>(crate::models::assistant_group::MESSAGES_COLLECTION_NAME)
+            .find_one(
+                doc! {"_id":source,"user_id":&row.user_id,"group_id":&row.group_id,
+                "role":"user","owner_task_source":true,"recipient_agent_ids":&row.agent_id},
+            )
+            .projection(doc! {"created_at":1})
+            .await?
+            .ok_or_else(unavailable)?;
+        start = message
+            .get_datetime("created_at")
+            .map_err(|_| unavailable())?
+            .to_chrono();
+    }
     let (input, text) = if name == "create_schedule" {
         if !chat.is_orchestrator()
             || args.as_object().ok_or_else(unavailable)?.keys().any(|key| {
                 !matches!(
                     key.as_str(),
-                    "label" | "instruction" | "schedule" | "reminder" | "acknowledgement_id"
+                    "label"
+                        | "instruction"
+                        | "schedule"
+                        | "reminder"
+                        | "owner_timezone"
+                        | "acknowledgement_id"
                 )
             })
             || args["schedule"]["kind"] != "at"
             || args["schedule"].as_object().is_none_or(|o| {
-                !o.contains_key("at")
-                    || o.iter().any(|(key, value)| {
-                        !(matches!(key.as_str(), "at" | "kind") || key == "max_runs" && value == 1)
-                    })
+                o.iter().any(|(key, value)| {
+                    !(matches!(key.as_str(), "at" | "in_minutes" | "timezone" | "kind")
+                        || key == "max_runs" && value == 1)
+                })
             })
         {
             return Err(invalid(
@@ -390,22 +458,36 @@ pub async fn prepare(
     } else {
         (&*args, args["text"].as_str())
     };
-    let (change, id, at) = match (
+    let resolve = || {
+        due(
+            input,
+            args["owner_timezone"].as_str(),
+            saved.as_deref(),
+            start,
+        )
+    };
+    let (change, id, due) = match (
         text,
         args["cancel_id"].as_str(),
         args["reschedule_id"].as_str(),
     ) {
         (Some(text), None, None) if !text.trim().is_empty() && text.len() <= 8192 => {
+            let at = resolve()?;
             let id = Uuid::new_v5(
                 &Uuid::NAMESPACE_URL,
-                format!("reminder:{}:{}:{request}", chat.user_id, row.id).as_bytes(),
+                json!([
+                    "reminder",
+                    chat.user_id,
+                    row.group_id.as_ref().unwrap_or(&row.id),
+                    group_source_id.as_ref().unwrap_or(&request),
+                    at.local.timestamp_millis(),
+                    text
+                ])
+                .to_string()
+                .as_bytes(),
             )
             .to_string();
-            (
-                Change::Create(text.into()),
-                id,
-                Some(due(input, zone, start)?),
-            )
+            (Change::Create(text.into()), id, Some(at))
         }
         (None, cancel, reschedule) if cancel.is_some() != reschedule.is_some() => {
             let mut filter = target_filter(chat, channel.as_ref());
@@ -420,12 +502,15 @@ pub async fn prepare(
                 .await?
                 .ok_or_else(|| invalid("No matching pending reminder in this chat"))?;
             if cancel.is_some() {
-                if args.get("at").is_some() || args.get("in_minutes").is_some() {
+                if ["at", "in_minutes", "timezone", "owner_timezone"]
+                    .iter()
+                    .any(|key| args.get(*key).is_some())
+                {
                     return Err(invalid("Cancel with only cancel_id"));
                 }
                 (Change::Cancel, target.id, None)
             } else {
-                (Change::Move, target.id, Some(due(input, zone, start)?))
+                (Change::Move, target.id, Some(resolve()?))
             }
         }
         _ => {
@@ -437,30 +522,36 @@ pub async fn prepare(
     // Bind the server-resolved chat, instant and exact cancellation target to the card.
     args["_reminder"] = json!([
         id,
-        at,
+        due.as_ref().map(|d| d.local.to_utc()),
         channel.as_ref().map(|c| &c.audience),
         group_source_id
     ]);
-    let summary = match (&change, at) {
+    let summary = match (&change, &due) {
         (Change::Cancel, _) => format!("Cancel reminder {id} in this chat"),
         (_, Some(at)) => format!(
-            "{} a reminder in this chat for {}",
+            "{} a reminder in this chat for {} ({}){}",
             if matches!(change, Change::Move) {
                 "Move"
             } else {
                 "Set"
             },
-            at.with_timezone(&zone)
+            at.local,
+            at.zone,
+            if at.initialize.is_some() {
+                " and save this timezone"
+            } else {
+                ""
+            }
         ),
         _ => unreachable!(),
     };
     Ok(Prepared {
         request,
         group_source_id,
+        latest: args["cancel_id"] == "latest" || args["reschedule_id"] == "latest",
         change,
         id,
-        at,
-        zone,
+        due,
         channel,
         summary,
     })
@@ -502,12 +593,12 @@ pub async fn execute(db: &Database, chat: &ChatAuthority, prepared: &Prepared) -
         )
         .await;
     }
-    let Some(at) = prepared.at else {
+    let Some(at) = &prepared.due else {
         return Ok(json!({"cancelled":prepared.id}));
     };
     Ok(
-        json!({"id":prepared.id,"at":at.with_timezone(&prepared.zone).to_rfc3339(),"timezone":prepared.zone.name(),
-        "instructions":"Confirm the saved time and timezone in this chat. Delivery is still pending."}),
+        json!({"id":prepared.id,"at":at.local.to_rfc3339(),"timezone":at.zone,
+        "instructions":"Confirm the returned local date and time with the city or zone name in this chat. Delivery is still pending."}),
     )
 }
 
@@ -515,19 +606,18 @@ async fn bind_input(
     db: &Database,
     row: &AssistantConversation,
     request: &Prepared,
-    field: &str,
     tx: &mut ClientSession,
 ) -> AppResult<()> {
     // All responders to a personal group post share the same first-party
     // input. Two agents must not each schedule a copy of the same reminder.
-    let (collection, input) = if let Some(group) = &row.group_id {
+    let (collection, mut input) = if let Some(group) = &row.group_id {
         let source = request.group_source_id.as_deref().ok_or_else(unavailable)?;
         (
             crate::models::assistant_group::MESSAGES_COLLECTION_NAME,
             doc! {
                 "_id":source, "user_id":&row.user_id, "collaboration":null, "org_group":{"$ne":true},
                 "group_id":group, "role":"user","owner_task_source":true,
-                "recipient_agent_ids":&row.agent_id, field:null,
+                "recipient_agent_ids":&row.agent_id,
             },
         )
     } else {
@@ -535,16 +625,53 @@ async fn bind_input(
             MESSAGES,
             doc! {
                 "conversation_id":&row.id, "user_id":&row.user_id,
-                "turn_id":&request.request, "role":"user", "author":"owner", "steering":null, field:null,
+                "turn_id":&request.request, "role":"user", "author":"owner", "steering":null,
             },
         )
     };
-    let saved = db
-        .collection::<Document>(collection)
-        .update_one(input, doc! {"$set":{field:&request.id}})
-        .session(tx)
-        .await?;
-    if saved.modified_count != 1 {
+    let messages = db.collection::<Document>(collection);
+    let update = match request.change {
+        Change::Create(_) => {
+            // This read and the append share the trigger transaction. Concurrent
+            // writers conflict on the input and recheck the bound after retry.
+            let stored = messages
+                .find_one(input.clone())
+                .projection(doc! {"reminder_id":1,"reminder_ids":1})
+                .session(&mut *tx)
+                .await?
+                .ok_or_else(unavailable)?;
+            let mut update = doc! {"$push":{"reminder_ids":&request.id}};
+            if let Ok(ids) = stored.get_array("reminder_ids") {
+                if ids
+                    .iter()
+                    .any(|id| id.as_str() == Some(request.id.as_str()))
+                {
+                    return Err(invalid("This reminder is no longer pending for this agent"));
+                }
+                if ids.len() >= MAX_PER_MESSAGE {
+                    return Err(invalid("One message can set at most five reminders"));
+                }
+            } else if stored.contains_key("reminder_id") {
+                // A single-ID replica already acted. Its marker may outlive
+                // the trigger and cannot identify the original text or time.
+                return Err(invalid("This earlier request already set a reminder"));
+            } else {
+                // A single-ID replica must also see that this input was used.
+                update.insert("$set", doc! {"reminder_id":&request.id});
+            }
+            update
+        }
+        Change::Cancel => {
+            input.insert("cancelled_reminder_id", bson::Bson::Null);
+            doc! {"$set":{"cancelled_reminder_id":&request.id}}
+        }
+        Change::Move => {
+            input.insert("moved_reminder_id", doc! {"$in":[null,&request.id]});
+            doc! {"$set":{"moved_reminder_id":&request.id}}
+        }
+    };
+    let saved = messages.update_one(input, update).session(tx).await?;
+    if saved.matched_count != 1 {
         return Err(unavailable());
     }
     Ok(())
@@ -583,10 +710,10 @@ async fn execute_in_session(
         return Err(unavailable());
     }
     let triggers = db.collection::<Trigger>(TRIGGERS);
-    // Bind cancellation to one user input. Resolving "latest" again after a
-    // lost response must never remove the preceding reminder as well.
-    if matches!(p.change, Change::Cancel) {
-        bind_input(db, &row, p, "cancelled_reminder_id", tx).await?;
+    // Exact IDs already name a single target. A replay of "latest" must
+    // never cancel or move a different reminder.
+    if p.latest {
+        bind_input(db, &row, p, tx).await?;
     }
     let mut filter = target_filter(chat, p.channel.as_ref());
     filter.insert("_id", &p.id);
@@ -596,7 +723,8 @@ async fn execute_in_session(
         trigger_service::delete_in_session(db, &current, tx).await?;
         return Ok(Some("trigger_deleted"));
     }
-    let at = p.at.ok_or_else(unavailable)?;
+    let due = p.due.as_ref().ok_or_else(unavailable)?;
+    let at = due.local.to_utc();
     check_time(at)?;
     let spec = schedule(at);
     let now = Utc::now();
@@ -608,11 +736,11 @@ async fn execute_in_session(
                 {
                     return Ok(None);
                 }
-                return Err(invalid("This request already set a different reminder"));
+                return Err(invalid("This reminder has since changed"));
             }
             // The durable input survives cancellation and prevents replaying
             // the original call from recreating a deleted reminder.
-            bind_input(db, &row, p, "reminder_id", tx).await?;
+            bind_input(db, &row, p, tx).await?;
             trigger_service::reserve_schedule(db, &row.user_id, tx).await?;
             let trigger = Trigger {
                 id: p.id.clone(),
@@ -678,6 +806,9 @@ async fn execute_in_session(
         }
         Change::Cancel => unreachable!(),
     };
+    if let Some(zone) = due.initialize {
+        settings::initialize_timezone(db, &row.user_id, zone, Some(&mut *tx)).await?;
+    }
     set_schedule_job(db, &trigger, tx).await?;
     Ok(Some(event))
 }

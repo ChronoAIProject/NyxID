@@ -78,6 +78,13 @@ fn steps_for(
             }
         }
     }
+    if plan.workspace_id.is_some() {
+        for (i, agent) in plan.agents.iter().enumerate() {
+            if agent.department_id.is_some() {
+                add("department_membership", Some(i as i32));
+            }
+        }
+    }
     if plan.agents.iter().any(|a| a.kind == Kind::Connected) {
         add("runtime", None);
         add("connect_runtime", None);
@@ -99,10 +106,14 @@ fn steps_for(
     for i in 0..plan.departments.len() {
         add("department", Some(i as i32));
     }
-    add("coordinator", None);
-    add("limits", None);
-    if start_goal {
-        add("goal", None);
+    if plan.workspace_id.is_some() {
+        add("hire_ready", None);
+    } else {
+        add("coordinator", None);
+        add("limits", None);
+        if start_goal {
+            add("goal", None);
+        }
     }
     Creation {
         nonce,
@@ -154,7 +165,7 @@ pub(in crate::services::assistant_workspaces) fn dependencies(plan: &Plan, s: &S
                 .collect::<Vec<_>>()
         }
         "coordinator" => vec![&plan.coordinator],
-        "goal" => return (0..plan.agents.len()).collect(),
+        "goal" | "hire_ready" => return (0..plan.agents.len()).collect(),
         _ => return s.index.map(|i| i as usize).into_iter().collect(),
     };
     plan.agents
@@ -181,13 +192,14 @@ fn runnable(plan: &Plan, run: &Creation, s: &Step) -> bool {
         "connect_runtime" => result(run, "runtime", None).is_some(),
         "register" => result(run, "connect_runtime", None).is_some(),
         "bind" => result(run, "register", s.index).is_some(),
+        "department_membership" => result(run, "share", s.index).is_some(),
         "department" | "coordinator" => dependencies(plan, s)
             .iter()
             .all(|i| remote(run, *i).is_some()),
-        "goal" => run
+        "goal" | "hire_ready" => run
             .steps
             .iter()
-            .all(|other| other.kind == "goal" || other.result.is_some()),
+            .all(|other| other.kind == s.kind || other.result.is_some()),
         _ => true,
     }
 }
@@ -277,11 +289,32 @@ pub(super) async fn stop(
     person: Person,
     id: &str,
     request: JobRequest,
+    remove: bool,
 ) -> Result<()> {
     if request.key_prefix.is_some() {
         return Err(Error::Invalid);
     }
     let head = job(state, person, id, &request).await?;
+    if head.creation.is_none() || remove {
+        let (_, payload) = store::open(state, &head, head.generation).await?;
+        let plan: Plan =
+            serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+        if plan.workspace_id.is_none() || json!(head.app_plan) != payload["receipt"] {
+            return Err(Error::Conflict);
+        }
+        plans::hire_ready(state, &head.user_id).await?;
+        plan.validate(true)?;
+        if !remove {
+            check_version(&head, request.version, &request.digest)?;
+            let mut declined = prepare(&head, &plan, person, false);
+            declined.session_id.clear();
+            declined.steps.clear();
+            declined.stopped = true;
+            declined.complete = true;
+            store::save(state, Actor::Human(person), &head, Write::Decline(declined)).await?;
+            return Ok(());
+        }
+    }
     let run = head.creation.as_ref().ok_or(Error::Conflict)?;
     if run.stopped {
         return Ok(());
@@ -292,7 +325,8 @@ pub(super) async fn stop(
     let db = &state.db;
     // Read the latest receipts inside every transaction attempt. Stopping
     // races both a new claimant and the currently leased worker.
-    transaction_service::run_db_only(db, &(db, &head, person), |tx, &(db, head, person)| {
+    let input = (db, &head, person, remove);
+    transaction_service::run_db_only(db, &input, |tx, &(db, head, person, remove)| {
         Box::pin(async move {
             let actor = Actor::Human(person);
             store::recheck(tx, db, &head.user_id, actor).await?;
@@ -301,6 +335,17 @@ pub(super) async fn stop(
                 return Err(invalid());
             };
             let mut run = current.creation.clone().ok_or_else(invalid)?;
+            if remove {
+                if !run.paused
+                    || head
+                        .creation
+                        .as_ref()
+                        .is_none_or(|prior| prior.epoch != run.epoch)
+                {
+                    return Err(invalid());
+                }
+                Box::pin(remove_created(db, tx, &current, &mut run)).await?;
+            }
             run.epoch += 1;
             run.session_id.clear();
             run.stopped = true;
@@ -337,7 +382,18 @@ pub(super) async fn stop(
             {
                 return Err(invalid());
             }
-            store::audit(tx, db, actor, &current, "workspace_creation_stopped").await
+            store::audit(
+                tx,
+                db,
+                actor,
+                &current,
+                if remove {
+                    "workspace_hires_removed"
+                } else {
+                    "workspace_creation_stopped"
+                },
+            )
+            .await
         })
     })
     .await
@@ -345,6 +401,44 @@ pub(super) async fn stop(
         AppError::Conflict(_) => Error::Conflict,
         other => other.into(),
     })?;
+    Ok(())
+}
+
+// The caller supplies no agent IDs. The key used for a new specialist is
+// derived from the sealed decision and this particular creation nonce.
+async fn remove_created(
+    db: &Database,
+    tx: &mut ClientSession,
+    head: &Proposal,
+    run: &mut Creation,
+) -> AppResult<()> {
+    use crate::models::assistant_agent;
+    let mut removed = false;
+    for step in run.steps.iter_mut().filter(|s| s.kind == "agent") {
+        let Some(id) = step.result.as_deref() else {
+            continue;
+        };
+        if step.index.is_none() || id != step_key(head, &run.nonce, "agent", step.index) {
+            return Err(invalid());
+        }
+        let agent = db
+            .collection::<assistant_agent::AssistantAgent>(assistant_agent::COLLECTION_NAME)
+            .find_one(doc! {"_id":id,"user_id":&head.user_id,"kind":"specialist"})
+            .session(&mut *tx)
+            .await?
+            .ok_or_else(invalid)?;
+        if agent.destroyed_at.is_none() {
+            Box::pin(assistant_team_service::retire_specialist_in_session(
+                db, tx, &agent,
+            ))
+            .await?;
+        }
+        step.reason = Some("removed".into());
+        removed = true;
+    }
+    if !removed {
+        return Err(invalid());
+    }
     Ok(())
 }
 
@@ -499,6 +593,15 @@ pub(super) async fn resume(
         return Err(Error::Conflict);
     }
     let plan: Plan = serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+    if plan.workspace_id.is_some() {
+        Box::pin(provision::hire::recheck(
+            state,
+            person,
+            &plan,
+            &payload["resolved"],
+        ))
+        .await?;
+    }
     if !run.steps.iter().any(|s| {
         s.result.is_none()
             && !matches!(s.reason.as_deref(), Some("changed" | "unknown"))
@@ -1064,6 +1167,28 @@ async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
             .any(|(a, b)| a.key != b.key || a.index != b.index || a.kind != b.kind)
     {
         return Err(Error::Changed);
+    }
+    // On reclaim, repeat the final read if the previous worker lost its
+    // lease after verification but before committing the app receipt.
+    if let Some((slot, step)) = run
+        .steps
+        .iter_mut()
+        .enumerate()
+        .find(|(_, s)| s.kind == "hire_ready" && s.result.is_some())
+    {
+        step.result = None;
+        if db
+            .collection::<Proposal>(COLLECTION_NAME)
+            .update_one(
+                held(head, &run),
+                doc! {"$set":{format!("creation.steps.{slot}.result"):null}},
+            )
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(Error::Changed);
+        }
     }
     loop {
         for slot in 0..run.steps.len() {

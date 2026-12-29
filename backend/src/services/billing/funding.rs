@@ -562,12 +562,7 @@ pub async fn recover_terminal_releases(db: &mongodb::Database) -> AppResult<u64>
     let mut recovered = recover_resource_settlement_locks(db, &mut failures).await?;
     let rows: Vec<bson::Document> = db
         .collection::<bson::Document>(USAGE_METER)
-        .find(doc! {
-            "released": true,
-            "status": { "$in": ["failed", "abandoned"] },
-            "funding": { "$ne": Bson::Null },
-            "funding.settled": { "$ne": true },
-        })
+        .find(super::recovery_indexes::terminal_filter())
         .sort(doc! {"updated_at":1})
         .limit(recovery_batch::limit(500))
         .await?

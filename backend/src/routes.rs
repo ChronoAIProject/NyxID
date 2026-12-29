@@ -3553,6 +3553,15 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/nyxagent/workspaces/proposals/{id}/remove",
+            post(handlers::assistant_workspaces::remove_hires)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/return",
+            get(handlers::assistant_workspaces::proposal_return),
+        )
+        .route(
             "/nyxagent/workspaces/events",
             get(handlers::assistant_workspaces::events),
         )

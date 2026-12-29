@@ -27,6 +27,8 @@ struct Receiver {
     goals: Vec<Value>,
     attempts: Vec<(String, String)>,
     fail_workspace: bool,
+    lose_join: bool,
+    start_decision: Option<Value>,
     transient: Option<u16>,
     refusal: Option<&'static str>,
     writes: Vec<String>,
@@ -81,32 +83,37 @@ fn respond(
     let response = match (method, path) {
         ("GET", "/v1/me") => {
             // Public worker uses the service identity. Private creation uses the person.
-            let person = req.headers["authorization"]
-                .to_str()
-                .unwrap()
-                .split('.')
-                .next()
-                .is_some_and(|part| {
-                    use base64::Engine;
-                    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(part.trim_start_matches("Bearer "))
-                        .unwrap();
-                    String::from_utf8_lossy(&header).contains("nyxid-workspaces")
-                });
-            if person {
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            let token = req.headers["authorization"].to_str().unwrap();
+            let claims: Value = serde_json::from_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(token.split('.').nth(1).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let person = claims["sid"].is_string() && claims.get("delegated").is_none();
+            if person || claims["purpose"] == "workspace_facts" {
+                assert_eq!(claims["sub"], owner);
                 let memberships = if r.place.is_null() {
                     vec![]
                 } else {
                     vec![
-                        json!({"workspace_id":WS,"member_id":MEMBER,"role":r.member_role.as_deref().unwrap_or("owner")}),
+                        json!({"workspace_id":WS,"member_id":MEMBER,"workspace_name":r.place["name"],"role":r.member_role.as_deref().unwrap_or("owner")}),
                     ]
                 };
-                json!({"subject":owner,"person_present":true,"memberships":memberships})
+                json!({"subject":owner,"person_present":person,"memberships":memberships})
             } else {
                 json!({"subject":principal,"person_present":false,"memberships":[],"runtimes":[runtime]})
             }
         }
-        ("POST", "/v1/people/workspaces") => json!({"workspaces":[r.place],"can_create_for":[]}),
+        ("POST", "/v1/people/workspaces") => {
+            let places = if r.place.is_null() {
+                vec![]
+            } else {
+                vec![&r.place]
+            };
+            json!({"workspaces":places,"can_create_for":[]})
+        }
         ("POST", "/v1/workspaces") => {
             if let Some(code) = r.refusal {
                 let status = if code == "person_required" { 403 } else { 409 };
@@ -155,6 +162,12 @@ fn respond(
         ("GET", p) if p.ends_with("/connections") || p.ends_with("/runtimes") => {
             json!({"items":r.connections})
         }
+        ("GET", p) if p.ends_with("/team") => {
+            let d = &r.departments[0];
+            json!({"departments":[{"id":d["id"],"name":d["name"],"leader":d["leader"]["id"],
+             "revision":d["revision"],"person":false,"member_count":2,"max_concurrent_runs":6}],
+             "agents":[],"partial":false,"as_of":"0000000000000000001"})
+        }
         ("GET", p) if p.ends_with("/members") => {
             json!({"items":[{"id":MEMBER,"revision":1,"subject":owner,"display_name":"Test","role":"owner","effective_role":"owner","active":true,"created_at":NOW}]})
         }
@@ -167,6 +180,19 @@ fn respond(
         }
         ("GET", p) if p.ends_with("/agents") => {
             let mut items = r.agents.clone();
+            if r.place["entered"] == true
+                && req
+                    .url
+                    .query_pairs()
+                    .any(|(k, v)| k == "may_start_for" && v == "new")
+            {
+                for row in &mut items {
+                    row["may_start"] = r
+                        .start_decision
+                        .clone()
+                        .unwrap_or_else(|| json!({"allowed":true,"obstacles":[]}));
+                }
+            }
             if !req
                 .url
                 .query_pairs()
@@ -264,6 +290,25 @@ fn respond(
                 .insert(0, leader);
             r.departments.push(body.clone());
             body
+        }
+        ("PATCH", p) if p.contains("/departments/") => {
+            let d = r
+                .departments
+                .iter_mut()
+                .find(|d| p.ends_with(d["id"].as_str().unwrap()))
+                .unwrap();
+            assert_eq!(req.headers["if-match"], format!("\"{}\"", d["revision"]));
+            assert_eq!(body.as_object().unwrap().len(), 1);
+            let leader = d["leader"].clone();
+            let roster = body["members"].as_array_mut().unwrap();
+            assert!(!roster.contains(&leader));
+            roster.insert(0, leader);
+            d["members"] = body["members"].take();
+            d["revision"] = json!(d["revision"].as_i64().unwrap() + 1);
+            if std::mem::take(&mut r.lose_join) {
+                return ResponseTemplate::new(503);
+            }
+            d.clone()
         }
         ("GET", p) if p.contains("/departments/") => r
             .departments

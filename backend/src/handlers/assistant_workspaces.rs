@@ -361,6 +361,31 @@ pub async fn stop_proposal(
     )
     .await
 }
+pub async fn remove_hires(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::JobRequest>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Remove(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+
+pub async fn proposal_return(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    proposal(state, auth, &id, Ok(Request::Return)).await
+}
+
 pub async fn pending(State(state): State<AppState>, auth: AuthUser) -> Response {
     proposal(state, auth, "", Ok(Request::Pending)).await
 }

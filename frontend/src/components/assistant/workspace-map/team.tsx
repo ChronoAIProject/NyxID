@@ -22,7 +22,7 @@ export type TeamAgent = {
   job?: Item["service_wait"];
   task?: string;
 };
-export type PersonRequest = { item: string; key?: string; text: string };
+export type PersonRequest = { item?: string; key?: string; text: string; ask?: string; card?: string };
 export type TeamData = {
   name: string;
   coordinator?: string | null;
@@ -45,7 +45,7 @@ type Props = {
   action?: (id: string) => ReactNode;
   open?: (id: string, title: ReactNode) => ReactNode;
   task?: (id: string, title: ReactNode) => ReactNode;
-  requestLink?: (item: string, title: ReactNode) => ReactNode;
+  requestLink?: (request: PersonRequest, title: ReactNode) => ReactNode;
 };
 
 export function Avatar({ agent, small }: { agent: Pick<TeamAgent, "name" | "id" | "kind">; small?: boolean }) {
@@ -68,12 +68,13 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
 
   function personRequests(requests?: PersonRequest[]) {
     if (!requests?.length) return null;
-    const links = requests.map(({ item, key, text }) => {
+    const links = requests.map(request => {
+      const { item, key, text, ask, card } = request;
       const title = <span className="flex items-start gap-1.5 type-secondary-emphasis text-ask">
         <UserRound aria-hidden className="mt-0.5 size-3.5 shrink-0" />
         <span className="min-w-0 [overflow-wrap:anywhere]"><span>{text}</span>{key && <> · {key}</>}</span>
       </span>;
-      return <div key={item}>{requestLink?.(item, title) ?? title}</div>;
+      return <div key={ask ?? card ?? item}>{requestLink?.(request, title) ?? title}</div>;
     });
     return <>{links[0]}{links.length > 1 && <details>
       <summary className={`cursor-pointer type-secondary text-ask ${focus}`}>{t("and {{value1}} more", { value1: links.length - 1 })}</summary>

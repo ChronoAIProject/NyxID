@@ -37,6 +37,7 @@ pub(super) async fn run(
     let pass = async {
         // Always give both chains their ordinary check before extending the audit walk.
         let mut audit = run_once(db, audit_key, ledger_key).await?.audit;
+        let pass_count = audit.pre_chain_count.and_then(|n| u64::try_from(n).ok());
         for _ in 1..MAX_CHUNKS {
             if audit.cursor_seq == 1
                 || audit.outcome == ChainVerifyOutcome::Broken
@@ -57,7 +58,7 @@ pub(super) async fn run(
             {
                 break;
             }
-            audit = verify_audit_chunk(db, audit_key).await?;
+            audit = verify_audit_chunk(db, audit_key, pass_count).await?;
             job_health::checkpoint(audit.outcome == ChainVerifyOutcome::Ok);
         }
         Ok(())

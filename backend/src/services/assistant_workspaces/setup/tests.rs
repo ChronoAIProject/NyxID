@@ -238,7 +238,7 @@ async fn workspace_setup_instructions_keep_the_owners_goal_separate_from_the_pla
     ] {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
         assert!(tool.description.contains(rule), "{name}");
-        let plan = &tool.input_schema["properties"]["plan"]["properties"];
+        let plan = &tool.input_schema["properties"]["plan"]["oneOf"][0]["properties"];
         assert_eq!(
             plan["goal"]["description"],
             "Only the owner's stated goal, lightly tidied at most."

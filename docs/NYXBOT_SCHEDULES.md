@@ -344,10 +344,12 @@ instructions, tool arguments and delivery content stay out of the export.
   extended with a server-stored, owner-authenticated setup watch). There the owner sees the URL and secret
   once. The page is watched, so NyxBot is told when the trigger exists and can
   explain how to connect it (e.g. the GitHub webhook settings).
-- **Timezone.** Owners have a timezone: an existing setting if there is one,
-  otherwise an additive `timezone` in NyxBot settings, defaulted from the
-  browser. With no saved zone, NyxBot uses UTC for same-chat reminders
-  and asks for a zone for other scheduled work.
+- **Timezone.** NyxBot and specialists share the person's saved IANA
+  timezone. An admitted first-party web turn in the owner's personal chat
+  fills an empty preference from the [browser](chat/08-nyxagent-engine.md#session-instructions-and-per-turn-context)
+  before the first reply. A display fallback, a guest or a later device
+  cannot replace a preference. Channels and older clients can use the same
+  saved timezone. For other scheduled work NyxBot asks if it is unknown.
 - **Instructions.** NyxBot's instructions explain schedules and triggers
   briefly: when to offer them, confirming times, and preferring `deliver_to`
   for things the owner wants pushed. NyxBot manages general automations.
@@ -358,10 +360,13 @@ instructions, tool arguments and delivery content stay out of the export.
 #### One-time reminders in the current chat
 
 In a direct owner turn, `nyxid__reminder` takes frozen `text` (1–8,192 UTF-8
-bytes) and either `in_minutes` or `at`. A later request can use `cancel_id`
-or `reschedule_id` and a new time. An ID refers only to a reminder from
+bytes) and either `in_minutes` or `at`. Call it once per reminder, up to
+five distinct reminders per owner message. Use `cancel_id` to cancel or
+`reschedule_id` with a new time to move one. A single message can cancel
+or move several by exact ID. An ID refers only to a reminder from
 this agent in this chat for the acting person. Use `latest` for the most recent
-pending one. NyxBot can also use `nyxid__create_schedule` with `reminder:true`,
+pending one. A retry of `latest` cannot select a different target for the
+same action from the same input. NyxBot can also use `nyxid__create_schedule` with `reminder:true`,
 a label, the literal message in `instruction` and an `at` schedule (optional
 `max_runs: 1`). Neither form accepts a destination, a different agent,
 recurrence or later tool use.
@@ -369,10 +374,22 @@ These are ordinary changes under the effective access mode. Confirm only
 after saving and include the returned time and zone. A receipt confirms
 scheduling. Run history reports delivery separately.
 
-The server resolves local wall times in the person's saved zone (UTC if
-unset, without changing the setting). An explicit RFC3339 offset selects
-an instant. Ambiguous or nonexistent local times need an explicit offset.
-Relative times start at the original request, including after approval.
+Both tools accept elapsed `in_minutes` without a zone, measured from the
+original request even after approval. For a clock time or a calendar day
+use a local `at` (`YYYY-MM-DDTHH:MM`, optionally with seconds). An explicit
+RFC3339 offset selects an instant. A city named for this reminder can supply
+a one-off IANA `timezone`. Neither changes the preference. NyxBot places
+these time fields inside `schedule` with `kind: "at"`.
+
+Without a supplied or saved zone a local time creates no reminder or card.
+Ask “Which city are you in?” and retry with the local time and the answer's
+IANA name in top-level `owner_timezone`. Both tools can fill an empty setting
+for the acting person in the reminder transaction. Neither reminder path
+can replace a saved zone. A specialist has no general settings access.
+Ambiguous or nonexistent local times need an explicit offset. Confirm the
+returned local date and time with the city or zone. With only an explicit
+offset, the receipt preserves it. For elapsed time alone, UTC can label
+the receipt without becoming a default for calendar requests.
 The instant must be in the future and at most one calendar year away.
 The schedule belongs to the owner or to the member using an organization
 specialist in their own conversation. Personal groups require the original
@@ -384,7 +401,11 @@ delegated, automated and workspace turns cannot authorize reminders.
 
 Automations lists these one-offs and supports pause, resume, history and
 deletion. A reminder cannot run manually, transfer ownership, change audience
-or become an executable task. Each request has one durable identity. The
+or become an executable task. The original input, literal text and resolved
+instant identify a reminder. Each distinct ID stays on the input even after
+deletion. Repeating a pending creation returns its receipt without using
+another slot. A deleted reminder stays deleted. Multiple responders to the
+same personal group post share its reference time and five slots. The
 ordinary occurrence claim, grace window, schedule limit and owner budget
 apply. Admission and the assistant message commit together. A personal group
 also receives a group message without dispatching mentions. Channel results

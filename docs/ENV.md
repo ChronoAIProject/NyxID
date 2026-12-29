@@ -627,9 +627,12 @@ The erasure credential is a project API credential, not the ingestion DSN. Prese
 
 ## Audit Log Hash Chain (Optional)
 
-The pre-chain diagnostic counts rows with no `seq` field. The count reads
-current records, excludes explicit nulls and can use the partial index on
-rows matching `seq: null`.
+The pre-chain diagnostic counts rows with no `seq` field. At one snapshot
+it counts the index entries matching `seq: null` and subtracts the matches
+with a present sequence. If the snapshot expires or is unavailable, it
+counts rows with an absent sequence directly. Both paths exclude explicit
+nulls. Each manual check and each automatic run reads a fresh count.
+Additional audit chunks in the same automatic run share that count.
 
 Broker binding/consent revocations, administrator user creation, profile/role/status changes, password resets, email verification and session revocation, role and group creation/update/deletion and membership changes, and administrator invite creation/note edits/deactivation commit metadata-only audit intents with their source writes; the relay chains each stable event UUID once. Administrator profile edits retain the prior audit facts, including submitted display names and email values; avatar URLs retain origin/path while query strings, fragments and credential-bearing userinfo are removed. Required metadata is bounded to 16 KiB before mutation commits. Required audit strings retain byte-for-byte values up to their UTF-8 byte cap (identifiers/IP/key name 256, User-Agent 1,024, email/display name 512, sanitized avatar URL 4,096), including a visible `...[truncated]` suffix when shortened; request validation and stored account values are unchanged. Invite creation retains the code identifier and usage limit but redacts the redeemable code as credential material; freeform notes remain excluded from audit metadata. Old replicas retain their existing behavior, and rollback parks intents until a compatible worker returns.
 

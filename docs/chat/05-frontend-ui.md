@@ -1098,6 +1098,15 @@ or linked agent requiring separate consent keeps the existing reviews.
 Hide **Start the goal now** when no goal was supplied. After creation,
 show **Open workspace** without a computer connection step for the app's agents.
 
+When the plan names an existing workspace, keep one card visible throughout.
+Show the destination and each new specialist's name, duty, department,
+access, assignment rules and payer. **Edit access** opens the person's
+choices. **Create and share** authorizes the displayed team in one click.
+**Decline** stops the plan. Show which specialists exist and which steps
+remain. Offer **Continue** for retryable pauses and removal of the specialists
+created by the job. After a decision, only show the return action when
+offered by NyxID. Fetch the checked address at the time of the click.
+
 In chat, only an approved proposal with complete setup folds into a summary
 with its name, **Workspace created**, **Open workspace** and any applicable
 computer settings. **View setup** opens the full card in a dialog. Keep its
@@ -1211,6 +1220,14 @@ The decision dialog shows the reason, including a spending limit, and any
 details before the person chooses an option.
 The List shares the Board's open question read and automatic page limit.
 
+At the top of List, **Needs you** shows each request once, oldest first.
+It closes when empty. Each row gives the request, when it arrived, any
+associated work and department, and the lead or coordinator who passed it
+on when known. **Review** opens the same card or answer controls as on the
+Board. The directory shows the count beside each workspace with requests.
+Both use the existing reads and stream refreshes. An incomplete read shows
+a warning and never claims that the list is empty.
+
 A card names the agent that has claimed the work, also when the work was
 given to a department. It shows the department, the item that it is a part
 of, what it waits for and when it last changed. A card opens the usual
@@ -1279,7 +1296,8 @@ to a member or a pending decision. Show the item link and recipient on
 that department's lead, or on the coordinator when the lead or department
 is unavailable. A folded heading includes requests in its hidden branches.
 With no coordinator, show unplaced requests above the departments.
-An open ask addressed to the signed-in person says **Waiting for you**.
+For a personal request, **Waiting for you** opens the same **Review**
+action as the List, even when the work is outside the recent pages.
 Keep the worker's own task and agent-directed waits on the worker.
 
 Work connects a goal to its parts with solid arrows. Dashed arrows point

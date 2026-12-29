@@ -256,6 +256,11 @@ See [operation discovery pagination](../AGENT_OPERATION_SCOPES.md#native-discove
 A live owner turn in a private NyxBot conversation can use
 `nyxid__inspect_workspace_setup`, `nyxid__draft_workspace` and
 `nyxid__revise_workspace` for [workspace proposals](14-guild.md#workspace-setup-in-chat).
+For a hire, inspect with `workspace_id` and `for_hire: true`. Follow
+`next_cursor` for the remaining departments. Draft once with that ID and
+`new_specialist` agents with `ref`, `name`, `job` and `department_id` from
+workspace facts. The person chooses access and authorizes creation and
+sharing together on the private card.
 With `workspace_id` alone, `nyxid__workspace_settings` reads
 the start count, rolling period, unit and spending limits, including the
 deployment ceiling when available. Supply only requested changes to
@@ -1916,7 +1921,9 @@ these general tools. In the person's own chat, use
 [`nyxid__reminder`](../NYXBOT_SCHEDULES.md#one-time-reminders-in-the-current-chat)
 to set, move or cancel a one-time plain message from the answering agent.
 NyxBot uses `create_schedule` with `reminder:true` for that same delivery.
-Use the saved zone or report UTC when unset. Guests cannot discover or
+Use the saved zone for local times. When the person supplies neither an
+offset nor a zone and none is saved, ask for their city before scheduling
+a clock time or day. Elapsed minutes need no zone. Guests cannot discover or
 execute reminder or schedule tools. The web
 Automations page (`/assistant/automations`) exposes the same configuration and run history,
 and an agent's details show its automations.

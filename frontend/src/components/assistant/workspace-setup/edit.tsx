@@ -24,7 +24,7 @@ function toggle(ids: string[], id: string) {
   return ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id];
 }
 
-function Additions({ agent, inventory, update, problem: issue }: {
+export function Additions({ agent, inventory, update, problem: issue }: {
   problem?: PlanIssue;
   agent: PlanAgent; inventory: Inventory; update: (a: PlanAgent) => void;
 }) {

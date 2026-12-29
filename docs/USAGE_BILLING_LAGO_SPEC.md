@@ -330,6 +330,11 @@ their own recovery rules.
 
 - unique `{ transaction_id: 1 }` — idempotency / no double-row.
 - `{ status: 1, lago_acked: 1, updated_at: 1 }` — reconcile/dead-letter sweeps.
+- The partial `usage_meter_push_due` index orders finalized, released, unacknowledged
+  rows by `updated_at` when wallet and quantity are present and non-null. The
+  push still checks both values, the grace period and Sandbox eligibility.
+  [Background setup](DEPLOYMENT.md#automatic-setup) leaves the existing indexes
+  available during rollout.
 - sparse `{ pending_resale_quantity: 1 }` — incomplete multi-layer intent materialization.
 - `{ billing_owner_id: 1, created_at: -1 }` — per-owner usage queries / display.
 - TTL `{ expires_at: 1 }` expire-after 0 (the reconcile sweep sets `expires_at` on terminal+acked rows).

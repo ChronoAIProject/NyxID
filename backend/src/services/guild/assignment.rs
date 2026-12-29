@@ -5,7 +5,7 @@ use guild_client::{
     Client,
     contract::{
         ids::{AgentId, WorkspaceId},
-        runtime::{Agent, AgentAccess, AgentQuery, AgentState, StartFor, StartObstacle},
+        runtime::{Agent, AgentAccess, AgentQuery, AgentState, MayStart, StartFor, StartObstacle},
     },
 };
 
@@ -44,6 +44,15 @@ impl Refusal {
     }
 }
 
+// Only the service knows whether an unfamiliar obstacle makes work wait.
+pub(crate) fn allows_start(start: &MayStart) -> bool {
+    start.allowed
+        && !start
+            .obstacles
+            .iter()
+            .any(|o| *o != StartObstacle::Unknown && o.refuses())
+}
+
 pub(super) fn check(agent: &Agent) -> Result<(), Refusal> {
     let Some(start) = &agent.may_start else {
         return Err(Refusal::Unavailable);
@@ -53,13 +62,7 @@ pub(super) fn check(agent: &Agent) -> Result<(), Refusal> {
         AgentState::Archived => return Err(Refusal::Stopped),
         _ => return Err(Refusal::Unavailable),
     }
-    // Only the service knows whether an unfamiliar obstacle makes work wait.
-    if start.allowed
-        && !start
-            .obstacles
-            .iter()
-            .any(|o| *o != StartObstacle::Unknown && o.refuses())
-    {
+    if allows_start(start) {
         return Ok(());
     }
     Err(start

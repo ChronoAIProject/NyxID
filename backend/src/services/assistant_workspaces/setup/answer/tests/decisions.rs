@@ -329,13 +329,11 @@ async fn guests_groups_automations_and_quoted_input_cannot_propose_a_decision() 
     db.drop().await.unwrap();
 }
 
-#[tokio::test]
-async fn only_the_original_private_channel_can_confirm_the_review() {
-    let (mut f, _, _server, current) = Box::pin(setup(WORDS, false)).await;
+async fn private_channel(f: &mut Fixture) -> ChannelOrigin {
     let db = &f.state.db;
     db.collection::<Document>(nyxbot_channel::COLLECTION_NAME)
         .insert_one(doc! {
-            "_id":"bot", "user_id":&f.owner, "status":"active", "platform":"private", "binding_id":"route"
+            "_id":"bot", "user_id":&f.owner, "status":"active", "platform":"telegram", "binding_id":"route"
         }).await.unwrap();
     db.collection::<Document>(nyxbot_channel::THREADS_COLLECTION_NAME)
         .insert_one(doc! {
@@ -345,7 +343,7 @@ async fn only_the_original_private_channel_can_confirm_the_review() {
         .await
         .unwrap();
     let origin =
-        doc! {"nyxbot_channel_id":"bot","partition":"one","platform":"private","thread":null};
+        doc! {"nyxbot_channel_id":"bot","partition":"one","platform":"telegram","thread":null};
     let source = doc! {
         "channel_id":"bot","conversation_kind":"private","guest":false,"original_message":false,
         "source_event_id":"message","channel_bot_id":"owner-bot","sender_kind":"human","followed":false,
@@ -365,7 +363,7 @@ async fn only_the_original_private_channel_can_confirm_the_review() {
     db.collection::<Document>(assistant_message::COLLECTION_NAME)
         .update_one(
             doc! {"turn_id":&f.chat.turn_id,"role":"user"},
-            doc! {"$set":{"origin":"channel","via":"private"}},
+            doc! {"$set":{"origin":"channel","via":"telegram"}},
         )
         .await
         .unwrap();
@@ -378,6 +376,77 @@ async fn only_the_original_private_channel_can_confirm_the_review() {
         )
         .await
         .unwrap();
+    bson::from_document(origin).unwrap()
+}
+
+#[tokio::test]
+async fn telegram_lists_only_the_live_question_code_for_this_destination_and_revision() {
+    let (mut f, _, _server, current) = Box::pin(setup("What needs me?", false)).await;
+    let origin = private_channel(&mut f).await;
+    let mut question = ask();
+    question["work_item_id"] = json!(ITEM);
+    *current.lock().unwrap() = question;
+    let binding = delegated::source(&f.state.db, &f.chat)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut valid = String::new();
+    for (hash, revision) in [
+        (binding.as_str(), 3),
+        ("another binding", 3),
+        (binding.as_str(), 2),
+    ] {
+        let mut row = start(store::initial(&f.chat).unwrap(), false);
+        let offer = Offer {
+            deployment: deployment(&f.state).unwrap(),
+            agent: f.chat.agent_id.clone(),
+            channel: Some(Destination {
+                origin: origin.clone(),
+                binding_hash: hash.into(),
+            }),
+            workspace: WorkspaceId::try_from(WS.to_owned()).unwrap(),
+            member: MemberId::try_from(MEMBER.to_owned()).unwrap(),
+            ask: AskId::try_from(ASK.to_owned()).unwrap(),
+            item: Some(WorkItemId::try_from(ITEM.to_owned()).unwrap()),
+            revision: serde_json::from_value(json!(revision)).unwrap(),
+            draft: None,
+            body: None,
+            decision: None,
+        };
+        offer.seal(&f.state, &mut row).await.unwrap();
+        insert(&f.state, &row).await.unwrap();
+        if hash == binding && revision == 3 {
+            valid = code(&row).to_owned();
+        }
+    }
+    let (page, delivery) = Box::pin(prepare(&f.state, &f.chat, &json!({})))
+        .await
+        .unwrap();
+    assert!(delivery.is_none());
+    assert_eq!(page["waiting_for_you"][0]["question_code"], valid);
+    assert_eq!(page["waiting_for_you"][0]["sentence"], "Which branch?");
+    current.lock().unwrap()["revision"] = json!(4);
+    let (changed, _) = Box::pin(prepare(&f.state, &f.chat, &json!({})))
+        .await
+        .unwrap();
+    assert!(changed["waiting_for_you"][0].get("question_code").is_none());
+    assert_eq!(
+        f.state
+            .db
+            .collection::<Proposal>(COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        3
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_original_private_channel_can_confirm_the_review() {
+    let (mut f, _, _server, current) = Box::pin(setup(WORDS, false)).await;
+    private_channel(&mut f).await;
+    let db = &f.state.db;
     let (_, delivery) = Box::pin(prepare(&f.state, &f.chat, &args())).await.unwrap();
     let (_, origin, text, _) = *delivery.unwrap();
     assert!(text.contains(WORDS));

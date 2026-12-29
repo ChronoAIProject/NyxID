@@ -337,9 +337,57 @@ pub fn immutable_entry_matches(left: &AuditLog, right: &AuditLog) -> bool {
         && left.created_at.timestamp_millis() == right.created_at.timestamp_millis()
 }
 
-fn pre_chain_filter() -> mongodb::bson::Document {
-    // Equality admits the partial index. Only an absent sequence predates the chain.
-    doc! { "seq": { "$eq": null, "$exists": false } }
+fn pre_chain_pipeline() -> Vec<mongodb::bson::Document> {
+    // The partial index covers null and missing. Subtract the entries that
+    // also appear in the unique index on present sequences, at one snapshot.
+    vec![
+        doc! {"$match":{"seq":null}},
+        doc! {"$group":{"_id":null,"n":{"$sum":1_i64}}},
+        doc! {"$unionWith":{"coll":AUDIT_LOG,"pipeline":[
+            {"$match":{"seq":{"$eq":null,"$exists":true}}},
+            {"$group":{"_id":null,"n":{"$sum":-1_i64}}},
+        ]}},
+        doc! {"$group":{"_id":null,"n":{"$sum":"$n"}}},
+    ]
+}
+
+async fn count_pre_chain(db: &mongodb::Database) -> AppResult<u64> {
+    let result = async {
+        db.collection::<AuditLog>(AUDIT_LOG)
+            .aggregate(pre_chain_pipeline())
+            .read_concern(mongodb::options::ReadConcern::snapshot())
+            .await?
+            .try_next()
+            .await
+    }
+    .await;
+    pre_chain_count_or_rescan(db, result).await
+}
+
+async fn pre_chain_count_or_rescan(
+    db: &mongodb::Database,
+    result: mongodb::error::Result<Option<mongodb::bson::Document>>,
+) -> AppResult<u64> {
+    match result {
+        Ok(None) => Ok(0),
+        Ok(Some(row)) => row
+            .get_i64("n")
+            .ok()
+            .and_then(|n| n.try_into().ok())
+            .ok_or_else(|| AppError::Internal("Invalid pre-chain audit count".into())),
+        // A short history window can expire mid-scan. Count absent fields
+        // directly in one read so verification can still run.
+        Err(error)
+            if matches!(error.kind.as_ref(),
+            mongodb::error::ErrorKind::Command(command) if matches!(command.code, 239 | 246)) =>
+        {
+            Ok(db
+                .collection::<AuditLog>(AUDIT_LOG)
+                .count_documents(doc! {"seq":{"$eq":null,"$exists":false}})
+                .await?)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub async fn verify_chain(
@@ -348,6 +396,17 @@ pub async fn verify_chain(
     from_seq: Option<i64>,
     to_seq: Option<i64>,
     limit: Option<i64>,
+) -> AppResult<AuditChainVerifyReport> {
+    verify_chain_in_pass(db, key, from_seq, to_seq, limit, None).await
+}
+
+pub(super) async fn verify_chain_in_pass(
+    db: &mongodb::Database,
+    key: &[u8],
+    from_seq: Option<i64>,
+    to_seq: Option<i64>,
+    limit: Option<i64>,
+    pass_count: Option<u64>,
 ) -> AppResult<AuditChainVerifyReport> {
     let from_seq = from_seq.unwrap_or(1);
     if from_seq < 1 {
@@ -372,7 +431,10 @@ pub async fn verify_chain(
     }
 
     let collection = db.collection::<AuditLog>(AUDIT_LOG);
-    let pre_chain_count = collection.count_documents(pre_chain_filter()).await?;
+    let pre_chain_count = match pass_count {
+        Some(count) => count,
+        None => count_pre_chain(db).await?,
+    };
     let tail = read_tail(db).await?;
     let head_seq = tail.as_ref().map(|tail| tail.seq);
     let head_hash = tail.map(|tail| tail.entry_hash);
@@ -976,42 +1038,110 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pre_chain_count_selects_absent_sequences_from_the_partial_index() {
+    async fn pre_chain_count_matches_missing_sequences_only() {
         let db =
             crate::test_utils::connect_transaction_test_database("audit_pre_chain_count").await;
         let rows = db.collection::<Document>(AUDIT_LOG);
+        assert_eq!(count_pre_chain(&db).await.unwrap(), 0);
         rows.insert_many([
             doc! {},
             doc! {"seq":null},
             doc! {"seq":0_i64},
-            doc! {"seq":1_i64},
+            doc! {"seq":1_i32},
+            doc! {"seq":"legacy"},
+            doc! {"seq":[null,2]},
+            doc! {"seq":[]},
         ])
         .await
         .unwrap();
-        assert_eq!(rows.count_documents(pre_chain_filter()).await.unwrap(), 1);
-        rows.create_index(
-            mongodb::IndexModel::builder()
-                .keys(doc! {"seq":-1})
-                .options(
-                    mongodb::options::IndexOptions::builder()
-                        .partial_filter_expression(doc! {"seq":null})
-                        .build(),
-                )
-                .build(),
-        )
-        .await
-        .unwrap();
-        let plan = db
-            .run_command(doc! {"explain":{
-                "find":AUDIT_LOG,"filter":pre_chain_filter()
-            },"verbosity":"executionStats"})
+        let original = rows
+            .count_documents(doc! {"seq":{"$eq":null,"$exists":false}})
             .await
             .unwrap();
-        let stats = plan.get_document("executionStats").unwrap();
-        assert_eq!(stats.get_i32("nReturned").unwrap(), 1);
-        assert_eq!(stats.get_i32("totalDocsExamined").unwrap(), 2);
+        assert_eq!(original, 1);
+        assert_eq!(count_pre_chain(&db).await.unwrap(), original);
         rows.insert_one(doc! {}).await.unwrap();
-        assert_eq!(rows.count_documents(pre_chain_filter()).await.unwrap(), 2);
+        assert_eq!(count_pre_chain(&db).await.unwrap(), 2);
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_chain_count_rescans_only_when_snapshot_history_is_unavailable() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("audit_pre_chain_rescan").await;
+        db.collection::<Document>(AUDIT_LOG)
+            .insert_many([doc! {}, doc! {"seq":null}, doc! {"seq":1_i64}])
+            .await
+            .unwrap();
+        for code in [239, 246, 50] {
+            let command = mongodb::bson::from_document(doc! {"code":code}).unwrap();
+            let error = mongodb::error::ErrorKind::Command(command).into();
+            let result = pre_chain_count_or_rescan(&db, Err(error)).await;
+            if code == 50 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), 1);
+            }
+        }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_chain_count_reads_only_legacy_keys_and_no_documents() {
+        let db = crate::test_utils::connect_transaction_test_database("audit_pre_chain_plan").await;
+        let rows = db.collection::<Document>(AUDIT_LOG);
+        for (direction, filter) in [(-1, doc! {"seq":null}), (1, doc! {"seq":{"$exists":true}})] {
+            rows.create_index(
+                mongodb::IndexModel::builder()
+                    .keys(doc! {"seq":direction})
+                    .options(
+                        mongodb::options::IndexOptions::builder()
+                            .unique(direction == 1)
+                            .partial_filter_expression(filter)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await
+            .unwrap();
+        }
+        rows.insert_one(doc! {"seq":null}).await.unwrap();
+        for size in [128_i64, 4096] {
+            rows.insert_many((size..2 * size).map(|seq| doc! {"seq":seq}))
+                .await
+                .unwrap();
+            rows.insert_many((0..size).map(|_| doc! {})).await.unwrap();
+            let plan = db
+                .run_command(doc! {"explain":{"aggregate":AUDIT_LOG,
+                "pipeline":pre_chain_pipeline(),"cursor":{}},"verbosity":"executionStats"})
+                .await
+                .unwrap();
+            let stages = plan.get_array("stages").unwrap();
+            let union = stages
+                .iter()
+                .filter_map(|s| s.as_document())
+                .find_map(|s| s.get_document("$unionWith").ok())
+                .unwrap();
+            for (stage, limit) in [
+                (&stages[0], size + 130),
+                (&union.get_array("pipeline").unwrap()[0], 2),
+            ] {
+                let stats = stage
+                    .as_document()
+                    .unwrap()
+                    .get_document("$cursor")
+                    .unwrap()
+                    .get_document("executionStats")
+                    .unwrap();
+                assert_eq!(stats.get_i32("totalDocsExamined").unwrap(), 0);
+                assert!(i64::from(stats.get_i32("totalKeysExamined").unwrap()) <= limit);
+            }
+            let expected = rows
+                .count_documents(doc! {"seq":{"$exists":false}})
+                .await
+                .unwrap();
+            assert_eq!(count_pre_chain(&db).await.unwrap(), expected);
+        }
         db.drop().await.unwrap();
     }
 

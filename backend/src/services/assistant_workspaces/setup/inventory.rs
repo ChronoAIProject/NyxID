@@ -621,7 +621,7 @@ pub(super) async fn inspect(
 
 pub(super) fn assigners(plan: &Plan, agent: &Agent) -> Vec<String> {
     let mut result = vec![];
-    if agent.reference != plan.coordinator {
+    if !plan.coordinator.is_empty() && agent.reference != plan.coordinator {
         result.push(plan.coordinator.clone());
     }
     for department in &plan.departments {
@@ -791,8 +791,8 @@ async fn resolve_agent(
     };
     row["name"] = json!(a.name.as_deref().unwrap_or(&agent.name));
     row["handle"] = json!(agent.name);
-    // A proposal creates a fresh workspace. Another consent can never
-    // supply its generation or change the approved digest.
+    // Setup always creates either the workspace or the specialist.
+    // Another consent cannot supply its generation.
     let mut revision = json!({"share":null,
         "scopes":scope_digests(&agent.operation_scopes),
         "skills":system::read_view(&agent,inv.system.as_ref()).skills.iter()
@@ -1013,6 +1013,15 @@ async fn resolve_inner(
     source: Resolution<'_>,
 ) -> Result<Value> {
     let owner = actor.owner();
+    let target = if plan.workspace_id.is_some() {
+        plans::hire_ready(state, &owner).await?;
+        Box::pin(super::super::operations::provision::hire::target(
+            state, actor, plan,
+        ))
+        .await?
+    } else {
+        Value::Null
+    };
     let audience = match &plan.organization_id {
         Some(id) => inv
             .organizations
@@ -1020,6 +1029,10 @@ async fn resolve_inner(
             .find(|o| o["id"] == *id)
             .ok_or_else(|| schema::issue("organization_id", "unknown_organization"))?
             .clone(),
+        None if target.is_object() => named(
+            target["id"].as_str().ok_or(Error::Changed)?,
+            target["name"].as_str().ok_or(Error::Changed)?,
+        ),
         None => named(&owner, "Only you"),
     };
     let over_limit = plan
@@ -1135,10 +1148,18 @@ async fn resolve_inner(
                 resolved["sharing"]["tools"] = json!(guild_share::Tools::ReadAndCreate);
             }
         }
+        if target.is_object() && resolved.is_object() {
+            resolved["department"] = target["departments"][index].clone();
+        }
         agents.push(resolved);
         revisions.push(revision);
     }
     let (bindings, membership) = source_revisions(&state.db, &owner, plan, &agents).await?;
+    let membership = if target.is_object() {
+        target
+    } else {
+        membership
+    };
     Ok(
         json!({"agents":agents,"audience":audience,"payer":owner,"revisions":revisions,"bindings":bindings,"membership":membership}),
     )
@@ -1506,7 +1527,7 @@ pub(super) async fn check_step(
     )
     .await?;
     live["bindings"] = bindings;
-    if approved["membership"] != membership {
+    if plan.workspace_id.is_none() && approved["membership"] != membership {
         return Err(Error::Changed);
     }
     for &i in required {

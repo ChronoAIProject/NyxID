@@ -239,6 +239,7 @@ pub(super) enum Write<'a> {
     Revision(&'a Value),
     Confirm(i32),
     Approve,
+    Decline(crate::models::workspace_proposal::Creation),
     Create(crate::models::workspace_proposal::Creation),
     CreateTeam(crate::models::workspace_proposal::Creation, usize),
 }
@@ -270,7 +271,10 @@ pub(super) async fn save(
             {
                 security_readiness_service::require_serving(&state.db, plans::READY).await?;
             }
-            if old.generation > 0 {
+            if payload["plan"]["workspace_id"].is_string() {
+                plans::hire_ready(state, &old.user_id).await?;
+            }
+            if old.generation > 0 && payload["receipt"].is_null() {
                 // A private edit is a new plan. Never send its results to the app.
                 next.app_plan = None;
             }
@@ -304,6 +308,11 @@ pub(super) async fn save(
                 chrono::DateTime::from_timestamp(253402300799, 0).ok_or(Error::Unavailable)?;
             next.creation = Some(run);
             "workspace_creation_approved"
+        }
+        Write::Decline(run) => {
+            next.approved_at = Some(bson::DateTime::now().to_chrono());
+            next.creation = Some(run);
+            "workspace_proposal_declined"
         }
         Write::Approve => {
             next.approved_at = Some(bson::DateTime::now().to_chrono());
@@ -448,9 +457,15 @@ async fn persist(
         }
     }
     if old.app_plan.is_some() && (next.creation.is_some() || next.app_plan.is_none()) {
-        plans::decided(db, tx, old, next.app_plan.is_none()).await?;
+        plans::decided(
+            db,
+            tx,
+            old,
+            next.app_plan.is_none() || next.creation.as_ref().is_some_and(|r| r.stopped),
+        )
+        .await?;
     }
-    if next.creation.is_some() {
+    if next.creation.as_ref().is_some_and(|r| !r.stopped) {
         let kept=rows.update_one(doc!{"proposal_id":&old.id,"phase":"proposal","user_id":owner,
             "generation":old.generation,"digest":&old.digest,"expires_at":bson::DateTime::from_chrono(old.expires_at)},
             doc!{"$set":{"draft_expires_at":bson::DateTime::from_chrono(old.expires_at),

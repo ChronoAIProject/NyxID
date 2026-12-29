@@ -1,7 +1,7 @@
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { Actor, Agent, Item } from "@/schemas/assistant_workspaces";
-import type { Ask, Team, TreeItem, Wait } from "@/schemas/workspace-map";
+import type { Ask, Need, Team, TreeItem, Wait } from "@/schemas/workspace-map";
 import type { PersonRequest, TeamAgent } from "./team";
 
 // Only call for an explicit offline obstacle. The timestamp is display data.
@@ -78,7 +78,7 @@ function roleFromDescription(name: string, description?: string) {
 }
 
 export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits: Wait[], me: string | null | undefined,
-  who: (actor: Actor) => string, label: (code: string) => string, nyxidRuntime?: string | null) {
+  who: (actor: Actor) => string, label: (code: string) => string, nyxidRuntime?: string | null, needs: Need[] = []) {
   const coordinator = pages[0]?.coordinator;
   const departments = new Map(pages.flatMap(p => p.departments).map(d =>
     [d.id, { ...d, lead: d.leader, agents: [] as string[], requests: [] as PersonRequest[] }]));
@@ -99,9 +99,23 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
   // An open ask can outlive the three pages of recent work. Only an
   // explicit department on the item can place it in a particular branch.
   const requests: PersonRequest[] = [];
+  function place(request: PersonRequest, department?: string | null) {
+    const group = department ? departments.get(department) : undefined;
+    group?.requests.push(request);
+    if (!group?.lead || !agents.has(group.lead)) requests.push(request);
+  }
+  const shown = new Set<string>();
+  for (const need of needs) {
+    const item = need.item && items.get(need.item);
+    if (item && (done.has(item.status) || item.status === "failed")) continue;
+    if (need.item) shown.add(need.item);
+    place({ item: need.item, key: need.key, text: t("Waiting for you"), ask: need.ask_id, card: need.approval_review?.card },
+      need.department_id);
+  }
   const mine = new Set(waits.filter(a => me && a.to.type === "member" && a.to.id === me).map(a => a.item));
   // Keep the viewer's items first, preserving service order within each group.
   for (const id of new Set([...mine, ...asks.keys(), ...items.keys()])) {
+    if (shown.has(id)) continue;
     const item = items.get(id);
     const open = asks.get(id) ?? [];
     const members = open.filter(a => a.to.type === "member");
@@ -113,9 +127,7 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     const text = permission || waiting(members, me, who) || t("Decision needed");
     const request = { item: id, key: item?.key, text };
     const department = item?.department_id ?? (item?.assignee?.type === "department" ? item.assignee.id : undefined);
-    const group = department ? departments.get(department) : undefined;
-    group?.requests.push(request);
-    if (!group?.lead || !agents.has(group.lead)) requests.push(request);
+    place(request, department);
   }
   // Guild can omit work from the team page. Use only an explicit
   // server-projected wait on an item already visible to this viewer.
@@ -146,6 +158,11 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     const item = assigned && items.get(assigned.id);
     const open = assigned && asks.get(assigned.id);
     const pending = open && waiting(open.filter(a => a.to.type !== "member"), me, who);
+    const personWait = (assigned && shown.has(assigned.id)) || (item?.status === "waiting" &&
+      (item.approval_review || item.approval_owner || item.waiting_for?.type === "decision" ||
+        (open?.length && (!item.waiting_for || item.waiting_for.type === "asks"))));
+    const permissionWait = agent.local_wait?.work === "start" &&
+      (agent.local_wait.reason === "review" || agent.local_wait.reason === "approval");
     const reviewing = review || agent.asks?.some(a => a.kind === "review" && a.count > 0);
     const row = records.get(agent.id);
     const role = roleFromDescription(agent.name, row?.description);
@@ -157,8 +174,7 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     else if (!agent.connected) activity = { text: t("Disconnected"), tone: "offline" };
     else if (!agent.enabled || agent.state !== "active") activity = { text: agent.enabled ? label(agent.state) : t("Disabled"), tone: "paused" };
     else if (agent.offline) activity = { text: offlineLabel(agent.last_seen_at), tone: "offline" };
-    else if (!pending && item?.status === "waiting" &&
-      (item.waiting_for?.type === "decision" || (open?.length && (!item.waiting_for || item.waiting_for.type === "asks")))) {
+    else if (!pending && personWait) {
       activity = { text: t("Waiting"), tone: "paused" };
     } else if (pending || item?.waiting_for || item?.status === "in_review" || item?.status === "waiting") activity = {
       text: pending ?? label(item?.waiting_for?.type ?? item?.status ?? "waiting"), tone: "waiting",
@@ -171,7 +187,8 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     const more = agent.active_runs > 1 ? " +" + (agent.active_runs - 1) : "";
     rows.push({
       id: agent.id, name: agent.name, kind: agent.chat?.kind, role, computer: row?.computer, product,
-      task: task && (jobItem ? task.key + " · " : "") + task.title + more, activity, job, wait: agent.local_wait,
+      task: task && (jobItem ? task.key + " · " : "") + task.title + more, activity, job,
+      wait: personWait && permissionWait ? undefined : agent.local_wait,
     });
   }
   return { agents, tasks, incomplete, data: { coordinator, requests, departments: [...departments.values()], agents: rows } };

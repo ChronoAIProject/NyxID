@@ -115,7 +115,13 @@ beforeEach(() => {
           ] };
       }
       if (failure) return Response.json({ error: "untrusted response" }, { status: failure });
-      if (path.endsWith("/edit")) current = fixture(current.version + 1, data.plan);
+      if (path.endsWith("/edit") && current.plan.workspace_id) {
+        current.current_version = ++current.version;
+        current.digest = "server-" + current.version;
+        current.plan = data.plan;
+        current.agents[0]!.access = data.plan.agents[0].access;
+        current.agents[0]!.added.services = access.services;
+      } else if (path.endsWith("/edit")) current = fixture(current.version + 1, data.plan);
       if (path.endsWith("/confirm")) {
         current.confirmed_agents.push(data.agent_ref);
         current.can_approve = current.confirmed_agents.length === current.agents.length;
@@ -127,6 +133,7 @@ beforeEach(() => {
       return Response.json(current);
     }
     reads.push(path);
+    if (path === "/" + id + "/return") return Response.json({ return_to: "javascript:alert(1)" });
     if (path === "/" + id + "/cma/2") return Response.json({
       review: "a".repeat(64), version: current.version, digest: current.digest, workspace: current.progress?.workspace_id,
       agent: "agt_one", agent_name: "Writer", workspace_name: "Studio", preset: "guarded", can_confirm: true,
@@ -1206,4 +1213,99 @@ it("opens the finished app workspace without asking for a second connection", as
   expect(await screen.findByText("Workspace created")).toBeVisible();
   expect(screen.getByRole("link", { name: "Open workspace" })).toBeVisible();
   expect(screen.queryByRole("button", { name: /Connect your computer/ })).toBeNull();
+});
+
+function hiring() {
+  const workspace = "wsp_00000000000000000000000000";
+  const department = { id: "dep_00000000000000000000000001", name: "Design" };
+  const specialist = { ref: "writer", kind: "new_specialist", name: "Writer", job: "Write daily reports", access: "workspace" };
+  return proposal.parse({
+    ...current, prepared_by: "Planner", audience: { id: workspace, name: "Studio" },
+    plan: { workspace_id: workspace, agents: [{ ...specialist, department_id: department.id }], departments: [], goal: "" },
+    agents: [{ ...specialist, department, id: null, ready: true, assigners: [], existing: empty, added: empty, payer: owner, mode: "nyxmode" }],
+    create_ready: true, confirm_team: true,
+  });
+}
+
+it("reviews an existing department and billing before one create and share decision", async () => {
+  current = hiring();
+  const u = mount();
+  const create = await screen.findByRole("button", { name: "Create and share" });
+  for (const text of ["Writer", "Design", "Write daily reports", "Planner"]) expect(screen.getByText(text)).toBeVisible();
+  expect(screen.getByText(/You · Personal credits/)).toBeVisible();
+  expect(screen.queryByText("Create workspace")).toBeNull();
+  expect(screen.queryByText("Return to the connected app")).toBeNull();
+  expect(writes).toHaveLength(0);
+  await u.click(create);
+  expect(writes).toEqual([{ path: "/" + id + "/create", data: { version: 1, digest: "server-1", confirm_team: true, confirm_coordinator: true, start_goal: false } }]);
+});
+
+it("declines without sending any private explanation", async () => {
+  current = hiring();
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Decline" }));
+  expect(writes).toEqual([{ path: "/" + id + "/stop", data: { version: 1, digest: "server-1" } }]);
+});
+
+it("shows a partial hire and offers resume or removal with no agent ID from the page", async () => {
+  current = hiring();
+  current.status = "approved";
+  current.can_return = true;
+  current.confirm_team = false;
+  current.progress = { status: "paused", workspace_id: current.audience.id, start_goal: false, steps: [
+    { kind: "agent", index: 0, status: "done" },
+    { kind: "department_membership", index: 0, status: "blocked", reason: "access" },
+    { kind: "hire_ready", index: null, status: "pending" },
+  ] };
+  const u = mount();
+  expect(await screen.findByText(/Created in your account/)).toBeVisible();
+  expect(click("Continue")).toBeEnabled();
+  expect(click("Return to the connected app")).toBeEnabled();
+  await u.click(click("Remove created specialists"));
+  expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1" } }]);
+});
+
+it("rejects hires with a different department, an owner-only share, or a disguised new workspace", () => {
+  const card = hiring();
+  for (const fields of [{ department_id: "other" }, { access: "owner" }]) {
+    expect(proposal.safeParse({ ...card, plan: { ...card.plan, agents: [{ ...card.plan.agents[0], ...fields }] } }).success).toBe(false);
+  }
+  expect(proposal.safeParse({ ...card, plan: { ...card.plan, name: "Other" } }).success).toBe(false);
+});
+
+it("lets only the person choose service operations and department assignment before hiring", async () => {
+  current = hiring();
+  current.can_choose_department = true;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit access" }));
+  await u.selectOptions(screen.getByRole("combobox"), "department");
+  await u.click(await screen.findByText("Additional access"));
+  await u.click(screen.getByRole("checkbox", { name: /Read · GET/ }));
+  expect(writes).toHaveLength(0);
+  await u.click(click("Refresh review"));
+  await screen.findByRole("button", { name: "Create and share" });
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({
+    path: "/" + id + "/edit",
+    data: { plan: { workspace_id: current.audience.id, agents: [{
+      ref: "writer", department_id: current.agents[0]!.department!.id, access: "department",
+      services: [{ id: "docs", endpoint_ids: ["read"] }],
+    }] } },
+  });
+  expect(screen.getByText("Documents")).toBeVisible();
+});
+
+it("checks the return address on demand and refuses an unsafe response", async () => {
+  current = hiring();
+  current.status = "approved";
+  current.confirm_team = false;
+  current.can_return = true;
+  current.progress = { status: "stopped", workspace_id: null, start_goal: false, steps: [] };
+  const u = mount();
+  const back = await screen.findByRole("button", { name: "Return to the connected app" });
+  expect(reads).not.toContain("/" + id + "/return");
+  await u.click(back);
+  expect(await screen.findByText("The return address is unavailable.")).toBeVisible();
+  expect(reads).toContain("/" + id + "/return");
+  expect(writes).toHaveLength(0);
 });
