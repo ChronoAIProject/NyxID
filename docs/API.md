@@ -10819,10 +10819,16 @@ reserves fourteen days from approval or the latest entry’s first attempt.
 NyxID keeps the result for seven days from completion or decline.
 `GET /api/v1/workspace-requests/{id}` adds `results` in submission order.
 Each has `operation`, `status`, `answer` (the full service
-response or null) and `error` (the refusal code or null). The first successful
-read within ten minutes receives any issued secret. Later reads omit the
-secret and include `secret_read: true`. Results that never had a secret
-omit this field. A repeated POST never consumes a secret. The result
+response or null) and `error` (the refusal code or null). Each GET checks
+the original caller’s current access and `proxy` scope for the same owner.
+
+The first successful GET returns each available signing secret and removes
+it from storage in the same update. An unread secret expires ten minutes
+after NyxID stores that entry’s answer. After either event the result omits
+the secret and includes `secret_read: true`. Results that never had a secret
+omit this field. If the response is lost or the secret expires, submit a
+new `rotateRuntimeSecret` request for that computer. The person must approve
+the rotation again. A repeated POST never consumes a secret. The result
 route rejects HEAD with 405 so a metadata check cannot consume a secret.
 
 Request status is `waiting`, `sending`, `sent`, `declined`, `expired` or

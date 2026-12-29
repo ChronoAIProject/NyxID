@@ -1087,6 +1087,107 @@ async fn an_unread_expired_secret_is_removed_even_without_a_request_client() {
 }
 
 #[tokio::test]
+async fn oauth_receipts_require_the_original_person_app_and_live_consent() {
+    use crate::{
+        crypto::jwt,
+        models::oauth_client,
+        services::{consent_service, oauth_client_service},
+    };
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let mut c = Case::new().await;
+    let db = &c.state.db;
+    let owner = c.person.user.to_string();
+    let scope = "openid proxy";
+    let (app, _) = oauth_client_service::create_client(
+        db,
+        "Planner",
+        &["https://example.com/cb".into()],
+        "public",
+        &owner,
+        "",
+        scope,
+        oauth_client::ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    let consent = consent_service::grant_consent(db, &owner, &app.id, scope)
+        .await
+        .unwrap();
+    let reference = consent_service::ensure_issuance_reference(db, &consent)
+        .await
+        .unwrap();
+    let token = jwt::generate_oauth_access_token_with_consent(
+        &c.state.jwt_keys,
+        &c.state.config,
+        &c.person.user,
+        scope,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &app.id,
+        Some(&reference),
+    )
+    .unwrap();
+    c.app.auth_method = AuthMethod::AccessToken;
+    c.app.api_key_id = None;
+    c.app.oauth_client_id = Some(app.id.clone());
+    let id = c.start(json!([create()])).await;
+    let (public, private) = crate::routes::build_router_with_state(c.state.clone());
+    let router = public.merge(private).with_state(c.state.clone());
+    let read = || {
+        router.clone().oneshot(
+            Request::get(format!("/api/v1/workspace-requests/{id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(read().await.unwrap().status(), StatusCode::OK);
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(runtime_answer()))
+        .mount(&c.server)
+        .await;
+    c.approve(&id).await;
+    sweep(&c.state).await.unwrap();
+
+    let (_, other) = super::super::tests::template_recipient(&c.state).await;
+    c.app.user_id = other.user;
+    assert!(matches!(
+        get(&c.state, &c.app, &id).await,
+        Err(Error::Missing)
+    ));
+    c.app.user_id = c.person.user;
+    c.app.oauth_client_id = Some(client(&c.state, "other").await.unwrap().0.id);
+    assert!(matches!(
+        get(&c.state, &c.app, &id).await,
+        Err(Error::Missing)
+    ));
+    let apps = db.collection::<Document>(oauth_client::COLLECTION_NAME);
+    let filter = doc! {"_id":&app.id};
+    apps.update_one(filter.clone(), doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert_eq!(read().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    apps.update_one(filter, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+    consent_service::revoke_consent(db, &owner, &app.id)
+        .await
+        .unwrap();
+    assert_eq!(read().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let row = load(&c.state, &owner, &id, None).await.unwrap();
+    assert!(row.secret_until.is_some());
+}
+
+#[tokio::test]
 async fn app_return_link_and_key_limits_match_plans() {
     let mut c = Case::new().await;
     let (app, _) = client(&c.state, "planner").await.unwrap();
