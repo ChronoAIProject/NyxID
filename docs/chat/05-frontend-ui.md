@@ -1046,6 +1046,8 @@ stays open; **Back** drops it. If a later read of the item, the workspace
 or the work list fails, show the problem with **Retry** and keep the page
 and the draft. A refusal closes both. The page keeps cached content hidden
 until the refused read succeeds, even if a retry fails for another reason.
+The same rule applies to each Board status, search results and the selected
+item on the Work map. A successful work list alone cannot restore them.
 If the work ends meanwhile, the dialog says so and disables **Save**.
 
 **Start again with the new text** is available, and chosen at first, during an active
@@ -1053,14 +1055,20 @@ run of an agent. Without it the agent gets the change as a message and
 continues. When the page cannot confirm that the agent accepts messages,
 it explains that the next run gets the text if the agent cannot receive
 it now. Offer no new start when a person holds the run.
-A newer revision with the same text needs no review.
-For a paused run explain that the agent gets the change on its next run.
-If the save reply is lost and a newer revision matches the submitted
-title, goal and criteria, the dialog confirms the save and leaves delivery
-unconfirmed. Further changes to the draft or the item still need review.
-For unconfirmed or failed delivery, the dialog offers **Tell the agent
-again** or **Start again with the new text** according to the original
-choice. Both reuse the original request and key. See
+For a paused run the agent gets the change on its next run.
+A live update with unchanged text advances the revision without a review.
+A 412 always shows the latest text beside the draft and ends any retry.
+
+Only a successful reply to the edit confirms the save. If the reply is
+lost and a newer revision matches the submitted title, goal and criteria,
+the dialog says that the save and delivery are unconfirmed. Another
+planner can save the same text. When the save succeeds but delivery fails,
+the dialog confirms only the save.
+
+In both cases the retry uses the original request and key. Its description
+and button reflect the original choice to **Tell the agent again** or
+**Start again with the new text**. If the text changes again, the dialog
+shows the latest version for review before another submission. See
 [Messages to a working agent](14-guild.md#messages-to-a-working-agent).
 
 A private chat edit shows the work key, revision, exact proposed text and
@@ -1388,6 +1396,12 @@ can answer, decide or approve sees the work in **Needs you** with
 **Waiting for you** and the response controls. On the Board and Map,
 read-only requests say **Waiting for a person** and include the recipient's
 name or role when available.
+
+When a partial directory omits the workspace, a successful identity read
+still lets a member review questions, routing requests, decisions, reviews
+and permissions addressed to them. Other workspace actions still require
+the corresponding role. During a stop, the owner can still review a
+personal permission. Organization permissions and answers stay on hold.
 
 At the top of List, **Needs you** shows each request once, oldest first.
 It closes when empty. Each row gives the request, when it arrived, any

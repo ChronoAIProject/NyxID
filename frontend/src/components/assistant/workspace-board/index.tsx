@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { CheckCircle2, CircleAlert, CircleDashed, CircleDot, CircleSlash2, Clock3, FileCheck2, Hand } from "lucide-react";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useMediaQuery } from "@/hooks/use-media-query";
-import { useWorkspacePages, useWorkspaceSnapshot, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
+import { useReadRefused, useWorkspacePages, useWorkspaceSnapshot, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
 import { getFormattingLocale } from "@/lib/formatting-locale";
@@ -52,7 +52,8 @@ function heading(column: Column) {
 }
 
 function useWork(board: Board, status: string) {
-  return useWorkspacePages({ ...board, view: "work", filters: { status } }, workItem);
+  const query = useWorkspacePages({ ...board, view: "work", filters: { status } }, workItem);
+  return { ...query, refused: useReadRefused(query) };
 }
 
 function Filter({ title, all, choices, value, change }: {
@@ -84,7 +85,8 @@ export default function WorkspaceBoard({ board, work, agents, departments, viewe
   const limits = new Map<unknown, number>([...open.map(q => [q, openPages] as const), [waits, askPages], [groups, teamPages]]);
   const queries = [...open, ...finished, waits, groups];
   const errors = queries.filter(q => q.isError);
-  const denied = errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
+  const denied = [...open, ...finished].find(q => q.refused) ??
+    errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
   const continued = [...open, waits, groups].filter(q => q.hasNextPage && !q.isError &&
     (q.data?.pages.length ?? 0) < limits.get(q)!);
   // Each cursor needs the page before it. Limit concurrent continuations to three.
@@ -96,7 +98,9 @@ export default function WorkspaceBoard({ board, work, agents, departments, viewe
     }
   });
 
-  if (denied) return <p role="alert">{problem(denied.error)}</p>;
+  if (denied) return <p role="alert">{problem(denied.error)}
+    <Button variant="quiet" onClick={() => void denied.refetch()}>{t("Retry")}</Button>
+  </p>;
   const items = latest([...work.rows, ...open.flatMap(q => q.rows), ...finished.flatMap(q => q.rows)]);
   const asks = asksByItem(waits.data?.pages.flatMap(p => p.items) ?? []);
   const teams = groups.data?.pages ?? [];
@@ -109,7 +113,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, viewe
     (item.assignee?.type === "agent" ? item.assignee.id : undefined);
   const group = (item: Item) => item.department_id ?? (item.assignee?.type === "department" ? item.assignee.id : undefined);
   const goal = (item: Item) => item.root_id ?? item.id;
-  const mine = (item: Item) => viewer.writable && !item.closed_at && (!!item.approval_review || approves(item) ||
+  const mine = (item: Item) => viewer.canRespond(item.approval_review) && !item.closed_at && (!!item.approval_review || approves(item) ||
     item.local_wait?.reason === "review" || !!asks.get(item.id)?.some(ask => canAnswer(ask, viewer.member, item.unknown_review)));
 
   const every = [...items.values()];
