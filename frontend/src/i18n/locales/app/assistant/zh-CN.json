@@ -1604,6 +1604,7 @@
   "The spending limit for this work was reached.": "已达这项工作的支出上限。",
   "The stored credential is missing. Reconnect or delete this service.": "存储的凭据缺失。请重新连接或删除此服务。",
   "The text was saved, but the agent wasn’t told.": "内容已保存，但未能通知智能体。",
+  "The text was saved. We couldn’t confirm whether the agent got it.": "内容已保存，但无法确认智能体是否已收到。",
   "The work changed. Review the latest version before trying again.": "工作已更新。请查看最新版本后重试。",
   "The work stays paused. The agent gets the new text on its next run.": "工作将保持暂停。智能体下次运行时会收到新内容。",
   "The workspace": "工作区",

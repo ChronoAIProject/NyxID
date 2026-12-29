@@ -299,6 +299,9 @@ worker. A requested restart ends an active run and offers the item again.
 A paused run stays paused even with `restart: true`. Its message waits for
 the next briefing, as does a message to a run without live guidance.
 Without either run, skip the message. The next briefing has the saved text.
+After a lost reply, a matching read confirms the saved text alone. An
+explicit retry repeats the original edit, revision and restart choice with
+the same key so the save and the message each keep their own request key.
 
 ### Recurring work
 
