@@ -174,6 +174,8 @@ read and only the changed title, goal or acceptance criteria. Seal those
 exact values and the restart choice. Show them in full before submission.
 Refuse proposed text with credentials or with characters that hide or
 reorder it.
+Allow the joiners and variation selectors that emoji and some scripts
+need, at most two in a row.
 Auto and Full access show a single button. Ask every time requires an
 approval card. The approval itself sends the request when the mode calls for
 approval. In other modes the person uses a single action button.

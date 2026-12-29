@@ -195,12 +195,39 @@ pub(in crate::services::assistant_workspaces) fn valid_department_text(
             true => Cow::Owned(t.replace(flag, " ")),
             false => t,
         });
-    text.chars().count() <= max
-        && !team::looks_secret(text)
-        && !plain.chars().any(|c| {
-            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
-        })
+    text.chars().count() <= max && !team::looks_secret(text) && !hides(&plain)
+}
+
+/// A name that a person reads inside the page's own sentence.
+pub(in crate::services::assistant_workspaces) fn visible_name(name: &str, max: usize) -> bool {
+    valid_department_text(name, max)
+        && !name.contains("whsec_")
+        && guild_client::contract::common::name_problem(name).is_none()
+}
+
+/// Whether a person would miss a part of the text or read it in another order.
+fn hides(text: &str) -> bool {
+    // Emoji and several scripts need joiners and variation selectors. One
+    // selector and one joiner can follow a character; a longer row hides data.
+    let mut row = 0;
+    text.chars().any(|c| {
+        row = match c {
+            '\u{180b}'..='\u{180d}'
+            | '\u{180f}'
+            | '\u{200c}'
+            | '\u{200d}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0100}'..='\u{e01ef}' => row + 1,
+            _ => 0,
+        };
+        row > 2
+            || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}'
+                | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e00ff}' | '\u{e01f0}'..='\u{e0fff}')
+    })
 }
 
 fn distinct(items: &[String]) -> bool {

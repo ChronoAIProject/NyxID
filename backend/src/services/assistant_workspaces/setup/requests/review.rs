@@ -11,12 +11,6 @@ pub(crate) enum Decision {
     Decline,
 }
 
-fn label(name: &str) -> bool {
-    schema::valid_department_text(name, 100)
-        && !name.contains("whsec_")
-        && guild_client::contract::common::name_problem(name).is_none()
-}
-
 // Session failures must still reject the review. A failed Guild read blocks
 // approval of this list but leaves the owner free to reload or decline it.
 async fn read<T: serde::de::DeserializeOwned>(
@@ -45,7 +39,7 @@ async fn name(
     }
     Ok(read::<Named>(state, person, call)
         .await?
-        .filter(|r| r.id == expected && label(&r.name))
+        .filter(|r| r.id == expected && schema::visible_name(&r.name, 100))
         .map(|r| r.name))
 }
 
@@ -144,7 +138,7 @@ async fn resolve(
             // Only a complete answer without this computer means that it is
             // not registered. All other cases are a failed read.
             match found {
-                Some(Some(r)) if label(&r.name) => {
+                Some(Some(r)) if schema::visible_name(&r.name, 100) => {
                     entry.review["runtime"] = json!({"source":"owned","name":r.name,"id":r.id});
                 }
                 Some(None) => {
@@ -173,7 +167,7 @@ async fn resolve(
             }
             if let Some(current) = read::<Department>(state, person, call).await?
                 && &current.id == department_id
-                && label(&current.name)
+                && schema::visible_name(&current.name, 100)
                 && (1..=HIGHEST).contains(&current.revision.0)
             {
                 entry.review["current_revision"] = json!(current.revision);

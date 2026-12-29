@@ -374,6 +374,34 @@ async fn hidden_review_text_is_rejected_with_safe_field_paths() {
             100
         ));
     }
+    for good in [
+        "می\u{200c}خواهم",
+        "❤\u{fe0f}\u{200d}🔥 1\u{fe0f}\u{20e3}",
+        "👩🏽\u{200d}💻",
+        "葛\u{e0100}城市",
+        "क्\u{200d}ष",
+    ] {
+        assert!(schema::valid_department_text(good, 100), "{good}");
+        assert!(schema::visible_name(good, 100), "{good}");
+    }
+    for hidden in [
+        "\u{200b}",
+        "\u{2060}",
+        "\u{feff}",
+        "\u{ad}",
+        "\u{3164}",
+        "\u{206a}",
+        "\u{e01f0}",
+        "\u{fe00}\u{fe01}\u{fe02}",
+        "\u{200d}\u{200c}\u{200d}",
+        "\u{e0100}\u{e0101}\u{e0102}",
+    ] {
+        let bad = format!("Ship{hidden}it");
+        assert!(!schema::valid_department_text(&bad, 100), "{bad:?}");
+    }
+    for bad in ["whsec_name", "two\nlines", "", "nyxid_ag_name"] {
+        assert!(!schema::visible_name(bad, 100), "{bad:?}");
+    }
     let nested = format!("\u{1f3f4}\u{e0067}{}\u{e0062}", flag("gbeng"));
     for bad in [flag("hidden"), flag("gbeng")[4..].to_owned(), nested] {
         assert!(!schema::valid_department_text(&bad, 100));

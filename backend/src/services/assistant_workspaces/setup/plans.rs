@@ -98,12 +98,7 @@ pub(super) async fn app_name(db: &Database, client: Option<&str>) -> Result<Stri
         client
             .get_str("client_name")
             .ok()
-            .filter(|s| {
-                !s.is_empty()
-                    && schema::valid_department_text(s, 100)
-                    && guild_client::contract::common::name_problem(s).is_none()
-                    && !s.contains("whsec_")
-            })
+            .filter(|s| !s.is_empty() && schema::visible_name(s, 100))
             .unwrap_or("A connected app")
             .to_owned()
     } else {
