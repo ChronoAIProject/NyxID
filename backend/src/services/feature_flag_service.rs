@@ -4430,6 +4430,7 @@ mod tests {
                 "assistant:guild",
                 "assistant:workspaces",
                 "assistant:workspace-setup",
+                "assistant:workspace-requests",
                 "assistant:workspace-templates",
                 "assistant:workspace-cma-agents",
                 "assistant:workspace-org-agents",
