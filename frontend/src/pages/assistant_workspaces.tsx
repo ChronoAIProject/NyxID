@@ -13,6 +13,7 @@ import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible, ServiceWait } from "@/components/assistant/workspace-capacity";
 import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
 import { WorkCost, WorkSearch } from "@/components/assistant/workspace-work";
+import { WORKSPACE_TAB_WIDTH } from "@/components/assistant/ui/surfaces";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { WorkspaceReply } from "@/components/assistant/workspace-guidance";
 import { WorkReview } from "@/components/assistant/workspace-reviews";
@@ -218,7 +219,7 @@ export function WorkspacesPage() {
   const user = useAuthStore((s) => s.user?.id);
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
-  const { workspace, item, ask, comment, recurring, board: tasks } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { workspace, item, ask, comment, recurring, map } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   if (!user || !enabled) return <p role="status" className={secondary}>{translateUi("Workspaces are not enabled for this account.")}</p>;
   const session = { user, revision: getAssistantIdentityRevision() };
   if ((workspace !== undefined && !schema.workspaceId.safeParse(workspace).success) ||
@@ -236,7 +237,8 @@ export function WorkspacesPage() {
       <Workspace board={{ ...session, workspace }} recurring />
     </RecurringReview></WorkspaceChats>;
   }
-  return <WorkspaceChats><div className={`mx-auto w-full space-y-6 [overflow-wrap:anywhere] ${workspace && tasks && !item ? "max-w-[104rem]" : "max-w-5xl"}`}>
+  const width = workspace && (map || !item) ? WORKSPACE_TAB_WIDTH : "max-w-5xl";
+  return <WorkspaceChats><div className={`mx-auto w-full space-y-6 [overflow-wrap:anywhere] ${width}`}>
     {setup && <PendingSetups key={JSON.stringify([user,session.revision,workspace])} owner={user} revision={session.revision} workspace={workspace} />}
     {workspace ? <Workspace key={JSON.stringify([user,session.revision,workspace])} board={{ ...session, workspace }} item={item} /> : <Directory key={JSON.stringify(session)} session={session} />}
   </div></WorkspaceChats>;
@@ -423,7 +425,7 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
     {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
       <WorkspaceMap organization={directory.data?.organizations[info.data.owner.id ?? ""]} board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
         work={work} workspace={info.data} role={role} label={label} problem={problem}
-        header={<><div className="min-w-0 flex-1"><div className={secondary}>{ownerLabel(info.data.owner)}{role && ` · ${label(role)}`}{info.data.state !== "active" && ` · ${label(info.data.state)}`}</div>
+        header={<><div className="min-w-0"><div className={secondary}>{ownerLabel(info.data.owner)}{role && ` · ${label(role)}`}{info.data.state !== "active" && ` · ${label(info.data.state)}`}</div>
           <h1 className={heading}>{info.data.name}</h1></div><BoardSwitch workspace={board.workspace} map /></>}
         back={<Back>{translateUi("Workspaces")}</Back>} />
     </Suspense> : <BoardView board={board} item={item} recurring={recurring} work={work} initial={work.data?.pages[0]?.as_of}
@@ -726,7 +728,7 @@ function NeedsYou({ board, rows, partial, retry }: {
     {!open && <p className={`pb-3 ${secondary}`}>{translateUi("Nothing needs you right now")}</p>}
     <ol aria-label={translateUi("Needs you")}>
       {rows.map(row => <li key={row.ask_id ?? row.approval_review?.card} className="flex flex-wrap items-center gap-3 border-t border-line py-3">
-        <div className="min-w-0 flex-1 space-y-1">
+        <div className="min-w-0 flex-1 space-y-1 [&>p]:max-w-[80ch]">
           <p className="type-body-strong"><bdi>{needSentence(row)}</bdi></p>
           {row.title && <p className="type-secondary"><bdi>{row.key} · {row.title}</bdi></p>}
           <p className={secondary}>
@@ -802,7 +804,7 @@ function ItemLink({ board, item, picker, writable }: { board: Board; item: Item;
   const away = offlineAssignee(item, picker);
   return <div className="flex min-w-0 flex-wrap items-center gap-x-2 border-b border-hairline">
     <Link to={route} search={{ workspace: board.workspace, item: item.id }} className="flex min-w-0 flex-1 items-center gap-3 py-3.5 hover:bg-overlay">
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-1 [&>*]:max-w-[80ch]">
         <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
         <p className={secondary}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
         {away && <OfflineWork label={away} until={item.unclaimed_until} />}

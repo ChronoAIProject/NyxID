@@ -217,6 +217,26 @@ afterEach(() => {
   useAuthStore.setState({ user: null });
 });
 
+it("keeps the workspace tabs equally wide and the directory and work details narrow", () => {
+  const wide = "max-w-[104rem]";
+  const narrow = "max-w-5xl";
+  for (const [search, width] of [
+    [{ workspace }, wide],
+    [{ workspace, board: 1 }, wide],
+    [{ workspace, activity: 1 }, wide],
+    [{ workspace, map: "team" }, wide],
+    [{ workspace, map: "work", item }, wide],
+    [{ workspace, item }, narrow],
+    [{ workspace, board: 1, item }, narrow],
+    [{}, narrow],
+  ] as const) {
+    Object.assign(location, { workspace: undefined, board: undefined, activity: undefined, map: undefined, item: undefined }, search);
+    const { container, unmount } = show();
+    expect.soft(container.querySelector(".mx-auto.w-full"), JSON.stringify(search)).toHaveClass(width);
+    unmount();
+  }
+});
+
 const schedule = {
   id: "trg_00000000000000000000000001", revision: 3, name: "Daily triage", originator: member, enabled: true,
   title: "Check issues", goal: "Pick unclaimed issues", assignee: editor, cron: "30 2 * * *", time_zone: "America/New_York",
@@ -447,7 +467,9 @@ it("says that a review link was already confirmed and shows the recurring work",
     : q.has("proposal") ? { confirmed_at: "2026-12-26T14:00:00Z" } : { items: [schedule] });
   show();
   expect(await screen.findByText("You already confirmed this change. It won’t be applied again.")).toBeVisible();
-  expect(await screen.findByText("Daily triage")).toBeVisible();
+  const recurring = await screen.findByText("Daily triage");
+  expect(recurring).toBeVisible();
+  expect(recurring.closest(".mx-auto.w-full")).toHaveClass("max-w-[104rem]");
   expect(screen.queryByText(/This review is unavailable/)).toBeNull();
   expect(actions).toEqual([]);
 });

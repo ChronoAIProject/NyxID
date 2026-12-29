@@ -15,6 +15,7 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { GithubIssues, GithubProposal } from "./workspace-github-issues";
+import { WORKSPACE_TAB_WIDTH } from "./ui/surfaces";
 import { ApiError } from "@/lib/api-error";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { mayReceiveWork, recurring, recurringReview, type Actor, type Agent, type Department, type Recurring, type RecurringOp } from "@/schemas/assistant_workspaces";
@@ -95,7 +96,7 @@ export function RecurringReview({ board, proposal, children }: { board: Board; p
     search={{ workspace: board.workspace }}>{t("Open workspace")}</Link>;
   if (submit.isSuccess) return <div className="space-y-4"><p role="status">{t("Recurring work updated.")}</p>{back}</div>;
   if (review.isPending) return <p role="status">{t("Loading…")}</p>;
-  if (review.isSuccess && "confirmed_at" in review.data) return <div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
+  if (review.isSuccess && "confirmed_at" in review.data) return <div className={`mx-auto w-full ${WORKSPACE_TAB_WIDTH} space-y-6 [overflow-wrap:anywhere]`}>
     <p role="status">{t("You already confirmed this change. It won’t be applied again.")}</p>
     {submit.isError && <p role="alert">{problem(submit.error)}</p>}
     {children}

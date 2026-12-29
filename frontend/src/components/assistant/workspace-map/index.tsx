@@ -2,11 +2,10 @@ import { useAskTime } from "@/lib/assistant/workspace-question";
 import { offMessage, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ListTree, MessageCircleOff, Network } from "lucide-react";
+import { MessageCircleOff } from "lucide-react";
 import { WorkspaceAgentChat } from "../workspace-chat";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
-import { useMediaQuery } from "@/hooks/use-media-query";
 import { useOpenWorkspaceChat } from "../workspace-chat-context";
 import { ApiError } from "@/lib/api-error";
 import {
@@ -25,6 +24,7 @@ import { myAsk, teamModel } from "./model";
 import { WorkspaceStop } from "../workspace-stop";
 import { WorkCost } from "../workspace-work";
 import { TeamDiagram } from "./team";
+import { useMapView } from "./view";
 import { WorkDiagram } from "./work";
 
 type Props = {
@@ -54,8 +54,7 @@ function CreateDepartment({ board, ...props }: Omit<React.ComponentProps<typeof 
 export default function WorkspaceMap({ board, workspace, organization, work, role, mode, tree, selected, header, back, problem, label }: Props) {
   const id = board.workspace;
   const navigate = useNavigate();
-  const desktop = useMediaQuery("(min-width: 768px)");
-  const outline = tree || !desktop;
+  const { outline, toggle } = useMapView(tree);
   const [create, setCreate] = useState(false);
   const canChat = !!useOpenWorkspaceChat();
   const isTeam = mode === "team";
@@ -145,9 +144,9 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       </NativeSelect>
     </div>}
   </>;
-  const actions = desktop && <Button variant="text" asChild>
+  const actions = toggle && <Button variant="text" asChild>
     <Link to={route} search={{ ...search, tree: tree ? undefined : true }}>
-      {outline ? <><Network />{t("Graph view")}</> : <><ListTree />{t("Tree view")}</>}
+      {toggle}
     </Link>
   </Button>;
   const main = isTeam ? groups : item ? plans : null;
