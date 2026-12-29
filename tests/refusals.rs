@@ -674,6 +674,11 @@ async fn an_answer_must_be_about_the_question() {
     };
     assert_eq!(confirm(json!({})).await, Ok(()));
     assert_eq!(
+        confirm(json!({"iss":"https://other.test"})).await,
+        Err(useless(200))
+    );
+    assert_eq!(confirm(json!({"exp":now()})).await, Err(useless(200)));
+    assert_eq!(
         confirm(json!({ "sub": OWNER })).await,
         Err(Refusal::Subject.into())
     );
