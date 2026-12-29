@@ -88,7 +88,10 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
       <h3 className="type-body-strong text-foreground"><bdi>{agent.name}</bdi> · {kindName(agent.kind)}</h3>
       <p className="type-body text-foreground">{agent.job}</p>
       <p>{t("Workspace members will see this description. The model and skill names stay private.")}</p>
-      {agent.kind === "connected" ? <>
+      {agent.department ? <>
+        <p>{t("Department")} · <bdi>{agent.department.name}</bdi></p>
+        <Grants access={agent.added} />
+      </> : agent.kind === "connected" ? <>
         <p>{t("Agent key ID")} · <bdi>{agent.id}</bdi></p>
         <p>{t("Starts when its runner is connected")} {t("Agents on this computer can also give work to this workspace.")}</p>
       </> : <p>{t("NyxBot can use your account and give work to other agents.")}</p>}
@@ -99,11 +102,11 @@ export function TeamAccess({ card, owner }: { card: Proposal; owner: string }) {
         {t("For incoming workspace work, this agent can use its permissions and spend credits without asking you first, even when another agent assigns the work. Protected connections can still require approval.")}
       </p>}
       {agent.model && <p>{t("Model")} · {agent.model}</p>}
-      <details open={agent.existing.all_services || agent.existing.all_nodes}>
+      {!agent.department && <details open={agent.existing.all_services || agent.existing.all_nodes}>
         <summary className="cursor-pointer type-secondary-emphasis text-foreground">{t("Existing access")}</summary>
         <Grants access={agent.existing} />
-      </details>
-      {(agent.added.services.length > 0 || agent.added.skills.length > 0 || agent.added.machines.length > 0) &&
+      </details>}
+      {!agent.department && (agent.added.services.length > 0 || agent.added.skills.length > 0 || agent.added.machines.length > 0) &&
         <div className="text-foreground"><h4 className="type-secondary-emphasis">{t("Requested access")}</h4><Grants access={agent.added} /></div>}
     </section>)}
   </div>;
@@ -118,6 +121,13 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
   const access = form.watch("access");
   const changed = (!!mode && mode !== agent.mode) || access !== (agent.access ?? "owner");
   const confirmed = card.confirmed_agents.includes(agent.ref);
+  const role = card.open_roles?.find(r => r.ref === agent.ref);
+  if (role) return <>
+    <SheetTitle>{t("Open role")} · <bdi>{role.title}</bdi></SheetTitle>
+    <p className="my-3 type-body">{role.job}</p>
+    <p className="type-secondary">{role.needs.join(" · ")}</p>
+    {submit && <Button variant="quiet" onClick={edit} disabled={pending}>{t("Replace agent")}</Button>}
+  </>;
   const assigners = agent.assigners.map(ref => {
     const name = card.agents.find(a => a.ref === ref)!.name;
     return ref === card.plan.coordinator ? t("{{name}} (coordinator)", { name }) : t("{{name}} (lead)", { name });

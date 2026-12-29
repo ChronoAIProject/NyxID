@@ -84,7 +84,7 @@ describe("workspace event notices", () => {
       "Mara answered your question", "Mara 回答了你的问题", "Mara 回答了你的問題"],
     ["A workspace member answered your question. “One review”", "reply", "neutral",
       "Your workspace question was answered", "你的工作区问题已获答复", "你的工作區問題已獲回覆"],
-    ["Your question about the workspace “Store” was passed on. Workspace agent “Mara” had no credit available.", "reply", "neutral",
+    ["Your question about the workspace “Store” was passed on.", "reply", "neutral",
       "Your workspace question was passed on", "你的工作区问题已转交", "你的工作區問題已轉交"],
     ["Your question about “Prices” was canceled.", "reply", "neutral",
       "Your workspace question was canceled", "你的工作区问题已取消", "你的工作區問題已取消"],
@@ -97,6 +97,17 @@ describe("workspace event notices", () => {
       await appI18n.changeLanguage(language);
       expect(describeEventNotice(detail)).toEqual({ kind, tone, summary, detail });
     }
+  });
+
+  it.each([
+    ["en", "Workspace agent “Mara” · Not enough credits"],
+    ["zh-CN", "工作区智能体“Mara” · 额度不足"],
+    ["zh-TW", "工作區代理程式「Mara」 · 額度不足"],
+  ])("keeps the previous agent and translates the reason in %s", async (locale, reason) => {
+    await appI18n.changeLanguage(locale);
+    const sentence = "Your question about the workspace “Store” was passed on.";
+    const notice = describeEventNotice(sentence + " Workspace agent “Mara” had no credit available.");
+    expect(notice).toMatchObject({ kind: "reply", tone: "neutral", detail: sentence + "\n" + reason });
   });
 
   it("takes the action only from outside a quoted title or name", () => {
@@ -124,6 +135,16 @@ describe("workspace event notices", () => {
     const coded = describeEventNotice(question + " The choices are “A”, “B”.\nTo answer, start with Q0123456789 and a space. Your exact words go to the workspace. This code works for 7 days.\nAnswer here: https://app.test" + path);
     expect(coded).toMatchObject({ tone: "warning", answerHref: path });
     expect(coded.detail).toContain("Q0123456789");
+    const moved = describeEventNotice(question + " This is part of “Goal”.\nThe question moved. The previous recipient needed a person to answer. Agent note: “Choose <size>”\nNyxBot can’t answer for you. Answer here: https://app.test" + path);
+    expect(moved.answerHref).toBe(path);
+    expect(moved.detail).toContain(goal);
+    expect(moved.detail).toContain("Choose <size>");
+    expect(moved.detail).toContain(language === "en" ? "A person needs to decide." : "需要");
+    expect(moved.detail).not.toContain("previous recipient");
+    const sent = describeEventNotice("Your question about “Which?” was passed on. Workspace agent “Lin” needed a person to answer. Agent note: “Choose B”");
+    expect(sent.detail).toContain("Lin");
+    expect(sent.detail).toContain("Choose B");
+    expect(sent.detail).toContain(language === "en" ? "A person needs to decide." : "需要");
     expect(coded.detail).toContain("“A”, “B”");
     if (language !== "en") expect(coded.detail).not.toContain("The choices are");
     expect(coded.detail).not.toContain("https://");

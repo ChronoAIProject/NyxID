@@ -707,11 +707,22 @@ units continue. The pass diagnostic includes `failing_units` for the latest batc
 a query/cursor error has no invented count. Claim loops exclude failed identities only
 within that pass. Existing leases, retry times and expiry rotation remain authoritative.
 More poison rows than a selection cap can still defer healthy work in non-rotating
-steps and are reported as failures. No retry fields or indexes are added. Live claims,
+steps and are reported as failures. Live claims,
 pending journals, expiry quiet periods and retry backoff are waits, not failing units; provider read
 outages and malformed documents are failures. Old replicas ignore the additive status
 count and retain their existing batch behavior; rolling updates and rollback need no
 operator action. No amount, financial fence, receipt or evidence rule changes.
+
+[Background indexes](DEPLOYMENT.md#automatic-setup) cover active settlement
+objects on grants and allowance periods, including locks without timestamps.
+The grant journal index orders pending issuance and terminal events by creation
+time and grant ID. A missing journal timestamp matches an explicit null.
+Terminal release recovery selects released failed or abandoned meters with
+unsettled funding and sorts them by update time. Each read works while its
+index builds. Settlement retries use the existing status and release index
+with the same retry and finalization deadlines. The read checks one extra
+candidate for ties at the batch boundary. If candidates tie on both dates,
+recovery uses the original deadline query and limit to select the batch.
 
 Provider maintenance uses the same per-unit isolation for tax profiles, service and
 machine prices, usage emission/comparison, wallet balances and rate-cache publication.
@@ -754,7 +765,9 @@ increase database reads. [Investigating held settlement](CMA_BILLING.md#investig
 
 The [automatic verification worker](ENV.md#automatic-verification) checks
 the ledger and its anchor once per run, including when it walks multiple
-audit chunks. Each chunk publishes its own cursor and status.
+audit chunks. Each chunk publishes its own cursor and status. The partial
+`audit_log_ledger_anchor` index selects the latest anchor by audit sequence.
+It includes only anchor events with a present sequence.
 
 Automatic and manual chain verification discard losing `Ok` scans, always log a local
 `Broken` at error level and retry its publication up to three times (on conflict,
@@ -913,9 +926,11 @@ budget. The lower-priority metadata sweep follows open/recovery orders and
 precedes recent-payment observations, with at most 64 rows and a 20-second
 budget per pass. No exact wall-clock propagation guarantee exists across
 provider failures, process interruption or maintenance lease contention.
-The recovery sweep scans the shared Stripe-purchase index range under that
-bounded budget, with the inline path primary; dedicated partial indexes are a
-pre-volume scaling item alongside Stripe Sandbox acceptance.
+The recovery and metadata sweeps share a partial index on open orders and
+pending capture or resync work. Separate partial indexes cover payment dates
+for recent observations and verification deadlines for activated wallets.
+All three build through [background setup](DEPLOYMENT.md#automatic-setup).
+The sweeps retain their eligibility checks and ordering during index builds.
 
 Capture runs before one-shot drift repair. A duplicate caller or metadata sweep
 cannot consume repair while capture remains pending; backed-off capture rows wait

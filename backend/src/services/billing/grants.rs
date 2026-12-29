@@ -667,18 +667,7 @@ pub async fn recover_unledgered_events(
     super::exact_migration::require_ready(db).await?;
     let grants: Vec<bson::Document> = db
         .collection::<bson::Document>(CREDIT_GRANTS)
-        .find(doc! {
-            "$or": [
-                { "issued_ledgered_at": Bson::Null, "transfer_origin": Bson::Null },
-                {
-                    "status": { "$in": ["expired", "revoked"] },
-                    "$or": [
-                        { "terminal_ledgered_at": Bson::Null },
-                        { "terminal_ledgered_at": { "$exists": false } },
-                    ],
-                },
-            ],
-        })
+        .find(super::recovery_indexes::pending_grant_events())
         .sort(doc! {"created_at":1,"_id":1})
         .limit(recovery_batch::limit(LEDGER_RECOVERY_BATCH))
         .await?

@@ -134,6 +134,7 @@ export type NyxAgentChannelOrigin = z.infer<typeof nyxAgentChannelOriginSchema>;
 export const nyxAgentConversationSchema = z.object({
   /** Server-authored privacy boundary for the specialist handoff UI. */
   handoff_eligible: z.boolean().optional(),
+  workspace_review: z.boolean().optional(),
   id: conversationId,
   title: z.string(),
   platform_thread: platformThreadSchema.nullish(),
@@ -320,7 +321,10 @@ export const keyServiceReviewSchema = z.object({
 export type KeyServiceReview = z.infer<typeof keyServiceReviewSchema>;
 
 /** Why an action card was raised: its risk, the access mode that asked, and which policy. */
+export const cardLinesSchema = z.array(z.object({ template: z.string(), name: z.string(), detail: z.string() }));
+export type CardLines = z.infer<typeof cardLinesSchema>;
 export const nyxAgentActionConfirmationSchema = z.object({
+  presentation: z.object({ lines: cardLinesSchema, identifiers: z.array(z.string()) }).nullish(),
   mandatory: z.literal("zoho_lark_archive").nullish().catch(undefined),
   key_request: z.object({
     name: z.string().min(1),
@@ -415,6 +419,8 @@ export const nyxAgentAcknowledgementSchema = skillUpdateSchema.extend({
     supported: z.boolean(), catalog_service_id: z.string().optional(), service_slug: z.string().optional(),
     reason: z.string().optional(), instructions: z.string().optional(),
   }).nullish(),
+  workspace_arguments: z.string().nullish(),
+  review_ids: z.array(z.string()).optional(),
   creation_turn_id: z.string().nullish(),
   /** The tool call (turn activity) this card or receipt belongs to. */
   activity_id: z.string().nullish(),

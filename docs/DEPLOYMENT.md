@@ -446,10 +446,12 @@ stamp and release-integrity manifest.
 
 On a push to `main`, Publish Images can take the linux/amd64 server binary
 from the second parent of a two-parent merge. The parent and merge must
-have identical Git trees. Both workflows use the repo root, `backend/Dockerfile`,
-the default runtime target and the same Cargo build arguments. The newest matching
-`publish-dev-images.yml` push to `dev` must succeed in this repository and
-record one backend digest for that attempt. Publish Images inspects the
+have identical Git trees. If that parent was not itself pushed to `dev`, the
+merge commit that brought it there counts, provided it has the same tree and is
+among the newest 100 commits of `dev`. Both workflows use the repo root,
+`backend/Dockerfile`, the default runtime target and the same Cargo build
+arguments. The newest matching `publish-dev-images.yml` push to `dev` must
+succeed in this repository and record one backend digest for that attempt. Publish Images inspects the
 image by digest and checks its platform, full revision label and runtime
 stamp. Only the source of the server COPY changes. BuildKit skips the unused
 Rust stages and builds the credential bundle and runtime with the main
@@ -1530,8 +1532,12 @@ query strings.
   send to reply, excluding [pool checkout](#mongodb-pool-saturation). It
   skips `getMore`, which change streams and tailable cursors use to wait for
   new data up to their await time; a slow query still reports its initial
-  command. This warning omits database and collection names, command
-  contents, replies and error details.
+  command. When the start event matches, the warning includes the collection
+  name (up to 96 ASCII letters, digits, dots, underscores or hyphens). For
+  aggregates, `stages` lists the first two pipeline operators in order, each
+  a dollar sign followed by up to 32 ASCII letters or digits. Invalid fields
+  are omitted. The warning excludes database names, stage arguments, filters,
+  replies and error details.
 
 ### Audit Log
 

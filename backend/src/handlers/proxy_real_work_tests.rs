@@ -738,6 +738,7 @@ async fn admission_commands_live_platform_model() {
     }
     // Authentication through the final send guards, including both consent
     // and owner route persistence. Pool scheduling can vary the depth.
-    assert!(observed.started.len() <= 304, "{observed:?}");
+    // Two reads look for another connection to the same platform model.
+    assert!(observed.started.len() <= 306, "{observed:?}");
     eprintln!("{observed:?}");
 }

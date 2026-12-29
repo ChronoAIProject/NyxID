@@ -1337,6 +1337,7 @@ async fn planning_facts_are_loaded_from_the_item_not_from_user_input_or_extra_fi
         ("completed", false),
         ("working", true),
         ("future_status", true),
+        ("new_final", false),
         ("failed", false),
         ("rejected", false),
         ("canceled", false),
@@ -1355,7 +1356,7 @@ async fn planning_facts_are_loaded_from_the_item_not_from_user_input_or_extra_fi
             ),
             (
                 format!("work-items/{PARENT}"),
-                json!({"status":status,"goal":"private"}),
+                json!({"status":status,"goal":"private","closed_at":(status=="new_final").then_some("2026-01-01T00:00:00Z")}),
             ),
         ] {
             Mock::given(method("GET"))
@@ -1977,6 +1978,140 @@ async fn map_rejects_invalid_targets_oversize_and_looping_pages_and_projects_ope
         } else {
             assert_eq!(result, Err(operations::Error::Unavailable));
         }
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_ask_reads_show_when_and_where_the_request_moves() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let from = json!({"type":"member","id":MEMBER});
+    let created = "2026-12-24T00:00:00Z";
+    let deadline = "2026-12-24T01:00:00Z";
+    let ask = json!({"id":ASK,"work_item_id":ITEM,"from":from,"to":{"type":"agent","id":AGENT},
+        "state":"open","body":{"kind":"question","text":"Ready?","choices":[]},
+        "created_at":created,"escalates_at":deadline});
+    Mock::given(path(format!("/v1/workspaces/{WS}/asks")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[ask]})))
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/v1/workspaces/{WS}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":WS,"name":"Studio","revision":3,"state":"active",
+            "owner":{"type":"person","id":auth.user_id},"escalation_contact":MEMBER
+        })))
+        .mount(&server)
+        .await;
+    for query in [
+        json!({"view":"waits","workspace":WS}),
+        json!({"view":"questions","workspace":WS,"item":ITEM}),
+    ] {
+        let read = serde_json::from_value(query).unwrap();
+        let page = operations::read(&state, person, read).await.unwrap();
+        let row = &page["items"][0];
+        assert_eq!(row["from"], from);
+        assert_eq!(row["created_at"], created);
+        assert_eq!(row["escalates_at"], deadline);
+    }
+    let read = serde_json::from_value(json!({"view":"workspace","workspace":WS})).unwrap();
+    let place = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(place["escalation_contact"], MEMBER);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn set_review_patches_only_the_policy_at_the_seen_revision() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let agent = json!({"type":"agent","id":AGENT});
+    let member = json!({"type":"member","id":MEMBER});
+    let change = |reviewer: &Value| json!({"kind":"set_review","item":ITEM,"revision":7,"reviewer":reviewer});
+    for bad in [&member, &json!({"type":"me","id":MEMBER})] {
+        assert!(
+            serde_json::from_value::<operations::Change>(json!({
+                "workspace":WS,"key":Uuid::new_v4(),"action":change(bad)
+            }))
+            .is_err()
+        );
+    }
+    Mock::given(path("/v1/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "subject":auth.user_id,"person_present":true,
+            "memberships":[{"workspace_id":WS,"member_id":MEMBER,"role":"member"}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    for (choice, policy) in [
+        (agent.clone(), json!({"type":"reviewer","reviewer":agent})),
+        (
+            json!({"type":"me"}),
+            json!({"type":"reviewer","reviewer":member}),
+        ),
+        (json!({"type":"none"}), json!({"type":"none"})),
+    ] {
+        let key = Uuid::new_v4();
+        let request = request_change(change(&choice), key);
+        let result = operations::change(&state, person, request).await.unwrap();
+        assert_eq!(result, json!({"ok":true}));
+        let calls = server.received_requests().await.unwrap();
+        let sent = calls.last().unwrap();
+        assert_eq!(sent.headers["if-match"], r#""7""#);
+        assert_eq!(sent.headers["idempotency-key"], key.to_string());
+        assert_eq!(sent.body_json::<Value>().unwrap(), json!({"review":policy}));
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn set_review_returns_public_refusals() {
+    use operations::Error;
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let invalid = json!({"code":"invalid_request","errors":[{"field":"/review/reviewer/id","message":"private"}]});
+    for (status, body, expected) in [
+        (412, json!({"code":"changed"}), Error::Changed),
+        (
+            409,
+            json!({"code":"invalid_state"}),
+            Error::Reason(StatusCode::CONFLICT, "invalid_state"),
+        ),
+        (
+            409,
+            json!({"code":"not_independent"}),
+            Error::Reason(StatusCode::CONFLICT, "not_independent"),
+        ),
+        (
+            400,
+            invalid.clone(),
+            Error::Reason(StatusCode::BAD_REQUEST, "reviewer_unavailable"),
+        ),
+        (
+            422,
+            invalid,
+            Error::Reason(StatusCode::UNPROCESSABLE_ENTITY, "reviewer_unavailable"),
+        ),
+        (403, json!({"code":"refused"}), Error::Refused),
+    ] {
+        server.reset().await;
+        Mock::given(method("PATCH"))
+            .and(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}")))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        let action = json!({"kind":"set_review","item":ITEM,"revision":7,
+            "reviewer":{"type":"agent","id":AGENT}});
+        let result =
+            operations::change(&state, person, request_change(action, Uuid::new_v4())).await;
+        assert_eq!(result, Err(expected));
     }
     state.db.drop().await.unwrap();
 }
@@ -2761,3 +2896,194 @@ async fn board_costs_exclude_siblings_and_do_not_total_a_hidden_part() {
     state.db.drop().await.unwrap();
 }
 mod page_reads;
+
+#[tokio::test]
+async fn directed_comment_checks_version_and_never_retries_without_the_recipient() {
+    for modern in [false, true] {
+        let server = MockServer::start().await;
+        let (state, auth) = fixture(&server.uri()).await;
+        let person = Person::authenticated(&auth).unwrap();
+        let mut ready = json!({"status":"ready"});
+        if modern {
+            ready["version"] = json!("1.0.0-draft.10");
+        }
+        Mock::given(path("/readyz"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ready))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resource = format!("/v1/workspaces/{WS}/work-items/{ITEM}/comments");
+        Mock::given(method("POST"))
+            .and(path(&resource))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_json(json!({"code":"invalid_request"})),
+            )
+            .expect(u64::from(modern))
+            .mount(&server)
+            .await;
+        let action = json!({"kind":"comment","item":ITEM,"text":"For the next run","mentioned_agents":[AGENT]});
+        let cached = operations::contract::available(&state).await;
+        assert_eq!(cached, modern);
+        let error = operations::change(
+            &state,
+            person,
+            request_change(action.clone(), Uuid::new_v4()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            if modern {
+                operations::Error::Invalid
+            } else {
+                operations::Error::Changed
+            }
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests[0].headers.get("authorization").is_none());
+        if modern {
+            assert_eq!(
+                requests[1].body_json::<Value>().unwrap()["mentioned_agents"],
+                json!([AGENT])
+            );
+            server.reset().await;
+            Mock::given(path("/readyz"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status":"ready"})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert!(!operations::contract::available(&state).await);
+        }
+        state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn comment_search_preserves_the_starting_comment_past_an_empty_page() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let start = "cmt_00000000000000000000000000";
+    Mock::given(path("/readyz"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"status":"ready","version":"1.0.0"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let resource = format!("/v1/workspaces/{WS}/work-items/{ITEM}/comments");
+    Mock::given(method("GET")).and(path(resource)).and(query_param("q","方向")).and(query_param("from_comment_id",start))
+        .respond_with(|req:&wiremock::Request| {
+            let data = if req.url.query_pairs().any(|(k,v)| k=="cursor" && v=="later") {
+                json!({"items":[{"id":"cmt_00000000000000000000000001","author":{"type":"agent","id":AGENT},
+                    "mentioned_agents":[AGENT],"text":"方向","created_at":"2026-12-28T04:00:00Z"}]})
+            } else {json!({"items":[],"next_cursor":"later"})};
+            ResponseTemplate::new(200).set_body_json(data)
+        }).expect(2).mount(&server).await;
+    let read = serde_json::from_value(
+        json!({"workspace":WS,"view":"comments","item":ITEM,"q":" 方向 ","from_comment_id":start}),
+    )
+    .unwrap();
+    let got = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(got["items"][0]["text"], "方向");
+    assert_eq!(got["items"][0]["mentioned_agents"][0], AGENT);
+    for view in ["work", "item", "agents"] {
+        let bad = serde_json::from_value(
+            json!({"workspace":WS,"view":view,"item":ITEM,"from_comment_id":start}),
+        )
+        .unwrap();
+        assert_eq!(
+            operations::read(&state, person, bad).await,
+            Err(operations::Error::Invalid)
+        );
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn work_changes_match_the_seen_revision_only_on_capable_services_and_never_retry() {
+    for newer in [false, true] {
+        let server = MockServer::start().await;
+        let (state, auth) = fixture(&server.uri()).await;
+        let person = Person::authenticated(&auth).unwrap();
+        let version = if newer {
+            "1.0.0-draft.10 4b6e66c671ba6644405fbf9e0d7ac9f6136dd6dd"
+        } else {
+            "1.0.0-draft.10 1cd818a"
+        };
+        Mock::given(path("/readyz"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-guild-version", version)
+                    .set_body_json(json!({"status":"ready","version":"1.0.0-draft.10"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        for (op, action) in [
+            (
+                "assign",
+                json!({"kind":"assign","item":ITEM,"assignee":AGENT,"revision":9}),
+            ),
+            ("start", json!({"kind":"start","item":ITEM,"revision":9})),
+            (
+                "close",
+                json!({"kind":"cancel","item":ITEM,"reason":"Stop","revision":9}),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}/{op}")))
+                .respond_with(
+                    ResponseTemplate::new(412).set_body_json(json!({"code":"revision_mismatch"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(
+                operations::change(&state, person, request_change(action, Uuid::new_v4())).await,
+                Err(operations::Error::Changed)
+            );
+        }
+        for req in server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST")
+        {
+            assert_eq!(
+                req.headers.get("if-match").map(|v| v.to_str().unwrap()),
+                newer.then_some("\"9\"")
+            );
+        }
+        state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn readiness_rechecks_a_negative_after_a_minute_and_remembers_support() {
+    let server = MockServer::start().await;
+    let (state, _) = fixture(&server.uri()).await;
+    let cache = &state.workspaces.as_ref().unwrap().contract;
+    for modern in [false, true] {
+        server.reset().await;
+        let mut ready = json!({"status":"ready"});
+        if modern {
+            ready["version"] = json!("1.0.0");
+        }
+        Mock::given(path("/readyz"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ready))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(operations::contract::available(&state).await, modern);
+        assert_eq!(operations::contract::available(&state).await, modern);
+        cache.lock().await.as_mut().unwrap().0 -= std::time::Duration::from_secs(61);
+        if modern {
+            assert!(operations::contract::available(&state).await);
+        }
+        server.verify().await;
+    }
+    state.db.drop().await.unwrap();
+}

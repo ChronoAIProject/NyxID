@@ -225,7 +225,7 @@ pub(in crate::services::guild) async fn resume(
             continue;
         }
         let w = a.read(&child).await?;
-        if !w.status.is_terminal() {
+        if !crate::services::guild::work_over(&w) {
             return Err(invalid());
         }
         let mut outcome = render::outcome(&a, &w).await?;

@@ -56,6 +56,53 @@ pub(super) async fn fixture() -> (fixtures::Fixture, Person) {
     (f, Person::authenticated(&auth).unwrap())
 }
 
+// A second person in this deployment, with an independent chat and session.
+pub(super) async fn template_recipient(state: &AppState) -> (fixtures::Fixture, Person) {
+    let owner = Uuid::new_v4().to_string();
+    state
+        .db
+        .collection(crate::models::user::COLLECTION_NAME)
+        .insert_one(crate::test_utils::test_user(
+            &owner,
+            crate::models::user::UserType::Person,
+        ))
+        .await
+        .unwrap();
+    let row = fixtures::new_orchestrator(state, &owner, "Review the team").await;
+    let chat = crate::services::assistant_acknowledgement_service::for_key(
+        &state.db,
+        &owner,
+        Some(&row.credential_api_key_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut auth = test_auth_user(&owner);
+    let session = token_service::create_session(&state.db, &owner, None, None)
+        .await
+        .unwrap();
+    auth.session_id = Some(session.session_id.parse().unwrap());
+    let person = Person::authenticated(&auth).unwrap();
+    let reader = fixtures::Fixture {
+        state: state.clone(),
+        owner,
+        nyxbot_thread: row.id.clone(),
+        row,
+        chat,
+        auth,
+    };
+    for key in [
+        flags::WORKSPACES_FLAG_KEY,
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+        flags::ASSISTANT_GUILD_FLAG_KEY,
+        flags::WORKSPACE_SETUP_FLAG_KEY,
+        flags::WORKSPACE_TEMPLATES_FLAG_KEY,
+    ] {
+        flag(&reader, key, true).await;
+    }
+    (reader, person)
+}
+
 pub(super) fn proposal_id(reference: &Value) -> &str {
     reference["proposal_id"].as_str().unwrap()
 }
@@ -190,7 +237,7 @@ fn workspace_setup_closed_shape_tree_modes_and_bounds() {
         ("/agents", json!(vec![valid["agents"][0].clone(); 33])),
         (
             "/departments",
-            json!(vec![valid["departments"][0].clone(); 13]),
+            json!(vec![valid["departments"][0].clone(); 17]),
         ),
     ] {
         let mut bad = valid.clone();
@@ -238,7 +285,7 @@ async fn workspace_setup_instructions_keep_the_owners_goal_separate_from_the_pla
     ] {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
         assert!(tool.description.contains(rule), "{name}");
-        let plan = &tool.input_schema["properties"]["plan"]["properties"];
+        let plan = &tool.input_schema["properties"]["plan"]["oneOf"][0]["properties"];
         assert_eq!(
             plan["goal"]["description"],
             "Only the owner's stated goal, lightly tidied at most."

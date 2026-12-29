@@ -3876,7 +3876,7 @@ pub async fn request_summaries(
         .collect())
 }
 
-async fn slug_names(
+pub(crate) async fn slug_names(
     db: &Database,
     agents: &[AssistantAgent],
     viewer: &str,

@@ -146,7 +146,7 @@ export function Costs(ctx: Context) {
       <strong className="type-section-heading"><Amount row={total} unit={ctx.workspace.spend_unit} /></strong>
     </div>}
     <More query={summary} label={t("Load more · {{group}}", { group: t("Workspace spend") })} />
-    {ctx.workspace.spend_unit === "credit" && <p className="type-secondary text-muted-foreground">{creditHelp()}</p>}
+    {ctx.workspace.spend_unit === "credit" && <p className="max-w-[80ch] type-secondary text-muted-foreground">{creditHelp()}</p>}
     {available && (ctx.workspace.spend_unit === "credit"
       ? <p className="type-secondary text-muted-foreground">{t("For these dates, counting began {{time}}.", { time: localTime(available) })}</p>
       : <p className="type-secondary text-warning">{t("Incomplete · counting began {{time}}.", { time: localTime(available) })}</p>)}

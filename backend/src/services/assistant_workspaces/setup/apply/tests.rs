@@ -26,7 +26,13 @@ struct Receiver {
     departments: Vec<Value>,
     goals: Vec<Value>,
     attempts: Vec<(String, String)>,
+    modern: bool,
+    version_reads: usize,
+    workspace_lookups: usize,
+    filtered_departments: usize,
     fail_workspace: bool,
+    lose_join: bool,
+    start_decision: Option<Value>,
     transient: Option<u16>,
     refusal: Option<&'static str>,
     writes: Vec<String>,
@@ -70,6 +76,15 @@ fn respond(
     let method = req.method.as_str();
     let mut body: Value = req.body_json().unwrap_or(Value::Null);
     let mut code = 200;
+    if path == "/readyz" {
+        assert!(req.headers.get("authorization").is_none());
+        r.version_reads += 1;
+        let mut answer = json!({"status":"ready"});
+        if r.modern {
+            answer["version"] = json!("1.0.0-draft.10");
+        }
+        return ResponseTemplate::new(200).set_body_json(answer);
+    }
     assert!(req.headers.get("authorization").is_some());
     if method != "GET" {
         r.writes.push(path.into());
@@ -79,34 +94,47 @@ fn respond(
         }
     }
     let response = match (method, path) {
+        ("GET", "/v1/me/workspaces") => {
+            assert!(r.modern);
+            r.workspace_lookups += 1;
+            let mut place = r.place.clone();
+            place["entered"] = json!(true);
+            place["role"] = json!("owner");
+            json!({"subject":owner,"workspaces":[place]})
+        }
         ("GET", "/v1/me") => {
             // Public worker uses the service identity. Private creation uses the person.
-            let person = req.headers["authorization"]
-                .to_str()
-                .unwrap()
-                .split('.')
-                .next()
-                .is_some_and(|part| {
-                    use base64::Engine;
-                    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(part.trim_start_matches("Bearer "))
-                        .unwrap();
-                    String::from_utf8_lossy(&header).contains("nyxid-workspaces")
-                });
-            if person {
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            let token = req.headers["authorization"].to_str().unwrap();
+            let claims: Value = serde_json::from_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(token.split('.').nth(1).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let person = claims["sid"].is_string() && claims.get("delegated").is_none();
+            if person || claims["purpose"] == "workspace_facts" {
+                assert_eq!(claims["sub"], owner);
                 let memberships = if r.place.is_null() {
                     vec![]
                 } else {
                     vec![
-                        json!({"workspace_id":WS,"member_id":MEMBER,"role":r.member_role.as_deref().unwrap_or("owner")}),
+                        json!({"workspace_id":WS,"member_id":MEMBER,"workspace_name":r.place["name"],"role":r.member_role.as_deref().unwrap_or("owner")}),
                     ]
                 };
-                json!({"subject":owner,"person_present":true,"memberships":memberships})
+                json!({"subject":owner,"person_present":person,"memberships":memberships})
             } else {
                 json!({"subject":principal,"person_present":false,"memberships":[],"runtimes":[runtime]})
             }
         }
-        ("POST", "/v1/people/workspaces") => json!({"workspaces":[r.place],"can_create_for":[]}),
+        ("POST", "/v1/people/workspaces") => {
+            let places = if r.place.is_null() {
+                vec![]
+            } else {
+                vec![&r.place]
+            };
+            json!({"workspaces":places,"can_create_for":[]})
+        }
         ("POST", "/v1/workspaces") => {
             if let Some(code) = r.refusal {
                 let status = if code == "person_required" { 403 } else { 409 };
@@ -155,6 +183,12 @@ fn respond(
         ("GET", p) if p.ends_with("/connections") || p.ends_with("/runtimes") => {
             json!({"items":r.connections})
         }
+        ("GET", p) if p.ends_with("/team") => {
+            let d = &r.departments[0];
+            json!({"departments":[{"id":d["id"],"name":d["name"],"leader":d["leader"]["id"],
+             "revision":d["revision"],"person":false,"member_count":2,"max_concurrent_runs":6}],
+             "agents":[],"partial":false,"as_of":"0000000000000000001"})
+        }
         ("GET", p) if p.ends_with("/members") => {
             json!({"items":[{"id":MEMBER,"revision":1,"subject":owner,"display_name":"Test","role":"owner","effective_role":"owner","active":true,"created_at":NOW}]})
         }
@@ -167,6 +201,19 @@ fn respond(
         }
         ("GET", p) if p.ends_with("/agents") => {
             let mut items = r.agents.clone();
+            if r.place["entered"] == true
+                && req
+                    .url
+                    .query_pairs()
+                    .any(|(k, v)| k == "may_start_for" && v == "new")
+            {
+                for row in &mut items {
+                    row["may_start"] = r
+                        .start_decision
+                        .clone()
+                        .unwrap_or_else(|| json!({"allowed":true,"obstacles":[]}));
+                }
+            }
             if !req
                 .url
                 .query_pairs()
@@ -176,7 +223,14 @@ fn respond(
                     row.as_object_mut().unwrap().remove("last_seen_at");
                 }
             }
-            json!({"items":items})
+            let offset = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "cursor")
+                .map(|(_, n)| n.parse::<usize>().unwrap())
+                .unwrap_or(0);
+            let end = (offset + 30).min(items.len());
+            json!({"items":&items[offset..end],"next_cursor":(end<items.len()).then(||end.to_string())})
         }
         ("GET", p) if p.contains("/agents/") => {
             let mut row = r
@@ -204,7 +258,7 @@ fn respond(
             }
             let v = json!({"id":format!("agt_{:026}",r.agents.len()+1),"revision":1,"runtime_id":rt,"external_id":p.rsplit('/').next().unwrap(),
                     "name":body["name"],"description":body["description"],"owner":{"type":"member","id":MEMBER},
-                    "access":body["access"],"state":"active","enabled":true,"max_concurrent_runs":1,"active_runs":0,
+                    "access":body["access"],"state":"active","enabled":true,"max_concurrent_runs":body["max_concurrent_runs"],"active_runs":0,
                     "key_ids":[],"supports":body.get("supports").cloned().unwrap_or(json!([])),
                     "capabilities":[],"skills":[],"created_at":NOW,"updated_at":NOW});
             r.agents.push(v.clone());
@@ -253,6 +307,7 @@ fn respond(
         ("POST", p) if p.ends_with("/departments") => {
             code = 201;
             body["id"] = json!(format!("dep_{:026}", r.departments.len() + 1));
+            body["revision"] = json!(1);
             body["state"] = json!("active");
             let leader = body["leader"].clone();
             body.as_object_mut()
@@ -265,13 +320,39 @@ fn respond(
             r.departments.push(body.clone());
             body
         }
+        ("PATCH", p) if p.contains("/departments/") => {
+            let d = r
+                .departments
+                .iter_mut()
+                .find(|d| p.ends_with(d["id"].as_str().unwrap()))
+                .unwrap();
+            assert_eq!(req.headers["if-match"], format!("\"{}\"", d["revision"]));
+            assert_eq!(body.as_object().unwrap().len(), 1);
+            let leader = d["leader"].clone();
+            let roster = body["members"].as_array_mut().unwrap();
+            assert!(!roster.contains(&leader));
+            roster.insert(0, leader);
+            d["members"] = body["members"].take();
+            d["revision"] = json!(d["revision"].as_i64().unwrap() + 1);
+            if std::mem::take(&mut r.lose_join) {
+                return ResponseTemplate::new(503);
+            }
+            d.clone()
+        }
         ("GET", p) if p.contains("/departments/") => r
             .departments
             .iter()
             .find(|d| p.ends_with(d["id"].as_str().unwrap()))
             .unwrap()
             .clone(),
-        ("GET", p) if p.ends_with("/departments") => json!({"items":r.departments}),
+        ("GET", p) if p.ends_with("/departments") => {
+            if let Some((_, key)) = req.url.query_pairs().find(|(k, _)| k == "external_id") {
+                assert!(r.modern);
+                assert_eq!(r.departments[0]["external_id"], key.as_ref());
+                r.filtered_departments += 1;
+            }
+            json!({"items":r.departments})
+        }
         ("POST", p) if p.ends_with("/work-items") => {
             code = 201;
             assert_eq!(body["start"], true);
@@ -373,6 +454,7 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
     let (mut f, person) = fixture().await;
     let (_server, records) = serve(&mut f).await;
     computer::enable(&mut f);
+    records.lock().unwrap().modern = true;
     let db = &f.state.db;
     set_agent_operation_scopes_enabled(db, &f.owner, true).await;
     let catalog = crate::test_utils::test_auto_connected_catalog_service();
@@ -644,6 +726,17 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
     assert_eq!(data.agents[2]["key_ids"], json!([key]));
     assert_eq!(data.agents[2]["name"], "ci-bot");
     assert_eq!(data.departments.len(), 1);
+    assert_eq!(data.version_reads, 1);
+    assert!(data.workspace_lookups > 0 && data.filtered_departments > 0);
+    for row in [&data.place, &data.departments[0]] {
+        assert_eq!(
+            row["external_id"],
+            format!(
+                "nyxid.ai:{}",
+                row["extensions"]["nyxid.ai/setup"].as_str().unwrap()
+            )
+        );
+    }
     assert_eq!(data.goals.len(), 1);
     assert_eq!(data.goals[0]["assignee"]["id"], data.place["coordinator"]);
 }
@@ -830,6 +923,8 @@ async fn creation_rotates_only_a_refused_write_key_and_keeps_the_resource_marker
         execute(&w, 0).await.unwrap();
     }
     let data = records.lock().unwrap();
+    assert_eq!(data.version_reads, 1);
+    assert!(data.place.get("external_id").is_none());
     assert_eq!(data.attempts.len(), 3);
     assert_ne!(data.attempts[0].0, data.attempts[1].0);
     assert_eq!(data.attempts[0].1, data.attempts[1].1);
@@ -1559,3 +1654,42 @@ mod computer;
 mod leadership;
 
 mod mounted;
+
+#[tokio::test]
+async fn workspace_setup_creates_sixteen_departments_with_thirty_two_agents() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    Arc::get_mut(f.state.guild.as_mut().unwrap())
+        .unwrap()
+        .runner_client_id = Some("computer-app".into());
+    let mut input = plan(&f.chat.agent_id);
+    input["coordinator"] = json!("r0");
+    input["agents"] = json!((0..32).map(|i|json!({
+        "kind":"connected","ref":format!("r{i}"),"name":format!("Worker{i}"),"job":"Check changes"
+    })).collect::<Vec<_>>());
+    input["departments"]=json!((1..=16).map(|i|json!({
+        "name":format!("Group {i}"), "lead":format!("r{i}"),
+        "agents":if i<=4 {(0..3).map(|j|format!("r{}",5+(i-1)*3+j)).collect::<Vec<_>>()}else{vec![format!("r{}",i+12)]}
+    })).collect::<Vec<_>>());
+    let card = Box::pin(reviewed(&f, person, &input)).await;
+    let id = proposal_id(&card);
+    Box::pin(prepared(&f, person, &card, false)).await;
+    Box::pin(process(&f.state, Some(id))).await.unwrap();
+    let done = Box::pin(human(&f.state, person, id, Request::Read(None)))
+        .await
+        .unwrap();
+    assert_eq!(
+        done["progress"]["status"], "complete",
+        "{}",
+        done["progress"]
+    );
+    let r = records.lock().unwrap();
+    assert_eq!(r.agents.len(), 32);
+    assert_eq!(r.departments.len(), 16);
+    assert!(
+        r.departments[0]["members"]
+            .as_array()
+            .unwrap()
+            .contains(&r.departments[4]["leader"])
+    );
+}

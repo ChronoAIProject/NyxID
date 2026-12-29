@@ -1,3 +1,4 @@
+import { cardSummary } from "@/lib/assistant/card-text";
 import { useCardTranslation } from "@/components/assistant/card-language";
 import { formatRelativeTime } from "@/lib/utils";
 import { Check, Clock, X } from "lucide-react";
@@ -43,7 +44,7 @@ export function DecisionReceipt({
           : translateUi("Expired");
   const Glyph =
     row.status === "denied" ? X : retired || row.status === "expired" ? Clock : Check;
-  const text = summary ?? row.summary;
+  const text = summary ?? cardSummary(row, translateUi);
   const time = row.decided_at ?? row.created_at;
   return (
     <p
@@ -52,7 +53,7 @@ export function DecisionReceipt({
       className="flex items-start gap-1.5 text-13 text-muted-foreground"
     >
       <Glyph aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0" />
-      <span className="min-w-0 flex-1 break-words">
+      <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
         {label}
         {bypass ? translateUi(" · bypassed {{value1}}", { value1: bypass }) : ""} · {text}
         {row.link ? (

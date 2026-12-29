@@ -57,6 +57,27 @@ pub(super) async fn eligible_if(
     directory: &Directory,
     accepts: impl FnOnce(&guild_client::contract::org::Workspace) -> bool,
 ) -> AppResult<Eligibility> {
+    Ok(checked(db, row, directory, accepts).await?.0)
+}
+
+/// For an offer, also whether the agent may take it beside its other goals. A
+/// registration that still says one goal refuses a second one.
+pub(super) async fn eligible_offer(
+    db: &Database,
+    row: &Run,
+    directory: &Directory,
+) -> AppResult<(Eligibility, bool)> {
+    let (eligible, goals) = checked(db, row, directory, |_| true).await?;
+    let fits = goals != limits::TURNS_PER_AGENT || !store::leads_another(db, row).await?;
+    Ok((eligible, fits))
+}
+
+async fn checked(
+    db: &Database,
+    row: &Run,
+    directory: &Directory,
+    accepts: impl FnOnce(&guild_client::contract::org::Workspace) -> bool,
+) -> AppResult<(Eligibility, u32)> {
     let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| invalid())?;
     let Some(binding) = directory
         .binding(workspace.clone(), &row.user_id, row.owner_kind)
@@ -64,13 +85,13 @@ pub(super) async fn eligible_if(
         .map_err(|_| invalid())?
         .filter(|b| b.publish)
     else {
-        return Ok(Eligibility::Ineligible);
+        return Ok((Eligibility::Ineligible, 0));
     };
     if binding.stopped {
-        return Ok(Eligibility::Stopped);
+        return Ok((Eligibility::Stopped, 0));
     }
     if !accepts(&binding.info) {
-        return Ok(Eligibility::Ineligible);
+        return Ok((Eligibility::Ineligible, 0));
     }
     let id = AgentId::try_from(row.remote_id.clone()).map_err(|_| invalid())?;
     let a = directory
@@ -81,23 +102,21 @@ pub(super) async fn eligible_if(
             directory.rejected(&e);
             invalid()
         })?;
-    Ok(
-        if a.id == id
-            && a.runtime_id.as_str() == row.runtime_id
-            && a.external_id == row.agent_id
-            && a.enabled
-            && a.state == AgentState::Active
-            && a.owner == binding.owner
-            && a.max_concurrent_runs == limits::active_per_agent()
-            && store::share(db, row).await?.is_some_and(|s| {
-                binding.matches(&s) && a.access == super::super::assignment::remote(s.access)
-            })
-        {
-            Eligibility::Ready
-        } else {
-            Eligibility::Ineligible
-        },
-    )
+    let eligible = if a.id == id
+        && a.runtime_id.as_str() == row.runtime_id
+        && a.external_id == row.agent_id
+        && a.enabled
+        && a.state == AgentState::Active
+        && a.owner == binding.owner
+        && limits::accepts_open_goals(a.max_concurrent_runs)
+        && store::share(db, row).await?.is_some_and(|s| {
+            binding.matches(&s) && a.access == super::super::assignment::remote(s.access)
+        }) {
+        Eligibility::Ready
+    } else {
+        Eligibility::Ineligible
+    };
+    Ok((eligible, a.max_concurrent_runs))
 }
 
 fn matches_run(row: &Run, run: &guild_client::contract::work::Run) -> bool {
@@ -741,6 +760,10 @@ pub(super) async fn settle(
                     Some(reply) if reply.status == "completed" && !reply.text.trim().is_empty() => {
                         let limit = values::correction_limit(row);
                         match completed(reply.text, row, usage) {
+                            Ok(Finish::Fail(_)) if values::needs_tool_check(db, row).await? => {
+                                return values::correct(state, db, row, values::Problem::Tools)
+                                    .await;
+                            }
                             Ok(finish) => finish,
                             Err(values::Problem::TooLong(_)) if row.value_attempt >= limit => {
                                 failure("cannot_complete", TOO_LONG, usage, false)
@@ -979,7 +1002,7 @@ async fn open_parts(
             {
                 return Ok(None);
             }
-            if !item.is_over() && !item.status.is_terminal() {
+            if !crate::services::guild::work_over(&item) {
                 open.push(item.id.to_string());
             }
         }
@@ -1028,7 +1051,7 @@ pub(super) async fn children_closed(
             "route.item",
             doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,
             "route.item":{"$in":&ids},"event_type":"work_item.moved",
-            "route.status":{"$in":["completed","failed","canceled","rejected"]}},
+            "route.status":{"$in":["completed","failed","canceled","rejected","closed"]}},
         )
         .await?;
     if !row.owner_kind.is_person() && !closed.is_empty() {

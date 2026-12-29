@@ -41,6 +41,7 @@ pub fn metadata(turn: &ActiveTurn, now: DateTime<Utc>) -> TurnMetadata {
             (accepted - started).num_milliseconds().max(0) as u64
         });
     TurnMetadata {
+        group_source_id: None,
         workspace_labels: vec![],
         connect_links: turn.connect_links.clone(),
         desktop_handoff_turn_id: None,

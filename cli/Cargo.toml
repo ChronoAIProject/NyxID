@@ -108,7 +108,7 @@ axum = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["set-header", "cors"] }
 rust-embed = { version = "8", features = ["include-exclude"] }
-constant_time_eq = "=0.6.1"
+constant_time_eq = "=0.6.2"
 
 [dev-dependencies]
 p256 = "0.13"

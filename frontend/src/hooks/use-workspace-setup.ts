@@ -10,7 +10,7 @@ import type { User } from "@/types/api";
 import { nyxBotQueryKeys } from "./use-nyxbot-agents";
 
 export type Scope = { owner: string; conversation: string; revision: number };
-export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; publication_version?: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean; confirm_team?: true } | { resume: true; key_prefix?: string } | { stop: true };
+export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; publication_version?: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean; confirm_team?: true } | { resume: true; key_prefix?: string } | { stop: true } | { remove: true };
 
 export class PlanIssue extends Error {
   readonly path: string;
@@ -21,11 +21,11 @@ export class PlanIssue extends Error {
     this.reason = reason;
   }
 }
-function planIssue(body: unknown) {
+export function planIssue(body: unknown) {
   if (!body || typeof body !== "object") return;
   const { path, reason, error } = body as Record<string, unknown>;
   if (error !== "invalid" || typeof path !== "string" || typeof reason !== "string") return;
-  if (!/^(plan|version|name|goal|coordinator|key_prefix|organization_id|daily_starts|agents|departments)(\[\d{1,5}\](\.(ref|kind|name|job|id|mode|model|services|skill_ids|machine_ids|lead|agents|description|instructions)(\[\d{1,5}\](\.(id|endpoint_ids)(\[\d{1,5}\])?)?)?)?)?$/.test(path)) return;
+  if (!/^(plan|version|template_id|name|goal|coordinator|key_prefix|organization_id|daily_starts|agents|departments)(\[\d{1,5}\](\.(ref|kind|name|job|id|mode|model|department_id|services|skill_ids|machine_ids|lead|agents|description|instructions)(\[\d{1,5}\](\.(id|endpoint_ids)(\[\d{1,5}\])?)?)?)?)?$/.test(path)) return;
   if (/^[a-z_]{1,36}$/.test(reason)) return new PlanIssue(path, reason);
 }
 
@@ -67,6 +67,24 @@ async function request(scope: Scope, path: string, signal?: AbortSignal, body?: 
     }
     throw new Error(error instanceof ApiError ? String(error.status) : "unavailable");
   }
+}
+
+export function useReturnToApp(scope: Scope, card: Proposal) {
+  return useMutation({
+    retry: false, gcTime: 0, networkMode: "always",
+    mutationFn: async () => {
+      if (!card.can_return || !card.progress || card.conversation_id !== scope.conversation) throw new Error("403");
+      const link = await request(scope, "/" + card.proposal_id + "/return");
+      if (!link || typeof link !== "object" || !("return_to" in link) || typeof link.return_to !== "string") throw new Error("unavailable");
+      let target: URL;
+      try { target = new URL(link.return_to); } catch { throw new Error("unavailable"); }
+      if (["javascript:", "vbscript:", "data:", "file:", "blob:", "filesystem:", "about:", "view-source:"].includes(target.protocol) || target.hash) {
+        throw new Error("unavailable");
+      }
+      guard(scope);
+      window.location.assign(link.return_to);
+    },
+  });
 }
 
 export function useProposals(scope: Scope, available: boolean) {
@@ -131,13 +149,16 @@ export function useProposalChange(scope: Scope, card: Proposal) {
       const { version, digest, proposal_id } = card;
       const resume = "resume" in change;
       const stop = "stop" in change;
+      const remove = "remove" in change;
       const status = card.progress?.status;
-      const allowed = stop ? status === "paused" || status === "running"
+      const hire = !!card.plan.workspace_id;
+      const allowed = remove ? hire && status === "paused"
+        : stop ? status === "paused" || status === "running" || (hire && card.status === "draft")
         : resume ? status === "paused" : card.status === "draft";
       if (version !== card.current_version || !allowed) throw new Error("412");
       if (Date.parse(card.expires_at) <= Date.now()) throw new Error("410");
-      const action = stop ? "stop" : resume ? "resume" : "start_goal" in change ? "create" : "plan" in change ? "edit" : "agent_ref" in change ? "confirm" : "approve";
-      const fields = resume ? { key_prefix: change.key_prefix } : stop ? {} : change;
+      const action = remove ? "remove" : stop ? "stop" : resume ? "resume" : "start_goal" in change ? "create" : "plan" in change ? "edit" : "agent_ref" in change ? "confirm" : "approve";
+      const fields = resume ? { key_prefix: change.key_prefix } : (stop || remove) ? {} : change;
       const raw = await request(scope, "/" + proposal_id + "/" + action, undefined, { version, digest, ...fields });
       const next = parseCard(raw, card);
       const revised = action === "edit" || (resume && change.key_prefix !== undefined);

@@ -663,15 +663,9 @@ pub(super) async fn reconcile(
         "stripe_purchase.expired": false,
         "stripe_purchase.async_failed": {"$ne": true},
     };
-    let open_or_recovery = [
-        doc! {"stripe_purchase.credits_available_at": null},
-        doc! {"stripe_purchase.stripe_invoice_id": null, "paid_at": {"$type": "date"}},
-        doc! {"stripe_purchase.reversal_review_required": true},
-    ];
-    let mut pending = permitted.clone();
-    pending.insert("$or", open_or_recovery.to_vec());
+    let pending = super::recovery_indexes::pending_purchases(&permitted);
     let mut recent = permitted;
-    recent.insert("$nor", open_or_recovery.to_vec());
+    recent.insert("$nor", super::recovery_indexes::open_purchases().to_vec());
     recent.insert(
         "paid_at",
         doc! {"$gte": bson::DateTime::from_chrono(Utc::now() - Duration::days(180))},
@@ -681,18 +675,11 @@ pub(super) async fn reconcile(
         doc! {"$lte": bson::DateTime::from_chrono(Utc::now() - Duration::hours(1))},
     );
 
-    let capture = doc! {
-        "stripe_purchase.account_id":&stripe.settings.account_id,
-        "stripe_purchase.livemode":stripe.settings.mode.livemode(),
-        "stripe_purchase.credits_available_at":{"$type":"date"},
-        "$or":[
-            {"stripe_purchase.customer_resync":"pending","stripe_purchase.profile_capture.state":{"$ne":"pending"}},
-            {"stripe_purchase.profile_capture.state":"pending","$or":[
-                {"stripe_purchase.profile_capture.next_attempt_at":null},
-                {"stripe_purchase.profile_capture.next_attempt_at":{"$lte":bson::DateTime::now()}}
-            ]}
-        ]
-    };
+    let capture = super::recovery_indexes::pending_capture(
+        &stripe.settings.account_id,
+        stripe.settings.mode.livemode(),
+        bson::DateTime::now(),
+    );
     // A larger recent-payment backlog must not delay a newly paid order.
     let mut count = 0;
     for (filter, limit, metadata_only) in [

@@ -183,9 +183,18 @@ pub async fn finish_unrecoverable(
 }
 
 pub async fn defer(db: &Database, claim: &DeliveryClaim, retry_after: u64) -> AppResult<()> {
+    defer_on(db, claim, retry_after, "at").await
+}
+
+pub(crate) async fn defer_on(
+    db: &Database,
+    claim: &DeliveryClaim,
+    retry_after: u64,
+    key: &str,
+) -> AppResult<()> {
     let delay = retry_after.clamp(1, 86400) as i64 * 1000;
     let mut session = db.client().start_session().await?;
-    session.start_transaction().and_run((db,claim,delay), |session,(db,claim,delay)| Box::pin(async move {
+    session.start_transaction().and_run((db,claim,delay,key), |session,(db,claim,delay,key)| Box::pin(async move {
         let result:AppResult<()> = async {
             let Some(saved) = db.collection::<Document>(RUNS).find_one_and_update(
                 claim_filter(claim),
@@ -196,7 +205,7 @@ pub async fn defer(db: &Database, claim: &DeliveryClaim, retry_after: u64) -> Ap
                 .map_err(|_|AppError::Internal("Result retry deadline is unavailable".into()))?;
             db.collection::<Document>(WORK).update_one(
                 doc! {"_id":&claim.run.id},
-                doc! {"$set":{"kind":"run","trigger_id":&claim.run.trigger_id,"at":*at,"fence":Uuid::new_v4().to_string()}},
+                doc! {"$set":{"kind":"run","trigger_id":&claim.run.trigger_id,*key:*at,"fence":Uuid::new_v4().to_string()}},
             ).upsert(true).session(session).await?;
             Ok(())
         }.await;

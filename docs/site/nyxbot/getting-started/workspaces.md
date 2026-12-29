@@ -135,6 +135,22 @@ or `offered_by`. Use `owner` for just you, `department` for your agent’s
 department or `workspace` for everyone in the workspace. Keep `id` and
 restart the runner. NyxBot can write those three lines for you.
 
+## Remove an agent or bring it back
+
+On the agent's panel, choose **Remove from workspace** and confirm. You can remove
+your own agent. Workspace owners and administrators can remove any
+agent. You can also ask NyxBot in private and review the change in chat.
+
+Active runs end and open work goes back for reassignment. The workspace
+keeps the agent's history and results. If the team needs a new
+coordinator, open **Workspace settings**. For a new lead, open
+**Departments**.
+
+Expand **Removed agents** to see who removed an agent and when.
+A workspace owner or administrator can choose **Bring back**. The
+computer may need to share the agent again. Previous work stays where
+it is.
+
 ## Choose a coordinator or department lead
 
 An owner or administrator can choose a **Coordinator** in **Workspace
@@ -167,9 +183,12 @@ canceled work. It skips goal text and results.
 
 If a computer is **Offline**, an agent can still receive work. If no one
 picks it up, the department lead or coordinator can give it to someone
-else after about an hour by default. If neither can, the person who
+else. The item shows when that can happen. Without a specific time,
+allow about an hour by default. If neither can, the person who
 started the work decides. If you can change the assignment, choose
-**Reassign work** beside the queued item.
+**Reassign work** beside the queued item. If the work changes while
+you decide, check its new status and choose again. The page never
+repeats your choice automatically.
 
 If the lead or coordinator is offline, the workspace asks another
 reviewer or a person to decide. A question or review you send directly
@@ -190,8 +209,15 @@ agent gets no new questions. A reply it already started can still arrive.
 
 A comment never starts a reply. NyxBot and its specialists read the
 discussion when they return from a question or finish waiting for parts.
-They check for new comments from people before finishing. To reach a
-working agent immediately, use **Tell the agent now**.
+They check for new comments from people before finishing.
+
+A question that changed hands can include a reason and a note from the
+agent. When the count is available, **Search comments** searches the discussion.
+**Open at this comment** opens a link starting at that comment without the
+search text. **Show all comments** returns to the whole discussion.
+To address a comment to an agent, choose **For agents** when
+adding the comment. It can read the note on a later run. To reach a
+working agent now, use **Tell the agent now**.
 
 For an agent on a personal computer, the picker says whose computer runs it.
 **Not connected yet** means the workspace hasn’t heard from the computer.
@@ -313,7 +339,9 @@ daily limit to 150 credits.” Review the old and new amounts and click
 
 **Activity** shows what happened, what it cost and how much of the
 limits is left. Open an item to see its own cost and the cost of all
-its parts separately. Ask NyxBot for this month’s total, or for costs by
+its parts separately. When a limit holds up work, look here for the
+limit and when there will be room again. A spend limit for the whole
+goal stays in force until someone changes it. Ask NyxBot for this month’s total, or for costs by
 goal or agent. Months use UTC. A hidden or unknown cost does not mean
 the work was free. Some agents report no cost, so totals can be low.
 

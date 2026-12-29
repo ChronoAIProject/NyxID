@@ -773,9 +773,11 @@ Waiting and newest creation first for History, with the card UUID breaking
 ties. The cursor advances past filtered rows even on an empty page. Each
 source must pass conversation history access and applicable live group
 participation checks. Hidden collaboration and guest execution are excluded.
-The response contains only card ID, fixed action title, agent label, status,
-creation, expiry and decision times and a server-built review path. Arguments,
-summaries, excerpts, credentials and routing details stay out of the response.
+The response contains the card ID, fixed action title, agent label, status,
+creation, expiry and decision times and a server-built review path. New cards
+can also include the server's [display lines](09-nyxbot-orchestrator.md#access-modes).
+Keep the raw summary, separate identifier list, arguments, excerpts,
+credentials and routing details out of the list response.
 Owner action-card inserts and status changes emit the same metadata-only
 `approvals` event to the acting person. Automatic receipts emit no such event.
 
@@ -883,6 +885,18 @@ prompt tells the model that `acknowledgement_required` tools are callable and th
 the card, not settings, is how access is granted. Without this the model read the
 flag as "no permission" and never made the call that creates the card.
 
+Unrestricted owner chats can discover and call the
+[SSH tools](../SSH_REMOTE_EXEC.md#2-mcp-tools). For supported personal
+connections both `nyx__list_connected_services` and `nyxid__list_my_services`
+include `run_commands_with: "nyx__ssh_exec"`. `nyx__search_tools` finds a
+connection when the query shares a distinctive word with its name or slug, so
+"disk space kitchen laptop" finds "Kitchen laptop shell". Words that every
+computer shares, such as "server" or "shell", name none. `nyx__machine_list`
+also returns these connections as `ssh_connections` (at most 20), because a
+person asks for a computer and not for how it is connected. Guests and keys
+with service, node or operation restrictions receive neither SSH discovery nor
+the hint.
+
 Platform-source services have a DownstreamService ID and no owner-visible
 UserService row. A subagent requests them the same way: the refusal is the ordinary
 `acknowledgement_required` result, the card summary reads "Allow this chat to use
@@ -927,9 +941,12 @@ for a cached card. Deny stays available. This check uses the stored action
 and authenticated session, independent of client headers and preview fields.
 Drain old decision handlers before relying on the restriction.
 
-History includes all pending and the last 20 decided records, exposing only
+History includes all pending and the last 20 decided records. Core fields are
 `id,kind,status,summary,service_slug,service_name,tool_name,created_at,decided_at,
-expires_at`. The conversation index includes `pending_acknowledgements`. Pending
+expires_at`. The full review can include `review_ids` and optional
+`confirmation.presentation`. Only the private pending
+[workspace review](14-guild.md) can carry `workspace_arguments`.
+The conversation index includes `pending_acknowledgements`. Pending
 cards appear at the transcript tail; expired and cancelled cards stay visible at
 their creation position, and other decided cards become compact status lines at
 the request's timestamp. Allow/Deny are explicit human actions with a 750 ms
@@ -1322,6 +1339,22 @@ an event; the owner never replies "done". Agents are never destroyed automatical
 turns, revokes every thread key and ciphertext, expires cards, disconnects the
 agent's channel bots and keeps read-only threads; a destroyed specialist can be
 deleted with its threads. Deleting a thread deletes only that thread.
+
+For a [standing employee](09-nyxbot-orchestrator.md#7-native-tools),
+only successful creation can start one introduction. It requires a
+positive personal balance or eligible credits for the model. An older
+balance may show that credits exist, never that none are left. Unknown
+or suspended funding, a personal key and an allowance alone do not
+start it. Before its first turn, an agent on a built-in model uses the
+model route the same person's NyxBot already established. The ordinary
+model billing checks still apply.
+
+The specialist pool admits this server turn as an orchestrator start
+with no task or report target. Its transaction requires the exact owned
+home to be empty, idle and free of pending events. The introduction
+instruction is transient. The specialist reply is the first stored
+message. There is no automatic continuation, restart, queued wake-up
+or report to NyxBot. A later visit only reads the existing conversation.
 
 Group chats (`assistant_groups`, `assistant_group_messages`, routes
 `/assistant/nyxagent/groups[/{id}[/messages]]`) hold the owner plus 1–8 agents.
@@ -2319,7 +2352,14 @@ loaded for a private message to the owner's personal NyxBot. It adds no database
 commands. Discovery and tool calls still check live authority.
 
 First-party human clients advertise setup-card support on `POST /turns` through
-`X-NyxID-Chat-Capabilities: nyxbot-handoff-v1`; private CORS allows this header.
+`X-NyxID-Chat-Capabilities: nyxbot-handoff-v1`. Private CORS allows this header.
+Web clients append `, timezone=Asia/Singapore` (using the IANA name from
+`Intl.DateTimeFormat().resolvedOptions().timeZone` when available). Only
+a first-party human's admitted personal turn can initialize their own
+empty timezone preference. A malformed or missing hint leaves chat usable.
+Earlier replicas ignore this extra token. The raw header stays on NyxID.
+See [same-chat reminders](../NYXBOT_SCHEDULES.md#one-time-reminders-in-the-current-chat).
+
 The handler records the capability in the admitted turn. An eligible direct
 user turn supplies the exact fact `NyxID client capability: nyxbot-handoff-v1.`
 in its context only when it has no voice, invocation, trigger, delegation,
@@ -3412,6 +3452,14 @@ connection/authority change refuses with HTTP 403, `model_authority_changed`
 (12104), records a denied service request, and produces a fixed actionable turn
 failure instead of a retryable generic 409. Old replicas retain their former
 mode-change behavior until upgraded; storage remains readable by both versions.
+
+For direct model callbacks, local `service_priority_required`,
+`service_selection_required` and `service_target_selection_required` refusals
+return HTTP 403 before provider dispatch. The current attempt records the
+closed reason. A matching generic engine failure becomes
+`model_connection_required` with instructions for selecting a connection.
+Provider 409s and consent cards retain their existing handling.
+See [connection order](../NYXBOT_SERVICE_EXECUTION.md#order-and-exact-targets).
 
 Visible voice results retain the hidden reply's exact activity count and retry
 ancestry. Retry accepts a voice input only through its owner/thread/turn-bound

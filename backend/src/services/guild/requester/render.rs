@@ -20,12 +20,16 @@ pub(super) async fn question(a: &Access, w: &WorkItem, id: &AskId) -> AppResult<
     if ask.state != AskState::Open || ask.to != Party::Member(w.originator.clone()) {
         return Ok(None);
     }
-    Ok(match ask.body {
-        AskBody::Question { text, choices } => {
-            Some(json!({"sender":ask.from,"question":text,"choices":choices}))
-        }
-        _ => None,
-    })
+    Ok(question_data(&ask))
+}
+
+fn question_data(ask: &Ask) -> Option<Value> {
+    let AskBody::Question { text, choices } = &ask.body else {
+        return None;
+    };
+    let mut data = json!({"sender":ask.from,"question":text,"choices":choices});
+    answers::movement(&mut data, ask);
+    Some(data)
 }
 
 pub(crate) fn answer_url(
@@ -55,7 +59,7 @@ pub(super) async fn owner_question(
         || row.communication.is_some()
         || row.terminal
         || goal.originator.as_str() != row.member_id
-        || goal.status.is_terminal()
+        || crate::services::guild::work_over(&goal)
     {
         return Ok(None);
     }
@@ -76,10 +80,9 @@ pub(super) async fn owner_question(
         if d.revision.is_some_and(|rev| ask.revision.0 < rev as u64) {
             return Err(deferred());
         }
-        let AskBody::Question { text, choices } = &ask.body else {
+        let Some(data) = question_data(&ask) else {
             return Ok(None);
         };
-        let data = json!({"sender":ask.from,"question":text,"choices":choices});
         let url = answer_url(&state.config.frontend_url, &a.workspace, &goal.id, &id);
         let line = Update::Work {
             title: goal.title,
@@ -115,7 +118,7 @@ pub(super) async fn owner_question(
         || part.parent_id.as_ref().map(WorkItemId::as_str) != Some(parent.item.as_str())
         || (part.depth == 1) != (parent.item == goal.id.as_str())
         || part.depth.checked_sub(1) != Some(parent.depth)
-        || part.status.is_terminal()
+        || crate::services::guild::work_over(&part)
         || !matches!(&part.created_by, Actor::Agent(id) if id.as_str() == child.remote_id)
         || part.creator_ref.as_ref() != Some(&child.creator_ref)
     {
@@ -135,11 +138,10 @@ pub(super) async fn owner_question(
     if ask.to != Party::Member(goal.originator) {
         return Ok(None);
     }
-    let AskBody::Question { text, choices } = &ask.body else {
+    let Some(data) = question_data(&ask) else {
         return Ok(None);
     };
     let url = answer_url(&state.config.frontend_url, &a.workspace, &part.id, &id);
-    let data = json!({"sender":ask.from,"question":text,"choices":choices});
     Ok(Some((
         notice::part_question(a, &part.title, &goal.title, &data, language).await,
         ask,
@@ -171,6 +173,7 @@ pub(super) async fn outcome(a: &Access, w: &WorkItem) -> AppResult<Value> {
     let mut data =
         json!({"key":w.key,"status":w.status,"assignee":w.assignee,"revision":w.revision});
     match w.status {
+        Status::Unknown if w.is_over() => data["closed"] = json!(true),
         Status::Completed => {
             if w.result.is_none() {
                 data["result_missing"] = json!(true);
@@ -323,13 +326,16 @@ pub(super) async fn update(a: &Access, row: &Link, d: &Delivery) -> AppResult<Op
         if Some(revision) < d.revision {
             return Err(deferred());
         }
-        if (Some(revision) != d.revision && d.kind != "terminal")
-            || serde_json::to_value(w.status)
+        let matches_status = if d.status.as_deref() == Some("closed") {
+            w.is_over() && !w.status.is_terminal()
+        } else {
+            serde_json::to_value(w.status)
                 .ok()
                 .as_ref()
                 .and_then(Value::as_str)
-                != d.status.as_deref()
-        {
+                == d.status.as_deref()
+        };
+        if (Some(revision) != d.revision && d.kind != "terminal") || !matches_status {
             return Ok(None);
         }
         let data = outcome(a, &w).await?;

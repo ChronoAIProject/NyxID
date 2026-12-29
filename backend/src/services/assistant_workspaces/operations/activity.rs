@@ -14,6 +14,19 @@ use serde_json::{Value, json};
 
 use super::{AppState, Error, PAGE_SIZE, Person, Read, Result, View, call, map::check_page, parse};
 
+pub(super) fn held<S: Serializer>(
+    limit: &Option<guild_client::contract::work::UsedUpLimit>,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    limit.as_ref().map(hold).serialize(s)
+}
+
+pub(super) fn hold(limit: &guild_client::contract::work::UsedUpLimit) -> Value {
+    json!({"reason":limit.reason,"agent_id":limit.agent_id,"department_id":limit.department_id,
+        "work_item_id":limit.work_item_id,"limit":limit.limit.to_string(),
+        "used":limit.used.map(|v| v.to_string()),"resets_at":limit.resets_at})
+}
+
 // Do not round a large integer to the nearest JavaScript number.
 fn decimal<S: Serializer>(n: &Option<u64>, s: S) -> std::result::Result<S::Ok, S::Error> {
     n.map(|n| n.to_string()).serialize(s)

@@ -8,14 +8,20 @@ use crate::{models::assistant_settings::AccessMode, services::assistant_team_ser
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key_prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     #[serde(default)]
     pub organization_id: Option<String>,
     #[serde(default)]
     pub goal: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub coordinator: String,
     pub(in crate::services::assistant_workspaces) agents: Vec<Agent>,
+    #[serde(default)]
     pub(in crate::services::assistant_workspaces) departments: Vec<Department>,
 }
 
@@ -44,10 +50,15 @@ pub(in crate::services::assistant_workspaces) enum Kind {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::services::assistant_workspaces) struct Agent {
+    // Set only from a sealed template snapshot, never by the client.
+    #[serde(skip)]
+    pub open: bool,
     #[serde(rename = "ref")]
     pub reference: String,
     pub kind: Kind,
     pub job: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,7 +205,12 @@ pub(in crate::services::assistant_workspaces) fn issue(
 
 // Walk only the failed branch of the same schema used by native dispatch.
 pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
-    let (path, reason) = shape_error(args, &tool_schema(name));
+    let spec = if matches!(name, "draft_workspace" | "revise_workspace") {
+        plan_spec(name, args["plan"].get("workspace_id").is_some())
+    } else {
+        tool_schema(name)
+    };
+    let (path, reason) = shape_error(args, &spec);
     diagnostic(name, &path, reason)
 }
 
@@ -205,7 +221,10 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
     if !matches!(name, "draft_workspace" | "revise_workspace") {
         return reply;
     }
-    let schema = tool_schema(name);
+    let schema = plan_spec(
+        name,
+        path.contains("department_id") || path == "workspace_id",
+    );
     let mut item = &schema;
     if !path.is_empty() && !path.starts_with("plan.") && schema["properties"].get(path).is_none() {
         item = &item["properties"]["plan"];
@@ -297,6 +316,7 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
         }
         "scopes_disabled" => "Operation selection is unavailable. Do not request broader access.",
         "too_large" => "Shorten the plan to at most 65536 bytes.",
+        "template_limit" => "A person keeps at most 100 templates. Delete one first.",
         _ => "Use the type, choices and limits in expected.",
     };
     reply["fix"] = json!(fix);
@@ -310,7 +330,7 @@ impl Edit {
     pub(crate) fn parse(raw: &serde_json::value::RawValue) -> Result<Self> {
         serde_json::from_str(raw.get()).map_err(|_| {
             let value: Value = serde_json::from_str(raw.get()).unwrap_or_default();
-            let mut spec = tool_schema("revise_workspace");
+            let mut spec = plan_spec("revise_workspace", false);
             let fields = &mut spec["properties"];
             fields.as_object_mut().unwrap().remove("proposal_id");
             fields["daily_starts"] = starts_spec();
@@ -321,6 +341,19 @@ impl Edit {
             issue(if path.is_empty() { "plan".into() } else { path }, reason)
         })
     }
+}
+
+pub(super) fn plan_spec(name: &str, hire: bool) -> Value {
+    let mut spec = tool_schema(name);
+    let field = &mut spec["properties"]["plan"];
+    *field = field["oneOf"][usize::from(hire)].take();
+    if hire {
+        spec["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("daily_starts");
+    }
+    spec
 }
 
 pub(super) fn shape_error(args: &Value, spec: &Value) -> (String, &'static str) {
@@ -374,6 +407,22 @@ pub(super) fn shape_error(args: &Value, spec: &Value) -> (String, &'static str) 
 }
 
 impl Plan {
+    pub(in crate::services::assistant_workspaces) fn vacant(&self, reference: &str) -> bool {
+        self.agents
+            .iter()
+            .any(|a| a.reference == reference && a.open)
+    }
+
+    // The public shape contains no access choice. The card proposes team
+    // assignment at the person's expense. Only the person can grant it.
+    pub(super) fn default_hire(&mut self) {
+        if self.workspace_id.is_some() {
+            for a in &mut self.agents {
+                a.access = Some(crate::models::guild_share::Assignment::Workspace);
+            }
+        }
+    }
+
     pub(super) fn default_nyxbot(&mut self, id: &str) {
         for agent in &mut self.agents {
             if agent.kind == Kind::Nyxbot && agent.id.is_none() {
@@ -386,25 +435,39 @@ impl Plan {
         if serde_json::to_vec(self).map_err(|_| Error::Invalid)?.len() > 65536 {
             return Err(issue("plan", "too_large"));
         }
-        if !label(&self.name, 100) {
+        if let Some(id) = &self.workspace_id {
+            if guild_client::contract::ids::WorkspaceId::try_from(id.to_owned()).is_err() {
+                return Err(issue("workspace_id", "invalid_selection"));
+            }
+            if !self.name.is_empty()
+                || !self.key_prefix.is_empty()
+                || self.organization_id.is_some()
+                || !self.goal.is_empty()
+                || !self.coordinator.is_empty()
+                || !self.departments.is_empty()
+            {
+                return Err(issue("workspace_id", "unsupported_settings"));
+            }
+        } else if !label(&self.name, 100) {
             return Err(issue("name", "invalid_name"));
         }
         if !self.goal.is_empty() && !label(&self.goal, 2000) {
             return Err(issue("goal", "invalid_goal"));
         }
-        if !(2..=10).contains(&self.key_prefix.len())
-            || !self.key_prefix.as_bytes()[0].is_ascii_uppercase()
-            || !self
-                .key_prefix
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        if self.workspace_id.is_none()
+            && (!(2..=10).contains(&self.key_prefix.len())
+                || !self.key_prefix.as_bytes()[0].is_ascii_uppercase()
+                || !self
+                    .key_prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
         {
             return Err(issue("key_prefix", "invalid_prefix"));
         }
         if !(1..=32).contains(&self.agents.len()) {
             return Err(issue("agents", "invalid_count"));
         }
-        if self.departments.len() > 12 {
+        if self.departments.len() > 16 {
             return Err(issue("departments", "invalid_count"));
         }
         let mut refs = HashSet::new();
@@ -427,6 +490,28 @@ impl Plan {
                 || !crate::services::guild::registration::valid_description(&a.job)
             {
                 return Err(bad("job", "invalid_job"));
+            }
+            if self.workspace_id.is_some() {
+                if a.kind != Kind::NewSpecialist {
+                    return Err(bad("kind", "existing_workspace_agent"));
+                }
+                let department = a.department_id.as_deref().unwrap_or_default();
+                if guild_client::contract::ids::DepartmentId::try_from(department.to_owned())
+                    .is_err()
+                {
+                    return Err(bad("department_id", "invalid_selection"));
+                }
+                if !matches!(
+                    a.access,
+                    Some(
+                        crate::models::guild_share::Assignment::Department
+                            | crate::models::guild_share::Assignment::Workspace
+                    )
+                ) {
+                    return Err(bad("access", "invalid_selection"));
+                }
+            } else if a.department_id.is_some() {
+                return Err(bad("department_id", "unexpected_field"));
             }
             if !distinct(&a.skill_ids) {
                 return Err(bad("skill_ids", "invalid_selection"));
@@ -484,7 +569,7 @@ impl Plan {
                 }
                 // Previously staged, unbound key requests stay blocked.
                 Kind::Connected if a.id.is_none() => {
-                    if !human {
+                    if !human && !a.open {
                         return Err(bad("name", "computer_name"));
                     }
                 }
@@ -539,7 +624,7 @@ impl Plan {
                 }
             }
         }
-        if !refs.contains(&self.coordinator) {
+        if self.workspace_id.is_none() && !refs.contains(&self.coordinator) {
             return Err(issue("coordinator", "unknown_ref"));
         }
         let mut departments = HashSet::new();
@@ -637,8 +722,8 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     if name == "workspace_action" {
         return object(
             json!({"workspace_id":string(30),
-            "operation":{"type":"string","enum":["archive","restore","repeat"]},
-            "item":string(64)}),
+            "operation":{"type":"string","enum":["archive","restore","repeat","remove_agent","restore_agent"]},
+            "item":string(64),"agent_id":string(30),"revision":{"type":"integer","minimum":1,"maximum":guild_client::contract::common::HIGHEST}}),
             json!(["workspace_id", "operation"]),
         );
     }
@@ -669,7 +754,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     }
     if name == "inspect_workspace_setup" {
         return object(
-            json!({"proposal_id":string(36),"workspace_id":string(30),"service_id":string(256),"cursor":string(128),"include_archived":{"type":"boolean","description":"Only when asked to include archived workspaces."},
+            json!({"proposal_id":string(36),"workspace_id":string(30),"for_hire":{"type":"boolean","description":"With workspace_id, list the departments for hiring."},"service_id":string(256),"cursor":string(128),"include_archived":{"type":"boolean","description":"Only when asked to include archived workspaces."},
                 "team":{"type":"string","enum":["engineering"],"description":"Use alone. Returns a ready development team to adapt."}}),
             json!([]),
         );
@@ -710,10 +795,22 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!({
             "name":string(100),"key_prefix":{"type":"string","minLength":2,"maxLength":10,"pattern":"^[A-Z][A-Z0-9]{1,9}$","description":"2–10 uppercase letters or digits, starting with a letter."},"organization_id":{"type":["string","null"],"maxLength":36},"goal":goal,
             "coordinator":coordinator,"agents":{"type":"array","minItems":1,"maxItems":32,"items":agent},
-            "departments":{"type":"array","maxItems":12,"items":department}
+            "departments":{"type":"array","maxItems":16,"items":department}
         }),
         json!(["name", "key_prefix", "coordinator", "agents", "departments"]),
     );
+    let hire = object(
+        json!({
+            "workspace_id":string(30),
+            "agents":{"type":"array","minItems":1,"maxItems":32,"items":object(json!({
+                "ref":plan["properties"]["agents"]["items"]["properties"]["ref"],
+                "kind":{"type":"string","enum":["new_specialist"]},
+                "name":string(32),"job":string(240),"department_id":string(30)
+            }),json!(["ref","kind","name","job","department_id"]))}
+        }),
+        json!(["workspace_id", "agents"]),
+    );
+    let plan = json!({"oneOf":[plan,hire]});
     let mut starts = starts_spec();
     starts["description"] = json!(
         "Starts per rolling 24 hours for the whole workspace, counting runs and questions to agents, or unlimited. Default 200. Omit to preserve an existing draft."

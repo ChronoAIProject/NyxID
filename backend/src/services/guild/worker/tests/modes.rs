@@ -743,6 +743,19 @@ async fn workspace_card_history_omits_execution_reset_and_transcript() {
         let body = serde_json::to_value(response.0).unwrap();
         assert_eq!(body["messages"], json!([]));
         assert_eq!(body["acknowledgements"][0]["id"], card.id);
+        assert_eq!(body["conversation"]["workspace_review"], true);
+        assert_eq!(body["conversation"]["agent"]["id"], held.agent_id);
+        assert!(
+            body["conversation"]["agent"]["name"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(
+            body["acknowledgements"][0]["workspace_arguments"]
+                .as_str()
+                .unwrap(),
+            serde_json::to_string_pretty(&json!({"service_id":"fixture","enabled":false})).unwrap()
+        );
         assert!(body["conversation"]["context_reset_at"].is_null());
         assert!(body["conversation"]["context_reset_reason"].is_null());
         assert_eq!(
@@ -1062,6 +1075,30 @@ async fn a_blocked_model_result_fails_the_item_instead_of_submitting_it() {
                     let (row, thread) =
                         Box::pin(start(&state, &Driver::default(), &held, &session)).await;
                     response(db, &thread).await;
+                    // Cover both kinds of evidence with the same blocked reason.
+                    let search = reply != plain.as_str();
+                    let turn = row.turn_id.as_deref().unwrap();
+                    let activity = engine::activity_started_for_turn(
+                        db,
+                        &row.user_id,
+                        &thread.id,
+                        turn,
+                        if search { "nyx__search_tools" } else { "tool" },
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    engine::activity_finished_for_turn(
+                        db,
+                        &row.user_id,
+                        &thread.id,
+                        turn,
+                        &activity,
+                        search,
+                        None,
+                    )
+                    .await
+                    .unwrap();
                     Box::pin(finish_model(db, &thread, reply)).await;
                     Box::pin(remote::settle(
                         &state,

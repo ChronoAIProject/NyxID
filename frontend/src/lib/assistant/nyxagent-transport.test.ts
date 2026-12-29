@@ -195,6 +195,16 @@ afterEach(() => {
 });
 
 describe("NyxAgent server-backed transport", () => {
+  it("keeps a hidden review accessible only by its direct link", async () => {
+    const page = history();
+    page.conversation = { ...page.conversation, model: "", workspace_review: true };
+    globalThis.__nyxidAssistantHttpMock = () => json(page);
+    const transport = new NyxAgentTransport();
+    await transport.history(id, undefined, "12345678-1234-4123-8123-123456789012");
+    expect(transport.getConversation(id)?.workspace_review).toBe(true);
+    expect(transport.getConversations()).toEqual([]);
+  });
+
   it("continues the accepted reply at its last cursor without resending the turn", async () => {
     const frames = (await stream().text()).trim().split("\r\n\r\n");
     const headers = { "content-type": "text/event-stream", "X-NyxID-Turn-Id": "turn" };
@@ -2532,7 +2542,12 @@ it("inherits a specialist's configured profile unless the owner explicitly selec
   expect(bodies[1]).toEqual({ agent_id: agent.id, model: "nyxagent/research", text: "Use this model" });
 });
 
-it("starts the owner's NyxBot on its configured model and advertises the browser artifact capability", async () => {
+it.each([
+  ["Asia/Singapore", "nyxbot-handoff-v1, timezone=Asia/Singapore"],
+  ["", "nyxbot-handoff-v1"],
+])("starts the owner's NyxBot with artifact support and only a detected browser zone (%s)", async (timeZone, expected) => {
+  const options = Intl.DateTimeFormat().resolvedOptions();
+  vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockReturnValue({ ...options, timeZone });
   const transport = new NyxAgentTransport();
   transport.setModel("nyxagent/stale-draft");
   let body: unknown;
@@ -2545,7 +2560,7 @@ it("starts the owner's NyxBot on its configured model and advertises the browser
   const agent = { id: "nyxbot-id", kind: "nyxbot" as const, name: "NyxBot", destroyed: false };
   await transport.send(undefined, "Continue setup", vi.fn(), undefined, { agent });
   expect(body).toEqual({ agent_id: agent.id, text: "Continue setup" });
-  expect(headers?.get("X-NyxID-Chat-Capabilities")).toBe("nyxbot-handoff-v1");
+  expect(headers?.get("X-NyxID-Chat-Capabilities")).toBe(expected);
 });
 
 it("keeps a pending handoff out of the ordinary draft composer", async () => {
@@ -2621,6 +2636,7 @@ it("persists decision continuation provenance through the request, optimistic tu
 it.each([
   ["wallet_suspended", "Contact support"],
   ["model_approval_required", "Review Approval settings"],
+  ["model_connection_required", "/service"],
   ["model_policy_denied", "Deny rules"],
   ["model_org_approval_required", "organization requires approval"],
   ["plan_entitlement_required", "Check your plan"],

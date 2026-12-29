@@ -57,6 +57,12 @@ use guild_client::contract::{
     view::TeamDepartment,
 };
 
+/// The timestamp covers future states. Keep known terminal states for
+/// snapshots from older senders that omitted it.
+pub(crate) fn work_over(item: &guild_client::contract::work::WorkItem) -> bool {
+    item.is_over() || item.status.is_terminal()
+}
+
 pub(crate) fn stopped(
     conflict: Option<&guild_client::contract::error::Conflict>,
     legacy: Option<&serde_json::Value>,
@@ -116,6 +122,7 @@ pub const VALUES_READINESS: &str = "assistant:workspace-expected-values-v1";
 pub const JOB_CONTINUATION_READINESS: &str = "assistant:workspace-job-continuation-v1";
 pub const SERVICE_JOBS_READINESS: &str = "assistant:workspace-service-jobs-v1";
 pub const RESULT_CORRECTION_READINESS: &str = "assistant:workspace-result-correction-v1";
+pub const TOOL_CHECK_READINESS: &str = "assistant:workspace-tool-check-v1";
 pub const REPLAY_READINESS: &str = "assistant:workspace-replay-v1";
 pub const CARD_READINESS: &str = "assistant:workspace-agent-card-v1";
 pub const READINESS: &str = "assistant:guild-v1";
@@ -124,6 +131,7 @@ pub const ARGUMENTS_READINESS: &str = "assistant:guild-action-arguments-v1";
 pub const MODES_READINESS: &str = "assistant:guild-modes-v1";
 pub const PERSON_QUESTION_READINESS: &str = "assistant:guild-person-question-v1";
 pub const RECOVERY_READINESS: &str = "assistant:guild-recovery-v1";
+pub const OPEN_GOALS_READINESS: &str = "assistant:workspace-open-goals-v1";
 
 pub(super) fn execution_thread(row: &AssistantConversation) -> bool {
     row.guild_run_id.is_some()

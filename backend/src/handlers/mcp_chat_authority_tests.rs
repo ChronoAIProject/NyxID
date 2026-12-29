@@ -5134,11 +5134,7 @@ async fn owner_access_mode_gates_service_operations_by_effect() {
     let confirmation = delete.confirmation.as_ref().unwrap();
     assert_eq!(confirmation.risk, "destructive");
     assert_eq!(confirmation.reason, "access_mode");
-    assert!(
-        delete.summary.ends_with("on mode-target"),
-        "{}",
-        delete.summary
-    );
+    assert_eq!(delete.summary, "DELETE Request on GitHub");
     // Owner chats are offered the card id on every tool; it never reaches the service.
     let schema = webhook_tool_schema(&auth, &json!({"type": "object", "properties": {}}));
     assert_eq!(schema["properties"]["acknowledgement_id"]["type"], "string");
@@ -5151,15 +5147,12 @@ async fn owner_access_mode_gates_service_operations_by_effect() {
     f.state.db.drop().await.unwrap();
 }
 
-/// Meta tools are classified by name at dispatch: SSH commands are
-/// destructive (Auto asks), while Full access proceeds to the tool itself.
-#[tokio::test]
-async fn owner_access_mode_gates_meta_tools_at_dispatch() {
-    use crate::models::assistant_settings::AccessMode;
-    let f = orchestrator_fixture("owner_mode_meta_gate").await;
+async fn ssh_fixture(name: &str) -> (Fixture, McpAuthContext, String) {
+    let f = orchestrator_fixture(name).await;
     let auth = authenticate(&f).await;
     let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
     catalog.service_type = "ssh".into();
+    catalog.name = "Kitchen laptop shell".into();
     catalog.ssh_config = Some(
         crate::services::ssh_service::build_ssh_config(
             &f.state.encryption_keys,
@@ -5185,7 +5178,192 @@ async fn owner_access_mode_gates_meta_tools_at_dispatch() {
         .unwrap();
     let connection = connected(&f.state.db, &f.owner, "mode-ssh", "ssh://127.0.0.1").await;
     f.state.db.collection::<bson::Document>("user_services").update_one(doc! {"_id":&connection},
-        doc! {"$set":{"service_type":"ssh","catalog_service_id":&catalog.id,"ssh_auth_mode":"cert"}}).await.unwrap();
+        doc! {"$set":{"service_type":"ssh","catalog_service_id":&catalog.id,"ssh_auth_mode":"cert","node_id":"kitchen"}}).await.unwrap();
+    f.state.db.collection::<bson::Document>(crate::models::node::COLLECTION_NAME)
+        .insert_one(doc!{"_id":"kitchen","user_id":&f.owner,"name":"kitchen-laptop","status":"offline","is_active":true}).await.unwrap();
+    (f, auth, connection)
+}
+
+#[tokio::test]
+async fn owner_chat_can_find_ssh_by_function_name_and_slug_only_with_unrestricted_access() {
+    let (f, mut auth, connection) = ssh_fixture("chat_find_ssh").await;
+    for query in [
+        "ssh",
+        "run command",
+        "remote command",
+        "shell",
+        "terminal",
+        "Kitchen laptop shell",
+        "kitchen laptop",
+        "mode-ssh",
+        "disk space kitchen laptop",
+        "free disk on the kitchen computer",
+        "the kitchen laptop shell please",
+    ] {
+        let found = result(
+            direct_call(&f, &auth, "nyx__search_tools", json!({"query":query})).await,
+            false,
+        )
+        .await;
+        let rows = found["matches"].as_array().unwrap();
+        for name in SSH_META_TOOL_NAMES {
+            assert!(rows.iter().any(|r| r["name"] == *name), "{query}: {name}");
+        }
+        if query.contains("itchen") || query == "mode-ssh" {
+            assert!(
+                rows.iter().take(3).any(|r| r["name"] == "nyx__ssh_exec"),
+                "{query}"
+            );
+            let service =
+                &rows.iter().find(|r| r["name"] == "nyx__ssh_exec").unwrap()["ssh_services"][0];
+            assert_eq!(service["slug"], "mode-ssh");
+            assert_eq!(service["allowed_principals"], json!(["ubuntu"]));
+            assert!(service.get("host").is_none());
+        }
+    }
+    // Words that every computer shares name none of them.
+    let found = result(
+        direct_call(
+            &f,
+            &auth,
+            "nyx__search_tools",
+            json!({"query":"office server invoice"}),
+        )
+        .await,
+        false,
+    )
+    .await;
+    assert!(!found.to_string().contains("mode-ssh"), "{found}");
+    let listed = result(
+        call(&f, &auth, "nyx__ssh_list_services", json!({})).await,
+        false,
+    )
+    .await;
+    assert_eq!(listed["services"][0]["slug"], "mode-ssh");
+    let machines = result(call(&f, &auth, "nyx__machine_list", json!({})).await, false).await;
+    assert_eq!(machines["machines"], json!([]));
+    assert_eq!(
+        machines["ssh_connections"],
+        json!([{"service_id":connection,"slug":"mode-ssh","name":"Kitchen laptop shell",
+            "allowed_principals":["ubuntu"],"run_commands_with":"nyx__ssh_exec"}])
+    );
+    assert_eq!(
+        machines["instructions"],
+        "Computers in ssh_connections run commands with nyx__ssh_exec."
+    );
+    for (name, field, id) in [
+        ("nyxid__list_my_services", "items", "id"),
+        ("nyx__list_connected_services", "services", "service_id"),
+    ] {
+        let listed = result(direct_call(&f, &auth, name, json!({})).await, false).await;
+        let row = listed[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[id] == connection)
+            .unwrap();
+        assert_eq!(row["run_commands_with"], "nyx__ssh_exec");
+        auth.allow_all_nodes = false;
+        let scoped = result(direct_call(&f, &auth, name, json!({})).await, false).await;
+        assert!(!scoped.to_string().contains("run_commands_with"));
+        auth.allow_all_nodes = true;
+    }
+    auth.allow_all_nodes = false;
+    let scoped = result(call(&f, &auth, "nyx__machine_list", json!({})).await, false).await;
+    assert!(scoped.get("ssh_connections").is_none());
+    auth.allow_all_nodes = true;
+    for restricted in ["nodes", "services", "guest", "outside"] {
+        let mut context = authenticate(&f).await;
+        match restricted {
+            "nodes" => context.allow_all_nodes = false,
+            "services" => context.allow_all_services = false,
+            "guest" => context.chat.as_mut().unwrap().guest = true,
+            _ => context.chat = None,
+        }
+        let found = result(
+            Box::pin(handle_meta_search(
+                &f.state,
+                &context,
+                None,
+                &json!({"query":"ssh"}),
+                None,
+                false,
+            ))
+            .await,
+            false,
+        )
+        .await;
+        assert!(
+            !found["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| SSH_META_TOOL_NAMES.contains(&r["name"].as_str().unwrap())),
+            "{restricted}"
+        );
+    }
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_chat_tools_outside_nyxagent_builtins_are_searchable_by_name() {
+    let f = orchestrator_fixture("owner_discovery_coverage").await;
+    let auth = authenticate(&f).await;
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        id: Some(json!(1)),
+        method: "tools/list".into(),
+        params: None,
+    };
+    let listing = Box::pin(handle_tools_list(&f.state, &auth, None, &request)).await;
+    let bytes = axum::body::to_bytes(listing.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let listing: Value = serde_json::from_slice(&bytes).unwrap();
+    for tool in listing["result"]["tools"].as_array().unwrap() {
+        let name = tool["name"].as_str().unwrap();
+        match name {
+            // The six meta tools NyxAgent supplies directly to every model.
+            "nyx__search_tools"
+            | "nyx__call_tool"
+            | "nyx__discover_services"
+            | "nyx__list_connected_services"
+            | "nyx__connect_service"
+            | "nyx__wait_for_connection" => continue,
+            // A diagnostic handle is redeemed by its original caller, outside chat discovery.
+            "nyx__diagnose_invocation" => continue,
+            _ => {}
+        }
+        let found = result(
+            Box::pin(handle_meta_search(
+                &f.state,
+                &auth,
+                None,
+                &json!({"query":name}),
+                None,
+                false,
+            ))
+            .await,
+            false,
+        )
+        .await;
+        assert!(
+            found["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == name),
+            "{name} is missing from search"
+        );
+    }
+    f.state.db.drop().await.unwrap();
+}
+
+/// SSH commands are destructive in both Auto and Ask every time.
+#[tokio::test]
+async fn owner_access_mode_gates_meta_tools_at_dispatch() {
+    use crate::models::assistant_settings::AccessMode;
+    let (f, auth, connection) = ssh_fixture("owner_mode_meta_gate").await;
     let args = json!({"service": connection, "command": "uptime"});
     let text = |response: Response| async move {
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
@@ -5212,8 +5390,24 @@ async fn owner_access_mode_gates_meta_tools_at_dispatch() {
         !row.summary.contains("uptime"),
         "commands never enter a card"
     );
-    // Discovery never asks, even in Ask every time.
+    let wrapped = result(call(&f, &auth, "nyx__ssh_exec", args.clone()).await, true).await;
+    assert_eq!(wrapped["error"], "acknowledgement_required");
+    assert_eq!(wrapped["acknowledgement_id"], card["acknowledgement_id"]);
+    acks::decide(&f.state.db, &f.owner, &f.row.id, &row.id, true)
+        .await
+        .unwrap();
+    let mut approved = args.clone();
+    approved["acknowledgement_id"] = json!(row.id);
+    let offline = text(call(&f, &auth, "nyx__ssh_exec", approved).await).await;
+    assert!(
+        offline.contains("Start node \"kitchen-laptop\" and try again."),
+        "{offline}"
+    );
     set_access_mode(&f, AccessMode::AskEveryTime).await;
+    let second = result(call(&f, &auth, "nyx__ssh_exec", args.clone()).await, true).await;
+    assert_eq!(second["error"], "acknowledgement_required");
+    assert_ne!(second["acknowledgement_id"], card["acknowledgement_id"]);
+    // Discovery never asks, even in Ask every time.
     let listed =
         text(direct_call(&f, &auth, "nyx__list_connected_services", json!({})).await).await;
     let card_error = |text: &str| {
@@ -5228,6 +5422,10 @@ async fn owner_access_mode_gates_meta_tools_at_dispatch() {
     );
     set_access_mode(&f, AccessMode::Autopilot).await;
     let ran = text(direct_call(&f, &auth, "nyx__ssh_exec", args).await).await;
+    assert!(
+        ran.contains("Start node \"kitchen-laptop\" and try again."),
+        "{ran}"
+    );
     assert_ne!(
         card_error(&ran).as_deref(),
         Some("acknowledgement_required"),
@@ -5238,7 +5436,7 @@ async fn owner_access_mode_gates_meta_tools_at_dispatch() {
             .await
             .unwrap()
             .len(),
-        1
+        2
     );
     f.state.db.drop().await.unwrap();
 }
@@ -10416,6 +10614,7 @@ async fn private_workspace_answer_survives_the_chat_search_budget() {
         "continue",
         "reassign",
         "what do you need from me?",
+        "what needs me?",
     ] {
         let found = result(
             Box::pin(handle_meta_search(

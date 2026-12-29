@@ -5,6 +5,7 @@ import { usePublishAgentActivity, useRosterActivity } from "@/hooks/use-agent-ac
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { conversationDisplayTitle } from "@/lib/assistant/channel-thread-presentation";
 import { translateUi } from "@/i18n/use-ui-translation";
+import { cardSummary } from "@/lib/assistant/card-text";
 import { translateErrorMessage } from "@/lib/error-messages";
 import { NyxAgentRequestLinks } from "./nyxagent-request-links";
 import { CmaSessionIndicator, CmaSessionObserver } from "./cma-session-card";
@@ -583,7 +584,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
   const unavailable = Boolean(panel && !selectedId && (!selectedAgent ||
     (search.agent && selectedAgent.id !== search.agent) || selectedAgent.share_role ||
     selectedAgent.owner_kind === "org" || (selectedAgent.owner_id && selectedAgent.owner_id !== user?.id)));
-  const voiceEnabled = voiceFlagEnabled && !selectedAgent?.share_role;
+
   // Names the exact linked agent even when it is not in the list.
   const linkedDetails = Boolean(search.details || search.proposal);
   const openDetailsAgentId =
@@ -599,13 +600,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
         destroyed: selectedAgent.status === "destroyed",
       }
     : undefined;
-  const headerSnapshot = selectedId ? threadAgent : draftAgent;
-  const currentHeaderAgent = agents.data?.agents.find((agent) => agent.id === headerSnapshot?.id);
-  // The roster includes acknowledged appearance edits. A null avatar is an explicit reset.
-  const headerAgent = headerSnapshot && currentHeaderAgent
-    ? { ...headerSnapshot, avatar: currentHeaderAgent.avatar }
-    : headerSnapshot;
-  const destroyed = Boolean(headerAgent?.destroyed || selectedAgent?.status === "destroyed");
+  const destroyed = Boolean(threadAgent?.destroyed || selectedAgent?.status === "destroyed");
   const deniedUse = selectedAgent?.can_use === false && !destroyed;
   const chat = useNyxAgentAssistantChat({
     enabled: !deniedUse && !unavailable,
@@ -616,6 +611,19 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
     threadsAgentId: selectedAgent?.id,
     draftAgent,
   });
+  const reviewAgent = chat.conversation?.workspace_review && chat.conversation.id === selectedId
+    ? chat.conversation.agent : undefined;
+  const headerSnapshot = selectedId ? (reviewAgent ?? threadAgent) : draftAgent;
+  const currentHeaderAgent = agents.data?.agents.find((agent) => agent.id === headerSnapshot?.id);
+  // The roster includes acknowledged appearance edits. A null avatar is an explicit reset.
+  const headerAgent = headerSnapshot && currentHeaderAgent
+    ? { ...headerSnapshot, avatar: currentHeaderAgent.avatar }
+    : headerSnapshot;
+  // Until linked history arrives this could be a card-only workspace review.
+  const reviewOnly = Boolean(chat.conversation?.workspace_review ||
+    (search.card && selectedId && chat.conversation?.id !== selectedId));
+  const reviewHeaderName = chat.conversation?.workspace_review ? translateUi("Workspace agent") : "Loading agent…";
+  const voiceEnabled = voiceFlagEnabled && !reviewOnly && !selectedAgent?.share_role;
   const restricted = deniedUse || chat.historyDenied || (unavailable && agents.isSuccess);
   const restrictedAgentId = deniedUse ? selectedAgent?.id : threadAgent?.id;
   useEffect(() => {
@@ -746,9 +754,9 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
       onDelete={deleteConversation}
     />
   ), [deleteConversation, go, navigateTo, restricted, selectedId]);
-  const renameTitle = useMemo(() => selectedId && !destroyed
+  const renameTitle = useMemo(() => selectedId && !destroyed && !reviewOnly
     ? (title: string) => renameConversation(selectedId, title)
-    : undefined, [selectedId, destroyed, renameConversation]);
+    : undefined, [selectedId, destroyed, renameConversation, reviewOnly]);
 
   const { send, stop } = chat;
   const sendMessage = useCallback(async (text: string, uploads?: Parameters<typeof send>[1], model?: string) => {
@@ -917,7 +925,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
   // Open desktops for this thread: a docked column on wide screens, inline
   // above the transcript otherwise. The pill's Machine button shows or hides
   // them per thread.
-  const machineConversation = showHome || restricted ? "" : (chat.session.conversationId ?? "");
+  const machineConversation = showHome || restricted || reviewOnly ? "" : (chat.session.conversationId ?? "");
   const desktops = useConversationDesktops(machineConversation, chat.isStreaming);
   const desktop = useMediaQuery("(min-width: 768px)");
   const wideScreen = useMediaQuery("(min-width: 1024px)") && !panel;
@@ -1061,7 +1069,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
         }}
         serviceName={approval.service_name}
         reviewPath={approval.review_path}
-        onRequestAgain={!chat.isStreaming && !destroyed ? () => requestConfirmationAgain(approval.id, "proxy approval") : undefined}
+        onRequestAgain={!reviewOnly && !chat.isStreaming && !destroyed ? () => requestConfirmationAgain(approval.id, "proxy approval") : undefined}
         onDecide={(approved) => chat.decideApproval(approval.id, approved)}
         onExecutionChange={() => void chat.refreshHistory()}
       />;
@@ -1072,7 +1080,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
       <NyxAgentAcknowledgementCard
         acknowledgement={acknowledgement} accessMode={accessMode}
         deciding={Boolean(chat.decidingAcknowledgement)}
-        onRequestAgain={!chat.isStreaming && !destroyed ? () => requestConfirmationAgain(acknowledgement.id, "confirmation") : undefined}
+        onRequestAgain={!reviewOnly && !chat.isStreaming && !destroyed ? () => requestConfirmationAgain(acknowledgement.id, "confirmation") : undefined}
         onDecision={async (choice, acceptReducedScope) => {
           await chat.decideAcknowledgement({ id: acknowledgement.id, choice, acceptReducedScope });
           if (!pinned && selection.current === selectedId &&
@@ -1086,10 +1094,10 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
   const threadPanels = !showHome ? (
     <ThreadPanels>
       <ThreadHeader
-        name={headerAgent ? agentName : "Loading agent…"}
+        name={headerAgent ? agentName : reviewHeaderName}
         handle={headerNamed ? agentHandle(headerNamed) : undefined}
         kind={headerAgent?.kind ?? "nyxbot"}
-        loading={!headerAgent}
+        loading={!headerAgent && !chat.conversation?.workspace_review}
         agentId={headerAgent?.id}
         avatar={headerAgent?.avatar}
         mood={avatarMood}
@@ -1101,11 +1109,11 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
         displayTitle={desktop || panel ? displayTitle : undefined}
         titleKey={selectedId}
         onRenameTitle={
-          selectedId && !destroyed
+          selectedId && !destroyed && !reviewOnly
             ? (title) => chat.renameConversation(selectedId, title)
             : undefined
         }
-        controls={selectedId || machineToggle ? (
+        controls={!reviewOnly && (selectedId || machineToggle) ? (
           <>
             <CmaSessionIndicator conversationId={machineConversation} />
             {machineToggle}
@@ -1118,7 +1126,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
       {conversation && !chat.isStreaming && !galleryQueued ? (
         <PendingEventsNote count={conversation.pending_events} agentName={agentName} />
       ) : null}
-      {headerAgent?.kind === "nyxbot" ? <NyxAgentRequestLinks
+      {!reviewOnly && headerAgent?.kind === "nyxbot" ? <NyxAgentRequestLinks
         conversationId={selectedId}
         requests={(agents.data?.agents ?? []).flatMap((agent) => (agent.owner_kind === "org" && agent.can_maintain === false) || agent.can_use === false ? [] : agent.pending_requests ?? [])}
       /> : null}
@@ -1128,9 +1136,9 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
     </ThreadPanels>
   ) : null;
 
-  const creditAgent = !restricted && !destroyed && !selectedAgent?.share_role && selectedAgent?.owner_kind !== "org"
+  const creditAgent = !reviewOnly && !restricted && !destroyed && !selectedAgent?.share_role && selectedAgent?.owner_kind !== "org"
     ? headerAgent?.id : undefined;
-  const credit = useCreditNotice(creditAgent, chat.conversation?.id, chat.conversation?.model, chat.isStreaming);
+  const credit = useCreditNotice(creditAgent, reviewOnly ? undefined : chat.conversation?.id, chat.conversation?.model, chat.isStreaming);
   if (restricted) return (
     <ThreadFrame embedded={!!panel} title={agentName} sidebar={sidebar}>
       <div className="space-y-3 p-4">
@@ -1161,7 +1169,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
         />
       ) : undefined}
       cmaOperations={chat.session.cmaOperations}
-      cmaConversationId={chat.session.conversationId}
+      cmaConversationId={reviewOnly ? undefined : chat.session.conversationId}
       asidePercent={machinePercent}
       onAsidePercentChange={setMachinePercent}
       title={showHome ? translateUi("Home") : chat.session.title}
@@ -1312,7 +1320,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
             <ReplyAvatarContext value={headerAgent ? <AgentAvatar agent={headerAgent} size="md" /> : null}>
             <NyxAgentThreadMessageList
               session={voiceSession}
-              footer={user && selectedId && onChatRoute && !restricted && !destroyed &&
+              footer={!reviewOnly && user && selectedId && onChatRoute && !restricted && !destroyed &&
                 !selectedAgent?.share_role && conversation?.id === selectedId &&
                 workspaceSetupEnabled(user, conversation) ? (
                   <Suspense fallback={null}>
@@ -1401,10 +1409,15 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
                   );
                 }
                 const pending = pendingMessageIds.get(message.id);
-                if (pending) return <p className="ml-[30px] flex min-w-0 items-baseline gap-x-2 type-secondary text-muted-foreground">
-                  <span className="min-w-0 truncate" title={message.content}>{translateUi("Waiting for your decision")} · {message.content}</span>
-                  <button type="button" className="shrink-0 type-action-link underline" aria-label={translateUi("Review decision: {{summary}}", { summary: message.content })} onClick={() => setDecisionReveal((previous) => ({ scope: decisionScope, id: pending.id, card: search.card ?? "", revision: previous.revision + 1 }))}>{translateUi("Review")}</button>
-                </p>;
+                if (pending) {
+                  const summary = pending.kind === "acknowledgement"
+                    ? cardSummary(pending.request, (key, options) => translateUi(key, { ...options, lng: cardLanguage }))
+                    : message.content;
+                  return <p className="ml-[30px] flex min-w-0 items-baseline gap-x-2 type-secondary text-muted-foreground">
+                    <span className="min-w-0 truncate" title={summary}>{translateUi("Waiting for your decision")} · {summary}</span>
+                    <button type="button" className="shrink-0 type-action-link underline" aria-label={translateUi("Review decision: {{summary}}", { summary })} onClick={() => setDecisionReveal((previous) => ({ scope: decisionScope, id: pending.id, card: search.card ?? "", revision: previous.revision + 1 }))}>{translateUi("Review")}</button>
+                  </p>;
+                }
                 const approval = chat.approvals.find(
                   (row) => message.id === `nyxagent-approval:${row.id}`,
                 );
@@ -1424,6 +1437,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
                 `deciding:${chat.decidingAcknowledgement ?? ""}`,
                 `channel:${channelPlatform ?? ""}`,
                 `mode:${accessMode}`,
+                `language:${appLanguage}:${cardLanguage}`,
                 ...decisions.map((decision) => `pinned:${decision.id}`),
                 `voice:${voiceDeliveryRevision(liveCaptions, currentVoice?.activity.playbackMs ?? 0)}`,
                 ...chat.acknowledgements.map(
@@ -1482,7 +1496,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
             />
           </AssistantLinkModalHost>
           </CardLanguageContext.Provider>
-          <TallComposerContext value={inlineHome}>
+          {!reviewOnly && <TallComposerContext value={inlineHome}>
           <ThreadComposer
             emptyChat={!home && !chat.isLoading && !chat.session.messages.length}
             creditAgent={selectedId ? undefined : creditAgent}
@@ -1544,7 +1558,7 @@ export function NyxAgentThread({ search, panel }: { search: AssistantSearch; pan
             onSend={sendMessage}
             onStop={stopMessage}
           />
-          </TallComposerContext>
+          </TallComposerContext>}
         </div>
           );
           return inlineHome && homeComposerSlot ? createPortal(dock, homeComposerSlot) : dock;

@@ -10,14 +10,14 @@ import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { parseRedirectUris } from "@/lib/oauth";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
-import { agent, id, memberId, message, page, position, itemId, workspaceId, type Action, type Agent, type WorkspaceMessage } from "@/schemas/assistant_workspaces";
+import { workItem, type Item, agent, id, memberId, message, page, position, itemId, workspaceId, type Action, type Agent, type WorkspaceMessage } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
 type View = "roles" | "workspace_action" | "agent_keys" | "github_issues" | "github_connections" | "start_limit" | "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; cacheScope?: "team"; filters?: Partial<
-  Record<"q" | "status" | "ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
+  Record<"q" | "status" | "from_comment_id" | "ask" | "proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
 > };
 
 export function accountKey({ user, revision }: Session) {
@@ -229,7 +229,8 @@ function requestIdentity(action: Action) {
 
 type LeaveReview = { workspace: string; organization: boolean };
 
-export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed }: {
+export function useWorkspaceChange(board: Session & { workspace?: string }, { leave, onGuidance, onConfirmed, onWorkChanged }: {
+  onWorkChanged?: (current?: Item) => void;
   leave?: LeaveReview;
   onGuidance?: (row: WorkspaceMessage) => void;
   onConfirmed?: (value: string | undefined) => void;
@@ -265,7 +266,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
           z.union([z.object({ deleted: z.literal(true) }), z.object({ enabled: z.boolean(), revision: z.number().positive() })]).parse(response);
         }
         if (action.kind === "confirm_answer") return z.object({ outcome: z.enum(["sent", "settled", "changed", "refused"]) }).parse(response).outcome;
-        if (action.kind === "change_role" || action.kind === "leave" || action.kind === "start_limit" || action.kind === "archive" ||
+        if (action.kind === "remove_agent" || action.kind === "restore_agent" || action.kind === "change_role" || action.kind === "leave" || action.kind === "start_limit" || action.kind === "archive" ||
           action.kind === "restore" || (action.kind === "workspace_action" && action.expected !== "copy")) z.object({ ok: z.literal(true) }).parse(response);
       } catch (error) {
         // A lost browser reply needs a read, never a second submission.
@@ -308,7 +309,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
       }
       if (action.kind === "workspace_action" || (action.kind === "recurring" && "proposal" in action)) {
         // The review page already shows the result. Refresh the board, excluding the link itself.
-        return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey.at(-1) === undefined });
+        return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey.at(-1) === undefined || q.queryKey[4] === "agents" });
       }
       if (action.kind === "change_role") {
         return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey[4] !== "roles" || !!q.queryKey[3] });
@@ -326,6 +327,19 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, { le
     },
     onError: (error, action) => {
       if (action.kind === "leave") return;
+      if (onWorkChanged && error instanceof ApiError && error.status === 412 &&
+        (action.kind === "start" || action.kind === "assign" || action.kind === "cancel" || action.kind === "resume")) {
+        const request = { ...board, item: action.item, view: "item" as const };
+        // Live updates can unmount the dialog. Keep the result on the board.
+        return read(request, workItem).then(item => {
+          if (item.id !== action.item) return onWorkChanged();
+          client.setQueryData(key(request), item);
+          onWorkChanged(item);
+        }, () => {
+          try { guard(board)(); } catch { return; }
+          onWorkChanged();
+        }).finally(() => void client.invalidateQueries({ queryKey: [...accountKey(board), board.workspace, "work"] }));
+      }
       if (error instanceof ApiError && error.status < 500 && error.status !== 429) void refresh();
     },
   });

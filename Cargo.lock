@@ -1404,9 +1404,9 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "constant_time_eq"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9eb6feb175df65d0a3ccd3e73484e940d0ac664e8034f0519fd49a93db3071d9"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
 ]
@@ -2826,7 +2826,7 @@ dependencies = [
 [[package]]
 name = "guild-client"
 version = "0.1.0"
-source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=3a4003ef12c1411aa14ba84f017bfba9e052c891#3a4003ef12c1411aa14ba84f017bfba9e052c891"
+source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=4b6e66c671ba6644405fbf9e0d7ac9f6136dd6dd#4b6e66c671ba6644405fbf9e0d7ac9f6136dd6dd"
 dependencies = [
  "futures-util",
  "guild-contract",
@@ -2840,7 +2840,7 @@ dependencies = [
 [[package]]
 name = "guild-contract"
 version = "0.1.0"
-source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=3a4003ef12c1411aa14ba84f017bfba9e052c891#3a4003ef12c1411aa14ba84f017bfba9e052c891"
+source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=4b6e66c671ba6644405fbf9e0d7ac9f6136dd6dd#4b6e66c671ba6644405fbf9e0d7ac9f6136dd6dd"
 dependencies = [
  "base64 0.23.1",
  "guild-rules",
@@ -2857,7 +2857,7 @@ dependencies = [
 [[package]]
 name = "guild-rules"
 version = "0.1.0"
-source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=3a4003ef12c1411aa14ba84f017bfba9e052c891#3a4003ef12c1411aa14ba84f017bfba9e052c891"
+source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=4b6e66c671ba6644405fbf9e0d7ac9f6136dd6dd#4b6e66c671ba6644405fbf9e0d7ac9f6136dd6dd"
 
 [[package]]
 name = "h2"
@@ -4415,6 +4415,7 @@ dependencies = [
  "rpassword",
  "rsa 0.9.10",
  "rustls",
+ "semver",
  "serde",
  "serde-saphyr",
  "serde_bytes",
@@ -4461,7 +4462,7 @@ dependencies = [
  "clap",
  "comfy-table",
  "const-oid 0.9.6",
- "constant_time_eq 0.6.1",
+ "constant_time_eq 0.6.2",
  "directories",
  "dirs",
  "ed25519-dalek 2.2.0",
@@ -9113,7 +9114,7 @@ version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
- "constant_time_eq 0.6.1",
+ "constant_time_eq 0.6.2",
  "crc32fast",
  "flate2",
  "getrandom 0.4.4",

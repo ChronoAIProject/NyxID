@@ -346,10 +346,15 @@ pub async fn pair_tool(
     canonical["automatic_updates"] = json!(true);
     let details = format!(
         "Pair machine {} ({}, IP {}) with capabilities {}. Pair only a setup the owner started. Commands have the machine user's full access; prefer a VM or container. Enable automatic updates when idle (recommended); they wait for work and desktop sessions to end and notify you. Change this in Machines settings.",
-        row.hostname.as_deref().unwrap_or_default(),
-        row.os.as_deref().unwrap_or_default(),
-        row.ip.as_deref().unwrap_or_default(),
-        row.choices.capabilities.join(", ")
+        crate::services::assistant_card_text::label(row.hostname.as_deref().unwrap_or_default()),
+        crate::services::assistant_card_text::label(row.os.as_deref().unwrap_or_default()),
+        crate::services::assistant_card_text::label(row.ip.as_deref().unwrap_or_default()),
+        row.choices
+            .capabilities
+            .iter()
+            .map(|v| crate::services::assistant_card_text::operation(v))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     let gate = acks::confirmation_needed(
         &state.db,

@@ -15,6 +15,7 @@ use crate::{
         transaction_service,
     },
 };
+use chrono::SubsecRound;
 use guild_client::contract::ids::WorkspaceId;
 use serde::Deserialize;
 
@@ -170,7 +171,9 @@ pub(crate) async fn review(
         serde_json::from_value(args["workspace_id"].clone()).map_err(|_| Error::Missing)?;
     let agent = args["agent_id"].as_str().ok_or(Error::Missing)?;
     let preview = Box::pin(links::preview(state, auth, &ws, agent, !giving, target)).await?;
-    let expires = row.created_at + chrono::Duration::days(args["days"].as_i64().unwrap_or(30));
+    // CMA takes whole seconds only. The card shows exactly what is granted.
+    let expires = (row.created_at + chrono::Duration::days(args["days"].as_i64().unwrap_or(30)))
+        .trunc_subsecs(0);
     let digest = canonical_digest(&json!([
         row.digest,
         preview["review"],

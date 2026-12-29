@@ -336,24 +336,81 @@ instructions, tool arguments and delivery content stay out of the export.
     applying the change. Existing `arguments_digest`, one-time consumption,
     access-mode, webhook-floor, specialist and guest rules remain unchanged, and
     the field is additive for mixed-version replicas.
-  - `nyxid__run_schedule_now`: run once now, to test.
+  - `nyxid__run_schedule_now` runs an automation once to test it. It refuses
+    [same-chat reminders](#one-time-reminders-in-the-current-chat).
 - **Webhook triggers to agents.** Creating one needs its inbound secret shown
   exactly once. Secrets never pass through chat, so NyxBot hands out a
   prefilled Automations page link (`nyxid__settings_link` area `automations`,
   extended with a server-stored, owner-authenticated setup watch). There the owner sees the URL and secret
   once. The page is watched, so NyxBot is told when the trigger exists and can
   explain how to connect it (e.g. the GitHub webhook settings).
-- **Timezone.** Owners have a timezone: an existing setting if there is one,
-  otherwise an additive `timezone` in NyxBot settings, defaulted from the
-  browser. NyxBot asks when it is unknown and schedules are involved.
+- **Timezone.** NyxBot and specialists share the person's saved IANA
+  timezone. An admitted first-party web turn in the owner's personal chat
+  fills an empty preference from the [browser](chat/08-nyxagent-engine.md#session-instructions-and-per-turn-context)
+  before the first reply. A display fallback, a guest or a later device
+  cannot replace a preference. Channels and older clients can use the same
+  saved timezone. For other scheduled work NyxBot asks if it is unknown.
 - **Instructions.** NyxBot's instructions explain schedules and triggers
   briefly: when to offer them, confirming times, and preferring `deliver_to`
-  for things the owner wants pushed. Specialists never manage schedules
-  themselves: a specialist you talk to directly points you to the Automations
-  page filtered to its automations (`/assistant/automations?agent=<id>`), and
-  NyxBot manages them when you talk to NyxBot.
+  for things the owner wants pushed. NyxBot manages general automations.
+  Specialists can set a one-time reminder in the current chat.
 - **Guests.** Guests can never create, see or change triggers (`nyxid__`
   tools are refused for guests today; keep it so).
+
+#### One-time reminders in the current chat
+
+In a direct owner turn, `nyxid__reminder` takes frozen `text` (1–8,192 UTF-8
+bytes) and either `in_minutes` or `at`. Call it once per reminder, up to
+five distinct reminders per owner message. Use `cancel_id` to cancel or
+`reschedule_id` with a new time to move one. A single message can cancel
+or move several by exact ID. An ID refers only to a reminder from
+this agent in this chat for the acting person. Use `latest` for the most recent
+pending one. A retry of `latest` cannot select a different target for the
+same action from the same input. NyxBot can also use `nyxid__create_schedule` with `reminder:true`,
+a label, the literal message in `instruction` and an `at` schedule (optional
+`max_runs: 1`). Neither form accepts a destination, a different agent,
+recurrence or later tool use.
+These are ordinary changes under the effective access mode. Confirm only
+after saving and include the returned time and zone. A receipt confirms
+scheduling. Run history reports delivery separately.
+
+Both tools accept elapsed `in_minutes` without a zone, measured from the
+original request even after approval. For a clock time or a calendar day
+use a local `at` (`YYYY-MM-DDTHH:MM`, optionally with seconds). An explicit
+RFC3339 offset selects an instant. A city named for this reminder can supply
+a one-off IANA `timezone`. Neither changes the preference. NyxBot places
+these time fields inside `schedule` with `kind: "at"`.
+
+Without a supplied or saved zone a local time creates no reminder or card.
+Ask “Which city are you in?” and retry with the local time and the answer's
+IANA name in top-level `owner_timezone`. Both tools can fill an empty setting
+for the acting person in the reminder transaction. Neither reminder path
+can replace a saved zone. A specialist has no general settings access.
+Ambiguous or nonexistent local times need an explicit offset. Confirm the
+returned local date and time with the city or zone. With only an explicit
+offset, the receipt preserves it. For elapsed time alone, UTC can label
+the receipt without becoming a default for calendar requests.
+The instant must be in the future and at most one calendar year away.
+The schedule belongs to the owner or to the member using an organization
+specialist in their own conversation. Personal groups require the original
+first-party owner post. The group input keeps its source post ID so a later
+approval still refers to that post, even when several agents answer.
+Channel reminders bind the verified human turn's
+chat and topic, including in a group. Posting must be allowed. Guest, shared,
+delegated, automated and workspace turns cannot authorize reminders.
+
+Automations lists these one-offs and supports pause, resume, history and
+deletion. A reminder cannot run manually, transfer ownership, change audience
+or become an executable task. The original input, literal text and resolved
+instant identify a reminder. Each distinct ID stays on the input even after
+deletion. Repeating a pending creation returns its receipt without using
+another slot. A deleted reminder stays deleted. Multiple responders to the
+same personal group post share its reference time and five slots. The
+ordinary occurrence claim, grace window, schedule limit and owner budget
+apply. Admission and the assistant message commit together. A personal group
+also receives a group message without dispatching mentions. Channel results
+use the saved text, live posting checks, result lease and per-part journal.
+An uncertain send stays uncertain. No model turn runs at delivery.
 
 ### S6. Web
 
@@ -509,7 +566,13 @@ or trigger deletion. The paged run-history collection itself has the 90-day TTL.
 
 Each replica ticks once per second and processes up to 16 jobs concurrently.
 One MongoDB aggregation selects up to 100 ordinary jobs by `at` and up to 32
-group-task jobs by `group_task_at`. Each queue selects its oldest due jobs first,
+group-task jobs by `group_task_at` and up to 32 reminder jobs by
+`reminder_at`. Earlier workers cannot discover the latter. Reminder text
+and the sender binding live in an additive trigger field. The stored assistant
+delivery has no executable target or instruction, so an older manual dispatcher
+cannot run the reminder as a prompt. The owner response projects the sender
+and text into the usual assistant fields. Use upgraded replicas for reminder
+controls during rollout. Each queue selects its oldest due jobs first,
 with `_id` breaking ties. Workers predating group tasks discover only jobs with
 `at`. A CAS moves the job 30 seconds forward and assigns a random fence. Schedule
 advancement, the UUID-v5 occurrence row and its work item commit together. Turn
@@ -731,8 +794,9 @@ and five cron-computation tests in 0.73 seconds. The scheduler suite includes ad
 in addition to these measurements.
 
 The explain test runs the discovery pipeline with one job due in each queue.
-The ordinary branch uses `trigger_work_due {at:1,_id:1}` and the group-task
-branch uses `trigger_group_task_due {group_task_at:1,_id:1}`. Each branch
+The ordinary branch uses `trigger_work_due {at:1,_id:1}`, the group-task
+branch uses `trigger_group_task_due {group_task_at:1,_id:1}` and the reminder
+branch uses `trigger_reminder_due {reminder_at:1,_id:1}`. Each branch
 examines one index key and zero documents. Discovery never scans trigger
 records. The mutating CAS fetches the selected job by `_id`; a write itself
 cannot be a covered read. Idle ticks issue exactly one query. Active work costs
@@ -764,6 +828,7 @@ it does not create another stream or ingress query.
 | S3 budgets, overlap and pool | `schedule_missed_grace_overlap_and_budgets`; `schedule_queue_one_busy_grace_and_edit_fence`; `schedule_full_owner_pool_waits_and_expires_without_charging_budget` |
 | S4 exactly-once admission / recovery | concurrent replica latency test; `schedule_lease_expiry_and_duplicate_claim_are_fenced`; `schedule_long_downtime_records_skips_without_a_catchup_burst`; `schedule_started_turn_is_never_replayed_and_audit_is_metadata_only`; revision-fence and queue tests |
 | S5 chat controls and webhook setup | `schedule_tools_controls_limits_and_owner_timezone`; `schedule_webhook_prefill_watch_and_human_api_boundary`; `schedule_webhook_to_specialist_is_atomic_deduplicated_and_untrusted`; team-tool authority tests |
+| S5 same-chat reminders | `trigger_reminder_tests.rs` and the group reminder tests in `trigger_group_task_proposal_tests.rs` |
 | S6 forms and previews | `frontend/src/pages/automations.test.tsx` covers create, preview, webhook prefill/one-time secrets, edit, pause/resume, run now, deletion, history paging/thread links, invalid preferences and late-loaded owner timezones without overwriting edits; `schemas/automations.test.ts`; existing Triggers, NyxBot settings/details and confirmation tests |
 | S7 measurements | `schedule_benchmark_10000_covering_discovery_and_100_list`, `next_run_timing_benchmark`, concurrent fake-NyxAgent latency test |
 | S8 audit/privacy/compatibility | metadata assertions in webhook/watch/authority tests, existing trigger audit and redaction tests, full regression suites |

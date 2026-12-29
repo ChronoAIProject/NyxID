@@ -39,7 +39,7 @@ pub async fn run_once(
     audit_key: &[u8],
     ledger_key: &[u8],
 ) -> AppResult<ChainVerifyRunReport> {
-    let audit = verify_audit_chunk(db, audit_key).await?;
+    let audit = verify_audit_chunk(db, audit_key, None).await?;
     crate::services::job_health::checkpoint(audit.outcome == ChainVerifyOutcome::Ok);
     let billing_ledger = verify_ledger_chunk(db, ledger_key, audit_key).await?;
     crate::services::job_health::checkpoint(billing_ledger.outcome == ChainVerifyOutcome::Ok);
@@ -49,12 +49,22 @@ pub async fn run_once(
     })
 }
 
-async fn verify_audit_chunk(db: &mongodb::Database, key: &[u8]) -> AppResult<ChainVerifyStatus> {
+async fn verify_audit_chunk(
+    db: &mongodb::Database,
+    key: &[u8],
+    pass_count: Option<u64>,
+) -> AppResult<ChainVerifyStatus> {
     let previous = load_status(db, CHAIN_AUDIT_LOG).await?;
     let from_seq = resume_seq(previous.as_ref());
-    let report =
-        audit_chain_service::verify_chain(db, key, Some(from_seq), None, Some(VERIFY_CHUNK))
-            .await?;
+    let report = audit_chain_service::verify_chain_in_pass(
+        db,
+        key,
+        Some(from_seq),
+        None,
+        Some(VERIFY_CHUNK),
+        pass_count,
+    )
+    .await?;
 
     let (outcome, break_seq, break_kind, break_detail) = match &report.break_info {
         Some(break_info) => (
@@ -365,7 +375,28 @@ mod tests {
         use crate::services::{job_health::mongo::Metrics, shutdown::Runtime};
         use std::time::{Duration, Instant};
 
-        let db = crate::test_utils::connect_transaction_test_database("audit_auto_pass").await;
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let counts = Arc::new(AtomicUsize::new(0));
+        let captured = counts.clone();
+        let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+            "audit_auto_pass",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(event) = event
+                    && event.command.get_str("aggregate") == Ok(COLLECTION_NAME)
+                    && event
+                        .command
+                        .get_document("readConcern")
+                        .is_ok_and(|concern| concern.get_str("level") == Ok("snapshot"))
+                {
+                    captured.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        )
+        .await;
         let rows = db.collection::<AuditLog>(COLLECTION_NAME);
         rows.create_index(mongodb::IndexModel::builder().keys(doc! {"seq":1}).build())
             .await
@@ -424,8 +455,14 @@ mod tests {
         assert_eq!(audit.cursor_seq, 2 * VERIFY_CHUNK + 1);
         assert!(audit.last_full_pass_at.is_none());
 
+        assert_eq!(counts.load(Ordering::Relaxed), 2);
+        db.collection::<bson::Document>(COLLECTION_NAME)
+            .insert_one(doc! {"event_type":"legacy"})
+            .await
+            .unwrap();
         let started = Instant::now();
         check(cadence).await.unwrap();
+        assert_eq!(counts.load(Ordering::Relaxed), 3);
         eprintln!(
             "audit walk including pause {:?} for {} entries",
             started.elapsed(),
@@ -434,6 +471,7 @@ mod tests {
         let audit = load_status(&db, CHAIN_AUDIT_LOG).await.unwrap().unwrap();
         assert_eq!(audit.outcome, ChainVerifyOutcome::Ok);
         assert_eq!(audit.checked_entries, 1);
+        assert_eq!(audit.pre_chain_count, Some(1));
         assert_eq!(audit.cursor_seq, 1);
         assert!(audit.last_full_pass_at.is_some());
 

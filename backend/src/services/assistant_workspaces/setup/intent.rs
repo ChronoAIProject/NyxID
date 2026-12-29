@@ -21,10 +21,12 @@ pub(in crate::services::assistant_workspaces) enum Kind {
     Leave,
     Computer,
     AddComputer,
+    Template,
 }
 impl Kind {
     fn tool(self) -> &'static str {
         match self {
+            Self::Template => "nyxid__inspect_workspace_setup",
             Self::Link => cma::LINK,
             Self::End => cma::END,
             Self::Role => ROLE,
@@ -37,6 +39,7 @@ impl Kind {
     }
     fn summary(self) -> &'static str {
         match self {
+            Self::Template => "Review a workspace template",
             Self::Link => "Review permission for a CMA agent in a workspace",
             Self::End => "Review ending a CMA agent’s workspace permission",
             Self::Action => "Review a workspace change",
@@ -49,7 +52,9 @@ impl Kind {
         }
     }
     fn prefix(self) -> &'static str {
-        if matches!(self, Self::Computer | Self::AddComputer) {
+        if self == Self::Template {
+            "template-"
+        } else if matches!(self, Self::Computer | Self::AddComputer) {
             "computer-"
         } else if matches!(self, Self::Action | Self::Archive) {
             "action-"
@@ -65,7 +70,7 @@ impl Kind {
     }
     fn card(self, mode: AccessMode) -> bool {
         match self {
-            Self::Computer => false,
+            Self::Computer | Self::Template => false,
             Self::Link | Self::AddComputer => true,
             Self::End | Self::Settings | Self::Action | Self::Role => {
                 mode == AccessMode::AskEveryTime
@@ -110,6 +115,18 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     mode: AccessMode,
     action: Kind,
 ) -> Result<Value> {
+    prepare_with_card(state, chat, args, target, mode, action, None).await
+}
+
+pub(in crate::services::assistant_workspaces) async fn prepare_with_card(
+    state: &AppState,
+    chat: &ChatAuthority,
+    args: &Value,
+    target: &str,
+    mode: AccessMode,
+    action: Kind,
+    presentation: Option<&approvals::CardPresentation>,
+) -> Result<Value> {
     let db = &state.db;
     let card = action.card(mode);
     let mut row = store::initial(chat)?;
@@ -120,6 +137,7 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     if matches!(
         action,
         Kind::Leave
+            | Kind::Template
             | Kind::Computer
             | Kind::AddComputer
             | Kind::Settings
@@ -137,11 +155,23 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     row.proposal_id = row.id.clone();
     store::seal(state, &mut row, &payload).await?;
     let actor = Actor::Chat(chat);
-    let inputs = (db, actor, chat, &row, args, card, action, &payload);
+    let summary = presentation.map(crate::services::assistant_card_text::summary);
+    let inputs = (
+        db,
+        actor,
+        chat,
+        &row,
+        args,
+        card,
+        action,
+        &payload,
+        presentation,
+        summary.as_deref(),
+    );
     let (id, binding) = transaction_service::run_db_only(
         db,
         &inputs,
-        |tx, &(db, actor, chat, row, args, card, action, payload)| {
+        |tx, &(db, actor, chat, row, args, card, action, payload, presentation, summary)| {
             Box::pin(async move {
                 store::recheck(tx, db, &row.user_id, actor).await?;
                 let rows = db.collection::<Proposal>(COLLECTION_NAME);
@@ -152,15 +182,16 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
                         tool: Some(action.tool()),
                         arguments: Some(args),
                         platform: false,
-                        summary: action.summary(),
+                        summary: summary.unwrap_or_else(|| action.summary()),
                     };
-                    let (card, binding) = Box::pin(acks::request_in_session(
+                    let (card, binding) = Box::pin(acks::request_with_presentation_in_session(
                         db,
                         chat,
                         request,
                         None,
                         chat.approval_options(),
                         tx,
+                        presentation,
                     ))
                     .await?;
                     if card.status != "pending" {
@@ -188,7 +219,9 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
                     db,
                     actor,
                     &stored,
-                    if matches!(action, Kind::Computer | Kind::AddComputer) {
+                    if action == Kind::Template {
+                        "workspace_template_requested"
+                    } else if matches!(action, Kind::Computer | Kind::AddComputer) {
                         "workspace_computer_requested"
                     } else if matches!(action, Kind::Action | Kind::Archive) {
                         "workspace_action_requested"
@@ -210,6 +243,11 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
     .await?;
     if let Some(binding) = binding {
         binding.publish_after_commit();
+    }
+    if action == Kind::Template {
+        return Ok(
+            json!({"button_id":id,"status":"owner_click_required","instructions":"Review and confirm on the template card. Nothing has changed. End the turn."}),
+        );
     }
     if action == Kind::Computer {
         return Ok(json!({"button_id":id,"status":"settings_card",
@@ -309,11 +347,16 @@ pub(in crate::services::assistant_workspaces) async fn open_for(
         Some("link" | "renew") if kind == Kind::End => Kind::Link,
         Some("stop" | "unlink") if kind == Kind::End => Kind::End,
         None if kind == Kind::Action && payload["tool"] == ACTION => {
-            if payload["args"]["operation"] == "archive" {
+            if payload["args"]["operation"] == "archive"
+                || payload["args"]["target"]["restore"] == false
+            {
                 Kind::Archive
             } else {
                 Kind::Action
             }
+        }
+        None if kind == Kind::Template && button && payload["tool"] == kind.tool() => {
+            Kind::Template
         }
         None if kind == Kind::Role && payload["tool"] == ROLE => Kind::Role,
         None if kind == Kind::Settings && payload["tool"] == SETTINGS => Kind::Settings,

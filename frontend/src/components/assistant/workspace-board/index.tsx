@@ -8,8 +8,8 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { formatRelativeTime } from "@/lib/utils";
-import { page, workItem, type Actor, type Agent, type Department, type Item } from "@/schemas/assistant_workspaces";
-import { team, wait } from "@/schemas/workspace-map";
+import { workItem, type Actor, type Agent, type Department, type Item } from "@/schemas/assistant_workspaces";
+import { team, waitPage } from "@/schemas/workspace-map";
 import { AssistantButton as Button } from "../ui/button";
 import { Capacity, ServiceWait } from "../workspace-capacity";
 import { card, focus } from "../workspace-map/canvas";
@@ -79,7 +79,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
     useWork(board, openStatuses[3]), useWork(board, openStatuses[4]),
   ];
   const finished = [useWork(board, "completed"), useWork(board, "failed"), useWork(board, "canceled"), useWork(board, "rejected")];
-  const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, page(wait));
+  const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage);
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, true, { staleTime: 0 });
   const open = [backlog, queued, working, paused, review];
   const limits = new Map<unknown, number>([...open.map(q => [q, openPages] as const), [waits, askPages], [groups, teamPages]]);

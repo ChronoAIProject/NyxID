@@ -38,9 +38,12 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(in crate::services::guild) struct Remote {
     pub agent: Mutex<String>,
+    pub max_concurrent_runs: AtomicUsize,
+    goals: Mutex<Vec<Value>>,
     pub departed: std::sync::atomic::AtomicBool,
     pub new_member: std::sync::atomic::AtomicBool,
     pub archived_agent: std::sync::atomic::AtomicBool,
+    pub removed_agent: std::sync::atomic::AtomicBool,
     pub organization_lost: std::sync::atomic::AtomicBool,
     pub viewer: std::sync::atomic::AtomicBool,
     pub archived_workspace: std::sync::atomic::AtomicBool,
@@ -246,8 +249,18 @@ impl Remote {
                 self.label_reads.fetch_add(1, SeqCst);
             }
         }
+        let goal = self
+            .goals
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|g| {
+                path.split('/')
+                    .any(|part| g["id"] == part || g["run_id"] == part)
+            })
+            .cloned();
         let work = || {
-            let mut w = work();
+            let mut w = goal.clone().unwrap_or_else(work);
             w["originator"] = json!(
                 self.goal_originator
                     .lock()
@@ -380,8 +393,14 @@ impl Remote {
             return Json(json!({"agents":agents,"departments":[],"as_of":"0000000000000000001","partial":false})).into_response();
         }
         let fence = self.fence.load(SeqCst).max(1);
-        let run_id = format!("run_{fence:026}");
+        let run_id = goal.as_ref().map_or_else(
+            || format!("run_{fence:026}"),
+            |g| g["run_id"].as_str().unwrap().to_owned(),
+        );
         let mut active = run(runtime);
+        if let Some(goal) = &goal {
+            active["work_item_id"] = goal["id"].clone();
+        }
         if self.reporter.load(SeqCst) {
             active["spend_reporter"] = json!("external");
         }
@@ -418,8 +437,9 @@ impl Remote {
             let paused = !external && self.paused_creator.load(SeqCst);
             return Json(json!({"id":if path.ends_with(&other){other}else{id("agt")},"runtime_id":runtime,"revision":1,
                 "external_id":self.agent.lock().unwrap().clone(),"name":"agent","description":"",
+                "removed":(archived && self.removed_agent.load(SeqCst)).then(||json!({"at":now,"on_restore":"active"})),
                 "owner":owner,"access":if open {"workspace"}else{"owner"},"state":if archived {"archived"}else if paused {"paused"}else{"active"},"enabled":enabled,
-                "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})).into_response();
+                "max_concurrent_runs":self.max_concurrent_runs.load(SeqCst).max(1),"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})).into_response();
         }
         if path.ends_with("/resume") {
             assert_eq!(headers["acting-as"], runtime);

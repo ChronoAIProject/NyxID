@@ -1,7 +1,8 @@
+import { agentAskLine, agentAsks, passReason, type EscalationContact } from "@/lib/assistant/workspace-question";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { Actor, Agent, Item } from "@/schemas/assistant_workspaces";
-import type { Ask, Team, TreeItem, Wait } from "@/schemas/workspace-map";
+import type { Ask, Need, Team, TreeItem, Wait } from "@/schemas/workspace-map";
 import type { PersonRequest, TeamAgent } from "./team";
 
 // Only call for an explicit offline obstacle. The timestamp is display data.
@@ -12,27 +13,6 @@ export function offlineLabel(lastSeen?: string | null) {
   const value = Math.floor(minutes / { day: 1440, hour: 60, minute: 1 }[unit]);
   const time = new Intl.RelativeTimeFormat(getFormattingLocale()).format(-value, unit);
   return t("Offline · Last seen {{time}}", { time });
-}
-
-export function passReason(code?: string | null) {
-  if (code == null) return undefined;
-  switch (code) {
-    case "no_credit": return t("Not enough credits");
-    case "agent_stopped": return t("The agent is unavailable.");
-    case "no_model": return t("No model is available.");
-    case "limit_reached": return t("Limit reached");
-    case "took_too_long": return t("The agent ran out of time.");
-    case "cannot_judge": return t("The agent could not decide from the available information.");
-    case "needs_person": return t("A person needs to decide.");
-    case "no_answer_in_time": return t("No answer arrived in time.");
-    case "gone": return t("The agent or person is no longer available.");
-    case "no_access": return t("The agent did not have access.");
-    case "disconnected": return t("The agent was offline or had no working workspace connection.");
-    case "not_independent": return t("Someone who did not work on the result must review it.");
-    case "not_coordinator": return t("The agent is no longer the coordinator.");
-    case "other": return t("The agent could not answer.");
-    default: return t("The question moved.");
-  }
 }
 
 export function myAsk(asks: Ask[], me?: string | null, unknownReview?: boolean) {
@@ -49,7 +29,33 @@ export function waiting(asks: Ask[], me: string | null | undefined, who: (a: Act
   return [person, ...reasons].join(" · ");
 }
 
-const done = new Set(["completed", "canceled", "rejected"]);
+const legacyDone = new Set(["completed", "canceled", "rejected"]);
+
+// Guild names no reason in the plan. Work that is waiting without an open
+// ask or hold waits for its parts. A NyxID coordinator keeps its run between
+// turns, so it also waits whenever none of its turns is running.
+export function awaitedParts(items: TreeItem[], nyxid: (agent: string) => boolean) {
+  const rows = new Map(items.map(i => [i.id, i]));
+  const waits = (i: TreeItem) => !i.local_working && !i.service_wait && !i.asks.length && !i.asks_left_out &&
+    (i.status === "waiting" ? !i.holds.length && !i.approval_owner && !i.approval_review
+      : i.status === "working" && i.holder?.type === "agent" && !!i.holder.id && nyxid(i.holder.id));
+  return new Set(items.filter(i => {
+    const parent = i.parent_id ? rows.get(i.parent_id) : undefined;
+    return parent && parent !== i && waits(parent) && !(i.closed ?? legacyDone.has(i.status)) && i.status !== "failed";
+  }).map(i => i.id));
+}
+
+// Who a piece of work waits for, once per person or agent.
+export function askedParties(item: TreeItem) {
+  const parties = new Map<string, { to: Actor; kinds: string[] }>();
+  for (const ask of item.asks) {
+    const key = ask.to.type + ":" + (ask.to.id ?? "");
+    const party = parties.get(key) ?? { to: ask.to, kinds: [] };
+    if (!party.kinds.includes(ask.kind)) party.kinds.push(ask.kind);
+    parties.set(key, party);
+  }
+  return [...parties].map(([key, party]) => ({ id: `${item.id}/${key}`, ...party }));
+}
 
 // Only hide whole finished subtrees. A cycle cannot enter the leaf queue.
 export function finishedParts(items: TreeItem[]) {
@@ -60,7 +66,7 @@ export function finishedParts(items: TreeItem[]) {
   const finished = new Set<string>();
   while (stack.length) {
     const item = stack.pop()!;
-    if (!item.parent_id || !done.has(item.status) || finished.has(item.id)) continue;
+    if (!item.parent_id || item.status === "failed" || !(item.closed ?? legacyDone.has(item.status)) || finished.has(item.id)) continue;
     finished.add(item.id);
     const parent = rows.get(item.parent_id);
     if (!parent) continue;
@@ -78,7 +84,8 @@ function roleFromDescription(name: string, description?: string) {
 }
 
 export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits: Wait[], me: string | null | undefined,
-  who: (actor: Actor) => string, label: (code: string) => string, nyxidRuntime?: string | null) {
+  who: (actor: Actor) => string, label: (code: string) => string, nyxidRuntime?: string | null, needs: Need[] = [],
+  contact?: EscalationContact, now = Date.now()) {
   const coordinator = pages[0]?.coordinator;
   const departments = new Map(pages.flatMap(p => p.departments).map(d =>
     [d.id, { ...d, lead: d.leader, agents: [] as string[], requests: [] as PersonRequest[] }]));
@@ -87,21 +94,34 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
   const hasComputers = directory.some(a => agents.has(a.id) && a.computer);
   const items = new Map(work.map(i => [i.id, i]));
   const asks = new Map<string, Wait[]>();
-  const reviews = new Map<string, string>();
   for (const wait of waits) {
     const item = items.get(wait.item);
-    if (item && (done.has(item.status) || item.status === "failed")) continue;
-    if (wait.kind === "review" && wait.to.type === "agent" && wait.to.id) reviews.set(wait.to.id, wait.item);
+    if (item && (legacyDone.has(item.status) || item.status === "failed" || item.closed_at)) continue;
     const list = asks.get(wait.item) ?? [];
     list.push(wait);
     asks.set(wait.item, list);
   }
+  const requested = agentAsks([...asks.values()].flat());
   // An open ask can outlive the three pages of recent work. Only an
   // explicit department on the item can place it in a particular branch.
   const requests: PersonRequest[] = [];
+  function place(request: PersonRequest, department?: string | null) {
+    const group = department ? departments.get(department) : undefined;
+    group?.requests.push(request);
+    if (!group?.lead || !agents.has(group.lead)) requests.push(request);
+  }
+  const shown = new Set<string>();
+  for (const need of needs) {
+    const item = need.item && items.get(need.item);
+    if (item && (legacyDone.has(item.status) || item.status === "failed" || item.closed_at)) continue;
+    if (need.item) shown.add(need.item);
+    place({ item: need.item, key: need.key, text: t("Waiting for you"), ask: need.ask_id, card: need.approval_review?.card },
+      need.department_id);
+  }
   const mine = new Set(waits.filter(a => me && a.to.type === "member" && a.to.id === me).map(a => a.item));
   // Keep the viewer's items first, preserving service order within each group.
   for (const id of new Set([...mine, ...asks.keys(), ...items.keys()])) {
+    if (shown.has(id)) continue;
     const item = items.get(id);
     const open = asks.get(id) ?? [];
     const members = open.filter(a => a.to.type === "member");
@@ -113,9 +133,7 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     const text = permission || waiting(members, me, who) || t("Decision needed");
     const request = { item: id, key: item?.key, text };
     const department = item?.department_id ?? (item?.assignee?.type === "department" ? item.assignee.id : undefined);
-    const group = department ? departments.get(department) : undefined;
-    group?.requests.push(request);
-    if (!group?.lead || !agents.has(group.lead)) requests.push(request);
+    place(request, department);
   }
   // Guild can omit work from the team page. Use only an explicit
   // server-projected wait on an item already visible to this viewer.
@@ -141,12 +159,18 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     const job = agent.service_wait ?? jobs.get(agent.id)?.service_wait;
     const jobItem = job && (active.find(i => i.id === job.item) ?? items.get(job.item));
     const assigned = jobItem ?? active.find(i => asks.has(i.id)) ?? active[0] ?? paused.get(agent.id);
-    const review = reviews.get(agent.id);
-    const task = assigned ?? (review ? items.get(review) : undefined);
+    const request = requested.get(agent.id);
+    const askedItem = request && items.get(request.oldest.item);
+    const task = assigned ?? askedItem;
     const item = assigned && items.get(assigned.id);
     const open = assigned && asks.get(assigned.id);
     const pending = open && waiting(open.filter(a => a.to.type !== "member"), me, who);
-    const reviewing = review || agent.asks?.some(a => a.kind === "review" && a.count > 0);
+    const personWait = (assigned && shown.has(assigned.id)) || (item?.status === "waiting" &&
+      (item.approval_review || item.approval_owner || item.waiting_for?.type === "decision" ||
+        (open?.length && (!item.waiting_for || item.waiting_for.type === "asks"))));
+    const permissionWait = agent.local_wait?.work === "start" &&
+      (agent.local_wait.reason === "review" || agent.local_wait.reason === "approval");
+    const reviewing = agent.asks?.some(a => a.kind === "review" && a.count > 0);
     const row = records.get(agent.id);
     const role = roleFromDescription(agent.name, row?.description);
     const product = hasComputers && row && !row.computer
@@ -157,21 +181,26 @@ export function teamModel(pages: Team[], directory: Agent[], work: Item[], waits
     else if (!agent.connected) activity = { text: t("Disconnected"), tone: "offline" };
     else if (!agent.enabled || agent.state !== "active") activity = { text: agent.enabled ? label(agent.state) : t("Disabled"), tone: "paused" };
     else if (agent.offline) activity = { text: offlineLabel(agent.last_seen_at), tone: "offline" };
-    else if (!pending && item?.status === "waiting" &&
-      (item.waiting_for?.type === "decision" || (open?.length && (!item.waiting_for || item.waiting_for.type === "asks")))) {
+    else if (!pending && personWait) {
       activity = { text: t("Waiting"), tone: "paused" };
     } else if (pending || item?.waiting_for || item?.status === "in_review" || item?.status === "waiting") activity = {
       text: pending ?? label(item?.waiting_for?.type ?? item?.status ?? "waiting"), tone: "waiting",
     };
     else if (agent.active_runs) activity = { text: t("In progress"), tone: "working" };
+    else if (request) activity = {
+      text: agentAskLine(request.oldest, askedItem?.key, contact, now) + (request.count > 1 ? " +" + (request.count - 1) : ""),
+      tone: "waiting",
+    };
     else if (agent.local_wait) activity = undefined;
     else if (reviewing) activity = { text: t("Review requested"), tone: "waiting" };
     else activity = { text: t("Idle"), tone: "idle" };
     if (task) tasks.set(agent.id, task.id);
+    else if (request) tasks.set(agent.id, request.oldest.item);
     const more = agent.active_runs > 1 ? " +" + (agent.active_runs - 1) : "";
     rows.push({
       id: agent.id, name: agent.name, kind: agent.chat?.kind, role, computer: row?.computer, product,
-      task: task && (jobItem ? task.key + " · " : "") + task.title + more, activity, job, wait: agent.local_wait,
+      task: task && (jobItem ? task.key + " · " : "") + task.title + more, activity, job,
+      wait: personWait && permissionWait ? undefined : agent.local_wait,
     });
   }
   return { agents, tasks, incomplete, data: { coordinator, requests, departments: [...departments.values()], agents: rows } };

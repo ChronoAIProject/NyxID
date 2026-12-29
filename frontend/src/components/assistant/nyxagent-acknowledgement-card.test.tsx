@@ -475,7 +475,11 @@ it("renders an instruction-only automation update with expandable full instructi
   const card = screen.getByRole("region", { name: "Update automation: Morning Brief" });
   expect(card).toHaveTextContent("Pending");
   expect(card).toHaveTextContent("Scheduled automation");
-  expect(card).toHaveTextContent("trig-123");
+  expect(screen.getByText("trig-123")).not.toBeVisible();
+  expect(screen.getByText("agent-nyxbot")).not.toBeVisible();
+  fireEvent.click(screen.getByText("Details"));
+  expect(screen.getByText("trig-123")).toBeVisible();
+  expect(screen.getByText("agent-nyxbot")).toBeVisible();
   expect(card).toHaveTextContent(/\d+ min left/);
   expect(card).toHaveTextContent("Summarize open pull requests.");
   expect(card).not.toHaveTextContent("END_MARKER_VERBATIM_LINE_SEVEN");
@@ -549,7 +553,10 @@ it("renders before-and-after diffs for timing, destination, agent, thread, pause
   expect(card).toHaveTextContent("At 09:00 every day, Asia/Singapore (0 9 * * *) → At 18:00 Monday–Friday, America/New_York (0 18 * * 1-5) · max 20 runs");
   expect(card).toHaveTextContent("NyxBot → Ops Specialist");
   expect(card).toHaveTextContent("Home thread → One thread for this automation");
-  expect(card).toHaveTextContent("Web thread → telegram · Ops Room (chat-42)");
+  expect(card).toHaveTextContent("Web thread → telegram · Ops Room");
+  expect(screen.getByText("chat-42")).not.toBeVisible();
+  fireEvent.click(screen.getByText("Details"));
+  expect(screen.getByText("chat-42")).toBeVisible();
   expect(card).toHaveTextContent("Skip → Queue one");
   expect(card).toHaveTextContent("Every changing action (recommended) → Only destructive actions");
   expect(card).toHaveTextContent("Unchanged");
@@ -563,6 +570,18 @@ it("renders before-and-after diffs for timing, destination, agent, thread, pause
     await act(async () => { await appI18n.changeLanguage(language); });
     expect(card).toHaveAccessibleName(heading!);
   }
+});
+
+it("distinguishes identically named automation destinations before opening Details", () => {
+  const room = { type: "chat" as const, label: "Operations", chat_id: "chat-1" };
+  render(<NyxAgentAcknowledgementCard acknowledgement={automationUpdateCard({}, {
+    changed_fields: ["deliver_to", "agent"], unchanged_fields: [],
+    current: { ...baseAutomationState, deliver_to: room },
+    proposed: { ...baseAutomationState, agent_id: "agent-2", deliver_to: { ...room, chat_id: "chat-2" } },
+  })} deciding={false} onDecision={vi.fn()} />);
+  expect(screen.getByText("Operations (chat-1)")).toBeVisible();
+  expect(screen.getByText("Operations (chat-2)")).toBeVisible();
+  expect(screen.getByText("NyxBot (agent-2)")).toBeVisible();
 });
 
 it("requires Review full request in pinned DecisionStack before offering Allow and supports stale refusal", async () => {
@@ -686,6 +705,22 @@ it("shows a rotation by key name in the decision and receipt", () => {
   expect(screen.queryByText(/old-key/)).toBeNull();
 });
 
+it("keeps an unambiguous key service slug in Details and distinguishes duplicate names", () => {
+  const service = { name: "GitHub", slug: "api-github-pat", all_operations: true,
+    read_only: false, operations: [], has_known_operations: true };
+  const card = (services: typeof service[]) => <NyxAgentAcknowledgementCard acknowledgement={{
+    ...acknowledgement, kind: "action", tool_name: "nyxid__create_key_request",
+    confirmation: { risk: "sensitive", reason: "access_mode", key_request: { name: "Reports", services },
+      presentation: { lines: [], identifiers: ["connection-id"] } },
+  }} deciding={false} onDecision={vi.fn()} />;
+  const view = render(card([service]));
+  expect(screen.getByText("GitHub")).toBeVisible();
+  expect(screen.getByText("api-github-pat")).not.toBeVisible();
+  view.rerender(card([service, { ...service, slug: "api-github" }]));
+  expect(screen.getByText("· api-github-pat")).toBeVisible();
+  expect(screen.getByText("· api-github")).toBeVisible();
+});
+
 it.each(["guild_create_work", "guild_ask_agent", "guild_ask_person", "guild_ask_coordinator"])("reviews the full literal %s request before allowing it", (tool) => {
   const create = tool === "guild_create_work";
   const title = create ? "Compare reports" : undefined;
@@ -727,4 +762,50 @@ it("shows a short workspace question inline and keeps its line breaks", () => {
   render(<NyxAgentAcknowledgementCard acknowledgement={card} deciding={false} onDecision={vi.fn()} />);
   expect(screen.getByRole("blockquote").textContent).toBe(text);
   expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
+});
+
+it.each([
+  ["en", "Give haiku-critic more access"],
+  ["zh-CN", "授予 haiku-critic 更多权限"],
+  ["zh-TW", "授予 haiku-critic 更多權限"],
+])("translates a named permission and keeps identifiers behind Details in %s", async (language, title) => {
+  await act(async () => { await appI18n.changeLanguage(language); });
+  const card = nyxAgentAcknowledgementSchema.parse({
+    ...acknowledgement, kind: "action", tool_name: "nyxid__grant_subagent",
+    summary: 'Give haiku-critic more access\nGitHub: only "List repository issues" and "Read and write"',
+    confirmation: { risk: "change", reason: "access_mode", presentation: {
+      identifiers: ["connection-id"], lines: [
+        { template: "Give {{name}} more access", name: "haiku-critic", detail: "" },
+        { template: "{{name}}: only {{detail}}", name: "GitHub", detail: '"List repository issues" and "Read and write"' },
+      ],
+    } },
+  });
+  const view = render(<NyxAgentAcknowledgementCard acknowledgement={card} deciding={false} onDecision={vi.fn()} />);
+  expect(screen.getByRole("heading")).toHaveTextContent(title);
+  expect(screen.getByRole("heading")).toHaveTextContent(language === "en"
+    ? 'GitHub: only "List repository issues" and "Read and write"'
+    : '"List repository issues"和"Read and write"');
+  expect(screen.getByText("connection-id")).not.toBeVisible();
+  view.rerender(<NyxAgentAcknowledgementCard acknowledgement={{ ...card, status: "used" }} deciding={false} onDecision={vi.fn()} />);
+  expect(screen.getByRole("status")).toHaveTextContent(title);
+  view.rerender(<NyxAgentAcknowledgementCard acknowledgement={{ ...card, summary: card.summary + "\nAdditional warning" }} deciding={false} onDecision={vi.fn()} />);
+  expect(screen.getByRole("heading")).toHaveTextContent("Additional warning");
+});
+
+it("keeps a workspace request closed until the person opens the full review and Details", () => {
+  const card = nyxAgentAcknowledgementSchema.parse({
+    ...acknowledgement, kind: "action", summary: "List repository issues · acme/docs",
+    review_ids: ["operation-id"], workspace_arguments: '{"repo": "docs", "sort": "created", "id": 9007199254740993}',
+  });
+  render(<DecisionStack items={[{ id: card.id, content:
+    <NyxAgentAcknowledgementCard acknowledgement={card} deciding={false} onDecision={vi.fn()} />,
+  }]} onEmptyFocus={vi.fn()} />);
+  expect(screen.queryByText("operation-id")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Review full request" }));
+  expect(screen.getByText("operation-id")).not.toBeVisible();
+  expect(screen.getByText(/"sort": "created"/)).not.toBeVisible();
+  fireEvent.click(screen.getByText("Details"));
+  expect(screen.getByText("operation-id")).toBeVisible();
+  expect(screen.getByText(/"sort": "created"/)).toBeVisible();
+  expect(screen.getByText(/9007199254740993/)).toBeVisible();
 });

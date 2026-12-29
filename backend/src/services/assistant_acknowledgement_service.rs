@@ -575,6 +575,9 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
     {
         return None;
     }
+    if super::trigger_schedule::reminder::requested(name, args) {
+        return Some(Change);
+    }
     let grants = |fields: &[&str]| {
         fields.iter().any(|field| match &args[*field] {
             Value::Array(items) => !items.is_empty(),
@@ -1040,6 +1043,9 @@ async fn record_auto_allowed_from_origin(
         decided_by: Some("access_mode".into()),
         confirmation: Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
+                presentation: Some(Box::new(super::assistant_card_text::identifiers(
+                    tool, args,
+                ))),
                 mandatory: None,
                 key_request: super::assistant_key_request::card(tool, args),
                 workspace_label,
@@ -1066,6 +1072,7 @@ async fn record_auto_allowed_from_origin(
         platform: false,
         operation_selection: None,
         operation_contract_digest: None,
+        requested_skill_id: None,
         skill_selection: None,
         requested_turn_id: origin
             .map(|source| source.requested_turn_id.clone())
@@ -1125,6 +1132,31 @@ pub async fn confirm_action(
         InvalidCard::Refuse,
         None,
         None,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn confirm_presented(
+    db: &Database,
+    chat: &ChatAuthority,
+    tool: &str,
+    args: &Value,
+    need: &ConfirmationNeed,
+    summary: &str,
+    presentation: &crate::models::assistant_acknowledgement::CardPresentation,
+) -> AppResult<Option<Value>> {
+    confirm_action_inner(
+        db,
+        chat,
+        tool,
+        args,
+        need,
+        summary,
+        InvalidCard::Refuse,
+        Some(presentation),
+        None,
+        None,
     )
     .await
 }
@@ -1146,6 +1178,7 @@ pub async fn confirm_action_for_automation_update(
         need,
         summary,
         InvalidCard::Refuse,
+        None,
         Some(review),
         None,
     )
@@ -1162,6 +1195,7 @@ pub enum InvalidCard {
     Reissue,
 }
 
+#[cfg(test)]
 pub async fn confirm_action_with(
     db: &Database,
     chat: &ChatAuthority,
@@ -1171,7 +1205,35 @@ pub async fn confirm_action_with(
     summary: &str,
     on_invalid: InvalidCard,
 ) -> AppResult<Option<Value>> {
-    confirm_action_inner(db, chat, tool, args, need, summary, on_invalid, None, None).await
+    confirm_action_inner(
+        db, chat, tool, args, need, summary, on_invalid, None, None, None,
+    )
+    .await
+}
+
+pub(crate) async fn confirm_machine(
+    db: &Database,
+    chat: &ChatAuthority,
+    tool: &str,
+    args: &Value,
+    need: &ConfirmationNeed,
+    card: &crate::models::assistant_acknowledgement::CardPresentation,
+    on_invalid: InvalidCard,
+) -> AppResult<Option<Value>> {
+    let summary = super::assistant_card_text::summary(card);
+    confirm_action_inner(
+        db,
+        chat,
+        tool,
+        args,
+        need,
+        &summary,
+        on_invalid,
+        Some(card),
+        None,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn confirm_workspace_action(
@@ -1192,6 +1254,7 @@ pub(crate) async fn confirm_workspace_action(
         summary,
         InvalidCard::Refuse,
         None,
+        None,
         Some(Box::new(label)),
     )
     .await
@@ -1206,6 +1269,7 @@ async fn confirm_action_inner(
     need: &ConfirmationNeed,
     summary: &str,
     on_invalid: InvalidCard,
+    presentation: Option<&crate::models::assistant_acknowledgement::CardPresentation>,
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
     mut workspace_label: Option<Box<crate::models::assistant_message::WorkspaceAgentLabel>>,
 ) -> AppResult<Option<Value>> {
@@ -1338,6 +1402,17 @@ async fn confirm_action_inner(
     if let Err(error) = approval.require_request_support() {
         return Ok(Some(json!(error.response_body())));
     }
+    let mut card_text = presentation
+        .cloned()
+        .unwrap_or_else(|| super::assistant_card_text::identifiers(tool, args));
+    if let Some(review) = &automation_update {
+        super::assistant_card_text::add_id(&mut card_text, &review.trigger_id);
+        card_text.lines.push(super::assistant_card_text::line(
+            "Change automation {{name}}",
+            super::assistant_card_text::label(&review.current.label),
+            "",
+        ));
+    }
     let summary = if need.webhook {
         if let Some(label) = &mut workspace_label {
             let offset = "Webhook automation requests: ".len() as u32;
@@ -1362,6 +1437,7 @@ async fn confirm_action_inner(
         None,
         Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
+                presentation: Some(Box::new(card_text)),
                 mandatory: (tool == super::zoho_lark_transfer::chat::TOOL)
                     .then_some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
                 key_request: super::assistant_key_request::card(tool, args),
@@ -3408,6 +3484,18 @@ pub(crate) async fn request_in_session(
     approval: super::approval_service::ApprovalOptions,
     session: &mut ClientSession,
 ) -> AppResult<(AssistantAcknowledgement, Option<CardCommit>)> {
+    request_with_presentation_in_session(db, chat, request, origin, approval, session, None).await
+}
+
+pub(crate) async fn request_with_presentation_in_session(
+    db: &Database,
+    chat: &ChatAuthority,
+    request: Request<'_>,
+    origin: Option<&RequestOrigin>,
+    approval: super::approval_service::ApprovalOptions,
+    session: &mut ClientSession,
+    presentation: Option<&crate::models::assistant_acknowledgement::CardPresentation>,
+) -> AppResult<(AssistantAcknowledgement, Option<CardCommit>)> {
     let confirmation = if super::assistant_workspaces::setup::signed_card_tool(request.tool) {
         let link = matches!(
             request.tool,
@@ -3418,11 +3506,12 @@ pub(crate) async fn request_in_session(
         );
         let destructive = request.tool == Some(super::assistant_workspaces::setup::LEAVE)
             || (request.tool == Some(super::assistant_workspaces::setup::ACTION)
-                && request
-                    .arguments
-                    .is_some_and(|args| args["operation"] == "archive"));
+                && request.arguments.is_some_and(|args| {
+                    args["operation"] == "archive" || args["target"]["restore"] == false
+                }));
         Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
+                presentation: presentation.cloned().map(Box::new),
                 mandatory: None,
                 key_request: None,
                 workspace_label: None,
@@ -3765,6 +3854,12 @@ async fn prepare_request_candidate(
             None
         },
         automation_update: automation_update.filter(|_| request.kind == "action"),
+        requested_skill_id: request
+            .arguments
+            .filter(|_| request.kind == "skills")
+            .and_then(|args| args["skill"].as_str())
+            .filter(|id| Uuid::parse_str(id).is_ok())
+            .map(str::to_owned),
         skill_selection: if request.kind == "skills"
             && request
                 .arguments
@@ -5713,6 +5808,7 @@ mod reply_selection_tests {
         for typed in [false, true] {
             if typed {
                 archive.confirmation = Some(crate::models::assistant_acknowledgement::ActionConfirmation {
+                presentation: None,
                     mandatory: Some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
                     key_request: None, workspace_message: None, workspace_request: None, workspace_label: None, image_publication: None, risk: "sensitive".into(), access_mode: None,
                     reason: "policy".into(),

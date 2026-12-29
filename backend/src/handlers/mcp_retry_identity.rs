@@ -62,7 +62,7 @@ pub(crate) fn workspace_call(params: &Value) -> Option<(String, Option<String>, 
 pub(super) fn digest(params: &Value) -> String {
     let mut call = business_call(params).unwrap_or_else(|| params.clone());
     let field = match call["name"].as_str() {
-        Some("nyxid__create_schedule") => Some("acknowledgement_id"),
+        Some("nyxid__create_schedule" | "nyxid__reminder") => Some("acknowledgement_id"),
         Some("nyxid__remember") => Some("recovery"),
         _ => None,
     };
@@ -488,6 +488,7 @@ mod tests {
         // Native normalization remains closed: provider fields never inherit it.
         for (name, field) in [
             ("nyxid__create_schedule", "acknowledgement_id"),
+            ("nyxid__reminder", "acknowledgement_id"),
             ("nyxid__remember", "recovery"),
         ] {
             let mut native = json!({"name":name,"arguments":{"value":"same"}});

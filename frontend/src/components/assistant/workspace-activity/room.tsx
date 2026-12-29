@@ -1,12 +1,13 @@
+import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { NativeSelect } from "@/components/ui/native-select";
-import type { Item } from "@/schemas/assistant_workspaces";
+import type { Actor, Item } from "@/schemas/assistant_workspaces";
 import { useWorkspaceRead } from "@/hooks/use-assistant-workspaces";
 import { unlimitedStarts } from "@/hooks/use-workspace-starts";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { period, type Meter } from "@/schemas/workspace-activity";
 import { type Context, Feedback } from "./common";
-import { localTime, number, spend, windowLength } from "./format";
+import { limitSummary, localTime, number, spend, windowLength } from "./format";
 
 function Limit({ meter, label, unit }: { meter: Meter; label: string; unit?: string | null }) {
   const money = meter.metric === "spend";
@@ -18,7 +19,7 @@ function Limit({ meter, label, unit }: { meter: Meter; label: string; unit?: str
   const when = meter.used_up
     ? meter.resets_at ? t("Room again {{time}}", { time: localTime(meter.resets_at) }) : t("Waiting won’t free up room.")
     : meter.next_room_at ? t("More room {{time}}", { time: localTime(meter.next_room_at) }) : null;
-  return <div className="space-y-1.5 tabular-nums">
+  return <div className="max-w-2xl space-y-1.5 tabular-nums">
     <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
       <span>{label} · {windowLength(meter.seconds)}</span>
       <span>{t("Limit")} · {meter.metric === "unknown" && t("Unknown") + " · "}{endless ? t("No limit") : format(meter.limit)}</span>
@@ -43,11 +44,28 @@ function editable(m: Meter) {
   return !m.daily && !m.department && m.metric === "runs";
 }
 
-export function LimitHold({ board, item, unit, settings }: Pick<Context, "board" | "settings"> & {
-  item: Item; unit?: string | null;
+export function LimitHold({ board, item, unit, settings, who }: Pick<Context, "board" | "settings"> & {
+  item: Item; unit?: string | null; who: (actor: Actor) => string;
 }) {
   const department = item.department_id ?? "";
-  const query = useWorkspaceRead({ ...board, view: "period_use", filters: { department } }, period);
+  const held = item.used_up_limit;
+  const query = useWorkspaceRead({ ...board, view: "period_use", filters: { department } }, period, { enabled: !held });
+  if (held) {
+    const { reason, agent_id, department_id, work_item_id } = held;
+    const { title, owner, starts, money, known, when } = limitSummary(held, who);
+    const amount = (v: string) => money ? spend(v, unit) : starts ? t("{{value}} starts", { value: number(v) }) : number(v);
+    return <div className="mt-2 space-y-1 type-secondary">
+      <p className="type-secondary-emphasis">{[title, owner, known && work_item_id === item.id && item.key].filter(Boolean).join(" · ")}
+        {known && work_item_id && work_item_id !== item.id && <> · <Link className="type-action-link text-primary-text"
+          to="/assistant/workspaces" search={{ workspace: board.workspace, item: work_item_id }}>
+          {t("Parent work · {{id}}", { id: work_item_id.slice(-6) })}
+        </Link></>}
+      </p>
+      <p>{t("Limit")} · {amount(held.limit)} · {t("Used")} · {held.used == null ? t("Not visible to you") : amount(held.used)}</p>
+      <p className="text-warning">{when}</p>
+      {reason === "runs_per_period" && !agent_id && !work_item_id && !department_id && settings}
+    </div>;
+  }
   const full = query.data?.limits.filter(m => m.used_up) ?? [];
   return <div className="mt-2 space-y-2 type-secondary">
     {full.map((meter, i) => <Limit key={i} meter={meter} unit={unit}

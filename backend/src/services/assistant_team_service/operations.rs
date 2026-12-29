@@ -1,6 +1,8 @@
 //! Restricted service grants use the normal team confirmation, with a
 //! server-derived binding for each operation and the exact specialist.
 use super::*;
+use crate::models::assistant_acknowledgement::CardLine;
+use crate::services::assistant_card_text as display;
 use crate::{
     models::agent_operation_scope::OperationSelection,
     services::agent_operation_scope_service::{self as scopes, published},
@@ -9,7 +11,8 @@ use serde_json::{Value, json};
 
 #[derive(Clone, Default)]
 pub(crate) struct Prepared {
-    pub summary: String,
+    pub agent: Option<String>,
+    pub lines: BTreeMap<String, CardLine>,
     pub selections: BTreeMap<String, OperationSelection>,
     companions: BTreeMap<String, Option<String>>,
 }
@@ -59,7 +62,7 @@ pub(crate) async fn prepare(
             live_specialist(db, actor, args["subagent"].as_str().ok_or_else(invalid)?).await?;
         crate::services::org_agent_service::require_maintain(db, actor, &agent).await?;
         args["subagent"] = json!(agent.id);
-        result.summary = format!(" ({})", identifier(&agent.name));
+        result.agent = Some(display::label(&agent.name));
         Some(agent)
     } else {
         None
@@ -106,10 +109,11 @@ pub(crate) async fn prepare(
             if ids.contains(id) {
                 return Err(invalid());
             }
-            if id != target {
-                result
-                    .summary
-                    .push_str(&format!("\n{} ({})", identifier(target), identifier(id)));
+            if let Some(service) = catalog.iter().find(|s| s.service_id == *id) {
+                result.lines.insert(
+                    target.to_owned(),
+                    display::line("Service · {{name}}", service_label(service, &catalog), ""),
+                );
             }
         }
         result.companions.insert(target.to_owned(), resolved);
@@ -123,6 +127,7 @@ pub(crate) async fn prepare(
     )
     .await?;
     let mut contracts = BTreeMap::new();
+    let mut display_bytes = 0;
     for (i, entry) in entries
         .iter_mut()
         .enumerate()
@@ -178,13 +183,39 @@ pub(crate) async fn prepare(
                 Ok(label)
             })
             .collect::<AppResult<_>>()?;
-        result.summary.push_str(&format!(
-            "\n{} ({}) only {}",
-            identifier(&service.service_slug),
-            identifier(&id),
-            names.join(", ")
-        ));
-        if result.summary.len() > 3600 {
+        // The exact quoted labels above stay in the contract, byte for byte.
+        let readable = service
+            .endpoints
+            .iter()
+            .map(|e| (&e.endpoint_id, display::operation(&e.name)))
+            .collect::<BTreeMap<_, _>>();
+        let mut counts = BTreeMap::new();
+        for name in readable.values() {
+            *counts.entry(name).or_insert(0usize) += 1;
+        }
+        let mut labels = Vec::new();
+        for chosen_id in &chosen {
+            let name = readable.get(chosen_id).ok_or_else(invalid)?;
+            let mut label = json!(name).to_string();
+            if counts.get(name).copied().unwrap_or_default() > 1 {
+                label.push_str(&format!(" ({})", display::label(chosen_id)));
+            }
+            labels.push(label);
+        }
+        let operations = match labels.split_last() {
+            Some((last, others)) if !others.is_empty() => {
+                format!("{} and {last}", others.join(", "))
+            }
+            _ => labels.join(", "),
+        };
+        let line = display::line(
+            "{{name}}: only {{detail}}",
+            service_label(service, &catalog),
+            operations,
+        );
+        display_bytes += display::render(&line).len();
+        result.lines.insert(id.clone(), line);
+        if display_bytes > 3600 {
             return Err(AppError::ValidationError("The operation list is too long for one review. Choose fewer operations per request.".into()));
         }
         let mut selection = preview.selection;
@@ -205,4 +236,17 @@ pub(crate) async fn prepare(
     // The closed tool schema rejects this field on input. Recompute on retry.
     args["_operation_contracts"] = json!([contracts, result.companions]);
     Ok(result)
+}
+
+fn service_label(
+    service: &mcp_service::McpToolService,
+    catalog: &[mcp_service::McpToolService],
+) -> String {
+    let mut label = display::service_label(&service.service_name);
+    if catalog.iter().any(|s| {
+        s.service_id != service.service_id && display::service_label(&s.service_name) == label
+    }) {
+        label.push_str(&format!(" ({})", display::label(&service.service_id)));
+    }
+    label
 }

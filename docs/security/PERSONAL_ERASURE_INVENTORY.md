@@ -378,8 +378,8 @@ Browser SSO stores, crash reports, `billing_wallet_setups`,
 `saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
 acting person's `user_id` using the owner-first unique index. Account exports
 exclude these private provider signatures as secret material. The effective revision is 18. It includes personal
-`zoho_lark_transfers` receipts, `workspace_github_hooks`, `workspace_cma_links`, `workspace_proposals`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
-revision 18 receive combined local inventory repair under their surviving
+`zoho_lark_transfers` receipts, `workspace_github_hooks`, `workspace_cma_links`, `workspace_proposals`, `workspace_templates`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
+revision 19 receive combined local inventory repair under their surviving
 admission barrier. Removing a Lark transfer receipt leaves the external Drive
 file with its owner.
 
@@ -519,6 +519,7 @@ or authority for blanket deletion.
 | --- | --- | --- |
 | Personal CMA workspace links | `workspace_cma_links` has a unique owner-first `(user_id, share_id)` index. | Erasure fences receipt writes and removes the grant reference and time. Short-lived encrypted card and button requests expire after ten minutes in `workspace_proposals` and follow its erasure path. CMA controls the external grant. |
 | GitHub issue webhook references | `workspace_github_hooks` has a unique owner-first `(user_id, scope, trigger_id)` index. | Erasure fences reference creation and removes the local workspace and trigger references. The repository owner controls external webhooks. |
+| Workspace templates | `workspace_templates` has a unique owner-first `(user_id, template_id, generation)` index. | Erasure fences writes and removes the person's designs, grants, vacancy snapshots and received references. Removing the source invalidates other people's opaque references. Independent copies belong to their recipients. Export metadata excludes grant details, hashes and plaintext. |
 | Workspace setup proposals | `workspace_proposals` uses the person's `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences edits and decisions and removes the pointer and every encrypted revision and sharing draft. Role changes and departures keep sealed proposals for ten minutes. Drafts expire after seven days. Erasure also removes the [connected app replay receipt](../API.md#workspace-plans-from-a-connected-app), including its sealed refs and department names and public result IDs. It survives card expiry to prevent duplicate submissions. Creation keeps the approved version and receipts through interruptions and for seven days after completion or an owner stop. A recurring work review expires after ten minutes, or seven days after its owner confirms it. |
 | Workspace action reviews | `guild_reviews` belongs to the organization. | Decisions remove sealed requests. A live membership reference can validate only one approval. It cannot resolve after erasure. Organization deletion clears reviews. |
 | Workspace answers | `guild_answers` uses the agent owner’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences admission and removes the sealed reply and retry state. Finished answers expire after 90 days. |
@@ -691,6 +692,7 @@ nyxid-core/src/models/guild_link.rs: COLLECTION_NAME=guild_links | user_id
 nyxid-core/src/models/workspace_cma_link.rs: COLLECTION_NAME=workspace_cma_links | user_id
 nyxid-core/src/models/workspace_github_hook.rs: COLLECTION_NAME=workspace_github_hooks | user_id
 nyxid-core/src/models/workspace_proposal.rs: COLLECTION_NAME=workspace_proposals | user_id
+nyxid-core/src/models/workspace_template.rs: COLLECTION_NAME=workspace_templates | user_id
 nyxid-core/src/models/guild_run.rs: COLLECTION_NAME=guild_runs | user_id
 nyxid-core/src/models/guild_share.rs: COLLECTION_NAME=guild_shares | user_id
 nyxid-core/src/models/assistant_agent.rs: COLLECTION_NAME=assistant_agents | created_by, org_maintainer_user_ids, org_user_ids, user_id

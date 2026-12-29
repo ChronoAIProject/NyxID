@@ -372,19 +372,20 @@ pub async fn tool(
             canonical["companion_id"] = json!(companion_id);
         }
     }
+    use crate::services::assistant_card_text::label;
     let summary = if legacy {
         format!(
             "Replace the legacy updater for machine {} with the attested updater for {}. {} Keep the machine container and update volume. Docker socket access gives the updater host-root authority.",
-            node.name,
+            label(&node.name),
             updates::TARGET,
             host.map(|h| format!(
                 "Run on owner-identified host machine {} after its successful Docker inspection.",
-                h.name
+                label(&h.name)
             ))
             .unwrap_or_else(|| "Guide the one-time pinned host command.".into())
         )
     } else {
-        format!("Update machine {} from {} to {}. {} This restarts the target and interrupts its work. Docker socket access gives the updater host-root authority; it installs only attested official images.",node.name,updates::current(node),updates::TARGET,host.map(|h|format!("Run the migration on owner-identified host machine {} after its successful Docker inspection.",h.name)).unwrap_or_else(||"Guide the one-time host command if no updater is installed.".into()))
+        format!("Update machine {} from {} to {}. {} This restarts the target and interrupts its work. Docker socket access gives the updater host-root authority; it installs only attested official images.",label(&node.name),updates::current(node),updates::TARGET,host.map(|h|format!("Run the migration on owner-identified host machine {} after its successful Docker inspection.",label(&h.name))).unwrap_or_else(||"Guide the one-time host command if no updater is installed.".into()))
     };
     let gate = acks::confirmation_needed(
         &state.db,

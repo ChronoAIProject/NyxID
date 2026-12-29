@@ -9479,7 +9479,12 @@ fn owner_tool_map_names_real_operations_and_limits_lookup() {
         "nyxid__request_key_rotation",
         "only the owner can issue and see the key once",
         "nyxid__list_my_services",
+        "nyx__ssh_exec",
+        "standing_employee:true",
+        "Link chat_url by display_name",
         "nyxid__list_notifications if available",
+        "The initial tools are a subset",
+        "nyxid__workspace_answer {}",
         "nyx__call_tool",
         "only for a missing tool or schema",
         "One complete roster lookup with no match is an answer",
@@ -9492,6 +9497,7 @@ fn owner_tool_map_names_real_operations_and_limits_lookup() {
         "For stuck tasks use nyxid__guild_list_open_work",
         "Never use chat or nyxid__task_status",
         "nyxid__guild_create_work",
+        "Remove/restore agents: nyxid__workspace_action",
     ] {
         assert!(SYSTEM_PROMPT.contains(rule), "{rule}");
     }

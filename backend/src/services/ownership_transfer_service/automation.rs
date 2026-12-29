@@ -149,6 +149,11 @@ pub(super) async fn review(
         blockers.push("Recreate this Developer trigger under the new owner. Only assistant delivery can transfer.".into());
         return Ok(None);
     };
+    if trigger.reminder.is_some() {
+        blockers
+            .push("Reminders belong to the original person and chat and cannot transfer.".into());
+        return Ok(None);
+    }
     if trigger.schedule_state.transfer_setup.is_some() {
         blockers.push("Finish reviewing this automation before transferring it again.".into());
     }
@@ -504,6 +509,7 @@ pub(super) async fn stage(
             transfer_setup: Some(setup),
             ..Default::default()
         },
+        reminder: None,
         assistant_target_owner: target.clone().map(|agent_id| AssistantTargetOwner {
             agent_id,
             owner_id: owner.clone(),

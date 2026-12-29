@@ -46,9 +46,15 @@ fn work(w: &WorkState) -> Route {
         item: w.id.to_string(),
         creator_hash: w.creator_ref.as_deref().map(digest),
         revision: i64::try_from(w.revision.0).ok(),
-        status: serde_json::to_value(w.status)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned)),
+        // Route stores an optional string. Keep unknown open and unknown
+        // closed events distinct without inventing a successful outcome.
+        status: if w.is_over() && !w.status.is_terminal() {
+            Some("closed".into())
+        } else {
+            serde_json::to_value(w.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+        },
         ..Default::default()
     }
 }
@@ -70,7 +76,8 @@ impl Effect {
                 None
             }
             AgentUpdated(e) => {
-                if e.state == AgentState::Archived && e.change.fields.iter().any(|f| f == "state") {
+                let changed = |field| e.change.fields.iter().any(|f| f == field);
+                if changed("removed") || (e.state == AgentState::Archived && changed("state")) {
                     effect.archived = Some((e.runtime_id.to_string(), e.external_id.clone()));
                 }
                 None

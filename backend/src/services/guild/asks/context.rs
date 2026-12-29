@@ -315,7 +315,7 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
         items.items.retain(|w| w.workspace_id == a.workspace);
         let (departments, agents) = roster(&team, &mut partial);
         let rows = work_rows(
-            &team,
+            Some(&team),
             &asks.items,
             &items.items,
             None,

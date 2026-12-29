@@ -321,31 +321,84 @@ pub fn call<'a>(
         )
         .await?;
         let confirmation_arguments = arguments.clone();
-        let mut summary = format!(
-            "Allow {name} on {}{}",
-            node.name,
-            if operation == Operation::Exec {
-                format!(
-                    "; declared services: {}",
-                    declared_services
-                        .iter()
-                        .map(|row| row.slug.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            } else {
-                String::new()
+        use crate::services::assistant_card_text::{self as display, line};
+        let mut card = display::identifiers(name, &arguments);
+        let title = match operation {
+            Operation::Exec => "Run a command",
+            Operation::Job => "Check a running job",
+            Operation::JobCancel => "Stop a running job",
+            Operation::ListFiles => "List files",
+            Operation::ReadFile => "Read a file",
+            Operation::WriteFile => "Write a file",
+            Operation::EditFile => "Edit a file",
+            Operation::SaveAttachment => "Save an attachment",
+            Operation::ShareFile => "Share a file",
+            Operation::Computer => "Control the computer",
+            Operation::Browser => "Use the browser",
+            Operation::FillLogin => "Sign in",
+            Operation::DesktopControl => "Request desktop control",
+            _ => "Use a machine",
+        };
+        if matches!(
+            operation,
+            Operation::ListFiles
+                | Operation::ReadFile
+                | Operation::WriteFile
+                | Operation::EditFile
+                | Operation::SaveAttachment
+                | Operation::ShareFile
+        ) && let Some(path) = arguments["path"].as_str()
+        {
+            card.lines.push(line(
+                "{{name}} · {{detail}}",
+                title,
+                display::target_label(path),
+            ));
+        } else {
+            card.lines.push(line(title, "", ""));
+        }
+        card.lines
+            .push(line("Machine · {{name}}", display::label(&node.name), ""));
+        if let Some(row) = &login {
+            card.lines
+                .push(line("Sign-in · {{name}}", display::label(&row.label), ""));
+        }
+        if operation == Operation::Exec {
+            if declared_services.is_empty() {
+                card.lines.push(line("No declared services", "", ""));
+            } else if gate != acks::Gate::Proceed {
+                let ids = declared_services.iter().map(|s| &s.id).collect::<Vec<_>>();
+                let names = Box::pin(display::Names::load(
+                    &state.db,
+                    &chat.user_id,
+                    &json!({"services":ids}),
+                ))
+                .await?;
+                for service in &declared_services {
+                    display::add_id(&mut card, &service.id);
+                    let label = names
+                        .get("service", &service.id)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| display::label(&service.slug));
+                    card.lines.push(line("Service · {{name}}", label, ""));
+                }
             }
-        );
+        }
         if let Some(plan) = &job_plan
             && !plan.org_labels.is_empty()
         {
-            summary.push_str(&format!(
-                "; this command may use {} for job {} until it finishes or expires",
-                plan.org_labels.join(", "),
-                plan.id
+            display::add_id(&mut card, &plan.id);
+            card.lines.push(line(
+                "This command may use {{name}} until it finishes or expires.",
+                plan.org_labels
+                    .iter()
+                    .map(|v| display::label(v))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                "",
             ));
         }
+        let summary = display::summary(&card);
         if let Some(need) = gate.ask() {
             // Outside webhook automations a mismatched card id raises a fresh
             // card for the exact arguments, as machine confirmation always has.
@@ -354,10 +407,9 @@ pub fn call<'a>(
             } else {
                 acks::InvalidCard::Reissue
             };
-            if let Some(refusal) = acks::confirm_action_with(
-                &state.db, chat, name, &arguments, &need, &summary, on_invalid,
-            )
-            .await?
+            if let Some(refusal) =
+                acks::confirm_machine(&state.db, chat, name, &arguments, &need, &card, on_invalid)
+                    .await?
             {
                 if let Some(plan) = &job_plan {
                     return plan.bind_card(&state.db, chat, refusal).await;
@@ -836,7 +888,15 @@ pub(crate) async fn permission(
             service: Some((id, id, label)),
             tool: None,
             arguments: None,
-            summary: &format!("Use {kind} {label}"),
+            summary: &format!(
+                "Use {} {}",
+                if kind == "saved_login" {
+                    "saved sign-in"
+                } else {
+                    "machine"
+                },
+                crate::services::assistant_card_text::label(label)
+            ),
             platform: false,
         },
     )

@@ -1058,6 +1058,86 @@ fn turn_request(id: Option<&str>) -> Request<Body> {
     ));
     req
 }
+fn browser_turn(id: Option<&str>, zone: &str) -> Request<Body> {
+    let mut request = turn_request(id);
+    request.headers_mut().insert(
+        "x-nyxid-chat-capabilities",
+        format!("nyxbot-handoff-v1, timezone={zone}")
+            .parse()
+            .unwrap(),
+    );
+    request
+}
+
+#[tokio::test]
+async fn browser_zone_reaches_the_first_prompt_and_never_overwrites_a_saved_zone() {
+    use crate::services::assistant_settings_service as settings;
+    let (state, calls, server) = setup(None, Duration::ZERO).await;
+    let mut id = None;
+    for zone in ["Asia/Singapore", "America/New_York"] {
+        let response = turns(
+            State(state.clone()),
+            test_auth_user(OWNER),
+            browser_turn(id.as_deref(), zone),
+        )
+        .await
+        .unwrap();
+        axum::body::to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap();
+        id = Some(settled(&state).await.id);
+        assert_eq!(
+            settings::get(&state.db, OWNER)
+                .await
+                .unwrap()
+                .timezone
+                .as_deref(),
+            Some("Asia/Singapore")
+        );
+        let calls = calls.lock().await;
+        let call = calls.last().unwrap();
+        assert!(
+            call.body["input"]
+                .as_str()
+                .unwrap()
+                .contains("+08:00 (Asia/Singapore)")
+        );
+        assert!(!call.headers.contains_key("x-nyxid-chat-capabilities"));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_invalid_hint_or_an_oauth_client_cannot_initialize_a_zone() {
+    for third_party in [false, true] {
+        let (state, _, server) = setup(None, Duration::ZERO).await;
+        let mut auth = test_auth_user(OWNER);
+        if third_party {
+            auth.oauth_client_id = Some("external".into());
+        }
+        let request = browser_turn(
+            None,
+            if third_party {
+                "Asia/Singapore"
+            } else {
+                "Invalid/City"
+            },
+        );
+        let response = turns(State(state.clone()), auth, request).await.unwrap();
+        axum::body::to_bytes(response.into_body(), 100_000)
+            .await
+            .unwrap();
+        assert!(
+            crate::services::assistant_settings_service::get(&state.db, OWNER)
+                .await
+                .unwrap()
+                .timezone
+                .is_none()
+        );
+        server.abort();
+    }
+}
+
 async fn settled(state: &AppState) -> AssistantConversation {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -2789,11 +2869,20 @@ async fn invalid_and_wrong_owner_turns_do_not_consume_rate_limit() {
             turns(
                 State(state.clone()),
                 test_auth_user(OWNER),
-                turn_request(Some(&row.id)),
+                browser_turn(Some(&row.id), "Asia/Singapore"),
             )
             .await,
             Err(AppError::NotFound(_))
         ));
+    }
+    for user in [OWNER, "other"] {
+        assert!(
+            crate::services::assistant_settings_service::get(&state.db, user)
+                .await
+                .unwrap()
+                .timezone
+                .is_none()
+        );
     }
     for _ in 0..10 {
         drop(state.direct_chat_limiter.try_acquire(OWNER).await.unwrap());
@@ -3879,6 +3968,7 @@ async fn cards_decided_during_a_turn_are_reported_to_the_next_turn_exactly_once(
         voice_request_id: None,
         continuation_receipt_id: None,
         workspace_origin: None,
+        requested_skill_id: None,
         skill_selection: None,
         operation_selection: None,
         operation_contract_digest: None,

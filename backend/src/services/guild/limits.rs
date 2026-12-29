@@ -21,10 +21,21 @@ pub(super) const DESCENDANTS_PER_ROOT: u32 = 100;
 pub(super) const OPEN_CHILDREN_ATTEMPTS: u32 = 4;
 pub(super) const STARTS_PER_ROOT: u32 = 1_000;
 pub(super) const MAX_AUTOMATIC_REPEATS: u32 = 2;
-/// Publish and verify the same per-agent limit used by the active index.
-pub(super) const fn active_per_agent() -> u32 {
-    1
+pub(super) const TURNS_PER_AGENT: u32 = 1;
+pub(super) const OPEN_GOALS_PER_AGENT: u32 = 20;
+
+pub(super) const fn open_goals(ready: bool) -> u32 {
+    if ready {
+        OPEN_GOALS_PER_AGENT
+    } else {
+        TURNS_PER_AGENT
+    }
 }
+
+pub(super) const fn accepts_open_goals(count: u32) -> bool {
+    matches!(count, TURNS_PER_AGENT | OPEN_GOALS_PER_AGENT)
+}
+
 pub(super) const LOCAL_LEASE_MS: i64 = 30_000;
 pub(super) const LOCAL_RENEW_SECONDS: u64 = 10;
 pub(super) const LEASE_SECONDS: u32 = 120;

@@ -1,3 +1,4 @@
+import { WorkspaceText } from "./workspace-text";
 import { WorkspaceCosts } from "./workspace-costs";
 import { useId, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
@@ -15,6 +16,7 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { GithubIssues, GithubProposal } from "./workspace-github-issues";
+import { WORKSPACE_TAB_WIDTH } from "./ui/surfaces";
 import { ApiError } from "@/lib/api-error";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { mayReceiveWork, recurring, recurringReview, type Actor, type Agent, type Department, type Recurring, type RecurringOp } from "@/schemas/assistant_workspaces";
@@ -69,7 +71,7 @@ function Details({ row }: { row: Pick<Recurring, "name" | "title" | "goal" | "cr
   return <div className="space-y-2 [overflow-wrap:anywhere]">
     <p className="type-section-heading"><bdi>{row.name}</bdi></p>
     {row.title !== row.name && <p><bdi>{row.title}</bdi></p>}
-    <p dir="auto" className="whitespace-pre-wrap">{row.goal}</p>
+    <WorkspaceText text={row.goal} className="" />
     <p>{describeSchedule(row.cron)} · <bdi>{row.time_zone}</bdi></p>
     <p className={secondary}>{row.overlap === "allow"
       ? t("A new item can start while the previous one is open.")
@@ -95,7 +97,7 @@ export function RecurringReview({ board, proposal, children }: { board: Board; p
     search={{ workspace: board.workspace }}>{t("Open workspace")}</Link>;
   if (submit.isSuccess) return <div className="space-y-4"><p role="status">{t("Recurring work updated.")}</p>{back}</div>;
   if (review.isPending) return <p role="status">{t("Loading…")}</p>;
-  if (review.isSuccess && "confirmed_at" in review.data) return <div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
+  if (review.isSuccess && "confirmed_at" in review.data) return <div className={`mx-auto w-full ${WORKSPACE_TAB_WIDTH} space-y-6 [overflow-wrap:anywhere]`}>
     <p role="status">{t("You already confirmed this change. It won’t be applied again.")}</p>
     {submit.isError && <p role="alert">{problem(submit.error)}</p>}
     {children}
@@ -154,7 +156,7 @@ function Row({ row, props, open }: { row: Recurring; props: Props; open: (value:
     {row.last ? <div>
       <Link to="/assistant/workspaces" search={{ workspace: board.workspace, item: row.last.id }}
         className="type-action-link text-violet-deep">{t("Last result")} · {row.last.key} · {label(row.last.status)}</Link>
-      {row.last.summary && <p dir="auto" className="line-clamp-3 whitespace-pre-wrap">{row.last.summary}</p>}
+      {row.last.summary && <p dir="auto" className="line-clamp-3 max-w-[80ch] whitespace-pre-wrap">{row.last.summary}</p>}
     </div> : <p className={secondary}>{row.last_fired_at ? t("Last result unavailable.") : t("No starts yet.")}</p>}
     {member && participant && (own || manage) && <div className="flex flex-wrap gap-2">
       {writable && own && <Button size="sm" variant="outline" onClick={() => open({ action: "edit", row })}>{t("Edit")}</Button>}

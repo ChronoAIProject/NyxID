@@ -3324,6 +3324,7 @@ pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde
         | "nyxid__guild_send_message"
         | "nyxid__guild_create_work" => (false, false, true),
         "nyxid__skillset_read" => (true, false, true),
+        "nyxid__reminder" => (false, false, true),
         "nyxid__set_agent_operations" => (false, false, false),
         "nyxid__get_settings"
         | "nyxid__get_agent_operations"
@@ -3395,6 +3396,7 @@ pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
         "nyxid__guild_ask_person" => "Ask the person who gave the goal",
         "nyxid__guild_ask_agent" => "Ask a workspace agent",
         "nyxid__guild_ask_coordinator" => "Ask the workspace coordinator",
+        "nyxid__reminder" => "Manage a reminder in this chat",
         "nyxid__task_status" => "Read task execution status",
         "nyxid__list_notifications" => "Read NyxBot notifications",
         "nyxid__list_schedules" => "List NyxBot schedules and automations",
@@ -3430,7 +3432,7 @@ pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
 
 /// `list_items` / `list-items` / `listItems` -> `List items`; names that
 /// already read as prose (`List repositories`) keep their wording.
-fn humanize_operation_name(name: &str) -> String {
+pub(super) fn humanize_operation_name(name: &str) -> String {
     let mut words = String::with_capacity(name.len() + 4);
     let mut previous_lower = false;
     for c in name.trim().chars() {
@@ -4928,6 +4930,11 @@ impl PreparedProxyCall {
             return Err(policy::denied());
         }
         guest_tools::authorize_sheets_operation(db, turn, &operation).await
+    }
+
+    /// The prepared path without the query.
+    pub(crate) fn card_path(&self) -> &str {
+        &self.path
     }
 
     /// The HTTP method this call is sent with.
@@ -7400,6 +7407,12 @@ async fn execute_tool_resolved_inner(
                 super::assistant_service_execution::async_contract_binding(service, endpoint)?
             );
         }
+        let display = super::assistant_card_text::service_action(
+            service,
+            endpoint,
+            &prepared.path,
+            catalog_service_slug,
+        );
         let summary = super::cma_operation::control_confirmation(
             catalog_service_slug,
             prepared.method.as_str(),
@@ -7410,15 +7423,28 @@ async fn execute_tool_resolved_inner(
                 .and_then(|body| std::str::from_utf8(body).ok()),
         )
         .map(str::to_owned)
+        .or_else(|| {
+            prepared
+                .confirmation_summary(endpoint, &serde_json::json!({}))
+                .map(|review| {
+                    format!(
+                        "{} {review} on {}",
+                        prepared.method(),
+                        super::assistant_card_text::label(&service.service_name)
+                    )
+                })
+        })
         .unwrap_or_else(|| {
-            format!(
-                "{} {} on {}",
-                prepared.method(),
-                prepared
-                    .confirmation_summary(endpoint, &serde_json::json!({}))
-                    .unwrap_or_else(|| endpoint.name.clone()),
-                service.service_slug
-            )
+            if chat.guild.is_some() {
+                super::assistant_card_text::summary(&display)
+            } else {
+                format!(
+                    "{} {} on {}",
+                    prepared.method(),
+                    super::assistant_card_text::operation(&endpoint.name),
+                    super::assistant_card_text::label(&service.service_name)
+                )
+            }
         });
         let semantic_input = if prepared.operation.attachment_binding.is_some() {
             prepared.scope_input()
@@ -7435,8 +7461,8 @@ async fn execute_tool_resolved_inner(
                     authority
                         .admit(db, chat, user_service_id, &target, &operation)
                         .await?
-                } else if prepared.resource_source.is_some() {
-                    super::assistant_service_execution::check_source_resource(
+                } else {
+                    super::assistant_service_execution::check_mcp(
                         db,
                         node_ws_manager,
                         chat,
@@ -7448,23 +7474,8 @@ async fn execute_tool_resolved_inner(
                         &summary,
                         &target,
                         Some(semantic_input),
-                    )
-                    .await?
-                } else {
-                    super::assistant_service_execution::check(
-                        db,
-                        node_ws_manager,
-                        chat,
-                        user_service_id,
-                        effective_owner_id,
-                        &operation,
-                        facts,
-                        prepared.acknowledgement_id.as_deref(),
-                        &summary,
-                        false,
-                        Some(&target),
-                        false,
-                        Some(semantic_input),
+                        prepared.resource_source.is_some(),
+                        &display,
                     )
                     .await?
                 };
@@ -9072,6 +9083,12 @@ impl ToolSearch {
             .map(str::to_owned)
             .collect();
         Self { tokens }
+    }
+    pub(crate) fn matches_all(&self, name: &str, description: &str) -> bool {
+        !self.tokens.is_empty()
+            && self
+                .rank(name, description)
+                .is_some_and(|(hits, _)| hits == self.tokens.len())
     }
     pub fn rank(&self, name: &str, description: &str) -> Option<(usize, usize)> {
         let haystack = format!("{name}\n{description}").to_lowercase();
@@ -13468,6 +13485,36 @@ mod tests {
                 "plugin skill names {name}, which has no annotations"
             );
         }
+    }
+
+    #[test]
+    fn workspace_cards_use_the_published_operation_and_prepared_target() {
+        use crate::services::assistant_card_text as display;
+        let mut endpoint = make_endpoint("list_repo_issues", "Not display text");
+        let service = make_service(
+            "connection-id",
+            "GitHub (Personal Access Token)",
+            "api-github-pat",
+            vec![endpoint.clone()],
+        );
+        let card = display::service_action(
+            &service,
+            &endpoint,
+            "/repos/acme/docs/issues",
+            Some("api-github-pat"),
+        );
+        assert_eq!(
+            display::summary(&card),
+            "List repository issues · acme/docs\nService · GitHub (Personal Access Token)"
+        );
+        assert_eq!(
+            card.identifiers,
+            ["connection-id", "endpoint-list_repo_issues"]
+        );
+        endpoint.path = "/files/{path}".into();
+        endpoint.name = "read_file".into();
+        let file = display::service_action(&service, &endpoint, "/files/report.pdf", None);
+        assert_eq!(display::render(&file.lines[0]), "Read file · report.pdf");
     }
 
     #[test]

@@ -2857,6 +2857,10 @@ async fn execute_turn_inner(
     } else {
         crate::services::assistant_skill_authoring::GUIDANCE
     };
+    decisions.push_str(&super::trigger_schedule::reminder::time_note(
+        row,
+        settings.timezone.as_deref(),
+    ));
     decisions.push_str(&engine::call_time_note(
         row,
         settings.timezone.as_deref(),
@@ -2868,6 +2872,9 @@ async fn execute_turn_inner(
     }
     if Box::pin(super::assistant_workspaces::setup::guidance(state, row)).await {
         guidance.push_str(super::assistant_workspaces::setup::GUIDANCE);
+        if super::assistant_workspaces::setup::templates::visible(&state.db, &row.user_id).await {
+            guidance.push_str(super::assistant_workspaces::setup::templates::GUIDANCE);
+        }
         if super::assistant_workspaces::setup::runner_client(state).is_ok() {
             guidance.push_str("Use workspace_computer for runner settings or workspace_add_computer to add an agent.\n");
         }
@@ -3237,7 +3244,12 @@ async fn execute_turn_inner(
         None
     };
     let mut continuations = crate::services::assistant_continuation::Continuations::new(
-        if row.guest_model_setup || super::guild::requester::report_only(row) {
+        if row.guest_model_setup
+            || super::guild::requester::report_only(row)
+            || (turn.origin == TurnOrigin::Orchestrator
+                && turn.report_to.is_none()
+                && turn.initiating_message_seq.is_none())
+        {
             0
         } else {
             settings.max_auto_continuations

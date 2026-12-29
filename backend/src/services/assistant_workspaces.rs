@@ -45,6 +45,10 @@ pub struct Config {
     answer_client: Option<String>,
     operator_role: Option<String>,
     http: reqwest::Client,
+    // Per configured address. A version never conveys user authority.
+    contract: std::sync::Arc<
+        tokio::sync::Mutex<Option<(std::time::Instant, operations::contract::Support)>>,
+    >,
 }
 
 impl Config {
@@ -105,6 +109,7 @@ impl Config {
             introspector,
             answer_client: None,
             operator_role: None,
+            contract: Default::default(),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
@@ -482,6 +487,10 @@ pub(crate) async fn introspect(
 }
 
 pub(crate) mod operations;
+#[cfg(test)]
+pub(crate) async fn supports_current_contract(state: &AppState) -> bool {
+    operations::contract::available(state).await
+}
 pub(crate) mod setup;
 mod spending;
 pub(crate) mod stream;

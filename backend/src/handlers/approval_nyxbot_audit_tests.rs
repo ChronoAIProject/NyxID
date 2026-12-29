@@ -189,7 +189,8 @@ async fn nyxbot_policy_request_commands() {
         commands.len()
     );
     // Auto-allow receipts fence the owner, conversation and captured input before commit.
-    assert_eq!(commands.len(), 23);
+    // One read is for the service's name on the card.
+    assert_eq!(commands.len(), 24);
     let upsert = commands
         .iter()
         .position(|(cmd, coll)| cmd == "findAndModify" && coll == CONFIGS)

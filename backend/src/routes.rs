@@ -3501,6 +3501,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/nyxagent/workspaces/templates",
+            post(handlers::assistant_workspaces::templates)
+                .layer(DefaultBodyLimit::max(128 * 1024)),
+        )
+        .route(
             "/nyxagent/workspaces/proposals",
             get(handlers::assistant_workspaces::proposals),
         )
@@ -3551,6 +3556,15 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/nyxagent/workspaces/proposals/{id}/stop",
             post(handlers::assistant_workspaces::stop_proposal)
                 .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/remove",
+            post(handlers::assistant_workspaces::remove_hires)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/return",
+            get(handlers::assistant_workspaces::proposal_return),
         )
         .route(
             "/nyxagent/workspaces/events",

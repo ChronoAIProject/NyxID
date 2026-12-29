@@ -7,6 +7,7 @@ use crate::{
     },
     test_utils::test_auto_connected_catalog_service,
 };
+use chrono::NaiveDateTime;
 use std::sync::{Arc, Mutex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::path};
 
@@ -127,6 +128,11 @@ impl Stub {
                             json!({"expected_version":s["mapping_version"],"access":"owner","expires_at":body["expires_at"]})
                         );
                         assert_eq!(req.headers["idempotency-key"].to_str().unwrap().len(), 64);
+                        // CMA takes UTC in whole seconds only.
+                        let expiry = body["expires_at"].as_str().unwrap();
+                        if NaiveDateTime::parse_from_str(expiry, "%Y-%m-%dT%H:%M:%SZ").is_err() {
+                            return ResponseTemplate::new(422);
+                        }
                         if let Some(id) = self.failure {
                             return fail(id);
                         }
@@ -600,6 +606,18 @@ async fn an_unknown_reason_allows_renewal_only_after_stopping_finishes() {
         "active"
     );
     assert_eq!(t.grants(), 2);
+}
+
+#[tokio::test]
+async fn a_grant_ends_on_a_whole_second() {
+    let t = Test::new(true, true).await;
+    let mut body = t.request("link").await;
+    let end = Utc::now().trunc_subsecs(0) + chrono::Duration::days(7);
+    // The page sends milliseconds.
+    body["expires_at"] = json!(end + chrono::Duration::milliseconds(987));
+    let granted = t.send(body).await.unwrap();
+    assert_eq!(granted["grant"]["expires_at"], json!(end));
+    assert_eq!(t.stub.lock().unwrap().grants, 1);
 }
 
 #[tokio::test]

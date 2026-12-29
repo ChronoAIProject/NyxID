@@ -22,6 +22,21 @@ pub(super) use receipt::{decided, finished};
 
 pub(crate) const READY: &str = "assistant:workspace-plans-v1";
 pub(crate) const AGENT_NAMES_READY: &str = "assistant:workspace-plan-agent-names-v1";
+pub(crate) const HIRE_READY: &str = "assistant:workspace-plan-hire-v1";
+
+pub(in crate::services::assistant_workspaces) async fn hire_ready(
+    state: &AppState,
+    owner: &str,
+) -> Result<()> {
+    security_readiness_service::require_serving(&state.db, HIRE_READY).await?;
+    if !flags::personal_flag_enabled(&state.db, owner, flags::ASSISTANT_GUILD_FLAG_KEY).await? {
+        return Err(Error::Missing);
+    }
+    if !crate::services::guild::registration::assignment_ready(&state.db).await? {
+        return Err(Error::Unavailable);
+    }
+    Ok(())
+}
 
 struct Caller {
     owner: String,
@@ -90,12 +105,18 @@ async fn caller(state: &AppState, auth: &AuthUser) -> Result<Caller> {
 #[serde(deny_unknown_fields)]
 struct Submission {
     plan: Plan,
+    #[serde(default)]
+    return_to: Option<String>,
     #[serde(default, deserialize_with = "schema::optional_starts")]
     daily_starts: Option<u32>,
 }
 
 fn parse(raw: &RawValue, value: &Value) -> Result<Submission> {
-    let spec = tool_schema("draft_workspace");
+    let hire = value["plan"].get("workspace_id").is_some();
+    let mut spec = schema::plan_spec("draft_workspace", hire);
+    if hire {
+        spec["properties"]["return_to"] = json!({"type":"string","minLength":1,"maxLength":2048});
+    }
     let invalid = || {
         let (path, reason) = schema::shape_error(value, &spec);
         schema::issue(path, reason)
@@ -134,6 +155,30 @@ pub(crate) async fn get(state: &AppState, auth: &AuthUser, id: &str) -> Result<V
     receipt::response(state, row, None).await
 }
 
+// Use the registration exactly as stored. OAuth loopback port substitutions
+// do not apply to this optional navigation link.
+async fn registered(db: &Database, client: &str, uri: &str) -> Result<()> {
+    if crate::services::oauth_service::validate_redirect_uri_scheme(uri).is_err()
+        || db
+            .collection::<Document>(oauth_client::COLLECTION_NAME)
+            .find_one(doc! {"_id":client,"is_active":true,"redirect_uris":uri})
+            .projection(doc! {"_id":1})
+            .await?
+            .is_none()
+    {
+        return Err(schema::issue("return_to", "invalid_selection"));
+    }
+    Ok(())
+}
+
+pub(super) async fn return_link(state: &AppState, payload: &Value) -> Result<Value> {
+    let link = &payload["return_link"];
+    let client = link["client"].as_str().ok_or(Error::Missing)?;
+    let uri = link["uri"].as_str().ok_or(Error::Missing)?;
+    registered(&state.db, client, uri).await?;
+    Ok(json!({"return_to":uri}))
+}
+
 pub(crate) async fn post(
     state: &AppState,
     auth: &AuthUser,
@@ -170,9 +215,26 @@ pub(crate) async fn post(
     let Submission {
         mut plan,
         daily_starts,
+        return_to,
     } = parse(raw, &value)?;
     security_readiness_service::require_serving(db, READY).await?;
     security_readiness_service::require_serving(db, CREATE_READY).await?;
+    let title = if let Some(ws) = &plan.workspace_id {
+        hire_ready(state, &app.owner).await?;
+        let title =
+            super::super::operations::provision::hire::destination(state, &app.owner, ws).await?;
+        plan.default_hire();
+        title
+    } else {
+        plan.name.clone()
+    };
+    let link = if let Some(uri) = return_to {
+        let client = auth.oauth_client_id.as_deref().ok_or(Error::Refused)?;
+        registered(db, client, &uri).await?;
+        Some(json!({"client":client,"uri":uri}))
+    } else {
+        None
+    };
     let bot = team::ensure_nyxbot(db, &app.owner).await?;
     plan.default_nyxbot(&bot.id);
     let keys = inventory::connected(db, &app.owner).await?;
@@ -214,6 +276,7 @@ pub(crate) async fn post(
         }
     }
     plan.validate(false)?;
+    templates::plan_ready(state, &plan).await?;
     if team::looks_secret(&json!(plan).to_string()) {
         return Err(schema::issue("plan", "invalid_value"));
     }
@@ -238,13 +301,14 @@ pub(crate) async fn post(
     draft.phase = "proposal".into();
     draft.generation = 1;
     draft.app_plan = Some(Uuid::new_v4().to_string());
-    let payload = json!({"plan":plan,"prepared_by":app.name,"daily_starts":daily_starts,"receipt":draft.app_plan});
+    let mut payload = json!({"plan":plan,"prepared_by":app.name,"daily_starts":daily_starts,"receipt":draft.app_plan});
+    if let Some(link) = link {
+        payload["return_link"] = link;
+    }
     store::bind_intent(&mut draft, &payload);
     store::seal(state, &mut draft, &payload).await?;
     let receipt = receipt::new(state, &draft, &plan, &lookup, &body).await?;
-    let input = (
-        state, &lookup, &receipt, &draft, &bot, &plan.name, &app.name,
-    );
+    let input = (state, &lookup, &receipt, &draft, &bot, &title, &app.name);
     let row = transaction_service::run_db_only(
         db,
         &input,
@@ -277,7 +341,7 @@ pub(crate) async fn post(
     receipt::response(state, row, Some(&body)).await
 }
 
-async fn chat(
+pub(super) async fn chat(
     state: &AppState,
     tx: &mut ClientSession,
     draft: &Proposal,
@@ -372,6 +436,9 @@ pub(super) async fn review(state: &AppState, person: Person, mut filter: Documen
     let daily =
         serde_json::from_value(request["daily_starts"].clone()).map_err(|_| Error::Unavailable)?;
     let mut payload = revision(&plan, resolved, None, actor, true, daily)?;
+    if let Some(link) = request.get("return_link") {
+        payload["return_link"] = link.clone();
+    }
     payload["prepared_by"] = request["prepared_by"].clone();
     payload["receipt"] = request["receipt"].clone();
     draft.proposal_id = draft.id.clone();
@@ -396,6 +463,12 @@ fn own_settings(agent: &schema::Agent) -> [(&'static str, bool); 3] {
 }
 
 pub(super) fn one_click(head: &Proposal, plan: &Plan, agents: &[Value]) -> bool {
+    if plan.workspace_id.is_some() {
+        return !agents.is_empty()
+            && agents.len() == plan.agents.len()
+            && plan.agents.iter().all(|a| a.kind == Kind::NewSpecialist)
+            && agents.iter().all(|a| a["ready"] == true);
+    }
     head.app_plan.is_some()
         && plan.agents.len() == agents.len()
         && plan.agents.iter().all(|a| {

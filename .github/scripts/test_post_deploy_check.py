@@ -1061,7 +1061,7 @@ class EvidenceTests(unittest.TestCase):
         responses = {
             f"actions/workflows/publish-images.yml/runs?branch=main&head_sha={PREVIOUS}&per_page=1":
                 {"workflow_runs": [run]},
-            "actions/runs/42/attempts/3/jobs?per_page=100": {"total_count": len(jobs), "jobs": jobs},
+            "actions/runs/42/attempts/3/jobs?per_page=30": {"total_count": len(jobs), "jobs": jobs},
             "actions/runs/42/artifacts?per_page=100": {"total_count": len(receipts), "artifacts": receipts},
         }
         return check.prior_images(target, PREVIOUS, responses.__getitem__)

@@ -1,0 +1,294 @@
+//! Existing workspaces have no setup marker. Pin the exact owner, membership
+//! and destination labels at review, and merge only into the live roster.
+use super::*;
+use crate::services::assistant_workspaces::setup::{Actor as Reviewer, plans, schema::Plan};
+
+// The app has no personal workspace session. The service directory can only
+// check entered memberships for the authenticated subject.
+pub(in crate::services::assistant_workspaces) async fn destination(
+    state: &AppState,
+    owner: &str,
+    workspace: &str,
+) -> Result<String> {
+    let ws = WorkspaceId::try_from(workspace.to_owned()).map_err(|_| Error::Missing)?;
+    let bearer = directory_token(state).await?;
+    let mut request = call(state, "findWorkspaces", None, None)?;
+    request.request = request.request.json(&FindWorkspaces {
+        subject: owner.to_owned(),
+        organization_ids: vec![],
+    });
+    let found: Found = parse(&request.send_directory(&bearer).await?)?;
+    let mut entries = found.workspaces.into_iter().filter(|w| w.id == ws);
+    let place = entries.next().ok_or(Error::Missing)?;
+    if entries.next().is_some()
+        || !place.entered
+        || place.state != Lifecycle::Active
+        || !matches!(place.role, Role::Owner | Role::Admin)
+    {
+        return Err(Error::Missing);
+    }
+    Ok(place.name)
+}
+
+async fn personal(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+) -> Result<(Value, MemberId, Vec<Value>)> {
+    let me: Me = parse(
+        &call(state, "getMe", None, None)?
+            .send(state, person)
+            .await?,
+    )?;
+    require(me.subject == person.user.to_string() && me.person_present)?;
+    let mut entries = me.memberships.into_iter().filter(|m| m.workspace_id == *ws);
+    let member = entries.next().ok_or(if me.partial {
+        Error::Unavailable
+    } else {
+        Error::Missing
+    })?;
+    if entries.next().is_some() || !matches!(member.role, Some(Role::Owner | Role::Admin)) {
+        return Err(Error::Missing);
+    }
+    let place: Workspace = parse(
+        &call(state, "getWorkspace", Some(ws), None)?
+            .send(state, person)
+            .await?,
+    )?;
+    let rows = person_pages(state, person, "listDepartments", Some(ws)).await?;
+    Ok((json!(place), member.member_id, rows))
+}
+
+async fn chat_target(
+    state: &AppState,
+    chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
+    ws: &WorkspaceId,
+) -> Result<(Value, MemberId, Vec<Value>)> {
+    let binding = delegated::source(&state.db, chat)
+        .await?
+        .ok_or(Error::Refused)?;
+    let facts = delegated::Facts::open(state, chat, &binding).await?;
+    let member = facts
+        .memberships()
+        .iter()
+        .find(|m| m.workspace_id == *ws)
+        .ok_or(Error::Missing)?;
+    let current = facts.select(member).await?;
+    if !current.can_manage {
+        return Err(Error::Missing);
+    }
+    let team = current.team().await?;
+    let rows = team
+        .departments
+        .into_iter()
+        .map(|d| json!({"id":d.id,"name":d.name,"state":"active"}))
+        .collect();
+    let place = json!(current.info());
+    let member = current.member.clone();
+    facts.finish().await?;
+    Ok((place, member, rows))
+}
+
+pub(in crate::services::assistant_workspaces) async fn check_manager(
+    state: &AppState,
+    actor: Reviewer<'_>,
+    id: &str,
+) -> Result<()> {
+    let ws = WorkspaceId::try_from(id.to_owned()).map_err(|_| Error::Missing)?;
+    let (place, _, _) = match actor {
+        Reviewer::Human(person) => personal(state, person, &ws).await?,
+        Reviewer::Chat(chat) => chat_target(state, chat, &ws).await?,
+    };
+    if place["id"] != id || place["state"] != "active" {
+        return Err(Error::Missing);
+    }
+    Ok(())
+}
+
+pub(in crate::services::assistant_workspaces) async fn template_source(
+    state: &AppState,
+    actor: Reviewer<'_>,
+    ws: &WorkspaceId,
+) -> Result<(Value, String, Vec<Value>, Vec<Value>)> {
+    match actor {
+        Reviewer::Human(person) => {
+            let (place, member, departments) = personal(state, person, ws).await?;
+            let agents = person_pages(state, person, "listAgents", Some(ws)).await?;
+            Ok((place, member.to_string(), agents, departments))
+        }
+        Reviewer::Chat(chat) => {
+            let binding = delegated::source(&state.db, chat)
+                .await?
+                .ok_or(Error::Refused)?;
+            let facts = delegated::Facts::open(state, chat, &binding).await?;
+            let member = facts
+                .memberships()
+                .iter()
+                .find(|m| m.workspace_id == *ws)
+                .ok_or(Error::Missing)?;
+            let current = facts.select(member).await?;
+            let (agents, departments) = current.template_roster().await?;
+            let result = (
+                json!(current.info()),
+                current.member.to_string(),
+                agents,
+                departments,
+            );
+            facts.finish().await?;
+            Ok(result)
+        }
+    }
+}
+
+pub(in crate::services::assistant_workspaces) async fn inspect(
+    state: &AppState,
+    chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
+    ws: &WorkspaceId,
+) -> Result<Value> {
+    plans::hire_ready(state, &chat.user_id).await?;
+    let (place, _, departments) = chat_target(state, chat, ws).await?;
+    if place["state"] != "active" || place["spend_unit"] != "credit" {
+        return Err(Error::Missing);
+    }
+    if !place["stopped"].is_null() {
+        return Ok(json!({"workspace_id":ws,"stopped":true,"reason":place["stopped"]["reason"]}));
+    }
+    Ok(json!({"workspace_id":ws,"stopped":false,"departments":departments}))
+}
+
+pub(in crate::services::assistant_workspaces) async fn target(
+    state: &AppState,
+    actor: Reviewer<'_>,
+    plan: &Plan,
+) -> Result<Value> {
+    let ws: WorkspaceId = id(&json!(plan.workspace_id))?;
+    let (place, member, rows) = match actor {
+        Reviewer::Human(person) => personal(state, person, &ws).await?,
+        Reviewer::Chat(chat) => chat_target(state, chat, &ws).await?,
+    };
+    if place["id"] != ws.as_str() || place["state"] != "active" || place["spend_unit"] != "credit" {
+        return Err(Error::Missing);
+    }
+    if !place["stopped"].is_null() {
+        return Err(Error::Reason(StatusCode::CONFLICT, "workspace_stopped"));
+    }
+    let mut departments = Vec::new();
+    for agent in &plan.agents {
+        let dep = agent.department_id.as_deref().ok_or(Error::Changed)?;
+        let mut matches = rows.iter().filter(|d| d["id"] == dep);
+        let d = matches.next().ok_or(Error::Missing)?;
+        if matches.next().is_some() || d["state"] != "active" || !d["name"].is_string() {
+            return Err(Error::Missing);
+        }
+        departments.push(json!({"id":dep,"name":d["name"]}));
+    }
+    Ok(
+        json!({"id":ws,"member":member,"owner":place["owner"],"name":place["name"],"departments":departments}),
+    )
+}
+
+pub(in crate::services::assistant_workspaces) async fn recheck(
+    state: &AppState,
+    person: Person,
+    plan: &Plan,
+    approved: &Value,
+) -> Result<()> {
+    plans::hire_ready(state, &person.user.to_string()).await?;
+    let live = target(state, Reviewer::Human(person), plan).await?;
+    require(live == approved["membership"])
+}
+
+pub(super) async fn workspace(w: &Work<'_>, ws: &WorkspaceId) -> Result<(Value, MemberId)> {
+    let approved = &w.payload["resolved"];
+    require(w.plan.workspace_id.as_deref() == Some(ws.as_str()))?;
+    recheck(w.state, w.person, w.plan, approved).await?;
+    let member = id(&approved["membership"]["member"])?;
+    Ok((approved["membership"].clone(), member))
+}
+
+async fn department(w: &Work<'_>, ws: &WorkspaceId, i: usize) -> Result<Value> {
+    let expected = &w.payload["resolved"]["agents"][i]["department"];
+    let dep: DepartmentId = id(&expected["id"])?;
+    let row = send(
+        w,
+        call(
+            w.state,
+            "getDepartment",
+            Some(ws),
+            Some(Resource::Department(&dep)),
+        )?,
+    )
+    .await?;
+    require(
+        row["id"] == dep.as_str() && row["name"] == expected["name"] && row["state"] == "active",
+    )?;
+    Ok(row)
+}
+
+fn party(w: &Work<'_>, i: usize) -> Result<Party> {
+    Ok(Party::Agent(id(&json!(remote(w.run, i)))?))
+}
+
+pub(super) async fn join(
+    w: &Work<'_>,
+    ticket: &Ticket,
+    ws: &WorkspaceId,
+    s: &Step,
+) -> Result<String> {
+    let i = s.index.ok_or(Error::Changed)? as usize;
+    let row = department(w, ws, i).await?;
+    let dep: DepartmentId = id(&row["id"])?;
+    let agent = party(w, i)?;
+    let mut roster: Vec<Party> = id(&row["members"])?;
+    if roster.contains(&agent) {
+        return Ok(dep.to_string());
+    }
+    // The receiver includes the lead in reads and adds it implicitly on writes.
+    roster.retain(|p| json!(p) != row["leader"]);
+    if roster.len() >= 200 {
+        return Err(Error::Reason(StatusCode::CONFLICT, "limit_reached"));
+    }
+    roster.push(agent);
+    may_write(s)?;
+    let revision: Revision = id(&row["revision"])?;
+    let mut request = call(
+        w.state,
+        "updateDepartment",
+        Some(ws),
+        Some(Resource::Department(&dep)),
+    )?
+    .at_revision(revision)?;
+    request.request = request
+        .request
+        .json(&UpdateDepartment {
+            members: Some(roster),
+            ..Default::default()
+        })
+        .header("Idempotency-Key", format!("{}-{}", s.key, revision.0));
+    // A replay after an unrelated edit uses the new revision and roster. A
+    // lost response is reconciled by the membership read before any retry.
+    match write(w, ticket, request).await {
+        Err(Error::Changed) => return Err(Error::Unavailable),
+        other => {
+            other?;
+        }
+    }
+    verify_member(w, ws, i).await?;
+    Ok(dep.to_string())
+}
+
+async fn verify_member(w: &Work<'_>, ws: &WorkspaceId, i: usize) -> Result<()> {
+    let row = department(w, ws, i).await?;
+    let members: Vec<Party> = id(&row["members"])?;
+    if !members.contains(&party(w, i)?) {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+pub(super) async fn verify(w: &Work<'_>, ws: &WorkspaceId) -> Result<String> {
+    for i in 0..w.plan.agents.len() {
+        verify_member(w, ws, i).await?;
+    }
+    Ok(ws.to_string())
+}

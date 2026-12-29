@@ -13,6 +13,7 @@ import { resetNyxAgentLiveForTests } from "@/lib/assistant/nyxagent-live";
 import { nyxAgentConversationSchema } from "@/schemas/assistant-nyxagent";
 import { proposal, type Plan, type Proposal } from "@/schemas/workspace-setup";
 import WorkspaceProposals from ".";
+import { WorkspaceTemplates } from "./template-library";
 import { WorkspaceChats } from "../workspace-chat";
 import { PendingSetups } from "./progress";
 
@@ -115,7 +116,13 @@ beforeEach(() => {
           ] };
       }
       if (failure) return Response.json({ error: "untrusted response" }, { status: failure });
-      if (path.endsWith("/edit")) current = fixture(current.version + 1, data.plan);
+      if (path.endsWith("/edit") && current.plan.workspace_id) {
+        current.current_version = ++current.version;
+        current.digest = "server-" + current.version;
+        current.plan = data.plan;
+        current.agents[0]!.access = data.plan.agents[0].access;
+        current.agents[0]!.added.services = access.services;
+      } else if (path.endsWith("/edit")) current = fixture(current.version + 1, data.plan);
       if (path.endsWith("/confirm")) {
         current.confirmed_agents.push(data.agent_ref);
         current.can_approve = current.confirmed_agents.length === current.agents.length;
@@ -127,6 +134,7 @@ beforeEach(() => {
       return Response.json(current);
     }
     reads.push(path);
+    if (path === "/" + id + "/return") return Response.json({ return_to: "javascript:alert(1)" });
     if (path === "/" + id + "/cma/2") return Response.json({
       review: "a".repeat(64), version: current.version, digest: current.digest, workspace: current.progress?.workspace_id,
       agent: "agt_one", agent_name: "Writer", workspace_name: "Studio", preset: "guarded", can_confirm: true,
@@ -144,6 +152,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   cleanup();
   client.clear();
@@ -1013,7 +1022,7 @@ it("keeps the confirmed result when the list retires the button during submissio
   expect(details).toBeVisible();
 });
 
-it.each(["archive", "restore"])("applies %s once in the private chat with a signed click", async operation => {
+it.each(["archive", "restore", "remove_agent", "restore_agent"] as const)("applies %s once in the private chat with a signed click", async operation => {
   const proposal = "action-" + id;
   let reads = 0;
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
@@ -1027,15 +1036,26 @@ it.each(["archive", "restore"])("applies %s once in the private chat with a sign
     expect(url.searchParams.get("proposal")).toBe(proposal);
     reads++;
     return Response.json({ workspace: "wsp_00000000000000000000000000", name: "Studio", conversation,
-      button: true, operation, member: "mem_00000000000000000000000000" });
+      button: true, operation, agent: operation.endsWith("_agent") ? { id: "agt_00000000000000000000000000", name: "Writer", revision: 4 } : undefined, member: "mem_00000000000000000000000000" });
   };
   const actor = mount();
   expect(await screen.findByText("Studio")).toBeVisible();
   if (operation === "archive") expect(screen.getByText(/Close open work first/)).toBeVisible();
-  else expect(screen.getByText(/Send new invitations/)).toBeVisible();
+  else if (operation === "restore") expect(screen.getByText(/Send new invitations/)).toBeVisible();
+  else {
+    expect(screen.getByText("Writer")).toBeVisible();
+    expect(screen.queryByText(/agt_/)).toBeNull();
+    expect(screen.getByText(operation === "remove_agent" ? /Active runs end/ : /Its computer may/)).toBeVisible();
+  }
   expect(writes).toHaveLength(0);
-  await actor.click(click(operation === "archive" ? "Confirm archive" : "Restore workspace"));
-  expect(await screen.findByText(operation === "archive" ? "Workspace archived." : "Workspace restored.")).toBeVisible();
+  const [button, result] = ({
+    archive: ["Confirm archive", "Workspace archived."],
+    restore: ["Restore workspace", "Workspace restored."],
+    remove_agent: ["Remove from workspace", "Agent removed."],
+    restore_agent: ["Bring back", "Agent restored."],
+  } as const)[operation];
+  await actor.click(click(button));
+  expect(await screen.findByText(result)).toBeVisible();
   expect(writes).toHaveLength(1);
   expect(writes[0]!.data.action).toEqual({ kind: "workspace_action", proposal, expected: operation });
   expect(reads).toBe(1);
@@ -1206,4 +1226,449 @@ it("opens the finished app workspace without asking for a second connection", as
   expect(await screen.findByText("Workspace created")).toBeVisible();
   expect(screen.getByRole("link", { name: "Open workspace" })).toBeVisible();
   expect(screen.queryByRole("button", { name: /Connect your computer/ })).toBeNull();
+});
+
+function hiring() {
+  const workspace = "wsp_00000000000000000000000000";
+  const department = { id: "dep_00000000000000000000000001", name: "Design" };
+  const specialist = { ref: "writer", kind: "new_specialist", name: "Writer", job: "Write daily reports", access: "workspace" };
+  return proposal.parse({
+    ...current, prepared_by: "Planner", audience: { id: workspace, name: "Studio" },
+    plan: { workspace_id: workspace, agents: [{ ...specialist, department_id: department.id }], departments: [], goal: "" },
+    agents: [{ ...specialist, department, id: null, ready: true, assigners: [], existing: empty, added: empty, payer: owner, mode: "nyxmode" }],
+    create_ready: true, confirm_team: true,
+  });
+}
+
+it("reviews an existing department and billing before one create and share decision", async () => {
+  current = hiring();
+  const u = mount();
+  const create = await screen.findByRole("button", { name: "Create and share" });
+  for (const text of ["Writer", "Design", "Write daily reports", "Planner"]) expect(screen.getByText(text)).toBeVisible();
+  expect(screen.getByText(/You · Personal credits/)).toBeVisible();
+  expect(screen.queryByText("Create workspace")).toBeNull();
+  expect(screen.queryByText("Return to the connected app")).toBeNull();
+  expect(writes).toHaveLength(0);
+  await u.click(create);
+  expect(writes).toEqual([{ path: "/" + id + "/create", data: { version: 1, digest: "server-1", confirm_team: true, confirm_coordinator: true, start_goal: false } }]);
+});
+
+it("declines without sending any private explanation", async () => {
+  current = hiring();
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Decline" }));
+  expect(writes).toEqual([{ path: "/" + id + "/stop", data: { version: 1, digest: "server-1" } }]);
+});
+
+it("shows a partial hire and offers resume or removal with no agent ID from the page", async () => {
+  current = hiring();
+  current.status = "approved";
+  current.can_return = true;
+  current.confirm_team = false;
+  current.progress = { status: "paused", workspace_id: current.audience.id, start_goal: false, steps: [
+    { kind: "agent", index: 0, status: "done" },
+    { kind: "department_membership", index: 0, status: "blocked", reason: "access" },
+    { kind: "hire_ready", index: null, status: "pending" },
+  ] };
+  const u = mount();
+  expect(await screen.findByText(/Created in your account/)).toBeVisible();
+  expect(click("Continue")).toBeEnabled();
+  expect(click("Return to the connected app")).toBeEnabled();
+  await u.click(click("Remove created specialists"));
+  expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1" } }]);
+});
+
+it("rejects hires with a different department, an owner-only share, or a disguised new workspace", () => {
+  const card = hiring();
+  for (const fields of [{ department_id: "other" }, { access: "owner" }]) {
+    expect(proposal.safeParse({ ...card, plan: { ...card.plan, agents: [{ ...card.plan.agents[0], ...fields }] } }).success).toBe(false);
+  }
+  expect(proposal.safeParse({ ...card, plan: { ...card.plan, name: "Other" } }).success).toBe(false);
+});
+
+it("lets only the person choose service operations and department assignment before hiring", async () => {
+  current = hiring();
+  current.can_choose_department = true;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit access" }));
+  await u.selectOptions(screen.getByRole("combobox"), "department");
+  await u.click(await screen.findByText("Additional access"));
+  await u.click(screen.getByRole("checkbox", { name: /Read · GET/ }));
+  expect(writes).toHaveLength(0);
+  await u.click(click("Refresh review"));
+  await screen.findByRole("button", { name: "Create and share" });
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({
+    path: "/" + id + "/edit",
+    data: { plan: { workspace_id: current.audience.id, agents: [{
+      ref: "writer", department_id: current.agents[0]!.department!.id, access: "department",
+      services: [{ id: "docs", endpoint_ids: ["read"] }],
+    }] } },
+  });
+  expect(screen.getByText("Documents")).toBeVisible();
+});
+
+it("checks the return address on demand and refuses an unsafe response", async () => {
+  current = hiring();
+  current.status = "approved";
+  current.confirm_team = false;
+  current.can_return = true;
+  current.progress = { status: "stopped", workspace_id: null, start_goal: false, steps: [] };
+  const u = mount();
+  const back = await screen.findByRole("button", { name: "Return to the connected app" });
+  expect(reads).not.toContain("/" + id + "/return");
+  await u.click(back);
+  expect(await screen.findByText("The return address is unavailable.")).toBeVisible();
+  expect(reads).toContain("/" + id + "/return");
+  expect(writes).toHaveLength(0);
+});
+
+it("opens large proposals as graphs with connected department boxes and review buttons", async () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  const team = structuredClone(plan);
+  team.agents.push({ ...team.agents[2]!, ref: "editor", name: "Editor", job: "Edit" });
+  team.departments.push(
+    { name: "Design Content", lead: "writer", agents: [] },
+    { name: "Publishing", lead: "editor", agents: [] },
+  );
+  current = fixture(1, team);
+  current.confirmed_agents = ["chief"];
+  current.agents[3]!.ready = false;
+  const u = mount();
+  const map = await screen.findByRole("region", { name: "Map" });
+  const parent = within(map).getByRole("region", { name: "Design" });
+  const child = within(map).getByRole("region", { name: "Design Content" });
+  expect(parent).not.toContainElement(child);
+  expect(child).toHaveAccessibleDescription("Part of Design");
+  expect(child.previousElementSibling).toHaveAttribute("aria-hidden", "true");
+  expect(within(map).getByRole("button", { name: /NyxBot.*Coordinator.*Ask every time.*Confirmed/ })).toBeVisible();
+  expect(within(map).getByRole("button", { name: /Editor.*Lead/ })).toHaveClass("border-ask!");
+  expect(click("Zoom in")).toBeEnabled();
+
+  await u.click(click("Tree view"));
+  expect(screen.queryByRole("region", { name: "Map" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Zoom in" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Design" })).toContainElement(screen.getByRole("region", { name: "Design Content" }));
+  await u.click(click("Graph view"));
+  const graph = screen.getByRole("region", { name: "Map" });
+  await u.click(within(graph).getByRole("button", { name: /Writer.*Lead/ }));
+  expect(await screen.findByRole("dialog", { name: /Writer/ })).toBeVisible();
+});
+
+it("steps a long chain of departments in only slightly below four levels", async () => {
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  const team = structuredClone(plan);
+  const lead = (i: number) => ({ ...team.agents[2]!, ref: `lead-${i}`, name: `Lead ${i}`, job: "Edit" });
+  team.agents.push(...Array.from({ length: 7 }, (_, i) => lead(i)));
+  team.departments = Array.from({ length: 7 }, (_, i) => ({ name: `Level ${i}`, lead: `lead-${i}`, agents: i < 6 ? [`lead-${i + 1}`] : [] }));
+  current = fixture(1, team);
+  mount();
+  const map = await screen.findByRole("region", { name: "Map" });
+  const steps = [1, 2, 3, 4, 5, 6].map(i => within(map).getByRole("region", { name: `Level ${i}` }).closest("li")!.classList.contains("pl-6"));
+  expect(steps).toEqual([true, true, true, true, false, false]);
+});
+
+it("shows the phone tree without controls until the card reaches desktop width", async () => {
+  const media = Object.assign(new EventTarget(), { matches: false });
+  vi.stubGlobal("matchMedia", () => media);
+  mount();
+  const group = await screen.findByRole("region", { name: "Design" });
+  expect(within(group).getByRole("button", { name: /Writer.*Write/ })).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Map" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Tree view|Graph view|Zoom in|Collapse all/ })).toBeNull();
+
+  media.matches = true;
+  act(() => { media.dispatchEvent(new Event("change")); });
+  expect(click("Tree view")).toBeVisible();
+  expect(screen.getByRole("region", { name: "Map" })).toBeVisible();
+});
+
+it("shows a full 16-department map and 32 roles on the setup card", async () => {
+  const large = structuredClone(plan);
+  large.agents = [large.agents[0]!, ...Array.from({ length: 31 }, (_, i) => ({
+    ref: "r" + i, name: "Agent" + i, job: "Task " + i, kind: "new_specialist" as const,
+    services: [], skill_ids: [], machine_ids: [],
+  }))];
+  large.departments = Array.from({ length: 16 }, (_, i) => ({
+    name: "Group " + i, lead: "r" + i,
+    agents: i < 4 ? [4, 5, 6].map(j => "r" + (3 * i + j)) : ["r" + (i + 12)],
+  }));
+  current = fixture(1, large);
+  mount();
+  expect(await screen.findByText("Studio")).toBeVisible();
+  for (const d of large.departments) expect(screen.getAllByText(d.name).length).toBeGreaterThan(0);
+  for (let i = 0; i < 31; i++) expect(screen.getAllByTitle("Task " + i).length).toBeGreaterThan(0);
+  large.departments.push({ name: "Extra", lead: "r30", agents: [] });
+  expect(proposal.safeParse({ ...current, plan: large }).success).toBe(false);
+});
+
+it("keeps open roles optional and offers specialists only for roles without a computer", async () => {
+  const input = structuredClone(plan);
+  input.agents = [plan.agents[0]!, ...["lead", "writer"].map(ref => ({
+    ref, kind: "connected" as const, job: "Review " + ref, services: [], skill_ids: [], machine_ids: [],
+  }))];
+  current = fixture(1, input);
+  current.confirmed_agents = ["chief"];
+  current.create_ready = current.can_approve = true;
+  current.open_roles = current.agents.slice(1).map((a, i) => {
+    a.ready = false;
+    a.open = true;
+    return { ref: a.ref, title: i ? "Writer" : "Art lead", job: a.job, needs: ["Checks proofs"], name: "June",
+      departments: [{ name: "Design", lead: !i }], coordinator: false, needs_computer: !i, can_create_specialist: !!i };
+  });
+  const u = mount();
+  expect(await screen.findByText("Open roles")).toBeVisible();
+  expect(click("Review approval")).toBeEnabled();
+  expect(screen.getByText(/Design · Checks proofs · Needs a computer/)).toBeVisible();
+  await u.click(screen.getAllByRole("button", { name: "Fill role" })[0]!);
+  const replace = await screen.findByLabelText("Replace agent");
+  expect(within(replace).queryByText("New specialist")).toBeNull();
+  expect(within(replace).getByText("Agent on your computer")).toBeInTheDocument();
+  await u.type(screen.getByLabelText("Agent job"), " work");
+  expect(screen.getByRole("button", { name: "Save new draft" })).toBeEnabled();
+  await u.click(screen.getByRole("button", { name: /Writer · Open role/ }));
+  await u.selectOptions(screen.getByLabelText("Replace agent"), "new");
+  expect(screen.getByLabelText("Agent handle")).toHaveValue("June");
+});
+
+it("reviews every template finding on the private card and cannot retain credentials", async () => {
+  const button = "template-" + id;
+  let full = true;
+  useAuthStore.setState({ user: { ...user(), capabilities: { ...user().capabilities!,
+    enabled_features: [...flags, "assistant:workspace-templates", "assistant:guild"] } } });
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (endpoint.startsWith(base + "?")) return Response.json({ proposals: [], template_button: button });
+    const data = JSON.parse(String(init.body));
+    writes.push({ path: endpoint, data });
+    if (data.action === "decide") return full
+      ? Response.json({ error: "invalid", path: "template_id", reason: "template_limit" }, { status: 400 })
+      : Response.json({ template_id: id });
+    return Response.json({
+      decision: "save", digest: "reviewed", requires_confirmation: true,
+      content: {
+        plan: { name: "Design", key_prefix: "DES", coordinator: "chief", departments: [],
+          agents: [{ ref: "chief", title: "Director", kind: "nyxbot", job: "Plan", instructions: "Removed", needs: [], skills: [] }] },
+        purpose: "Ask a@example.org and b@example.org", coordinating: ["Review work"], daily_starts: "unlimited",
+      },
+      findings: [
+        { path: "content.purpose", kind: "identifier", text: "a@example.org", start: 4, end: 17, choices: ["remove", "keep"] },
+        { path: "content.purpose", kind: "identifier", text: "b@example.org", start: 22, end: 35, choices: ["remove", "keep"] },
+        { path: "content.plan.agents[0].instructions", kind: "credential", action: "remove" },
+      ],
+    });
+  };
+  const u = mount();
+  const save = await screen.findByRole("button", { name: "Save template" });
+  expect(save).toBeDisabled();
+  expect(screen.getAllByRole("radio")).toHaveLength(4);
+  expect(screen.getByText(/Credential removed/)).toBeVisible();
+  await u.click(screen.getAllByRole("radio", { name: "Remove" })[0]!);
+  expect(save).toBeDisabled();
+  await u.click(screen.getAllByRole("radio", { name: "Keep" })[1]!);
+  await u.click(save);
+  expect(await screen.findByText("You already have 100 templates. Delete one first.")).toBeVisible();
+  full = false;
+  writes.splice(1);
+  await u.click(save);
+  expect(await screen.findByText("Template saved")).toBeVisible();
+  expect(writes.map(w => w.data)).toEqual([
+    { action: "review", button_id: button, conversation_id: conversation },
+    { action: "decide", button_id: button, conversation_id: conversation, digest: "reviewed", confirm: true, remove: [0], keep: [1] },
+  ]);
+});
+
+it("keeps the template rules available on a filled draft and hides it when access changes", async () => {
+  useAuthStore.setState({ user: { ...user(), capabilities: { ...user().capabilities!,
+    enabled_features: [...flags, "assistant:workspace-templates", "assistant:guild"] } } });
+  current.template = {
+    coordinating: ["Review the outcome"], purpose: "Build a team",
+    plan: {
+      name: "Studio", key_prefix: "ST", coordinator: "chief", departments: plan.departments,
+      agents: plan.agents.map(a => ({ ref: a.ref, title: a.ref, job: a.job, instructions: "Report progress",
+        kind: a.kind === "nyxbot" ? "nyxbot" : "specialist", needs: [], skills: [] })),
+    },
+  };
+  const u = mount();
+  await u.click(await screen.findByText("Review template"));
+  expect(screen.getByText("Review the outcome")).toBeVisible();
+  expect(screen.getAllByText("Report progress")).toHaveLength(3);
+  act(() => useAuthStore.setState({ user: { ...user(), capabilities: { ...user().capabilities!, enabled_features: flags } } }));
+  expect(screen.queryByText("Review template")).toBeNull();
+  expect(screen.queryByText("Review the outcome")).toBeNull();
+});
+
+const template = {
+  template_id: id, version: 2, computers: 1,
+  content: {
+    plan: { name: "Studio", key_prefix: "ST", coordinator: "chief",
+      departments: [{ name: "Editorial", lead: "writer", agents: [] }],
+      agents: [
+        { ref: "chief", kind: "nyxbot", title: "Director", job: "Plan", instructions: "", needs: [], skills: [] },
+        { ref: "writer", kind: "connected", title: "Writer", job: "Write", instructions: "", needs: [], skills: [] },
+      ] },
+    purpose: "Prepare a report", coordinating: ["Review work"],
+  },
+};
+
+function allowTemplates() {
+  useAuthStore.setState({ user: { ...user(), capabilities: { ...user().capabilities!,
+    enabled_features: [...flags, "assistant:workspace-templates", "assistant:guild"] } } });
+}
+
+it.each(["link", "renew", "stop", "organization"])("confirms template %s only on the private card", async operation => {
+  allowTemplates();
+  const button = "template-" + id;
+  const secret = "a1".repeat(32);
+  const creates = operation === "link" || operation === "renew";
+  const change = { template_id: id, version: 2, operation, organization_id: operation === "organization" ? "org" : null };
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (endpoint.startsWith(base + "?")) return Response.json({ proposals: [], template_button: button });
+    const data = JSON.parse(String(init.body));
+    writes.push({ path: endpoint, data });
+    if (data.action === "decide") return Response.json({ updated: true, secret: creates ? secret : null });
+    return Response.json({ decision: "share", change, organization: change.organization_id ? "Studio org" : null,
+      content: template.content, digest: "review" });
+  };
+  const u = mount();
+  const label = operation === "link" ? "Create link" : operation === "renew" ? "Renew link"
+    : operation === "stop" ? "Stop sharing" : "Share with organization";
+  const confirm = await screen.findByRole("button", { name: label });
+  expect(screen.getByText("Prepare a report")).toBeVisible();
+  expect(screen.getByText(operation === "organization" ? "Studio org" : "Anyone with the link")).toBeVisible();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(writes.map(w => w.data.action)).toEqual(["review"]);
+  await u.click(confirm);
+  if (creates) {
+    const link = await screen.findByRole("textbox");
+    expect(link).toHaveValue(window.location.origin + "/assistant/workspaces#workspace-template=" + secret);
+    expect(JSON.stringify(client.getQueryCache().getAll().map(q => q.state))).not.toContain(secret);
+    expect(JSON.stringify(client.getMutationCache().getAll().map(m => m.state))).not.toContain(secret);
+    act(() => useAuthStore.setState({ user: { ...user(), capabilities: { ...user().capabilities!, enabled_features: flags } } }));
+    expect(screen.queryByRole("textbox")).toBeNull();
+  } else {
+    expect(await screen.findByText(operation === "stop" ? "Sharing stopped" : "Template shared")).toBeVisible();
+  }
+  expect(writes.map(w => w.data)).toEqual([
+    { action: "review", button_id: button, conversation_id: conversation },
+    { action: "decide", button_id: button, conversation_id: conversation, digest: "review", confirm: true, keep: [], remove: [] },
+  ]);
+});
+
+function library(workspace?: string) {
+  const actor = userEvent.setup();
+  render(<QueryClientProvider client={client}>
+    <WorkspaceTemplates session={{ user: owner, revision: getAssistantIdentityRevision() }} workspace={workspace} />
+  </QueryClientProvider>);
+  return actor;
+}
+
+it("lists received designs, previews before use and opens the returned private chat", async () => {
+  const received = { ...template, shared_by: "Rae" };
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    const data = JSON.parse(String(init.body));
+    writes.push({ path: endpoint, data });
+    if (data.action === "gallery") return Response.json({ templates: data.section === "shared" ? [received] : [] });
+    return Response.json(data.action === "use" ? { conversation_id: conversation } : received);
+  };
+  const u = library();
+  expect(screen.queryByText("Start from a template")).toBeNull();
+  act(allowTemplates);
+  await u.click(click("Start from a template"));
+  expect(click("My organizations")).toBeVisible();
+  expect(click("Built in")).toBeVisible();
+  await u.click(click("Shared with me"));
+  await u.click(await screen.findByRole("button", { name: "Preview" }));
+  const use = await screen.findByRole("button", { name: "Use" });
+  expect(screen.getByText("Shared by Rae")).toBeVisible();
+  expect(screen.getByText("Departments 1 · Roles 2 · Need a computer 1")).toBeVisible();
+  expect(click("Save a copy")).toBeVisible();
+  expect(screen.queryByText("Share template")).toBeNull();
+  expect(writes.at(-1)?.data).toEqual({ action: "read", template_id: id, version: 2 });
+  await u.click(use);
+  await waitFor(() => expect(navigate).toHaveBeenCalledWith({ to: "/assistant", search: { c: conversation, from: "workspaces" } }));
+  expect(writes.at(-1)?.data).toEqual({ action: "use", template_id: id, version: 2 });
+});
+
+it("reviews findings before saving from settings and sends each choice to the server", async () => {
+  allowTemplates();
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    const data = JSON.parse(String(init.body));
+    writes.push({ path: endpoint, data });
+    return Response.json(data.action === "save" ? template : { decision: "save", content: template.content,
+      digest: "review", findings: [
+        { kind: "identifier", text: "person@example.org", path: "content.purpose" },
+        { kind: "credential", path: "content.plan.agents[0].job" },
+      ] });
+  };
+  const u = library("workspace");
+  await u.click(click("Save as template"));
+  const save = await screen.findByRole("button", { name: "Save template" });
+  expect(save).toBeDisabled();
+  expect(screen.getByText(/Credential removed/)).toBeVisible();
+  await u.click(screen.getByRole("radio", { name: "Remove" }));
+  await u.click(save);
+  expect(await screen.findByText("Template saved")).toBeVisible();
+  expect(writes.map(w => w.data)).toEqual([
+    { action: "preview", workspace_id: "workspace" },
+    { action: "save", workspace_id: "workspace", content: template.content, digest: "review", confirm: true, keep: [], remove: [0] },
+  ]);
+});
+
+it("edits roles and departments in the setup editor without selecting an agent or access", async () => {
+  allowTemplates();
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    const data = JSON.parse(String(init.body));
+    writes.push({ path: endpoint, data });
+    if (data.action === "gallery") return Response.json({ templates: [template] });
+    if (data.action === "preview") return Response.json({ decision: "save", digest: "edit", content: data.content, shared: true, findings: [] });
+    return Response.json(template);
+  };
+  const u = library();
+  await u.click(click("Start from a template"));
+  await u.click(await screen.findByRole("button", { name: "Preview" }));
+  await u.click(await screen.findByRole("button", { name: "Edit template" }));
+  expect(screen.queryByLabelText("Replace agent")).toBeNull();
+  await u.type(screen.getByLabelText("Department name"), " group");
+  await u.type(screen.getByLabelText("Role title"), " general");
+  await u.click(click("Review template"));
+  expect(await screen.findByText("People with access will see the updated template.")).toBeVisible();
+  await u.click(click("Save template"));
+  expect(await screen.findByText("Template saved")).toBeVisible();
+  const content = structuredClone(template.content);
+  content.plan.departments[0]!.name = "Editorial group";
+  content.plan.agents[0]!.title = "Director general";
+  expect(writes.at(-1)?.data).toEqual({ action: "save", template_id: id, version: 2, digest: "edit",
+    content, confirm: true, keep: [], remove: [] });
+});
+
+it("reviews organization sharing and link renewal from an owner's gallery", async () => {
+  allowTemplates();
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    const data = JSON.parse(String(init.body));
+    writes.push({ path: endpoint, data });
+    if (data.action === "gallery") return Response.json({ templates: [template] });
+    if (data.action === "sharing") return Response.json({
+      link: true, organizations: [{ id: "org", name: "Studio org", shared: false }],
+    });
+    if (data.action === "share") return Response.json(data.confirm ? { updated: true, secret: null } :
+      { decision: "share", change: data.change, organization: data.change.organization_id ? "Studio org" : null,
+        digest: "review", content: template.content });
+    return Response.json(template);
+  };
+  const u = library();
+  await u.click(click("Start from a template"));
+  await u.click(await screen.findByRole("button", { name: "Preview" }));
+  await u.click(await screen.findByRole("button", { name: "Share template" }));
+  await u.click(await screen.findByRole("button", { name: "Renew link" }));
+  expect(await screen.findByText("The old link will stop working.")).toBeVisible();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  await u.click(click("Back"));
+  await u.click(await screen.findByRole("button", { name: "Share with organization" }));
+  expect(await screen.findByText(/They get no workspace access/)).toBeVisible();
+  await u.click(click("Share with organization"));
+  expect(await screen.findByText("Template shared")).toBeVisible();
+  expect(writes.filter(w => w.data.confirm).map(w => w.data)).toEqual([{
+    action: "share", change: { template_id: id, version: 2, operation: "organization", organization_id: "org" },
+    digest: "review", confirm: true,
+  }]);
 });

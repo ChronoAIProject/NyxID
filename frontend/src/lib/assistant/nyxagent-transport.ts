@@ -6,6 +6,7 @@ import { parseHistoryResponse } from "@/schemas/assistant-history-compat";
 import { useAssistantPinsStore } from "@/stores/assistant-pins-store";
 import { settledInterruptedTurn } from "./interrupted-turn";
 import { assistantTitleLanguage } from "@/lib/assistant/title-language";
+import { detectedBrowserTimezone } from "@/lib/automation-time";
 import { formatCapacityWait } from "./capacity-wait";
 import { ApiError } from "@/lib/api-client";
 import { AssistantHttpError, assistantHttp, assistantJson } from "@/lib/assistant/assistant-http";
@@ -309,6 +310,7 @@ export function storedError(code: string | null, capacityWaitMs?: number | null,
   if (code === "credential_revoked") return translateUi("NyxID rejected the assistant credential during this turn. Review completed actions before retrying.");
   if (code === "model_not_configured") return "This assistant profile is unavailable. Choose another model in the model selector.";
   if (code === "model_unavailable") return "The selected model is unavailable. Choose another model in the model selector.";
+  if (code === "model_connection_required") return translateUi("Review the model connection in Connections. Start a new message with /service followed by its connection ID and your request.");
   if (code === "model_policy_denied") return translateUi("An approval policy denies this model call. Review the model service's Deny rules in Approval settings; for organization policy, ask its administrator.");
   if (code === "model_org_approval_required") return translateUi("The organization requires approval for this model service. Ask its administrator to review the policy in Approval settings.");
   if (code === "model_approval_required") return translateUi("This model request requires approval that this thread cannot present. Review Approval settings before retrying.");
@@ -506,7 +508,7 @@ export class NyxAgentTransport {
   /** Known threads, newest first; only `agentId`'s when given. */
   getConversations(agentId?: string) {
     return [...this.index.values()]
-      .filter((row) => agentId === undefined || row.agent?.id === agentId)
+      .filter((row) => !row.workspace_review && (agentId === undefined || row.agent?.id === agentId))
       .sort((a, b) => b.last_message_at.localeCompare(a.last_message_at));
   }
 
@@ -1406,6 +1408,7 @@ export class NyxAgentTransport {
       }, error);
     };
     try {
+      const zone = detectedBrowserTimezone();
       const response = await subscriptionDeadline(
         assistantHttp(`${ROOT}/turns`, {
           method: "POST",
@@ -1423,7 +1426,11 @@ export class NyxAgentTransport {
             ...(options.acknowledgementId ? { acknowledgement_id: options.acknowledgementId } : {}),
             ...(options.attachmentIds?.length ? { attachment_ids: options.attachmentIds } : {}),
           },
-          headers: { Accept: "text/event-stream", "Accept-Language": assistantTitleLanguage(), "X-NyxID-Chat-Capabilities": "nyxbot-handoff-v1" },
+          headers: {
+            Accept: "text/event-stream",
+            "Accept-Language": assistantTitleLanguage(),
+            "X-NyxID-Chat-Capabilities": zone ? `nyxbot-handoff-v1, timezone=${zone}` : "nyxbot-handoff-v1",
+          },
           signal: controller.signal,
           creditsDenial: {
             key: `assistant:nyxagent:${key}:${userMessageId}`,

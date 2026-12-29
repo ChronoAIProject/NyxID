@@ -1,7 +1,16 @@
 import { getFormattingLocale } from "@/lib/formatting-locale";
-/** Calendar input and display always use the owner's selected IANA timezone. */
-export const browserTimezone = () =>
-  Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
+/** Only a detected zone can initialize a preference. UTC is a display fallback. */
+export function detectedBrowserTimezone(): string | undefined {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return zone && /^[A-Za-z0-9_+/-]{1,100}$/.test(zone) ? zone : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export const browserTimezone = () => detectedBrowserTimezone() ?? "UTC";
 
 export function formatAutomationTime(
   value: string | null | undefined,

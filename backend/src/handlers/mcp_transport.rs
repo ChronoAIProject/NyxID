@@ -2148,6 +2148,9 @@ pub(super) async fn assert_oauth_service_scope(
 /// Names of tools that SSH-gate on agent scope.
 const SSH_META_TOOL_NAMES: &[&str] = &["nyx__ssh_exec", "nyx__ssh_list_services"];
 
+#[path = "mcp_chat_ssh.rs"]
+mod chat_ssh;
+
 /// Drop user-managed services the caller is not scoped to, and reject all
 /// platform services. Scoped API keys and relay tokens are UserService-only,
 /// matching the REST proxy check in `execute_proxy_inner`; unrestricted
@@ -3026,7 +3029,7 @@ async fn handle_tools_list(
 
     // Scoped API keys do not get SSH meta-tools. SSH invocations would
     // otherwise escape the service/node allow-list entirely.
-    if is_scoped_api_key(auth) {
+    if is_scoped_api_key(auth) || is_guest_chat(auth) {
         tool_defs.retain(|t| !SSH_META_TOOL_NAMES.contains(&t.name.as_str()));
     }
 
@@ -3849,6 +3852,19 @@ async fn dispatch_tools_call(
         .cloned()
         .unwrap_or(serde_json::json!({}));
 
+    // NyxAgent reaches discovered tools through the universal wrapper.
+    // Use the direct SSH dispatcher, including its approval and receipt path.
+    let (tool_name, arguments) = if tool_name == "nyx__call_tool"
+        && chat_ssh::available(auth)
+        && arguments.get("result_query").is_none()
+        && let Some(name) = retry_identity::business_name(params)
+        && SSH_META_TOOL_NAMES.contains(&name)
+        && let Ok(inner) = retry_identity::decode_arguments(&arguments)
+    {
+        (name, inner)
+    } else {
+        (tool_name, arguments)
+    };
     if let Some(chat) = auth.chat.as_ref().filter(|_| audit_chat_tool(tool_name)) {
         // Record execution requests and refusals. Never copy arbitrary tool names or
         // arguments into the audit chain; execution events identify resolved tools.
@@ -6139,14 +6155,29 @@ async fn webhook_service_gate(
     if service.source.is_user_service() {
         return Ok(None);
     }
-    let summary = format!(
-        "{} {} on {}",
-        prepared.method(),
-        prepared
-            .confirmation_summary(endpoint, args)
-            .unwrap_or_else(|| crate::services::assistant_nyxagent::identifier(&endpoint.name)),
-        crate::services::assistant_nyxagent::identifier(&service.service_slug),
+    use crate::services::assistant_card_text as display;
+    let presentation = display::service_action(
+        service,
+        endpoint,
+        prepared.card_path(),
+        Some(&service.service_slug),
     );
+    let summary = if let Some(review) = prepared.confirmation_summary(endpoint, args) {
+        format!(
+            "{} {review} on {}",
+            prepared.method(),
+            display::label(&service.service_name)
+        )
+    } else if chat.guild.is_some() {
+        display::summary(&presentation)
+    } else {
+        format!(
+            "{} {} on {}",
+            prepared.method(),
+            display::operation(&endpoint.name),
+            display::label(&service.service_name)
+        )
+    };
     let materialized_args = prepared.attachment_confirmation_arguments(endpoint, args);
     let args = materialized_args.as_ref().unwrap_or(args);
     let result = async {
@@ -6155,7 +6186,8 @@ async fn webhook_service_gate(
                 .await?;
         if let Some(need) = gate.ask()
             && let Some(refusal) =
-                acks::confirm_action(&state.db, chat, tool, args, &need, &summary).await?
+                acks::confirm_presented(&state.db, chat, tool, args, &need, &summary, &presentation)
+                    .await?
         {
             return Ok::<_, crate::errors::AppError>(Err(tool_result(
                 request_id.clone(),
@@ -6527,7 +6559,14 @@ async fn handle_account_tool(
         }
         return native_team_tool_result(request_id, name, &value, is_error);
     }
-    let result = tools.execute(&user, name, args).await;
+    let mut result = tools.execute(&user, name, args).await;
+    if name == "nyxid__list_my_services"
+        && args["for_key"] != true
+        && !result.is_error
+        && chat_ssh::available(auth)
+    {
+        Box::pin(chat_ssh::annotate(state, auth, &mut result.value)).await;
+    }
     if let (Some(chat), Some(request)) = (auth.chat.as_ref(), result.permission_request.as_ref()) {
         super::assistant_team::permission_requested(state, chat, request).await;
     }
@@ -6823,15 +6862,20 @@ fn handle_machine_tool<'a>(
         ))
         .await
         {
-            Ok(value) => tool_result(
-                request_id,
-                &crate::services::assistant_access_policy::with_frontend(
-                    value.clone(),
-                    &state.config.frontend_url,
+            Ok(mut value) => {
+                if tool_name == "nyx__machine_list" && chat_ssh::available(auth) {
+                    Box::pin(chat_ssh::computers(state, auth, &mut value)).await;
+                }
+                tool_result(
+                    request_id,
+                    &crate::services::assistant_access_policy::with_frontend(
+                        value.clone(),
+                        &state.config.frontend_url,
+                    )
+                    .to_string(),
+                    value.get("error").is_some() || value["isError"] == true,
                 )
-                .to_string(),
-                value.get("error").is_some() || value["isError"] == true,
-            ),
+            }
             Err(error) => tool_result(
                 request_id,
                 &crate::services::assistant_account_tools::error_result_for(
@@ -7867,6 +7911,11 @@ async fn handle_meta_search(
     } else {
         mcp_service::rank_search_candidates(candidates, query)
     };
+    let ssh = if !exact_service_id_query && chat_ssh::available(auth) {
+        Box::pin(chat_ssh::search(state, auth, query, &mut ranked_candidates)).await
+    } else {
+        Vec::new()
+    };
     if auth
         .chat
         .as_ref()
@@ -7942,6 +7991,11 @@ async fn handle_meta_search(
                     value["chat_access"] = serde_json::json!(chat_access(auth, service));
                 }
                 annotate_shared_connection(auth, service, &mut value);
+            } else if SSH_META_TOOL_NAMES.contains(&tool.name.as_str()) {
+                value["hint"] = serde_json::json!("Use nyx__call_tool. Relay the returned instruction if the node is offline.");
+                if tool.name == "nyx__ssh_exec" && !ssh.is_empty() {
+                    value["ssh_services"] = serde_json::json!(ssh);
+                }
             } else {
                 value["executable"] = serde_json::json!(true);
                 value["preference_rank"] = serde_json::Value::Null;
@@ -8158,6 +8212,11 @@ async fn handle_meta_list_connected(
             }
         }
         result["chat_access_hint"] = serde_json::json!(chat_access_hint(auth));
+    }
+    if chat_ssh::available(auth)
+        && query.is_none_or(|q| mcp_service::exact_connection_query(&services, q).is_none())
+    {
+        Box::pin(chat_ssh::list(state, auth, query, &mut result)).await;
     }
     let text = serde_json::to_string_pretty(&result).unwrap_or_default();
     tool_result(request_id, &text, false)

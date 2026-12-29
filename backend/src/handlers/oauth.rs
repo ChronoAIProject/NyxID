@@ -3581,13 +3581,34 @@ async fn ordinary_userinfo(
 #[derive(Deserialize)]
 pub struct DirectoryRequest {
     checks: Vec<crate::services::organization_directory::Check>,
-    #[serde(default, deserialize_with = "directory_people")]
+    #[serde(default, deserialize_with = "directory_list")]
     people: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "directory_list")]
+    service_accounts: Option<Vec<crate::services::organization_directory::Check>>,
 }
 
-fn directory_people<'de, D: serde::Deserializer<'de>>(
+impl DirectoryRequest {
+    /// An application may ask about the accounts of its own organizations,
+    /// which it already sees in UserInfo, without platform approval.
+    fn asks_only_own_service_accounts(
+        &self,
+        client: &crate::models::oauth_client::OauthClient,
+    ) -> bool {
+        self.checks.is_empty()
+            && self.people.is_none()
+            && self.service_accounts.as_ref().is_some_and(|pairs| {
+                pairs.iter().all(|pair| {
+                    client.created_by.as_ref() == Some(&pair.organization_id)
+                        || client.org_ids.contains(&pair.organization_id)
+                })
+            })
+    }
+}
+
+/// A missing list is not asked for. An explicit null is a mistake.
+fn directory_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
-) -> Result<Option<Vec<String>>, D::Error> {
+) -> Result<Option<Vec<T>>, D::Error> {
     Vec::deserialize(d).map(Some)
 }
 
@@ -3597,6 +3618,13 @@ struct PersonAnswer {
     active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_disabled_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize)]
+struct ServiceAccountAnswer {
+    organization_id: String,
+    subject: String,
+    owned: bool,
 }
 
 #[derive(Serialize)]
@@ -3658,7 +3686,9 @@ async fn directory_response(
         Ok(Ok(_) | Err(AppError::Unauthorized(_))) => return invalid_client(),
         _ => return unavailable(),
     };
-    if !client.organization_directory_enabled {
+    let permitted = client.organization_directory_enabled
+        || matches!(&body, Ok(Json(request)) if request.asks_only_own_service_accounts(&client));
+    if !permitted {
         return error(StatusCode::FORBIDDEN, "access_denied");
     }
     let limiter = crate::mw::rate_limit::PerKeyRateLimiter::with_db(
@@ -3678,13 +3708,19 @@ async fn directory_response(
         }
         Err(_) => return unavailable(),
     }
-    let Ok(Json(DirectoryRequest { checks, people })) = body else {
+    let Ok(Json(DirectoryRequest {
+        checks,
+        people,
+        service_accounts,
+    })) = body
+    else {
         return invalid();
     };
     let answers = match crate::services::organization_directory::check(
         &state.db,
         &checks,
         people.as_deref().unwrap_or_default(),
+        service_accounts.as_deref().unwrap_or_default(),
     )
     .await
     {
@@ -3715,6 +3751,18 @@ async fn directory_response(
             })
             .collect();
         result["people"] = serde_json::json!(rows);
+    }
+    if let Some(asked) = service_accounts {
+        let rows: Vec<_> = asked
+            .into_iter()
+            .zip(answers.owned)
+            .map(|(check, owned)| ServiceAccountAnswer {
+                organization_id: check.organization_id,
+                subject: check.subject,
+                owned,
+            })
+            .collect();
+        result["service_accounts"] = serde_json::json!(rows);
     }
     Json(result).into_response()
 }
@@ -5420,6 +5468,140 @@ mod tests {
                 bytes,
                 json!({"error":"temporarily_unavailable"}).to_string()
             );
+            db.drop().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn directory_confirms_only_the_named_owner_of_an_active_general_service_account() {
+            let db =
+                crate::test_utils::connect_transaction_test_database("directory_accounts").await;
+            let state = test_app_state(db.clone());
+            let secret = crate::crypto::token::generate_random_token();
+            let basic = format!("client:{secret}");
+            insert_public_client(&db, "client", BASE).await;
+            db.collection::<bson::Document>(OAUTH_CLIENTS).update_one(doc!{},doc!{"$set":{
+                "client_type":"confidential","client_secret_hash":crate::crypto::token::hash_token(&secret),
+                "organization_directory_enabled":true
+            }}).await.unwrap();
+            let users = db.collection::<User>(USERS);
+            for (id, kind, active) in [
+                ("person", UserType::Person, true),
+                ("org", UserType::Org, true),
+                ("other", UserType::Org, true),
+                ("closed", UserType::Org, false),
+            ] {
+                let mut account = test_user(id, kind);
+                account.is_active = active;
+                users.insert_one(account).await.unwrap();
+            }
+            let accounts = db.collection::<bson::Document>(SERVICE_ACCOUNTS);
+            accounts.insert_many([
+                doc!{"_id":"general","is_active":true,"purpose":"general","created_by":"person","owner_user_id":"org"},
+                doc!{"_id":"legacy","is_active":true,"created_by":"org"},
+                doc!{"_id":"off","is_active":false,"purpose":"general","created_by":"person","owner_user_id":"org"},
+                doc!{"_id":"editor","is_active":true,"purpose":"catalog_editor","created_by":"person","owner_user_id":"org"},
+                doc!{"_id":"curation","is_active":true,"purpose":"curation","created_by":"person","owner_user_id":"org"},
+                doc!{"_id":"personal","is_active":true,"purpose":"general","created_by":"person"},
+                doc!{"_id":"orphan","is_active":true,"purpose":"general","created_by":"person","owner_user_id":"closed"},
+            ]).await.unwrap();
+            let expected = [
+                ("org", "general", true),
+                ("other", "general", false),
+                ("org", "legacy", true),
+                ("org", "off", false),
+                ("org", "editor", false),
+                ("org", "curation", false),
+                ("person", "personal", false),
+                ("org", "personal", false),
+                ("closed", "orphan", false),
+                ("org", "person", false),
+                ("org", "missing", false),
+                ("org", "general", true),
+            ];
+            let ask: Vec<_> = expected
+                .iter()
+                .map(|(org, id, _)| json!({"organization_id":org,"subject":id}))
+                .collect();
+            let answers: Vec<_> = expected
+                .iter()
+                .map(|(org, id, owned)| json!({"organization_id":org,"subject":id,"owned":owned}))
+                .collect();
+            let call = |request| directory_raw(&state, &basic, request);
+            let (status, bytes) = call(json!({"checks":[],"service_accounts":ask})).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"memberships":[],"service_accounts":answers})
+            );
+
+            // One request can ask all three, and the next answer is live.
+            let pair = json!({"organization_id":"org","subject":"general"});
+            accounts
+                .update_one(
+                    doc! {"_id":"general"},
+                    doc! {"$set":{"owner_user_id":"other"}},
+                )
+                .await
+                .unwrap();
+            let (status, bytes) =
+                call(json!({"checks":[pair],"people":["person"],"service_accounts":[pair]})).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({
+                    "memberships":[{"organization_id":"org","subject":"general","role":null}],
+                    "people":[{"subject":"person","active":true}],
+                    "service_accounts":[{"organization_id":"org","subject":"general","owned":false}]
+                })
+            );
+            for bad in [
+                json!({"checks":[],"service_accounts":[]}),
+                json!({"checks":[],"service_accounts":null}),
+                json!({"checks":[],"service_accounts":["general"]}),
+                json!({"checks":[],"service_accounts":[{"organization_id":" ","subject":"general"}]}),
+                json!({"checks":[pair],"service_accounts":vec![pair.clone();100]}),
+            ] {
+                assert_eq!(call(bad).await.0, StatusCode::BAD_REQUEST);
+            }
+
+            // Without approval only the application's own organizations can be asked,
+            // and nothing else in the same request.
+            let clients = db.collection::<bson::Document>(OAUTH_CLIENTS);
+            let mine = json!({"organization_id":"org","subject":"legacy"});
+            let accounts_only = json!({"checks":[],"service_accounts":[mine]});
+            for (owner, listed, status) in [
+                ("person", vec![], StatusCode::FORBIDDEN),
+                ("other", vec!["closed"], StatusCode::FORBIDDEN),
+                ("org", vec![], StatusCode::OK),
+                ("person", vec!["org"], StatusCode::OK),
+            ] {
+                clients
+                    .update_one(
+                        doc! {},
+                        doc! {"$set":{"organization_directory_enabled":false,
+                        "created_by":owner,"org_ids":listed}},
+                    )
+                    .await
+                    .unwrap();
+                let (answer, bytes) = call(accounts_only.clone()).await;
+                assert_eq!(answer, status, "{owner}");
+                if status == StatusCode::OK {
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&bytes).unwrap()["service_accounts"][0]["owned"],
+                        true
+                    );
+                }
+                for more in [
+                    json!({"checks":[mine],"service_accounts":[mine]}),
+                    json!({"checks":[],"people":["person"],"service_accounts":[mine]}),
+                    json!({"checks":[],"people":[],"service_accounts":[mine]}),
+                    json!({"checks":[],"service_accounts":[mine,{"organization_id":"other","subject":"general"}]}),
+                    json!({"checks":[mine]}),
+                    json!({}),
+                ] {
+                    assert_eq!(call(more).await.0, StatusCode::FORBIDDEN, "{owner}");
+                }
+            }
             db.drop().await.unwrap();
         }
 

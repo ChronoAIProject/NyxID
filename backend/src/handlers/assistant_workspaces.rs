@@ -71,6 +71,20 @@ pub async fn get_plan(
     reply(Box::pin(setup::plans::get(&state, &auth, &id)).await)
 }
 
+pub async fn templates(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    payload: Result<Json<setup::templates::Action>, JsonRejection>,
+) -> Response {
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let Ok(Json(body)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(setup::templates::http(&state, person, body)).await)
+}
+
 async fn proposal(
     state: AppState,
     auth: AuthUser,
@@ -361,6 +375,31 @@ pub async fn stop_proposal(
     )
     .await
 }
+pub async fn remove_hires(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::JobRequest>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Remove(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+
+pub async fn proposal_return(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    proposal(state, auth, &id, Ok(Request::Return)).await
+}
+
 pub async fn pending(State(state): State<AppState>, auth: AuthUser) -> Response {
     proposal(state, auth, "", Ok(Request::Pending)).await
 }

@@ -191,7 +191,7 @@ impl Access {
             && agent.access == super::assignment::remote(share.access)
             && agent.external_id == row.agent_id
             && agent.runtime_id.as_str() == row.runtime_id
-            && agent.max_concurrent_runs == limits::active_per_agent())
+            && limits::accepts_open_goals(agent.max_concurrent_runs))
         .then_some((agent, binding.info.name)))
     }
 }

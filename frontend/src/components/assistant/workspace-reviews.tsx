@@ -1,5 +1,5 @@
 import { organizationAgentLabel } from "@/lib/assistant/workspace-labels";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { Link } from "@tanstack/react-router";
@@ -104,7 +104,10 @@ function Request({ item, session, done }: { item: Target; session: Session; done
       {actionRiskLabel(data.confirmation.risk)} · {confirmationReason(data.confirmation)}
     </p>}
     <p className="whitespace-pre-wrap">{data.summary}</p>
-    <pre tabIndex={0} className="max-h-80 overflow-auto whitespace-pre-wrap rounded-lg bg-overlay p-3 type-secondary [overflow-wrap:anywhere]">{data.request}</pre>
+    <details>
+      <summary className="cursor-pointer type-secondary-emphasis">{t("Details")}</summary>
+      <pre tabIndex={0} className="max-h-80 overflow-auto whitespace-pre-wrap rounded-lg bg-overlay p-3 type-secondary [overflow-wrap:anywhere]">{data.request}</pre>
+    </details>
     <div className="flex flex-wrap gap-2">
       <Button disabled={decision.isPending} onClick={() => decision.mutate({ version: data.version, allow: false })}>{t("Deny")}</Button>
       <Button variant="primary" disabled={decision.isPending} onClick={() => decision.mutate({ version: data.version, allow: true })}>{t("Allow")}</Button>
@@ -113,20 +116,21 @@ function Request({ item, session, done }: { item: Target; session: Session; done
 }
 
 // Never infer a permission link from a name, assignment or wait reason.
-export function WorkReview({ board, item, approval, ask, fromBoard, focus }: {
-  board: Board; item: string; approval?: Item["approval_review"]; ask?: string; fromBoard?: boolean; focus?: () => void;
+export function WorkReview({ board, item, approval, ask, fromBoard, focus, children }: {
+  board: Board; children?: ReactNode; item?: string; approval?: Item["approval_review"]; ask?: string; fromBoard?: boolean; focus?: () => void;
 }) {
   const client = useQueryClient();
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const organization = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_ORG_AGENTS);
   const [open, setOpen] = useState(false);
   if (!enabled) return null;
-  const style = "relative z-10 self-start";
+  const style = children ? "relative z-10 h-auto whitespace-normal p-0 text-left hover:underline" : "relative z-10 self-start";
+  const title = children ?? t("Review");
   if (approval && "conversation" in approval) return <AssistantButton asChild size="sm" className={style}>
-    <Link to="/assistant" search={{ c: approval.conversation, card: approval.card }}>{t("Review")}</Link>
+    <Link to="/assistant" search={{ c: approval.conversation, card: approval.card }}>{title}</Link>
   </AssistantButton>;
-  if (approval && organization) return <>
-    <AssistantButton size="sm" className={style} aria-haspopup="dialog" onClick={() => setOpen(true)}>{t("Review")}</AssistantButton>
+  if (approval && organization && item) return <>
+    <AssistantButton size="sm" className={style} aria-haspopup="dialog" onClick={() => setOpen(true)}>{title}</AssistantButton>
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className="max-h-[85dvh] overflow-y-auto [overflow-wrap:anywhere]" aria-describedby={undefined}>
         <DialogHeader><DialogTitle>{t("Review full request")}</DialogTitle></DialogHeader>
@@ -135,16 +139,16 @@ export function WorkReview({ board, item, approval, ask, fromBoard, focus }: {
           done={message => {
             setOpen(false);
             toast(message);
-            void client.invalidateQueries({ queryKey: [...accountKey(board), board.workspace] });
+            void client.invalidateQueries({ queryKey: accountKey(board) });
           }} />
       </DialogContent>
     </Dialog>
   </>;
-  if (focus) return <AssistantButton size="sm" className={style} onClick={focus}>{t("Review")}</AssistantButton>;
+  if (focus) return <AssistantButton size="sm" className={style} onClick={focus}>{title}</AssistantButton>;
   if (!ask) return null;
   return <AssistantButton asChild size="sm" className={style}>
-    <Link to="/assistant/workspaces" search={{ workspace: board.workspace, item, ask, ...(fromBoard && { board: 1 as const }) }}>
-      {t("Review")}
+    <Link to="/assistant/workspaces" search={{ workspace: board.workspace, ...(item && { item }), ask, ...(fromBoard && { board: 1 as const }) }}>
+      {title}
     </Link>
   </AssistantButton>;
 }

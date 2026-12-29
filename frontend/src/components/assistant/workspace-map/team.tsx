@@ -22,7 +22,7 @@ export type TeamAgent = {
   job?: Item["service_wait"];
   task?: string;
 };
-export type PersonRequest = { item: string; key?: string; text: string };
+export type PersonRequest = { item?: string; key?: string; text: string; ask?: string; card?: string };
 export type TeamData = {
   name: string;
   coordinator?: string | null;
@@ -36,6 +36,7 @@ export type TeamData = {
 type Props = {
   data: TeamData;
   outline: boolean;
+  showControls?: boolean;
   toolbar?: ReactNode;
   actions?: ReactNode;
   owners?: Map<string, string>;
@@ -45,7 +46,7 @@ type Props = {
   action?: (id: string) => ReactNode;
   open?: (id: string, title: ReactNode) => ReactNode;
   task?: (id: string, title: ReactNode) => ReactNode;
-  requestLink?: (item: string, title: ReactNode) => ReactNode;
+  requestLink?: (request: PersonRequest, title: ReactNode) => ReactNode;
 };
 
 export function Avatar({ agent, small }: { agent: Pick<TeamAgent, "name" | "id" | "kind">; small?: boolean }) {
@@ -55,7 +56,7 @@ export function Avatar({ agent, small }: { agent: Pick<TeamAgent, "name" | "id" 
 
 // The diagram also accepts local plan references. It knows nothing about
 // workspace requests, account identity, or which destinations can be opened.
-export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplete, empty, action, open, task, requestLink, compactAgent }: Props) {
+export function TeamDiagram({ data, owners, outline, actions, toolbar, showControls, incomplete, empty, action, open, task, requestLink, compactAgent }: Props) {
   const { departments, coordinator } = data;
   const agents = new Map(data.agents.map(a => [a.id, a]));
   const { roots, memberships } = departmentTree(departments, new Set(agents.keys()));
@@ -68,12 +69,13 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
 
   function personRequests(requests?: PersonRequest[]) {
     if (!requests?.length) return null;
-    const links = requests.map(({ item, key, text }) => {
+    const links = requests.map(request => {
+      const { item, key, text, ask, card } = request;
       const title = <span className="flex items-start gap-1.5 type-secondary-emphasis text-ask">
         <UserRound aria-hidden className="mt-0.5 size-3.5 shrink-0" />
         <span className="min-w-0 [overflow-wrap:anywhere]"><span>{text}</span>{key && <> · {key}</>}</span>
       </span>;
-      return <div key={item}>{requestLink?.(item, title) ?? title}</div>;
+      return <div key={ask ?? card ?? item}>{requestLink?.(request, title) ?? title}</div>;
     });
     return <>{links[0]}{links.length > 1 && <details>
       <summary className={`cursor-pointer type-secondary text-ask ${focus}`}>{t("and {{value1}} more", { value1: links.length - 1 })}</summary>
@@ -138,28 +140,29 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
   }
   roots.forEach(summarize);
 
-  const graph = !outline && !compactAgent;
   const descriptionId = useId();
   function branch(group: Group, depth: number, parent?: string, inherited = false): ReactNode {
     const { department: d, label, children, rows } = group;
     const { count, computer, needsPerson } = summaries.get(group)!;
     const closed = folded.has(d.id);
     const leadLabel = d.lead ? undefined : d.unknown_leader ? t("Lead · Someone else") : t("No leader");
-    const belongsTo = graph && parent ? descriptionId + d.id : undefined;
+    const belongsTo = !outline && parent ? descriptionId + d.id : undefined;
     const descendants = !closed && children.map((child, i) => {
       const next = branch(child, depth + 1, d.name, !!computer);
-      if (!graph) return next;
+      if (outline) return next;
       // Each rail starts at the previous box or subtree. The last one ends
       // level with the child heading, even when a sibling changes height.
       const last = i === children.length - 1;
-      return <li key={child.department.id} className="relative pl-6 pt-3">
-        <span aria-hidden className={`pointer-events-none absolute left-3 top-0 w-3 border-l-2 border-line-strong ${last ? "h-8 rounded-bl-lg border-b-2" : "h-full"}`}>
+      // Below four levels a small step keeps long chains readable.
+      const deep = depth >= 4;
+      return <li key={child.department.id} className={`relative pt-3 ${deep ? "pl-1.5" : "pl-6"}`}>
+        <span aria-hidden className={`pointer-events-none absolute top-0 border-l-2 border-line-strong ${deep ? "left-0 w-1.5" : "left-3 w-3"} ${last ? "h-8 rounded-bl-lg border-b-2" : "h-full"}`}>
           {!last && <span className="absolute right-0 top-8 w-full border-t-2 border-line-strong" />}
         </span>
         {next}
       </li>;
     });
-    const box = <section key={d.id} aria-label={d.name} aria-describedby={belongsTo} className={depth && !graph
+    const box = <section key={d.id} aria-label={d.name} aria-describedby={belongsTo} className={depth && outline
       ? `min-w-0 border-t border-line ${depth <= 4 ? "ml-3 border-l" : ""}`
       : `${card} min-w-0`}>
       {belongsTo && <span id={belongsTo} className="sr-only">{t("Part of {{key}}", { key: parent })}</span>}
@@ -185,7 +188,7 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
       </button>
       {computer && !inherited && <div className="-mt-1 px-3 pb-2 pl-9"><Computer name={computer} /></div>}
       {!closed && <>
-        <div className={outline || compactAgent ? "space-y-1" : "grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))]"}>
+        <div className={outline ? "space-y-1" : "grid grid-cols-[repeat(auto-fit,minmax(min(100%,260px),1fr))]"}>
           {rows.map(({ id, also }) => {
             const agent = agents.get(id);
             return agent && <div key={id} className="min-w-0 border-t border-line">
@@ -195,22 +198,22 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
             </div>;
           })}
         </div>
-        {!graph && descendants}
+        {outline && descendants}
       </>}
     </section>;
-    if (!graph) return box;
+    if (outline) return box;
     return <>{box}{!closed && children.length > 0 && <ul>{descendants}</ul>}</>;
   }
 
   const chief = coordinator && agents.get(coordinator);
   return <TooltipProvider>
-    <MapViewport outline={outline} embedded={!!compactAgent} columns={roots.length} toolbar={toolbar} incomplete={missing}
+    <MapViewport outline={outline} showControls={showControls} columns={roots.length} toolbar={toolbar} incomplete={missing}
       actions={<>{(outline || departments.length > 3) && departments.length > 0 && <Button variant="text" onClick={() => setFolded(
         collapsed ? new Set() : new Set(departments.map(d => d.id)))}>
         {collapsed ? t("Expand all") : t("Collapse all")}</Button>}{actions}</>}>
       {across => <div className={outline ? "space-y-3 py-3 md:px-4" : "p-4"}>
         {!outline && <div className="mb-2 text-center type-secondary text-text-tertiary">
-          {compactAgent ? data.name : <>{t("Departments")} · {departments.length}<span className="ml-3">{t("Agents")} · {agents.size}{missing && "+"}</span></>}
+          {t("Departments")} · {departments.length}<span className="ml-3">{t("Agents")} · {agents.size}{missing && "+"}</span>
         </div>}
         {(coordinator || !!data.requests?.length) && <div className={`mx-auto max-w-[416px] ${compactAgent ? "" : card}`}>
           {chief ? agentRow(chief, t("Coordinator"), { requests: data.requests }) : <div className="p-4">
@@ -253,7 +256,7 @@ function Computer({ name }: { name: string }) {
 function Status({ activity }: { activity: Activity }) {
   const { tone, text } = activity;
   const Icon = { working: CircleDot, waiting: Clock3, idle: Circle, paused: PauseCircle, offline: Unplug }[tone];
-  return <span className={`flex min-w-0 items-center gap-1 type-secondary ${tone === "working" ? "text-done" : tone === "waiting" ? "text-ask" : "text-text-tertiary"}`}>
-    <Icon className="size-3.5 shrink-0" /><span className="truncate" title={text}>{text}</span>
+  return <span className={`flex min-w-0 items-start gap-1 type-secondary ${tone === "working" ? "text-done" : tone === "waiting" ? "text-ask" : "text-text-tertiary"}`}>
+    <Icon className="mt-0.5 size-3.5 shrink-0" /><span className="min-w-0 [overflow-wrap:anywhere]">{text}</span>
   </span>;
 }

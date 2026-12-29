@@ -5418,9 +5418,10 @@ curl http://localhost:3001/oauth/userinfo \
 
 An active confidential client with platform approval authenticates with HTTP
 Basic and sends JSON. This server-to-server check requires no user token.
-Send a required `checks` array of organization and subject pairs and an
-optional `people` array of subject IDs. The two arrays together must contain
-1–100 entries. Each identifier must be nonblank and at most 128 bytes.
+Send a required `checks` array of organization and subject pairs, an
+optional `people` array of subject IDs and an optional `service_accounts`
+array of pairs. The arrays together must contain 1–100 entries. Each
+identifier must be nonblank and at most 128 bytes.
 
 ```json
 {"checks":[{"organization_id":"org-id","subject":"user-id"}]}
@@ -5458,6 +5459,31 @@ active never have the field. It is also absent when NyxID has no recorded time.
 ```json
 {"subject":"user-id","active":true,"last_disabled_at":"2026-12-24T16:00:00Z"}
 ```
+
+`service_accounts` asks whether an organization owns a service account.
+Use it when a [General service account](SERVICE_ACCOUNTS.md) calls your
+application and its organization decides what it may do. `subject` is the
+`sub` of the verified token. The answer has one entry per pair, in request
+order with duplicates.
+
+```json
+{"checks":[],"service_accounts":[{"organization_id":"org-id","subject":"service-account-id"}]}
+```
+
+```json
+{"memberships":[],"service_accounts":[{"organization_id":"org-id","subject":"service-account-id","owned":true}]}
+```
+
+`owned` is `true` only for an active General account whose current owner is
+that active organization. Another owner, a personal account, a Curation or
+catalog editor account and an unknown, deleted or disabled account all
+return `false`, so the answer never names another owner. It says nothing
+about the token or its scopes: verify those first.
+
+A request with only `service_accounts` needs no platform approval when every
+pair names one of the client's own organizations: its owning organization or
+one in its [`org_ids`](OIDC.md#organization-memberships). Any other request
+from an unapproved client returns 403.
 
 Invalid requests return 400, invalid credentials or inactive or public
 clients return 401 `invalid_client`, and unapproved clients return 403.
@@ -10020,6 +10046,11 @@ Create returns `trigger`, the one-time inbound `secret` (webhook-source triggers
 - `POST /api/v1/triggers/{id}/run` admits an immediate test run and returns its run metadata.
 - `GET /api/v1/triggers/{id}/runs` and `POST /api/v1/triggers/{id}/runs/{run_id}/cancel`; see [Automation coordinator completion](#automation-coordinator-completion).
 
+[Same-chat reminders](NYXBOT_SCHEDULES.md#one-time-reminders-in-the-current-chat)
+use the assistant response fields for the sender and frozen message.
+They support pause, resume, deletion and run history. Manual runs and
+changes to the sender, message, destination or recurrence are refused.
+
 A [transferred automation](NYXBOT_SCHEDULES.md#transferred-automations)
 includes `transfer_setup` while paused. It contains `was_active`,
 `choose_delivery`, `rotate_webhook`, `connection_slug`, `connection_missing` and
@@ -10290,8 +10321,10 @@ rejected. Every read and preview uses the acting person's live source access.
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-agents/{id}` | Read the signed-in owner's live review for a private CMA approval or action button. The opaque review binds the exact intent and current CMA and workspace details. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-agents/{id}` | First-party decision with only `review` (4 KiB request limit). Consumes the matching request once and returns the same observed share and grant as the page. A stale decision cannot dispatch a change. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-agents` | Closed JSON up to 4 KiB. Send `workspace`, `agent`, `review`, and `action` (`link`, `renew`, `stop` or `unlink`). Only link and renew also require `preset` (`autonomous` or `guarded`) and `expires_at` within 30 days. Returns `share` and `grant`. Stale review returns 412, unavailable deployment 503 `cma_not_available`, definite refusal 503 `cma_refused`. Refresh on uncertainty. |
-| `GET /api/v1/assistant/nyxagent/workspaces` | [Workspaces](chat/14-guild.md#assistant-workspaces) read by `view` (mine, workspace, identity, leave, roles, work, members, agents, departments, connections, item, parts, runs, messages, comments, questions, invitations, team, work_tree, waits, [activity, usage, period_use](chat/14-guild.md#activity-and-costs)), with `workspace`, `item` and opaque `cursor` as applicable. Lists use pages of 30 except the membership snapshot. For `view=work`, optional `q` (1–200 characters) searches title words or an exact key across all states. Alternatively, `status` selects a single known [Board](chat/05-frontend-ui.md#board) status and excludes `q` and `item`. Keep the same status across cursors. Work items can include `updated_at` and `closed_at`. For `view=item`, optional `cost` contains `item` and, for descendants, `parts`. Each has `status` (reported, incomplete, hidden or unknown). Reported and incomplete amounts include decimal-string `spend_micros`. Visible unpriced work can also include `runs_of_unknown_cost` and a reported zero (`spend_micros: "0"`) with the existing unknown status. This zero describes charges counted so far. Hidden costs carry neither field. See [activity and costs](chat/14-guild.md#activity-and-costs) for the optional `credit_source` and `tokens` on usage rows grouped by agent. For `view=agents`, optional `may_start_for` takes a work item ID or `new`. Each agent then includes `may_start` with `allowed` and `obstacles` for the signed-in person. Agent rows may carry `leadership.status` (ready, grant, owner, administrator or unavailable). A grant includes `review` and `restricted_chat`. Connection rows can include the display-only boolean `computer`. Agent and team rows can include `last_seen_at` for display only. Agent rows can include an optional display label `computer` from the single `nyxid.ai/computer` extension or a display-only `cma: true` hint. See [Map reads](chat/14-guild.md#map-reads). Department rows can include plain text `instructions`. Team rows project `offline` from the service's explicit obstacle on the existing read. A connection alone says nothing about presence. Item and run failures expose the optional code `cannot_complete` or `delivery_timeout` with the public failure message. Other failure codes stay private. The workspace view includes optional `stopped` with timestamp `at` and plain text `reason`. A change refused during an [administrator stop](chat/14-guild.md#administrator-stops) returns 409 `workspace_stopped`. [Map snapshots](chat/14-guild.md#map-reads) use the same cursor and stream positions. Work tree items include the newest 20 open asks and an `asks_left_out` count for earlier ones. Visible rows may include a current [`local_wait`](chat/14-guild.md#waiting-for-an-agent) with owner-only limits and estimated time. Organization waits can indicate `provider_retry`, `organization_wait` or `needs_confirmation`. A sharing issue uses `confirmation` for settings review and `reconnect` for a disconnected agent. A funding wait may include the organization's name. Only organization administrators and maintainers of the agent receive the specific `funding` reason (`add_credits`, `wallet_suspended`, `payment_review`, `billing_setup`). Amounts are excluded. |
-| [Workspace actions](chat/14-guild.md#assistant-workspaces) | GET `view=workspace_action&proposal=…` for the private review. POST `action.kind=workspace_action` with `proposal` and `expected` (archive, restore, restart or copy). Only copy takes a new `assignee` and optional future `due_at`. Page archive and restore take the workspace revision. Page copy takes `item`, its revision, `assignee` and optional future `due_at`. Copy returns the new ID. Item details may include `revision`, `due_at` and `started_from` with the verified ID and key. Agent rows may include `supports_expected_values`. |
+| `GET /api/v1/assistant/nyxagent/workspaces` | [Workspaces](chat/14-guild.md#assistant-workspaces) read by `view` (mine, workspace, identity, leave, roles, work, members, agents, departments, connections, item, parts, runs, messages, comments, questions, invitations, team, work_tree, waits, [activity, usage, period_use](chat/14-guild.md#activity-and-costs)), with `workspace`, `item` and opaque `cursor` as applicable. Lists use pages of 30 except the membership snapshot. For `view=work`, optional `q` (1–200 characters) searches title words or an exact key across all states. Alternatively, `status` selects a single known [Board](chat/05-frontend-ui.md#board) status and excludes `q` and `item`. Keep the same status across cursors. Work items can include `updated_at` and `closed_at`. For `view=item`, optional `cost` contains `item` and, for descendants, `parts`. Each has `status` (reported, incomplete, hidden or unknown). Reported and incomplete amounts include decimal-string `spend_micros`. Visible unpriced work can also include `runs_of_unknown_cost` and a reported zero (`spend_micros: "0"`) with the existing unknown status. This zero describes charges counted so far. Hidden costs carry neither field. See [activity and costs](chat/14-guild.md#activity-and-costs) for the optional `credit_source` and `tokens` on usage rows grouped by agent. For `view=agents`, optional `may_start_for` takes a work item ID or `new`. Each agent then includes `may_start` with `allowed` and `obstacles` for the signed-in person. Agent rows may carry `leadership.status` (ready, grant, owner, administrator or unavailable). A grant includes `review` and `restricted_chat`. Connection rows can include the display-only boolean `computer`. Agent and team rows can include `last_seen_at` for display only. Agent rows can include an optional display label `computer` from the single `nyxid.ai/computer` extension or a display-only `cma: true` hint. See [Map reads](chat/14-guild.md#map-reads). Department rows can include plain text `instructions`. Team rows project `offline` from the service's explicit obstacle on the existing read. A connection alone says nothing about presence. Item and run failures expose the optional code `cannot_complete` or `delivery_timeout` with the public failure message. Other failure codes stay private. The workspace view can include the member ID `escalation_contact`. Rows in `waits` and `questions` can include `created_at` and `escalates_at`. A wait can also include the sender `from`. The workspace view includes optional `stopped` with timestamp `at` and plain text `reason`. A change refused during an [administrator stop](chat/14-guild.md#administrator-stops) returns 409 `workspace_stopped`. [Map snapshots](chat/14-guild.md#map-reads) use the same cursor and stream positions. Work tree items include the newest 20 open asks and an `asks_left_out` count for earlier ones. Visible rows may include a current [`local_wait`](chat/14-guild.md#waiting-for-an-agent) with owner-only limits and estimated time. Organization waits can indicate `provider_retry`, `organization_wait` or `needs_confirmation`. A sharing issue uses `confirmation` for settings review and `reconnect` for a disconnected agent. A funding wait may include the organization's name. Only organization administrators and maintainers of the agent receive the specific `funding` reason (`add_credits`, `wallet_suspended`, `payment_review`, `billing_setup`). Amounts are excluded. |
+| [Workspace actions](chat/14-guild.md#assistant-workspaces) | GET `view=workspace_action&proposal=…` for the private review. POST `action.kind=workspace_action` with `proposal` and `expected` (archive, restore, restart, copy, remove_agent or restore_agent). Only copy takes a new `assignee` and optional future `due_at`. Page archive and restore take the workspace revision. Page copy takes `item`, its revision, `assignee` and optional future `due_at`. Copy returns the new ID. Item details may include `revision`, `due_at` and `started_from` with the verified ID and key. Agent rows may include `supports_expected_values`. |
+| [Workspace changes](chat/14-guild.md#assistant-workspaces) | `assign`, `start`, `resume` and `cancel` accept the displayed work `revision`. Read the item again after a 412. The workspace view can include `agent_changes: true`. Agent rows can include `removed` with `at`, optional member `by` and `on_restore`. The actions `remove_agent` and `restore_agent` require `agent` and `revision` and return `{"ok":true}`. |
+| [Work details](chat/14-guild.md#assistant-workspaces) | Items can include `closed_at`, `unclaimed_until` and `used_up_limit` (reason, decimal-string limit and optional used, reset time and scope IDs). Tree items and visible blockers use `closed`. Full questions can include `pass_note`. When the item has `can_mention_agents`, a comment action can include `mentioned_agents`, up to 20 distinct agent IDs. The comment list returns those IDs. Where the item supplies `comment_count`, `view=comments` accepts `q` (up to 200 characters) and `from_comment_id` on that item. A missing count means unknown. |
 | [Question link](chat/14-guild.md#answering-workspace-asks) | GET with `view=questions`, `workspace`, `item` and optional `ask`. With an ask ID, return only that question on that item, without a cursor, under the signed-in person’s access. |
 | [Change a workspace role](chat/14-guild.md#leaving-and-switching-agents) | GET `view=roles` with `workspace` or private `proposal` returns workspace ID and name, a session-bound `review`, and active `members` (id, name, role, owns, choices). A proposal fixes `member` and `role` and includes `conversation` and `button`. POST `action.kind=change_role` with `member`, `role`, `review` and the same workspace or `action.proposal`. Demoting the personal owner requires `new_owner` naming another owner. Success returns `{"ok":true}`. |
 | [Leave a workspace](chat/14-guild.md#leaving-and-switching-agents) | GET with `view=leave` and either `workspace` or a private `proposal`. Returns the workspace name and ID, `organization` (boolean), `owners` (eligible successors), `last_owner`, `alone`, `candidates` (eligible for promotion) and a session-bound `review`. POST `action.kind=leave` with the reviewed `review` and the same workspace or `action.proposal`. Use `action.new_owner` for a transfer from `owners`. A last owner must name a member of `candidates` to promote before leaving. When `alone` and `archive` are true, `action.archive=true` without a successor archives the workspace and preserves membership. `owner_added_leave_unconfirmed` confirms only the promotion. `leave_unconfirmed` means the service could not confirm the outcome. Never automatically retry. |
@@ -10303,7 +10336,7 @@ rejected. Every read and preview uses the acting person's live source access.
 | Workspace response fields | `mine.partial` signals an incomplete directory. A missing department lead is null. `team` marks an unfamiliar lead with `unknown_leader`. Item detail includes optional `reviewer` or `leader_review` and `revisions_requested`. Questions are newest first and review asks carry their round. An unfamiliar policy sets `unknown_review`. The optional `expected_values` and `result.values` expose [named fields](chat/14-guild.md#expected-values). A recognized limit returns `limit_<name>` in `error` and other limits return `limit_reached`. See [planning and invitations](chat/14-guild.md#planning-and-invitations). |
 | `GET /api/v1/assistant/nyxagent/workspaces?view=start_limit&proposal=…` | Read the current workspace name and ID, conversation, button type and window in seconds. A start-only review includes `previous` and `starts`. A spending review uses `before` and `after`, each with `starts` and `spend` containing `goal` and `period` in decimal credits. A signed-in owner or administrator sends `action.kind=start_limit` and this proposal ID with a request key to accept the exact change once. The response is `{"ok":true}` after confirmation. |
 | `GET /api/v1/assistant/nyxagent/workspaces?view=agent_keys` | Signed-in owner only. Supply `workspace` and `agent`. Returns agent ID, configured, linked and available keys with ID, name and eligibility. The workspace view lists eligible private runtime IDs under `key_runtimes`. [Key management](chat/14-guild.md#connect-a-computer) actions take `agent` and UUID `key_id`, return `ok` and distinguish `key_inactive`, `key_service_denied`, `key_service_unavailable` and `key_taken`. |
-| `POST /api/v1/assistant/nyxagent/workspaces` | JSON with UUID `key`, `workspace` (except new workspace, a chat departure, a chat answer, role change, workspace action or a chat limit change) and `action` (kind new_workspace, settings, archive, restore, copy, workspace_action, start_limit, confirm_answer, change_role, leave, recurring, link_agent_key, remove_agent_key, switch_agent, grant_creation, create_department, edit_department, archive_department, create, comment, guidance, answer, review, decide, route, assign, start, resume, cancel, connect_nyxid, create_invitation, revoke_invitation, preview_invitation or accept_invitation). Resume takes `item` and the exact `run` from the item detail’s optional `resume_run` field. Preview and acceptance take an invitation ID and token in the request body. See [planning and invitations](chat/14-guild.md#planning-and-invitations). Each user action keeps its idempotency key across retries. Settings require the workspace revision. Both `settings` and `new_workspace` accept optional `starts` (1–100000, or 4294967295 for no limit). New workspaces default to 200 per rolling 24 hours. For `settings` only, optional `goal_credits` and `period_credits` are [decimal credit strings](chat/14-guild.md#assistant-workspaces) for one goal and the workspace period. Settings preserve the period and all omitted limits. A service ceiling refusal returns 400 `limit_spend_ceiling` with nullable `maximum_micros` in decimal-string millionths. Optional `coordinator` takes `action=remove` or `action=appoint` with `agent`, `reads_all=true` and optional `grant`. Department creation and edits accept optional `fields.instructions` (up to 20,000 characters). An empty string clears the instructions and omission preserves them on edit. Both actions accept `grant` beside `fields`. It echoes the agent’s review when granting creation. For repair, `grant_creation` takes `agent`, `grant` and the `department` for a lead. [Department edits and archives](chat/14-guild.md#departments) require the department revision. Each becomes the upstream `If-Match`. Body limit 96 KiB, upstream replies 2 MiB and 10 seconds. |
+| `POST /api/v1/assistant/nyxagent/workspaces` | JSON with UUID `key`, `workspace` (except new workspace, a chat departure, a chat answer, role change, workspace action or a chat limit change) and `action` (kind new_workspace, settings, archive, restore, copy, workspace_action, start_limit, confirm_answer, change_role, leave, recurring, link_agent_key, remove_agent_key, switch_agent, grant_creation, create_department, edit_department, archive_department, create, comment, guidance, answer, review, set_review, decide, route, assign, start, resume, cancel, connect_nyxid, create_invitation, revoke_invitation, preview_invitation or accept_invitation). [`set_review`](chat/14-guild.md#review-rounds) takes `item`, `revision` and `reviewer` with `type` of `agent` (with `id`), `me` or `none`. Resume takes `item` and the exact `run` from the item detail’s optional `resume_run` field. Preview and acceptance take an invitation ID and token in the request body. See [planning and invitations](chat/14-guild.md#planning-and-invitations). Each user action keeps its idempotency key across retries. Settings require the workspace revision. Both `settings` and `new_workspace` accept optional `starts` (1–100000, or 4294967295 for no limit). New workspaces default to 200 per rolling 24 hours. For `settings` only, optional `goal_credits` and `period_credits` are [decimal credit strings](chat/14-guild.md#assistant-workspaces) for one goal and the workspace period. Settings preserve the period and all omitted limits. A service ceiling refusal returns 400 `limit_spend_ceiling` with nullable `maximum_micros` in decimal-string millionths. Optional `coordinator` takes `action=remove` or `action=appoint` with `agent`, `reads_all=true` and optional `grant`. Department creation and edits accept optional `fields.instructions` (up to 20,000 characters). An empty string clears the instructions and omission preserves them on edit. Both actions accept `grant` beside `fields`. It echoes the agent’s review when granting creation. For repair, `grant_creation` takes `agent`, `grant` and the `department` for a lead. [Department edits and archives](chat/14-guild.md#departments) require the department revision. Each becomes the upstream `If-Match`. Body limit 96 KiB, upstream replies 2 MiB and 10 seconds. |
 | `GET` and `POST /api/v1/assistant/nyxagent/workspaces/proposals…` | [Workspace setup proposals](#workspace-setup-proposals) in a private owner chat. |
 | `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. The page receives live, changed, progress, gap, capacity, refused and retry signals. Progress says that only the progress of runs moved, so the page reads the runs of an open item again and nothing else. Their data is a sequence, or `none` without one. A retry signal can carry a minimum wait in milliseconds instead. A capacity signal refreshes the board without moving the cursor. Resume after the last sequence. A full subscription pool returns 429 `stream_limit`. |
 | `POST /api/v1/assistant/nyxagent/workspaces/share-return` | [Check a return link](#open-the-sharing-choice-from-another-product) for the signed-in person. Read only. |
@@ -10629,7 +10662,7 @@ A connected app uses a person's registered OAuth bearer access token with
 the `proxy` scope. A first-party bearer access token with that scope also
 works. The API rejects agent keys, service accounts, relay tokens, delegated
 tokens and cookie-only requests. Responses are private and uncached.
-If Workspaces, Guild or [setup](chat/14-guild.md#workspace-setup-in-chat)
+If Workspaces or [setup](chat/14-guild.md#workspace-setup-in-chat)
 is unavailable for this person, both routes return 404. An app can only read plans it submitted for this person.
 
 `POST /api/v1/workspace-plans` requires one `Idempotency-Key` header with
@@ -10665,6 +10698,39 @@ not have seen the key. `daily_starts` is optional and accepts
 seven-day decision deadline. The URL opens a new private NyxBot chat on
 the configured frontend at `/assistant?c=<conversation_id>`.
 
+To add one or more new specialists to an existing workspace, send only
+the destination and the following fields. Replace the sample IDs with
+the actual workspace and department IDs.
+
+```json
+{
+  "plan": {
+    "workspace_id": "wsp_00000000000000000000000000",
+    "agents": [
+      {
+        "ref": "writer", "kind": "new_specialist", "name": "Writer",
+        "job": "Write copy", "department_id": "dep_00000000000000000000000001"
+      }
+    ]
+  },
+  "return_to": "https://client.example/callback"
+}
+```
+
+Use 1–32 agents with the same name, reference, job and plan limits as for
+a new workspace. Each agent joins one active department. Omit settings,
+permissions, services, payer and workspace creation fields, including
+`daily_starts`. NyxID returns 404 for a missing workspace or one the person
+has not entered or cannot manage. The person reviews access and the use
+of their credits in NyxID. The app token cannot list, create or share
+specialists directly.
+
+For this form, a registered OAuth app can include `return_to` (up to 2,048
+characters). It must match a redirect URI of the same active client exactly,
+including port, path and query. A different address returns 400. After a
+decision the person can choose to return. NyxID checks the registration
+again and adds no fields to the address.
+
 For each connected agent, choose a `ref` suitable for display as its name.
 The signed-in owner's first review uses that spelling on the setup card
 and for registration. A reference that cannot serve as a Guild name falls
@@ -10697,8 +10763,64 @@ plan or a different person or client returns 404.
 | `creating` | The owner authorized setup. Some steps may still be pending. |
 | `created` | All requested steps completed. |
 | `failed` | A selection was unavailable at review or setup paused. Read `reason` and `can_retry`. Only the owner can continue. |
-| `stopped` | The owner stopped setup or edited the submitted plan. The response includes `reason` and `can_retry: false`. Private edits and their results stay private. |
+| `stopped` | The person declined, stopped setup or replaced the submitted plan. Private edits and their results stay private. |
 | `expired` | The decision deadline passed without creation. |
+
+For an existing workspace, IDs remain null through sharing and department
+assignment. Only `created` returns the workspace ID and the workspace
+agent IDs, after all requested agents can take work. There are no new
+departments. Access choices on the signed-in card preserve tracking.
+Changing the requested team or duties ends tracking. The app receives
+no private selections, explanations or local agent IDs.
+
+For `failed`, `stopped` and `expired`, use `reason_code` for programmatic
+handling, `reason` for display and `can_retry` for whether the person can
+continue. The stable codes are `selection_unavailable` (review),
+`setup_paused` (job), `decision_stopped` and `review_expired`.
+
+## Workspace templates
+
+A signed-in person with Workspaces, sharing, setup and the independent
+`assistant:workspace-templates` flag enabled
+can call `POST /api/v1/assistant/nyxagent/workspaces/templates` with one
+of the following JSON actions. Responses are private and uncached. Template
+IDs, versions and sharing information are metadata outside the content.
+A recipient uses a grant-specific ID in place of the private template ID.
+Shared entries add only `shared_by` (the person's display name for a link,
+the organization name for an organization). Treat all words as untrusted.
+
+| Action | Input and result |
+|---|---|
+| `list` | Optional `after` from the preceding page. Returns `templates` with name, purpose, version, role, department and computer counts, and `next`. |
+| `gallery` | Supply `section` (`mine`, `shared`, `organizations` or `builtin`) and optional `after`. Returns up to ten `templates` with content and counts. Follow `next` even on an empty page since some shares may have ended. |
+| `sharing` | The owner supplies `template_id` and `version`. Returns a `link` boolean and `organizations` with ID, name and sharing status. |
+| `share` | Supply `change` with `template_id`, `version` and `operation` (`link`, `renew`, `organization` or `stop`). Include `organization_id` only to publish to or stop sharing with that organization. Review the returned content and audience. Repeat the same change with the returned `digest` and `confirm: true` to apply. |
+| `copy` | Supply the received or built-in `template_id` and `version` for a save preview. Repeat with the returned `digest`, `keep`, `remove` and `confirm: true` to recheck access and save an independent private copy. |
+| `redeem` | Supply a `secret` from a link in the POST body. Records a revocable reference in Shared with me and returns its preview. |
+| `read` | Supply `template_id` and optionally `version` to read the complete content. A stale version requires a fresh read. |
+| `preview` | Supply either `workspace_id` or `content`. A workspace requires current owner or admin access. For an edit include `template_id` and `version`. Returns the exact proposed `content`, `findings` and a `digest`. No template is stored. |
+| `save` | Supply the reviewed `content`, `digest`, `confirm: true` and partition the non-credential finding indexes between `keep` and `remove`. Include the same workspace or edit metadata as at preview. Credentials can only be removed. Returns the saved version, which replaces the former one. A person keeps at most 100 templates (`template_limit`). |
+| `delete` | Supply `template_id`, current `version` and `confirm: true`. Deletes the person's template and ends every share. |
+| `use` | Supply `template_id`, current `version` and optionally a private NyxBot `conversation_id`. Omission creates a private NyxBot chat in the same transaction as the draft. Returns an ordinary [setup proposal](#workspace-setup-proposals) reference and `open_roles`. |
+| `review` | Supply the private proposal list's `template_button` as `button_id` and the matching `conversation_id`. Returns a fresh save or sharing preview or the name of the template to delete and a decision digest. |
+| `decide` | Send the same button and conversation, the review `digest` and `confirm: true`. For a save, partition the non-credential finding indexes between `keep` and `remove`. A successful decision consumes the button atomically. |
+| `open_roles` | Supply `workspace_id`. The creator with current owner or administrator rights can retrieve outstanding roles after the setup card expires. |
+
+A confirmed sharing change through `share` or `decide` returns `updated: true`.
+Only link creation and renewal return a newly generated 64-character hex
+`secret` in this response. Other changes return null for that field. It is
+never retrievable later. A change of version or sharing state invalidates
+the sharing preview.
+
+Content includes `purpose`, `coordinating` (an array of rules), optional
+`daily_starts` and a `plan` containing `name`, `key_prefix`, `coordinator`,
+`agents` and `departments`. Departments use setup's `name`, `description`,
+`instructions`, `lead` and `agents`. Role entries carry local `ref`, `kind`,
+suggested `name`, `title`, `job`, `instructions`, `needs`, `model_wish` and
+public skill names in `skills`. A `connected` role needs a computer.
+References are labels local to this diagram. Account bindings, access,
+services and model selections are outside the template. See
+[template review and use](chat/14-guild.md#workspace-templates).
 
 ## Workspace setup proposals
 
@@ -10718,8 +10840,20 @@ view of the same connections.
 | POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
 | POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. When the card offers `confirm_team`, sending `confirm_team: true` confirms the displayed team in this same request. An empty goal requires `start_goal: false`. |
 | POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. Only a paused workspace step with `prefix_taken` requires and accepts a different `key_prefix`. It returns the next approved version with only this change. |
-| POST `/{id}/stop` | Supply version and digest. The same owner permanently stops a running or paused setup. Returns the stopped card. |
+| POST `/{id}/stop` | Supply version and digest. The same person can decline an undecided hire or permanently stop a running or paused setup. Returns the stopped card. |
+| POST `/{id}/remove` | Supply version and digest for a paused hire. Retires all specialists created by this job, withdraws their shares and stops setup. Accepts no agent IDs. |
+| GET `/{id}/return` | After a decision, when the card offers `can_return`, fetch the checked `return_to` for this connected app. The request supplies no address. |
 | GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
+
+An [existing workspace plan](#workspace-plans-from-a-connected-app)
+has `plan.workspace_id`. The card identifies the workspace in `audience`
+and each agent's `department` by ID and name. The person can edit access
+and review the revision before deciding. To accept, send `confirm_team`
+and `confirm_coordinator` true with `start_goal` false to `/create`.
+The job verifies the existing workspace, creates and shares the agents,
+joins the departments (`department_membership`) and checks assignment
+(`hire_ready`). It leaves the workspace, coordinator, limits and goals in
+place. A removed agent step has reason `removed`.
 
 An open draft prepared before creation became available has
 `refresh_required` while the capability is active. Save a new version and
@@ -10893,6 +11027,13 @@ The personal owner gets `{conversation, card}` and `approval_agent`. Other
 viewers can get a display name in `approval_owner`. Eligible organization
 reviewers get `{card, agent_id, organization_id}` for the reviews endpoint.
 The `waits` and work tree ask summaries can include the ask `id`.
+
+For entered active workspaces, `mine` can return a personal `needs_you`
+count per workspace and `needs_partial` if counts are incomplete. The first
+`waits` page can include `needs_you` with `member`, `partial` and oldest-first
+`items`. Each has `kind`, `sentence`, `created_at` and either `ask_id` or
+`approval_review`. Work, department and pass-through names are optional.
+Only display the list for the matching member. See [Map reads](chat/14-guild.md#map-reads).
 
 Under `/api/v1/assistant/nyxagent/workspaces/reviews`, GET lists up to 20 pending
 reviews for the current first-party person. Follow next with after, including

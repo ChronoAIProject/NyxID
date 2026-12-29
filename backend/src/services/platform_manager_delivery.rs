@@ -3236,6 +3236,26 @@ mod native_render_tests {
     }
 
     #[test]
+    fn telegram_keeps_the_readable_summary_and_exact_reply_code() {
+        let message = saved("Ready");
+        let mut row = card(&message);
+        row.summary = "Give haiku-critic more access\nGitHub (Personal Access Token): only \"List repository issues\" and \"List pull requests\"".into();
+        let code = crate::services::assistant_acknowledgement_service::confirm_code(&row.id);
+        let text = append_card_notices(
+            &message,
+            "https://app.nyxid.test",
+            std::slice::from_ref(&row),
+            "exact-thread-key",
+            None,
+            ChatPresentation::Telegram,
+        )
+        .unwrap();
+        assert!(text.contains(&row.summary));
+        assert!(text.contains(&format!("yes {code}")));
+        assert!(!text.contains(&row.id));
+    }
+
+    #[test]
     fn long_unicode_native_reply_and_action_cards_keep_full_content() {
         let chat = ChatPresentation::Native(EntryPlatform::Discord);
         let message = saved(&"🧑🏽‍💻相談".repeat(600));

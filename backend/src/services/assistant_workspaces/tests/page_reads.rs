@@ -102,6 +102,7 @@ impl Page {
             .with_state(state.clone());
         Mock::given(wiremock::matchers::any()).respond_with(move |req: &wiremock::Request| {
             let data = match req.url.path() {
+                "/readyz" => json!({"status":"ready","version":"1.0.0"}),
                 "/v1/people/workspaces" => json!({"workspaces":[],"can_create_for":[]}),
                 "/v1/me" => json!({"subject":user,"memberships":[{"workspace_id":WS,"member_id":MEMBER}]}),
                 path if path == format!("/v1/workspaces/{WS}") => json!({"id":WS,"name":"Studio","owner":{"type":"person","id":user},"state":"active","revision":1,"spend_unit":"credit"}),
@@ -163,6 +164,11 @@ impl Page {
             .unwrap_or_else(|e| panic!("read {view} failed: {e:?}"));
         let requests = self.server.received_requests().await.unwrap();
         for request in &requests[previous..] {
+            if request.url.path() == "/readyz" {
+                assert_eq!(request.method, "GET");
+                assert!(!request.headers.contains_key("authorization"));
+                continue;
+            }
             self.callback(
                 request.headers["authorization"]
                     .to_str()

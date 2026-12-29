@@ -241,6 +241,7 @@ pub async fn create(
         }
     }
     let trigger = Trigger {
+        reminder: None,
         assistant_target_owner,
         secret_context_versions,
         id: id.clone(),
@@ -377,8 +378,12 @@ pub(crate) async fn list_schedules_for_owner(
     if let Some(enabled) = query.enabled {
         filter.insert("status", if enabled { "active" } else { "disabled" });
     }
+    let mut conditions = Vec::new();
     if let Some(agent_id) = query.agent_id {
-        filter.insert("delivery.agent_id", agent_id.to_string());
+        conditions.push(doc! {"$or":[
+            {"delivery.agent_id":agent_id.to_string()},
+            {"reminder.agent_id":agent_id.to_string()},
+        ]});
     }
     if let Some(cursor) = query.cursor {
         if Uuid::parse_str(&cursor.id).is_err() {
@@ -387,13 +392,13 @@ pub(crate) async fn list_schedules_for_owner(
             ));
         }
         let at = bson::DateTime::from_chrono(cursor.created_at);
-        filter.insert(
-            "$and",
-            vec![doc! {"$or": [
-                {"created_at": {"$lt": at}},
-                {"created_at": at, "_id": {"$gt": cursor.id}},
-            ]}],
-        );
+        conditions.push(doc! {"$or": [
+            {"created_at": {"$lt": at}},
+            {"created_at": at, "_id": {"$gt": cursor.id}},
+        ]});
+    }
+    if !conditions.is_empty() {
+        filter.insert("$and", conditions);
     }
     let mut rows: Vec<Trigger> = db
         .collection(TRIGGERS)
@@ -463,6 +468,22 @@ pub async fn update(
     current: &Trigger,
     input: UpdateInput,
 ) -> AppResult<UpdatedTrigger> {
+    if current.reminder.is_some()
+        && (input
+            .delivery
+            .as_ref()
+            .is_some_and(|d| *d != current.delivery)
+            || input
+                .schedule
+                .as_ref()
+                .is_some_and(|s| Some(s) != current.schedule.as_ref())
+            || input.overlap.is_some_and(|o| o != current.overlap))
+    {
+        return Err(AppError::ValidationError(
+            "Reminders support pause, resume and deletion. Move the time in the original chat."
+                .into(),
+        ));
+    }
     let source = capture_source(db, current).await?;
     let mut next = current.clone();
     next.schedule_state.terminal_failure_code = None;
@@ -715,27 +736,7 @@ pub async fn delete(db: &Database, current: &Trigger) -> AppResult<()> {
         .and_run((db, current), |session, (db, current)| {
             Box::pin(async move {
                 let operation: AppResult<()> = async {
-                    let result = db
-                        .collection::<Trigger>(TRIGGERS)
-                        .delete_one(doc! {"_id": &current.id, "user_id": &current.user_id})
-                        .session(&mut *session)
-                        .await?;
-                    if result.deleted_count != 1 {
-                        return Err(AppError::TriggerNotFound);
-                    }
-                    db.collection::<bson::Document>(schedules::WORK)
-                        .delete_many(doc! {"trigger_id": &current.id, "kind": "schedule"})
-                        .session(&mut *session)
-                        .await?;
-                    db.collection::<bson::Document>(crate::models::trigger_run::COLLECTION_NAME)
-                        .update_many(doc! {"trigger_id": &current.id, "outcome": {"$in": ["pending", "started", "waiting"]}}, doc! {"$inc": {"notification_fence": 1_i64}})
-                        .session(&mut *session).await?;
-                    db.collection::<bson::Document>(
-                        crate::models::assistant_notification::COLLECTION_NAME,
-                    )
-                    .delete_many(doc! {"source.trigger_id": &current.id})
-                    .session(&mut *session)
-                    .await?;
+                    delete_in_session(db, current, session).await?;
                     Ok(())
                 }
                 .await;
@@ -744,6 +745,37 @@ pub async fn delete(db: &Database, current: &Trigger) -> AppResult<()> {
         })
         .await
         .map_err(transactions::map_transaction_error)
+}
+
+pub(super) async fn delete_in_session(
+    db: &Database,
+    current: &Trigger,
+    session: &mut mongodb::ClientSession,
+) -> AppResult<()> {
+    let result = db
+        .collection::<Trigger>(TRIGGERS)
+        .delete_one(doc! {"_id": &current.id, "user_id": &current.user_id})
+        .session(&mut *session)
+        .await?;
+    if result.deleted_count != 1 {
+        return Err(AppError::TriggerNotFound);
+    }
+    db.collection::<bson::Document>(schedules::WORK)
+        .delete_many(doc! {"trigger_id": &current.id, "kind": "schedule"})
+        .session(&mut *session)
+        .await?;
+    db.collection::<bson::Document>(crate::models::trigger_run::COLLECTION_NAME)
+        .update_many(
+            doc! {"trigger_id": &current.id, "outcome": {"$in": ["pending", "started", "waiting"]}},
+            doc! {"$inc": {"notification_fence": 1_i64}},
+        )
+        .session(&mut *session)
+        .await?;
+    db.collection::<bson::Document>(crate::models::assistant_notification::COLLECTION_NAME)
+        .delete_many(doc! {"source.trigger_id": &current.id})
+        .session(&mut *session)
+        .await?;
+    Ok(())
 }
 
 pub async fn rotate_secret(
@@ -2038,6 +2070,7 @@ mod tests {
 
     fn trigger(verification: TriggerVerification, encrypted: Option<Vec<u8>>) -> Trigger {
         Trigger {
+            reminder: None,
             assistant_target_owner: None,
             secret_context_versions: Default::default(),
             source: Default::default(),

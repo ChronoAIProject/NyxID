@@ -30,14 +30,7 @@ impl Search {
         cursor: Option<String>,
         involves_id: Option<String>,
     ) -> Result<Self> {
-        let q = input.trim();
-        if q.is_empty()
-            || input.chars().count() > 200
-            || input.chars().any(char::is_control)
-            || crate::services::assistant_team_service::looks_secret(input)
-        {
-            return Err(Error::Invalid);
-        }
+        let q = terms(input)?;
         Ok(Self {
             query: WorkItemQuery {
                 q: Some(Self::normalized(q)),
@@ -70,6 +63,58 @@ impl Search {
     }
     pub(crate) fn cursor(self) -> Option<String> {
         self.query.cursor
+    }
+}
+
+fn terms(input: &str) -> Result<&str> {
+    let q = input.trim();
+    if q.is_empty()
+        || input.chars().count() > 200
+        || input.chars().any(char::is_control)
+        || crate::services::assistant_team_service::looks_secret(input)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(q)
+}
+
+// The cursor is bound to the discussion, its search and the starting
+// comment. Never silently retry a rejected filter as an unfiltered read.
+pub(super) async fn comments(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    item: &WorkItemId,
+    q: Option<String>,
+    from_comment_id: Option<CommentId>,
+    cursor: Option<String>,
+) -> Result<Value> {
+    let mut query = guild_client::contract::work::CommentQuery {
+        q: q.as_deref().map(terms).transpose()?.map(str::to_owned),
+        cursor,
+        from_comment_id,
+        ..Default::default()
+    };
+    if !contract::available(state).await {
+        return Err(Error::Changed);
+    }
+    let mut seen = Vec::new();
+    loop {
+        let mut req = call(state, "listComments", Some(ws), Some(Resource::Item(item)))?;
+        query.limit = Some(PAGE_SIZE as u32);
+        req.request = req.request.query(&query);
+        let bytes = contract::checked(state, req.send(state, person).await).await?;
+        let page = checked_page::<Comment>(&bytes)?;
+        seen.push(query.cursor.take().unwrap_or_default());
+        if let Some(next) = &page.next_cursor
+            && (next.is_empty() || seen.contains(next))
+        {
+            return Err(Error::Unavailable);
+        }
+        if page.next_cursor.is_none() || !page.items.is_empty() || seen.len() >= 5 {
+            return value(page);
+        }
+        query.cursor = page.next_cursor;
     }
 }
 

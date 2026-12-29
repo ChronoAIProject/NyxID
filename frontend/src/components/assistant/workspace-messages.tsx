@@ -1,3 +1,4 @@
+import { WorkspaceText } from "./workspace-text";
 import { useState } from "react";
 import { MessagesSquare } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -51,7 +52,7 @@ function Conversation({ board, item, who }: Props) {
           </span>
           <time className="text-muted-foreground" dateTime={m.created_at}>{new Date(m.created_at).toLocaleString(getFormattingLocale(), { dateStyle: "medium", timeStyle: "short" })}</time>
         </div>
-        <p dir="auto" className="whitespace-pre-wrap type-body">{m.text}</p>
+        <WorkspaceText text={m.text} />
       </li>)}
     </ol>
     {query.hasNextPage && <Button variant="quiet" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{t("Load more")}</Button>}

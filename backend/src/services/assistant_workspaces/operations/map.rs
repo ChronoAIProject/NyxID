@@ -29,6 +29,9 @@ struct OpenAsk {
     id: Option<super::AskId>,
     #[serde(default)]
     pass_reason: Option<PassReason>,
+    created_at: Option<super::Timestamp>,
+    escalates_at: Option<super::Timestamp>,
+    from: Option<super::Actor>,
     work_item_id: Option<super::WorkItemId>,
     to: super::Party,
     state: AskState,
@@ -55,6 +58,15 @@ pub(super) fn waits(bytes: &[u8], after: Option<&str>) -> Result<Value> {
             }
             if let Some(reason) = a.pass_reason {
                 row["pass_reason"] = json!(reason);
+            }
+            if let Some(value) = &a.created_at {
+                row["created_at"] = json!(value);
+            }
+            if let Some(value) = &a.escalates_at {
+                row["escalates_at"] = json!(value);
+            }
+            if let Some(value) = &a.from {
+                row["from"] = json!(value);
             }
             Some(row)
         })
@@ -167,14 +179,15 @@ pub(super) async fn snapshot(
                 ask
             }).collect();
             json!({"id":i.id,"title":i.title,"key":i.key,"parent_id":i.parent_id,
-                "assignee":i.assignee,"department_id":i.department_id,"status":i.status,"holds":i.holds,
+                "assignee":i.assignee,"department_id":i.department_id,"status":i.status,"closed":i.closed || i.status.is_terminal(),"holds":i.holds,
+                "used_up_limit":i.used_up_limit.as_ref().map(super::activity::hold),
                 "holder":i.last_run.as_ref().map(|r|&r.holder),"blocked_by":i.blocked_by,
                 "asks":asks,"asks_left_out":i.asks.len()-asks.len(),"handoffs":i.handoffs})
         }).collect();
         let outside: Vec<_> = page
             .outside
             .iter()
-            .map(|o| json!({"id":o.id,"key":o.key,"title":o.title,"status":o.status}))
+            .map(|o| json!({"id":o.id,"key":o.key,"title":o.title,"status":o.status,"closed":o.closed || o.status.is_some_and(|s| s.is_terminal())}))
             .collect();
         Ok(
             json!({"root_id":page.root_id,"items":items,"agents":agents,"outside":outside,

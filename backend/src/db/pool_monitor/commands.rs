@@ -14,6 +14,7 @@ struct Command {
     name: String,
     db: String,
     collection: Option<String>,
+    stages: Option<String>,
 }
 
 fn collection(event: &CommandStartedEvent) -> Option<String> {
@@ -27,6 +28,28 @@ fn collection(event: &CommandStartedEvent) -> Option<String> {
         _ => return None,
     };
     event.command.get_str(field).ok().map(str::to_owned)
+}
+
+fn aggregate_stages(command: &mongodb::bson::Document) -> Option<String> {
+    let pipeline = command.get_array("pipeline").ok()?;
+    let mut stages = String::new();
+    for stage in pipeline.iter().take(2) {
+        let stage = stage.as_document()?;
+        let name = stage.keys().next()?;
+        let operator = name.strip_prefix('$')?;
+        if stage.len() != 1
+            || operator.is_empty()
+            || operator.len() > 32
+            || !operator.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        if !stages.is_empty() {
+            stages.push(',');
+        }
+        stages.push_str(name);
+    }
+    (!stages.is_empty()).then_some(stages)
 }
 
 impl Active {
@@ -90,13 +113,25 @@ fn warn_slow_command(
     outcome: &str,
     server: &ServerAddress,
     request_id: i32,
+    command: Option<&Command>,
 ) {
     if command_name != "getMore"
         && duration >= Duration::from_millis(500)
         && let Some(suppressed) = limiter.admit()
     {
+        let collection = command
+            .and_then(|c| c.collection.as_deref())
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= 96
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            });
         tracing::warn!(
             command_name,
+            collection,
+            stages = command.and_then(|c| c.stages.as_deref()),
             duration_ms = duration.as_millis(),
             outcome,
             %server,
@@ -115,6 +150,11 @@ pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
         let (connection, request, name, duration, failed) = match event {
             CommandEvent::Started(e) => {
                 let collection = collection(&e);
+                let stages = if e.command_name == "aggregate" {
+                    aggregate_stages(&e.command)
+                } else {
+                    None
+                };
                 let mut pools = monitor.pools.lock().unwrap_or_else(|e| e.into_inner());
                 pools
                     .entry(e.connection.address)
@@ -128,6 +168,7 @@ pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
                             name: e.command_name,
                             db: e.db,
                             collection,
+                            stages,
                         },
                         max,
                     );
@@ -135,14 +176,6 @@ pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
             }
             CommandEvent::Succeeded(e) => {
                 monitor.completed();
-                warn_slow_command(
-                    &WARNINGS,
-                    e.duration,
-                    &e.command_name,
-                    "succeeded",
-                    &e.connection.address,
-                    e.request_id,
-                );
                 (
                     e.connection,
                     e.request_id,
@@ -152,14 +185,6 @@ pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
                 )
             }
             CommandEvent::Failed(e) => {
-                warn_slow_command(
-                    &WARNINGS,
-                    e.duration,
-                    &e.command_name,
-                    "failed",
-                    &e.connection.address,
-                    e.request_id,
-                );
                 (e.connection, e.request_id, e.command_name, e.duration, true)
             }
             _ => return,
@@ -170,6 +195,15 @@ pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
             .unwrap_or_else(|e| e.into_inner())
             .get_mut(&connection.address)
             .and_then(|pool| pool.commands.finish(connection.id, request));
+        warn_slow_command(
+            &WARNINGS,
+            duration,
+            &name,
+            if failed { "failed" } else { "succeeded" },
+            &connection.address,
+            request,
+            command.as_ref(),
+        );
         monitor.metrics.command(
             command.as_ref().and_then(|c| c.collection.as_deref()),
             &name,
@@ -187,9 +221,17 @@ mod tests {
 
     // The driver's success and failure events are non-exhaustive.
     #[tokio::test(start_paused = true)]
-    async fn slow_command_logs_only_completion_metadata() {
+    async fn slow_command_logs_only_bounded_metadata() {
         let limiter = WarningLimiter::new();
         let server = ServerAddress::parse("mongo.internal:27018").unwrap();
+        let mut command = Command {
+            request: 3,
+            start: Instant::now(),
+            name: "find".into(),
+            db: "private".into(),
+            collection: Some("usage_meter".into()),
+            stages: None,
+        };
         let logs = crate::slow_log::capture_warnings(async {
             let log = |ms, outcome, id| {
                 warn_slow_command(
@@ -199,6 +241,7 @@ mod tests {
                     outcome,
                     &server,
                     id,
+                    Some(&command),
                 );
             };
             log(499, "failed", 1);
@@ -212,18 +255,28 @@ mod tests {
                 "succeeded",
                 &server,
                 9,
+                None,
             );
             log(500, "succeeded", 3);
             log(700, "failed", 4);
             tokio::time::advance(Duration::from_secs(1)).await;
-            log(501, "failed", 5);
+            command.name = "aggregate".into();
+            command.stages = aggregate_stages(&mongodb::bson::doc! {
+                "pipeline": [{"$match": {"private": "value"}}, {"$group": {"_id": "$private"}}, {"$sort": {"private": 1}}]
+            });
+            warn_slow_command(&limiter, Duration::from_millis(501), "aggregate", "failed", &server, 5, Some(&command));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            command.collection = Some("unsafe\nname".into());
+            command.stages = aggregate_stages(&mongodb::bson::doc! {"pipeline": [{"$unsafe value": 1}]});
+            warn_slow_command(&limiter, Duration::from_millis(502), "aggregate", "failed", &server, 6, Some(&command));
         })
         .await;
         assert_eq!(
             logs,
             concat!(
-                " WARN MongoDB command was slow command_name=\"find\" duration_ms=500 outcome=\"succeeded\" server=mongo.internal:27018 request_id=3 suppressed=0\n",
-                " WARN MongoDB command was slow command_name=\"find\" duration_ms=501 outcome=\"failed\" server=mongo.internal:27018 request_id=5 suppressed=1\n",
+                " WARN MongoDB command was slow command_name=\"find\" collection=\"usage_meter\" duration_ms=500 outcome=\"succeeded\" server=mongo.internal:27018 request_id=3 suppressed=0\n",
+                " WARN MongoDB command was slow command_name=\"aggregate\" collection=\"usage_meter\" stages=\"$match,$group\" duration_ms=501 outcome=\"failed\" server=mongo.internal:27018 request_id=5 suppressed=1\n",
+                " WARN MongoDB command was slow command_name=\"aggregate\" duration_ms=502 outcome=\"failed\" server=mongo.internal:27018 request_id=6 suppressed=0\n",
             )
         );
     }
@@ -312,6 +365,7 @@ mod tests {
                 name: "getMore".into(),
                 db: "db".into(),
                 collection: None,
+                stages: None,
             },
             2,
         );
@@ -338,6 +392,7 @@ mod tests {
                     name: "find".into(),
                     db: "database".into(),
                     collection: None,
+                    stages: None,
                 },
                 12,
             );

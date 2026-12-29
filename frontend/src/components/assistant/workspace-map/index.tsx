@@ -1,9 +1,11 @@
+import { useAskTime } from "@/lib/assistant/workspace-question";
 import { offMessage, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { ListTree, MessageCircleOff, Network } from "lucide-react";
+import { MessageCircleOff } from "lucide-react";
 import { WorkspaceAgentChat } from "../workspace-chat";
-import { useMediaQuery } from "@/hooks/use-media-query";
+import { useFeature } from "@/hooks/use-feature-flag";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useOpenWorkspaceChat } from "../workspace-chat-context";
 import { ApiError } from "@/lib/api-error";
 import {
@@ -13,7 +15,7 @@ import {
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { NativeSelect } from "@/components/ui/native-select";
 import * as schema from "@/schemas/assistant_workspaces";
-import { team, wait, workTree, type Named } from "@/schemas/workspace-map";
+import { team, waitPage, personalNeeds, workTree, type Named } from "@/schemas/workspace-map";
 import { AssistantButton as Button } from "../ui/button";
 import { DepartmentDialog } from "../workspace-departments";
 import { focus } from "./canvas";
@@ -22,11 +24,12 @@ import { myAsk, teamModel } from "./model";
 import { WorkspaceStop } from "../workspace-stop";
 import { WorkCost } from "../workspace-work";
 import { TeamDiagram } from "./team";
+import { useMapView } from "./view";
 import { WorkDiagram } from "./work";
 
 type Props = {
   board: Board;
-  workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped" | "spend_unit" | "nyxid_runtime">;
+  workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped" | "spend_unit" | "nyxid_runtime" | "escalation_contact">;
   work: ReturnType<typeof useWorkspacePages<schema.Item>>;
   role?: string;
   organization?: string;
@@ -51,8 +54,7 @@ function CreateDepartment({ board, ...props }: Omit<React.ComponentProps<typeof 
 export default function WorkspaceMap({ board, workspace, organization, work, role, mode, tree, selected, header, back, problem, label }: Props) {
   const id = board.workspace;
   const navigate = useNavigate();
-  const desktop = useMediaQuery("(min-width: 768px)");
-  const outline = tree || !desktop;
+  const { outline, toggle } = useMapView(tree);
   const [create, setCreate] = useState(false);
   const canChat = !!useOpenWorkspaceChat();
   const isTeam = mode === "team";
@@ -62,7 +64,10 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const directory = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam, { staleTime: 0 });
-  const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, schema.page(wait), isTeam);
+  const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
+  const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage, isTeam);
+  const questions = isTeam ? waits.data?.pages.flatMap(p => p.items) ?? [] : [];
+  const now = useAskTime(questions);
   const plans = useWorkspaceSnapshot({ ...board, view: "work_tree", item }, workTree, !isTeam && !!item);
   const showCost = !isTeam && !!item && workspace.spend_unit === "credit";
   const detail = useWorkspaceRead({ ...board, view: "item", item }, schema.workItem, { enabled: showCost });
@@ -94,9 +99,9 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   if (denied) return <>{back}<p role="alert">{problem(denied.error)}</p></>;
   const more = isTeam ? [] : pending;
   const loading = queries.some(q => q.isPending) || identity.isPending || (isTeam && !!continuations.length);
-  // Waits only includes open asks. Older work can all be finished, so its
-  // continuation alone cannot tell us that any active work is missing.
-  const incomplete = !!errors.length || pending.some(q => !isTeam || q !== work) ||
+  // Older work can all be finished, and the work map loads a goal's parts by
+  // themselves. So more pages of work don't mean that this map lacks any.
+  const incomplete = !!errors.length || pending.some(q => q !== work) ||
     count > teamLimit || queries.some(q => q.interrupted);
   const pages = isTeam ? [] : plans.data?.pages ?? [];
   // The snapshot has no switch reasons. Use the agent directory for these and ownership.
@@ -139,9 +144,9 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       </NativeSelect>
     </div>}
   </>;
-  const actions = desktop && <Button variant="text" asChild>
+  const actions = toggle && <Button variant="text" asChild>
     <Link to={route} search={{ ...search, tree: tree ? undefined : true }}>
-      {outline ? <><Network />{t("Graph view")}</> : <><ListTree />{t("Tree view")}</>}
+      {toggle}
     </Link>
   </Button>;
   const main = isTeam ? groups : item ? plans : null;
@@ -161,8 +166,10 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       remaining -= agents.length;
       return { ...page, agents };
     });
-    const questions = waits.data?.pages.flatMap(p => p.items) ?? [];
-    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, identity.data, who, label, workspace.nyxid_runtime);
+    const needs = guild && writable && identity.isSuccess ? personalNeeds(waits.data?.pages[0]?.needs_you, identity.data) : undefined;
+    const contact = workspace.escalation_contact;
+    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, identity.data, who, label,
+      workspace.nyxid_runtime, needs?.rows, contact ? { id: contact, name: labels.people.get(contact) } : undefined, now);
     const { agents, tasks } = model;
     const directoryById = new Map(directory.rows.map(row => [row.id, row]));
     for (const card of model.data.agents) {
@@ -170,13 +177,17 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       if (row && !row.enabled && !agents.get(card.id)?.enabled) card.activity = { tone: "paused", text: offMessage(row) };
     }
     return <TeamDiagram owners={labels.lines} data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
-      incomplete={incomplete || model.incomplete}
+      incomplete={incomplete || model.incomplete || needs?.partial}
       empty={!groups.hasNextPage && !model.incomplete && <div className="flex flex-wrap items-center justify-center gap-3 px-3 pb-4 type-secondary text-text-tertiary">
         {agents.size ? t("No departments yet.") : workspace.stopped ? t("No agents in this workspace.") : t("No agents yet. Open List to see how to add one.")}
         {editable && !!agents.size && <Button size="sm" onClick={() => setCreate(true)}>{t("Create department")}</Button>}
       </div>}
       action={key => chat(agents.get(key)!)}
-      requestLink={(item, title) => {
+      requestLink={({ item, ask, card }, title) => {
+        if (ask || card) {
+          const approval = card ? needs?.rows.find(n => n.approval_review?.card === card)?.approval_review : undefined;
+          return <WorkReview board={board} item={item} ask={ask} approval={approval}>{title}</WorkReview>;
+        }
         const row = work.rows.find(w => w.id === item);
         return <div className="flex flex-wrap items-center gap-1">
           <Link to={route} className={`${focus} block hover:underline`} search={{ workspace: id, item }}>{title}</Link>
@@ -209,10 +220,6 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     </div>
     <WorkspaceStop stopped={workspace.stopped} />
     <header className="flex flex-wrap items-center justify-between gap-3">{header}</header>
-    {showCost && plans.isSuccess && detail.isSuccess && detail.data.id === item && detail.data.cost && <div>
-      <span className="type-secondary-emphasis">{detail.data.key}</span>
-      <WorkCost cost={detail.data.cost} unit={workspace.spend_unit} />
-    </div>}
     {!!errors.length && <div role="alert" className="flex items-center gap-2 type-secondary">
       {problem(errors[0]!.error)}
       <Button variant="quiet" onClick={retry}>{t("Retry")}</Button>
@@ -225,9 +232,13 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
           outline={outline} toolbar={toolbar} actions={actions} incomplete={incomplete || loading} />}
       {!!more.length && <div className="flex justify-center py-3">
         <Button variant="quiet" disabled={more.some(q => q.isFetching)}
-          onClick={() => more.forEach(q => void q.fetchNextPage())}>{t("Load more")}</Button>
+          onClick={() => more.forEach(q => void q.fetchNextPage())}>{t(more.every(q => q === work) ? "Load older goals" : "Load more")}</Button>
       </div>}
     </section>
+    {showCost && plans.isSuccess && detail.isSuccess && detail.data.id === item && detail.data.cost && <section className="space-y-3">
+      <h2 className="type-section-heading">{t("Costs")} · {detail.data.key}</h2>
+      <WorkCost cost={detail.data.cost} unit={workspace.spend_unit} />
+    </section>}
     {editable && create && isTeam && <CreateDepartment board={board} agents={directory} who={who} owners={labels.lines} close={() => setCreate(false)} />}
   </>;
 }

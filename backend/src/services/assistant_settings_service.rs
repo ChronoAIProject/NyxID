@@ -21,6 +21,48 @@ pub async fn get(db: &Database, user_id: &str) -> AppResult<AssistantSettings> {
     Ok(stored(db, user_id).await?.0)
 }
 
+/// A browser hint or a person's answer to a reminder question can only
+/// fill an empty preference. A concurrent settings edit wins the write.
+pub(crate) async fn initialize_timezone(
+    db: &Database,
+    user_id: &str,
+    zone: chrono_tz::Tz,
+    session: Option<&mut mongodb::ClientSession>,
+) -> AppResult<()> {
+    let rows = db.collection::<bson::Document>(COLLECTION_NAME);
+    // Reminders already checked the preference during preflight. Skip
+    // the write on subsequent browser turns, including on other devices.
+    if session.is_none()
+        && rows
+            .find_one(doc! {"_id":user_id, "timezone":{"$ne":null}})
+            .projection(doc! {"_id":1})
+            .await?
+            .is_some()
+    {
+        return Ok(());
+    }
+    let mut defaults = bson::to_document(&AssistantSettings::defaults(user_id))
+        .map_err(|_| AppError::Internal("Settings serialization failed".into()))?;
+    for key in ["_id", "updated_at", "timezone"] {
+        defaults.remove(key);
+    }
+    let write = rows.update_one(
+        doc! {"_id": user_id, "timezone":null},
+        doc! {"$set":{"timezone":zone.name(),"updated_at":bson::DateTime::now()},"$setOnInsert":defaults},
+    ).upsert(true);
+    let result = match session {
+        Some(tx) => write.session(tx).await,
+        None => write.await,
+    };
+    match result {
+        Err(error) if super::service_pool_service::is_duplicate_key(&error) => Err(
+            AppError::Conflict("Timezone changed. Retry with the saved timezone.".into()),
+        ),
+        Err(error) => Err(error.into()),
+        Ok(_) => Ok(()),
+    }
+}
+
 /// The settings and whether the row stores an access mode. Legacy rows
 /// predate access modes: an explicit destructive-action opt-out reads as
 /// Full access until the next write stores it.

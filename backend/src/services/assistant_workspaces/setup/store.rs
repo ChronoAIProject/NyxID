@@ -36,6 +36,18 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
                 .build(),
         )
         .await?;
+    db.collection::<Document>(crate::models::workspace_template::COLLECTION_NAME)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"user_id":1,"template_id":1,"generation":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            index(doc! {"user_id":1,"current":1,"template_id":1}),
+            index(doc! {"shares.id":1}),
+            index(doc! {"shares.secret_hash":1}),
+            index(doc! {"shares.organization_id":1}),
+        ])
+        .await?;
     db.collection::<Proposal>(COLLECTION_NAME)
         .create_indexes([
             index(doc! {"user_id":1,"_id":1}),
@@ -96,7 +108,15 @@ pub(super) async fn list(db: &Database, owner: &str, conversation: &str) -> Resu
     let proposals: Vec<_> = db.collection::<Proposal>(COLLECTION_NAME)
         .find(doc!{"user_id":owner,"conversation_id":conversation,"phase":"head","expires_at":{"$gt":bson::DateTime::now()}})
         .sort(doc!{"created_at":-1,"_id":-1}).limit(MAX_LIST).await?.try_collect().await?;
+    let mut proposals = proposals;
+    filter_visible(db, owner, &mut proposals).await;
     Ok(json!({"proposals":proposals.iter().map(reference).collect::<Vec<_>>()}))
+}
+
+pub(super) async fn filter_visible(db: &Database, owner: &str, rows: &mut Vec<Proposal>) {
+    if rows.iter().any(|r| r.from_template == Some(true)) && !templates::visible(db, owner).await {
+        rows.retain(|r| r.from_template != Some(true));
+    }
 }
 
 pub(super) async fn current(db: &Database, owner: &str, id: &str) -> Result<Proposal> {
@@ -229,6 +249,7 @@ pub(super) fn initial_for(owner: &str, conversation: &str, turn: &str) -> Result
         write_attempts: Default::default(),
         reconnect: None,
         app_plan: None,
+        from_template: None,
         approved_at: None,
         created_at: now,
         expires_at: now + chrono::Duration::days(7),
@@ -237,8 +258,14 @@ pub(super) fn initial_for(owner: &str, conversation: &str, turn: &str) -> Result
 
 pub(super) enum Write<'a> {
     Revision(&'a Value),
+    TemplateThread(
+        &'a Value,
+        &'a str,
+        &'a crate::models::assistant_agent::AssistantAgent,
+    ),
     Confirm(i32),
     Approve,
+    Decline(crate::models::workspace_proposal::Creation),
     Create(crate::models::workspace_proposal::Creation),
     CreateTeam(crate::models::workspace_proposal::Creation, usize),
 }
@@ -254,8 +281,24 @@ pub(super) async fn save(
     if let Write::CreateTeam(_, size) = &write {
         next.confirmed = (0..*size as i32).collect();
     }
+    let thread = if let Write::TemplateThread(_, title, bot) = &write {
+        Some((*bot, *title))
+    } else {
+        None
+    };
     let event = match write {
-        Write::Revision(payload) => {
+        Write::Revision(payload) | Write::TemplateThread(payload, ..) => {
+            if payload.get("template").is_some() {
+                if !templates::visible(&state.db, &old.user_id).await {
+                    return Err(Error::Missing);
+                }
+                next.from_template = Some(true);
+            } else if payload["plan"]["departments"]
+                .as_array()
+                .is_some_and(|d| d.len() > 12)
+            {
+                security_readiness_service::require_serving(&state.db, templates::READY).await?;
+            }
             if next.generation >= MAX_VERSIONS {
                 return Err(schema::issue("version", "version_limit"));
             }
@@ -270,7 +313,10 @@ pub(super) async fn save(
             {
                 security_readiness_service::require_serving(&state.db, plans::READY).await?;
             }
-            if old.generation > 0 {
+            if payload["plan"]["workspace_id"].is_string() {
+                plans::hire_ready(state, &old.user_id).await?;
+            }
+            if old.generation > 0 && payload["receipt"].is_null() {
                 // A private edit is a new plan. Never send its results to the app.
                 next.app_plan = None;
             }
@@ -305,6 +351,11 @@ pub(super) async fn save(
             next.creation = Some(run);
             "workspace_creation_approved"
         }
+        Write::Decline(run) => {
+            next.approved_at = Some(bson::DateTime::now().to_chrono());
+            next.creation = Some(run);
+            "workspace_proposal_declined"
+        }
         Write::Approve => {
             next.approved_at = Some(bson::DateTime::now().to_chrono());
             "workspace_proposal_approved"
@@ -313,12 +364,26 @@ pub(super) async fn save(
     actor.check(state, true).await?;
     let db = &state.db;
 
-    let inputs = (db, actor, old, &next, &version, event);
+    let inputs = (state, actor, old, &next, &version, event, &thread);
     transaction_service::run_db_only(
         db,
         &inputs,
-        |tx, &(db, actor, old, next, version, event)| {
-            Box::pin(persist(tx, db, actor, old, next, version.as_ref(), event))
+        |tx, &(state, actor, old, next, version, event, thread)| {
+            Box::pin(async move {
+                if let Some((bot, title)) = thread {
+                    Box::pin(plans::chat(state, tx, old, bot, title, "NyxBot")).await?;
+                }
+                Box::pin(persist(
+                    tx,
+                    &state.db,
+                    actor,
+                    old,
+                    next,
+                    version.as_ref(),
+                    event,
+                ))
+                .await
+            })
         },
     )
     .await
@@ -407,6 +472,25 @@ async fn persist(
             .await?;
         rows.insert_one(next).session(&mut *tx).await?;
     } else if old.generation == 0 {
+        if matches!(actor, Actor::Human(_)) && old.app_plan.is_none() {
+            let thread=db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+                .find_one(doc!{"_id":&old.conversation_id,"user_id":owner,"role":"orchestrator",
+                "guest_turn":{"$ne":true},"shared_agent_thread":{"$ne":true},"automation_thread":{"$ne":true},
+                "invocation_controlled":{"$ne":true},"guest_model_setup":{"$ne":true},"platform_thread":null,
+                "collaboration":null,"group_id":null,"agent_owner_id":{"$in":[null,owner]},"deliver_also.0":{"$exists":false},
+                "guild_run_id":null,"guild_continuation":null,"channel":null,"reply_channel":null,
+                "voice_parent_conversation_id":null,"credential_invocation_id":null,"report_to":null})
+                .projection(doc!{"agent_id":1}).session(&mut *tx).await?.ok_or_else(super::super::refused)?;
+            let bot = thread
+                .get_str("agent_id")
+                .map_err(|_| super::super::refused())?;
+            db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+                .find_one(doc! {"_id":bot,"user_id":owner,"kind":"nyxbot","destroyed_at":null})
+                .projection(doc! {"_id":1})
+                .session(&mut *tx)
+                .await?
+                .ok_or_else(super::super::refused)?;
+        }
         // The chat fence above serializes admissions from all replicas.
         let open = rows
             .count_documents(doc! {
@@ -448,9 +532,15 @@ async fn persist(
         }
     }
     if old.app_plan.is_some() && (next.creation.is_some() || next.app_plan.is_none()) {
-        plans::decided(db, tx, old, next.app_plan.is_none()).await?;
+        plans::decided(
+            db,
+            tx,
+            old,
+            next.app_plan.is_none() || next.creation.as_ref().is_some_and(|r| r.stopped),
+        )
+        .await?;
     }
-    if next.creation.is_some() {
+    if next.creation.as_ref().is_some_and(|r| !r.stopped) {
         let kept=rows.update_one(doc!{"proposal_id":&old.id,"phase":"proposal","user_id":owner,
             "generation":old.generation,"digest":&old.digest,"expires_at":bson::DateTime::from_chrono(old.expires_at)},
             doc!{"$set":{"draft_expires_at":bson::DateTime::from_chrono(old.expires_at),

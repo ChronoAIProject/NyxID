@@ -115,9 +115,16 @@ async fn workspace_waiting_parents_leave_room_for_a_fresh_offer() {
     db.drop().await.unwrap();
 }
 
-async fn park(state: &AppState, driver: &Driver) -> (Run, remote::Session, Wait) {
+pub(super) async fn park(state: &AppState, driver: &Driver) -> (Run, remote::Session, Wait) {
+    park_claim(state, driver, ready(state).await).await
+}
+
+async fn park_claim(
+    state: &AppState,
+    driver: &Driver,
+    (held, session): (Run, remote::Session),
+) -> (Run, remote::Session, Wait) {
     let db = &state.db;
-    let (held, session) = ready(state).await;
     let (row, thread) = start(state, driver, &held, &session).await;
     response(db, &thread).await;
     Box::pin(requester::create::reserve(state, &thread, rounds::part(1)))
@@ -141,10 +148,146 @@ async fn park(state: &AppState, driver: &Driver) -> (Run, remote::Session, Wait)
     (draft, session, wait)
 }
 
+async fn another_offer(state: &AppState, stub: &Remote, workspace: &str, n: u64) -> Run {
+    let mut next = work();
+    next["id"] = json!(format!("wrk_{n:026}"));
+    next["root_id"] = next["id"].clone();
+    next["run_id"] = json!(format!("run_{n:026}"));
+    next["workspace_id"] = json!(workspace);
+    stub.goals.lock().unwrap().push(next.clone());
+    push(
+        state,
+        n,
+        "work_item.offered",
+        json!({"work_item":next,"offer":1,"candidates":[party()]}),
+    )
+    .await;
+    acquire(state).await
+}
+
+pub(super) async fn claim_goal(
+    state: &AppState,
+    stub: &Remote,
+    workspace: &str,
+    n: u64,
+) -> (Run, remote::Session) {
+    let db = &state.db;
+    let offer = another_offer(state, stub, workspace, n).await;
+    let reserved = store::reserve(db, &offer).await.unwrap().unwrap();
+    let directory = Directory::connect(state).await.ok().unwrap();
+    let claim = remote::claim(state, db, &reserved, &directory)
+        .await
+        .unwrap()
+        .unwrap();
+    let session = remote::Session::resume(state, db, &claim)
+        .await
+        .unwrap()
+        .unwrap();
+    (claim, session)
+}
+
+pub(super) async fn complete_part(state: &AppState, stub: &Remote, workspace: &str, n: u64) {
+    let mut part = stub.stored.lock().unwrap().values().next().unwrap().clone();
+    part["revision"] = json!(3);
+    part["status"] = json!("completed");
+    part["result"] = json!({"summary":"Part complete"});
+    stub.ask_data.lock().unwrap().insert(
+        format!(
+            "/v1/workspaces/{workspace}/work-items/{}",
+            part["id"].as_str().unwrap()
+        ),
+        part.clone(),
+    );
+    push(
+        state,
+        n,
+        "work_item.moved",
+        json!({"work_item":part,"from":"working","cause":"submit"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn workspace_second_goal_waits_until_the_registration_allows_it() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                let driver = Driver::default();
+                let (first, _, _) = park(&state, &driver).await;
+                let taken = stub.taken.load(SeqCst);
+                let mut wake = state.guild.as_ref().unwrap().wake.subscribe();
+                let offer = another_offer(&state, &stub, &first.workspace_id, 2).await;
+                stub.max_concurrent_runs.store(1, SeqCst);
+                Box::pin(drive(&state, db, offer.clone(), &driver, &mut wake))
+                    .await
+                    .unwrap();
+                let waiting = store::owned(db, &offer).await;
+                assert!(waiting.is_err(), "the lease goes back until the next look");
+                let row = jobs(db)
+                    .find_one(doc! {"_id":&offer.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.phase, "offered");
+                assert!(row.run_id.is_none() && row.reason.is_none());
+                assert_eq!(stub.taken.load(SeqCst), taken);
+
+                jobs(db)
+                    .update_one(
+                        doc! {"_id":&offer.id},
+                        doc! {"$currentDate":{"due_at":true}},
+                    )
+                    .await
+                    .unwrap();
+                stub.max_concurrent_runs.store(20, SeqCst);
+                let retry = acquire(&state).await;
+                assert_eq!(retry.id, offer.id);
+                let (eligible, fits) = remote::eligible_offer(
+                    db,
+                    &retry,
+                    &Directory::connect(&state).await.ok().unwrap(),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(eligible, remote::Eligibility::Ready) && fits);
+                assert!(store::reserve(db, &retry).await.unwrap().is_some());
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_waiting_for_a_part_frees_the_agent_for_another_goal() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                let (draft, _, _) = park(&state, &Driver::default()).await;
+                let offer = another_offer(&state, &stub, &draft.workspace_id, 2).await;
+                assert_eq!(offer.agent_id, draft.agent_id);
+                assert_ne!(offer.item, draft.item);
+                let reserved = store::reserve(&state.db, &offer)
+                    .await
+                    .unwrap()
+                    .expect("the second goal should be reserved while the first waits for a part");
+                assert_eq!(reserved.phase, "claiming");
+                server.abort();
+                state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
 #[tokio::test]
 async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_deadline() {
     for cause in [
-        "stop", "withdraw", "disabled", "removed", "revoked", "deadline",
+        "stop", "cancel", "withdraw", "disabled", "removed", "revoked", "deadline",
     ] {
         registration::TEST_READY
             .scope(
@@ -155,10 +298,35 @@ async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_
                     let driver = Driver::default();
                     let (draft, _, mut wait) = park(&state, &driver).await;
                     assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
+                    let workspace = match cause {
+                        "stop" | "withdraw" | "removed" => {
+                            workspaces::second(&state, &owner, &draft.agent_id).await
+                        }
+                        _ => draft.workspace_id.clone(),
+                    };
+                    let claim = claim_goal(&state, &stub, &workspace, 2).await;
+                    let (other, _, _) = park_claim(&state, &driver, claim).await;
+                    let (held, session) = claim_goal(&state, &stub, &workspace, 3).await;
+                    let (running, _) = start(&state, &driver, &held, &session).await;
+                    assert_eq!(draft.agent_id, other.agent_id);
+                    assert_eq!(draft.agent_id, running.agent_id);
                     match cause {
                         "stop" => {
                             stub.stopped.store(true, SeqCst);
-                            notice(&state, 2, true).await;
+                            notice(&state, 4, true).await;
+                        }
+                        "cancel" => {
+                            let mut revoked = run(&draft.runtime_id);
+                            revoked["state"] = json!("revoked");
+                            let mut item = work();
+                            item["status"] = json!("canceled");
+                            push(
+                                &state,
+                                4,
+                                "work_item.moved",
+                                json!({"work_item":item,"run":revoked,"from":"working","cause":"cancel"}),
+                            )
+                            .await;
                         }
                         "withdraw" => registration::withdraw(
                             &state,
@@ -194,6 +362,7 @@ async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_
                                 .unwrap();
                         }
                         "deadline" => {
+                            stub.finish_unavailable.store(true, SeqCst);
                             let old =
                                 DateTime::from_chrono(Utc::now() - chrono::Duration::hours(25));
                             jobs(db)
@@ -210,6 +379,17 @@ async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_
                         matches!(wait.check(&state, db).await.unwrap(), Step::Done),
                         "{cause}"
                     );
+                    if cause == "deadline" {
+                        jobs(db)
+                            .update_one(doc! {"_id":&draft.id}, doc! {"$currentDate":{"due_at":true}})
+                            .await
+                            .unwrap();
+                        let retry = acquire(&state).await;
+                        assert_eq!(retry.id, draft.id);
+                        assert_eq!(retry.phase, "finishing");
+                        assert_eq!(retry.parked.as_ref(), Some(&draft.id));
+                        remote::finish(&state, db, &retry).await.unwrap();
+                    }
                     let end = jobs(db)
                         .find_one(doc! {"_id":&draft.id})
                         .await
@@ -219,13 +399,21 @@ async fn workspace_parked_parent_obeys_stop_withdraw_disable_removal_revoke_and_
                     assert_eq!(
                         end.reason.as_deref(),
                         Some(match cause {
-                            "stop" | "revoked" => "lost",
+                            "stop" | "cancel" | "revoked" => "lost",
                             "deadline" => "timeout",
                             _ => "restart_required",
                         }),
                         "{cause}"
                     );
-                    assert_eq!(driver.starts.load(SeqCst), 1);
+                    assert_eq!(end.parked.as_ref(), Some(&draft.id), "{cause}");
+                    for survivor in [&other, &running] {
+                        store::renew(db, survivor).await.unwrap();
+                        let live = store::owned(db, survivor).await.unwrap();
+                        assert_eq!(live.phase, survivor.phase, "{cause}");
+                        assert_eq!(live.run_id, survivor.run_id, "{cause}");
+                        assert_eq!(live.fence, survivor.fence, "{cause}");
+                    }
+                    assert_eq!(driver.starts.load(SeqCst), 3);
                     assert!(stub.created.lock().unwrap().is_empty());
                     assert!(
                         stub.finishes
@@ -364,4 +552,326 @@ async fn workspace_requester_correction_wakes_once_and_carries_pending_work_into
         server.abort();
         db.drop().await.unwrap();
     })).await;
+}
+
+#[tokio::test]
+async fn workspace_worker_accepts_both_published_limits_during_overlap() {
+    let (state, _, stub, server) = registration::TEST_READY
+        .scope((), guild::sync::tests::fixture())
+        .await;
+    let db = &state.db;
+    readiness::ready_test_replica(db).await;
+    let older = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &older, guild::OPEN_GOALS_READINESS).await;
+    let directory = Directory::connect(&state).await.ok().unwrap();
+    offer(&state).await;
+    let row = acquire(&state).await;
+    for limit in [1, 20, 2] {
+        stub.max_concurrent_runs.store(limit, SeqCst);
+        let agent = remote::eligible(db, &row, &directory).await.unwrap();
+        assert_eq!(matches!(agent, remote::Eligibility::Ready), limit != 2);
+    }
+    server.abort();
+    readiness::stop_test_replica(db).await;
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_returning_goal_waits_for_its_agent_then_precedes_older_offers() {
+    use guild::capacity::{Surface, annotate};
+
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                slots::limit(db, &owner, 2).await;
+                let driver = Driver::default();
+                let (draft, _, mut wait) = park(&state, &driver).await;
+                let step = async || {
+                    let child = requester::acquire(db, &draft.runtime_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    Box::pin(requester::drive(&state, db, child, &driver)).await;
+                };
+                step().await;
+                let (held, session) = claim_goal(&state, &stub, &draft.workspace_id, 10).await;
+                let (running, thread) = start(&state, &driver, &held, &session).await;
+                let third = another_offer(&state, &stub, &draft.workspace_id, 11).await;
+                assert!(store::reserve(db, &third).await.unwrap().is_none());
+                assert_eq!(
+                    jobs(db)
+                        .count_documents(doc! {"_id":&third.id,"local_wait.reason":"busy"})
+                        .await
+                        .unwrap(),
+                    1
+                );
+                let mut page = json!({"id":third.item,"status":"queued","assignee":party()});
+                annotate(
+                    &state,
+                    &draft.workspace_id,
+                    Some(&owner),
+                    Surface::Item,
+                    &mut page,
+                )
+                .await
+                .unwrap();
+                assert_eq!(page["local_wait"], json!({"work":"start","reason":"busy"}));
+
+                complete_part(&state, &stub, &draft.workspace_id, 12).await;
+                step().await;
+                assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
+                let queued = store::owned(db, &draft).await.unwrap();
+                assert!(queued.synthesis_wait.is_some());
+                assert!(!store::synthesis_turn(db, &queued).await.unwrap());
+                assert!(matches!(
+                    Box::pin(requester::resume(&state, db, &queued, &driver, None)).await,
+                    Err(AppError::AssistantTurnActive)
+                ));
+
+                slots::offer(db, &draft, "other", "other").await;
+                let other = store::reserve(db, &acquire(&state).await)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(other.item, "other");
+                store::end(db, &other, "submitted").await.unwrap();
+                jobs(db)
+                    .update_one(store::local(&running), doc! {"$set":{"has_children":true}})
+                    .await
+                    .unwrap();
+                modes::finish_model(db, &thread, "Waiting").await;
+                jobs(db)
+                    .update_one(
+                        doc! {"_id":&third.id},
+                        doc! {"$currentDate":{"due_at":true}},
+                    )
+                    .await
+                    .unwrap();
+                let retry = acquire(&state).await;
+                assert_eq!(retry.id, third.id);
+                assert!(store::reserve(db, &retry).await.unwrap().is_none());
+                slots::limit(db, &owner, 1).await;
+                assert!(matches!(
+                    wait.check(&state, db).await.unwrap(),
+                    Step::Start(_)
+                ));
+                assert!(
+                    Box::pin(requester::resume(&state, db, &queued, &driver, None))
+                        .await
+                        .unwrap()
+                );
+                let resumed = store::owned(db, &queued).await.unwrap();
+                assert_eq!(resumed.phase, "running");
+                assert!(resumed.parked.is_none() && resumed.synthesis_wait.is_none());
+                assert!(
+                    driver
+                        .reports
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .contains("Part complete")
+                );
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_restart_renews_both_waiting_goals_and_resumes_each_once() {
+    registration::TEST_READY.scope((), Box::pin(async {
+        let (state, _, stub, server) = guild::sync::tests::fixture().await;
+        let db = &state.db;
+        let driver = Driver::default();
+        let (first, _, mut old_first) = park(&state, &driver).await;
+        let second = claim_goal(&state, &stub, &first.workspace_id, 2).await;
+        let (second, _, mut old_second) = park_claim(&state, &driver, second).await;
+        assert_eq!(first.agent_id, second.agent_id);
+        assert_ne!(first.run_id, second.run_id);
+        let runtime = &first.runtime_id;
+        let beats = stub.beats.load(SeqCst);
+        let expired = DateTime::from_millis(1);
+        jobs(db).update_many(doc! {"phase":"settled","agent_id":&first.agent_id},
+            doc! {"$set":{"lease_until":expired,"synthesis_due_at":expired,"remote_until":expired}}).await.unwrap();
+        let mut keeper = Keeper::new(&state, db);
+        for _ in 0..2 {
+            let next = store::take(db, runtime, true).await.unwrap().unwrap();
+            let prior = if next.id == first.id { &first } else { &second };
+            assert_eq!(next.id, prior.id);
+            assert_eq!(next.epoch, prior.epoch + 1);
+            assert_eq!((&next.run_id, next.fence), (&prior.run_id, prior.fence));
+            keeper.push(Wait::new(&next, None));
+        }
+        for (old, row) in [(&mut old_first, &first), (&mut old_second, &second)] {
+            assert!(matches!(old.check(&state, db).await.unwrap(), Step::Done));
+            assert!(store::renew(db, row).await.is_err());
+        }
+        tokio::select! {
+            _ = keeper.next(false) => panic!("no worker is free"),
+            done = tokio::time::timeout(Duration::from_secs(10), async {
+                while jobs(db).count_documents(doc! {"agent_id":&first.agent_id,"active":true,
+                    "$expr":{"$and":[{"$gt":["$remote_until","$$NOW"]},{"$gt":["$lease_until","$$NOW"]}]}}).await.unwrap() != 2 {
+                    tokio::task::yield_now().await;
+                }
+            }) => done.unwrap(),
+        }
+        assert_eq!(stub.beats.load(SeqCst), beats + 2);
+        stub.stopped_target.store(true, SeqCst);
+        for _ in 0..2 {
+            let child = requester::acquire(db, runtime).await.unwrap().unwrap();
+            Box::pin(requester::drive(&state, db, child, &driver)).await;
+        }
+        keeper.wake();
+        let mut remaining = vec![first.id, second.id];
+        for _ in 0..2 {
+            let (due, session) = tokio::time::timeout(Duration::from_secs(10), keeper.next(true)).await.unwrap();
+            assert_eq!(session.held.run_id.as_str(), due.run_id.as_deref().unwrap());
+            let index = remaining.iter().position(|id| *id == due.id).unwrap();
+            remaining.remove(index);
+            assert!(Box::pin(requester::resume(&state, db, &due, &driver, None)).await.unwrap());
+            let active = store::owned(db, &due).await.unwrap();
+            assert_eq!(active.round, 1);
+            assert_eq!(active.phase, "running");
+            assert!(active.parked.is_none());
+            let thread = engine::get(db, &active.user_id, active.conversation_id.as_deref().unwrap()).await.unwrap();
+            response(db, &thread).await;
+            modes::finish_model(db, &thread, "Resolved").await;
+            remote::settle(&state, db, &store::owned(db, &due).await.unwrap(), None).await.unwrap();
+            keeper.wake();
+        }
+        assert_eq!(driver.starts.load(SeqCst), 4);
+        assert_eq!(stub.claims.lock().unwrap().len(), 2);
+        assert_eq!(jobs(db).count_documents(doc! {"phase":"ended","reason":"submitted"}).await.unwrap(), 2);
+        server.abort();
+        db.drop().await.unwrap();
+    })).await;
+}
+
+#[tokio::test]
+async fn workspace_returning_goal_and_offer_recheck_the_turn_in_both_orders() {
+    for offer_first in [true, false] {
+        registration::TEST_READY
+            .scope(
+                (),
+                Box::pin(async {
+                    let (state, owner, stub, server) = guild::sync::tests::fixture().await;
+                    let db = &state.db;
+                    slots::limit(db, &owner, 2).await;
+                    let driver = Driver::default();
+                    let (parent, _, mut wait) = park(&state, &driver).await;
+                    let offer = another_offer(&state, &stub, &parent.workspace_id, 10).await;
+                    assert!(!store::keeps_waiting(db, &offer).await.unwrap());
+                    stub.stopped_target.store(true, SeqCst);
+                    let child = requester::acquire(db, &parent.runtime_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    Box::pin(requester::drive(&state, db, child, &driver)).await;
+
+                    if offer_first {
+                        let reserved = store::reserve(db, &offer).await.unwrap().unwrap();
+                        assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Sleep));
+                        let queued = store::owned(db, &parent).await.unwrap();
+                        assert!(queued.synthesis_wait.is_some());
+                        assert!(matches!(
+                            Box::pin(requester::resume(&state, db, &queued, &driver, None)).await,
+                            Err(AppError::AssistantTurnActive)
+                        ));
+                        assert_eq!(driver.starts.load(SeqCst), 1);
+                        assert_eq!(
+                            store::owned(db, &parent).await.unwrap().parked.as_ref(),
+                            Some(&parent.id)
+                        );
+                        store::end(db, &reserved, "released").await.unwrap();
+                    }
+
+                    let Step::Start(ready) = wait.check(&state, db).await.unwrap() else {
+                        panic!("the returning goal should have the turn");
+                    };
+                    let resume = Box::pin(requester::resume(&state, db, &ready, &driver, None));
+                    if offer_first {
+                        assert!(resume.await.unwrap());
+                    } else {
+                        let (reservation, started) =
+                            tokio::join!(store::reserve(db, &offer), resume);
+                        assert!(reservation.unwrap().is_none());
+                        assert!(started.unwrap());
+                        assert!(
+                            jobs(db)
+                                .find_one(doc! {"_id":&offer.id,"phase":"offered","active":false,
+                                "local_wait.reason":"busy"})
+                                .await
+                                .unwrap()
+                                .is_some()
+                        );
+                    }
+                    let running = store::owned(db, &parent).await.unwrap();
+                    assert_eq!(running.phase, "running");
+                    assert_eq!(running.run_id, parent.run_id);
+                    assert_eq!(running.fence, parent.fence);
+                    assert!(running.parked.is_none() && running.synthesis_wait.is_none());
+                    assert_eq!(driver.starts.load(SeqCst), 2);
+                    assert_eq!(stub.claims.lock().unwrap().len(), 1);
+                    assert_eq!(
+                        jobs(db)
+                            .count_documents(doc! {"agent_id":&parent.agent_id,
+                            "active":true,"parked":{"$exists":false}})
+                            .await
+                            .unwrap(),
+                        1
+                    );
+                    server.abort();
+                    db.drop().await.unwrap();
+                }),
+            )
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn workspace_stop_fences_a_parked_goal_until_the_heartbeat_confirms_loss() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                let driver = Driver::default();
+                let (parent, _, mut wait) = park(&state, &driver).await;
+                let beats = stub.beats.load(SeqCst);
+                stub.stopped.store(true, SeqCst);
+                notice(&state, 2, true).await;
+                let fenced = store::owned(db, &parent).await.unwrap();
+                assert!(fenced.stop_check.is_some() && !fenced.revoked);
+                assert_eq!(fenced.phase, "settled");
+                assert_eq!(fenced.parked.as_ref(), Some(&parent.id));
+                assert_eq!(fenced.run_id, parent.run_id);
+                assert_eq!(fenced.fence, parent.fence);
+                assert!(!store::synthesis_turn(db, &fenced).await.unwrap());
+                assert_eq!(stub.beats.load(SeqCst), beats);
+
+                assert!(matches!(wait.check(&state, db).await.unwrap(), Step::Done));
+                assert_eq!(stub.beats.load(SeqCst), beats + 1);
+                assert!(
+                    jobs(db)
+                        .find_one(doc! {"_id":&parent.id,"phase":"ended","active":false,
+                        "reason":"lost","revoked":true,"parked":&parent.id,"lease_until":null,
+                        "synthesis_wait":null,"run_id":&parent.run_id,"fence":parent.fence})
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                assert!(stub.finishes.lock().unwrap().is_empty());
+                assert_eq!(driver.starts.load(SeqCst), 1);
+                assert_eq!(stub.claims.lock().unwrap().len(), 1);
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
 }

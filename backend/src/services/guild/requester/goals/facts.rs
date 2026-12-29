@@ -111,15 +111,27 @@ impl View<'_> {
             Self::Member(m, _) => m.asks(query).await.map_err(|_| unavailable()),
         }
     }
-    async fn details(&self, page: &AgentQuery, query: &AskQuery) -> AppResult<(Team, Page<Ask>)> {
+    async fn details(
+        &self,
+        page: &AgentQuery,
+        query: &AskQuery,
+        empty: bool,
+    ) -> AppResult<(Option<Team>, Page<Ask>)> {
         match self {
             Self::Agent(a) => tokio::try_join!(
                 a.client.get_team(&a.workspace, page),
                 a.client.list_asks(&a.workspace, query)
             )
+            .map(|(team, asks)| (Some(team), asks))
             .map_err(|e| a.error(e)),
+            // Labels are optional for the person's report. The inbox is
+            // independent of the work page and remains a required read.
+            Self::Member(m, _) if empty => {
+                Ok((None, m.asks(query).await.map_err(|_| unavailable())?))
+            }
             Self::Member(m, _) => {
-                tokio::try_join!(m.team(), m.asks(query)).map_err(|_| unavailable())
+                let (team, asks) = tokio::join!(m.team(), m.asks(query));
+                Ok((team.ok(), asks.map_err(|_| unavailable())?))
             }
         }
     }
@@ -591,6 +603,9 @@ pub(super) async fn read(
                 "last_seen_at":v.last_seen_at,
                 "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason,
                 "paused_for_questions":assignment::paused(v)});
+            if matches!(view, View::Member(..)) {
+                row["removed"] = json!(v.removed.is_some());
+            }
             view.attach(&mut row, &v.owner);
             if let Some(departments) = &departments {
                 let Some(remaining) = budget.checked_sub(row.to_string().len() + 1) else {
@@ -712,7 +727,12 @@ pub(super) async fn read(
             items
         } else {
             let mut items = Vec::new();
-            while let Some(status) = OPEN.get(pos.state) {
+            // Short or empty service pages can have a continuation. Keep
+            // the same upper bound of five reads and return any remainder.
+            for _ in 0..OPEN.len() {
+                let Some(status) = OPEN.get(pos.state) else {
+                    break;
+                };
                 let query = WorkItemQuery {
                     status: Some(*status),
                     limit: Some(limit - items.len() as u32),
@@ -733,10 +753,9 @@ pub(super) async fn read(
                     }
                 }
                 pos.cursor = page.next_cursor;
-                if pos.cursor.is_some() {
-                    break;
+                if pos.cursor.is_none() {
+                    pos.state += 1;
                 }
-                pos.state += 1;
                 if items.len() >= limit as usize {
                     break;
                 }
@@ -842,7 +861,7 @@ fn fit(data: &mut Value) -> AppResult<()> {
     Ok(())
 }
 
-pub(in crate::services::guild) fn label(s: &str, max: usize, partial: &mut bool) -> String {
+pub(crate) fn label(s: &str, max: usize, partial: &mut bool) -> String {
     let value = text(s, max);
     *partial |= value != s;
     value
@@ -860,15 +879,20 @@ pub(in crate::services::guild) fn agent_name(
 
 // Only the owner's private view uses "you" and actionable agent IDs.
 // The coordinator can be answering another person or agent.
-fn agent(team: &Team, id: &AgentId, owner: Option<&str>, partial: &mut bool) -> Value {
-    let mut value = json!({"name":agent_name(team,id,partial)});
+fn agent(team: Option<&Team>, id: &AgentId, owner: Option<&str>, partial: &mut bool) -> Value {
+    let mut value = json!({"name":team.and_then(|t|agent_name(t,id,partial))});
     if owner.is_some() {
         value["agent"] = json!(id);
     }
     value
 }
 
-fn participant(team: &Team, owner: Option<&str>, party: &Party, partial: &mut bool) -> Value {
+fn participant(
+    team: Option<&Team>,
+    owner: Option<&str>,
+    party: &Party,
+    partial: &mut bool,
+) -> Value {
     match party {
         Party::Agent(id) => agent(team, id, owner, partial),
         Party::Member(id) if owner == Some(id.as_str()) => json!("you"),
@@ -886,15 +910,6 @@ fn question(to: Value, ask: &Ask, partial: &mut bool) -> Value {
         AskBody::Unknown => "unknown",
     };
     let mut result = json!({"kind":kind,"waiting_for":to});
-    if ask.escalated_from.is_some() || ask.pass_reason.is_some() {
-        result["passed_on"] = json!(true);
-        if let Some(reason) = ask.pass_reason
-            && let Some(why) = answers::reason(reason)
-        {
-            result["pass_reason"] = json!(reason);
-            result["previous_recipient"] = json!(why);
-        }
-    }
     if let AskBody::Review { round, .. } = &ask.body {
         result["round"] = json!(round);
     }
@@ -929,13 +944,20 @@ async fn describe(
         limit: Some(200),
         ..Default::default()
     };
-    let (team, asks) = view.details(&page, &query).await?;
-    if team.coordinator != view.info().coordinator {
+    let (team, asks) = view.details(&page, &query, items.is_empty()).await?;
+    if team
+        .as_ref()
+        .is_some_and(|t| t.coordinator != view.info().coordinator)
+    {
         return Err(unavailable());
     }
-    let mut incomplete = team.partial || team.next_cursor.is_some() || asks.next_cursor.is_some();
+    let mut incomplete = asks.next_cursor.is_some()
+        || (!items.is_empty()
+            && team
+                .as_ref()
+                .is_none_or(|t| t.partial || t.next_cursor.is_some()));
     let mut rows = work_rows(
-        &team,
+        team.as_ref(),
         &asks.items,
         items,
         Some(view.member()),
@@ -947,7 +969,14 @@ async fn describe(
         &mut incomplete,
     );
     if items.iter().any(|w| w.holds.contains(&Hold::Limit)) {
-        incomplete |= Box::pin(limit_details(view, items, &mut rows, frontend)).await;
+        incomplete |= Box::pin(limit_details(
+            view,
+            team.as_ref(),
+            items,
+            &mut rows,
+            frontend,
+        ))
+        .await;
     }
     // The open inbox omits earlier verdicts. Read one bounded page under
     // the same authority and join only to items already visible here.
@@ -995,7 +1024,9 @@ async fn describe(
     }
     // Team snapshots identify participants but do not necessarily include
     // their owners. Join just the visible IDs against one bounded roster.
-    if let Ok(page) = view.agents(&page).await {
+    if !items.is_empty()
+        && let Ok(page) = view.agents(&page).await
+    {
         if matches!(view, View::Member(..)) {
             incomplete |= page.next_cursor.is_some();
         }
@@ -1028,13 +1059,19 @@ async fn describe(
             {
                 row["assigned_to"]["offline"] = json!(true);
                 row["assigned_to"]["last_seen_at"] = json!(agent.last_seen_at);
-                row["availability"] = json!(crate::services::guild::assignment::OFFLINE);
+                row["availability"] = if row["unclaimed_until"].is_string() {
+                    json!(
+                        "The agent's computer is offline. If still unclaimed at unclaimed_until, the department lead or coordinator chooses another agent. If neither can, the person who started the work decides."
+                    )
+                } else {
+                    json!(crate::services::guild::assignment::OFFLINE)
+                };
             }
             for ask in row["asks"].as_array_mut().into_iter().flatten() {
                 qualify(&mut ask["waiting_for"]);
             }
         }
-    } else if matches!(view, View::Member(..)) {
+    } else if !items.is_empty() && matches!(view, View::Member(..)) {
         incomplete = true;
     }
     let mut data = json!({"items":rows,"visibility":view.visibility()});
@@ -1088,6 +1125,7 @@ async fn describe(
 // meters returned by Guild. One read per distinct visible department, capped.
 async fn limit_details(
     view: &View<'_>,
+    team: Option<&Team>,
     items: &[WorkItem],
     rows: &mut [Value],
     frontend: &str,
@@ -1101,6 +1139,75 @@ async fn limit_details(
         }
         let department_id = item.department_id.clone();
         row["waiting_for_limit"] = json!(true);
+        if let Some(m) = &item.used_up_limit {
+            // This can be an ancestor's budget. A period snapshot alone
+            // cannot identify that budget or the agent that spent it.
+            let scope = match m.reason {
+                StopReason::RunsPerDay | StopReason::SpendPerDay => "deployment",
+                StopReason::SpendPerRoot
+                | StopReason::RunsPerPeriod
+                | StopReason::SpendPerPeriod => {
+                    if m.agent_id.is_some() {
+                        "agent"
+                    } else if m.work_item_id.is_some() {
+                        "work_item"
+                    } else if m.department_id.is_some() {
+                        "department"
+                    } else {
+                        "workspace"
+                    }
+                }
+                _ => "unknown",
+            };
+            let mut entry = json!({"limit":m.reason,"maximum":m.limit,"scope":scope,
+                "room_again":m.resets_at,"work_item":m.work_item_id,"department":m.department_id,"agent":m.agent_id});
+            // Use only labels already visible in the same read. A later
+            // kind of limit must not be attributed to the workspace.
+            if let (Some(id), Some(team)) = (&m.agent_id, team)
+                && scope == "agent"
+            {
+                entry["agent_name"] = json!(agent_name(team, id, &mut incomplete));
+            }
+            if scope == "department"
+                && let Some(team) = team
+                && let Some(dept) = team
+                    .departments
+                    .iter()
+                    .find(|d| Some(&d.id) == m.department_id.as_ref())
+            {
+                entry["department_name"] = json!(label(&dept.name, 80, &mut incomplete));
+            }
+            if let Some(owner) = items
+                .iter()
+                .find(|w| Some(&w.id) == m.work_item_id.as_ref())
+            {
+                entry["work_item_key"] = json!(owner.key);
+            }
+            if let Some(used) = m.used {
+                entry["used"] = json!(used);
+            }
+            if matches!(
+                m.reason,
+                StopReason::SpendPerPeriod | StopReason::SpendPerDay | StopReason::SpendPerRoot
+            ) {
+                entry["unit_millionths"] = json!(text(&view.info().spend_unit, 32));
+            }
+            if m.resets_at.is_none() && scope != "unknown" {
+                entry["waiting_frees_room"] = json!(false);
+            }
+            if scope == "workspace"
+                && m.reason == StopReason::RunsPerPeriod
+                && matches!(view,View::Member(m,_) if m.can_manage)
+            {
+                entry["workspace_settings"] = json!(format!(
+                    "{}/assistant/workspaces?workspace={}",
+                    frontend.trim_end_matches('/'),
+                    view.info().id
+                ));
+            }
+            row["limits_reached"] = json!([entry]);
+            continue;
+        }
         if !meters.contains_key(&department_id) && meters.len() < 4 {
             let q = PeriodUseQuery {
                 department_id: department_id.clone(),
@@ -1146,7 +1253,7 @@ async fn limit_details(
 }
 
 pub(in crate::services::guild) fn work_rows(
-    team: &Team,
+    team: Option<&Team>,
     asks: &[Ask],
     items: &[WorkItem],
     owner: Option<&str>,
@@ -1159,7 +1266,7 @@ pub(in crate::services::guild) fn work_rows(
         let assigned = match &w.assignee {
             Some(Assignee::Agent(id)) => agent(team, id, owner, partial),
             Some(Assignee::Department(id)) => {
-                let dept = team.departments.iter().find(|d| d.id == *id);
+                let dept = team.and_then(|t| t.departments.iter().find(|d| d.id == *id));
                 *partial |= dept.is_none();
                 json!({"department":dept.map(|d|label(&d.name,80,partial))})
             }
@@ -1183,7 +1290,7 @@ pub(in crate::services::guild) fn work_rows(
                 *partial |= !open.iter().any(|q| q.id == *ask_id);
                 json!("decision")
             }
-            Some(WaitFor::Children) => json!("children"),
+            Some(WaitFor::Children { .. }) => json!("children"),
             Some(WaitFor::Unknown) => json!("unknown"),
             None => Value::Null,
         };
@@ -1191,6 +1298,7 @@ pub(in crate::services::guild) fn work_rows(
             .into_iter()
             .map(|q| {
                 let mut row = question(participant(team, owner, &q.to, partial), q, partial);
+                answers::movement(&mut row, q);
                 if let Some((frontend, m)) = personal {
                     inbox::on_item(&mut row, frontend, m, q, w, partial);
                 }
@@ -1211,8 +1319,11 @@ pub(in crate::services::guild) fn work_rows(
             .collect();
         *partial |= dependencies.len() != w.blocked_by.len();
         let mut row = json!({"key":w.key,"title":label(&w.title,180,partial),
-            "status":w.status,"assigned_to":assigned,"holds":w.holds,"dependencies":dependencies,
+            "status":w.status,"closed":crate::services::guild::work_over(w),"assigned_to":assigned,"holds":w.holds,"dependencies":dependencies,
             "not_before":w.not_before,"waiting_for":waiting,"asks":questions});
+        if let Some(until) = &w.unclaimed_until {
+            row["unclaimed_until"] = json!(until);
+        }
         match &w.review {
             ReviewPolicy::None => {}
             ReviewPolicy::Unknown => row["review"] = json!("another kind of review"),
@@ -1232,7 +1343,7 @@ pub(in crate::services::guild) fn work_rows(
                     _ => json!("department lead"),
                 };
                 let round = current.map(|(_, round)| round).or_else(|| {
-                    (!w.status.is_terminal()
+                    (!crate::services::guild::work_over(w)
                         && !matches!(w.waiting_for, Some(WaitFor::Decision { .. })))
                     .then(|| w.revisions_requested.saturating_add(1))
                 });

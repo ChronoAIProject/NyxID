@@ -228,6 +228,7 @@ pub(super) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     let Read {
         q: None,
         status: None,
+        from_comment_id: None,
         view,
         ask: None,
         workspace,
