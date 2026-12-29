@@ -123,6 +123,17 @@ async fn actual_ssh_http_exact_org_connection_asks_then_dispatches_node_key_and_
     let card: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert!(seen.try_recv().is_err());
+    let row = f
+        .state
+        .db
+        .collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
+        .find_one(doc! {"_id":card["acknowledgement_id"].as_str().unwrap()})
+        .await
+        .unwrap()
+        .unwrap();
+    let summary = row.get_str("summary").unwrap();
+    assert!(summary.ends_with("Run a command over SSH on ssh-exact as ubuntu"));
+    assert!(!row.to_string().contains("pwd"));
     let ack = allow(&f, card).await;
     let response = ssh(&f, &id, Some(&ack)).await.unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);

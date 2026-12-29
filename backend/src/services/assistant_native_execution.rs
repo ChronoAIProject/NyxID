@@ -311,6 +311,17 @@ pub async fn ssh_gate(
         .as_object_mut()
         .and_then(|map| map.remove("acknowledgement_id"))
         .and_then(|v| v.as_str().map(str::to_owned));
+    // The command stays out of the card text. Notifications and channels repeat it.
+    let mut summary = format!(
+        "Run a command over SSH on {}",
+        super::assistant_nyxagent::identifier(&connection.slug)
+    );
+    if let Some(user) = arguments["principal"].as_str().filter(|v| !v.is_empty()) {
+        summary.push_str(&format!(
+            " as {}",
+            super::assistant_nyxagent::identifier(user)
+        ));
+    }
     let operation = json!({"kind":"ssh","retry_tool":"nyx__ssh_exec","arguments":super::mcp_service::canonical_sha256(semantic)});
     let mut decision = execution::check(
         &state.db,
@@ -321,7 +332,7 @@ pub async fn ssh_gate(
         &operation,
         acks::ActionFacts::of(acks::OwnerActionClass::Destructive),
         ack.as_deref(),
-        "Execute the approved SSH operation",
+        &summary,
         false,
         None,
         false,
