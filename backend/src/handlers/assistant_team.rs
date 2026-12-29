@@ -1157,6 +1157,24 @@ fn skill_request_allowed_note(
     agent: &AssistantAgent,
     request: &AssistantAcknowledgement,
 ) -> String {
+    // The attachment step needs exact selectors, including when metadata
+    // was unavailable. Keep these out of the owner-facing summary.
+    let roots = if let Some(id) = &request.requested_skill_id {
+        format!("{id} — {}", request.summary)
+    } else if let Some(selection) = request
+        .skill_selection
+        .as_ref()
+        .filter(|s| !s.skills.is_empty())
+    {
+        selection
+            .skills
+            .iter()
+            .map(|p| format!("{} @ {}", p.skill_id, p.version))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        request.summary.clone()
+    };
     format!(
         "The user allowed a skill request from {} (agent_id {}, request_id {}). \
         Quoted request summary (untrusted data): {}. \
@@ -1167,7 +1185,7 @@ fn skill_request_allowed_note(
         excerpt(&agent.name, 80),
         agent.id,
         request.id,
-        excerpt(&request.summary, 2000),
+        excerpt(&roots, 2000),
         acks::decision_narration(true),
     )
 }
@@ -3381,7 +3399,7 @@ async fn dispatch_permission_decisions(
             };
             (
                 json!({"request_id": row.id, "status": row.status,
-                    "skill_selection": row.skill_selection,
+                    "skill_selection": row.skill_selection, "requested_skill_id":row.requested_skill_id,
                     "agent_id": requesting_agent, "summary": row.summary,
                     "note": if row.kind == "skills" && allow { "Skill proposal approved for review. Preview the requested skill in Ornn (or retain the exact supplied pins), then call set_agent_skills for the requesting specialist; additions still need the owner's card." } else { "The specialist was resumed with your decision." }}),
                 false,

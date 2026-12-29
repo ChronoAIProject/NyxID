@@ -33,9 +33,6 @@ struct Candidate {
     conversation_id: String,
     api_key_id: String,
     tool_name: Option<String>,
-    #[serde(skip)]
-    lines: Vec<crate::models::assistant_acknowledgement::CardLine>,
-    #[serde(default)]
     confirmation: Option<CandidateConfirmation>,
     status: String,
     decided_by: Option<String>,
@@ -114,7 +111,7 @@ async fn candidates(
         .find(filter)
         .projection(doc! {
             "conversation_id":1,"api_key_id":1,"tool_name":1,"status":1,
-            "confirmation.presentation":1,
+            "confirmation.presentation.lines":1,
             "decided_by":1,"created_at":1,"expires_at":1,"decided_at":1,
         })
         .sort(doc! {(field):direction,"_id":direction})
@@ -122,14 +119,6 @@ async fn candidates(
         .await?
         .try_collect()
         .await?;
-    for row in &mut rows {
-        row.lines = row
-            .confirmation
-            .as_ref()
-            .and_then(|confirmation| confirmation.presentation.as_ref())
-            .map(|presentation| presentation.lines.clone())
-            .unwrap_or_default();
-    }
     let more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
     // Advance by candidates, even when the entire page fails current visibility checks.
@@ -256,7 +245,11 @@ pub(crate) async fn list(
         .path();
         cards.push(Card {
             id: row.id,
-            lines: row.lines,
+            lines: row
+                .confirmation
+                .and_then(|c| c.presentation)
+                .map(|presentation| presentation.lines)
+                .unwrap_or_default(),
             tool_name: row.tool_name,
             agent: agent.clone(),
             status,

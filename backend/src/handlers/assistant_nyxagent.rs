@@ -1473,7 +1473,9 @@ async fn history_page(
         conversation.message_count = 0;
         conversation.pending_acknowledgements = u32::from(card.status == "pending");
         let mut response = AcknowledgementResponse::for_history(card, &auth, language);
-        response.workspace_arguments = request;
+        // Preserve integer identifiers beyond JavaScript's safe range. Like
+        // organization reviews, the browser displays this JSON verbatim.
+        response.workspace_arguments = request.map(|args| format!("{args:#}"));
         return Ok(Json(HistoryResponse {
             workspace_cards: None,
             conversation,
@@ -2209,7 +2211,7 @@ pub struct MachineContextReviewResponse {
 #[derive(Serialize)]
 pub struct AcknowledgementResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
-    workspace_arguments: Option<Value>,
+    workspace_arguments: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     review_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2301,6 +2303,7 @@ impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
         }
         let status = acknowledgements::presentation_status(&row).to_owned();
         let mut review_ids: Vec<String> = row.service_id.iter().cloned().collect();
+        review_ids.extend(row.requested_skill_id.iter().cloned());
         if let Some(skills) = &row.skill_selection {
             review_ids.extend(skills.skills.iter().map(|p| p.skill_id.clone()));
         }

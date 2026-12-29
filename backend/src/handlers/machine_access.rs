@@ -520,6 +520,44 @@ pub async fn native(
             false
         };
         if !approved {
+            if !chat.is_orchestrator() {
+                if !chat.involved() {
+                    acks::audit_missing_access(
+                        &state.db,
+                        chat,
+                        Some(node),
+                        crate::services::assistant_access_policy::AccessArea::MachineCapabilities
+                            .scope(),
+                    )
+                    .await;
+                    return Ok((
+                        crate::services::assistant_access_policy::missing_access(
+                            crate::services::assistant_access_policy::AccessArea::MachineCapabilities,
+                            Some(&machine.name),
+                            &agent.id,
+                            None,
+                        ),
+                        true,
+                    ));
+                }
+                let routed =
+                    crate::services::assistant_settings_service::get(&state.db, &chat.user_id)
+                        .await
+                        .map(|s| {
+                            chat.access_request_allowed_with_mode(s.specialist_access_requests)
+                        })
+                        .unwrap_or(false);
+                if !routed {
+                    acks::audit_access_request_denied(
+                        &state.db,
+                        chat,
+                        Some(node),
+                        "machine_capabilities",
+                    )
+                    .await;
+                    return Ok((acks::access_request_denied(), true));
+                }
+            }
             use crate::services::assistant_card_text as display;
             let login_scope = selection.saved_login_ids.as_ref().map_or_else(
                 || "inherit the agent's saved-login grants".to_owned(),
@@ -584,42 +622,6 @@ pub async fn native(
                     return Ok((refusal, true));
                 }
             } else {
-                if !chat.involved() {
-                    acks::audit_missing_access(
-                        &state.db,
-                        chat,
-                        Some(node),
-                        crate::services::assistant_access_policy::AccessArea::MachineCapabilities
-                            .scope(),
-                    )
-                    .await;
-                    return Ok((
-                        crate::services::assistant_access_policy::missing_access(
-                            crate::services::assistant_access_policy::AccessArea::MachineCapabilities,
-                            Some(&machine.name),
-                            &agent.id,
-                            None,
-                        ),
-                        true,
-                    ));
-                }
-                let routed =
-                    crate::services::assistant_settings_service::get(&state.db, &chat.user_id)
-                        .await
-                        .map(|s| {
-                            chat.access_request_allowed_with_mode(s.specialist_access_requests)
-                        })
-                        .unwrap_or(false);
-                if !routed {
-                    acks::audit_access_request_denied(
-                        &state.db,
-                        chat,
-                        Some(node),
-                        "machine_capabilities",
-                    )
-                    .await;
-                    return Ok((acks::access_request_denied(), true));
-                }
                 if acks::effective_access_mode(&state.db, chat).await?
                     == crate::models::assistant_settings::AccessMode::Autopilot
                 {

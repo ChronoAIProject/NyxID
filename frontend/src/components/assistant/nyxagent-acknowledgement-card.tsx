@@ -62,12 +62,16 @@ function skillReview(translateUi: typeof translate, row: NyxAgentAcknowledgement
 function RequestDetails({ row }: { readonly row: NyxAgentAcknowledgement }) {
   const { t } = useCardTranslation();
   const ids = new Set([...(row.review_ids ?? []), ...(row.confirmation?.presentation?.identifiers ?? [])]);
-  if (!ids.size && !row.workspace_arguments) return null;
+  if (row.confirmation?.presentation) {
+    for (const service of row.confirmation.key_request?.services ?? []) ids.add(service.slug);
+  }
+  const request = row.status === "pending" ? row.workspace_arguments : undefined;
+  if (!ids.size && !request) return null;
   return <details className="my-2 break-words type-secondary text-muted-foreground">
     <summary className="cursor-pointer type-secondary-emphasis">{t("Details")}</summary>
     {ids.size > 0 && <ul>{[...ids].map(id => <li key={id}><code>{id}</code></li>)}</ul>}
-    {row.workspace_arguments && <pre tabIndex={0} className="max-h-80 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
-      {JSON.stringify(row.workspace_arguments, null, 2)}
+    {request && <pre tabIndex={0} className="max-h-80 overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">
+      {request}
     </pre>}
   </details>;
 }
@@ -190,7 +194,7 @@ export function NyxAgentAcknowledgementCard({
         retired={confirmationsBypassed && acknowledgement.status === "pending"} />
       <RequestDetails row={row} />
       {messagePreview}
-      {key?.services.length ? <KeyServiceAccess services={key.services} t={translateUi} /> : null}
+      {key?.services.length ? <KeyServiceAccess compact={!!row.confirmation?.presentation} services={key.services} t={translateUi} /> : null}
       {row.status === "allowed" && row.automation_update?.stale ? (
         <p role="alert" className="text-13 text-stop">
           {translateUi("This automation changed after this confirmation was requested. This approval can no longer be used.")}
@@ -269,7 +273,7 @@ export function NyxAgentAcknowledgementCard({
       {key && (
         <div className="my-3.5 space-y-3 type-body text-muted-foreground">
           {key.services.length > 0 ? <>
-            <KeyServiceAccess services={key.services} t={translateUi} />
+            <KeyServiceAccess compact={!!acknowledgement.confirmation?.presentation} services={key.services} t={translateUi} />
             <p>{translateUi("This key lasts 90 days and has no machine access.")}</p>
           </> : <p>{translateUi("Issuing the replacement disables the old key immediately. Access and expiry stay the same.")}</p>}
           <p>{translateUi("Allowing prepares a private link. Only you can issue the key there.")}</p>

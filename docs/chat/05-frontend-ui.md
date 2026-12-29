@@ -1452,7 +1452,10 @@ The assistant **Approvals** page combines service requests with the person's
 loaded requests by expiry. History groups decisions and expirations by local
 day. **Open in chat** leads to the source conversation and card or its group,
 including when a different thread received the notification. The chat retains
-its existing review and decision controls. A workspace message card shows
+its existing review and decision controls. A hidden workspace execution
+opens a review with the agent's name and the linked card. It has no composer,
+machine controls or model selector. The full request keeps identifiers and
+available exact arguments under collapsed **Details**. A workspace message card shows
 the recipient, workspace and literal message with spacing and line breaks
 preserved. Long messages use the full review before Allow. Both tabs offer more chat cards
 when the server returns a cursor. A trailing plus on the waiting count marks

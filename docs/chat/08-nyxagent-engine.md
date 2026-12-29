@@ -773,9 +773,11 @@ Waiting and newest creation first for History, with the card UUID breaking
 ties. The cursor advances past filtered rows even on an empty page. Each
 source must pass conversation history access and applicable live group
 participation checks. Hidden collaboration and guest execution are excluded.
-The response contains only card ID, fixed action title, agent label, status,
-creation, expiry and decision times and a server-built review path. Arguments,
-summaries, excerpts, credentials and routing details stay out of the response.
+The response contains the card ID, fixed action title, agent label, status,
+creation, expiry and decision times and a server-built review path. New cards
+can also include the server's [display lines](09-nyxbot-orchestrator.md#access-modes).
+Keep the raw summary, separate identifier list, arguments, excerpts,
+credentials and routing details out of the list response.
 Owner action-card inserts and status changes emit the same metadata-only
 `approvals` event to the acting person. Automatic receipts emit no such event.
 
@@ -939,9 +941,12 @@ for a cached card. Deny stays available. This check uses the stored action
 and authenticated session, independent of client headers and preview fields.
 Drain old decision handlers before relying on the restriction.
 
-History includes all pending and the last 20 decided records, exposing only
+History includes all pending and the last 20 decided records. Core fields are
 `id,kind,status,summary,service_slug,service_name,tool_name,created_at,decided_at,
-expires_at`. The conversation index includes `pending_acknowledgements`. Pending
+expires_at`. The full review can include `review_ids` and optional
+`confirmation.presentation`. Only the private pending
+[workspace review](14-guild.md) can carry `workspace_arguments`.
+The conversation index includes `pending_acknowledgements`. Pending
 cards appear at the transcript tail; expired and cancelled cards stay visible at
 their creation position, and other decided cards become compact status lines at
 the request's timestamp. Allow/Deny are explicit human actions with a 750 ms

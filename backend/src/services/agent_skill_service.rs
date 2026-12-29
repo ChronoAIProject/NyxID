@@ -844,7 +844,7 @@ pub async fn versions(reader: &impl OrnnReader, id: &str, page: u32) -> AppResul
 }
 
 /// Resolve only presentation metadata through this thread's reader. Keep
-/// the exact selector on a miss. Never use the proposed pin's name or infer
+/// named selectors literal. Never use the proposed pin's name or infer
 /// a pin from a version consulted for display.
 pub(crate) async fn review_label(
     reader: &impl OrnnReader,
@@ -871,8 +871,19 @@ pub(crate) async fn review_label(
             .then(|| name.to_owned())
     }
     let suffix = version
-        .map(|v| format!(" @ {}", line(v, 32)))
+        .map(|v| format!(" @ {}", super::assistant_card_text::label(&line(v, 32))))
         .unwrap_or_default();
+    // A specialist can ask by an exact short name instead of a GUID.
+    // This is the selector itself, never the name of a proposed pin.
+    if uuid::Uuid::parse_str(id).is_err()
+        && !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return format!("{}{suffix}", super::assistant_card_text::label(id));
+    }
     let resolved =
         tokio::time::timeout(std::time::Duration::from_secs(2), name(reader, id, version)).await;
     match resolved {

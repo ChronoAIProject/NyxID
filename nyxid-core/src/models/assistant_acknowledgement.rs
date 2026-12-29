@@ -71,6 +71,10 @@ pub struct AssistantAcknowledgement {
     pub operation_contract_digest: Option<String>,
     #[serde(default)]
     pub skill_selection: Option<super::assistant_agent::SkillSelection>,
+    /// Single-root advisory requests keep the exact GUID for NyxBot and
+    /// the owner's Details view when the summary only contains a label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_skill_id: Option<String>,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,

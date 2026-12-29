@@ -1548,6 +1548,7 @@ async fn confirmation_waits_and_resumes(kind: &str) {
             voice_request_id: None,
             continuation_receipt_id: None,
             workspace_origin: None,
+            requested_skill_id: None,
             skill_selection: None,
             operation_selection: None,
             operation_contract_digest: None,

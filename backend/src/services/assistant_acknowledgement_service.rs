@@ -1072,6 +1072,7 @@ async fn record_auto_allowed_from_origin(
         platform: false,
         operation_selection: None,
         operation_contract_digest: None,
+        requested_skill_id: None,
         skill_selection: None,
         requested_turn_id: origin
             .map(|source| source.requested_turn_id.clone())
@@ -3841,6 +3842,12 @@ async fn prepare_request_candidate(
             None
         },
         automation_update: automation_update.filter(|_| request.kind == "action"),
+        requested_skill_id: request
+            .arguments
+            .filter(|_| request.kind == "skills")
+            .and_then(|args| args["skill"].as_str())
+            .filter(|id| Uuid::parse_str(id).is_ok())
+            .map(str::to_owned),
         skill_selection: if request.kind == "skills"
             && request
                 .arguments

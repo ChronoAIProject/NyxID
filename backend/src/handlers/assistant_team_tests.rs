@@ -3325,7 +3325,15 @@ async fn skill_allow_routes_attachment_to_nyxbot_and_deduplicates_requests() {
         assert!(!event.text.contains("expected_revision"));
         assert!(event.text.contains("preview each root"));
         assert!(event.text.chars().count() <= engine::event_text_limit(event));
+        if selection {
+            assert!(
+                event
+                    .text
+                    .contains(args["selection"]["skills"][0]["skill_id"].as_str().unwrap())
+            );
+        }
         let mut roots = card.clone();
+        roots.skill_selection = None;
         roots.summary = (0..16)
             .map(|_| format!("{} @ {}", Uuid::new_v4(), "1".repeat(30) + ".0"))
             .collect::<Vec<_>>()
@@ -3337,6 +3345,11 @@ async fn skill_allow_routes_attachment_to_nyxbot_and_deduplicates_requests() {
         assert!(note.chars().count() <= 3200);
         assert!(note.contains(&roots.summary));
         assert!(note.ends_with(acks::allowed_card_continuation()));
+        let guid = Uuid::new_v4().to_string();
+        roots.requested_skill_id = Some(guid.clone());
+        roots.summary = "Skill unavailable @ 1.0".into();
+        assert!(skill_request_allowed_note(&agent, &roots).contains(&guid));
+        roots.requested_skill_id = None;
         let note = acks::decisions_note(std::slice::from_ref(&card));
         assert!(note.contains("do not request it again"));
         assert!(!note.contains("retry"));

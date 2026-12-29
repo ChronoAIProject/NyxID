@@ -751,8 +751,10 @@ async fn workspace_card_history_omits_execution_reset_and_transcript() {
                 .is_some_and(|s| !s.is_empty())
         );
         assert_eq!(
-            body["acknowledgements"][0]["workspace_arguments"],
-            json!({"service_id":"fixture","enabled":false})
+            body["acknowledgements"][0]["workspace_arguments"]
+                .as_str()
+                .unwrap(),
+            serde_json::to_string_pretty(&json!({"service_id":"fixture","enabled":false})).unwrap()
         );
         assert!(body["conversation"]["context_reset_at"].is_null());
         assert!(body["conversation"]["context_reset_reason"].is_null());

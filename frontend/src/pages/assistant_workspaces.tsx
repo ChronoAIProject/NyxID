@@ -637,7 +637,8 @@ function stopReason(reason: string) {
 }
 
 function needSentence(row: Need) {
-  if (row.kind === "question" || !row.template) return row.sentence;
+  if (row.kind === "question") return row.sentence;
+  if (!row.template) return translateUi(row.sentence);
   const sentence = cardText([{
     template: row.template, name: row.values?.name ?? "", detail: row.values?.detail ?? "",
   }], translateUi);

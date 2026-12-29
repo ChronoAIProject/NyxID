@@ -419,7 +419,7 @@ export const nyxAgentAcknowledgementSchema = skillUpdateSchema.extend({
     supported: z.boolean(), catalog_service_id: z.string().optional(), service_slug: z.string().optional(),
     reason: z.string().optional(), instructions: z.string().optional(),
   }).nullish(),
-  workspace_arguments: z.record(z.string(), z.unknown()).nullish(),
+  workspace_arguments: z.string().nullish(),
   review_ids: z.array(z.string()).optional(),
   creation_turn_id: z.string().nullish(),
   /** The tool call (turn activity) this card or receipt belongs to. */

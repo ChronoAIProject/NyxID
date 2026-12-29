@@ -1381,7 +1381,8 @@ A personal **Review** link opens a card-only history page. The server
 marks the response with `workspace_review`, supplies the thread agent and
 omits private execution history. A signed-in first-party owner can see
 the sealed call's arguments under **Details** only for a live pending action
-that passes the existing review and secret checks. Decided history omits
+that passes the existing review and secret checks. The response carries
+`workspace_arguments` as JSON text so large integers stay exact. Decided history omits
 the arguments. The page keeps the thread out of ordinary lists and skips
 the composer, machine controls, capabilities and model selection. Organization
 reviewers continue to use the separate versioned review endpoint.
@@ -1828,7 +1829,8 @@ decoded arguments (excluding the decision handle and wrapper projection) on
 the run in the card transaction. Bind the record to the owner, run, card and
 call digest. On admission move the approved call to the new run under its own
 binding. Only the live continuation receives the JSON as data in NyxID’s
-marked model context. Keep it out of stored notes, audit, card metadata, logs,
+marked model context. The authenticated owner review described above can
+display the pending arguments. Keep them out of stored notes, audit, stored card metadata, logs,
 exports and workspace messages. Remove it on denial, expiry, supersession,
 redemption or termination. Older cards have only a digest. A call above 32 KiB
 of UTF-8 JSON receives no replay grant. Tell the agent to prepare a smaller

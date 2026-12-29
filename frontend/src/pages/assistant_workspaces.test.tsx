@@ -5192,12 +5192,15 @@ it("translates a file action in Needs you while leaving its path alone", async (
     if (view === "waits") return { items: [], needs_you: { member, partial: false, items: [{
       ...oldPermission, sentence: "Read a file · docs/Read a file",
       template: "{{name}} · {{detail}}", values: { name: "Read a file", detail: "docs/Read a file" },
+    }, {
+      kind: "review", ask_id: askId, item, sentence: "Review the result", created_at: oldPermission.created_at,
     }] } };
   });
   await appI18n.changeLanguage("zh-CN");
   try {
     show();
     expect(await screen.findByText("读取文件 · docs/Read a file")).toBeVisible();
+    expect(screen.getByText("审核结果")).toBeVisible();
   } finally {
     await act(() => appI18n.changeLanguage("en"));
   }

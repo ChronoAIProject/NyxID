@@ -112,6 +112,7 @@ function formatStateField(
   translateUi: typeof translate,
   field: string,
   state: AutomationReviewState,
+  other?: AutomationReviewState,
 ): string {
   switch (field) {
     case "label":
@@ -120,8 +121,11 @@ function formatStateField(
       return state.status === "disabled" ? translateUi("Paused") : translateUi("Active");
     case "schedule":
       return formatSchedule(translateUi, state.schedule);
-    case "agent":
-      return state.agent_name ?? translateUi("Unavailable");
+    case "agent": {
+      const name = state.agent_name || translateUi("Agent unavailable");
+      return other && state.agent_id && state.agent_id !== other.agent_id && state.agent_name === other.agent_name
+        ? `${name} (${state.agent_id})` : name;
+    }
     case "thread_policy":
       switch (state.thread_policy) {
         case "home":
@@ -135,8 +139,13 @@ function formatStateField(
       }
     case "instruction":
       return state.instruction ?? "";
-    case "deliver_to":
-      return formatDeliverTo(translateUi, state.deliver_to);
+    case "deliver_to": {
+      const target = state.deliver_to;
+      const name = formatDeliverTo(translateUi, target);
+      return target?.type === "chat" && other?.deliver_to?.type === "chat" &&
+        target.chat_id !== other.deliver_to.chat_id && name === formatDeliverTo(translateUi, other.deliver_to)
+        ? `${name} (${target.chat_id})` : name;
+    }
     case "overlap":
       return state.overlap === "queue" ? translateUi("Queue one") : translateUi("Skip");
     case "confirmation_policy":
@@ -255,15 +264,18 @@ function ReviewMetaRow({
 
 function ReviewIdentifiers({ review }: { readonly review: NyxAgentAutomationUpdateReview }) {
   const { t: translateUi } = useCardTranslation();
-  const chatIds = [review.current.deliver_to, review.proposed.deliver_to]
-    .filter((destination): destination is Extract<AutomationReviewDeliverTo, { type: "chat" }> => destination?.type === "chat")
-    .map(destination => destination.chat_id)
-    .filter((id, index, all) => all.indexOf(id) === index);
+  const chatIds = new Set<string>();
+  const agentIds = new Set<string>();
+  for (const state of [review.current, review.proposed]) {
+    if (state.deliver_to?.type === "chat") chatIds.add(state.deliver_to.chat_id);
+    if (state.agent_id) agentIds.add(state.agent_id);
+  }
   return <details className="break-words type-secondary text-muted-foreground">
     <summary className="cursor-pointer type-secondary-emphasis">{translateUi("Details")}</summary>
     <dl className="mt-2 space-y-1">
-      <div><dt className="inline">{translateUi("Trigger ID")}: </dt><dd className="inline"><code>{review.trigger_id}</code></dd></div>
-      {chatIds.map(id => <div key={id}><dt className="inline">{translateUi("Chat ID")}: </dt><dd className="inline"><code>{id}</code></dd></div>)}
+      <div><dt className="inline">{translateUi("Trigger ID")} · </dt><dd className="inline"><code>{review.trigger_id}</code></dd></div>
+      {[...agentIds].map(id => <div key={`agent-${id}`}><dt className="inline">{translateUi("Agent")} · </dt><dd className="inline"><code>{id}</code></dd></div>)}
+      {[...chatIds].map(id => <div key={`chat-${id}`}><dt className="inline">{translateUi("Chat ID")} · </dt><dd className="inline"><code>{id}</code></dd></div>)}
     </dl>
   </details>;
 }
@@ -340,11 +352,11 @@ function ReviewDetails({
                   ) : (
                     <span className="break-words">
                       <span className="text-text-tertiary line-through">
-                        {formatStateField(translateUi, field, review.current)}
+                        {formatStateField(translateUi, field, review.current, review.proposed)}
                       </span>
                       {" → "}
                       <span className="text-foreground">
-                        {formatStateField(translateUi, field, review.proposed)}
+                        {formatStateField(translateUi, field, review.proposed, review.current)}
                       </span>
                     </span>
                   )}
@@ -459,11 +471,11 @@ export function AutomationUpdateReviewCard({
               <p key={field} className="truncate">
                 <span className="text-muted-foreground">{fieldLabel(translateUi, field)}: </span>
                 <span className="text-text-tertiary line-through">
-                  {formatStateField(translateUi, field, review.current)}
+                  {formatStateField(translateUi, field, review.current, review.proposed)}
                 </span>
                 {" → "}
                 <span className="text-foreground">
-                  {formatStateField(translateUi, field, review.proposed)}
+                  {formatStateField(translateUi, field, review.proposed, review.current)}
                 </span>
               </p>
             ))}

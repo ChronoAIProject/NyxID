@@ -561,13 +561,17 @@ Skill permission is advisory: allowing `request_agent_skills` does not attach
 content. An owner allow of an involved card queues `skill_request_allowed` on
 the card's `assigned` NyxBot thread (a `group_with_nyxbot` card: NyxBot's home
 thread after a live membership recheck), carrying the immutable agent ID, request ID,
-and a bounded summary listing requested root IDs and versions. The saved
+and a bounded summary listing requested root IDs and versions. For a
+single GUID the optional `requested_skill_id` preserves that selector even
+if the registry has no visible name. For pinned requests use the stored
+selection. The human review puts these IDs in **Details**. The saved
 owner decision retains a durable notification marker until a NyxBot turn
 consumes its event. The assistant sweep retries after restart, routing failure,
 or bounded event-queue eviction; concurrent retries reuse the same event. NyxBot previews
 each root with `preview_agent_skill` to obtain complete pins and calls
 `set_agent_skills` at the current revision, which still raises a
-separate owner attachment card. A NyxBot allow returns the agent ID and summary
+separate owner attachment card. A NyxBot allow returns the agent ID, available
+skill selector or selection, and summary
 directly without a duplicate wake. The specialist must continue without the
 skill, never retry the request after allow, and check `get_agent_skills` later.
 Identical requests within 24 hours return `allowed_pending_attachment` without
