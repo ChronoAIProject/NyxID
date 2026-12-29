@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { arrange } from "./layout";
-import { finishedParts } from "./model";
+import { askedParties, awaitedParts, finishedParts } from "./model";
 import type { TreeItem } from "@/schemas/workspace-map";
 
 const node = (id: string, parent?: string, waits?: string[]) => ({ id, parent, waits, width: 220, height: 125 });
@@ -44,4 +44,35 @@ it("collapses only fully finished parts and never the goal or a cycle", () => {
     ({ id, parent_id, title: id, key: id, status, blocked_by: [], asks: [], handoffs: 0, holds: [] });
   expect([...finishedParts([row("goal"), row("a", "goal"), row("b", "a", "working"), row("c", "a"),
     row("loop", "loop"), row("d", "goal", "failed")])]).toEqual(["c"]);
+});
+
+const plan = (id: string, parent_id?: string, status = "working", more: Partial<TreeItem> = {}): TreeItem =>
+  ({ id, parent_id, title: id, key: id, status, blocked_by: [], asks: [], handoffs: 0, holds: [], ...more });
+
+it("marks the open parts that a waiting lead or a resting NyxID coordinator waits for", () => {
+  const bot = { type: "agent", id: "bot" } as const;
+  const rows = (parent: Partial<TreeItem>, status: string) => [plan("goal", undefined, status, parent),
+    plan("open", "goal"), plan("done", "goal", "completed"), plan("ended", "goal", "unknown", { closed: true }),
+    plan("broken", "goal", "failed"), plan("deep", "open")];
+  const waits = (parent: Partial<TreeItem>, status: string) => [...awaitedParts(rows(parent, status), id => id === "bot")];
+  expect(waits({}, "waiting")).toEqual(["open"]);
+  expect(waits({ holder: bot }, "working")).toEqual(["open"]);
+  expect(waits({ holder: bot, local_working: true }, "working")).toEqual([]);
+  expect(waits({ holder: { type: "agent", id: "elsewhere" } }, "working")).toEqual([]);
+  expect(waits({ holds: ["limit"] }, "waiting")).toEqual([]);
+  expect(waits({ approval_owner: "Sam" }, "waiting")).toEqual([]);
+  expect(waits({ asks: [{ kind: "question", to: { type: "member", id: "me" } }] }, "waiting")).toEqual([]);
+  expect(waits({}, "completed")).toEqual([]);
+});
+
+it("draws a wait line to an awaited part and to everybody who was asked, without moving finished work", () => {
+  const lina = { type: "agent", id: "lina" } as const;
+  const asks = [{ kind: "review", to: lina }, { kind: "question", to: lina }, { kind: "question", to: { type: "member", id: "me" } as const }];
+  const parties = askedParties(plan("part", "goal", "in_review", { asks }));
+  expect(parties.map(p => [p.id, p.kinds])).toEqual([["part/agent:lina", ["review", "question"]], ["part/member:me", ["question"]]]);
+  const graph = arrange([node("goal"), { ...node("part", "goal", parties.map(p => p.id)), awaited: true }, node("done", "goal"),
+    ...parties.map(p => ({ ...node(p.id, "part"), outside: true }))], false);
+  expect(graph.incomplete).toBe(false);
+  expect(graph.edges.map(e => [e.id, e.wait])).toEqual([
+    ["part", true], ["part/part/agent:lina", true], ["part/part/member:me", true], ["done", false]]);
 });

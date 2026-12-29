@@ -31,6 +31,32 @@ export function waiting(asks: Ask[], me: string | null | undefined, who: (a: Act
 
 const legacyDone = new Set(["completed", "canceled", "rejected"]);
 
+// Guild names no reason in the plan. Work that is waiting without an open
+// ask or hold waits for its parts. A NyxID coordinator keeps its run between
+// turns, so it also waits whenever none of its turns is running.
+export function awaitedParts(items: TreeItem[], nyxid: (agent: string) => boolean) {
+  const rows = new Map(items.map(i => [i.id, i]));
+  const waits = (i: TreeItem) => !i.local_working && !i.service_wait && !i.asks.length && !i.asks_left_out &&
+    (i.status === "waiting" ? !i.holds.length && !i.approval_owner && !i.approval_review
+      : i.status === "working" && i.holder?.type === "agent" && !!i.holder.id && nyxid(i.holder.id));
+  return new Set(items.filter(i => {
+    const parent = i.parent_id ? rows.get(i.parent_id) : undefined;
+    return parent && parent !== i && waits(parent) && !(i.closed ?? legacyDone.has(i.status)) && i.status !== "failed";
+  }).map(i => i.id));
+}
+
+// Who a piece of work waits for, once per person or agent.
+export function askedParties(item: TreeItem) {
+  const parties = new Map<string, { to: Actor; kinds: string[] }>();
+  for (const ask of item.asks) {
+    const key = ask.to.type + ":" + (ask.to.id ?? "");
+    const party = parties.get(key) ?? { to: ask.to, kinds: [] };
+    if (!party.kinds.includes(ask.kind)) party.kinds.push(ask.kind);
+    parties.set(key, party);
+  }
+  return [...parties].map(([key, party]) => ({ id: `${item.id}/${key}`, ...party }));
+}
+
 // Only hide whole finished subtrees. A cycle cannot enter the leaf queue.
 export function finishedParts(items: TreeItem[]) {
   const counts = new Map<string, number>();

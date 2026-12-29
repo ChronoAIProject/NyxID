@@ -3824,6 +3824,26 @@ it("shows the actual holder on a department assignment and links only readable b
   expect(screen.queryByText(/map is incomplete/)).toBeNull();
 });
 
+it("draws a wait line from a waiting lead to its open part and from a part to its reviewer", async () => {
+  location.map = "work";
+  const part = item.slice(0, -1) + "6", done = item.slice(0, -1) + "7";
+  mapResponses(view => view === "work_tree" ? { as_of: position, partial: false, left_out: 0,
+    root_id: item, agents: [mapLead, mapAgent], outside: [], items: [
+      { ...entry, status: "waiting", holder: lead, assignee: lead, asks: [], handoffs: 0 },
+      { ...entry, id: part, key: "PR-43", title: "Write the text", parent_id: item, status: "in_review", assignee: editor,
+        asks: [{ kind: "review", to: lead }], handoffs: 0 },
+      { ...entry, id: done, key: "PR-44", title: "Collect facts", parent_id: item, status: "completed", assignee: editor, asks: [], handoffs: 0 },
+    ] } : undefined);
+  show();
+  await screen.findByText("Write the text");
+  const map = screen.getByRole("region", { name: "Map" });
+  const lines = [...map.querySelectorAll("svg path[marker-end]")].map(line => line.hasAttribute("stroke-dasharray"));
+  expect(lines).toEqual([true, true, false]);
+  const asked = screen.getByText("Review the result", { selector: "span.block" }).closest("article")!;
+  expect(asked).toHaveTextContent("Pixel");
+  expect(screen.queryByText(/map is incomplete/)).toBeNull();
+});
+
 it("opens the conversation on the Map only after selecting its item", async () => {
   location.map = "work";
   mapResponses(view => view === "work_tree" ? { as_of: position, partial: false, left_out: 0,

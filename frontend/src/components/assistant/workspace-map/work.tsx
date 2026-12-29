@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
-import { ArrowRightLeft, CheckCircle2, Circle, CircleAlert, CircleDot, Clock3, FileCheck2, GitFork, Link2, MessageCircleQuestion } from "lucide-react";
+import { ArrowRightLeft, CheckCircle2, Circle, CircleAlert, CircleDot, Clock3, FileCheck2, GitFork, Link2, MessageCircleQuestion, UserRound } from "lucide-react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Actor } from "@/schemas/assistant_workspaces";
 import type { Named, TreeItem, WorkTree } from "@/schemas/workspace-map";
@@ -8,7 +8,7 @@ import { AssistantButton as Button } from "../ui/button";
 import { Canvas, card, focus } from "./canvas";
 import type { Vertex } from "./layout";
 import { WorkReview } from "../workspace-reviews";
-import { finishedParts, myAsk, waiting } from "./model";
+import { askedParties, awaitedParts, finishedParts, myAsk, waiting } from "./model";
 import { Capacity, ServiceWait } from "../workspace-capacity";
 import type { Board } from "@/hooks/use-assistant-workspaces";
 import { WorkspaceMessages } from "../workspace-messages";
@@ -37,6 +37,8 @@ export function WorkDiagram({ pages, owners, board, writable, workspace, outline
   const agents = new Map(pages.flatMap(p => p.agents).map(a => [a.id, a]));
   const outside = new Map(pages.flatMap(p => p.outside).map(a => [a.id, a]));
   const finished = finishedParts(rows);
+  const awaited = awaitedParts(rows, id => !!agents.get(id)?.chat);
+  const asked = new Map<string, ReturnType<typeof askedParties>[number]>();
   const nodes: Vertex[] = [];
   const added = new Set<string>();
   const parents = new Set(rows.map(i => i.parent_id));
@@ -48,8 +50,13 @@ export function WorkDiagram({ pages, owners, board, writable, workspace, outline
   for (const i of items.values()) {
     if (!visible(i.id)) continue;
     if (i.id !== root && !i.parent_id) missing = true;
+    const parties = askedParties(i);
     nodes.push({ id: i.id, parent: i.parent_id, width: i.id === root ? 306 : 292, height: (i.local_wait ? 226 : 146) + (canReview(i) ? 38 : 0) + (i.service_wait ? 46 : 0) + (owners?.has(i.holder?.id ?? "") || owners?.has(i.assignee?.id ?? "") ? 22 : 0),
-      waits: i.blocked_by.filter(visible) });
+      awaited: awaited.has(i.id), waits: [...i.blocked_by.filter(visible), ...parties.map(p => p.id)] });
+    for (const party of parties) {
+      asked.set(party.id, party);
+      nodes.push({ id: party.id, parent: i.id, width: 220, height: 66, outside: true });
+    }
     for (const id of i.blocked_by) {
       if (items.has(id) || added.has(id) || !outside.has(id)) continue;
       added.add(id);
@@ -62,6 +69,19 @@ export function WorkDiagram({ pages, owners, board, writable, workspace, outline
     return row.blocked_by.map(id => items.get(id)?.key ?? outside.get(id)?.key ?? t("Details unavailable")).join(", ");
   }
   function render(id: string) {
+    const party = asked.get(id);
+    if (party) {
+      const name = who(party.to);
+      const agent = party.to.type === "agent" && party.to.id ? agents.get(party.to.id) : undefined;
+      return <article className="flex h-full items-center gap-2 rounded-[14px] border border-dashed border-ask bg-box px-3 py-2 type-secondary">
+        {agent ? <Avatar agent={{ ...agent, kind: agent.chat?.kind }} small /> : <UserRound aria-hidden className="size-4 shrink-0 text-ask" />}
+        <span className="min-w-0">
+          <span className={`block type-secondary-emphasis text-ask ${outline ? "" : "truncate"}`} title={name}>
+            {name}</span>
+          <span className="block truncate text-text-tertiary">{party.kinds.map(label).join(" · ")}</span>
+        </span>
+      </article>;
+    }
     const item = items.get(id);
     if (!item) {
       const out = outside.get(id)!;
