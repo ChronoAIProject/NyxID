@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use bson::doc;
 use chrono::Utc;
+use guild_client::contract::ids::RuntimeId;
 use jsonwebtoken::{Algorithm, Header, Validation};
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,7 @@ pub struct Config {
     request_client: Option<String>,
     request_operator_role: Option<String>,
     operator_role: Option<String>,
+    cma_runtime: Option<RuntimeId>,
     http: reqwest::Client,
     // Per configured address. A version never conveys user authority.
     contract: std::sync::Arc<
@@ -55,8 +57,9 @@ pub struct Config {
 
 impl Config {
     pub fn from_env(worker: Option<&super::guild::Config>) -> Option<Self> {
+        let worker = worker?;
         let mut config = Self::new(
-            worker?.url.as_str(),
+            worker.url.as_str(),
             std::env::var("GUILD_WORKSPACES_CLIENT_ID").ok()?,
             std::env::var("GUILD_INTROSPECTION_CLIENT_ID").ok()?,
         )?;
@@ -75,6 +78,10 @@ impl Config {
             .filter(|id| Some(id) != config.answer_client.as_ref());
         config.request_operator_role = Self::role("GUILD_REQUEST_OPERATOR_ROLE");
         config.operator_role = Self::erasure_operator_role();
+        config.cma_runtime = std::env::var("GUILD_CMA_RUNTIME_ID")
+            .ok()
+            .filter(|id| id != &worker.runtime_id)
+            .and_then(|id| RuntimeId::try_from(id).ok());
         Some(config)
     }
 
@@ -121,6 +128,7 @@ impl Config {
             request_client: None,
             request_operator_role: None,
             operator_role: None,
+            cma_runtime: None,
             contract: Default::default(),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())

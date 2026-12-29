@@ -724,7 +724,12 @@ async fn every_changing_account_tool_has_a_card_summary() {
             // exercises attachment copying through AccountTools against a loopback mock.
             if super::assistant_cma_tools::owns(name) {
                 assert!(
-                    ["cma_save_attachment"].contains(name),
+                    [
+                        "cma_save_attachment",
+                        "approve_cma_access_request",
+                        "deny_cma_access_request"
+                    ]
+                    .contains(name),
                     "no dedicated CMA card summary case for {name}"
                 );
                 continue;
@@ -1729,3 +1734,6 @@ async fn collaboration_guest_enable_always_requires_exact_owner_delegation_card(
     );
     f.state.db.drop().await.unwrap();
 }
+
+#[path = "assistant_cma_access_tests.rs"]
+mod cma_access;

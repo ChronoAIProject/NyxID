@@ -216,7 +216,10 @@ impl Transport for StandIn {
         let headers = request.headers();
         let mut count = 0;
         if !cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
-            assert!(headers[header::USER_AGENT] == "nyxid-client/0.5.0");
+            assert_eq!(
+                headers[header::USER_AGENT],
+                concat!("nyxid-client/", env!("CARGO_PKG_VERSION"))
+            );
             count += 1;
         }
         if let Some(bearer) = step.bearer {

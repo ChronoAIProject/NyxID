@@ -101,6 +101,13 @@ pub struct Callback {
     code: Option<Secret>,
     state: Option<Secret>,
     error: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    iss: Option<String>,
+}
+
+// An absent parameter is allowed. An explicit null is not a string.
+fn present_string<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(from).map(Some)
 }
 
 /// Somebody who has just signed in.
@@ -137,6 +144,8 @@ pub struct Person {
     pub email_verified: bool,
     /// The address of their picture.
     pub picture: Option<String>,
+    /// When the ID token expires, in seconds since 1970.
+    pub expires: i64,
 }
 
 impl Person {
@@ -149,6 +158,7 @@ impl Person {
             email: None,
             email_verified: false,
             picture: None,
+            expires: 0,
         }
     }
 }
@@ -232,7 +242,11 @@ pub struct Expected<'a> {
 struct IdClaims {
     iss: String,
     iat: i64,
+    exp: i64,
     sub: String,
+    aud: serde_json::Value,
+    #[serde(default, deserialize_with = "present_string")]
+    azp: Option<String>,
     nonce: Option<String>,
     at_hash: Option<String>,
     #[serde(default, deserialize_with = "name")]
@@ -301,6 +315,15 @@ pub fn verify_id_token(
         return Err(Refusal::Issuer);
     }
     let claims: IdClaims = keys.claims(&id, token, &[client_id], issuers)?;
+    // The signature check already requires the client among the audiences.
+    let several = claims.aud.as_array().is_some_and(|all| all.len() > 1);
+    if claims
+        .azp
+        .as_deref()
+        .map_or(several, |party| party != client_id)
+    {
+        return Err(Refusal::Audience);
+    }
     rules::started(Some(claims.iat as f64), now())?;
     if let Some(expected) = nonce
         && !claims
@@ -325,6 +348,7 @@ pub fn verify_id_token(
         email: claims.email,
         email_verified: claims.email_verified == Some(true),
         picture: claims.picture,
+        expires: claims.exp,
     })
 }
 
@@ -385,6 +409,11 @@ impl NyxId {
         let state = callback.state.ok_or(Refusal::State)?;
         if !same(state.expose(), memory.state.expose()) {
             return Err(Refusal::State.into());
+        }
+        if let Some(issuer) = callback.iss
+            && !self.0.issuers.contains(&issuer)
+        {
+            return Err(Refusal::Issuer.into());
         }
         match callback.error.as_deref() {
             None => {}

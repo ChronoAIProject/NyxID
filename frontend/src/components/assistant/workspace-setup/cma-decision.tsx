@@ -20,6 +20,7 @@ const preview = z.object({
   action: z.enum(["link", "renew", "stop", "unlink"]),
   expires_at: z.string().datetime({ offset: true }).nullable(),
   closed: z.boolean().optional(), stopping: z.boolean().optional(), unavailable: z.boolean().optional(),
+  connects: z.boolean().optional(),
   active_until: z.string().datetime({ offset: true }).nullable(),
   review: z.string().length(64), button: z.boolean(), can_confirm: z.boolean(),
 });
@@ -93,7 +94,7 @@ export function CmaDecision({ id, conversation, deny, disabled, onResult }: Prop
   return <section className="space-y-3 rounded-xl border border-line bg-box p-4 type-body [overflow-wrap:anywhere]">
     <h3 className="type-section-heading"><bdi>{row.agent_name}</bdi> · <bdi>{row.workspace_name}</bdi></h3>
     {giving && row.expires_at && row.can_confirm ? <>
-      <CmaTerms preset={row.preset} />
+      <CmaTerms preset={row.preset} connects={row.connects} />
       {row.can_confirm && <Label className="flex items-start gap-2">
         <Checkbox disabled={busy || !row.preset} checked={accepted === row.review}
           onCheckedChange={value => accept(value === true ? row.review : undefined)} />
