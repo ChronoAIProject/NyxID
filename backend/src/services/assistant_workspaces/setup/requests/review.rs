@@ -1,5 +1,5 @@
 use super::*;
-use guild_client::contract::common::ExternalIdQuery;
+use guild_client::contract::common::{ExternalIdQuery, HIGHEST};
 use operations::Resource;
 
 #[derive(Deserialize)]
@@ -9,18 +9,73 @@ pub(crate) enum Decision {
     Decline,
 }
 
-fn label(name: String) -> Result<String> {
-    if !schema::valid_department_text(&name, 100)
-        || name.contains("whsec_")
-        || guild_client::contract::common::name_problem(&name).is_some()
-    {
-        return Err(Error::Unavailable);
+fn label(name: &str) -> bool {
+    schema::valid_department_text(name, 100)
+        && !name.contains("whsec_")
+        && guild_client::contract::common::name_problem(name).is_none()
+}
+
+// Session failures must still reject the review. A failed Guild read blocks
+// approval of this list but leaves the owner free to reload or decline it.
+async fn read<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    person: Person,
+    call: operations::Call,
+) -> Result<Option<T>> {
+    let bearer = person.bearer(state).await?;
+    Ok(call
+        .send_with(bearer)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()))
+}
+
+async fn name(
+    state: &AppState,
+    person: Person,
+    call: operations::Call,
+    expected: &str,
+) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Named {
+        id: String,
+        name: String,
     }
-    Ok(name)
+    Ok(read::<Named>(state, person, call)
+        .await?
+        .filter(|r| r.id == expected && label(&r.name))
+        .map(|r| r.name))
 }
 
 async fn resolve(state: &AppState, person: Person, entry: &mut Entry) -> Result<()> {
+    let mut unreadable = Vec::new();
+    if let Target::PutConnection { workspace_id, .. }
+    | Target::CreateDepartment { workspace_id }
+    | Target::UpdateDepartment { workspace_id, .. } = &entry.target
+    {
+        let call = operations::call(state, "getWorkspace", Some(workspace_id), None)?;
+        match name(state, person, call, workspace_id.as_str()).await? {
+            Some(name) => entry.review["workspace_name"] = json!(name),
+            None => unreadable.push("workspace"),
+        }
+    }
     match &entry.target {
+        Target::RotateRuntimeSecret { runtime_id }
+        | Target::PutConnection {
+            runtime_id: RuntimeRef::Id(runtime_id),
+            ..
+        } => {
+            let call = operations::call(
+                state,
+                "getRuntime",
+                None,
+                Some(Resource::Runtime(runtime_id)),
+            )?;
+            match name(state, person, call, runtime_id.as_str()).await? {
+                Some(name) => entry.review["runtime_name"] = json!(name),
+                None => unreadable.push("runtime"),
+            }
+        }
         Target::PutConnection {
             runtime_id: RuntimeRef::External { external_id },
             ..
@@ -30,7 +85,6 @@ async fn resolve(state: &AppState, person: Person, entry: &mut Entry) -> Result<
                 external_id: Some(external_id.clone()),
                 ..Default::default()
             });
-            let bytes = call.send_with(person.bearer(state).await?).await?;
             #[derive(Deserialize)]
             struct Runtime {
                 id: RuntimeId,
@@ -42,15 +96,19 @@ async fn resolve(state: &AppState, person: Person, entry: &mut Entry) -> Result<
             struct Page {
                 items: Vec<Runtime>,
             }
-            let page: Page = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
             let owner = person.user.to_string();
-            let owned = page.items.into_iter().find(|r| {
-                r.owner_subject.as_ref() == Some(&owner)
-                    && r.external_id.as_ref() == Some(external_id)
+            let owned = read::<Page>(state, person, call).await?.and_then(|page| {
+                page.items.into_iter().find(|r| {
+                    r.owner_subject.as_ref() == Some(&owner)
+                        && r.external_id.as_ref() == Some(external_id)
+                })
             });
             entry.review["runtime"] = match owned {
-                Some(r) => json!({"source":"owned","name":label(r.name)?,"id":r.id}),
-                None => json!({"source":"missing"}),
+                Some(r) if label(&r.name) => json!({"source":"owned","name":r.name,"id":r.id}),
+                _ => {
+                    unreadable.push("runtime");
+                    json!({"source":"missing"})
+                }
             };
         }
         Target::UpdateDepartment {
@@ -64,25 +122,27 @@ async fn resolve(state: &AppState, person: Person, entry: &mut Entry) -> Result<
                 Some(workspace_id),
                 Some(Resource::Department(department_id)),
             )?;
-            let bytes = match call.send_with(person.bearer(state).await?).await {
-                Err(Error::Missing) => return Ok(()),
-                other => other?,
-            };
             #[derive(Deserialize)]
             struct Department {
                 id: DepartmentId,
                 name: String,
                 revision: Revision,
             }
-            let current: Department =
-                serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
-            if &current.id != department_id {
-                return Err(Error::Unavailable);
+            if let Some(current) = read::<Department>(state, person, call).await?
+                && &current.id == department_id
+                && label(&current.name)
+                && (1..=HIGHEST).contains(&current.revision.0)
+            {
+                entry.review["current_revision"] = json!(current.revision);
+                entry.review["department_name"] = json!(current.name);
+            } else {
+                unreadable.push("department");
             }
-            entry.review["current_revision"] = json!(current.revision);
-            entry.review["department_name"] = json!(label(current.name)?);
         }
         _ => {}
+    }
+    if !unreadable.is_empty() {
+        entry.review["unreadable"] = json!(unreadable);
     }
     Ok(())
 }
@@ -93,7 +153,14 @@ fn view(row: &Approval, data: &Payload, link: Option<&str>) -> Result<Value> {
         let mut item = json!(entry.target);
         item["body"] = serde_json::from_str(&entry.body).map_err(|_| Error::Unavailable)?;
         item["status"] = json!(entry.outcome.status());
-        for field in ["runtime", "current_revision", "department_name"] {
+        for field in [
+            "workspace_name",
+            "runtime_name",
+            "runtime",
+            "current_revision",
+            "department_name",
+            "unreadable",
+        ] {
             if let Some(value) = entry.review.get(field) {
                 item[field] = value.clone();
             }
@@ -112,7 +179,7 @@ fn view(row: &Approval, data: &Payload, link: Option<&str>) -> Result<Value> {
         && !data
             .entries
             .iter()
-            .any(|e| e.review["runtime"]["source"] == "missing")
+            .any(|e| e.review.get("unreadable").is_some())
     {
         view["digest"] = json!(canonical_digest(&view));
     }
@@ -151,7 +218,8 @@ pub(crate) async fn page(
         for entry in &mut data.entries {
             resolve(state, person, entry).await?;
             if let Target::UpdateDepartment { revision, .. } = &entry.target
-                && entry.review["current_revision"].as_u64() != Some(revision.0)
+                && let Some(current) = entry.review["current_revision"].as_u64()
+                && current != revision.0
             {
                 changed = true;
             }

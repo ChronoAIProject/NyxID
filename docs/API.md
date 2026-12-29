@@ -10865,17 +10865,22 @@ Only a first-party human session can use these private, uncached routes.
 * `GET /api/v1/assistant/nyxagent/workspaces/requests/{id}` returns the
   request ID, status, expiry, requester (kind, ID and name) and ordered
   `requests`. Each entry includes its operation, path IDs, applicable
-  revision, reviewed body fields and delivery status. An external runtime
-  reference has a `runtime` with source `new`, `owned` or `missing`. An owned
-  runtime includes its ID and name. Department changes include the current
-  revision and name when available. A missing runtime prevents approval.
-  The page receives no service answers.
+  revision, reviewed body fields and delivery status. Waiting reviews
+  include `workspace_name` beside a workspace ID and `runtime_name` beside
+  a direct runtime ID. An external reference has a `runtime` with source
+  `new`, `owned` or `missing`. An owned runtime includes its ID and name.
+  Department updates include `current_revision` and `department_name`.
+  If a target cannot be read safely, the entry lists its kind in
+  `unreadable` (`workspace`, `runtime` or `department`, omitted when empty).
+  The request stays waiting without a digest. The owner can reload or
+  decline it. The page receives no service answers.
 * `POST /api/v1/assistant/nyxagent/workspaces/requests/{id}/decide` takes
   `{"decision":"approve","digest":"…"}` or `{"decision":"decline"}` and
   returns the same review shape. One decision covers the whole list.
-  Approve requires the digest from the current review. A changed review
-  requires a fresh read. A changed department revision ends the request
-  with `revision_changed`. Unknown and other owners’ IDs return 404.
+  Approve requires a digest and a fresh resolution of every target under
+  the owner’s sign-in. A name change invalidates the digest. A verified
+  department revision mismatch at review or approval ends the request as
+  `failed` with `revision_changed`. Unknown and other owners’ IDs return 404.
 
 ## Workspace templates
 

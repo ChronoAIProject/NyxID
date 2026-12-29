@@ -115,6 +115,34 @@ impl Case {
             server,
         }
     }
+    async fn target(&self, route: String, body: Value) {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&self.server)
+            .await;
+    }
+    async fn names(&self) {
+        self.target(
+            format!("/v1/workspaces/{WS}"),
+            json!({"id":WS,"name":"Studio"}),
+        )
+        .await;
+        self.target(
+            format!("/v1/runtimes/{RT}"),
+            json!({"id":RT,"name":"Laptop"}),
+        )
+        .await;
+    }
+    async fn writes(&self) -> Vec<wiremock::Request> {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .collect()
+    }
     async fn submit(&self, requests: Value) -> Result<Value> {
         let raw = RawValue::from_string(json!({"requests":requests}).to_string()).unwrap();
         post(&self.state, &self.app, Some("same"), Some(&raw)).await
@@ -382,6 +410,7 @@ fn runtime_answer() -> Value {
 #[tokio::test]
 async fn ordered_once_stop_at_refusal_and_take_secret_atomically() {
     let c = Case::new().await;
+    c.names().await;
     Mock::given(method("POST"))
         .and(path("/v1/runtimes"))
         .respond_with(ResponseTemplate::new(201).set_body_json(runtime_answer()))
@@ -419,7 +448,7 @@ async fn ordered_once_stop_at_refusal_and_take_secret_atomically() {
         c.submit(json!([create()])).await,
         Err(Error::Conflict)
     ));
-    let requests = c.server.received_requests().await.unwrap();
+    let requests = c.writes().await;
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].headers["idempotency-key"], format!("{id}-1"));
     assert_eq!(requests[1].headers["idempotency-key"], format!("{id}-2"));
@@ -604,7 +633,7 @@ async fn lost_response_restarts_from_sealed_bytes_and_rechecks_current_entry_and
         c.wake(&id).await;
         assert_eq!(check().await["active"], false);
         if !enabled {
-            assert_eq!(c.server.received_requests().await.unwrap().len(), 1);
+            assert_eq!(c.writes().await.len(), 1);
         }
     }
     let sent = c.server.received_requests().await.unwrap();
@@ -753,6 +782,7 @@ async fn approval_ends_even_when_delivery_is_disabled_and_never_restarts() {
 #[tokio::test]
 async fn successful_replay_after_start_cutoff_keeps_the_answer_and_stops_the_suffix() {
     let c = Case::new().await;
+    c.names().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(503))
         .up_to_n_times(1)
@@ -784,7 +814,7 @@ async fn successful_replay_after_start_cutoff_keeps_the_answer_and_stops_the_suf
     assert_eq!(answer["reason_code"], APPROVAL_EXPIRED);
     assert_eq!(answer["results"][0]["answer"], runtime_answer());
     assert_eq!(answer["results"][1]["status"], "not_sent");
-    assert_eq!(c.server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(c.writes().await.len(), 2);
 }
 
 #[tokio::test]
@@ -867,6 +897,7 @@ async fn late_success_keeps_seven_days_from_completion_and_reads_check_expiry_be
 #[tokio::test]
 async fn seven_day_unknown_outcome_never_becomes_a_refusal_or_restarts() {
     let c = Case::new().await;
+    c.names().await;
     Mock::given(method("POST"))
         .respond_with(refusal(409, "idempotency_in_flight"))
         .mount(&c.server)
@@ -890,7 +921,7 @@ async fn seven_day_unknown_outcome_never_becomes_a_refusal_or_restarts() {
     let progress = c.result(&id).await;
     assert_eq!(progress["status"], "sending");
     assert_eq!(progress["results"][0]["status"], "in_progress");
-    assert_eq!(c.server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(c.writes().await.len(), 1);
     let mut row = load(&c.state, &c.person.user.to_string(), &id, None)
         .await
         .unwrap();
@@ -909,12 +940,13 @@ async fn seven_day_unknown_outcome_never_becomes_a_refusal_or_restarts() {
     assert_remaining(&answer, 7);
     assert_eq!(answer["results"][0]["status"], "outcome_unknown");
     assert_eq!(answer["results"][1]["status"], "not_sent");
-    assert_eq!(c.server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(c.writes().await.len(), 1);
 }
 
 #[tokio::test]
 async fn own_runtime_only_and_review_digest_binds_resolution() {
     let c = Case::new().await;
+    c.names().await;
     let id = c.start(json!([connect()])).await;
     for owner in ["other".to_string(), c.person.user.to_string()] {
         Mock::given(method("GET")).and(path("/v1/runtimes")).and(wiremock::matchers::query_param("external_id","desk"))
@@ -923,10 +955,11 @@ async fn own_runtime_only_and_review_digest_binds_resolution() {
     }
     let missing = c.review(&id).await;
     assert_eq!(missing["requests"][0]["runtime"]["source"], "missing");
+    assert_eq!(missing["requests"][0]["unreadable"], json!(["runtime"]));
     assert!(missing.get("digest").is_none());
     let view = c.review(&id).await;
     assert_eq!(view["requests"][0]["runtime"]["name"], "My laptop");
-    Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{"id":RT,"external_id":"desk","name":"Renamed","owner_subject":c.person.user}]}))).mount(&c.server).await;
+    Mock::given(method("GET")).and(path("/v1/runtimes")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{"id":RT,"external_id":"desk","name":"Renamed","owner_subject":c.person.user}]}))).mount(&c.server).await;
     let old = Decision::Approve {
         digest: view["digest"].as_str().unwrap().into(),
     };
@@ -944,11 +977,139 @@ async fn own_runtime_only_and_review_digest_binds_resolution() {
 }
 
 #[tokio::test]
+async fn review_binds_workspace_and_direct_runtime_names_again_at_approval() {
+    let c = Case::new().await;
+    let mut direct = connect();
+    direct["runtime_id"] = json!(RT);
+    let id = c
+        .start(json!([direct, {"operation":"rotateRuntimeSecret","runtime_id":RT,"body":{}}]))
+        .await;
+    c.names().await;
+    let view = c.review(&id).await;
+    let entries = &view["requests"];
+    assert_eq!(entries[0]["workspace_name"], "Studio");
+    assert_eq!(entries[0]["workspace_id"], WS);
+    for index in [0, 1] {
+        assert_eq!(entries[index]["runtime_name"], "Laptop");
+        assert_eq!(entries[index]["runtime_id"], RT);
+        assert!(entries[index].get("unreadable").is_none());
+    }
+    for (workspace, runtime) in [("Renamed", "Laptop"), ("Studio", "Another")] {
+        c.server.reset().await;
+        c.target(
+            format!("/v1/workspaces/{WS}"),
+            json!({"id":WS,"name":workspace}),
+        )
+        .await;
+        c.target(
+            format!("/v1/runtimes/{RT}"),
+            json!({"id":RT,"name":runtime}),
+        )
+        .await;
+        let old = Decision::Approve {
+            digest: view["digest"].as_str().unwrap().into(),
+        };
+        assert!(matches!(
+            page(&c.state, c.person, &id, Some(old)).await,
+            Err(Error::Changed)
+        ));
+        assert!(c.writes().await.is_empty());
+        assert_eq!(c.result(&id).await["status"], "waiting");
+    }
+}
+
+#[tokio::test]
+async fn unreadable_targets_block_approval_until_reloaded_without_changing_revision() {
+    let c = Case::new().await;
+    let mut direct = connect();
+    direct["runtime_id"] = json!(RT);
+    let id = c.start(json!([direct, update()])).await;
+    let department = format!("/v1/workspaces/{WS}/departments/{DEPT}");
+    let good = json!({"id":DEPT,"name":"Review","revision":3});
+    c.names().await;
+    c.target(department.clone(), good.clone()).await;
+    let view = c.review(&id).await;
+    let digest = view["digest"].as_str().unwrap();
+    c.server.reset().await;
+    c.target(
+        format!("/v1/workspaces/{WS}"),
+        json!({"id":WS,"name":"Bad\u{e0061}"}),
+    )
+    .await;
+    c.target(
+        format!("/v1/runtimes/{RT}"),
+        json!({"id":"wrong","name":"Laptop"}),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(department.clone()))
+        .respond_with(refusal(404, "not_found"))
+        .mount(&c.server)
+        .await;
+    let blocked = c.review(&id).await;
+    assert_eq!(blocked["status"], "waiting");
+    assert!(blocked.get("digest").is_none());
+    assert!(!blocked.to_string().contains("Bad"));
+    assert_eq!(
+        blocked["requests"][0]["unreadable"],
+        json!(["workspace", "runtime"])
+    );
+    assert_eq!(
+        blocked["requests"][1]["unreadable"],
+        json!(["workspace", "department"])
+    );
+    assert!(matches!(
+        page(
+            &c.state,
+            c.person,
+            &id,
+            Some(Decision::Approve {
+                digest: digest.into()
+            })
+        )
+        .await,
+        Err(Error::Changed)
+    ));
+    assert!(c.writes().await.is_empty());
+    c.server.reset().await;
+    c.names().await;
+    for response in [
+        refusal(403, "forbidden"),
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(200).set_body_json(json!({"id":DEPT,"name":"Review","revision":0})),
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"id":DEPT,"name":"Bad\u{202e}","revision":4})),
+        ResponseTemplate::new(200).set_body_json(json!({"id":DEPT,"revision":4})),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(department.clone()))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&c.server)
+            .await;
+        let review = c.review(&id).await;
+        assert_eq!(review["status"], "waiting");
+        assert_eq!(review["requests"][1]["unreadable"], json!(["department"]));
+        assert!(review.get("digest").is_none());
+    }
+    c.target(department, good).await;
+    assert_eq!(c.review(&id).await, view);
+    c.server.reset().await;
+    let declined = page(&c.state, c.person, &id, Some(Decision::Decline))
+        .await
+        .unwrap();
+    assert_eq!(declined["status"], "declined");
+    assert!(c.writes().await.is_empty());
+}
+
+#[tokio::test]
 async fn changed_department_revision_prevents_approval_or_stops_delivery() {
     for revision in [3, 4] {
         let c = Case::new().await;
         let id = c.start(json!([update()])).await;
+        c.names().await;
         Mock::given(method("GET"))
+            .and(path(format!("/v1/workspaces/{WS}/departments/{DEPT}")))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"id":DEPT,"name":"Review","revision":revision})),
@@ -1106,6 +1267,7 @@ async fn proxy_only_key_uses_http_routes_and_never_receives_page_content() {
 #[tokio::test]
 async fn full_department_answer_without_secret_and_rotation_secret_only_once() {
     let c = Case::new().await;
+    c.names().await;
     let create = json!({"operation":"createDepartment","workspace_id":WS,
         "body":{"name":"Review","instructions":"Read all fields.","routing":"open",
         "leader":{"type":"agent","id":"agt_00000000000000000000000000"}}});
@@ -1135,12 +1297,13 @@ async fn full_department_answer_without_secret_and_rotation_secret_only_once() {
     assert!(next["results"][0].get("secret_read").is_none());
     assert_eq!(next["results"][1]["secret_read"], true);
     assert!(!next.to_string().contains("temporary"));
-    assert_eq!(c.server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(c.writes().await.len(), 2);
 }
 
 #[tokio::test]
 async fn reading_a_secret_while_the_next_answer_arrives_preserves_both_updates() {
     let c = Case::new().await;
+    c.names().await;
     let id = c.start(json!([create(), connect()])).await;
     c.approve(&id).await;
     let mut row = load(&c.state, &c.person.user.to_string(), &id, None)

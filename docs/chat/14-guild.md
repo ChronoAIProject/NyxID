@@ -918,9 +918,12 @@ and template attribution.
 Bind the caller’s kind, ID and name at submission. Seal the targets, exact
 body bytes, return link and later results together in `workspace_requests`.
 Render the review from the sealed bytes. Resolve external IDs only from a
-preceding registration or the signed-in person’s own runtime. Check the
-department revision, resolve the targets again and compare the review
-digest at approval. Fence the decision against erasure and recheck the
+preceding registration or the signed-in person’s own runtime. Read workspace,
+runtime and department names with the owner’s sign-in and verify the IDs.
+Bind the names and current department revision into the review digest.
+An unreadable target blocks approval until a fresh review succeeds. Only
+a verified revision mismatch ends review. Resolve the targets again and
+compare the digest at approval. Fence the decision against erasure and recheck the
 owner’s session in the same transaction. Audit the caller, decision maker
 and targets without request bodies or answers.
 
