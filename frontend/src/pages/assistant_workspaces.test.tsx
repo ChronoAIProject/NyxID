@@ -156,6 +156,7 @@ beforeEach(() => {
       const sent = JSON.parse(String(init.body));
       keys.push(sent.key);
       actions.push(sent.action);
+      if (sent.action.kind === "set_review") return Response.json(response === 200 ? { ok: true } : { error: refusal }, { status: response });
       if (sent.action.kind === "create" && response === 0) throw new TypeError("Lost reply");
       if (sent.action.kind === "recurring") return Response.json(response === 200 ?
         sent.action.command?.action === "delete" ? { deleted: true } : { id: schedule.id, enabled: true, revision: 4 } : { error: refusal }, { status: response });
@@ -487,15 +488,92 @@ it("shows who reviews this work, the current round and the previous verdict", as
   location.item = item;
   status = "in_review";
   const reviewer = { type: "agent", id: pixel.id };
-  planning = { reviewer, revisions_requested: 1 };
+  planning = { reviewer, revisions_requested: 1, key: "KSF-7" };
   mapResponses(view => view === "questions" ? { items: [
     { id: "ask_00000000000000000000000002", from: person, to: reviewer, state: "open",
-      body: { kind: "review", round: 2 } },
+      created_at: "2026-12-24T00:00:00Z", body: { kind: "review", round: 2 } },
+    { id: "ask_00000000000000000000000003", from: person, to: editor, state: "open",
+      created_at: "2026-12-24T00:01:00Z", body: { kind: "question", text: "Ready?" } },
     { id: "ask_00000000000000000000000001", from: person, to: reviewer, state: "answered",
       body: { kind: "review", round: 1 }, answer: { verdict: "request_changes" } },
   ] } : undefined);
   show();
   expect(await screen.findByText(/Reviewer: Pixel.*Round 2.*Last review \(round 1\): Changes requested/)).toBeVisible();
+  expect(screen.getAllByText(/^Asked to review KSF-7 · since /)).toHaveLength(2);
+  expect(screen.getByText(/^Asked a question about KSF-7 · since /)).toBeVisible();
+});
+
+it.each([
+  ["member", { originator: member }, true],
+  ["member", { leader: person }, true],
+  ["admin", {}, true],
+  ["owner", { reviewer: undefined, leader_review: true }, true],
+  ["member", {}, false],
+  ["viewer", { originator: member }, false],
+  ["owner", { status: "completed" }, false],
+  ["owner", { closed_at: "2026-12-24T00:00:00Z" }, false],
+  ["owner", { revision: undefined }, false],
+  ["owner", { unknown_review: true }, false],
+  ["owner", { reviewer: undefined }, false],
+] as const)("limits reviewer changes for %s with %j", async (access, fields, offered) => {
+  role = access;
+  location.item = item;
+  planning = { reviewer: lead, revision: 7, ...fields };
+  show();
+  await screen.findByText(/Taylor · Open/);
+  const button = { name: "Change reviewer" };
+  if (offered) expect(await screen.findByRole("button", button)).toBeVisible();
+  else expect(screen.queryByRole("button", button)).toBeNull();
+});
+
+async function openReviewer() {
+  location.item = item;
+  planning = { originator: member, reviewer: lead, revision: 7, ...planning };
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Change reviewer" }));
+  return within(await screen.findByRole("dialog", { name: "Change reviewer" }));
+}
+
+it("lets a planner take over an open review without removing review or choosing the worker", async () => {
+  status = "in_review";
+  planning = { assignee: editor };
+  const dialog = await openReviewer();
+  expect(dialog.getByText(/The round stays the same/)).toBeVisible();
+  expect(dialog.queryByRole("option", { name: /No review|Editor|Pixel/ })).toBeNull();
+  await userEvent.selectOptions(dialog.getByRole("combobox"), "Review it myself");
+  await userEvent.click(dialog.getByRole("button", { name: "Change reviewer" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(actions).toEqual([{ kind: "set_review", item, revision: 7, reviewer: { type: "me" } }]);
+});
+
+it("offers removal before hand-in and names the replacement agent's owner", async () => {
+  planning = { reviewer: person };
+  const dialog = await openReviewer();
+  expect(dialog.getByText("The new reviewer checks the result when it is handed in.")).toBeVisible();
+  expect(dialog.getByRole("option", { name: "No review" })).toBeInTheDocument();
+  expect(dialog.queryByRole("option", { name: "Review it myself" })).toBeNull();
+  await userEvent.selectOptions(dialog.getByRole("combobox"), agent.id);
+  expect(dialog.getByText("North")).toBeVisible();
+  await userEvent.click(dialog.getByRole("button", { name: "Change reviewer" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "set_review", item, revision: 7, reviewer: editor }]));
+});
+
+it.each([
+  [412, "changed", "The work changed. Review the latest version before trying again."],
+  [409, "invalid_state", "A result is waiting for review, so this work needs a reviewer. Choose another reviewer."],
+  [409, "not_independent", "Someone who didn’t work on this item must review it."],
+  [422, "reviewer_unavailable", "This reviewer is not available. Choose another one."],
+  [403, "refused", "Only the person who started the work, its department lead or an administrator can change the reviewer, and the agent must accept requests from you."],
+  [400, "invalid", "Check the details and try again."],
+] as const)("explains reviewer refusal %s %s and refreshes the work", async (code, reason, message) => {
+  response = code;
+  refusal = reason;
+  const dialog = await openReviewer();
+  await userEvent.selectOptions(dialog.getByRole("combobox"), "No review");
+  await userEvent.click(dialog.getByRole("button", { name: "Change reviewer" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent(message);
+  expect(actions).toEqual([{ kind: "set_review", item, revision: 7, reviewer: { type: "none" } }]);
+  await waitFor(() => expect(seen.filter(url => url.includes("view=item"))).toHaveLength(2));
 });
 
 it.each(["unknown", "review"])("shows an unfamiliar review and open %s ask without approving", async kind => {
@@ -3143,6 +3221,60 @@ const ownJob = {
   local_working: true,
   service_wait: { item, agent: agent.id, service: "CMA", since: "2026-12-28T08:51:20Z" },
 };
+
+const agentAsk = { item, to: lead, kind: "review", from: editor,
+  created_at: "2026-12-24T00:00:00Z", escalates_at: "2026-12-24T01:00:00Z" };
+
+it.each(["graph", "tree"])("shows the oldest open ask per agent in the Team %s and keeps running jobs first", async mode => {
+  location.map = "team";
+  if (mode === "tree") location.tree = true;
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  onTestFinished(() => { vi.unstubAllGlobals(); });
+  const running = { ...mapAgent, work: [{ ...entry, id: item.slice(0, -1) + "2", root_id: item }] };
+  const busy = { ...chief, id: agent.id.slice(0, -1) + "8", name: "Busy", local_working: true };
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, agents: [chief, mapLead, running, busy] };
+    if (view === "work") return { as_of: position, items: [{ ...entry, key: "KSF-7" }] };
+    if (view === "waits") return { items: [
+      { ...agentAsk, kind: "routing", created_at: "2026-12-24T00:01:00Z", item: item.slice(0, -1) + "1" },
+      agentAsk, { ...agentAsk, kind: "question", to: { type: "agent", id: chief.id } },
+      { ...agentAsk, to: editor }, { ...agentAsk, to: { type: "agent", id: busy.id } },
+    ] };
+  });
+  show();
+  const review = (await screen.findAllByText(/^Asked to review KSF-7 · since .+ \+1$/))[0]!;
+  const question = screen.getByText(/^Asked a question about KSF-7 · since /);
+  for (const ask of [review, question]) {
+    const card = ask.closest("article")!;
+    expect(card).not.toHaveTextContent(/Idle|In progress/);
+    expect(within(card).getByText(entry.title).closest("a")?.search).toContain("item=" + item);
+  }
+  for (const name of [mapAgent.name, busy.name]) {
+    expect(screen.getAllByText(name)[0]!.closest("article")).toHaveTextContent("In progress");
+  }
+});
+
+it("links the agent's ask in List and updates its escalation without a reload", async () => {
+  enableReviews();
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, escalation_contact: member };
+    if (view === "waits") return { items: [agentAsk] };
+  });
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-12-24T00:09:00Z"));
+    show();
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    const link = screen.getByRole("link", { name: /^Asked to review PR-42 · since / });
+    expect(link.getAttribute("href")).toContain("item=" + item);
+    expect(link).not.toHaveTextContent("Moves to");
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(link).toHaveTextContent("Moves to Taylor at");
+    expect(seen.filter(url => url.includes("view=waits"))).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it.each([
   ["team", "working"], ["tree", "working"], ["work", "working"],

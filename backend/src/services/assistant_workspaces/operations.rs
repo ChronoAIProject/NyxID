@@ -22,7 +22,10 @@ use guild_client::contract::{
         AgentAccess, AgentOwner, AgentRemoval, AgentState, ArchiveAgentQuery, DeliveryState,
         MayStart, Scope, StartFor,
     },
-    work::{Assign, Close, CloseAs, CreateComment, CreateWorkItem, Hold, Resume, RunState},
+    work::{
+        Assign, Close, CloseAs, CreateComment, CreateWorkItem, Hold, Resume, ReviewPolicy,
+        RunState, UpdateWorkItem,
+    },
 };
 use reqwest::{RequestBuilder, StatusCode, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -124,6 +127,14 @@ impl Error {
             return Self::SpendCeiling(maximum);
         }
         let reason = match (status.as_u16(), problem.code.as_str()) {
+            (400 | 422, _)
+                if problem
+                    .errors
+                    .iter()
+                    .any(|e| e.field == "/review" || e.field.starts_with("/review/")) =>
+            {
+                "reviewer_unavailable"
+            }
             (400 | 422, _) if problem.errors.iter().any(|e| e.field == "/source/cron") => {
                 "schedule_cron"
             }
@@ -370,6 +381,11 @@ enum Action {
         approve: bool,
         feedback: String,
     },
+    SetReview {
+        item: WorkItemId,
+        revision: Revision,
+        reviewer: Reviewer,
+    },
     Assign {
         item: WorkItemId,
         assignee: Assignment,
@@ -425,6 +441,14 @@ enum Action {
         agent: AgentId,
         revision: Revision,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Reviewer {
+    Agent { id: AgentId },
+    Me {},
+    None {},
 }
 
 // Keep the original string form. Contract IDs have disjoint, validated prefixes.
@@ -589,6 +613,8 @@ struct Workspace {
     state: Lifecycle,
     revision: Revision,
     organization_access: Option<OrganizationAccess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    escalation_contact: Option<MemberId>,
     spend_unit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     created_at: Option<Timestamp>,
@@ -859,6 +885,10 @@ struct Question {
     pass_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     escalated_from: Option<Party>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    escalates_at: Option<Timestamp>,
     answer: Option<Answer>,
 }
 
@@ -1017,7 +1047,11 @@ pub(super) fn call(
         (Method::Patch, Repeat::KeyAndRevision)
             if matches!(
                 name,
-                "updateWorkspace" | "updateDepartment" | "updateAgent" | "updateTrigger"
+                "updateWorkspace"
+                    | "updateDepartment"
+                    | "updateAgent"
+                    | "updateTrigger"
+                    | "updateWorkItem"
             ) =>
         {
             config.http.patch(url)
@@ -2247,6 +2281,34 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             start.request = start.request.header("Idempotency-Key", key.to_string());
             contract::checked(state, start.send(state, person).await).await?;
             return Ok(json!({"ok":true}));
+        }
+        Action::SetReview {
+            item,
+            revision,
+            reviewer,
+        } => {
+            let policy = match reviewer {
+                Reviewer::Agent { id } => ReviewPolicy::Reviewer {
+                    reviewer: Party::Agent(id),
+                },
+                Reviewer::Me {} => {
+                    let me = leave::membership(state, person, ws.ok_or(Error::Invalid)?)
+                        .await?
+                        .ok_or(Error::Refused)?;
+                    ReviewPolicy::Reviewer {
+                        reviewer: Party::Member(me.member_id),
+                    }
+                }
+                Reviewer::None {} => ReviewPolicy::None,
+            };
+            (
+                call(state, "updateWorkItem", ws, Some(Resource::Item(&item)))?
+                    .at_revision(revision)?,
+                value(UpdateWorkItem {
+                    review: Some(policy),
+                    ..Default::default()
+                })?,
+            )
         }
         Action::Assign {
             item,

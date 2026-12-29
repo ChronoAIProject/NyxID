@@ -1,3 +1,4 @@
+import { useAskTime } from "@/lib/assistant/workspace-question";
 import { offMessage, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
@@ -28,7 +29,7 @@ import { WorkDiagram } from "./work";
 
 type Props = {
   board: Board;
-  workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped" | "spend_unit" | "nyxid_runtime">;
+  workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped" | "spend_unit" | "nyxid_runtime" | "escalation_contact">;
   work: ReturnType<typeof useWorkspacePages<schema.Item>>;
   role?: string;
   organization?: string;
@@ -66,6 +67,8 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam, { staleTime: 0 });
   const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage, isTeam);
+  const questions = isTeam ? waits.data?.pages.flatMap(p => p.items) ?? [] : [];
+  const now = useAskTime(questions);
   const plans = useWorkspaceSnapshot({ ...board, view: "work_tree", item }, workTree, !isTeam && !!item);
   const showCost = !isTeam && !!item && workspace.spend_unit === "credit";
   const detail = useWorkspaceRead({ ...board, view: "item", item }, schema.workItem, { enabled: showCost });
@@ -164,9 +167,10 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       remaining -= agents.length;
       return { ...page, agents };
     });
-    const questions = waits.data?.pages.flatMap(p => p.items) ?? [];
     const needs = guild && writable && identity.isSuccess ? personalNeeds(waits.data?.pages[0]?.needs_you, identity.data) : undefined;
-    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, identity.data, who, label, workspace.nyxid_runtime, needs?.rows);
+    const contact = workspace.escalation_contact;
+    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, identity.data, who, label,
+      workspace.nyxid_runtime, needs?.rows, contact ? { id: contact, name: labels.people.get(contact) } : undefined, now);
     const { agents, tasks } = model;
     const directoryById = new Map(directory.rows.map(row => [row.id, row]));
     for (const card of model.data.agents) {
