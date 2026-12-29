@@ -46,7 +46,9 @@ pub struct Config {
     operator_role: Option<String>,
     http: reqwest::Client,
     // Per configured address. A version never conveys user authority.
-    contract: std::sync::Arc<tokio::sync::Mutex<Option<bool>>>,
+    contract: std::sync::Arc<
+        tokio::sync::Mutex<Option<(std::time::Instant, operations::contract::Support)>>,
+    >,
 }
 
 impl Config {

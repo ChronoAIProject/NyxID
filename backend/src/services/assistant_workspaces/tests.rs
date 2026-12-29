@@ -2866,3 +2866,90 @@ async fn comment_search_preserves_the_starting_comment_past_an_empty_page() {
     }
     state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn work_changes_match_the_seen_revision_only_on_capable_services_and_never_retry() {
+    for newer in [false, true] {
+        let server = MockServer::start().await;
+        let (state, auth) = fixture(&server.uri()).await;
+        let person = Person::authenticated(&auth).unwrap();
+        let version = if newer {
+            "1.0.0-draft.10 4b6e66c671ba6644405fbf9e0d7ac9f6136dd6dd"
+        } else {
+            "1.0.0-draft.10 1cd818a"
+        };
+        Mock::given(path("/readyz"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-guild-version", version)
+                    .set_body_json(json!({"status":"ready","version":"1.0.0-draft.10"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        for (op, action) in [
+            (
+                "assign",
+                json!({"kind":"assign","item":ITEM,"assignee":AGENT,"revision":9}),
+            ),
+            ("start", json!({"kind":"start","item":ITEM,"revision":9})),
+            (
+                "close",
+                json!({"kind":"cancel","item":ITEM,"reason":"Stop","revision":9}),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}/{op}")))
+                .respond_with(
+                    ResponseTemplate::new(412).set_body_json(json!({"code":"revision_mismatch"})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(
+                operations::change(&state, person, request_change(action, Uuid::new_v4())).await,
+                Err(operations::Error::Changed)
+            );
+        }
+        for req in server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST")
+        {
+            assert_eq!(
+                req.headers.get("if-match").map(|v| v.to_str().unwrap()),
+                newer.then_some("\"9\"")
+            );
+        }
+        state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn readiness_rechecks_a_negative_after_a_minute_and_remembers_support() {
+    let server = MockServer::start().await;
+    let (state, _) = fixture(&server.uri()).await;
+    let cache = &state.workspaces.as_ref().unwrap().contract;
+    for modern in [false, true] {
+        server.reset().await;
+        let mut ready = json!({"status":"ready"});
+        if modern {
+            ready["version"] = json!("1.0.0");
+        }
+        Mock::given(path("/readyz"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ready))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(operations::contract::available(&state).await, modern);
+        assert_eq!(operations::contract::available(&state).await, modern);
+        cache.lock().await.as_mut().unwrap().0 -= std::time::Duration::from_secs(61);
+        if modern {
+            assert!(operations::contract::available(&state).await);
+        }
+        server.verify().await;
+    }
+    state.db.drop().await.unwrap();
+}

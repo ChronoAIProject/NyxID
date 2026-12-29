@@ -30,7 +30,7 @@ use crate::{
 
 use super::{
     card::{self, Card},
-    directory::{Directory, DirectoryError, Unavailable},
+    directory::{Directory, DirectoryError, RegistrationState, Unavailable},
     limits, registration,
 };
 
@@ -194,7 +194,12 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| Unavailable)?;
     // Returning members keep their identity and the archived registration.
     // Another PUT would restore the agent without its owner's review.
-    if row.desired && directory.ended(row, &workspace).await? {
+    let registration = if row.desired {
+        directory.registration_state(row, &workspace).await?
+    } else {
+        RegistrationState::Other
+    };
+    if matches!(registration, RegistrationState::Ended) {
         if row.organization.is_some() {
             super::organization::confirmation(&db, row)
                 .await
@@ -250,6 +255,13 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
         return Err(Unavailable);
     }
 
+    // Preserve the cleanup duty. A removal suspends this registration until
+    // an admin restores it. Revoking local consent must still reach the runtime.
+    if publish && matches!(registration, RegistrationState::Removed) {
+        inactive.status = Status::Disabled;
+        inactive.live = true;
+        return Ok(inactive);
+    }
     if binding.stopped && publish {
         // Leave the last accepted registration intact and retry after resume.
         return Err(Unavailable);
@@ -302,7 +314,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     {
         return Err(Unavailable);
     }
-    let (remote, enabled) = directory
+    let (remote, registered, enabled) = directory
         .put(
             row,
             &binding,
@@ -317,7 +329,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     Ok(Outcome {
         status: if local_card(&db, row).await.map_err(|_| Unavailable)? != card {
             Status::Pending
-        } else if enabled {
+        } else if enabled && registered != guild_client::contract::runtime::AgentState::Archived {
             Status::Active
         } else {
             Status::Disabled

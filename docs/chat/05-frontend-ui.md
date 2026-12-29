@@ -988,6 +988,21 @@ then **Last seen a moment ago** for the first minute and the local date
 and time thereafter. **Create work** names the computer by its owner.
 Connection health and assignment obstacles remain separate.
 
+Keep the viewed revision while an assignment, start, resume or
+cancellation dialog is open. On a revision conflict, close the dialog,
+read the item once and show its current status in one sentence.
+Leave the next action to the person.
+
+Show **Remove from workspace** on the agent panel when the service
+supports it and the person owns the agent or administers the workspace.
+The button opens a question that explains the effect on work. It also
+says when the workspace needs a new coordinator or a department a new
+lead. Nothing changes before the person confirms there.
+Keep removed agents together in one collapsed **Removed agents** list.
+Show the removal time and the member's name when available. Only admins
+and owners see **Bring back** outside a stop. Explain that the computer
+may need to share the agent again. Hide these actions on older services.
+
 An open question or review offers a response to its recipient. Translate
 the reason a question moved and keep any agent note in its original
 words. Show a queued offline assignment's reported deadline in local

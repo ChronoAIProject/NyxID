@@ -160,8 +160,9 @@ Schedules skip missed times and resume at their next occurrence. Webhook
 messages during the archive are lost. Restore can reach the owner's
 active workspace limit.
 
-In a private chat, `nyxid__workspace_action` prepares archive, restore
-or repeat. Repeat takes the work key or ID. A failed item restarts when
+In a private chat, `nyxid__workspace_action` prepares workspace archive,
+restore, repeat or [agent removal and restoration](#leaving-and-switching-agents).
+Repeat takes the work key or ID. A failed item restarts when
 the member can plan it and its parent is open or absent. Warn that
 actions can repeat. Otherwise offer a new assignment from closed work.
 Use a ten-minute sealed proposal bound to the person, conversation,
@@ -170,6 +171,15 @@ review and submission both check those facts and the operation. Consume
 once before sending. Archive is destructive. Restore and repeat are
 changes. The approval itself sends the request when the mode calls for
 approval. In other modes the person uses a single action button.
+
+Assignment, start, resume and cancellation take the revision shown when
+the person opens the action. On a compatible build send that revision
+in `If-Match`. Earlier clients can omit it. A private repeat can supply
+the revision from a work read. A stale choice returns the current work
+ID, revision, status and closure to the tool without preparing a change.
+A restart uses the exact revision in its signed review. On a 412, read
+the work again and leave the decision to the person. Never retry a stale
+write with a fresh revision.
 
 An interrupted assignment with a local restart pause offers **Resume work**
 on its detail page. Match the current authorization wait to the workspace,
@@ -228,12 +238,20 @@ Both choices use the same draft. Without a receptive
 run the page offers only a comment. The receiver decides who can send
 guidance. The page does not infer this from planning or assignment rights.
 
-Check the public readiness version once per configured service before
-using new request fields. Require 1.0.0-draft.10 or later in the same
-major version. Ignore the version header. A missing version keeps the old
-requests. A failed readiness read can be tried again. Invalidate the
-cached answer on invalid request or missing resource for a new operation.
-Optional facts in responses stand on their own.
+Check public readiness without credentials before using new request
+fields. Comment search, mentions and setup IDs require 1.0.0-draft.10
+or later in the same major version. Early draft.10 builds lack conditional
+work changes and person removal. For these operations on draft.10 the direct
+`X-Guild-Version` header must also name the same version and a full build
+that is not one of the early ones. Check every replica before rollout. Older
+replicas can ignore a work precondition. A later compatible contract
+version needs no build check.
+
+Cache support per configured service. Keep positive results and check
+a negative result again on demand after one minute. Failed reads can
+be tried again. An invalid request or missing resource for a new
+operation clears the cache. Preserve the old request shapes on older
+services. Optional response fields stand on their own.
 
 When the item reports a comment count, the discussion can search its
 text and link to a specific comment. A link contains only IDs. A lookup
@@ -444,6 +462,22 @@ except when the new paying owner must agree. Unknown reasons offer no
 switch. The receiver checks authority and revision. After a change,
 read the current state again because another switch can still hold it off.
 
+With `assistant:workspaces`, `assistant:guild` and the required service
+build, an owner or admin can remove any agent. A member can remove their
+own. Recheck membership, agent ownership and the selected revision.
+Use the current registration and `archiveAgent` with `as_person=true`,
+including during a stop. Active runs end and open work returns for
+reassignment. A missing coordinator or lead can require a replacement.
+The agent keeps its identity, history and results. Only an owner or admin
+can send `restoreAgent` with the selected revision and idempotency key
+outside a stop. The registration may still be archived or paused.
+
+Private `nyxid__workspace_action` accepts `remove_agent` and
+`restore_agent` with the exact workspace and agent IDs. Only the
+owner's orchestrator prepares these choices. A signed-in person applies
+one sealed choice once. Removal uses the destructive access-mode rule
+and restoration the change rule. Card names serve only for display.
+
 ### Personal CMA agents
 
 `assistant:workspace-cma-agents` is an independent personal switch, off by default.
@@ -586,8 +620,8 @@ mark an incomplete read and allow paging past it. Hide an empty list.
 
 The workspace read includes optional `stopped` with `at` and `reason`.
 An administrator stop is independent of lifecycle, membership and consent.
-The receiver permits reads, invitation preview and revocation, withdrawal
-and final run accounting. It refuses new work, comments, invitations,
+The receiver permits reads, invitation preview and revocation, withdrawal,
+removing one agent and final run accounting. It refuses new work, comments, invitations,
 answers and changes to settings or registrations. A conflict with code
 `invalid_state` and `conflict.stopped` set to true maps to `workspace_stopped`.
 Only when the conflict object is absent does the old `current` value
@@ -2177,11 +2211,17 @@ once for each suspended connection. It skips healthy and retrying connections
 and logs the outcome at warning level without identifiers.
 Replay choices on startup and refresh after renames,
 connection, membership, workspace or enabled-switch changes. Directory
-events require a fresh check regardless of delivery order. NyxID's
-connection cannot read the whole workspace, so a removal arrives only as
-the archive of the person's own agent (`agent.updated`, field `state`).
-Check that agent's live share again, and only that one. Never poll the workspace
-for work, messages or status.
+events require a fresh check regardless of delivery order. On
+`agent.updated` reporting an archive or a change to `removed`, recheck
+only the matching registration. Never poll the workspace for work,
+messages or status.
+
+A registration with `removed` stays disabled locally. Preserve the
+cleanup obligation and skip publication while removal holds. A racing
+registration can succeed with an archived agent and its requested
+state in `removed.on_restore`. Treat it as disabled. A local withdrawal
+still takes effect. An archive without a removal marker can mean the
+owner left. Require renewed consent before publishing again.
 
 Register with `putAgent` under the chosen workspace and configured runtime.
 Use the durable agent ID as `external_id`, the person's subject as owner,

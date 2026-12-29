@@ -1021,7 +1021,7 @@ it("keeps the confirmed result when the list retires the button during submissio
   expect(details).toBeVisible();
 });
 
-it.each(["archive", "restore"])("applies %s once in the private chat with a signed click", async operation => {
+it.each(["archive", "restore", "remove_agent", "restore_agent"] as const)("applies %s once in the private chat with a signed click", async operation => {
   const proposal = "action-" + id;
   let reads = 0;
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
@@ -1035,15 +1035,26 @@ it.each(["archive", "restore"])("applies %s once in the private chat with a sign
     expect(url.searchParams.get("proposal")).toBe(proposal);
     reads++;
     return Response.json({ workspace: "wsp_00000000000000000000000000", name: "Studio", conversation,
-      button: true, operation, member: "mem_00000000000000000000000000" });
+      button: true, operation, agent: operation.endsWith("_agent") ? { id: "agt_00000000000000000000000000", name: "Writer", revision: 4 } : undefined, member: "mem_00000000000000000000000000" });
   };
   const actor = mount();
   expect(await screen.findByText("Studio")).toBeVisible();
   if (operation === "archive") expect(screen.getByText(/Close open work first/)).toBeVisible();
-  else expect(screen.getByText(/Send new invitations/)).toBeVisible();
+  else if (operation === "restore") expect(screen.getByText(/Send new invitations/)).toBeVisible();
+  else {
+    expect(screen.getByText("Writer")).toBeVisible();
+    expect(screen.queryByText(/agt_/)).toBeNull();
+    expect(screen.getByText(operation === "remove_agent" ? /Active runs end/ : /Its computer may/)).toBeVisible();
+  }
   expect(writes).toHaveLength(0);
-  await actor.click(click(operation === "archive" ? "Confirm archive" : "Restore workspace"));
-  expect(await screen.findByText(operation === "archive" ? "Workspace archived." : "Workspace restored.")).toBeVisible();
+  const [button, result] = ({
+    archive: ["Confirm archive", "Workspace archived."],
+    restore: ["Restore workspace", "Workspace restored."],
+    remove_agent: ["Remove from workspace", "Agent removed."],
+    restore_agent: ["Bring back", "Agent restored."],
+  } as const)[operation];
+  await actor.click(click(button));
+  expect(await screen.findByText(result)).toBeVisible();
   expect(writes).toHaveLength(1);
   expect(writes[0]!.data.action).toEqual({ kind: "workspace_action", proposal, expected: operation });
   expect(reads).toBe(1);

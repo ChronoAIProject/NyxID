@@ -173,6 +173,12 @@ pub(in crate::services) async fn directory_credential(
     Some((token.bearer.clone(), token.invalid.clone()))
 }
 
+pub(super) enum RegistrationState {
+    Removed,
+    Ended,
+    Other,
+}
+
 impl Directory {
     pub async fn connect(state: &AppState) -> Result<Self, DirectoryError> {
         let mut slot = credential(state).await?;
@@ -521,11 +527,11 @@ impl Directory {
 
     /// Whether the workspace archived a registration that it had confirmed
     /// for the current choice. A refused read proves nothing.
-    pub async fn ended(
+    pub async fn registration_state(
         &self,
         row: &Share,
         workspace: &WorkspaceId,
-    ) -> Result<bool, DirectoryError> {
+    ) -> Result<RegistrationState, DirectoryError> {
         let Some(id) = row.remote_id.clone().filter(|_| {
             row.may_be_live
                 && match &row.organization {
@@ -536,7 +542,7 @@ impl Directory {
                     None => row.observed_generation == Some(row.generation),
                 }
         }) else {
-            return Ok(false);
+            return Ok(RegistrationState::Other);
         };
         let id = AgentId::try_from(id).map_err(|_| Unavailable)?;
         match self
@@ -544,12 +550,21 @@ impl Directory {
             .get_agent(workspace, &id, &Default::default())
             .await
         {
-            Ok(agent) => Ok(agent.id == id
-                && agent.runtime_id == self.runtime
-                && agent.external_id == row.agent_id
-                && agent.state == AgentState::Archived),
+            Ok(agent)
+                if agent.id == id
+                    && agent.runtime_id == self.runtime
+                    && agent.external_id == row.agent_id
+                    && agent.state == AgentState::Archived =>
+            {
+                Ok(if agent.removed.is_some() {
+                    RegistrationState::Removed
+                } else {
+                    RegistrationState::Ended
+                })
+            }
+            Ok(_) => Ok(RegistrationState::Other),
             Err(e) => match self.rejected(&e) {
-                DirectoryError::Refused => Ok(false),
+                DirectoryError::Refused => Ok(RegistrationState::Other),
                 retry => Err(retry),
             },
         }
@@ -584,7 +599,7 @@ impl Directory {
         binding: &Binding,
         card: Option<&super::card::Card>,
         values: bool,
-    ) -> Result<(String, bool), DirectoryError> {
+    ) -> Result<(String, AgentState, bool), DirectoryError> {
         if !binding.manage
             || (card.is_some()
                 && (!binding.publish
@@ -661,7 +676,12 @@ impl Directory {
             || agent.skills != request.skills
             || agent.supports != request.supports
             || agent.owner != binding.owner
-            || agent.state != state
+            || (agent.state != state
+                && !(agent.state == AgentState::Archived
+                    && agent
+                        .removed
+                        .as_ref()
+                        .is_some_and(|r| r.on_restore == state)))
             || Some(agent.access) != request.access
             || agent.max_concurrent_runs != active_per_agent()
             || row
@@ -671,7 +691,7 @@ impl Directory {
         {
             return Err(Unavailable);
         }
-        Ok((agent.id.into(), agent.enabled))
+        Ok((agent.id.into(), agent.state, agent.enabled))
     }
 }
 

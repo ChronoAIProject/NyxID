@@ -469,7 +469,15 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
   useEffect(() => {
     if (moreWaits) void fetchNextPage({ cancelRefetch: false });
   }, [moreWaits, fetchNextPage]);
-  const noAgents = agents.isSuccess && !agents.hasNextPage && !agents.rows.length;
+  const active = agents.rows.filter(a => !a.removed);
+  const removed = agents.rows.filter(a => a.removed);
+  const canChange = guild && workspace.agent_changes && participant;
+  const noAgents = agents.isSuccess && !agents.hasNextPage && !active.length;
+  const [changed, setChanged] = useState("");
+  function onWorkChanged(current?: Item) {
+    setChanged(current ? translateUi("This work has changed and its current status is {{state}}.", { state: label(workStatus(current)) })
+      : translateUi("This work changed, but its current status couldn’t be loaded."));
+  }
   const empty = noAgents && !work.rows.length && !work.hasNextPage;
   const [shareFrom, setShareFrom] = useState<HTMLButtonElement | null>(null);
   const setup = (emptyPicker: boolean) => participant && <PersonalWorkspaceAgents board={board} onShare={setShareFrom} workspace={workspace}
@@ -490,7 +498,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     return found || [label(actor.type), actor.id?.slice(-6)].filter(Boolean).join(" · ");
   };
   const picker: Picker = {
-    workspace, waits: listWaits ? waits.data?.pages.flatMap(p => p.items) ?? [] : [],
+    workspace, onWorkChanged, waits: listWaits ? waits.data?.pages.flatMap(p => p.items) ?? [] : [],
     agents, departments, who, labels, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
     computers: new Set([...(workspace.computer_runtimes ?? []), ...connections.rows.filter(c => c.computer).map(c => c.runtime_id)]),
     member: identity.isSuccess ? identity.data : null,
@@ -506,6 +514,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
       </span>
     </div>
     <WorkspaceStop stopped={workspace.stopped} />
+    {changed && <p role="status" className="type-body">{changed}</p>}
     <WorkspaceSharingIssues board={board} workspace={workspace} role={role} places={places} />
     {identity.isError && <Feedback query={identity} />}
     {participant && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
@@ -595,7 +604,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           {!empty && computer}
           <Feedback query={agents} /><Feedback query={connections} />
           {noAgents && <p className={secondary}>{translateUi("No agents in this workspace.")}</p>}
-          {agents.rows.map((a) => {
+          {active.map((a) => {
             const connection = connections.rows.find((c) => c.runtime_id === a.runtime_id);
             const led = departments.rows.find(d => d.state === "active" && d.leader?.type === "agent" && d.leader.id === a.id);
             const coordinates = workspace.coordinator === a.id;
@@ -615,6 +624,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
                   a.owner.type === "member" && picker.member && a.owner.id === picker.member &&
                   <AgentKeys board={board} agent={a.id} name={a.name} />}
                 <PublicDetails agent={a} />
+                {canChange && a.revision && (manage || (picker.member && a.owner.type === "member" && a.owner.id === picker.member)) &&
+                  <AgentChange board={board} agent={a} revision={a.revision} coordinates={coordinates} leads={led?.name} />}
                 <p className={secondary}>{offline(a) ?? <>{a.enabled || a.state !== "active" ? label(a.state) : translateUi("Disabled")} · {picker.computers.has(a.runtime_id)
                   ? <ComputerStatus key={a.last_seen_at} seen={a.last_seen_at} /> : connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</>}</p>
                 {(coordinates || led) && <CreationRepair board={board} agent={a} department={coordinates ? undefined : led?.id}
@@ -622,11 +633,54 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
               </div>
             </div>;
           })}
+          {!!removed.length && <details className="border-t border-hairline">
+            <summary className="cursor-pointer py-3 type-section-heading">{translateUi("Removed agents")}</summary>
+            {removed.map(a => <div key={a.id} className="space-y-1 border-t border-hairline py-3 [overflow-wrap:anywhere]">
+              <p className="type-secondary-emphasis"><bdi>{a.name}</bdi></p>
+              <p className={secondary}>{translateUi("Removed by {{name}} on {{date}}", {
+                name: who({ type: "member", id: a.removed?.by ?? undefined }), date: date(a.removed!.at),
+              })}</p>
+              {canChange && manage && writable && a.revision && <AgentChange board={board} agent={a} revision={a.revision} />}
+            </div>)}
+          </details>}
           <More query={agents} /><More query={connections} />
         </aside>
       </div>}
     </>}
     </WorkspaceChatDirectory>
+  </>;
+}
+
+function AgentChange({ board, agent, revision, coordinates, leads }: {
+  board: Board; agent: Agent; revision: number; coordinates?: boolean; leads?: string;
+}) {
+  // Hold the revision the person saw when they opened the question.
+  const [seen, setSeen] = useState<number>();
+  const submit = useWorkspaceChange(board);
+  const restore = !!agent.removed;
+  const title = restore ? translateUi("Bring back") : translateUi("Remove from workspace");
+  const close = () => { submit.reset(); setSeen(undefined); };
+  return <>
+    <Button size="sm" variant="ghost" className="-ml-3 mt-1" onClick={() => setSeen(revision)}>{title}</Button>
+    <Dialog open={seen !== undefined} onOpenChange={(next) => { if (!next && !submit.isPending) close(); }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{title}: <bdi>{agent.name}</bdi></DialogTitle>
+          <DialogDescription>{restore ? translateUi("Its computer may have to share it again. Previous work stays where it is.")
+            : translateUi("Active runs end and open work goes back for reassignment. History and results stay here.")}</DialogDescription>
+        </DialogHeader>
+        {!restore && coordinates && <p className="type-body">{translateUi("This workspace will need a new coordinator.")}</p>}
+        {!restore && leads && <p className="type-body">{translateUi("{{name}} will need a new lead.", { name: leads })}</p>}
+        {submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error)}</p>}
+        <DialogFooter>
+          <Button variant="ghost" disabled={submit.isPending} onClick={close}>{translateUi("Back")}</Button>
+          <Button variant={restore ? "primary" : "destructive"} isLoading={submit.isPending}
+            onClick={() => submit.mutate({ kind: restore ? "restore_agent" : "remove_agent", agent: agent.id, revision: seen! }, { onSuccess: close })}>
+            {title}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   </>;
 }
 
@@ -772,12 +826,13 @@ function Section({ title, query, empty, children, recent }: {
   </section>;
 }
 
-function ResumeWork({ board, item, run }: { board: Board; item: string; run: string }) {
+function ResumeWork({ board, item, run, picker }: { board: Board; item: Item; run: string; picker: Picker }) {
   const [open, setOpen] = useState(false);
-  const submit = useWorkspaceChange(board);
+  const [revision, capture] = useState<number>();
+  const submit = useWorkspaceChange(board, { onWorkChanged: picker.onWorkChanged });
   const title = translateUi("Resume work");
   return <>
-    <Button className="mt-3" onClick={() => setOpen(true)}>{title}</Button>
+    <Button className="mt-3" onClick={() => { capture(item.revision); setOpen(true); }}>{title}</Button>
     <Dialog open={open} onOpenChange={(next) => { if (!submit.isPending) setOpen(next); }}>
       <DialogContent>
         <DialogHeader>
@@ -787,7 +842,8 @@ function ResumeWork({ board, item, run }: { board: Board; item: string; run: str
         {submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error)}</p>}
         <DialogFooter>
           <Button variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
-          <Button variant="primary" isLoading={submit.isPending} onClick={() => submit.mutate({ kind: "resume", item, run }, {
+          <Button variant="primary" isLoading={submit.isPending} onClick={() => submit.mutate({ kind: "resume", item: item.id, run, revision }, {
+            onError: error => { if (error instanceof ApiError && error.status === 412) { submit.reset(); setOpen(false); } },
             onSuccess: () => setOpen(false),
           })}>{title}</Button>
         </DialogFooter>
@@ -797,6 +853,7 @@ function ResumeWork({ board, item, run }: { board: Board; item: string; run: str
 }
 
 type Picker = {
+  onWorkChanged: (item?: Item) => void;
   waits: Wait[];
   workspace: WorkspaceInfo;
   computers: Set<string>;
@@ -981,7 +1038,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
           <Change board={board} kind="assign" item={item} target={id} picker={picker} current={item.assignee} working={item.status === "working"} />}
       </div>}
       {writable && item.status === "waiting" && item.waiting_for?.type === "authorization" && item.resume_run &&
-        <ResumeWork key={item.resume_run} board={board} item={id} run={item.resume_run} />}
+        <ResumeWork key={item.resume_run} board={board} picker={picker} item={item} run={item.resume_run} />}
     </header>
     <div className="grid gap-8 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       <div className="min-w-0 space-y-6">
@@ -1030,7 +1087,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
             {run.failure && <p className={prose}>{failureMessage(run.failure)}</p>}
           </div>)}
         </Section>
-        {writable && open && <Change board={board} kind="cancel" target={id} />}
+        {writable && open && <Change board={board} kind="cancel" item={item} picker={picker} target={id} />}
       </div>
     </div>
   </>;
@@ -1116,13 +1173,15 @@ function Change({ board, kind, item, target = "", picker, choices = [], options 
   const navigate = useNavigate();
   const [localOpen, toggle] = useState(initialOpen ?? false);
   const open = dialog?.open ?? localOpen;
+  const [revision, capture] = useState(item?.revision);
   const setOpen = (value: boolean) => {
+    if (value) capture(item?.revision);
     if (dialog) dialog.onOpen(value);
     else toggle(value);
     onOpen?.(value);
   };
   const [checks, setChecks] = useState(0);
-  const submit = useWorkspaceChange(board);
+  const submit = useWorkspaceChange(board, { onWorkChanged: picker?.onWorkChanged });
   const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "" } });
   const requested = form.watch("choice");
   const choice = options.find((v) => v === requested);
@@ -1165,16 +1224,21 @@ function Change({ board, kind, item, target = "", picker, choices = [], options 
     const text = values.text.trim();
     let action: Action;
     switch (kind) {
-      case "start": action = { kind, item: target }; break;
-      case "assign": action = { kind, item: target, assignee: selected!.id }; break;
+      case "start": action = { kind, item: target, revision }; break;
+      case "assign": action = { kind, item: target, assignee: selected!.id, revision }; break;
       case "route": action = { kind, ask: target, assignee: selected!.id }; break;
       case "decide": action = { kind, ask: target, choice: choice!, assignee: selected?.id }; break;
       case "create": action = { kind, title: values.title.trim(), goal: text, assignee: selected?.id }; break;
-      case "cancel": action = { kind, item: target, reason: text }; break;
+      case "cancel": action = { kind, item: target, reason: text, revision }; break;
       case "answer": action = { kind, ask: target, text }; break;
       default: action = { kind: "review", ask: target, approve: kind === "accept", feedback: text };
     }
     submit.mutate(action, { onError: (error) => {
+      if (item && error instanceof ApiError && error.status === 412) {
+        submit.reset();
+        setOpen(false);
+        return;
+      }
       // A permission refresh may remove the control and its dialog.
       if (error instanceof ApiError && [403, 404, 409, 412].includes(error.status)) toast.error(translateErrorMessage(problem(error, kind)));
     }, onSuccess: (id) => {

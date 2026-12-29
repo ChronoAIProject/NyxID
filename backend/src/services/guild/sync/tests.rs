@@ -139,6 +139,7 @@ struct Stub {
     enabled: AtomicBool,
     organization: AtomicBool,
     wrong_owner: AtomicBool,
+    removed: AtomicBool,
     members_read: AtomicBool,
     second_workspace: AtomicBool,
     streaming: AtomicBool,
@@ -342,7 +343,8 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             json!({"id":format!("agt_{index:026}"),"revision":1,"runtime_id":runtime,
                 "external_id":if stub.wrong_identity.load(Ordering::SeqCst) {"other"} else {external},
                 "name":body["name"],"description":body["description"],"owner":owner,
-                "access":body["access"],"state":body["state"],"enabled":stub.enabled.load(Ordering::SeqCst),
+                "access":body["access"],"state":if stub.removed.load(Ordering::SeqCst){json!("archived")}else{body["state"].clone()},"enabled":stub.enabled.load(Ordering::SeqCst),
+                "removed":stub.removed.load(Ordering::SeqCst).then(||json!({"at":now,"on_restore":body["state"]})),
                 "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"supports":body.get("supports").cloned().unwrap_or(json!([])),"model":body["model"],"skills":body["skills"],"created_at":now,"updated_at":now})
         }
     };
@@ -482,6 +484,71 @@ pub(in crate::services::guild) async fn publish_fixture(
     let remote = stub.worker.clone();
     *remote.agent.lock().unwrap() = agent.into();
     (remote, server)
+}
+
+#[tokio::test]
+async fn person_removal_racing_publication_settles_without_a_retry() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (mut state, owner, agent) = setup().await;
+                let (stub, server) = serve(&mut state, &owner).await;
+                stub.removed.store(true, Ordering::SeqCst);
+                registration::update(&state, &test_auth_user(&owner), &agent.id, Some(choice()))
+                    .await
+                    .unwrap();
+                assert!(one(&state, &stub.runtime).await.unwrap());
+                let row: Share = state
+                    .db
+                    .collection(COLLECTION_NAME)
+                    .find_one(doc! {"agent_id":&agent.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(row.status == Status::Disabled && row.may_be_live && row.due_at.is_none());
+                assert!(!one(&state, &stub.runtime).await.unwrap());
+                assert_eq!(stub.puts.lock().unwrap().len(), 1);
+                *stub.worker.agent.lock().unwrap() = agent.id.clone();
+                stub.worker.archived_agent.store(true, Ordering::SeqCst);
+                stub.worker.removed_agent.store(true, Ordering::SeqCst);
+                let shares = state.db.collection::<Share>(COLLECTION_NAME);
+                shares
+                    .update_one(doc! {"agent_id":&agent.id}, dirty())
+                    .await
+                    .unwrap();
+                assert!(one(&state, &stub.runtime).await.unwrap());
+                let current = shares
+                    .find_one(doc! {"agent_id":&agent.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    current.status == Status::Disabled
+                        && current.may_be_live
+                        && current.due_at.is_none()
+                );
+                assert_eq!(stub.puts.lock().unwrap().len(), 1);
+                stub.worker.archived_agent.store(false, Ordering::SeqCst);
+                stub.worker.removed_agent.store(false, Ordering::SeqCst);
+                stub.removed.store(false, Ordering::SeqCst);
+                shares
+                    .update_one(doc! {"agent_id":&agent.id}, dirty())
+                    .await
+                    .unwrap();
+                assert!(one(&state, &stub.runtime).await.unwrap());
+                let restored = shares
+                    .find_one(doc! {"agent_id":&agent.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(restored.status == Status::Active);
+                assert_eq!(stub.puts.lock().unwrap().len(), 2);
+                server.abort();
+                state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
 }
 
 #[tokio::test]

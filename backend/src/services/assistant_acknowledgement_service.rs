@@ -3484,6 +3484,18 @@ pub(crate) async fn request_in_session(
     approval: super::approval_service::ApprovalOptions,
     session: &mut ClientSession,
 ) -> AppResult<(AssistantAcknowledgement, Option<CardCommit>)> {
+    request_with_presentation_in_session(db, chat, request, origin, approval, session, None).await
+}
+
+pub(crate) async fn request_with_presentation_in_session(
+    db: &Database,
+    chat: &ChatAuthority,
+    request: Request<'_>,
+    origin: Option<&RequestOrigin>,
+    approval: super::approval_service::ApprovalOptions,
+    session: &mut ClientSession,
+    presentation: Option<&crate::models::assistant_acknowledgement::CardPresentation>,
+) -> AppResult<(AssistantAcknowledgement, Option<CardCommit>)> {
     let confirmation = if super::assistant_workspaces::setup::signed_card_tool(request.tool) {
         let link = matches!(
             request.tool,
@@ -3494,12 +3506,12 @@ pub(crate) async fn request_in_session(
         );
         let destructive = request.tool == Some(super::assistant_workspaces::setup::LEAVE)
             || (request.tool == Some(super::assistant_workspaces::setup::ACTION)
-                && request
-                    .arguments
-                    .is_some_and(|args| args["operation"] == "archive"));
+                && request.arguments.is_some_and(|args| {
+                    args["operation"] == "archive" || args["target"]["restore"] == false
+                }));
         Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
-                presentation: None,
+                presentation: presentation.cloned().map(Box::new),
                 mandatory: None,
                 key_request: None,
                 workspace_label: None,

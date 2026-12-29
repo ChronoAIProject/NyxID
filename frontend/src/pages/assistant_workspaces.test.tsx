@@ -159,7 +159,7 @@ beforeEach(() => {
       if (sent.action.kind === "create" && response === 0) throw new TypeError("Lost reply");
       if (sent.action.kind === "recurring") return Response.json(response === 200 ?
         sent.action.command?.action === "delete" ? { deleted: true } : { id: schedule.id, enabled: true, revision: 4 } : { error: refusal }, { status: response });
-      if (["archive", "restore", "leave", "change_role"].includes(sent.action.kind) && response === 200) return Response.json({ ok: true });
+      if (["archive", "restore", "leave", "change_role", "remove_agent", "restore_agent"].includes(sent.action.kind) && response === 200) return Response.json({ ok: true });
       if (sent.action.kind === "switch_agent" && response === 200) {
         return Response.json({ ...agent, revision: sent.action.revision + 1, enabled: sent.action.enabled });
       }
@@ -5436,4 +5436,79 @@ it("lands on a shared template preview even when the directory has no workspaces
   expect(window.location.hash).toBe("");
   expect(JSON.stringify(sessionStorage)).not.toContain(token);
   expect(calls).toEqual([{ action: "redeem", secret: token }]);
+});
+
+it("keeps the revision seen when assigning, reads a conflict once and waits for another choice", async () => {
+  location.item = item;
+  planning = { leader: person, revision: 9 };
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Assign work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.selectOptions(dialog.getByLabelText("Assign to"), agent.id);
+  planning = { ...planning, revision: 10 };
+  await act(() => client.invalidateQueries());
+  const reads = () => seen.filter(path => path.includes("view=item&")).length;
+  const before = reads();
+  response = 412;
+  refusal = "revision_mismatch";
+  status = "completed";
+  await user.click(dialog.getByRole("button", { name: "Assign work" }));
+  expect(await screen.findByText("This work has changed and its current status is Completed.")).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(reads()).toBe(before + 1);
+  expect(actions).toEqual([{ kind: "assign", item, assignee: agent.id, revision: 9 }]);
+});
+
+it.each(["admin", "member"])("removes one agent as a %s and only lets an admin bring it back", async effective => {
+  role = effective;
+  enableIssues();
+  departments = [department];
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, agent_changes: true, coordinator: pixel.id };
+    if (view === "agents") {
+      const removed = actions.length === 1;
+      return { items: [{ ...agent, revision: 1 }, { ...pixel, owner: person, revision: removed ? 5 : 4,
+        state: removed ? "archived" : "active",
+        removed: removed ? { by: member, at: "2026-12-28T07:00:00Z", on_restore: "active" } : null }] };
+    }
+  });
+  show();
+  const user = userEvent.setup();
+  const remove = await screen.findAllByRole("button", { name: "Remove from workspace" });
+  expect(remove).toHaveLength(role === "member" ? 1 : 2);
+  await user.click(remove.at(-1)!);
+  const question = within(await screen.findByRole("dialog"));
+  expect(question.getByText("This workspace will need a new coordinator.")).toBeVisible();
+  expect(question.getByText("Editorial will need a new lead.")).toBeVisible();
+  expect(question.getByText(/Active runs end and open work goes back/)).toBeVisible();
+  expect(actions).toEqual([]);
+  await user.click(question.getByRole("button", { name: "Remove from workspace" }));
+  const list = await screen.findByText("Removed agents");
+  expect(list.closest("details")).not.toHaveAttribute("open");
+  await user.click(list);
+  expect(screen.getByText(/Removed by Taylor on/)).toBeVisible();
+  expect(actions).toEqual([{ kind: "remove_agent", agent: pixel.id, revision: 4 }]);
+  if (role === "member") {
+    expect(screen.queryByText("Bring back")).toBeNull();
+    return;
+  }
+  await user.click(screen.getByRole("button", { name: "Bring back" }));
+  const back = within(await screen.findByRole("dialog"));
+  expect(back.getByText(/Its computer may have to share it again/)).toBeVisible();
+  await user.click(back.getByRole("button", { name: "Bring back" }));
+  await waitFor(() => expect(screen.queryByText("Removed agents")).toBeNull());
+  expect(actions[1]).toEqual({ kind: "restore_agent", agent: pixel.id, revision: 5 });
+});
+
+it.each([false, true])("requires the workspace capability and guild feature for removal (capability %s)", async supported => {
+  role = "owner";
+  if (!supported) enableIssues();
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, agent_changes: supported };
+    if (view === "agents") return { items: [{ ...agent, revision: 3, name: "Page agent" }] };
+  });
+  show();
+  await screen.findByText("Page agent");
+  expect(screen.queryByText("Remove from workspace")).toBeNull();
 });

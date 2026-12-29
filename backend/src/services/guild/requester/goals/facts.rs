@@ -603,6 +603,9 @@ pub(super) async fn read(
                 "last_seen_at":v.last_seen_at,
                 "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason,
                 "paused_for_questions":assignment::paused(v)});
+            if matches!(view, View::Member(..)) {
+                row["removed"] = json!(v.removed.is_some());
+            }
             view.attach(&mut row, &v.owner);
             if let Some(departments) = &departments {
                 let Some(remaining) = budget.checked_sub(row.to_string().len() + 1) else {
