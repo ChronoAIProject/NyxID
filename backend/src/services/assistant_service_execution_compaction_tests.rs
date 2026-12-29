@@ -167,7 +167,13 @@ async fn personal_stateful_model_transport_preserves_live_and_idle_scope_without
             let (status, result) = model_call(&f, "compact-a", path, &body, None).await;
             assert_eq!(status, 200, "live={live}: {result}");
             let (status, result) = model_call(&f, "compact-b", path, &body, None).await;
-            assert_eq!(status, 409, "live={live}: {result}");
+            // A live model callback cannot repair a local selection refusal by
+            // trying again, so it gets 403 instead of a retryable 409.
+            assert_eq!(
+                status,
+                if live { 403 } else { 409 },
+                "live={live}: {result}"
+            );
             assert_eq!(
                 result["error"],
                 if live {
@@ -249,7 +255,7 @@ async fn stateful_model_approval_keeps_exact_account_and_semantic_body() {
         assert_eq!(refusal["error"], "acknowledgement_invalid", "{refusal}");
         let (status, refusal) =
             model_call(&f, "compact-b", path, &body, Some(&acknowledgement)).await;
-        assert_eq!(status, 409, "{refusal}");
+        assert_eq!(status, 403, "{refusal}");
         assert_eq!(refusal["error"], "service_selection_required", "{refusal}");
         assert!(a.received_requests().await.unwrap().is_empty());
         assert!(b.received_requests().await.unwrap().is_empty());
