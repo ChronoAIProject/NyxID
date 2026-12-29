@@ -693,16 +693,27 @@ it("says that the work ended while somebody edits it", async () => {
   expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
 });
 
-it("saves at a newer revision without another look when nobody changed the text", async () => {
+it("saves at a newer live revision without another look when nobody changed the text", async () => {
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " two");
+  planning = { ...planning, revision: 8, edit_work: "paused" };
+  event("changed", next);
+  await waitFor(() => expect(dialog.queryByRole("checkbox")).toBeNull());
+  expect(dialog.queryByRole("alert")).toBeNull();
+  expect(dialog.queryByText("Latest version")).toBeNull();
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions[0]).toEqual({ kind: "edit_work", item, revision: 8, goal: "Draft two" }));
+});
+
+it("requires review after a 412 even if only the run changed", async () => {
   response = 412;
   refusal = "changed";
   const dialog = await openEdit();
   await userEvent.type(dialog.getByLabelText("Goal"), " two");
   planning = { ...planning, revision: 8, edit_work: "paused" };
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
-  await waitFor(() => expect(dialog.queryByRole("checkbox")).toBeNull());
-  expect(dialog.queryByRole("alert")).toBeNull();
-  expect(dialog.queryByText("Latest version")).toBeNull();
+  await userEvent.click(await dialog.findByRole("button", { name: "Keep my changes" }));
+  expect(dialog.queryByRole("checkbox")).toBeNull();
   response = 200;
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(actions[1]).toEqual({ kind: "edit_work", item, revision: 8, goal: "Draft two" }));
@@ -718,7 +729,7 @@ it.each([true, false])("recovers a lost save reply after a live read with restar
   await dialog.findByRole("alert");
   planning = { ...planning, revision: 8, goal: "Draft again" };
   event("changed", next);
-  expect(await dialog.findByText(/The text was saved/)).toBeVisible();
+  expect(await dialog.findByText(/couldn’t confirm your save/)).toBeVisible();
   expect(dialog.queryByText("Latest version")).toBeNull();
   expect(actions).toHaveLength(1);
   response = 200;
@@ -727,6 +738,69 @@ it.each([true, false])("recovers a lost save reply after a live read with restar
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   const patch = { kind: "edit_work", item, revision: 7, goal: "Draft again", ...(restart && { restart: true }) };
   expect(actions).toEqual([patch, patch]);
+  expect(keys[1]).toBe(keys[0]);
+});
+
+it("returns to review when another planner saved the same text and the retry gets a 412", async () => {
+  response = 0;
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " again");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await dialog.findByRole("alert");
+  planning = { ...planning, revision: 8, goal: "Draft again" };
+  event("changed", next);
+  const retry = await dialog.findByRole("button", { name: "Start again with the new text" });
+  expect.soft(dialog.getByRole("alert")).not.toHaveTextContent("The text was saved");
+  response = 412;
+  refusal = "changed";
+  await userEvent.click(retry);
+  expect(await dialog.findByText("Latest version")).toBeVisible();
+  expect(dialog.getByText("Draft again", { selector: "p" })).toBeVisible();
+  expect(dialog.getByLabelText("Goal")).toHaveValue("Draft again");
+  expect(dialog.queryByRole("button", { name: "Start again with the new text" })).toBeNull();
+  expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+  expect(actions).toHaveLength(2);
+  expect(keys[1]).toBe(keys[0]);
+});
+
+it.each([0, 200])("shows a later title change before retrying delivery after response %i", async code => {
+  response = code;
+  delivery = "not_told";
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " again");
+  planning = { ...planning, revision: 8, goal: "Draft again" };
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await dialog.findByRole("alert");
+  if (!code) event("changed", next);
+  await dialog.findByRole("button", { name: "Start again with the new text" });
+  planning = { ...planning, revision: 9, title: "New title" };
+  event("gap", "0000000000000000003");
+  expect(await dialog.findByText("New title")).toBeVisible();
+  expect(dialog.getByLabelText("Goal")).toHaveValue("Draft again");
+  expect(dialog.queryByRole("button", { name: "Start again with the new text" })).toBeNull();
+  await userEvent.click(dialog.getByRole("button", { name: "Keep my changes" }));
+  expect(dialog.getByLabelText("Title")).toHaveValue("New title");
+  expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+  expect(actions).toHaveLength(1);
+});
+
+it("describes the original restart even if the checkbox changed after the reply was lost", async () => {
+  response = 0;
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " again");
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await dialog.findByRole("alert");
+  await userEvent.click(dialog.getByRole("checkbox"));
+  planning = { ...planning, revision: 8, goal: "Draft again" };
+  event("changed", next);
+  const retry = await dialog.findByRole("button", { name: "Start again with the new text" });
+  expect(dialog.getByText("The agent stops and starts again with the new text.")).toBeVisible();
+  expect(dialog.queryByText(/continue working/)).toBeNull();
+  response = 200;
+  delivery = "told";
+  await userEvent.click(retry);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(actions[1]).toEqual({ kind: "edit_work", item, revision: 7, goal: "Draft again", restart: true });
   expect(keys[1]).toBe(keys[0]);
 });
 
@@ -3737,7 +3811,7 @@ it.each(["viewer", "stopped"])("shows agent requests in a read-only List (%s) wi
   mapResponses(view => {
     if (view === "workspace" && mode === "stopped") return { ...place,
       stopped: { at: "2026-12-24T00:00:00Z", reason: "Paused" } };
-    if (view === "work") return { as_of: position, items: [{ ...entry, status: "waiting", approval_review: review }] };
+    if (view === "work") return { as_of: position, items: [{ ...entry, status: "waiting", approval_review: mode === "stopped" ? orgReview : review }] };
     if (view === "waits") return { items: [agentAsk, { item, id: askId, to: person, kind: "question" }],
       needs_you: { member, partial: false, items: [wideQuestion] } };
   });
@@ -5561,6 +5635,45 @@ async function showBoard(desktop: boolean) {
   await screen.findByRole("region", { name: desktop ? /^To do/ : /./ });
 }
 
+for (const code of [403, 404]) {
+  it.each(["board column", "search", "map item"])("hides a refused %s through a later outage after " + code, async source => {
+    const title = "Pending draft";
+    let failure = 0;
+    const denied = () => Response.json({ error: "unavailable" }, { status: failure });
+    if (source === "board column") {
+      boardResponses(() => [boardWork(1, { title })], (view, params) => {
+        if (view === "work" && params.get("status") === "queued" && failure) return denied();
+      });
+      await showBoard(true);
+    } else if (source === "search") {
+      mapResponses((view, params) => {
+        if (view === "work" && params.has("q")) return failure ? denied() : { items: [{ ...entry, title }] };
+      });
+      show();
+      await userEvent.type(await screen.findByRole("searchbox"), "draft{Enter}");
+    } else {
+      location.map = "work";
+      location.item = item;
+      location.tree = true;
+      mapResponses(view => {
+        if (view === "item" && failure) return denied();
+        if (view === "work_tree") return { as_of: position, partial: false, left_out: 0, root_id: item,
+          agents: [], outside: [], items: [{ ...entry, title, asks: [], handoffs: 0 }] };
+      });
+      show();
+    }
+    expect(await screen.findByText(title)).toBeVisible();
+    for (failure of [code, 503]) {
+      await act(() => client.invalidateQueries());
+      await screen.findByRole("alert");
+      await waitFor(() => expect(screen.queryByText(title)).toBeNull());
+    }
+    failure = 0;
+    await act(() => client.invalidateQueries());
+    expect(await screen.findByText(title)).toBeVisible();
+  });
+}
+
 it("shows on the board who claimed what, what waits and what needs this person, and moves work live", async () => {
   let rows = [
     boardWork(1, { status: "waiting", waiting_for: { type: "children" } }),
@@ -5708,6 +5821,7 @@ it("shows one column at a time on a phone and starts with what is going on", asy
 });
 
 const review = { conversation: "nyxa-" + "1".repeat(32), card: "abdc1234-1234-4000-8000-111111111111" };
+const orgReview = { card: review.card, agent_id: "specialist", organization_id: "org" };
 const reviewHref = "/assistant?c=" + review.conversation + "&card=" + review.card;
 const askId = "ask_00000000000000000000000009";
 
@@ -5721,7 +5835,7 @@ it.each(["viewer", "stopped"])("keeps read-only requests out of Needs you on the
   enableReviews();
   role = mode === "viewer" ? "viewer" : "member";
   const question = boardWork(1, { status: "waiting" });
-  boardResponses(() => [question, boardWork(2, { status: "waiting", approval_review: review }),
+  boardResponses(() => [question, boardWork(2, { status: "waiting", approval_review: mode === "stopped" ? orgReview : review }),
     boardWork(3, { status: "waiting", local_wait: { work: "start", reason: "review" } })], view => {
     if (view === "workspace" && mode === "stopped") return { ...place, stopped: { at: "2026-12-24T00:00:00Z", reason: "Paused" } };
     if (view === "waits") return { items: [{ item: question.id, id: askId, to: person, kind: "question" }] };
@@ -5743,7 +5857,7 @@ it.each(["viewer", "stopped"])("keeps read-only decisions and approvals visible 
     if (view === "team") return mapTeam;
     if (view === "work") return { as_of: position, items: [
       { ...entry, status: "waiting", department_id: department.id, waiting_for: { type: "decision" } },
-      boardWork(2, { status: "waiting", approval_review: review }),
+      boardWork(2, { status: "waiting", approval_review: mode === "stopped" ? orgReview : review }),
     ] };
     if (view === "waits") return { items: [{ item, id: askId, to: person, kind: "decision" }] };
   });
@@ -5752,6 +5866,47 @@ it.each(["viewer", "stopped"])("keeps read-only decisions and approvals visible 
   expect(screen.getByText("Waiting for a person")).toBeVisible();
   expect(screen.queryByText(/Waiting for you/)).toBeNull();
   expect(screen.queryByRole("link", { name: "Review" })).toBeNull();
+});
+
+const partialDirectory = { partial: true, workspaces: [], can_create_for: [], organizations: {} };
+
+it.each(["question", "routing", "decision", "review", "permission"])("shows my %s on the board when the directory omits this workspace", async kind => {
+  enableReviews();
+  const permission = kind === "permission";
+  const row = boardWork(1, { status: "waiting", approval_review: permission ? review : undefined });
+  boardResponses(() => [row], view => {
+    if (view === "mine") return partialDirectory;
+    if (view === "waits") return { items: permission ? [] : [{ item: row.id, id: askId, to: person, kind }] };
+  });
+  await showBoard(true);
+  const mine = lane("Needs you");
+  expect(await mine.findByText(/Waiting for you/)).toBeVisible();
+  expect(mine.getByRole("link", { name: "Review" })).toHaveAttribute("href", permission ? reviewHref :
+    "/assistant/workspaces?workspace=" + workspace + "&item=" + row.id + "&ask=" + askId + "&board=1");
+  expect(screen.queryByRole("button", { name: "Create work" })).toBeNull();
+});
+
+it("keeps the personal list when identity succeeds and the directory is partial", async () => {
+  enableReviews();
+  mapResponses(view => {
+    if (view === "mine") return partialDirectory;
+    if (view === "waits") return { items: [], needs_you: { member, partial: false, items: [wideQuestion] } };
+  });
+  show();
+  const list = within(await screen.findByRole("list", { name: "Needs you" }));
+  expect(list.getByText(wideQuestion.sentence)).toBeVisible();
+  expect(list.getByRole("link", { name: "Review" })).toHaveAttribute("href", "/assistant/workspaces?workspace=" + workspace + "&ask=" + askId);
+});
+
+it("opens the addressed question without granting other writes when the directory is partial", async () => {
+  enableReviews();
+  location.item = item;
+  askKind = "question";
+  mapResponses(view => view === "mine" ? partialDirectory : undefined);
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Review" }));
+  expect(within(await screen.findByRole("dialog")).getByLabelText("Your answer")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Add comment", hidden: true })).toBeNull();
 });
 
 it("uses a neutral wait without a name when the directory lacks the recipient", async () => {
@@ -5810,6 +5965,28 @@ it.each(["list", "detail", "work", "team"])("links a direct permission to the sa
   });
   show();
   expect(await screen.findByRole("link", { name: "Review" })).toHaveAttribute("href", reviewHref);
+  expect(actions).toEqual([]);
+});
+
+it.each(["list", "detail", "work", "team", "board"])("keeps a personal approval actionable in %s during a stop", async view => {
+  enableReviews();
+  const task = { ...entry, status: "waiting", assignee: editor, approval_agent: agent.id, approval_review: review };
+  if (view === "detail" || view === "work") location.item = item;
+  if (view === "work" || view === "team") location.map = view;
+  if (view === "board") location.board = 1;
+  mapResponses((v, params) => {
+    if (v === "workspace") return { ...place, stopped };
+    if (v === "work") return { as_of: position, items: params.has("status") ? [] : [task] };
+    if (v === "item") return task;
+    if (v === "questions") return { items: [] };
+    if (v === "team") return mapTeam;
+    if (v === "work_tree") return { root_id: item, partial: false, left_out: 0, as_of: position,
+      items: [{ ...task, asks: [], handoffs: 0 }], agents: [], outside: [] };
+  });
+  if (view === "board") await showBoard(true);
+  else show();
+  expect(await screen.findByText(/Waiting for you/)).toBeVisible();
+  expect(screen.getByRole("link", { name: "Review" })).toHaveAttribute("href", reviewHref);
   expect(actions).toEqual([]);
 });
 
