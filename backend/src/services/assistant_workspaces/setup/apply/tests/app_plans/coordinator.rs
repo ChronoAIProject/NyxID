@@ -913,3 +913,24 @@ async fn fleet_support_lost_during_preflight_defers_the_appointment() {
         json!(remote(run, 0))
     );
 }
+
+#[tokio::test]
+async fn appointment_fills_the_role_while_the_template_library_is_hidden() {
+    use crate::services::assistant_workspaces::setup::tests::flag;
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    guild::ensure_indexes(&f.state.db).await.unwrap();
+    studio(&f, &records);
+    let card = review(&f, person, &appoint()).await;
+    open_coordinator_role(&f, person, &card).await;
+    let (head, _, _, _) = Box::pin(advance_to(&f, person, &card, "coordinator")).await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, false).await;
+    Box::pin(drive(&f.state, &head)).await.unwrap();
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let after = signed(&f, person, &head.id, Request::Read(None))
+        .await
+        .unwrap();
+    assert_eq!(after["progress"]["status"], "complete");
+    let v = templates::vacancies(&f.state, &f.owner, WS).await.unwrap();
+    assert_eq!(v, json!([]));
+}

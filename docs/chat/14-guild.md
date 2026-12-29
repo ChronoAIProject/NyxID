@@ -1389,8 +1389,10 @@ inspect the workspace for hiring or request `open_roles` with the workspace
 ID. A completed hire closes a single-department member vacancy with the
 same role reference, duty and department ID. A personal coordinator appointment
 closes the matching non-computer coordinator vacancy with the same reference
-and duty when the worker records the appointment. A later failure in another
-step leaves it filled. Computer roles, vacant leads and roles across several
+and duty when the worker records the appointment. This receipt updates
+the existing vacancy even while the template library is hidden. Template
+access still requires the flag and serving support. A later failure in
+another step leaves the vacancy filled. Computer roles, vacant leads and roles across several
 departments need separate setup.
 
 ### Development team

@@ -329,9 +329,8 @@ pub(in crate::services::assistant_workspaces::setup) async fn coordinator_vacanc
     let Some(agent) = plan.agents.iter().find(|a| a.reference == plan.coordinator) else {
         return Ok(None);
     };
-    if !visible(&state.db, owner).await {
-        return Ok(None);
-    }
+    // Updating an existing vacancy is part of the appointment receipt.
+    // The library flag still gates all user-facing template reads and edits.
     for (i, role) in open_positions(state, owner, ws).await? {
         if role["coordinator"] == true
             && role["can_create_specialist"] == true
@@ -340,6 +339,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn coordinator_vacanc
             && role["job"] == agent.job
             && role["departments"].as_array().is_some_and(Vec::is_empty)
         {
+            security_readiness_service::require_serving(&state.db, READY).await?;
             return Ok(Some(VacancyChange::Hired(ws.clone(), vec![i])));
         }
     }
