@@ -988,6 +988,10 @@ async fn a_coordinator_change_registers_this_workspaces_agents_again() {
         (json!({"action":"remove"}), 200, true),
         // The reply can be lost after Guild saved the change.
         (json!({"action":"remove"}), 503, true),
+        (json!({"action":"remove"}), 403, false),
+        (json!({"action":"remove"}), 404, false),
+        (json!({"action":"remove"}), 412, false),
+        (json!({"action":"remove"}), 429, false),
     ] {
         server.reset().await;
         Mock::given(method("PATCH"))

@@ -786,9 +786,12 @@ pub(in crate::services::assistant_workspaces) async fn execute(
                 coordinator_reads_all: true,
                 ..Default::default()
             });
-            let updated = keyed(w, ticket, s, req).await?;
+            let updated = keyed(w, ticket, s, req).await;
+            if matches!(updated, Ok(_) | Err(Error::Unavailable)) {
+                crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
+            }
+            let updated = updated?;
             require(updated["id"] == ws.as_str() && updated["coordinator"] == target.as_str())?;
-            crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
             Ok(target.to_string())
         }
         "limits" => {
