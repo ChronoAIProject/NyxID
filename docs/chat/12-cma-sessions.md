@@ -693,6 +693,13 @@ characters) for Validation and Forbidden, `Resource not found.` for Not found,
 Conflict, and `The account operation could not be completed. Review it in the
 NyxID UI.` for Bad request.
 
+For [Agent service access](../API.md#nyxbot-cma-sandbox-management-scope),
+a stale snapshot, missing request, failed request or conflicting decision
+returns the tool error `cma_access_request_changed`. List again before
+deciding. A matching answer returns the current state without another POST.
+`connecting` and `applying` still require follow-up. Choosing a GitHub
+connection requires direct action in CMA.
+
 The HTTP message `Conflict: cma_sandbox_account_slot_occupied` is byte-pinned:
 slot diagnostics never change its status, code or message, and `details`
 carries `reservation_id`, `holding`, `created_at`, `release_condition`,

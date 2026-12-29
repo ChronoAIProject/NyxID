@@ -10488,6 +10488,19 @@ cma_sandbox_account_slot_occupied` and `details` (`reservation_id`, `holding`,
 `created_at`, `release_condition`, `reason`, and per-holding `hint`). See [CMA
 refusal reference](chat/12-cma-sessions.md#refusal-reference).
 
+For Agent service access, `nyxid__list_cma_access_requests(agent_id)` reads pending
+requests with a snapshot of the request and its personal Sandbox. Copy the
+Agent ID, request ID and snapshot to `nyxid__approve_cma_access_request` or
+`nyxid__deny_cma_access_request`. Only a live first-party owner message in a
+private personal NyxBot chat can make either decision. Approval is Sensitive
+and denial is Change. Full access records an automatic approval receipt.
+
+The native tools reread the request, current Sandbox services and ownership.
+Approval retains those services and adds exactly the requested services across
+the Sandbox. CMA sets no fixed expiry on that scope. Only the final decision
+POST uses a signed person assertion. Generic proxy calls cannot make these
+decisions. See the [CMA refusal reference](chat/12-cma-sessions.md#refusal-reference).
+
 The Agent summaries in `nyxid__list_cma_resources` include nullable
 `last_known_response_id`, taken from an existing observed
 submission. This lets another NyxBot chat locate that work without copying the
