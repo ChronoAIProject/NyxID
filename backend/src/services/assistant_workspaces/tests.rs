@@ -983,20 +983,25 @@ async fn a_coordinator_change_registers_this_workspaces_agents_again() {
         .db
         .collection::<bson::Document>(guild_share::COLLECTION_NAME);
     let other = "wsp_00000000000000000000000009";
-    for (change, status, marked) in [
-        (json!(null), 200, false),
-        (json!({"action":"remove"}), 200, true),
+    for (changed, status, retry, marked) in [
+        (false, 200, None, false),
+        (true, 200, None, true),
         // The reply can be lost after Guild saved the change.
-        (json!({"action":"remove"}), 503, true),
-        (json!({"action":"remove"}), 403, false),
-        (json!({"action":"remove"}), 404, false),
-        (json!({"action":"remove"}), 412, false),
-        (json!({"action":"remove"}), 429, false),
+        (true, 503, None, true),
+        (true, 503, Some("2"), true),
+        (true, 403, None, false),
+        (true, 404, None, false),
+        (true, 412, None, false),
+        (true, 429, Some("2"), false),
     ] {
         server.reset().await;
+        let mut reply = ResponseTemplate::new(status).set_body_json(json!({}));
+        if let Some(wait) = retry {
+            reply = reply.insert_header("retry-after", wait);
+        }
         Mock::given(method("PATCH"))
             .and(path(format!("/v1/workspaces/{WS}")))
-            .respond_with(ResponseTemplate::new(status).set_body_json(json!({})))
+            .respond_with(reply)
             .mount(&server)
             .await;
         shares.delete_many(doc! {}).await.unwrap();
@@ -1010,8 +1015,8 @@ async fn a_coordinator_change_registers_this_workspaces_agents_again() {
             .await
             .unwrap();
         let mut action = json!({"kind":"settings","revision":7,"name":"Studio"});
-        if !change.is_null() {
-            action["coordinator"] = change;
+        if changed {
+            action["coordinator"] = json!({"action":"remove"});
         }
         let result =
             operations::change(&state, person, request_change(action, Uuid::new_v4())).await;

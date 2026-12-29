@@ -787,7 +787,7 @@ pub(in crate::services::assistant_workspaces) async fn execute(
                 ..Default::default()
             });
             let updated = keyed(w, ticket, s, req).await;
-            if matches!(updated, Ok(_) | Err(Error::Unavailable)) {
+            if updated.as_ref().map_or_else(Error::uncertain, |_| true) {
                 crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
             }
             let updated = updated?;
