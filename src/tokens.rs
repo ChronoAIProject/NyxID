@@ -82,6 +82,9 @@ pub struct Delegation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Identity {
+    // Public display fields can be edited and Identity::new is available to tests.
+    // Keep the original binding private so neither can authorize a forwarded bearer.
+    verified: Option<(String, i64)>,
     /// Whose account the call uses. For an agent, this is not who calls. See [`Self::person`].
     pub subject: String,
     /// What made the call.
@@ -111,6 +114,7 @@ impl Identity {
         expires: i64,
     ) -> Self {
         Self {
+            verified: None,
             subject: subject.into(),
             caller,
             service: service.into(),
@@ -334,6 +338,7 @@ impl NyxId {
         // With the name in the token, replicas make the same id whatever names their settings have.
         let id = digest(&[&claims.iss, &service.id, &claims.jti]);
         let identity = Identity {
+            verified: Some((claims.sub.clone(), claims.exp)),
             subject: claims.sub,
             caller,
             service: service.id.clone(),
@@ -364,15 +369,7 @@ impl NyxId {
         accepted: &Accepted,
         token: &str,
     ) -> Result<AccessToken, Error> {
-        let audiences: Vec<&str> = self.0.audiences.iter().map(String::as_str).collect();
-        let claims: AccessClaims = self
-            .0
-            .claims(token, &audiences, &["JWT", "nyxid-workspaces+jwt"])
-            .await?;
-        let holder = claims.holder()?;
-        if claims.sub.is_empty() {
-            return Err(Refusal::Malformed.into());
-        }
+        let (claims, holder) = self.bearer_claims(token).await?;
         let listed = if claims.sa == Some(true) {
             accepted.service_accounts.contains(&claims.sub)
                 || (accepted.all_service_accounts && holder == Holder::ServiceAccount)
@@ -385,8 +382,57 @@ impl NyxId {
         if !listed {
             return Err(Refusal::Client.into());
         }
+        Self::checked_access(claims, holder, token, accepted.limited)
+    }
+
+    /// Checks a bearer forwarded with this request's verified proxy [`Identity`].
+    /// Authenticate the caller with [`Self::identity`] first and use [`Assertion::once`]
+    /// where replay matters. Never use this method alone for sign-in or direct bearer
+    /// authentication. Only the proxy assertion establishes who called.
+    ///
+    /// The subject must match. First-party sessions, other OAuth clients and service
+    /// accounts can reach the proxy. Delegations go through [`Self::delegation`].
+    /// For direct requests use [`Self::access_token`] with the client allowlist.
+    pub async fn forwarded_token(
+        &self,
+        identity: &Identity,
+        token: &str,
+    ) -> Result<AccessToken, Error> {
+        let (subject, expires) = identity.verified.as_ref().ok_or(Refusal::Subject)?;
+        let (claims, holder) = self.bearer_claims(token).await?;
+        if holder == Holder::Delegated {
+            return Err(Refusal::Kind.into());
+        }
+        if *expires <= now() {
+            return Err(Refusal::Expired.into());
+        }
+        if claims.sub != *subject || claims.sub != identity.subject {
+            return Err(Refusal::Subject.into());
+        }
+        Self::checked_access(claims, holder, token, false)
+    }
+
+    async fn bearer_claims(&self, token: &str) -> Result<(AccessClaims, Holder), Error> {
+        let audiences: Vec<&str> = self.0.audiences.iter().map(String::as_str).collect();
+        let claims: AccessClaims = self
+            .0
+            .claims(token, &audiences, &["JWT", "nyxid-workspaces+jwt"])
+            .await?;
+        let holder = claims.holder()?;
+        if claims.sub.is_empty() {
+            return Err(Refusal::Malformed.into());
+        }
+        Ok((claims, holder))
+    }
+
+    fn checked_access(
+        claims: AccessClaims,
+        holder: Holder,
+        token: &str,
+        limited: bool,
+    ) -> Result<AccessToken, Error> {
         let details = details(claims.authorization_details)?;
-        if !details.is_empty() && !accepted.limited {
+        if !details.is_empty() && !limited {
             return Err(Refusal::Limited.into());
         }
         Ok(AccessToken {
