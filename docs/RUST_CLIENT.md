@@ -275,7 +275,8 @@ let nyxid = NyxId::builder("https://old-api.example.com")
 ## Rules
 
 - **Accept only your own clients.** Every access token of NyxID names the same audience. `access_token`
-  therefore needs an `Accepted` list, and refuses a token of any other client.
+  therefore needs an `Accepted` list. Check the [holder and scopes](#delegation-header-and-bearer-access-tokens)
+  before granting access.
 - **Do not take an agent for its owner.** For an agent, `subject` is the person whose account it uses.
   `person()` returns an id only when a person called. A caller whose kind NyxID does not state is not a
   person.
@@ -388,16 +389,23 @@ it must also name the client.
 
 ## Delegation header and bearer access tokens
 
-Use `delegation_token` to read `X-NyxID-Delegation-Token`, then call
-[`NyxId::delegation`]. It accepts only NyxID's signed, current access token with `delegated: true` and
-the delegation origin. The result gives the subject, acting service or client, scopes, origin, optional
-receiving client and expiry. Service-origin tokens have no receiving client. Ordinary person,
-service-account, relay, forwarded, bound and proxy identity tokens are refused by this check.
+Use `access_token` for a bearer token issued to a listed client. A delegated token
+for that client still returns `Holder::Delegated`. Its subject is the account it acts
+for. Use `person()` to require a person. List service account IDs in
+`Accepted::service_accounts` or set `Accepted::all_service_accounts` to accept
+every service account of this NyxID. Enable that option only when your server
+checks the subject and scopes of each request.
 
-Use [`NyxId::access_token`] for `Authorization: Bearer`. It accepts a listed client, including a
-delegated token for that client, and returns `Holder::Delegated` for that case. It can also accept the
-listed service accounts, or every service account when `Accepted::all_service_accounts` is enabled.
-These two checks are separate and a result from one must not be used as the other.
+Read `X-NyxID-Delegation-Token` with `delegation_token` and check it with
+`NyxId::delegation`. It checks the signature, issuer, audience and time, and
+requires a delegated access token with an actor, origin and scope. It refuses
+ordinary access, service account, relay, forwarded, key-bound and proxy
+identity tokens. The result includes the subject, `actor` from `act.sub`,
+scopes, origin, optional receiving client and expiry. For a service invocation
+require `DelegationOrigin::Service`, check the actor and scopes, and match the
+subject to the verified identity. Service issuance has no receiving client.
+OAuth exchange uses `DelegationOrigin::Oauth`. NyxID checks live grants when
+you use the token. See [account read access](SECURITY.md#account-read-parity).
 
 ## What it asks and what it keeps
 
@@ -416,9 +424,9 @@ first, a question that is just on its way gets `NoAnswer::Lost`. Servers and loa
 for 60 seconds or longer, so half of that leaves room. Behind one that waits for less, bring your own
 [transport](#in-a-desktop-app).
 
-It keeps only NyxID's public keys, for 60 seconds. When NyxID does not answer for longer than that, no
+It keeps only NyxID's public keys, for 60 seconds by default from receipt. When NyxID does not answer for longer than that, no
 token can be checked, and every check returns `Error::Unavailable`. An unknown key id leads to a new
-question at most every 5 seconds. `forget_keys` ends the 60 seconds early. `check_keys` asks for them
+question at most every 5 seconds. `forget_keys` ends the cache lifetime early. `check_keys` asks for them
 unless they came in the last 5 seconds. So it shows an outage before the kept keys run out, and its end.
 
 `confirm`, `agent_key`, `memberships`, `can_sign_in` and `profile` ask NyxID each time. If your server
@@ -440,6 +448,15 @@ person.name = Some("A Person".into());
 Use these only in tests, because nothing checks what you give them. Only `AgentKey::new` is also for a
 server that remembers a key. `AccessToken` has no `new`, so whoever has one knows that the library has
 checked it.
+
+## From 0.5 to 0.6
+
+The sign-in memory and default deadlines stay the same. Pass the full callback
+query so the library can check `iss`. `confirm` and `profile` now return
+`roles`, `groups` and `permissions`. Introspection normally supplies all three.
+UserInfo shares roles and permissions under the `roles` scope and groups under
+`groups`. An absent list is empty. A wrong type, including null or a non-string
+element, gives `Error::Unavailable`.
 
 ## From 0.4 to 0.5
 

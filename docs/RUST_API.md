@@ -88,20 +88,25 @@ The server decides whether null clears a particular setting.
 Treat serialized values as sensitive. Debug output omits the payload,
 including unknown fields. Use `Secret::expose` only where the value is needed.
 
-The generated client also has typed reads for `get_me`, `get_account_authorization`, `list_orgs`,
-`get_org_authorization`, `get_member_authorization` and `get_service_account`. `get_me` returns the
-server's full account profile or its minimal Agent Key identity projection when `view=identity` is
-requested. The authorization projections preserve active state, roles, scope sources and revocation
-timestamps without exposing a secret. HTTP 403 and 404 remain `Error::Http` with their original status,
-while 5xx statuses, malformed 200 responses and transport failures are `Error::Unavailable`.
+### Account and organization reads
 
-The server's current OpenAPI document does not list these five GET operations, so the crate generator
-adds them from the handler contracts until the server publishes them: `/api/v1/users/me/authorization`,
-`/api/v1/orgs`, `/api/v1/orgs/{org_id}/authorization`,
-`/api/v1/orgs/{org_id}/members/{member_id}/authorization` and
-`/api/v1/admin/service-accounts/{sa_id}`. The document also lacks the management marker on
-`/api/v1/users/me`. The generator keeps the additions local to this crate and must be regenerated when
-the server document gains the routes.
+Version 0.2.0 adds six GET methods under `/api/v1`.
+
+| Method | Path | What to check |
+| --- | --- | --- |
+| `get_me(&Default::default())` | `/users/me` | Match `CurrentIdentityResponse::UserProfileResponse` for the account type and active state. An Agent Key requires `GetMeQuery { view: Some("identity".into()) }` and returns `AgentKeyIdentityResponse`. |
+| `get_account_authorization()` | `/users/me/authorization` | Check the account ID and active state. |
+| `list_orgs()` | `/orgs` | Read `orgs` and the caller’s `your_role` in each. |
+| `get_org_authorization(org_id)` | `/orgs/{org_id}/authorization` | Direct owners also see `admin`. |
+| `get_member_authorization(org_id, user_id)` | `/orgs/{org_id}/members/{member_id}/authorization` | Use the member’s user ID. Check `user_id`, `role` and `revoked_at`. A revoked membership can return 200. |
+| `get_service_account(id)` | `/admin/service-accounts/{sa_id}` | Check the owner, purpose and active state. Requires administrative access. |
+
+A service delegation with [account read access](SECURITY.md#account-read-parity)
+can reach the account and organization reads subject to the caller’s rights.
+It cannot reach the admin route. Match `Error::Http` and inspect the status.
+403 means access was refused and 404 means the record was not found or visible.
+Treat a 5xx response (also `Error::Http`) or `Error::Unavailable` as an outage.
+A malformed 200 response also gives `Error::Unavailable`.
 
 ## A write lost its answer
 
@@ -174,6 +179,12 @@ python3 crates/nyxid-api/generate.py < "$NYXID_API_OPENAPI_OUT"
 python3 crates/nyxid-api/generate.py --check < "$NYXID_API_OPENAPI_OUT"
 cargo test --locked --manifest-path crates/nyxid-api/Cargo.toml
 ```
+
+The server publishes the `/users/me` schema without the management marker.
+The other five [account and organization reads](#account-and-organization-reads)
+are absent from its document. `account_reads` in the generator supplies the
+metadata and missing schemas from the handlers. Remove each local definition
+when the server publishes it and compare the regenerated result.
 
 CI checks regeneration against the backend test archive. Review any generated
 diff, including changes to the contract digest for constraints or errors.
