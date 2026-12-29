@@ -898,6 +898,62 @@ Creation, assignment and decision reassignment accept an agent or department
 ID in `assignee`. The receiver associates work with the selected department.
 A routing answer names an individual agent. No assignment accepts a person ID.
 
+### Workspace setup requests
+
+The personal `assistant:workspace-requests` flag follows `assistant:guild`.
+Require Workspaces, setup, NyxAgent, Guild, the
+[request client](../ENV.md#workspaces) and
+[fleet readiness](../SECURITY_ROLLOUT_READINESS.md). The
+[app API](../API.md#workspace-setup-requests) prepares an ordered list for
+one person. No conversation, model turn or agent decision is involved.
+
+Reject Unicode tag characters (U+E0000 through U+E007F), bidirectional
+formatting controls and control characters other than tabs, carriage returns
+and newlines in reviewed text. Check nested extension keys and values,
+external IDs, URLs before parsing and names returned by Guild. Keep the
+stricter single-line checks for names. The shared check also covers setup
+plan department descriptions and instructions, direct instruction edits
+and template attribution.
+
+Bind the caller’s kind, ID and name at submission. Seal the targets, exact
+body bytes, return link and later results together in `workspace_requests`.
+Render the review from the sealed bytes. Resolve external IDs only from a
+preceding registration or the signed-in person’s own runtime. Read workspace,
+runtime and department names with the owner’s sign-in and verify the IDs.
+Read each workspace once and all other targets concurrently.
+Bind the names and current department revision into the review digest.
+An unreadable target blocks approval until a fresh review succeeds. Only
+a verified revision mismatch ends review. Resolve the targets again and
+compare the digest at approval. Fence the decision against erasure and recheck the
+owner’s session in the same transaction. Audit the caller, decision maker
+and targets without request bodies or answers.
+
+Only a transition from waiting to sending authorizes work. Immediately
+after the approval transaction commits, schedule delivery for that request
+ID. The periodic sweep recovers missed starts and retries. Both claim a due,
+unexpired request with the same 120-second lease and increment its epoch.
+A leased worker sends one entry at a time with its [confirmation](../OIDC.md#first-party-workspaces-token).
+Every attempt checks the active owner, flags and lease. Seal one cutoff
+seven days after approval. Issue each first token before that cutoff and
+save the in-progress entry before sending it. A restart resumes
+the first unresolved entry with a fresh token, identical bytes and key.
+A transport failure, HTTP 401 or 429, server failure or `idempotency_in_flight`
+leaves the entry in progress. Reserve the final hour of the seven-day
+replay window to avoid sending a repeat after Guild forgets the key.
+Keep the entry in progress until the full seven days from its first
+token have elapsed, then stop with an unknown outcome. If the cutoff
+passes before the next entry starts, keep all completed answers and
+fail with `approval_expired`. Stop immediately on a definite refusal.
+Reads and the sweep enforce the active deadline. Cleanup works even
+without the original deployment or an active owner. Set the TTL deadline
+seven days after the active deadline, completion or an owner stop. An
+answer that arrives after the cutoff counts as completion.
+Late cleanup never restarts retention. Never dispatch later entries after
+a refusal or an unknown outcome. Guild checks access at each attempt.
+It refuses approved department updates that raise or remove ceilings,
+and creation with more than ten concurrent runs. Account erasure removes
+the document even during delivery. A late response cannot recreate it.
+
 ### Workspace setup in chat
 
 The personal flag `assistant:workspace-setup` follows

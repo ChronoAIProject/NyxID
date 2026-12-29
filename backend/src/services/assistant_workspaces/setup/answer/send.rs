@@ -25,7 +25,8 @@ impl Offer {
 }
 
 pub(crate) async fn confirmed(state: &AppState, claims: &workspaces::Claims) -> AppResult<bool> {
-    let Some([detail]) = claims.authorization_details.as_ref() else {
+    let Some([workspaces::Confirmation::Answer(detail)]) = claims.authorization_details.as_ref()
+    else {
         return Ok(false);
     };
     if !detail.confirmation_id.starts_with(PREFIX) || detail.confirmation_id.len() > 128 {
@@ -68,23 +69,13 @@ async fn attempt(state: &AppState, row: &Proposal, offer: &Offer) -> Result<()> 
         .as_ref()
         .and_then(|cfg| cfg.answer_client.clone())
         .ok_or(Error::Refused)?;
-    let iat = Utc::now().timestamp();
-    let claims = workspaces::Claims {
-        iss: state.config.jwt_issuer.clone(),
-        aud: state.config.jwt_audience().to_owned(),
-        sub: row.user_id.clone(),
-        name: None,
-        sid: None,
-        delegated: Some(true),
-        client_id: client,
-        iat,
-        exp: iat + 60,
-        jti: Uuid::new_v4(),
-        token_type: "access".into(),
-        purpose: PURPOSE.into(),
-        roles: None,
-        authorization_details: Some([offer.details(row)?]),
-    };
+    let claims = workspaces::confirmation_claims(
+        state,
+        &row.user_id,
+        client,
+        PURPOSE,
+        workspaces::Confirmation::Answer(offer.details(row)?),
+    );
     if !Box::pin(confirmed(state, &claims)).await? {
         return Err(Error::Refused);
     }

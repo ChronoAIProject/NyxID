@@ -622,6 +622,9 @@ fn api_key_management_write_requires_scope(method: &Method, path: &str) -> bool 
     if *method == Method::DELETE && path == "/api/v1/auth/agent-key/self" {
         return false;
     }
+    if *method == Method::POST && path == "/api/v1/workspace-requests" {
+        return false;
+    }
     // Diagnostic redemption is an operational follow-up to a failed proxy
     // call. The handler still enforces proxy scope, caller identity, exact
     // service authorization, and handle binding.
@@ -767,6 +770,7 @@ fn delegated_read_denied_path(path: &str) -> bool {
             // polling keeps its rule above; the handler requires exact API-key
             // identity for v2 and refuses delegated principals.
             | ["approvals", "requests", _, "status"]
+            | ["workspace-requests", _]
             | ["nyxbot", "responses", _]
             | ["nyxbot", "responses", _, "events"]
             | ["users", "me", "oauth-consent-requests", _]
@@ -2883,6 +2887,7 @@ mod tests {
     fn delegated_account_read_rejects_every_denied_class_and_protocol_get() {
         let headers = HeaderMap::new();
         let denied_paths = [
+            "/api/v1/workspace-requests/request-id",
             "/api/v1/admin/users",
             "/api/v1/keys/service-id/monitoring",
             "/api/v1/ssh/service-id",
@@ -5192,6 +5197,7 @@ mod tests {
             (Method::POST, "/api/v1/channel-events/conversation-1"),
             (Method::POST, "/api/v1/ssh/service-1/exec"),
             (Method::POST, "/api/v1/monitoring/invocation-diagnostics"),
+            (Method::POST, "/api/v1/workspace-requests"),
             (Method::POST, "/oauth/token"),
         ];
 

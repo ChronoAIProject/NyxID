@@ -1119,6 +1119,42 @@ requires its own publication decision. After the workspace is created, the propo
 the personal link decision with duration and date. Pending or paused registration
 is distinct from an outstanding permission. Retry only checks registration.
 
+### Workspace setup requests
+
+A signed-in person with `assistant:workspace-requests` opens
+`/assistant/workspace-requests/{id}` to [review a set of requests](../API.md#workspace-setup-requests).
+The page shows the same missing page for an unknown ID, another person’s
+ID or a disabled feature. It names the app or agent key that asks, or NyxID
+itself, and lists the requests in order. Each entry explains the change and
+shows its targets and every body field as plain text. The page pairs each
+workspace ID and direct computer ID with its name. For an external computer
+ID, the connection names the new or existing computer it refers to.
+The page shows permissions in words, push addresses and instructions in
+full, and unfamiliar fields by name with their original values. It receives
+no signing secrets or workspace responses.
+
+Department limits use readable labels with units for time and spending.
+Creating a department without a simultaneous run limit shows the default
+of 10. An update shows only the changes requested, including explicit
+`null` values that remove limits.
+
+While the request waits, **Approve** and **Decline** apply to the entire
+list. Waiting requests expire after 24 hours. If a workspace, computer or
+department cannot be read, the affected request identifies each unreadable
+target by ID. A missing registration shows the external computer ID.
+In either case, or whenever the review has no digest, the page offers
+**Reload** and **Decline** only. A confirmed change to a department’s
+revision ends the request as **Failed** with neither decision available.
+
+Approval sends the digest of the visible review. Both buttons stay disabled
+while the decision is in flight. A changed review loads again and needs a
+new decision. The page follows delivery while NyxID sends the requests and
+shows the status of each entry. A failure distinguishes a refusal, a changed
+revision, an unknown outcome and an expired approval. If approval expires,
+the page says whether anything was sent and asks for a new request only
+for the unsent entries. After a decision, a valid `return_to` offers
+**Return to the connected app**. Only a press leaves the page.
+
 ### Proposals in private NyxBot chat
 
 A [workspace answer](14-guild.md#answers-from-a-private-chat) shows its

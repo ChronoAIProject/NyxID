@@ -58,6 +58,30 @@ pub async fn resolve_rbac_from_ids(
     role_ids: &[String],
     group_ids: &[String],
 ) -> AppResult<UserRbacData> {
+    let (roles, group_slugs) = resolve_roles_from_ids(db, role_ids, group_ids).await?;
+    let role_slugs: Vec<String> = roles.iter().map(|r| r.slug.clone()).collect();
+
+    // Flatten permissions (deduplicated)
+    let mut perm_set: HashSet<String> = HashSet::new();
+    for role in &roles {
+        for perm in &role.permissions {
+            perm_set.insert(perm.clone());
+        }
+    }
+    let permissions: Vec<String> = perm_set.into_iter().collect();
+
+    Ok(UserRbacData {
+        role_slugs,
+        group_slugs,
+        permissions,
+    })
+}
+
+pub(crate) async fn resolve_roles_from_ids(
+    db: &mongodb::Database,
+    role_ids: &[String],
+    group_ids: &[String],
+) -> AppResult<(Vec<Role>, Vec<String>)> {
     // Collect all role IDs: direct + group-inherited
     let mut all_role_ids: HashSet<String> = role_ids.iter().cloned().collect();
 
@@ -92,22 +116,7 @@ pub async fn resolve_rbac_from_ids(
             .await?
     };
 
-    let role_slugs: Vec<String> = roles.iter().map(|r| r.slug.clone()).collect();
-
-    // Flatten permissions (deduplicated)
-    let mut perm_set: HashSet<String> = HashSet::new();
-    for role in &roles {
-        for perm in &role.permissions {
-            perm_set.insert(perm.clone());
-        }
-    }
-    let permissions: Vec<String> = perm_set.into_iter().collect();
-
-    Ok(UserRbacData {
-        role_slugs,
-        group_slugs,
-        permissions,
-    })
+    Ok((roles, group_slugs))
 }
 
 /// Build `RbacClaimData` for JWT access token injection, filtered by scope.

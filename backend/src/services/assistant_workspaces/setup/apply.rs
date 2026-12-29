@@ -1357,6 +1357,16 @@ pub(super) fn kick(state: &AppState, id: &str) {
 }
 
 pub(crate) fn spawn(state: AppState, driver: impl reconnect::Driver + 'static) {
+    let requests_state = state.clone();
+    state
+        .shutdown
+        .spawn_recurring(DbJob::WorkspaceSetup, async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(15));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            while let Some(_work) = requests_state.shutdown.tick(&mut timer).await {
+                let _ = Box::pin(requests::sweep(&requests_state)).await;
+            }
+        });
     if state.workspaces.is_none() {
         return;
     }

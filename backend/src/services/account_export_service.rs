@@ -362,6 +362,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "workspace_github_hooks" => Some(("assistant", "workspace_github_hooks")),
         "workspace_cma_links" => Some(("assistant", "workspace_cma_links")),
         "workspace_templates" => Some(("assistant", "workspace_templates")),
+        "workspace_requests" => Some(("assistant", "workspace_requests")),
         "workspace_proposals" => Some(("assistant", "workspace_proposals")),
         "guild_answers" => Some(("assistant", "guild_answers")),
         "guild_links" => Some(("assistant", "guild_links")),
@@ -723,6 +724,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "visibility",
             "created_at",
         ],
+        "workspace_requests" => &["user_id", "state", "created_at", "expires_at"],
         "workspace_proposals" => &[
             "user_id",
             "proposal_id",

@@ -10791,6 +10791,113 @@ handling, `reason` for display and `can_retry` for whether the person can
 continue. The stable codes are `selection_unavailable` (review),
 `setup_paused` (job), `decision_stopped` and `review_expired`.
 
+## Workspace setup requests
+
+### Submission and results
+
+Use a [workspace plan](#workspace-plans-from-a-connected-app) caller or a
+personal general agent key with `proxy`. The caller can only read results
+it submitted for that person. Responses are private and uncached. Missing
+[configuration](ENV.md#workspaces), disabled features and foreign or
+unknown IDs return 404.
+
+`POST /api/v1/workspace-requests` accepts a JSON object with `requests`,
+an ordered list of 1–10 entries, and optional `return_to`. Only a connected
+app can supply a return address. It must match an active registered URI
+exactly. Send one `Idempotency-Key` with 1–256 visible ASCII characters.
+Repeating the same submission returns its receipt. Different input under
+the same key returns 409. The limit is ten new requests per person per
+rolling hour and five waiting per person and caller. Invalid input returns
+400 with `problems` including a path such as `requests[1].body.name`.
+
+Each entry takes an `operation`, the fields below and a `body` object that
+matches the corresponding Guild contract. Text, including external IDs, push
+URLs and nested extension keys and values, must pass the
+[workspace text checks](chat/14-guild.md#workspace-setup-requests).
+Integers anywhere in the body, including nested extension values, must
+be between −9,007,199,254,740,991 and 9,007,199,254,740,991 inclusive
+so the review page can display them exactly.
+
+| Operation | Required target fields |
+|---|---|
+| `createRuntime` | None |
+| `rotateRuntimeSecret` | `runtime_id` |
+| `putConnection` | `workspace_id`, `runtime_id` |
+| `createDepartment` | `workspace_id` |
+| `updateDepartment` | `workspace_id`, `department_id`, `revision` for If-Match |
+
+A list can update a department only once, even with different revisions.
+A repeat returns 400 at the later entry’s `requests[i].department_id`.
+
+Only `putConnection` also accepts `{"external_id":"…"}` as `runtime_id`.
+It selects an earlier `createRuntime` with that external ID, otherwise
+the owner’s existing runtime. A later registration is invalid. A missing
+runtime leaves the request waiting until the person can review it.
+IDs, `principal`, `spend_reporter` and the delivery URL are one line with
+a visible character.
+
+The 201 receipt contains `id`, `url`, `status` and `expires_at`. Open `url`
+for the owner. A request waits up to 24 hours. During delivery, `expires_at`
+is the deadline for the first unresolved entry. Each entry must start less
+than seven days after approval. An entry in progress has seven days from
+its first token, with no retries in the final hour. A retry does not extend
+either deadline. If delivery times out, retention starts at the missed deadline.
+NyxID keeps the result for seven days from completion, decline or the
+last answer that arrived.
+`GET /api/v1/workspace-requests/{id}` adds `results` in submission order.
+Each has `operation`, `status`, `answer` (the full service
+response or null) and `error` (the refusal code or null). Each GET checks
+the original caller’s current access and `proxy` scope for the same owner.
+
+The first successful GET returns each available signing secret and removes
+it from storage in the same update. An unread secret expires ten minutes
+after NyxID stores that entry’s answer. After either event the result omits
+the secret and includes `secret_read: true`. Results that never had a secret
+omit this field. If the response is lost or the secret expires, submit a
+new `rotateRuntimeSecret` request for that computer. The person must approve
+the rotation again. A repeated POST never consumes a secret. The result
+route rejects HEAD with 405 so a metadata check cannot consume a secret.
+
+Request status is `waiting`, `sending`, `sent`, `declined`, `expired` or
+`failed`. Entries progress from `not_sent` to `in_progress` and then
+`sent`, `refused` or `outcome_unknown`. On failure, `reason_code` is
+`request_refused`, `revision_changed`, `approval_expired` (no time to start
+the next entry) or `outcome_unknown` (an entry in progress timed out).
+Previously sent entries keep their answers. Unstarted entries
+stay `not_sent`. Poll the same ID while sending, including during retries.
+
+### Review and decision
+
+The signed-in owner opens `/assistant/workspace-requests/{id}`.
+Only a first-party human session can use these private, uncached routes.
+
+* `GET /api/v1/assistant/nyxagent/workspaces/requests/{id}` returns the
+  request ID, status, expiry, requester (kind, ID and name) and ordered
+  `requests`. Each entry includes its operation, path IDs, applicable
+  revision, reviewed body fields and delivery status. Waiting reviews
+  include `workspace_name` beside a workspace ID and `runtime_name` beside
+  a direct runtime ID. An external reference has a `runtime` with source
+  `new`, `owned` or `missing`. An owned runtime includes its ID and name.
+  `missing` means the owner has no such runtime. If the lookup itself
+  fails, `runtime` is absent.
+  Department updates include `current_revision` and `department_name`.
+  If a target cannot be read safely, the entry lists its kind in
+  `unreadable` (`workspace`, `runtime` or `department`, omitted when empty).
+  Names are read with the owner's own sign-in. A workspace
+  administrator can use another member's private computer by its ID here only
+  if it is already connected to a workspace they belong to.
+  The request stays waiting without a digest. The owner can reload or
+  decline it. The page receives no service answers.
+* `POST /api/v1/assistant/nyxagent/workspaces/requests/{id}/decide` takes
+  `{"decision":"approve","digest":"…"}` or `{"decision":"decline"}` and
+  returns the same review shape. One decision covers the whole list.
+  NyxID schedules delivery immediately after storing approval. Poll the
+  result route for completion.
+  Approve requires a digest and a fresh resolution of every target under
+  the owner’s sign-in. A name change invalidates the digest. A verified
+  department revision mismatch at review or approval ends the request as
+  `failed` with `revision_changed`. Unknown and other owners’ IDs return 404.
+
 ## Workspace templates
 
 A signed-in person with Workspaces, sharing, setup and the independent

@@ -1963,6 +1963,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "workspace_templates holds private workspace designs. Export version and visibility metadata without template text or ciphertext.",
     },
     Entry {
+        collection: "workspace_requests",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "workspace_requests holds private setup requests. Export status and times without instructions, service answers or credentials.",
+    },
+    Entry {
         collection: "workspace_proposals",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,

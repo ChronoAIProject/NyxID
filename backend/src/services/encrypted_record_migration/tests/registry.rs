@@ -66,7 +66,7 @@ fn registered_paths_match_stored_material_and_the_documented_inventory() {
     assert!(!unique.contains(&("nyxbot_events", "event_ref_ciphertext")));
     assert!(!unique.contains(&("auth_device_codes_v2", "delivery_credential_encrypted")));
 
-    assert_eq!((REGISTRY.len(), collections.len()), (58, 56));
+    assert_eq!((REGISTRY.len(), collections.len()), (59, 57));
 }
 
 #[test]
@@ -99,10 +99,11 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let live = registry_digest();
     assert_eq!(
         live,
-        "5439cda004eda8391af25d41e83f7c8245c8a3e0b31e913e522d3c9f241baa3c"
+        "7bd787901a75413c9e977b24de985a910c4ccc48c65768bf33c9f25b980b5b4f"
     );
     // Checkpoints read from earlier draft registries. Keep these input bytes
     // independent of the production lookup so a mistyped digest fails here.
+    let before_requests = "5439cda004eda8391af25d41e83f7c8245c8a3e0b31e913e522d3c9f241baa3c";
     let before_arguments = "354c526c20c231aef4c64c2047ad3e6ba8a53f4b4e01039b135e63c261e050d2";
     let before_templates = "dcc2a75436d424c622aadd30d202e8dfeb5df1186f98e89d04f5d7f4bf63927d";
     let before_reviews = "8cc61850ad26587694563b6293e8d9ed05a502ba8b4908d587fca75bb3f73a2a";
@@ -139,6 +140,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let before_client_signing = "1df363937ded7ca109215e65e91c148cec0bafc8778f65b4b5c0d2f82821f1bd";
     for digest in [
         Some(before_arguments),
+        Some(before_requests),
         Some(before_templates),
         Some(before_reviews),
         Some(before_answers),
@@ -206,8 +208,10 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .contains(&"registry_or_primary_provider_changed"),
             digest != Some(live.as_str())
         );
+        let includes_templates = digest == Some(live.as_str()) || digest == Some(before_requests);
         let includes_meta = digest.is_some_and(|v| {
             v == live
+                || v == before_requests
                 || v == before_templates
                 || v == before_arguments
                 || v == before_reviews
@@ -243,7 +247,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .any(|field| field.collection == "nyxbot_events"
                     && field.field == "response_reply.ciphertext"
                     && field.authenticated_current == 11),
-            digest == Some(live.as_str())
+            includes_templates
                 || digest == Some(before_templates)
                 || digest == Some(before_arguments)
                 || digest == Some(before_reviews)
@@ -268,7 +272,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
             report.field_outcomes.iter().any(|field| {
                 field.collection == "nyxbot_events" && field.field == "channel_guest_setup_payload"
             }),
-            digest == Some(live.as_str())
+            includes_templates
                 || digest == Some(before_templates)
                 || digest == Some(before_arguments)
                 || digest == Some(before_reviews)
@@ -284,7 +288,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
             report.field_outcomes.iter().any(|field| {
                 field.collection == "channel_messages" && field.field == "thread_id"
             }),
-            digest == Some(live.as_str())
+            includes_templates
                 || digest == Some(before_templates)
                 || digest == Some(before_arguments)
                 || digest == Some(before_reviews)
@@ -301,7 +305,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 field.collection == "oauth_clients"
                     && field.field == "identity_event_secret_encrypted"
             }),
-            digest == Some(live.as_str())
+            includes_templates
                 || digest == Some(before_templates)
                 || digest == Some(before_arguments)
                 || digest == Some(before_reviews)
@@ -315,7 +319,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .field_outcomes
                 .iter()
                 .any(|field| { field.collection == "guild_runs" && field.field == "sealed" }),
-            digest == Some(live.as_str())
+            includes_templates
                 || digest == Some(before_templates)
                 || digest == Some(before_arguments)
                 || digest == Some(before_reviews)
@@ -328,7 +332,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .field_outcomes
                 .iter()
                 .any(|f| f.collection == "guild_links" && f.field == "sealed"),
-            digest == Some(live.as_str())
+            includes_templates
                 || digest == Some(before_templates)
                 || digest == Some(before_arguments)
                 || digest == Some(before_reviews)
@@ -340,7 +344,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .field_outcomes
                 .iter()
                 .any(|f| f.collection == "workspace_proposals" && f.field == "sealed"),
-            digest == Some(live.as_str())
+            includes_templates
                 || digest == Some(before_templates)
                 || digest == Some(before_arguments)
                 || digest == Some(before_reviews)
@@ -351,7 +355,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .field_outcomes
                 .iter()
                 .any(|f| f.collection == "guild_answers" && f.field == "sealed"),
-            digest == Some(live.as_str())
+            includes_templates
                 || digest == Some(before_templates)
                 || digest == Some(before_arguments)
                 || digest == Some(before_reviews)
@@ -361,7 +365,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .field_outcomes
                 .iter()
                 .any(|f| f.collection == "guild_runs" && f.field == "pending_arguments"),
-            digest == Some(live.as_str())
+            includes_templates
                 || digest == Some(before_templates)
                 || digest == Some(before_reviews)
         );
@@ -370,13 +374,20 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .field_outcomes
                 .iter()
                 .any(|f| f.collection == "guild_reviews" && f.field == "sealed"),
-            digest == Some(live.as_str()) || digest == Some(before_templates)
+            includes_templates || digest == Some(before_templates)
         );
         assert_eq!(
             report
                 .field_outcomes
                 .iter()
                 .any(|f| f.collection == "workspace_templates" && f.field == "sealed"),
+            includes_templates
+        );
+        assert_eq!(
+            report
+                .field_outcomes
+                .iter()
+                .any(|f| f.collection == "workspace_requests" && f.field == "sealed"),
             digest == Some(live.as_str())
         );
         let expected = match digest {

@@ -2,7 +2,7 @@
 use crate::{
     crypto::aes::{EncryptionKeys, RecordContext},
     errors::{AppError, AppResult},
-    models::{guild_answer, guild_link, guild_run},
+    models::{guild_answer, guild_link, guild_run, workspace_request},
     services::{record_storage, transaction_service},
 };
 use bson::{Bson, Document, doc};
@@ -12,10 +12,29 @@ pub(crate) fn path<'a>(purpose: &'a str, generation: &'a str) -> [&'a str; 3] {
     ["sealed", purpose, generation]
 }
 
+pub(crate) fn request_purpose(state: workspace_request::State) -> &'static str {
+    use workspace_request::State;
+    match state {
+        State::Waiting | State::Expired => "request",
+        State::Sending => "approved",
+        State::Declined => "declined",
+        State::Failed => "failed",
+        State::Sent => "sent",
+    }
+}
+
 pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Option<Envelope<'a>>> {
     let invalid = || AppError::AssistantTurnRequired;
-    let phase = row.get_str("phase").map_err(|_| invalid())?;
+    let phase = if collection == workspace_request::COLLECTION_NAME {
+        "state"
+    } else {
+        "phase"
+    };
+    let phase = row.get_str(phase).map_err(|_| invalid())?;
     let purpose = match (collection, phase) {
+        (workspace_request::COLLECTION_NAME, _) => {
+            request_purpose(bson::from_bson(Bson::String(phase.to_owned())).map_err(|_| invalid())?)
+        }
         (crate::models::workspace_proposal::COLLECTION_NAME, "head")
             if row.get("sealed").is_none() =>
         {

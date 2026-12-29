@@ -48,6 +48,26 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
             index(doc! {"shares.organization_id":1}),
         ])
         .await?;
+    db.collection::<Document>(crate::models::workspace_request::COLLECTION_NAME)
+        .create_indexes([
+            IndexModel::builder()
+                .keys(doc! {"user_id":1,"client":1,"key":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+            index(doc! {"user_id":1,"created_at":-1}),
+            index(doc! {"state":1,"due_at":1}),
+            index(doc! {"state":1,"expires_at":1}),
+            index(doc! {"secret_until":1}),
+            IndexModel::builder()
+                .keys(doc! {"purge_at":1})
+                .options(
+                    IndexOptions::builder()
+                        .expire_after(std::time::Duration::ZERO)
+                        .build(),
+                )
+                .build(),
+        ])
+        .await?;
     db.collection::<Proposal>(COLLECTION_NAME)
         .create_indexes([
             index(doc! {"user_id":1,"_id":1}),

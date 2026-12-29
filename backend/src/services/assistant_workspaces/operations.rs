@@ -61,7 +61,7 @@ mod switches;
 pub(crate) use search::Search;
 
 const PAGE_SIZE: usize = 30;
-const MAX_REPLY: usize = 2 * 1024 * 1024;
+pub(super) const MAX_REPLY: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Error {

@@ -1,0 +1,137 @@
+import { useParams } from "@tanstack/react-router";
+import { useEffect, useRef, useState } from "react";
+import { AppNotFound } from "@/components/shared/app-not-found";
+import { useWorkspaceRequest } from "@/hooks/use-workspace-request";
+import { translateUi as t, useUiTranslation } from "@/i18n/use-ui-translation";
+import { ApiError } from "@/lib/api-error";
+import { useAttachmentExpiry } from "@/lib/assistant/use-attachment-expiry";
+import { isWorkspaceReturnTo } from "@/lib/oauth";
+import { formatDateTime } from "@/lib/utils";
+import type { WorkspaceRequest } from "@/schemas/workspace-request";
+import { remainingLabel, URGENT_THRESHOLD_MS } from "./blocks/approval-card";
+import { AssistantButton as Button } from "./ui/button";
+import { ASSISTANT_PAGE_WIDTH } from "./ui/surfaces";
+import { RequestEntry } from "./workspace-request-entry";
+
+export default function WorkspaceRequestPage() {
+  const { id } = useParams({ from: "/assistantLayout/assistant/workspace-requests/$id" });
+  return <Review key={id} id={id} />;
+}
+
+function reviewWarning(entry: WorkspaceRequest["requests"][number], number: number) {
+  const { unreadable, runtime_id } = entry;
+  const computer = typeof runtime_id === "object" ? runtime_id.external_id : runtime_id;
+  const messages = [];
+  if (unreadable?.includes("workspace")) {
+    messages.push(t("Could not read workspace {{id}} for request {{number}}.", { id: entry.workspace_id, number }));
+  }
+  if (entry.runtime?.source === "missing") {
+    messages.push(t("Computer {{computer}} isn’t registered yet. You can’t approve any requests until it is.", { computer }));
+  } else if (unreadable?.includes("runtime")) {
+    messages.push(t("Could not read computer {{id}} for request {{number}}.", { id: computer, number }));
+  }
+  if (unreadable?.includes("department")) {
+    messages.push(t("Could not read department {{id}} for request {{number}}.", { id: entry.department_id, number }));
+  }
+  return messages.join("\n");
+}
+
+function failure({ reason_code, requests }: WorkspaceRequest) {
+  switch (reason_code) {
+    case "approval_expired": return requests.some(entry => entry.status === "sent")
+      ? t("The approval has expired. The remaining requests were not sent. Make a new request for them.")
+      : t("The approval has expired. Nothing was sent. Make a new request.");
+    case "request_refused": return t("The workspace refused a request.");
+    case "revision_changed": return t("The department has changed since the request was made.");
+    case "outcome_unknown": return t("NyxID could not confirm the outcome. Check the workspace before trying again.");
+  }
+}
+
+function Deadline({ expires }: { expires: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  const left = Date.parse(expires) - now;
+  return <time dateTime={expires} className={left < URGENT_THRESHOLD_MS ? "text-stop" : "text-ask"}>
+    {remainingLabel(t, left)} · {t("Expires {{date}}", { date: formatDateTime(expires) })}
+  </time>;
+}
+
+function Review({ id }: { id: string }) {
+  useUiTranslation();
+  const { review, decision, decide } = useWorkspaceRequest(id);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (decision.isSuccess || decision.isError) heading.current?.focus();
+  }, [decision.isSuccess, decision.isError]);
+  const data = review.data;
+  const expired = useAttachmentExpiry(data?.status === "waiting" ? data.expires_at : undefined);
+  const error = review.error ?? decision.error;
+  if (error instanceof ApiError && error.status === 404) return <AppNotFound />;
+  if (review.error || (decision.error && !(decision.error instanceof ApiError))) {
+    return <div role="alert" className="space-y-3 type-body">
+      <p>{t("Could not load the workspace requests.")}</p>
+      <Button variant="quiet" onClick={() => { decision.reset(); void review.refetch(); }}>{t("Reload")}</Button>
+    </div>;
+  }
+  if (!data || (review.isFetching && data.status === "waiting")) {
+    return <p role="status">{t("Loading…")}</p>;
+  }
+
+  const { requester, digest, return_to, requests } = data;
+  const status = expired && data.status === "waiting" ? "expired" : data.status;
+  const waiting = status === "waiting";
+  const warnings = waiting ? requests.map((entry, i) => reviewWarning(entry, i + 1)) : [];
+  const blocked = warnings.some(Boolean);
+  const changed = decision.data?.status === "waiting" || (decision.error && decision.variables?.decision === "approve"
+    && decision.variables.digest !== digest);
+  const labels = {
+    waiting: t("Waiting for your decision"), sending: t("Sending"), sent: t("Sent"),
+    declined: t("Declined"), expired: t("Expired"), failed: t("Failed"),
+  };
+
+  return <div className={`w-full [overflow-wrap:anywhere] sm:pt-2.5 ${ASSISTANT_PAGE_WIDTH}`}>
+    <header className="mb-8">
+      <div className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
+        {t("Workspace · Approvals")}
+      </div>
+      <h1 ref={heading} tabIndex={-1} className="type-assistant-headline outline-none">{t("Workspace setup requests")}</h1>
+      <p className="mt-3 type-assistant-intro text-muted-foreground">
+        {requester.kind === "nyxid" ? t("NyxID is asking for these changes.")
+          : requester.kind === "app" ? t("The app {{name}} is asking for these changes.", { name: requester.name })
+          : t("The agent key {{name}} is asking for these changes.", { name: requester.name })}
+      </p>
+      <div role="status" className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 type-body">
+        <span className={status === "sent" ? "text-done" : status === "failed" ? "text-stop" : undefined}>{labels[status]}</span>
+        {waiting && <Deadline expires={data.expires_at} />}
+        {status === "failed" && <span>{failure(data)}</span>}
+        {status === "expired" && <span>{t("Requests expire after 24 hours. Ask for a new link.")}</span>}
+      </div>
+      {waiting && (changed || decision.error) && <p role="alert" className="mt-3 type-body text-ask">
+        {changed ? t("The review has changed. Check the updated requests before deciding again.")
+          : t("NyxID could not confirm your decision. Check the latest requests before deciding again.")}
+      </p>}
+    </header>
+    <ol className="space-y-3">
+      {requests.map((entry, i) => <li key={i}>
+        <RequestEntry number={i + 1} entry={entry} warning={warnings[i]} />
+      </li>)}
+    </ol>
+    {waiting ? <div className="mt-5 space-y-3">
+      <p className="type-body text-muted-foreground">
+        {blocked || !digest ? t("You can’t approve this list yet. Reload to check for changes.")
+          : t("Your decision applies to every request above. NyxID sends them in order if you approve.")}
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        {digest && !blocked ? <Button disabled={decision.isPending} isLoading={decision.isPending && decision.variables.decision === "approve"}
+          onClick={() => decide({ decision: "approve", digest })}>{t("Approve")}</Button>
+          : <Button variant="quiet" disabled={decision.isPending} onClick={() => void review.refetch()}>{t("Reload")}</Button>}
+        <Button variant="deny" disabled={decision.isPending} isLoading={decision.isPending && decision.variables.decision === "decline"}
+          onClick={() => decide({ decision: "decline" })}>{t("Decline")}</Button>
+      </div>
+    </div> : status !== "expired" && return_to && isWorkspaceReturnTo(return_to) &&
+      <Button className="mt-5" onClick={() => window.location.assign(return_to)}>{t("Return to the connected app")}</Button>}
+  </div>;
+}
