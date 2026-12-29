@@ -911,7 +911,7 @@ async fn group_reminder(ask: bool) {
     let posts = state.db.collection::<GroupMessage>(POSTS);
     assert!(
         posts
-            .find_one(doc! {"_id":original,"reminder_id":&trigger.id})
+            .find_one(doc! {"_id":original,"reminder_ids":[&trigger.id]})
             .await
             .unwrap()
             .is_some()

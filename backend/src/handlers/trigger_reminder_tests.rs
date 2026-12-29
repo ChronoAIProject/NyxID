@@ -101,16 +101,6 @@ async fn specialist_reminder_is_scoped_idempotent_and_cancellable_in_auto() {
     assert_eq!(result["timezone"], "UTC");
     let id = result["id"].as_str().unwrap();
     assert_eq!(execute_tool(&state, &chat, tool, &args).await.0["id"], id);
-    assert!(
-        execute_tool(
-            &state,
-            &chat,
-            tool,
-            &json!({"text":"changed","in_minutes":11})
-        )
-        .await
-        .1
-    );
     let saved = trigger_service::list_for_owner(&state.db, OWNER)
         .await
         .unwrap();
@@ -130,6 +120,127 @@ async fn specialist_reminder_is_scoped_idempotent_and_cancellable_in_auto() {
         .unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, id);
+    server.abort();
+}
+
+#[tokio::test]
+async fn one_input_keeps_five_distinct_reminders_including_deleted_ids() {
+    let (state, _, server) = setup("multiple_reminders").await;
+    let agent = specialist(&state).await;
+    let chat = chat(&state, &agent.id, AccessMode::Nyxmode).await;
+    let first = json!({"text":"Meeting", "in_minutes":10});
+    let (receipt, error) = execute_tool(&state, &chat, TOOL, &first).await;
+    assert!(!error, "{}", receipt["error"]);
+    let mut ids = vec![receipt["id"].as_str().unwrap().to_owned()];
+    for (text, minutes) in [("Meeting", 60), ("Call", 10), ("File", 15), ("Send", 20)] {
+        let (answer, error) = execute_tool(
+            &state,
+            &chat,
+            TOOL,
+            &json!({"text":text,"in_minutes":minutes}),
+        )
+        .await;
+        assert!(!error, "{}", answer["error"]);
+        ids.push(answer["id"].as_str().unwrap().to_owned());
+    }
+    let input = state
+        .db
+        .collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+        .find_one(
+            doc! {"conversation_id":&chat.conversation_id,"turn_id":&chat.turn_id,"role":"user"},
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        input
+            .get_array("reminder_ids")
+            .unwrap()
+            .iter()
+            .filter_map(|id| id.as_str())
+            .collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(
+        trigger_service::list_for_owner(&state.db, OWNER)
+            .await
+            .unwrap()
+            .len(),
+        5
+    );
+    let equivalent = json!({"text":"Meeting","at":receipt["at"]});
+    assert_eq!(
+        execute_tool(&state, &chat, TOOL, &equivalent).await,
+        (receipt.clone(), false)
+    );
+    let sixth = json!({"text":"Another","in_minutes":25});
+    let (refusal, error) = execute_tool(&state, &chat, TOOL, &sixth).await;
+    assert!(error && refusal.to_string().contains("five"));
+    trigger_service::delete(&state.db, &saved(&state, &ids[0]).await)
+        .await
+        .unwrap();
+    assert!(execute_tool(&state, &chat, TOOL, &first).await.1);
+    assert!(execute_tool(&state, &chat, TOOL, &sixth).await.1);
+    assert_eq!(
+        trigger_service::list_for_owner(&state.db, OWNER)
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn multiple_exact_moves_and_cancellations_leave_latest_bound_to_its_first_target() {
+    let (state, _, server) = setup("multiple_edits").await;
+    let agent = specialist(&state).await;
+    let create = chat(&state, &agent.id, AccessMode::Nyxmode).await;
+    let mut ids = Vec::new();
+    for minutes in [10, 60] {
+        let (result, error) = execute_tool(
+            &state,
+            &create,
+            TOOL,
+            &json!({"text":"Meeting","in_minutes":minutes}),
+        )
+        .await;
+        assert!(!error, "{}", result["error"]);
+        ids.push(result["id"].as_str().unwrap().to_owned());
+    }
+    let edit = next_message(&state, &create, "Move both reminders", None).await;
+    for id in &ids {
+        let (result, error) = execute_tool(
+            &state,
+            &edit,
+            TOOL,
+            &json!({"reschedule_id":id,"in_minutes":90}),
+        )
+        .await;
+        assert!(!error, "{}", result["error"]);
+        assert_eq!(result["id"], *id);
+    }
+    let cancel = next_message(&state, &edit, "Cancel both reminders", None).await;
+    let latest = json!({"reschedule_id":"latest","in_minutes":100});
+    let (moved, error) = execute_tool(&state, &cancel, TOOL, &latest).await;
+    assert!(!error, "{}", moved["error"]);
+    let first = moved["id"].as_str().unwrap();
+    let other = ids.iter().find(|id| id.as_str() != first).unwrap();
+    let erase = json!({"cancel_id":first});
+    assert!(!execute_tool(&state, &cancel, TOOL, &erase).await.1);
+    assert!(execute_tool(&state, &cancel, TOOL, &erase).await.1);
+    assert!(execute_tool(&state, &cancel, TOOL, &latest).await.1);
+    assert!(
+        !execute_tool(&state, &cancel, TOOL, &json!({"cancel_id":other}))
+            .await
+            .1
+    );
+    assert!(
+        trigger_service::list_for_owner(&state.db, OWNER)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     server.abort();
 }
 
@@ -348,7 +459,7 @@ async fn reminder_rejects_other_targets_guests_and_invalid_times_and_moves_local
             .iter()
             .any(|e| e.name == "reminder")
     );
-    let args = json!({"text":"Here","in_minutes":10});
+    let args = json!({"text":"Call the tools? Just a reminder.","in_minutes":10});
     assert!(execute_tool(&state, &guest, TOOL, &args).await.1);
     assert!(
         execute_tool(&state, &authority, "nyxid__create_schedule", &args)

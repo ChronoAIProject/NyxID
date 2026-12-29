@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 pub const TOOL: &str = "reminder";
 pub const DUE: &str = "reminder_at";
+const MAX_PER_MESSAGE: usize = 5;
 
 fn invalid(message: &str) -> AppError {
     AppError::ValidationError(message.into())
@@ -251,6 +252,7 @@ enum Change {
 pub struct Prepared {
     request: String,
     group_source_id: Option<String>,
+    latest: bool,
     change: Change,
     id: String,
     at: Option<DateTime<Utc>>,
@@ -366,6 +368,23 @@ pub async fn prepare(
             .map_err(|_| unavailable())?
             .to_chrono();
     }
+    // Personal group responders have different turn IDs and start times.
+    // Their reference instant and request identity belong to the owner post.
+    if let Some(source) = &group_source_id {
+        let message = db
+            .collection::<Document>(crate::models::assistant_group::MESSAGES_COLLECTION_NAME)
+            .find_one(
+                doc! {"_id":source,"user_id":&row.user_id,"group_id":&row.group_id,
+                "role":"user","owner_task_source":true,"recipient_agent_ids":&row.agent_id},
+            )
+            .projection(doc! {"created_at":1})
+            .await?
+            .ok_or_else(unavailable)?;
+        start = message
+            .get_datetime("created_at")
+            .map_err(|_| unavailable())?
+            .to_chrono();
+    }
     let (input, text) = if name == "create_schedule" {
         if !chat.is_orchestrator()
             || args.as_object().ok_or_else(unavailable)?.keys().any(|key| {
@@ -396,16 +415,22 @@ pub async fn prepare(
         args["reschedule_id"].as_str(),
     ) {
         (Some(text), None, None) if !text.trim().is_empty() && text.len() <= 8192 => {
+            let at = due(input, zone, start)?;
             let id = Uuid::new_v5(
                 &Uuid::NAMESPACE_URL,
-                format!("reminder:{}:{}:{request}", chat.user_id, row.id).as_bytes(),
+                json!([
+                    "reminder",
+                    chat.user_id,
+                    row.group_id.as_ref().unwrap_or(&row.id),
+                    group_source_id.as_ref().unwrap_or(&request),
+                    at.timestamp_millis(),
+                    text
+                ])
+                .to_string()
+                .as_bytes(),
             )
             .to_string();
-            (
-                Change::Create(text.into()),
-                id,
-                Some(due(input, zone, start)?),
-            )
+            (Change::Create(text.into()), id, Some(at))
         }
         (None, cancel, reschedule) if cancel.is_some() != reschedule.is_some() => {
             let mut filter = target_filter(chat, channel.as_ref());
@@ -457,6 +482,7 @@ pub async fn prepare(
     Ok(Prepared {
         request,
         group_source_id,
+        latest: args["cancel_id"] == "latest" || args["reschedule_id"] == "latest",
         change,
         id,
         at,
@@ -515,19 +541,18 @@ async fn bind_input(
     db: &Database,
     row: &AssistantConversation,
     request: &Prepared,
-    field: &str,
     tx: &mut ClientSession,
 ) -> AppResult<()> {
     // All responders to a personal group post share the same first-party
     // input. Two agents must not each schedule a copy of the same reminder.
-    let (collection, input) = if let Some(group) = &row.group_id {
+    let (collection, mut input) = if let Some(group) = &row.group_id {
         let source = request.group_source_id.as_deref().ok_or_else(unavailable)?;
         (
             crate::models::assistant_group::MESSAGES_COLLECTION_NAME,
             doc! {
                 "_id":source, "user_id":&row.user_id, "collaboration":null, "org_group":{"$ne":true},
                 "group_id":group, "role":"user","owner_task_source":true,
-                "recipient_agent_ids":&row.agent_id, field:null,
+                "recipient_agent_ids":&row.agent_id,
             },
         )
     } else {
@@ -535,16 +560,53 @@ async fn bind_input(
             MESSAGES,
             doc! {
                 "conversation_id":&row.id, "user_id":&row.user_id,
-                "turn_id":&request.request, "role":"user", "author":"owner", "steering":null, field:null,
+                "turn_id":&request.request, "role":"user", "author":"owner", "steering":null,
             },
         )
     };
-    let saved = db
-        .collection::<Document>(collection)
-        .update_one(input, doc! {"$set":{field:&request.id}})
-        .session(tx)
-        .await?;
-    if saved.modified_count != 1 {
+    let messages = db.collection::<Document>(collection);
+    let update = match request.change {
+        Change::Create(_) => {
+            // This read and the append share the trigger transaction. Concurrent
+            // writers conflict on the input and recheck the bound after retry.
+            let stored = messages
+                .find_one(input.clone())
+                .projection(doc! {"reminder_id":1,"reminder_ids":1})
+                .session(&mut *tx)
+                .await?
+                .ok_or_else(unavailable)?;
+            let mut update = doc! {"$push":{"reminder_ids":&request.id}};
+            if let Ok(ids) = stored.get_array("reminder_ids") {
+                if ids
+                    .iter()
+                    .any(|id| id.as_str() == Some(request.id.as_str()))
+                {
+                    return Err(invalid("This reminder is no longer pending for this agent"));
+                }
+                if ids.len() >= MAX_PER_MESSAGE {
+                    return Err(invalid("One message can set at most five reminders"));
+                }
+            } else if stored.contains_key("reminder_id") {
+                // A single-ID replica already acted. Its marker may outlive
+                // the trigger and cannot identify the original text or time.
+                return Err(invalid("This earlier request already set a reminder"));
+            } else {
+                // A single-ID replica must also see that this input was used.
+                update.insert("$set", doc! {"reminder_id":&request.id});
+            }
+            update
+        }
+        Change::Cancel => {
+            input.insert("cancelled_reminder_id", bson::Bson::Null);
+            doc! {"$set":{"cancelled_reminder_id":&request.id}}
+        }
+        Change::Move => {
+            input.insert("moved_reminder_id", doc! {"$in":[null,&request.id]});
+            doc! {"$set":{"moved_reminder_id":&request.id}}
+        }
+    };
+    let saved = messages.update_one(input, update).session(tx).await?;
+    if saved.matched_count != 1 {
         return Err(unavailable());
     }
     Ok(())
@@ -583,10 +645,10 @@ async fn execute_in_session(
         return Err(unavailable());
     }
     let triggers = db.collection::<Trigger>(TRIGGERS);
-    // Bind cancellation to one user input. Resolving "latest" again after a
-    // lost response must never remove the preceding reminder as well.
-    if matches!(p.change, Change::Cancel) {
-        bind_input(db, &row, p, "cancelled_reminder_id", tx).await?;
+    // Exact IDs already name a single target. A replay of "latest" must
+    // never cancel or move a different reminder.
+    if p.latest {
+        bind_input(db, &row, p, tx).await?;
     }
     let mut filter = target_filter(chat, p.channel.as_ref());
     filter.insert("_id", &p.id);
@@ -608,11 +670,11 @@ async fn execute_in_session(
                 {
                     return Ok(None);
                 }
-                return Err(invalid("This request already set a different reminder"));
+                return Err(invalid("This reminder has since changed"));
             }
             // The durable input survives cancellation and prevents replaying
             // the original call from recreating a deleted reminder.
-            bind_input(db, &row, p, "reminder_id", tx).await?;
+            bind_input(db, &row, p, tx).await?;
             trigger_service::reserve_schedule(db, &row.user_id, tx).await?;
             let trigger = Trigger {
                 id: p.id.clone(),

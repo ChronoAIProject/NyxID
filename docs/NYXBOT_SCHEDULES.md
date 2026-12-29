@@ -358,10 +358,13 @@ instructions, tool arguments and delivery content stay out of the export.
 #### One-time reminders in the current chat
 
 In a direct owner turn, `nyxid__reminder` takes frozen `text` (1–8,192 UTF-8
-bytes) and either `in_minutes` or `at`. A later request can use `cancel_id`
-or `reschedule_id` and a new time. An ID refers only to a reminder from
+bytes) and either `in_minutes` or `at`. Call it once per reminder, up to
+five distinct reminders per owner message. Use `cancel_id` to cancel or
+`reschedule_id` with a new time to move one. A single message can cancel
+or move several by exact ID. An ID refers only to a reminder from
 this agent in this chat for the acting person. Use `latest` for the most recent
-pending one. NyxBot can also use `nyxid__create_schedule` with `reminder:true`,
+pending one. A retry of `latest` cannot select a different target for the
+same action from the same input. NyxBot can also use `nyxid__create_schedule` with `reminder:true`,
 a label, the literal message in `instruction` and an `at` schedule (optional
 `max_runs: 1`). Neither form accepts a destination, a different agent,
 recurrence or later tool use.
@@ -384,7 +387,11 @@ delegated, automated and workspace turns cannot authorize reminders.
 
 Automations lists these one-offs and supports pause, resume, history and
 deletion. A reminder cannot run manually, transfer ownership, change audience
-or become an executable task. Each request has one durable identity. The
+or become an executable task. The original input, literal text and resolved
+instant identify a reminder. Each distinct ID stays on the input even after
+deletion. Repeating a pending creation returns its receipt without using
+another slot. A deleted reminder stays deleted. Multiple responders to the
+same personal group post share its reference time and five slots. The
 ordinary occurrence claim, grace window, schedule limit and owner budget
 apply. Admission and the assistant message commit together. A personal group
 also receives a group message without dispatching mentions. Channel results
