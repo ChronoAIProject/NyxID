@@ -726,6 +726,9 @@ pub(in crate::services::assistant_workspaces) async fn execute(
         return Box::pin(create(w, ticket, s)).await;
     }
     let ws: WorkspaceId = id(&json!(result(w.run, "workspace", None)))?;
+    if s.kind == "hire_ready" {
+        return hire::verify(w, &ws, s).await;
+    }
     let (place, member) = if w.plan.workspace_id.is_some() {
         hire::workspace(w, &ws).await?
     } else {
@@ -733,7 +736,7 @@ pub(in crate::services::assistant_workspaces) async fn execute(
     };
     if matches!(
         s.kind.as_str(),
-        "department" | "coordinator" | "goal" | "department_membership" | "hire_ready"
+        "department" | "coordinator" | "goal" | "department_membership"
     ) {
         let required = super::super::setup::apply::dependencies(w.plan, s);
         Box::pin(workers(
@@ -741,13 +744,12 @@ pub(in crate::services::assistant_workspaces) async fn execute(
             &ws,
             &member,
             &required,
-            s.kind == "hire_ready" || (s.kind == "coordinator" && w.plan.appoints()),
+            s.kind == "coordinator" && w.plan.appoints(),
         ))
         .await?;
     }
     match s.kind.as_str() {
         "department_membership" => hire::join(w, ticket, &ws, s).await,
-        "hire_ready" => hire::verify(w, &ws).await,
         "connection" | "connect_runtime" => {
             let private = if s.kind == "connect_runtime" {
                 Some(checked_runtime(w).await?)

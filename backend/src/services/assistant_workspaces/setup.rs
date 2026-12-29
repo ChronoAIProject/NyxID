@@ -692,6 +692,18 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
         json!(current && ready && payload["create_ready"] == true && head.approved_at.is_none());
     if current && let Some(run) = &head.creation {
         card["progress"] = apply::progress(&head);
+        if (run.paused || run.stopped)
+            && let Actor::Human(person) = actor
+        {
+            Box::pin(apply::hire_progress(
+                state,
+                person,
+                &plan,
+                run,
+                &mut card["progress"],
+            ))
+            .await?;
+        }
         if run.complete
             && !run.stopped
             && runner_client(state).is_ok()

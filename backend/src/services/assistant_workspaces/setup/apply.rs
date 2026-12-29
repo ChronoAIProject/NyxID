@@ -179,7 +179,12 @@ pub(in crate::services::assistant_workspaces) fn dependencies(plan: &Plan, s: &S
         "coordinator" => vec![&plan.coordinator],
         "goal" | "hire_ready" => {
             return (0..plan.agents.len())
-                .filter(|&i| !plan.agents[i].open)
+                // A completed appointment needs only its live identity check.
+                // Department hires still have to be available for assignment.
+                .filter(|&i| {
+                    !plan.agents[i].open
+                        && (s.kind != "hire_ready" || plan.agents[i].reference != plan.coordinator)
+                })
                 .collect();
         }
         _ => return s.index.map(|i| i as usize).into_iter().collect(),
@@ -260,6 +265,99 @@ pub(super) fn progress(row: &Proposal) -> Value {
         "status":status(run),"steps":steps})
 }
 
+fn removable(plan: &Plan, run: &Creation, coordinator: Option<i32>) -> Vec<i32> {
+    plan.agents
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let index = i as i32;
+            (a.kind == Kind::NewSpecialist
+                && coordinator != Some(index)
+                && result(run, "agent", Some(index)).is_some())
+            .then_some(index)
+        })
+        .collect()
+}
+
+fn removal_review(run: &Creation, created: &[i32]) -> String {
+    canonical_digest(&json!([run.nonce, run.epoch, created]))
+}
+
+// Only the signed-in card gets current personal permissions. Completed
+// publication steps are historical and can outlive their shares.
+pub(super) async fn hire_progress(
+    state: &AppState,
+    person: Person,
+    plan: &Plan,
+    run: &Creation,
+    progress: &mut Value,
+) -> Result<()> {
+    use crate::models::guild_share::{COLLECTION_NAME, Share, Status};
+    let Some(ws) = plan.workspace_id.as_deref() else {
+        return Ok(());
+    };
+    let ids: Vec<_> = run
+        .steps
+        .iter()
+        .filter(|s| s.kind == "agent" && s.reason.as_deref() != Some("removed"))
+        .filter_map(|s| s.result.as_deref())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let shares: Vec<Share> = state
+        .db
+        .collection::<Share>(COLLECTION_NAME)
+        .find(
+            doc! {"user_id":person.user.to_string(), "organization":null,
+            "workspace_id":ws, "agent_id":{"$in":ids}, "desired":true},
+        )
+        .await?
+        .try_collect()
+        .await?;
+    let coordinator = if run.paused && !removable(plan, run, None).is_empty() {
+        match provision::hire::coordinating_hire(state, person, ws, run).await {
+            Ok(current) => {
+                let created = removable(plan, run, current);
+                if !created.is_empty() {
+                    progress["removal_review"] = json!(removal_review(run, &created));
+                }
+                current
+            }
+            Err(_) => {
+                progress["coordinator_unavailable"] = json!(true);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    for (slot, step) in run.steps.iter().enumerate() {
+        if step.kind != "agent" || step.reason.as_deref() == Some("removed") {
+            continue;
+        }
+        let Some(id) = &step.result else { continue };
+        let row = &mut progress["steps"][slot];
+        if coordinator.is_some() && step.index == coordinator {
+            row["live_coordinator"] = json!(true);
+        }
+        if let Some(share) = shares
+            .iter()
+            .find(|s| s.agent_id == *id && s.ended_generation != Some(s.generation))
+        {
+            if share.status == Status::Active
+                && share.remote_id.is_some()
+                && share.observed_generation == Some(share.generation)
+            {
+                row["active_share"] = json!({"access":share.access, "tools":share.tools});
+            } else if matches!(share.status, Status::Pending | Status::Retrying) {
+                row["share_pending"] = json!(true);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn pending(db: &Database, owner: &str) -> Result<Value> {
     let mut rows: Vec<_> = db
         .collection::<Proposal>(COLLECTION_NAME)
@@ -308,7 +406,7 @@ pub(super) async fn stop(
     request: JobRequest,
     remove: bool,
 ) -> Result<()> {
-    if request.key_prefix.is_some() {
+    if request.key_prefix.is_some() || (!remove && request.removal_review.is_some()) {
         return Err(Error::Invalid);
     }
     let head = job(state, person, id, &request).await?;
@@ -323,12 +421,6 @@ pub(super) async fn stop(
         }
         plans::hire_ready(state, &head.user_id).await?;
         plan.validate(true)?;
-        created = plan
-            .agents
-            .iter()
-            .enumerate()
-            .filter_map(|(i, a)| (a.kind == Kind::NewSpecialist).then_some(i as i32))
-            .collect();
         if !remove {
             check_version(&head, request.version, &request.digest)?;
             let mut declined = prepare(&head, &plan, person, false);
@@ -337,6 +429,26 @@ pub(super) async fn stop(
             declined.stopped = true;
             declined.complete = true;
             store::save(state, Actor::Human(person), &head, Write::Decline(declined)).await?;
+            return Ok(());
+        }
+        let run = head.creation.as_ref().ok_or(Error::Conflict)?;
+        if run.stopped {
+            return Ok(());
+        }
+        if !run.paused || run.complete || removable(&plan, run, None).is_empty() {
+            return Err(Error::Conflict);
+        }
+        let ws = plan.workspace_id.as_deref().ok_or(Error::Conflict)?;
+        let current = provision::hire::coordinating_hire(state, person, ws, run).await?;
+        created = removable(&plan, run, current);
+        // If the set shown to the person changed, return a refreshed card
+        // without retiring anyone. Older pages still get the live exclusion.
+        if created.is_empty()
+            || request
+                .removal_review
+                .as_ref()
+                .is_some_and(|review| review != &removal_review(run, &created))
+        {
             return Ok(());
         }
     }
@@ -603,7 +715,7 @@ pub(super) async fn resume(
 ) -> Result<()> {
     let head = job(state, person, id, &r).await?;
     let mut run = head.creation.clone().ok_or(Error::Conflict)?;
-    if !run.paused || run.complete {
+    if !run.paused || run.complete || r.removal_review.is_some() {
         return Err(Error::Conflict);
     }
     let (_, payload) = store::open(state, &head, head.generation).await?;
@@ -913,15 +1025,17 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
         // A new serving replica must gate the next write too.
         templates::plan_ready(w.state, w.plan).await?;
         let dependencies = dependencies(w.plan, s);
-        ticket.observed = Box::pin(inventory::check_step(
-            w.state,
-            w.person,
-            w.plan,
-            &w.payload["resolved"],
-            w.run,
-            &dependencies,
-        ))
-        .await?;
+        if s.kind != "hire_ready" || !dependencies.is_empty() {
+            ticket.observed = Box::pin(inventory::check_step(
+                w.state,
+                w.person,
+                w.plan,
+                &w.payload["resolved"],
+                w.run,
+                &dependencies,
+            ))
+            .await?;
+        }
         let mut set = doc! {format!("{prefix}.reason"):null};
         if local_step(s) && s.attempted_at.is_none() {
             set.insert(format!("{prefix}.attempted_at"), bson::DateTime::now());

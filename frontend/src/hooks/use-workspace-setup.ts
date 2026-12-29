@@ -166,7 +166,8 @@ export function useProposalChange(scope: Scope, card: Proposal) {
       if (version !== card.current_version || !allowed) throw new Error("412");
       if (Date.parse(card.expires_at) <= Date.now()) throw new Error("410");
       const action = remove ? "remove" : stop ? "stop" : resume ? "resume" : "start_goal" in change ? "create" : "plan" in change ? "edit" : "agent_ref" in change ? "confirm" : "approve";
-      const fields = resume ? { key_prefix: change.key_prefix } : (stop || remove) ? {} : change;
+      const fields = resume ? { key_prefix: change.key_prefix }
+        : remove ? { removal_review: card.progress?.removal_review } : stop ? {} : change;
       const raw = await request(scope, "/" + proposal_id + "/" + action, undefined, { version, digest, ...fields });
       const next = parseCard(raw, card);
       const revised = action === "edit" || (resume && change.key_prefix !== undefined);

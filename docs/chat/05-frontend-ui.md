@@ -1260,12 +1260,18 @@ For a coordinator show the specialist, who they replace, visibility of all
 work and permission to create and assign work. **Share and appoint** confirms
 the team and replacement together. When the incumbent's name is unavailable,
 say the specialist replaces the current coordinator. An existing specialist
-keeps its settings.
-Only specialists created by this job appear in its removal offer.
-**Decline** stops the plan. Show which specialists exist and which steps
-remain. Offer **Continue** for retryable pauses and removal of the specialists
-created by the job. After a decision, only show the return action when
-offered by NyxID. Fetch the checked address at the time of the click.
+keeps its settings. **Decline** stops an undecided plan.
+
+After confirmation, fold the reviewed access into details. Show the
+completed appointment even if a later check fails. Keep active shares,
+tool grants and assignment choices visible on paused and stopped cards.
+Offer **Continue** for retryable pauses and **Stop setup** separately to
+preserve completed work. List each new specialist eligible for removal.
+Exclude the live coordinator and explain that the person must choose
+another coordinator first. If the coordinator cannot be checked, keep
+Stop available and let the person refresh the card. After a decision, only
+show the return action when offered by NyxID. Fetch the checked address
+at the time of the click.
 
 In chat, only an approved proposal with complete setup folds into a summary
 with its name, **Workspace created**, **Open workspace** and any applicable

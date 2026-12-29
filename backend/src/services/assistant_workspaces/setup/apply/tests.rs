@@ -31,6 +31,7 @@ struct Receiver {
     workspace_lookups: usize,
     filtered_departments: usize,
     fail_workspace: bool,
+    deny_workspace_read: bool,
     lose_join: bool,
     lose_appointment: bool,
     later_coordinator: bool,
@@ -159,6 +160,9 @@ fn respond(
             body["escalation_contact"] = json!(MEMBER);
             r.place = body.clone();
             body
+        }
+        ("GET", p) if p.ends_with(WS) && r.deny_workspace_read => {
+            return ResponseTemplate::new(403);
         }
         ("GET", p) if p.ends_with(WS) => r.place.clone(),
         ("PATCH", p) if p.ends_with(WS) => {
@@ -1400,6 +1404,7 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
     let resume = || {
         Request::Resume(JobRequest {
             key_prefix: None,
+            removal_review: None,
             version: 3,
             digest: card["digest"].as_str().unwrap().into(),
         })
@@ -1519,6 +1524,9 @@ async fn creation_revoked_key_blocks_only_its_branch_and_never_replays_after_sev
 fn decision(card: &Value) -> JobRequest {
     JobRequest {
         key_prefix: None,
+        removal_review: card["progress"]["removal_review"]
+            .as_str()
+            .map(str::to_owned),
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
     }

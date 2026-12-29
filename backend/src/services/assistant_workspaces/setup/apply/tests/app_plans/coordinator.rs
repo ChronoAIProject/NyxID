@@ -101,6 +101,253 @@ async fn advance_to(
     panic!("missing step {before}");
 }
 
+fn progress_step<'a>(card: &'a Value, kind: &str, index: Option<i32>) -> &'a Value {
+    card["progress"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == kind && s["index"] == json!(index))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn appointment_survives_a_rename_and_unrelated_changes_before_the_last_check() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    guild::ensure_indexes(&f.state.db).await.unwrap();
+    incumbent(&f, &records);
+    let card = review(&f, person, &appoint()).await;
+    let (head, _, _, _) = Box::pin(advance_to(&f, person, &card, "hire_ready")).await;
+    {
+        let mut r = records.lock().unwrap();
+        r.place["name"] = json!("Studio II");
+        r.place["revision"] = json!(27);
+        r.missing_incumbent = true;
+        r.start_decision = Some(json!({"allowed":false,"obstacles":[]}));
+    }
+    Box::pin(drive(&f.state, &head)).await.unwrap();
+    let run = store::current(&f.state.db, &f.owner, &head.id)
+        .await
+        .unwrap()
+        .creation
+        .unwrap();
+    assert!(run.complete && !run.stopped);
+    assert_eq!(result(&run, "hire_ready", None), Some(WS));
+    let r = records.lock().unwrap();
+    assert_eq!(r.place["coordinator"], json!(remote(&run, 0)));
+    assert_eq!(r.writes.iter().filter(|s| s.ends_with(WS)).count(), 1);
+}
+
+// Seed the same sealed vacancy a workspace created from a template leaves.
+async fn open_coordinator_role(f: &fixtures::Fixture, person: Person, card: &Value) {
+    use crate::models::workspace_template;
+    use crate::services::assistant_workspaces::setup::tests::flag;
+    flag(f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let head = store::current(&f.state.db, &f.owner, proposal_id(card))
+        .await
+        .unwrap();
+    let mut template: Plan = serde_json::from_value(json!({
+        "name":"Studio","key_prefix":"ST","coordinator":"chief",
+        "agents":[{"ref":"chief","kind":"connected","job":"Coordinate the team"}]
+    }))
+    .unwrap();
+    template.agents[0].open = true;
+    let mut run = prepare(&head, &template, person, false);
+    for step in &mut run.steps {
+        step.result = Some(WS.into());
+    }
+    let payload = json!({"template":{"plan":{"agents":[{"kind":"specialist","ref":"chief","title":"Coordinator","needs":[]}]}}});
+    let Some(templates::VacancyChange::Created(row)) =
+        templates::snapshot(&f.state, &f.owner, &template, &run, &payload)
+            .await
+            .unwrap()
+    else {
+        panic!("missing template vacancy");
+    };
+    f.state
+        .db
+        .collection::<workspace_template::Template>(workspace_template::COLLECTION_NAME)
+        .insert_one(row)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_last_check_keeps_the_appointment_receipt_and_stop_preserves_the_share() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let db = &f.state.db;
+    guild::ensure_indexes(db).await.unwrap();
+    studio(&f, &records);
+    let card = review(&f, person, &appoint()).await;
+    open_coordinator_role(&f, person, &card).await;
+    assert_eq!(
+        templates::vacancies(&f.state, &f.owner, WS).await.unwrap()[0]["ref"],
+        "chief"
+    );
+    let (head, _, _, _) = Box::pin(advance_to(&f, person, &card, "hire_ready")).await;
+    assert_eq!(
+        templates::vacancies(&f.state, &f.owner, WS).await.unwrap(),
+        json!([])
+    );
+    let run = head.creation.as_ref().unwrap();
+    let local = result(run, "agent", Some(0)).unwrap();
+    assert_eq!(result(run, "coordinator", None), remote(run, 0));
+    records.lock().unwrap().deny_workspace_read = true;
+    Box::pin(drive(&f.state, &head)).await.unwrap();
+    let id = &head.id;
+    let unavailable = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(unavailable["progress"]["coordinator_unavailable"], true);
+    assert!(unavailable["progress"].get("removal_review").is_none());
+    assert!(
+        signed(&f, person, id, Request::Remove(decision(&card)))
+            .await
+            .is_err()
+    );
+    records.lock().unwrap().deny_workspace_read = false;
+    let paused = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(paused["progress"]["status"], "paused");
+    assert_eq!(
+        progress_step(&paused, "hire_ready", None)["reason"],
+        "access"
+    );
+    assert_eq!(
+        progress_step(&paused, "coordinator", None)["status"],
+        "done"
+    );
+    let agent = progress_step(&paused, "agent", Some(0));
+    assert_eq!(agent["live_coordinator"], true);
+    assert_eq!(
+        agent["active_share"],
+        json!({"tools":"read_and_create","access":"owner"})
+    );
+    assert!(paused["progress"].get("removal_review").is_none());
+    // Even a direct request from a stale page cannot retire the only coordinator.
+    let kept = signed(&f, person, id, Request::Remove(decision(&card)))
+        .await
+        .unwrap();
+    assert_eq!(kept["progress"]["status"], "paused");
+    records.lock().unwrap().deny_workspace_read = true;
+    let stopped = signed(&f, person, id, Request::Stop(decision(&card)))
+        .await
+        .unwrap();
+    assert_eq!(stopped["progress"]["status"], "stopped");
+    assert_eq!(
+        progress_step(&stopped, "coordinator", None)["status"],
+        "done"
+    );
+    assert_eq!(
+        progress_step(&stopped, "agent", Some(0))["active_share"],
+        agent["active_share"]
+    );
+    assert_eq!(
+        records.lock().unwrap().place["coordinator"],
+        json!(remote(run, 0))
+    );
+    assert!(
+        db.collection::<Document>(assistant_agent::COLLECTION_NAME)
+            .find_one(doc! {"_id":local,"destroyed_at":null})
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Rereading a retained card must not describe a withdrawn share as active.
+    db.collection::<Document>(crate::models::guild_share::COLLECTION_NAME)
+        .update_one(doc! {"agent_id":local}, doc! {"$set":{"desired":false}})
+        .await
+        .unwrap();
+    let later = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert!(
+        progress_step(&later, "agent", Some(0))
+            .get("active_share")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn mixed_removal_rechecks_the_live_coordinator_and_retires_only_the_other_hire() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let db = &f.state.db;
+    guild::ensure_indexes(db).await.unwrap();
+    studio(&f, &records);
+    let mut input = appoint();
+    input["plan"]["agents"]
+        .as_array_mut()
+        .unwrap()
+        .push(hire()["plan"]["agents"][0].clone());
+    let card = review(&f, person, &input).await;
+    let (head, _, _, _) = Box::pin(advance_to(&f, person, &card, "hire_ready")).await;
+    let run = head.creation.as_ref().unwrap();
+    let id = &head.id;
+    records.lock().unwrap().start_decision = Some(json!({"allowed":false,"obstacles":[]}));
+    Box::pin(drive(&f.state, &head)).await.unwrap();
+    let paused = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(paused["progress"]["status"], "paused");
+    assert_eq!(
+        progress_step(&paused, "agent", Some(0))["live_coordinator"],
+        true
+    );
+    assert!(paused["progress"]["removal_review"].is_string());
+    // Another administrator appoints the other hire after the card was read.
+    // Its new registration ID is absent from this job's publication receipts.
+    {
+        let mut r = records.lock().unwrap();
+        let replacement = json!("agt_00000000000000000000000007");
+        let mut row = r
+            .agents
+            .iter()
+            .find(|a| a["id"] == json!(remote(run, 1)))
+            .unwrap()
+            .clone();
+        row["id"] = replacement.clone();
+        r.agents.push(row);
+        r.place["coordinator"] = replacement;
+    }
+    let changed = signed(&f, person, id, Request::Remove(decision(&paused)))
+        .await
+        .unwrap();
+    assert_eq!(changed["progress"]["status"], "paused");
+    assert_eq!(
+        progress_step(&changed, "agent", Some(1))["live_coordinator"],
+        true
+    );
+    assert_ne!(
+        paused["progress"]["removal_review"],
+        changed["progress"]["removal_review"]
+    );
+    assert!(
+        signed(&f, person, id, Request::Resume(decision(&card)))
+            .await
+            .is_err()
+    );
+    records.lock().unwrap().place["coordinator"] = json!(remote(run, 0));
+    let stopped = signed(&f, person, id, Request::Remove(decision(&paused)))
+        .await
+        .unwrap();
+    assert_eq!(stopped["progress"]["status"], "stopped");
+    assert_eq!(
+        progress_step(&stopped, "agent", Some(0))["active_share"]["tools"],
+        "read_and_create"
+    );
+    assert_eq!(
+        progress_step(&stopped, "agent", Some(1))["reason"],
+        "removed"
+    );
+    assert!(
+        progress_step(&stopped, "agent", Some(1))
+            .get("active_share")
+            .is_none()
+    );
+    let agents = db.collection::<Document>(assistant_agent::COLLECTION_NAME);
+    for (index, retired) in [(0, false), (1, true)] {
+        let local = result(run, "agent", Some(index)).unwrap();
+        let row = agents.find_one(doc! {"_id":local}).await.unwrap().unwrap();
+        assert_eq!(row.get_datetime("destroyed_at").is_ok(), retired);
+    }
+}
+
 #[tokio::test]
 async fn mixed_fleet_between_publication_and_appointment_blocks_dispatch_until_ready() {
     let (mut f, person) = fixture().await;
@@ -386,9 +633,17 @@ async fn mixed_hire_removal_keeps_the_existing_coordinator_candidate() {
     assert!(result(&run, "share", Some(0)).is_some());
     assert!(records.lock().unwrap().place["coordinator"].is_null());
     let created = result(&run, "agent", Some(1)).unwrap();
-    signed(&f, person, id, Request::Remove(decision(&card)))
+    let stopped = signed(&f, person, id, Request::Remove(decision(&card)))
         .await
         .unwrap();
+    assert_eq!(
+        progress_step(&stopped, "agent", Some(0))["active_share"],
+        json!({"tools":"read_and_create","access":"owner"})
+    );
+    assert_ne!(
+        progress_step(&stopped, "coordinator", None)["status"],
+        "done"
+    );
     let agents = f
         .state
         .db

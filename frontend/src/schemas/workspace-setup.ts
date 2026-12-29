@@ -76,10 +76,13 @@ const resolved = availability.extend({
   sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean(), tools: tools.optional() }).optional(),
 });
 const progress = z.object({
+  removal_review: id.optional(), coordinator_unavailable: z.boolean().optional(),
   suggested_prefix: z.string().regex(/^[A-Z][A-Z0-9]{1,9}$/).optional(),
   status: z.enum(["running","paused","complete","stopped"]), start_goal: z.boolean(),
   workspace_id: z.string().regex(/^wsp_[0-7][0-9a-hjkmnp-tv-z]{25}$/).nullable(),
   steps: z.array(z.object({
+    live_coordinator: z.boolean().optional(), share_pending: z.boolean().optional(),
+    active_share: z.object({ access: assignment, tools }).optional(),
     computer_agent: z.string().regex(/^agt_[0-7][0-9a-hjkmnp-tv-z]{25}$/).optional(),
     kind: z.enum(["workspace","connection","agent","consent","share","runtime","connect_runtime","register","bind","cma_permission","cma_registration","department_membership","hire_ready","department","coordinator","limits","goal"]),
     index: z.number().int().min(0).max(31).nullable(), status: z.enum(["done","running","pending","blocked"]),

@@ -1036,8 +1036,8 @@ all serving replicas. Match the person's entered, active owner or admin
 membership through the service directory at submission. A chat draft uses
 the private delegated facts reader. Neither path grants workspace authority.
 The signed-in review binds the workspace, owner, member, names and active
-departments. Recheck these facts on the click, on resume and before each
-job step. Only the person chooses access, at their expense. Changing access
+departments. Recheck these facts on the click, on resume and before
+writing to the workspace. Only the person chooses access, at their expense. Changing access
 alone keeps the receipt for the same ordered identities, duties and destinations.
 Declining records a stopped receipt. A return link stays in the sealed
 review and requires the active submitting client's exact registered URI
@@ -1051,10 +1051,18 @@ reply by reading membership before retrying. Check active registrations,
 runtime, owner, access, department membership and permission to start new
 work for the whole team before returning any agent ID to the app. Require
 a positive assignment decision without a known refusal. Retry transient
-failures under the existing setup policy. The person can resume a
-paused job or retire all personal specialists created by that job. Removal
-uses the sealed job's creation keys and the ordinary share withdrawal path.
-It skips pre-existing specialists.
+failures under the existing setup policy. The person can resume a paused
+job or stop without withdrawing any share or undoing any appointment.
+A paused or stopped card lists completed appointments and the current
+personal shares with their tool grants and assignment settings.
+
+On a paused job, removal uses the sealed creation keys and the ordinary
+share withdrawal path. It excludes pre-existing specialists and the
+workspace's live coordinator. Read the appointment again at removal, even
+for department-only hires. If the coordinator cannot be checked, removal
+is unavailable. If the displayed removal list changes, return the updated
+card without removing anyone. The person must choose another coordinator
+before removing the current one.
 
 In a private NyxBot chat an existing workspace plan may also name one
 `coordinator` by agent reference. The person can appoint a new personal
@@ -1062,21 +1070,24 @@ specialist by name or an existing one by inventory ID. The coordinator has
 no department in the plan. Chat follows team pages for the incumbent's
 name. If the name is unavailable the review still says the current
 coordinator will be replaced. It shows the new coordinator's access to
-all work, the public job
-and the grant to read and create work. A new share defaults to owner
+all work, the public job and the grant to read and create work. A new share defaults to owner
 assignment. An existing share retains its assignment choice and binds the
 review to its generation and remote ID. Existing personal settings stay
 unchanged. A connected app can propose only department hires here.
 
 The signed-in person confirms the team and appointment together. Pin the
-workspace revision, incumbent ID and any displayed name in the sealed review. Recheck
-membership, role, destination and the reviewed registration before applying.
+workspace revision, incumbent ID and any displayed name in the sealed
+review. Recheck membership, role, destination and the reviewed registration
+before applying.
 After the share is active with `read_and_create`, appoint the exact published
 agent with the reviewed revision and acknowledgement of full workspace
 visibility. Recover a lost response by checking the intended appointment.
-A competing change cannot authorize another replacement. Recheck the
-appointment and all assignments before reporting success. Refresh the
-specialist's local tool discovery hint after verifying the appointment.
+A competing change cannot authorize another replacement. Once appointed,
+verify that the same published agent still coordinates that workspace.
+A new name or later revision does not undo the receipt or block completion.
+Department hires still require their membership and assignment checks.
+Refresh the specialist's local tool discovery hint after verifying the
+appointment.
 Without a coordinator reference the job leaves the current appointment alone.
 
 The [proposal routes](../API.md#workspace-setup-proposals) use a closed plan.
@@ -1096,8 +1107,7 @@ jobs exceeding 240 characters require fleet support for
 `assistant:workspace-plan-coordinator-v1`. Check support again before each
 step. A loss of support blocks dispatch and uses the normal temporary
 retry window. If it persists, resume the paused job after support returns.
-Starting
-the goal sends only `goal` as the work request.
+Starting the goal sends only `goal` as the work request.
 
 The team contains 1–32 agents. An existing specialist from the organization
 that owns the workspace may join that team's proposal. An unavailable

@@ -56,7 +56,10 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
       {card.prepared_by && <p>{t("Prepared by")} · <bdi>{card.prepared_by}</bdi></p>}
       {card.prepared_by && draft && <p>{t("The connected app sees progress and gets the workspace agent IDs when the team can assign work.")}</p>}
     </header>
-    <TeamAccess card={card} owner={scope.owner} />
+    {card.progress ? <details>
+      <summary className="cursor-pointer type-secondary-emphasis">{t("Reviewed access")}</summary>
+      <TeamAccess card={card} owner={scope.owner} />
+    </details> : <TeamAccess card={card} owner={scope.owner} />}
     {draft && editing && <AccessChoices card={card} scope={scope} cancel={() => edit(false)} />}
     {draft && !editing && <>
       <p>{t("NyxID will connect to this workspace if needed to manage agents and run and create work.")}</p>
@@ -74,7 +77,7 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
         <Button variant="text" disabled={pending} onClick={() => change.mutate({ stop: true })}>{t("Decline")}</Button>
       </div>
     </>}
-    {card.progress && <Progress card={card} scope={scope} />}
+    {card.progress && <Progress card={card} scope={scope} refresh={refresh} />}
     {card.can_return && <Button variant="quiet" disabled={returnTo.isPending} onClick={() => returnTo.mutate()}>
       {t("Return to the connected app")}
     </Button>}

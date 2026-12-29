@@ -30,11 +30,17 @@ pub(in crate::services::assistant_workspaces) async fn destination(
     Ok(place.name)
 }
 
-async fn personal(
-    state: &AppState,
-    person: Person,
-    ws: &WorkspaceId,
-) -> Result<(Value, MemberId, Vec<Value>)> {
+async fn workspace_info(state: &AppState, person: Person, ws: &WorkspaceId) -> Result<Workspace> {
+    let place: Workspace = parse(
+        &call(state, "getWorkspace", Some(ws), None)?
+            .send(state, person)
+            .await?,
+    )?;
+    require(place.id == *ws)?;
+    Ok(place)
+}
+
+async fn managed(state: &AppState, person: Person, ws: &WorkspaceId) -> Result<(Value, MemberId)> {
     let me: Me = parse(
         &call(state, "getMe", None, None)?
             .send(state, person)
@@ -50,13 +56,65 @@ async fn personal(
     if entries.next().is_some() || !matches!(member.role, Some(Role::Owner | Role::Admin)) {
         return Err(Error::Missing);
     }
-    let place: Workspace = parse(
-        &call(state, "getWorkspace", Some(ws), None)?
-            .send(state, person)
-            .await?,
-    )?;
+    let place = workspace_info(state, person, ws).await?;
+    Ok((json!(place), member.member_id))
+}
+
+async fn personal(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+) -> Result<(Value, MemberId, Vec<Value>)> {
+    let (place, member) = managed(state, person, ws).await?;
     let rows = person_pages(state, person, "listDepartments", Some(ws)).await?;
-    Ok((json!(place), member.member_id, rows))
+    Ok((place, member, rows))
+}
+
+// Resolve the current appointment even if a registration or appointment
+// reply was lost, or an administrator appointed a different hire manually.
+// The person can stop without this read. Removal must fail closed.
+pub(in crate::services::assistant_workspaces) async fn coordinating_hire(
+    state: &AppState,
+    person: Person,
+    workspace: &str,
+    run: &crate::models::workspace_proposal::Creation,
+) -> Result<Option<i32>> {
+    let ws = WorkspaceId::try_from(workspace.to_owned()).map_err(|_| Error::Changed)?;
+    require(result(run, "workspace", None) == Some(workspace))?;
+    let Some(coordinator) = workspace_info(state, person, &ws).await?.coordinator else {
+        return Ok(None);
+    };
+    if let Some(share) = run
+        .steps
+        .iter()
+        .find(|s| s.kind == "share" && s.result.as_deref() == Some(coordinator.as_str()))
+    {
+        return share.index.map(Some).ok_or(Error::Changed);
+    }
+    let row: Value = parse(
+        &call(
+            state,
+            "getAgent",
+            Some(&ws),
+            Some(Resource::Agent(&coordinator)),
+        )?
+        .send(state, person)
+        .await?,
+    )?;
+    require(row["id"] == coordinator.as_str())?;
+    let runtime: RuntimeId = id(&row["runtime_id"])?;
+    if runtime.as_str() != state.guild.as_ref().ok_or(Error::Unavailable)?.runtime_id {
+        return Ok(None);
+    }
+    let local = row["external_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(Error::Changed)?;
+    Ok(run
+        .steps
+        .iter()
+        .find(|s| s.kind == "agent" && s.result.as_deref() == Some(local))
+        .and_then(|s| s.index))
 }
 
 async fn chat_target(
@@ -174,11 +232,14 @@ pub(in crate::services::assistant_workspaces) async fn target(
     reviewed: Option<&Value>,
 ) -> Result<Value> {
     let ws: WorkspaceId = id(&json!(plan.workspace_id))?;
+    let coordinator_only = plan.appoints() && plan.agents.len() == 1;
     let (place, member, rows) = match actor {
-        Reviewer::Human(person) => personal(state, person, &ws).await?,
-        Reviewer::Chat(chat) => {
-            chat_target(state, chat, &ws, plan.appoints() && plan.agents.len() == 1).await?
+        Reviewer::Human(person) if coordinator_only => {
+            let (place, member) = managed(state, person, &ws).await?;
+            (place, member, Vec::new())
         }
+        Reviewer::Human(person) => personal(state, person, &ws).await?,
+        Reviewer::Chat(chat) => chat_target(state, chat, &ws, coordinator_only).await?,
     };
     if place["id"] != ws.as_str() || place["state"] != "active" || place["spend_unit"] != "credit" {
         return Err(Error::Missing);
@@ -204,7 +265,11 @@ pub(in crate::services::assistant_workspaces) async fn target(
     if plan.appoints() {
         target["revision"] = place["revision"].clone();
         target["coordinator"] = place["coordinator"].clone();
-        if !place["coordinator"].is_null() {
+        if !place["coordinator"].is_null()
+            && reviewed.is_none_or(|old| {
+                old["coordinator"] == place["coordinator"] && old["coordinator_name"].is_string()
+            })
+        {
             let prior: AgentId = id(&place["coordinator"])?;
             let name = match actor {
                 Reviewer::Human(person) => {
@@ -223,13 +288,10 @@ pub(in crate::services::assistant_workspaces) async fn target(
             .filter(|s| !s.trim().is_empty());
             // The immutable ID and revision always have to match. A label
             // becoming available or unreadable cannot change the decision.
-            let displayed = match reviewed {
-                Some(old) => old["coordinator_name"]
-                    .as_str()
-                    .map(|label| name.as_deref().unwrap_or(label)),
-                None => name.as_deref(),
-            };
-            if let Some(label) = displayed {
+            if let Some(label) = name
+                .as_deref()
+                .or_else(|| reviewed?["coordinator_name"].as_str())
+            {
                 target["coordinator_name"] = json!(label);
             }
         }
@@ -245,24 +307,18 @@ pub(in crate::services::assistant_workspaces) async fn recheck(
     run: &crate::models::workspace_proposal::Creation,
 ) -> Result<Value> {
     plans::hire_ready(state, &person.user.to_string()).await?;
-    let live = target(
-        state,
-        Reviewer::Human(person),
-        plan,
-        Some(&approved["membership"]),
-    )
-    .await?;
-    let mut expected = approved["membership"].clone();
+    let expected = &approved["membership"];
+    let live = target(state, Reviewer::Human(person), plan, Some(expected)).await?;
     if plan.appoints() {
         let step = run
             .steps
             .iter()
             .find(|s| s.kind == "coordinator")
             .ok_or(Error::Changed)?;
-        // A lost PATCH response may leave the exact reviewed replacement
-        // already in place. Never retry against a different incumbent.
-        if (step.result.is_some() || step.attempted_at.is_some())
-            && live["coordinator"] != expected["coordinator"]
+        // A receipt or a lost reply can only confirm this exact appointment.
+        // Keep the manager and department checks for any remaining hires.
+        if step.result.is_some()
+            || (step.attempted_at.is_some() && live["coordinator"] != expected["coordinator"])
         {
             let i = plan
                 .agents
@@ -273,19 +329,17 @@ pub(in crate::services::assistant_workspaces) async fn recheck(
             require(
                 step.revision.is_some()
                     && step.revision == expected["revision"].as_i64()
-                    && step.result.as_deref().is_none_or(|s| s == appointed),
+                    && step.result.as_deref().is_none_or(|s| s == appointed)
+                    && live["coordinator"] == appointed
+                    && ["id", "member", "owner", "departments"]
+                        .iter()
+                        .all(|key| live[*key] == expected[*key]),
             )?;
-            expected["coordinator"] = json!(appointed);
-            expected["revision"] = live["revision"].clone();
-            if let Some(label) = live.get("coordinator_name") {
-                expected["coordinator_name"] = label.clone();
-            }
-        }
-        if let Some(done) = &step.result {
-            require(live["coordinator"] == *done)?;
+            return Ok(live);
         }
     }
-    require(live == expected)?;
+    // Any appointment write or replay still requires the full original review.
+    require(&live == expected)?;
     Ok(live)
 }
 
@@ -377,7 +431,19 @@ async fn verify_member(w: &Work<'_>, ws: &WorkspaceId, i: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn verify(w: &Work<'_>, ws: &WorkspaceId) -> Result<String> {
+pub(super) async fn verify(w: &Work<'_>, ws: &WorkspaceId, step: &Step) -> Result<String> {
+    let required = crate::services::assistant_workspaces::setup::apply::dependencies(w.plan, step);
+    if required.is_empty() {
+        // No more writes or department assignments. The signed-in workspace
+        // read only needs to confirm the approved agent still coordinates it.
+        plans::hire_ready(w.state, &w.head.user_id).await?;
+        require(w.plan.appoints() && w.plan.workspace_id.as_deref() == Some(ws.as_str()))?;
+        let live = workspace_info(w.state, w.person, ws).await?;
+        require(live.coordinator == Some(agent(w, &w.plan.coordinator)?))?;
+    } else {
+        let (_, member) = workspace(w, ws).await?;
+        Box::pin(workers(w, ws, &member, &required, true)).await?;
+    }
     for (i, spec) in w.plan.agents.iter().enumerate() {
         if spec.reference == w.plan.coordinator {
             require(

@@ -1395,6 +1395,81 @@ it("makes the replacement explicit when the current coordinator cannot be named"
   expect(click("Share and appoint")).toBeEnabled();
 });
 
+function pausedAppointment() {
+  const card = appointment();
+  card.status = "approved";
+  card.confirm_team = card.create_ready = false;
+  card.progress = { status: "paused", workspace_id: card.audience.id, start_goal: false, steps: [
+    { kind: "agent", index: 0, status: "done", live_coordinator: true, active_share: { access: "owner", tools: "read_and_create" } },
+    { kind: "coordinator", index: null, status: "done" },
+    { kind: "hire_ready", index: null, status: "blocked", reason: "changed" },
+  ] };
+  return card;
+}
+
+it("shows the appointment and surviving permissions after a last-step failure and lets the person stop safely", async () => {
+  current = pausedAppointment();
+  const u = mount();
+  expect(await screen.findByText("Clara was appointed coordinator.")).toBeVisible();
+  expect(screen.getByText("Clara is still shared.")).toBeVisible();
+  expect(screen.getByText(/Workspace tools · Read and create work/)).toBeVisible();
+  expect(screen.getByText(/Who can assign work · Only me/)).toBeVisible();
+  expect(screen.getByText("Choose another coordinator before removing Clara.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Remove created specialists" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Continue" })).toBeNull();
+  await u.click(click("Stop setup"));
+  expect(await screen.findByText("Setup stopped")).toBeVisible();
+  expect(screen.getByText("Clara was appointed coordinator.")).toBeVisible();
+  expect(screen.getByText("Clara is still shared.")).toBeVisible();
+  expect(writes).toEqual([{ path: "/" + id + "/stop", data: { version: 1, digest: "server-1" } }]);
+});
+
+it("offers removal only for the other new specialist and refreshes a changed removal list", async () => {
+  const other = hiring();
+  current = pausedAppointment();
+  current.plan.agents.push(other.plan.agents[0]!);
+  current.agents.push(other.agents[0]!);
+  current.progress!.steps.push({ kind: "agent", index: 1, status: "done", active_share: { tools: "off", access: "workspace" } });
+  current.progress!.removal_review = "writer-only";
+  const u = mount();
+  const warning = await screen.findByText(/Removal deletes these specialists/);
+  expect(warning).toHaveTextContent("Writer");
+  expect(warning).not.toHaveTextContent("Clara");
+  expect(screen.getByText("Writer is still shared.")).toBeVisible();
+  expect(click("Stop setup")).toBeEnabled();
+  current.progress!.steps[0]!.live_coordinator = false;
+  current.progress!.steps[3]!.live_coordinator = true;
+  current.progress!.removal_review = "clara-only";
+  await u.click(click("Remove created specialists"));
+  expect(await screen.findByText(/The team changed/)).toBeVisible();
+  expect(screen.getByText("Choose another coordinator before removing Writer.")).toBeVisible();
+  expect(screen.getByText(/Removal deletes these specialists/)).toHaveTextContent("Clara");
+  expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1", removal_review: "writer-only" } }]);
+});
+
+it("keeps stop available when the live coordinator cannot be checked", async () => {
+  current = pausedAppointment();
+  current.progress!.steps[0]!.live_coordinator = undefined;
+  current.progress!.coordinator_unavailable = true;
+  mount();
+  expect(await screen.findByText(/Removal is unavailable/)).toBeVisible();
+  expect(click("Stop setup")).toBeEnabled();
+  expect(click("Refresh")).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Remove created specialists" })).toBeNull();
+});
+
+it("reports a surviving share separately from a refused appointment on the stopped card", async () => {
+  current = pausedAppointment();
+  current.progress!.status = "stopped";
+  current.progress!.steps[0]!.live_coordinator = undefined;
+  current.progress!.steps[1]!.status = "blocked";
+  mount();
+  expect(await screen.findByText("Clara is still shared.")).toBeVisible();
+  expect(screen.getByText(/Workspace tools · Read and create work/)).toBeVisible();
+  expect(screen.queryByText("Clara was appointed coordinator.")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Stop setup" })).toBeNull();
+});
+
 it("refuses an incomplete or mismatched appointment review", () => {
   const card = appointment(true);
   const row = card.agents[0]!;
@@ -1417,7 +1492,7 @@ it("shows a partial hire and offers resume or removal with no agent ID from the 
   current.status = "approved";
   current.can_return = true;
   current.confirm_team = false;
-  current.progress = { status: "paused", workspace_id: current.audience.id, start_goal: false, steps: [
+  current.progress = { status: "paused", removal_review: "review-1", workspace_id: current.audience.id, start_goal: false, steps: [
     { kind: "agent", index: 0, status: "done" },
     { kind: "department_membership", index: 0, status: "blocked", reason: "access" },
     { kind: "hire_ready", index: null, status: "pending" },
@@ -1427,7 +1502,7 @@ it("shows a partial hire and offers resume or removal with no agent ID from the 
   expect(click("Continue")).toBeEnabled();
   expect(click("Return to the connected app")).toBeEnabled();
   await u.click(click("Remove created specialists"));
-  expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1" } }]);
+  expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1", removal_review: "review-1" } }]);
 });
 
 it("rejects hires with a different department, an owner-only share, or a disguised new workspace", () => {

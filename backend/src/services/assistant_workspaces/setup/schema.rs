@@ -899,4 +899,5 @@ pub(crate) struct JobRequest {
     pub version: i64,
     pub digest: String,
     pub key_prefix: Option<String>,
+    pub removal_review: Option<String>,
 }
