@@ -10778,6 +10778,28 @@ handling, `reason` for display and `can_retry` for whether the person can
 continue. The stable codes are `selection_unavailable` (review),
 `setup_paused` (job), `decision_stopped` and `review_expired`.
 
+## Workspace setup requests
+
+### Review and decision
+
+The signed-in owner opens `/assistant/workspace-requests/{id}`.
+Only a first-party human session can use these private, uncached routes.
+
+* `GET /api/v1/assistant/nyxagent/workspaces/requests/{id}` returns the
+  request ID, status, expiry, requester (kind, ID and name) and ordered
+  `requests`. Each entry includes its operation, path IDs, applicable
+  revision, reviewed body fields and delivery status. An external runtime
+  reference has a `runtime` with source `new`, `owned` or `missing`. An owned
+  runtime includes its ID and name. Department changes include the current
+  revision and name when available. A missing runtime prevents approval.
+  The page receives no service answers.
+* `POST /api/v1/assistant/nyxagent/workspaces/requests/{id}/decide` takes
+  `{"decision":"approve","digest":"…"}` or `{"decision":"decline"}` and
+  returns the same review shape. One decision covers the whole list.
+  Approve requires the digest from the current review. A changed review
+  requires a fresh read. A changed department revision ends the request
+  with `revision_changed`. Unknown and other owners’ IDs return 404.
+
 ## Workspace templates
 
 A signed-in person with Workspaces, sharing, setup and the independent
