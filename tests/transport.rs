@@ -375,3 +375,66 @@ async fn nyxid_hears_which_product_asks() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_question_deadline_covers_keys_grants_and_other_requests() {
+    let server = StandIn::start().await;
+    server.answer("/oauth/token", 200, example("/grant/refresh"));
+    server.answer("/oauth/revoke", 204, "");
+    for path in ["/.well-known/jwks.json", "/oauth/token", "/oauth/revoke"] {
+        server.slow(path, Duration::from_secs(6));
+    }
+    let build = || NyxId::builder(ISSUER).transport(server.clone());
+    let default = build().build().unwrap();
+    assert_eq!(default.check_keys().await, Err(NoAnswer::TooSlow.into()));
+    let longer = build()
+        .question_timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    longer.check_keys().await.unwrap();
+    let (_, id) = longer.refresh(&client(), &"old".into()).await.unwrap();
+    assert_eq!(id.check(PERSON).await, Ok(None));
+    longer.revoke(&client(), &"old".into()).await.unwrap();
+
+    let custom = build()
+        .grant_timeout(Some(Duration::from_secs(1)))
+        .question_timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    custom.check_keys().await.unwrap();
+    assert_eq!(
+        custom.refresh(&client(), &"old".into()).await.unwrap_err(),
+        NoAnswer::TooSlow.into()
+    );
+}
+
+#[tokio::test]
+async fn the_key_lifetime_is_bounded_and_expired_keys_cannot_be_reused() {
+    let server = StandIn::start().await;
+    let build = |ms| {
+        NyxId::builder(ISSUER)
+            .transport(server.clone())
+            .key_cache_lifetime(Duration::from_millis(ms))
+            .build()
+    };
+    for ms in [0, 4999, 300001] {
+        assert_eq!(build(ms).unwrap_err(), SettingsError::KeyCacheLifetime);
+    }
+    let short = build(5000).unwrap();
+    let long = build(300000).unwrap();
+    let signed = Key::first().sign(&example("/access/person"));
+    let check = async |nyxid: &NyxId| {
+        nyxid
+            .access_token(&Accepted::clients(["app"]), &signed)
+            .await
+    };
+    for nyxid in [&short, &long] {
+        check(nyxid).await.unwrap();
+    }
+    server.answer("/.well-known/jwks.json", 503, "");
+    check(&short).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    assert_eq!(check(&short).await.unwrap_err(), useless(503));
+    check(&long).await.unwrap();
+    assert_eq!(server.asked("/.well-known/jwks.json").len(), 3);
+}
