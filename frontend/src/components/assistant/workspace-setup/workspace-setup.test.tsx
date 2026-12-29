@@ -3,6 +3,7 @@ import { billingBenefitPreview, billingReadiness, billingWallet } from "@/test/b
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Toaster } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
@@ -15,6 +16,7 @@ import { proposal, type Plan, type Proposal } from "@/schemas/workspace-setup";
 import WorkspaceProposals from ".";
 import { WorkspaceTemplates } from "./template-library";
 import { WorkspaceChats } from "../workspace-chat";
+import { WorkspaceDecision } from "../workspace-action";
 import { PendingSetups } from "./progress";
 
 const navigate = vi.hoisted(() => vi.fn());
@@ -1062,6 +1064,34 @@ it("keeps the confirmed result when the list retires the button during submissio
   rerender(page("next"));
   expect(screen.queryByText("Start limit changed.")).toBeNull();
   expect(details).toBeVisible();
+});
+
+it.each(["save", "retry", "approval"])("explains a saved chat edit the agent cannot hear after %s", async step => {
+  const retry = step === "retry";
+  const approval = step === "approval";
+  const proposal = "action-" + id;
+  const edit = { item: "wrk_00000000000000000000000001", revision: 7, goal: "New goal", restart: false };
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true, agent: retry && writes.length === 1 ? "not_told" : "cannot_hear" });
+    }
+    if (endpoint.startsWith(base)) return Response.json({ proposals: [], action_button: proposal });
+    return Response.json({ workspace: "wsp_00000000000000000000000000", name: "Studio", conversation,
+      button: !approval, operation: "edit_work", edit, key: "ST-1", member: "mem_00000000000000000000000000" });
+  };
+  const card = approval && render(<QueryClientProvider client={client}>
+    <WorkspaceDecision proposal={proposal} deny={vi.fn()} />
+  </QueryClientProvider>);
+  if (approval) render(<Toaster />);
+  const actor = approval ? userEvent.setup() : mount();
+  await actor.click(await screen.findByRole("button", { name: "Save changes" }));
+  if (retry) await actor.click(await screen.findByRole("button", { name: "Tell the agent again" }));
+  if (card) card.unmount();
+  expect(await screen.findByText("The new text was saved. This agent can’t take messages while it works. It will keep using the old text unless you start again.")).toBeVisible();
+  expect(screen.queryByText("Tell the agent again")).toBeNull();
+  if (!approval) expect(screen.getByRole("link", { name: "Open work" })).toBeVisible();
+  expect(writes).toHaveLength(retry ? 2 : 1);
 });
 
 it("shows the entire sealed edit before sending only the signed decision", async () => {
