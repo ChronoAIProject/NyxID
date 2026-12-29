@@ -155,7 +155,7 @@ function Row({ row, props, open }: { row: Recurring; props: Props; open: (value:
     {row.last ? <div>
       <Link to="/assistant/workspaces" search={{ workspace: board.workspace, item: row.last.id }}
         className="type-action-link text-violet-deep">{t("Last result")} · {row.last.key} · {label(row.last.status)}</Link>
-      {row.last.summary && <p dir="auto" className="line-clamp-3 whitespace-pre-wrap">{row.last.summary}</p>}
+      {row.last.summary && <p dir="auto" className="line-clamp-3 max-w-[80ch] whitespace-pre-wrap">{row.last.summary}</p>}
     </div> : <p className={secondary}>{row.last_fired_at ? t("Last result unavailable.") : t("No starts yet.")}</p>}
     {member && participant && (own || manage) && <div className="flex flex-wrap gap-2">
       {writable && own && <Button size="sm" variant="outline" onClick={() => open({ action: "edit", row })}>{t("Edit")}</Button>}

@@ -1128,7 +1128,7 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked, di
   useEffect(() => {
     if (linked && q.body.kind === "review") document.getElementById(q.id)?.focus();
   }, [linked, q.body.kind, q.id]);
-  return <article id={q.id} tabIndex={-1} className="space-y-2 rounded-lg border border-hairline p-4 focus-visible:outline-violet-deep">
+  return <article id={q.id} tabIndex={-1} className="space-y-2 [&>p]:max-w-[80ch] rounded-lg border border-hairline p-4 focus-visible:outline-violet-deep">
     <p className={secondary}>{who(q.from)}{" "}
       {q.from.type === "agent" && <WorkspaceAgentChat id={q.from.id} name={who(q.from)} />}
       {" → "}{who(q.to)}{" "}
