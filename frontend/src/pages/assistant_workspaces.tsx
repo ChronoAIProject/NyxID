@@ -1026,7 +1026,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       </p>
       {item.assignee?.type === "department" && <DirectoryStatus query={picker.departments} kind="departments" />}
       <h1 className={`mt-1 ${heading}`}>{item.title}</h1>
-      <Link className="mt-2 inline-flex items-center gap-1.5 type-action-link text-primary-text"
+      <Link className="-ml-2.5 mt-2 inline-flex items-center gap-1.5 type-action-link text-primary-text"
         to={route} search={{ workspace: board.workspace, item: item.id, map: "work" }}>
         <Network className="size-4" />{translateUi("Show on map")}
       </Link>
@@ -1066,9 +1066,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       {!item.assignee && ["backlog", "queued"].includes(item.status) && <Unassigned />}
       <ServiceWait job={item.service_wait} />
       {!item.approval_review && <Capacity wait={item.local_wait} />}
-      <WorkCost cost={item.cost} unit={picker.workspace.spend_unit} />
       {away && <OfflineWork label={away} until={item.unclaimed_until} />}
-      {writable && !open && item.revision && <CopyWork board={board} item={item} member={member} />}
+      {writable && !open && item.revision && <div className="mt-3"><CopyWork board={board} item={item} member={member} /></div>}
       {canPlan && <div className="mt-3 flex flex-wrap gap-2">
         {canStart && <Change board={board} kind="start" item={item} target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
         {["queued", "backlog", "working"].includes(item.status) &&
@@ -1112,6 +1111,10 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         <Section title={translateUi("Plan parts")} query={parts} empty={translateUi("No plan parts yet.")}>
           {parts.rows.map((part) => <ItemLink key={part.id} item={part} writable={writable} board={board} picker={picker} />)}
         </Section>
+        {item.cost && <section className="space-y-3 border-t border-hairline pt-5">
+          <h2 className="type-section-heading">{translateUi("Costs")}</h2>
+          <WorkCost cost={item.cost} unit={picker.workspace.spend_unit} />
+        </section>}
         <Section title={translateUi("Runs")} query={runs} empty={translateUi("No runs yet.")}>
           {runs.rows.map((run) => <div key={run.id} className="space-y-1">
             <p className="type-secondary-emphasis">{who(run.holder)} · {label(run.state)}</p>

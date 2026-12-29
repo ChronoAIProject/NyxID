@@ -220,10 +220,6 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
     </div>
     <WorkspaceStop stopped={workspace.stopped} />
     <header className="flex flex-wrap items-center justify-between gap-3">{header}</header>
-    {showCost && plans.isSuccess && detail.isSuccess && detail.data.id === item && detail.data.cost && <div>
-      <span className="type-secondary-emphasis">{detail.data.key}</span>
-      <WorkCost cost={detail.data.cost} unit={workspace.spend_unit} />
-    </div>}
     {!!errors.length && <div role="alert" className="flex items-center gap-2 type-secondary">
       {problem(errors[0]!.error)}
       <Button variant="quiet" onClick={retry}>{t("Retry")}</Button>
@@ -239,6 +235,10 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
           onClick={() => more.forEach(q => void q.fetchNextPage())}>{t(more.every(q => q === work) ? "Load older goals" : "Load more")}</Button>
       </div>}
     </section>
+    {showCost && plans.isSuccess && detail.isSuccess && detail.data.id === item && detail.data.cost && <section className="space-y-3">
+      <h2 className="type-section-heading">{t("Costs")} · {detail.data.key}</h2>
+      <WorkCost cost={detail.data.cost} unit={workspace.spend_unit} />
+    </section>}
     {editable && create && isTeam && <CreateDepartment board={board} agents={directory} who={who} owners={labels.lines} close={() => setCreate(false)} />}
   </>;
 }

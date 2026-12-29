@@ -4949,9 +4949,9 @@ it.each(["detail", "map"])("qualifies the item and parts separately in the %s", 
   }
   show();
   const own = await screen.findByText("2 runs used no NyxID credits");
-  expect(own.parentElement).toHaveTextContent("This item · 0 credits");
+  expect(own.closest("div")).toHaveTextContent(/^This item\s*0 credits/);
   const parts = screen.getByText("Some runs may not be counted");
-  expect(parts.parentElement).toHaveTextContent("All parts · 0.257 credits");
+  expect(parts.closest("div")).toHaveTextContent(/^Its parts\s*0\.257 credits/);
   expect(own).toHaveClass("text-muted-foreground");
   expect(parts).toHaveClass("text-muted-foreground");
   expect(screen.getByText(/Agents that run on their own AI plan/)).toBeVisible();
@@ -4963,8 +4963,8 @@ it("keeps a partial credit amount from an older replica qualified and hides priv
   planning = { cost: { item: { status: "incomplete", spend_micros: "257000" },
     parts: { status: "hidden", runs_of_unknown_cost: "3" } } };
   show();
-  expect((await screen.findByText("Some runs may not be counted")).parentElement).toHaveTextContent("This item · 0.257 credits");
-  expect(screen.getByText("All parts · Not visible to you")).toBeVisible();
+  expect((await screen.findByText("Some runs may not be counted")).closest("div")).toHaveTextContent(/^This item\s*0\.257 credits/);
+  expect(screen.getByText("Its parts").closest("div")).toHaveTextContent(/Not visible to you$/);
   expect(screen.queryByText("3 runs used no NyxID credits")).toBeNull();
 });
 
@@ -4989,8 +4989,7 @@ it("separates the cost of the item from incomplete parts without displaying a fa
   planning = { cost: { item: { status: "reported", spend_micros: "1" }, parts: { status: "unknown" } } };
   show();
   expect(await screen.findByText(/0\.000001 credits/)).toBeVisible();
-  expect(screen.getByText(/All parts · Unknown/)).toBeVisible();
-  expect(screen.queryByText(/All parts · 0 credits/)).toBeNull();
+  expect(screen.getByText("Its parts").closest("div")).toHaveTextContent(/Unknown$/);
 });
 
 it.each(["canceled", "completed", "rejected", "failed"])("offers %s work as a new item, with a fresh assignee", async state => {

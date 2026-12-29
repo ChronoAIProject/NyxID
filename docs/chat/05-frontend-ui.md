@@ -1438,7 +1438,8 @@ open **Reassign work** there. Load current choices for that item on open.
 
 Board search matches title words or an exact key across all states,
 newest first within each section. Clearing it restores the board.
-Detail separates lifetime cost for this item and all its parts. Identify
+Detail lists lifetime cost for this item and for its parts under **Costs**,
+above its runs. The Map shows the same list below the map. Identify
 hidden, unknown and incomplete amounts as in [Activity](14-guild.md#activity-and-costs).
 
 The picker shows the payer and loads additional pages
