@@ -21,6 +21,7 @@ struct Service {
     goal: u64,
     period: u64,
     mixed: bool,
+    split: Option<(u32, u32)>,
 }
 
 impl Service {
@@ -57,7 +58,15 @@ impl Service {
             assert_eq!(req.headers["if-match"], r#""7""#);
             assert!(req.headers.contains_key("idempotency-key"));
             let body: Value = req.body_json().unwrap();
-            if self.mixed {
+            if self.split.is_some() {
+                assert_eq!(
+                    body,
+                    json!({"limits":{"max_depth":10,"max_children":100,
+                    "max_runs_per_period":350,"max_spend_micros_per_root":25000001}})
+                );
+                self.split = Some((10, 100));
+                self.goal = 25_000_001;
+            } else if self.mixed {
                 assert_eq!(
                     body,
                     json!({"limits":{"max_runs_per_period":350,"max_spend_micros_per_root":25000001,"max_spend_micros_per_period":0}})
@@ -78,9 +87,87 @@ impl Service {
             json!({"id":WS,"name":"Studio","owner":{"type":"person","id":subject},
             "state":"active","key_prefix":"ST","revision":self.revision,"escalation_contact":ME,
             "spend_unit":self.unit,"created_at":Utc::now(),"updated_at":Utc::now(),
-            "limits":{"max_runs_per_period":self.starts,"period_seconds":7200,"max_spend_micros_per_period":self.period,"max_spend_micros_per_root":self.goal}}),
+            "limits":{"max_depth":self.split.map(|s|s.0),"max_children":self.split.map(|s|s.1),
+            "max_runs_per_period":self.starts,"period_seconds":7200,"max_spend_micros_per_period":self.period,"max_spend_micros_per_root":self.goal}}),
         )
     }
+}
+
+#[tokio::test]
+async fn chat_split_limits_are_reviewed_rechecked_and_applied_with_other_limits() {
+    let (mut f, person) = tests::fixture().await;
+    let server = tests::directory_fixture(&mut f).await;
+    let remote = Arc::new(Mutex::new(Service {
+        role: "admin",
+        member: ME,
+        revision: 7,
+        starts: 30,
+        writes: 0,
+        unit: "credit",
+        goal: 20_000_000,
+        period: 90,
+        mixed: false,
+        split: None,
+    }));
+    let service = remote.clone();
+    let owner = f.owner.clone();
+    Mock::given(any())
+        .respond_with(move |r: &wiremock::Request| service.lock().unwrap().answer(r, &owner))
+        .mount(&server)
+        .await;
+    let tool =
+        async |args: Value| Box::pin(propose(&f.state, &f.chat, "workspace_settings", &args)).await;
+    let current = tool(json!({"workspace_id":WS})).await.unwrap();
+    assert_eq!(current["max_depth"], 4);
+    assert_eq!(current["max_children"], 20);
+    for args in [
+        json!({"workspace_id":WS,"max_depth":11}),
+        json!({"workspace_id":WS,"max_children":0}),
+    ] {
+        assert_eq!(tool(args).await, Err(Error::Invalid));
+    }
+    remote.lock().unwrap().split = Some((5, 18));
+    let prepared = tool(
+        json!({"workspace_id":WS,"starts":350,"goal_credits":"25.000001",
+        "max_depth":10,"max_children":100}),
+    )
+    .await
+    .unwrap();
+    let id = prepared["button_id"]
+        .as_str()
+        .or(prepared["acknowledgement_id"].as_str())
+        .unwrap();
+    let query = serde_json::from_value(json!({"view":"start_limit","proposal":id})).unwrap();
+    let view = Box::pin(operations::read(&f.state, person, query))
+        .await
+        .unwrap();
+    assert_eq!(
+        view["split_before"],
+        json!({"max_depth":5,"max_children":18})
+    );
+    assert_eq!(
+        view["split_after"],
+        json!({"max_depth":10,"max_children":100})
+    );
+    assert_eq!(view["usage"]["after"]["starts"], 350);
+    assert_eq!(view["usage"]["after"]["spend"]["goal"], "25.000001");
+    let apply = || {
+        Box::pin(operations::change(
+            &f.state,
+            person,
+            serde_json::from_value(
+                json!({"key":Uuid::new_v4(),"action":{"kind":"start_limit","proposal":id}}),
+            )
+            .unwrap(),
+        ))
+    };
+    remote.lock().unwrap().split = Some((5, 19));
+    assert_eq!(apply().await, Err(Error::Changed));
+    assert_eq!(remote.lock().unwrap().writes, 0);
+    remote.lock().unwrap().split = Some((5, 18));
+    assert_eq!(apply().await.unwrap(), json!({"ok":true}));
+    assert_eq!(remote.lock().unwrap().writes, 1);
+    f.state.db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -106,6 +193,7 @@ async fn workspace_settings_requires_one_signed_click_bound_to_the_reviewed_limi
             goal: 20_000_000,
             period: 90,
             mixed,
+            split: None,
         }));
         let service = remote.clone();
         let owner = f.owner.clone();

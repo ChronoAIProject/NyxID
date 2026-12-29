@@ -1116,7 +1116,9 @@ separately in `agent_limits`. Send only edited limits to `updateWorkspace`.
 Preserve the rolling window and all other limits.
 
 In private chat `nyxid__workspace_settings` reads the current limits for
-an entered workspace. Changes use a sealed ten-minute review. The signed-in
+an entered workspace. It accepts `max_depth` and `max_children` in the
+same ranges as the page, alongside starts and spending. Changes use
+a sealed ten-minute review. The signed-in
 owner or administrator clicks once to change any combination of limits.
 In Ask every time this is the approval itself. Auto and Full access show a
 button. The delegated reader can only read, including for decreases.
@@ -1129,6 +1131,9 @@ Require `assistant:workspace-spending-v1` across serving replicas before
 preparing a change to spending in chat. A spending review has separate
 before and after settings without the top-level count fields required by
 older readers. Older reviews of starts retain their original format.
+A review that changes a split limit keeps `split_before` and `split_after`
+alongside a nested `usage` change. Neither of the older formats can read
+that review, so older servers and pages cannot apply only part of it.
 Neither plan storage nor workspace settings need migration.
 
 The server sets the limit when creating the workspace,

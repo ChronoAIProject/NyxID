@@ -22,8 +22,8 @@ pub(super) fn update(
     max_children: Option<u32>,
 ) -> Result<Option<UpdateWorkspaceLimits>> {
     if starts.is_some_and(|n| !schema::valid_starts(n))
-        || max_depth.is_some_and(|n| !(1..=10).contains(&n))
-        || max_children.is_some_and(|n| !(1..=100).contains(&n))
+        || max_depth.is_some_and(|n| !(1..=schema::MAX_DEPTH).contains(&n))
+        || max_children.is_some_and(|n| !(1..=schema::MAX_CHILDREN).contains(&n))
     {
         return Err(Error::Invalid);
     }
@@ -54,11 +54,47 @@ struct Choice {
     revision: Revision,
     seconds: u32,
     #[serde(flatten)]
-    change: Change,
+    change: Review,
 }
 
-// Keep old start-only intents readable. A mixed review has no top-level
-// starts, so neither an old worker nor an old page can apply a partial review.
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq)]
+struct SplitLimits {
+    max_depth: u32,
+    max_children: u32,
+}
+
+impl SplitLimits {
+    fn effective(depth: Option<u32>, children: Option<u32>) -> Result<Self> {
+        let defaults = WorkspaceLimits::DEFAULTS.ceilings;
+        Ok(Self {
+            max_depth: depth.or(defaults.max_depth).ok_or(Error::Unavailable)?,
+            max_children: children
+                .or(defaults.max_children)
+                .ok_or(Error::Unavailable)?,
+        })
+    }
+}
+
+pub(super) fn agent_limits() -> Value {
+    json!({
+        "max_depth": crate::services::guild::MAX_DEPTH,
+        "max_children": crate::services::guild::CHILDREN_PER_PARENT,
+    })
+}
+
+// Nest both older formats so an older server or page cannot apply just
+// the starts or spending from a review that also changes a split limit.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Review {
+    Split {
+        split_before: SplitLimits,
+        split_after: SplitLimits,
+        usage: Change,
+    },
+    Usage(Change),
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum Change {
@@ -72,23 +108,36 @@ struct Settings {
     spend: Spend,
 }
 
-impl Change {
+impl Review {
     fn patch(&self) -> Result<Option<UpdateWorkspaceLimits>> {
-        match self {
-            Self::Starts { starts, .. } => update(Some(*starts), Spend::default(), None, None),
-            Self::Spending { before, after } => {
+        let (usage, depth, children) = match self {
+            Self::Split {
+                split_before: before,
+                split_after: after,
+                usage,
+            } => (
+                usage,
+                (before.max_depth != after.max_depth).then_some(after.max_depth),
+                (before.max_children != after.max_children).then_some(after.max_children),
+            ),
+            Self::Usage(usage) => (usage, None, None),
+        };
+        let (starts, spend) = match usage {
+            Change::Starts { previous, starts } => {
+                ((previous != starts).then_some(*starts), Spend::default())
+            }
+            Change::Spending { before, after } => {
                 let changed = |a: Credits, b: Credits| if a == b { Credits::default() } else { b };
-                update(
+                (
                     (before.starts != after.starts).then_some(after.starts),
                     Spend {
                         goal: changed(before.spend.goal, after.spend.goal),
                         period: changed(before.spend.period, after.spend.period),
                     },
-                    None,
-                    None,
                 )
             }
-        }
+        };
+        update(starts, spend, depth, children)
     }
 
     fn check(&self, info: &Workspace, seconds: u32, applied: bool) -> Result<()> {
@@ -100,15 +149,29 @@ impl Change {
         {
             return Err(Error::Changed);
         }
-        let wanted = match self {
-            Self::Starts { previous, starts } => {
+        let usage = match self {
+            Self::Split {
+                split_before,
+                split_after,
+                usage,
+            } => {
+                let expected = if applied { split_after } else { split_before };
+                if SplitLimits::effective(limits.max_depth, limits.max_children)? != *expected {
+                    return Err(Error::Changed);
+                }
+                usage
+            }
+            Self::Usage(usage) => usage,
+        };
+        let wanted = match usage {
+            Change::Starts { previous, starts } => {
                 if applied {
                     *starts
                 } else {
                     *previous
                 }
             }
-            Self::Spending { before, after } => {
+            Change::Spending { before, after } => {
                 let settings = if applied { after } else { before };
                 if info.spend_unit.as_deref() != Some("credit")
                     || settings.spend != Spend::effective(limits.goal, limits.period)
@@ -146,7 +209,15 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
         .map(|v| schema::starts(v).ok_or(Error::Invalid))
         .transpose()?;
     let spend = Spend::requested(args)?;
-    let read = requested.is_none() && spend == Spend::default();
+    let number = |field: &str| {
+        args.get(field)
+            .map(|v| serde_json::from_value::<u32>(v.clone()).map_err(|_| Error::Invalid))
+            .transpose()
+    };
+    let depth = number("max_depth")?;
+    let children = number("max_children")?;
+    let read =
+        requested.is_none() && spend == Spend::default() && depth.is_none() && children.is_none();
     let source = delegated::source(&state.db, chat)
         .await?
         .ok_or(Error::Refused)?;
@@ -162,6 +233,12 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
         return Err(Error::Refused);
     }
     let limits = &info.limits;
+    let split_before =
+        SplitLimits::effective(limits.ceilings.max_depth, limits.ceilings.max_children)?;
+    let split_after = SplitLimits {
+        max_depth: depth.unwrap_or(split_before.max_depth),
+        max_children: children.unwrap_or(split_before.max_children),
+    };
     let previous = limits
         .ceilings
         .max_runs_per_period
@@ -199,8 +276,9 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
         None
     };
     let cap = daily.map(|n| maximum(n, seconds));
-    if starts == previous && next == old {
+    if starts == previous && next == old && split_after == split_before {
         let mut current = json!({"status":if read {"current"} else {"unchanged"},
+        "max_depth":split_before.max_depth,"max_children":split_before.max_children,"agent_limits":agent_limits(),
         "starts":previous,"period_seconds":seconds,"spend_unit":info.spend_unit,
         "can_change":facts.can_manage && info.stopped.is_none() && info.state==Lifecycle::Active});
         if credit {
@@ -215,7 +293,7 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
         SetupActor::Chat(chat).check(state, true).await?;
         return Ok(current);
     }
-    let change = if old == next {
+    let usage = if old == next {
         Change::Starts { previous, starts }
     } else {
         Change::Spending {
@@ -227,6 +305,15 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
                 starts,
                 spend: next,
             },
+        }
+    };
+    let change = if split_after == split_before {
+        Review::Usage(usage)
+    } else {
+        Review::Split {
+            split_before,
+            split_after,
+            usage,
         }
     };
     let choice = Choice {
@@ -258,13 +345,17 @@ pub(in crate::services::assistant_workspaces) async fn prepare(
         Kind::Settings,
     )
     .await?;
-    if old == next {
-        result["previous"] = json!(previous);
-        result["starts"] = json!(starts);
-    } else {
-        let mut review = json!(choice.change);
-        result["before"] = review["before"].take();
-        result["after"] = review["after"].take();
+    let Value::Object(fields) = value(&choice.change)? else {
+        return Err(Error::Unavailable);
+    };
+    result
+        .as_object_mut()
+        .ok_or(Error::Unavailable)?
+        .extend(fields);
+    if split_after != split_before {
+        result["agent_limits"] = agent_limits();
+    }
+    if old != next {
         result["spend_unit"] = json!("credit");
     }
     result["period_seconds"] = json!(seconds);
@@ -317,6 +408,9 @@ pub(super) async fn review(
     choice.change.check(&info, choice.seconds, false)?;
     let Some(key) = key else {
         let mut view = json!(choice.change);
+        if matches!(choice.change, Review::Split { .. }) {
+            view["agent_limits"] = agent_limits();
+        }
         view["workspace"] = json!(info.id);
         view["name"] = json!(info.name);
         view["conversation"] = json!(intent.row.conversation_id);
@@ -356,6 +450,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_reviews_cannot_be_parsed_as_starts_or_spending_alone() {
+        for usage in [
+            json!({"previous":30,"starts":30}),
+            json!({"before":{"starts":30,"spend":{"goal":"10","period":"20"}},
+                "after":{"starts":35,"spend":{"goal":"12","period":"20"}}}),
+        ] {
+            let choice: Choice = serde_json::from_value(json!({
+                "workspace_id":crate::services::assistant_workspaces::tests::WS,
+                "member_id":"mem_00000000000000000000000001","revision":7,"seconds":86400,
+                "split_before":{"max_depth":11,"max_children":20},
+                "split_after":{"max_depth":11,"max_children":40},"usage":usage
+            }))
+            .unwrap();
+            let sealed = json!(choice);
+            assert!(serde_json::from_value::<Change>(sealed["usage"].clone()).is_ok());
+            assert!(serde_json::from_value::<Change>(sealed).is_err());
+            let patch = json!(choice.change.patch().unwrap());
+            assert_eq!(patch["max_children"], 40);
+            assert!(patch.get("max_depth").is_none());
+            assert_eq!(
+                patch.get("max_runs_per_period").is_some(),
+                usage.get("after").is_some()
+            );
+        }
+    }
+
+    #[test]
     fn spending_only_keeps_existing_starts_and_the_rolling_window() {
         let before = Settings {
             starts: 300_000,
@@ -363,7 +484,9 @@ mod tests {
         };
         let mut after = before;
         after.spend.goal = Credits(Some(1));
-        let patch = Change::Spending { before, after }.patch().unwrap();
+        let patch = Review::Usage(Change::Spending { before, after })
+            .patch()
+            .unwrap();
         assert_eq!(json!(patch), json!({"max_spend_micros_per_root":1}));
         assert_eq!(maximum(10, 3600), 10);
         assert_eq!(maximum(11, 129600), 16);

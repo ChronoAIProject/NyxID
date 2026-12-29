@@ -971,14 +971,20 @@ both let the last owner choose **Hand over and leave**. Show a single
 successor by name and leave multiple choices unselected. If only the
 promotion succeeds, say so and require a fresh review before another try.
 
-Workspace settings let an administrator or owner edit starts and, in a
-credit workspace, [spending limits](14-guild.md#assistant-workspaces).
+Workspace settings let an administrator or owner edit starts, how work
+can be split and, in a credit workspace, [spending limits](14-guild.md#assistant-workspaces).
+Show **Levels below a goal** and **Parts of one step** when the server
+supplies the respective [split limits](14-guild.md#workspace-setup-in-chat).
+Explain each field and show the agent limit in the same help text when
+the entered value exceeds it. Preserve existing values outside the editor
+range. Save only edited limits.
 Label the actual rolling window. Show the highest allowed value from the
 deployment meter when available. Only starts offer **No limit**, where
 supported. Manual creation and the setup editor use the existing starts
 range. Show the cost implication and every old and new value on the
-signed-in chat action. Keep a spending review distinct from a start-only
-review so an older page cannot confirm a change it did not display.
+signed-in chat action. Keep reviews that change split limits distinct
+from spending and start-only reviews. A page that cannot display the
+whole change offers no confirmation.
 For work held by a limit, prefer the item's reported limit, its scope, visible use and time
 when room returns. Fall back to the full meters in Activity and work
 details when a precise reason is absent.
@@ -1267,12 +1273,6 @@ completed setup available. Never ask for an agent key value.
 Invalid edits keep the form open. Show localized reasons beside the affected
 field, selecting the agent and expanding access when needed. Only schema
 paths and known reason codes determine these messages.
-
-In **Workspace settings**, owners and administrators see **Levels below a
-goal** and **Parts of one step** for each [split limit](14-guild.md#workspace-setup-in-chat)
-the server supplies. Explain each field and show the agent limit in the
-same help text when the entered value exceeds it. Show existing values
-outside the editor range as received. Save only edited limits.
 
 ### Activity
 

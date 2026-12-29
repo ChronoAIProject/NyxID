@@ -876,6 +876,41 @@ it.each([
   expect(screen.queryByText(/no computer agents/)).toBeNull();
 });
 
+it.each([false, true])("reviews split limits before a single signed change (mixed %s)", async mixed => {
+  const proposal = "settings-" + id;
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true });
+    }
+    if (endpoint.startsWith(base)) return Response.json({ proposals: [], settings_button: proposal });
+    return Response.json({
+      workspace: "wsp_00000000000000000000000000", name: "Studio", conversation, button: true, seconds: 86400,
+      split_before: { max_depth: 4, max_children: 20 }, split_after: { max_depth: mixed ? 8 : 4, max_children: 30 },
+      agent_limits: { max_depth: 7, max_children: 25 },
+      usage: mixed ? {
+        before: { starts: 30, spend: { goal: "20", period: "100" } },
+        after: { starts: 40, spend: { goal: "25", period: "100" } },
+      } : { previous: 30, starts: 30 },
+    });
+  };
+  const user = mount();
+  expect(await screen.findByText("Parts of one step · 20 → 30")).toBeVisible();
+  expect(screen.getByText(/NyxID agents.*25 parts/)).toBeVisible();
+  if (mixed) {
+    expect(screen.getByText("Levels below a goal · 4 → 8")).toBeVisible();
+    expect(screen.getByText(/NyxID agents.*7 levels/)).toBeVisible();
+    expect(screen.getByText("Starts in 24 hours · 30 → 40")).toBeVisible();
+    expect(screen.getByText("Credits per goal · 20 → 25")).toBeVisible();
+  } else {
+    expect(screen.queryByText(/Levels below a goal|Starts in 24 hours|Credits per goal/)).toBeNull();
+  }
+  expect(writes).toHaveLength(0);
+  await user.click(click("Change workspace limits"));
+  expect(await screen.findByText("Workspace limits changed.")).toBeVisible();
+  expect(writes[0]!.data.action).toEqual({ kind: "start_limit", proposal });
+});
+
 it("shows every limit on a mixed review and submits only the signed choice", async () => {
   const proposalId = "settings-" + id;
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {

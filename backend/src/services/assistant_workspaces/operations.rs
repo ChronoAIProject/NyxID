@@ -1773,10 +1773,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             limits.max_depth = limits.max_depth.or(defaults.ceilings.max_depth);
             limits.max_children = limits.max_children.or(defaults.ceilings.max_children);
             let mut result = value(&place)?;
-            result["agent_limits"] = json!({
-                "max_depth":crate::services::guild::MAX_DEPTH,
-                "max_children":crate::services::guild::CHILDREN_PER_PARENT,
-            });
+            result["agent_limits"] = starts::agent_limits();
             if actions::agent_changes(state, &person.user.to_string())
                 .await
                 .unwrap_or(false)
