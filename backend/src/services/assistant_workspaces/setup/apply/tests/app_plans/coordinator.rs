@@ -42,6 +42,117 @@ async fn review(f: &fixtures::Fixture, person: Person, input: &Value) -> Value {
     card
 }
 
+// Keep control of the lease so tests can change the fleet or workspace
+// between two steps without racing the background worker.
+async fn advance_to(
+    f: &fixtures::Fixture,
+    person: Person,
+    card: &Value,
+    before: &str,
+) -> (Proposal, Plan, Value, usize) {
+    let db = &f.state.db;
+    let id = proposal_id(card);
+    let head = store::current(db, &f.owner, id).await.unwrap();
+    let (_, payload) = store::open(&f.state, &head, head.generation).await.unwrap();
+    let plan: Plan = serde_json::from_value(payload["plan"].clone()).unwrap();
+    let run = prepare(&head, &plan, person, false);
+    let count = run.steps.len();
+    store::save(
+        &f.state,
+        Actor::Human(person),
+        &head,
+        Write::CreateTeam(run, plan.agents.len()),
+    )
+    .await
+    .unwrap();
+    for slot in 0..count {
+        let head = claim(db, Some(id)).await.unwrap().unwrap();
+        let run = head.creation.as_ref().unwrap();
+        let s = &run.steps[slot];
+        assert!(runnable(&plan, run, s));
+        if s.kind == before {
+            return (head, plan, payload, slot);
+        }
+        if s.kind == "share" {
+            while guild::publish_one(&f.state).await.unwrap() {}
+        }
+        let w = Work {
+            state: &f.state,
+            person,
+            head: &head,
+            payload: &payload,
+            plan: &plan,
+            run,
+        };
+        Box::pin(execute(&w, slot)).await.unwrap();
+        let after = store::current(db, &f.owner, id)
+            .await
+            .unwrap()
+            .creation
+            .unwrap();
+        assert!(
+            after.steps[slot].result.is_some(),
+            "{} failed {:?}",
+            s.kind,
+            after.steps[slot].reason
+        );
+        expire(db, id).await;
+    }
+    panic!("missing step {before}");
+}
+
+#[tokio::test]
+async fn mixed_fleet_between_publication_and_appointment_blocks_dispatch_until_ready() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    studio(&f, &records);
+    let db = &f.state.db;
+    guild::ensure_indexes(db).await.unwrap();
+    let card = review(&f, person, &appoint()).await;
+    let (head, plan, payload, slot) = Box::pin(advance_to(&f, person, &card, "coordinator")).await;
+    let run = head.creation.as_ref().unwrap();
+    let replica = security_readiness_service::overlapping_test_replica(db).await;
+    security_readiness_service::remove_test_replica_capability(
+        db,
+        &replica,
+        plans::COORDINATOR_READY,
+    )
+    .await;
+    let w = Work {
+        state: &f.state,
+        person,
+        head: &head,
+        payload: &payload,
+        plan: &plan,
+        run,
+    };
+    Box::pin(execute(&w, slot)).await.unwrap();
+    let waiting = store::current(db, &f.owner, &head.id).await.unwrap();
+    let blocked = &waiting.creation.as_ref().unwrap().steps[slot];
+    assert!(blocked.attempted_at.is_none() && blocked.result.is_none() && blocked.retry.is_some());
+    assert_eq!(blocked.reason.as_deref(), Some("unavailable"));
+    assert!(records.lock().unwrap().place["coordinator"].is_null());
+    db.collection::<Document>(crate::models::security_replica::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&replica.id},
+            doc! {"$addToSet":{"capabilities":plans::COORDINATOR_READY}},
+        )
+        .await
+        .unwrap();
+    Box::pin(drive(&f.state, &waiting)).await.unwrap();
+    let done = store::current(db, &f.owner, &head.id)
+        .await
+        .unwrap()
+        .creation
+        .unwrap();
+    assert!(done.complete && !done.stopped);
+    assert_eq!(done.steps[slot].key, run.steps[slot].key);
+    assert_eq!(
+        records.lock().unwrap().place["coordinator"],
+        json!(remote(&done, 0))
+    );
+}
+
 #[tokio::test]
 async fn incumbent_on_second_team_page_is_named_in_the_review() {
     let (mut f, person) = fixture().await;

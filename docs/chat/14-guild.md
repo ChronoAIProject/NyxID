@@ -1093,7 +1093,10 @@ the owner supplies go in the coordinator agent's `job` on the card. A plan
 job takes one line of up to 2,000 characters, the public description limit.
 Saved template roles retain their 240-character job limit. Appointments and
 jobs exceeding 240 characters require fleet support for
-`assistant:workspace-plan-coordinator-v1`. Starting
+`assistant:workspace-plan-coordinator-v1`. Check support again before each
+step. A loss of support blocks dispatch and uses the normal temporary
+retry window. If it persists, resume the paused job after support returns.
+Starting
 the goal sends only `goal` as the work request.
 
 The team contains 1–32 agents. An existing specialist from the organization

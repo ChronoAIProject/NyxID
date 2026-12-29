@@ -909,6 +909,9 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
     let prefix = format!("creation.steps.{slot}");
     let attempt = async {
         Box::pin(authorize(w.state, w.person)).await?;
+        // The worker can retain a lease across many steps and retries.
+        // A new serving replica must gate the next write too.
+        templates::plan_ready(w.state, w.plan).await?;
         let dependencies = dependencies(w.plan, s);
         ticket.observed = Box::pin(inventory::check_step(
             w.state,
