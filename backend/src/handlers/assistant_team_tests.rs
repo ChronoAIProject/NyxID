@@ -176,37 +176,42 @@ async fn transcript(state: &AppState, id: &str) -> Vec<AssistantMessage> {
         .unwrap()
 }
 
+async fn paid_turns(state: &mut AppState) {
+    use crate::services::channel_x_tests::billing::enable_billing_with_entitlement;
+    enable_billing_with_entitlement(state, OWNER, engine::SERVICE_SLUG).await;
+    state
+        .db
+        .collection::<bson::Document>(SERVICES)
+        .update_one(
+            doc! { "slug": engine::SERVICE_SLUG },
+            doc! { "$set": { "billing": {
+                "platform_billable": true,
+                "platform_charge_nyxid_credentials_only": false,
+                "platform_metric": "requests",
+            } } },
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .collection::<bson::Document>("billing_rate_cache")
+        .insert_one(doc! {
+            "_id": "platform_requests:*", "lago_metric_code": "platform_requests",
+            "credits_per_unit_pico": 1_i64, "credits_per_unit_micros": 0_i64,
+            "synced_at": bson::DateTime::now(),
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn server_started_turn_preserves_picocredits_and_obeys_cutover() {
     use crate::models::{billing_wallet::BillingWallet, credits::Credits};
-    use crate::services::channel_x_tests::billing::{enable_billing_with_entitlement, settled};
+    use crate::services::channel_x_tests::billing::settled;
 
     for pending_cutover in [false, true] {
         let (mut state, calls, server) = setup("team_exact_billing").await;
-        enable_billing_with_entitlement(&mut state, OWNER, engine::SERVICE_SLUG).await;
-        state
-            .db
-            .collection::<bson::Document>(SERVICES)
-            .update_one(
-                doc! { "slug": engine::SERVICE_SLUG },
-                doc! { "$set": { "billing": {
-                    "platform_billable": true,
-                    "platform_charge_nyxid_credentials_only": false,
-                    "platform_metric": "requests",
-                } } },
-            )
-            .await
-            .unwrap();
-        state
-            .db
-            .collection::<bson::Document>("billing_rate_cache")
-            .insert_one(doc! {
-                "_id": "platform_requests:*", "lago_metric_code": "platform_requests",
-                "credits_per_unit_pico": 1_i64, "credits_per_unit_micros": 0_i64,
-                "synced_at": bson::DateTime::now(),
-            })
-            .await
-            .unwrap();
+        paid_turns(&mut state).await;
         if pending_cutover {
             state
                 .db
@@ -353,6 +358,215 @@ async fn specialist_home(state: &AppState, name: &str) -> AssistantConversation 
     )
     .await
     .unwrap()
+}
+
+async fn hiring_request(state: &AppState) -> (AssistantConversation, ChatAuthority) {
+    let mut request = event_turn("");
+    request.origin = TurnOrigin::User;
+    request.conversation_id = None;
+    request.owner_instruction_source = Some(engine::OwnerInstructionSource::FirstPartyOwner);
+    request.text = "Hire Luna for ongoing reception work at my flower shop".into();
+    let row = Box::pin(engine::begin_turn(
+        &state.db,
+        OWNER,
+        request,
+        &state.encryption_keys,
+    ))
+    .await
+    .unwrap();
+    let authority = chat_for(state, &row).await;
+    (row, authority)
+}
+
+fn hiring_args() -> Value {
+    json!({"name":"reception", "display_name":"Luna",
+        "description":"Welcome customers at the person's flower shop.",
+        "standing_employee":true})
+}
+
+#[tokio::test]
+async fn standing_employee_opens_the_real_home_once_without_a_report_or_synthetic_message() {
+    let (mut state, calls, server) = setup("standing_employee").await;
+    paid_turns(&mut state).await;
+    set_access_mode(
+        &state,
+        crate::models::assistant_settings::AccessMode::Nyxmode,
+    )
+    .await;
+    let (parent, chat) = hiring_request(&state).await;
+    let result = spawn(&state, &chat, hiring_args()).await;
+    assert_eq!(result["task"]["status"], "started");
+    let home = specialist_home(&state, "reception").await;
+    let url = employee::chat_url(&state, &home.id);
+    assert!(url.ends_with(&format!("/assistant?c={}", home.id)));
+    assert_eq!(result["subagent"]["chat_url"], url);
+    assert_eq!(result["subagent"]["display_name"], "Luna");
+    let home = idle_row(&state, &home.id).await;
+    let history = transcript(&state, &home.id).await;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].seq, 1);
+    assert_eq!(history[0].role, "assistant");
+    assert_eq!(history[0].status, "completed");
+    assert!(history[0].report_to.is_none() && home.report_to.is_none());
+    assert_eq!(home.message_count, 1);
+    assert!(
+        engine::get(&state.db, OWNER, &parent.id)
+            .await
+            .unwrap()
+            .pending_events
+            .is_empty()
+    );
+    {
+        let observed = calls.lock().await;
+        assert_eq!(observed.len(), 1);
+        let input = observed[0].body["input"].as_str().unwrap();
+        assert!(input.contains("one or two") && input.contains("directly to the person"));
+        let instructions = observed[0].body["instructions"].as_str().unwrap();
+        assert!(instructions.contains("flower shop") && instructions.contains("Luna"));
+    }
+    let rows = crate::services::channel_x_tests::billing::settled(&state).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].billing_owner_id, OWNER);
+    let (replayed, failed) =
+        execute_tool(&state, &chat, "nyxid__spawn_subagent", &hiring_args()).await;
+    assert!(failed && replayed["error"] == "name_taken");
+    let (list, failed) = execute_tool(&state, &chat, "nyxid__list_subagents", &json!({})).await;
+    assert!(!failed);
+    assert!(
+        list["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["chat_url"] == url)
+    );
+    let agent = team::specialist(&state.db, OWNER, "reception")
+        .await
+        .unwrap();
+    let repeat = employee::introduce(&state, &agent, &home).await;
+    assert_eq!(repeat["status"], "chat_already_started");
+    assert_eq!(calls.lock().await.len(), 1);
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn employee_creation_keeps_the_home_without_credits_and_skips_occupied_chats() {
+    use crate::models::{billing_wallet, credits::Credits};
+    let (mut state, calls, server) = setup("employee_eligibility").await;
+    let (_, chat) = hiring_request(&state).await;
+    let mut ordinary = hiring_args();
+    ordinary
+        .as_object_mut()
+        .unwrap()
+        .remove("standing_employee");
+    ordinary["name"] = json!("ordinary");
+    assert_eq!(
+        spawn(&state, &chat, ordinary).await["task"]["status"],
+        "idle"
+    );
+    let mut unknown = hiring_args();
+    unknown["name"] = json!("unknown");
+    assert_eq!(
+        spawn(&state, &chat, unknown).await["task"]["status"],
+        "credits_unverified"
+    );
+    paid_turns(&mut state).await;
+    let wallets = state
+        .db
+        .collection::<bson::Document>(billing_wallet::COLLECTION_NAME);
+    wallets
+        .update_one(
+            doc! {"owner_id":OWNER},
+            doc! {"$set":{"balance_credits":Credits::ZERO}},
+        )
+        .await
+        .unwrap();
+    let result = spawn(&state, &chat, hiring_args()).await;
+    assert_eq!(result["task"]["status"], "no_credits");
+    let home = specialist_home(&state, "reception").await;
+    assert_eq!(
+        result["subagent"]["chat_url"],
+        employee::chat_url(&state, &home.id)
+    );
+    assert_eq!(home.message_count, 0);
+    assert!(calls.lock().await.is_empty());
+    wallets
+        .update_one(
+            doc! {"owner_id":OWNER},
+            doc! {"$set":{"balance_credits":Credits::from_whole(100)}},
+        )
+        .await
+        .unwrap();
+    let agent = team::specialist(&state.db, OWNER, "reception")
+        .await
+        .unwrap();
+    let mut request = event_turn(&home.id);
+    request.origin = TurnOrigin::User;
+    request.text = "I wrote first".into();
+    let active = Box::pin(engine::begin_turn(
+        &state.db,
+        OWNER,
+        request,
+        &state.encryption_keys,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(active.message_count, 1);
+    let skipped = employee::introduce(&state, &agent, &home).await;
+    assert_eq!(skipped["status"], "chat_already_started");
+    assert!(calls.lock().await.is_empty());
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn employee_opening_requires_owner_input_and_excludes_tasks_and_team_setup() {
+    let (state, calls, server) = setup("employee_sources").await;
+    let (_, chat) = hiring_request(&state).await;
+    let args = hiring_args();
+    for field in ["task", "org"] {
+        let mut mixed = args.clone();
+        mixed[field] = json!("other");
+        assert!(assistant_team_tools::validate("spawn_subagent", &mixed).is_err());
+    }
+    assert!(action_summary("spawn_subagent", &args, None).contains("one paid introduction"));
+    for lane in ["guest", "team", "event", "invocation"] {
+        let mut different = chat.clone();
+        match lane {
+            "guest" => different.guest = true,
+            "team" => different.guild = Some(crate::services::guild::Authority::Report),
+            "event" => different.turn_id = Some(Uuid::new_v4().to_string()),
+            _ => different.invocation_controlled = true,
+        }
+        assert!(
+            employee::require_owner_request(&state, &different, &args)
+                .await
+                .is_err()
+        );
+    }
+    set_access_mode(
+        &state,
+        crate::models::assistant_settings::AccessMode::AskEveryTime,
+    )
+    .await;
+    let (card, failed) = execute_tool(&state, &chat, "nyxid__spawn_subagent", &args).await;
+    assert!(failed && card["error"] == "acknowledgement_required");
+    assert!(
+        team::specialist(&state.db, OWNER, "reception")
+            .await
+            .is_err()
+    );
+    let id = card["acknowledgement_id"].as_str().unwrap();
+    acks::decide(&state.db, OWNER, &chat.conversation_id, id, true)
+        .await
+        .unwrap();
+    let mut approved = args;
+    approved["acknowledgement_id"] = json!(id);
+    let result = spawn(&state, &chat, approved).await;
+    assert_eq!(result["task"]["status"], "credits_unverified");
+    assert!(calls.lock().await.is_empty());
+    server.abort();
+    state.db.drop().await.unwrap();
 }
 
 async fn seed_agent_archive(

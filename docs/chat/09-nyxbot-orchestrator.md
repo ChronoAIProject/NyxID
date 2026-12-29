@@ -159,7 +159,7 @@ server selects the coordinator. The worker can use `nyxid__guild_list_agents`
 to divide its own assignment. Wait for push delivery.
 
 NyxBot only: `spawn_subagent` (name, description, services, account_read,
-specialty, optional model and task), `message_subagent` (runs in the specialist's home
+specialty, optional model, task or standing_employee), `message_subagent` (runs in the specialist's home
 thread; returns started, busy or pool_full), `wait_for_subagents` (≤ 120 s),
 `list_subagents`, `read_subagent`, `grant_subagent`, `revoke_subagent`,
 `set_guest_access` (what guests may do with a specialist's services: `read`,
@@ -222,6 +222,28 @@ grants. A personal key requires its exact connection grant in `services`
 at creation. Live checks apply before saving and before the first task.
 An unavailable model or offering fails with `model_unavailable` without
 substitution. Omitting the model at creation preserves inheritance.
+
+When a person explicitly requests an ongoing personal employee, NyxBot
+uses `spawn_subagent` with `standing_employee: true`. It includes the
+duty, known work context and the person's language in the description.
+This choice requires a direct owner message, including the original
+message on a card retry. It excludes a first task, organization agents,
+automations, invocations and team setup. Creation keeps the usual
+permission mode. A creation card includes the potential paid introduction.
+
+The receipt includes the specialist's `display_name` and `chat_url`.
+NyxBot links that name and reports the introduction status. The new
+employee introduces itself directly in its home chat, asks one or two
+questions based on the job and follows up on relevant gaps when the
+person answers. It respects known facts and deferrals. No external
+service is required. The personal roster also returns the home link
+for later visits. Never use an external page lookup to find this chat.
+
+The [opening turn](08-nyxagent-engine.md#nyxbot-agents)
+reports `started` while the answer is pending. With `no_credits`,
+`credits_unverified`, `pool_full`, `chat_already_started` or
+`start_unconfirmed`, NyxBot keeps the employee and link, states the
+outcome and never repeats the creation or the opening.
 
 For `spawn_subagent` and `update_subagent`, the action card and channel
 confirmation share the same model label. The default chat profile reads

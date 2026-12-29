@@ -39,10 +39,21 @@ struct Charge {
 
 #[derive(Serialize)]
 pub(crate) struct Status {
+    #[serde(skip)]
+    pub(crate) positive_credits: Option<bool>,
     level: Option<&'static str>,
     available: Option<String>,
     own_key: bool,
     valid_for_ms: i64,
+}
+
+fn current_credits(observation: &Observation, grants: Credits) -> Option<Credits> {
+    if observation.freshness != "current"
+        || !matches!(observation.wallet_status, "available" | "exhausted")
+    {
+        return None;
+    }
+    observation.available?.checked_add(grants).ok()
 }
 
 fn level(
@@ -50,17 +61,14 @@ fn level(
     grants: Credits,
     charge: &Charge,
 ) -> Option<(&'static str, Option<String>)> {
-    if observation.freshness != "current"
-        || !matches!(observation.wallet_status, "available" | "exhausted")
-        || observation.allowances.iter().any(|a| {
-            a.service_id == charge.service
-                && charge.metrics.contains(&a.metric)
-                && a.available_quantity > 0
-        })
-    {
+    if observation.allowances.iter().any(|a| {
+        a.service_id == charge.service
+            && charge.metrics.contains(&a.metric)
+            && a.available_quantity > 0
+    }) {
         return None;
     }
-    let amount = observation.available?.checked_add(grants).ok()?;
+    let amount = current_credits(observation, grants)?;
     if amount >= LOW_CREDITS {
         Some(("sufficient", None))
     } else if amount > Credits::ZERO {
@@ -261,6 +269,11 @@ async fn observe(
         .filter(|_| valid_for_ms > 0)
         .map_or((None, None), |(level, available)| (Some(level), available));
     Ok(Some(Status {
+        // Matching allowances suppress a notice but do not prove the
+        // person has credits for a discretionary model turn.
+        positive_credits: current_credits(&obs, grants)
+            .filter(|_| valid_for_ms > 0)
+            .map(|amount| amount > Credits::ZERO),
         level,
         available,
         own_key,

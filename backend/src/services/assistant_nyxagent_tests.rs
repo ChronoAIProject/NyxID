@@ -9480,6 +9480,8 @@ fn owner_tool_map_names_real_operations_and_limits_lookup() {
         "only the owner can issue and see the key once",
         "nyxid__list_my_services",
         "nyx__ssh_exec",
+        "standing_employee:true",
+        "Link chat_url by display_name",
         "nyxid__list_notifications if available",
         "The initial tools are a subset",
         "nyxid__workspace_answer {}",
