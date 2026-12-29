@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "nyxid-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "gloo-timers",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "nyxid-client"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
  "futures-util",

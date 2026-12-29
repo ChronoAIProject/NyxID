@@ -197,3 +197,85 @@ async fn it_reads_every_answer() {
         Some("An Organization")
     );
 }
+
+#[tokio::test]
+async fn a_delegation_names_the_actor_origin_and_receiving_client() {
+    use nyxid_client::DelegationOrigin;
+    let nyxid = StandIn::start().await.nyxid();
+    for (origin, client) in [
+        (DelegationOrigin::Service, None),
+        (DelegationOrigin::Oauth, Some("app")),
+    ] {
+        let mut claims = example("/access/delegated");
+        if let Some(id) = client {
+            claims["delegation_origin"] = "oauth".into();
+            claims["client_id"] = id.into();
+        }
+        claims["scope"] = "profile account:read".into();
+        let token = Key::first().sign(&claims);
+        let checked = nyxid.delegation(&token).await.unwrap();
+        assert_eq!(checked.subject, PERSON);
+        assert_eq!(checked.actor, "app");
+        assert_eq!(checked.client.as_deref(), client);
+        assert_eq!(checked.origin, origin);
+        assert_eq!(checked.expires, claims["exp"]);
+        assert_eq!(
+            checked
+                .scopes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["account:read", "profile"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn introspection_and_userinfo_keep_rights_and_reject_wrong_types() {
+    use serde_json::json;
+    let server = StandIn::start().await;
+    let nyxid = server.nyxid();
+    let signed = Key::first().sign(&example("/access/person"));
+    let token = nyxid.access_token(&accepted(), &signed).await.unwrap();
+    let answer = |rights: &serde_json::Value| {
+        for (path, sample) in [
+            ("/oauth/introspect", "/introspection/access_token"),
+            ("/oauth/userinfo", "/userinfo"),
+        ] {
+            let mut body = example(sample);
+            for field in ["roles", "groups", "permissions"] {
+                body.as_object_mut().unwrap().remove(field);
+            }
+            body.as_object_mut()
+                .unwrap()
+                .extend(rights.as_object().unwrap().clone());
+            server.answer(path, 200, body);
+        }
+    };
+    for rights in [
+        json!({}),
+        json!({"roles":["reader"],"groups":["team"],"permissions":["read"]}),
+    ] {
+        answer(&rights);
+        let live = nyxid.confirm(&client(), &token).await.unwrap();
+        let profile = nyxid.profile(&token).await.unwrap();
+        for (key, a, b) in [
+            ("roles", live.roles, profile.roles),
+            ("groups", live.groups, profile.groups),
+            ("permissions", live.permissions, profile.permissions),
+        ] {
+            assert_eq!(a, b);
+            assert_eq!(json!(a), rights.get(key).cloned().unwrap_or(json!([])));
+        }
+    }
+    for field in ["roles", "groups", "permissions"] {
+        for wrong in [json!(null), json!("text"), json!(["ok", 1])] {
+            answer(&json!({(field):wrong}));
+            assert_eq!(
+                nyxid.confirm(&client(), &token).await.unwrap_err(),
+                useless(200)
+            );
+            assert_eq!(nyxid.profile(&token).await.unwrap_err(), useless(200));
+        }
+    }
+}

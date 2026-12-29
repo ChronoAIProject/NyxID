@@ -119,6 +119,30 @@ async fn services_do_not_mix() {
 }
 
 #[tokio::test]
+async fn a_listed_client_keeps_its_delegated_holder() {
+    let nyxid = StandIn::start().await.nyxid();
+    let claims = changed(
+        "/access/delegated",
+        &json!({"client_id": "app", "delegation_origin": "oauth"}),
+    );
+    let signed = Key::first().sign(&claims);
+    let token = nyxid
+        .access_token(&Accepted::clients(["app"]), &signed)
+        .await
+        .unwrap();
+    assert_eq!(token.holder, nyxid_client::Holder::Delegated);
+    assert_eq!(token.client.as_deref(), Some("app"));
+    assert_eq!(token.person(), None);
+    assert_eq!(
+        nyxid
+            .access_token(&Accepted::default(), &signed)
+            .await
+            .unwrap_err(),
+        Refusal::Client.into()
+    );
+}
+
+#[tokio::test]
 async fn an_access_token_counts_only_for_accepted_clients() {
     let nyxid = StandIn::start().await.nyxid();
     let cases = [
@@ -332,8 +356,14 @@ async fn an_identity_counts_once() {
             Err(StoreUnavailable)
         }
     }
-    let token = Key::first().sign(&changed("/identity/person", &json!({ "jti": "new" })));
+    let claims = changed("/identity/person", &json!({ "jti": "original-replay-id" }));
+    let token = Key::first().sign(&claims);
     let assertion = nyxid.identity(&[service()], &token).await.unwrap();
+    assert_eq!(assertion.replay_id(), "original-replay-id");
+    assert_eq!(assertion.service(), service().id);
+    assert_eq!(assertion.issued(), claims["iat"].as_i64());
+    assert_eq!(assertion.expires(), claims["exp"]);
+    assert!(!format!("{assertion:?}").contains("original-replay-id"));
     assert_eq!(assertion.once(&Away).await, Err(Error::Store));
 }
 
@@ -643,6 +673,11 @@ async fn an_answer_must_be_about_the_question() {
         nyxid.confirm(&client(), &access).await.map(|_| ())
     };
     assert_eq!(confirm(json!({})).await, Ok(()));
+    assert_eq!(
+        confirm(json!({"iss":"https://other.test"})).await,
+        Err(useless(200))
+    );
+    assert_eq!(confirm(json!({"exp":now()})).await, Err(useless(200)));
     assert_eq!(
         confirm(json!({ "sub": OWNER })).await,
         Err(Refusal::Subject.into())
@@ -1008,4 +1043,225 @@ async fn nothing_prints_a_secret() {
         let secret = matches!(&*name, "state" | "nonce" | "code_challenge");
         assert!(!secret || !printed.contains(&*value), "{name}: {printed}");
     }
+}
+
+#[tokio::test]
+async fn a_delegation_must_be_signed_current_and_only_for_delegation() {
+    let nyxid = StandIn::start().await.nyxid();
+    let key = Key::first();
+    for path in [
+        "/access/person",
+        "/access/service_account",
+        "/access/relay",
+        "/access/refresh",
+        "/identity/person",
+    ] {
+        let claims = changed(path, &json!({"aud": ISSUER}));
+        assert!(
+            matches!(
+                nyxid.delegation(&key.sign(&claims)).await,
+                Err(Error::Refused(_))
+            ),
+            "{path}"
+        );
+    }
+    for change in [
+        json!({"sa":true}),
+        json!({"relay":true}),
+        json!({"assistant_forward":true}),
+        json!({"cnf":{}}),
+        json!({"delegated":false}),
+        json!({"delegated":null}),
+        json!({"token_type":"refresh"}),
+        json!({"act":null}),
+        json!({"act":{"sub":""}}),
+        json!({"sub":""}),
+        json!({"scope":null}),
+        json!({"scope":[]}),
+        json!({"delegation_origin":null}),
+        json!({"delegation_origin":"unknown"}),
+        json!({"client_id":"another"}),
+        json!({"authorization_details":[{"type":"limited"}]}),
+        json!({"iss":"https://another.test"}),
+        json!({"aud":"another"}),
+        json!({"exp":now()}),
+        json!({"nbf":now()+10}),
+    ] {
+        let token = key.sign(&changed("/access/delegated", &change));
+        assert!(
+            matches!(nyxid.delegation(&token).await, Err(Error::Refused(_))),
+            "{change}"
+        );
+    }
+    let claims = example("/access/delegated");
+    let foreign = Key::second().sign_with(Some("first"), Algorithm::RS256, &claims);
+    assert_eq!(
+        nyxid.delegation(&foreign).await.unwrap_err(),
+        Refusal::Signature.into()
+    );
+    let other = key.sign_as(Some("nyxid-workspaces+jwt"), &claims);
+    assert_eq!(
+        nyxid.delegation(&other).await.unwrap_err(),
+        Refusal::Kind.into()
+    );
+}
+
+#[tokio::test]
+async fn accepting_all_service_accounts_only_expands_the_service_account_list() {
+    let nyxid = StandIn::start().await.nyxid();
+    let mut accepted = Accepted::default();
+    let read = async |accepted: &Accepted, path, change| {
+        let token = Key::first().sign(&changed(path, &change));
+        nyxid.access_token(accepted, &token).await
+    };
+    let account = "/access/service_account";
+    assert_eq!(
+        read(&accepted, account, json!({})).await.unwrap_err(),
+        Refusal::Client.into()
+    );
+    accepted.all_service_accounts = true;
+    for subject in ["a", "b"] {
+        let result = read(&accepted, account, json!({"sub":subject}))
+            .await
+            .unwrap();
+        assert_eq!(result.holder, nyxid_client::Holder::ServiceAccount);
+        assert_eq!(result.subject, subject);
+        assert!(result.scopes.contains("proxy"));
+    }
+    for (path, change) in [
+        ("/access/person", json!({})),
+        ("/access/delegated", json!({"sa":true})),
+        (account, json!({"iss":"https://other.test"})),
+        (account, json!({"sub":""})),
+        (
+            account,
+            json!({"authorization_details":[{"type":"limited"}]}),
+        ),
+    ] {
+        assert!(matches!(
+            read(&accepted, path, change).await,
+            Err(Error::Refused(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_forwarded_bearer_requires_the_verified_proxy_subject() {
+    use nyxid_client::{Caller, Holder, Identity};
+    let server = StandIn::start().await;
+    let nyxid = server.nyxid();
+    let key = Key::first();
+    let verify = async |claims: Value| {
+        nyxid
+            .identity(&[service()], &key.sign(&claims))
+            .await
+            .unwrap()
+            .once(&InMemory::default())
+            .await
+            .unwrap()
+    };
+    let identity = verify(example("/identity/person")).await;
+    for client in [Value::Null, json!("another-app")] {
+        let token = key.sign(&changed(
+            "/access/person",
+            &json!({"client_id":client,"scope":"openid proxy"}),
+        ));
+        let checked = nyxid.forwarded_token(&identity, &token).await.unwrap();
+        assert_eq!(checked.holder, Holder::Person);
+        assert_eq!(checked.client.as_deref(), client.as_str());
+        assert!(checked.scopes.contains("proxy"));
+        server.answer("/oauth/userinfo", 200, json!({"sub":PERSON}));
+        assert_eq!(nyxid.profile(&checked).await.unwrap().subject, PERSON);
+        assert_eq!(access(&nyxid, &token).await, Err(Refusal::Client.into()));
+    }
+    let service_token = key.sign(&example("/access/service_account"));
+    for kind in [json!("service_account"), Value::Null] {
+        let proxy = verify(changed(
+            "/identity/service_account",
+            &json!({"principal_kind":kind}),
+        ))
+        .await;
+        let checked = nyxid.forwarded_token(&proxy, &service_token).await.unwrap();
+        assert_eq!(checked.holder, Holder::ServiceAccount);
+        assert_eq!(checked.subject, proxy.subject);
+    }
+    assert_eq!(
+        nyxid
+            .forwarded_token(&identity, &service_token)
+            .await
+            .unwrap_err(),
+        Refusal::Subject.into()
+    );
+    let token = key.sign(&example("/access/person"));
+    let other = "https://other.test";
+    let foreign = server
+        .named(&[other], &[other])
+        .identity(
+            &[service()],
+            &key.sign(&changed("/identity/person", &json!({"iss":other}))),
+        )
+        .await
+        .unwrap()
+        .repeatable();
+    assert_eq!(
+        nyxid.forwarded_token(&foreign, &token).await.unwrap_err(),
+        Refusal::Issuer.into()
+    );
+    let fake = Identity::new(PERSON, Caller::Person, "service", now() + 60);
+    assert!(nyxid.forwarded_token(&fake, &token).await.is_err());
+    let mut edited = verify(changed("/identity/person", &json!({"sub":"other"}))).await;
+    edited.subject = PERSON.into();
+    assert!(nyxid.forwarded_token(&edited, &token).await.is_err());
+}
+
+#[tokio::test]
+async fn forwarding_cannot_turn_other_credentials_into_access_tokens() {
+    let nyxid = StandIn::start().await.nyxid();
+    let key = Key::first();
+    let identity = nyxid
+        .identity(&[service()], &key.sign(&example("/identity/person")))
+        .await
+        .unwrap()
+        .repeatable();
+    for path in [
+        "/id_token",
+        "/identity/person",
+        "/access/relay",
+        "/access/refresh",
+        "/access/delegated",
+    ] {
+        let claims = changed(path, &json!({"aud":ISSUER}));
+        assert!(
+            matches!(
+                nyxid.forwarded_token(&identity, &key.sign(&claims)).await,
+                Err(Error::Refused(_))
+            ),
+            "{path}"
+        );
+    }
+    for (change, why) in [
+        (json!({"sub":"other"}), Refusal::Subject),
+        (json!({"iss":"https://other.test"}), Refusal::Issuer),
+        (json!({"aud":"other"}), Refusal::Audience),
+        (json!({"exp":now()}), Refusal::Expired),
+        (json!({"nbf":now()+30}), Refusal::NotYet),
+        (json!({"cnf":{"jkt":"key"}}), Refusal::Kind),
+        (json!({"assistant_forward":true}), Refusal::Kind),
+        (json!({"delegated":true}), Refusal::Kind),
+        (json!({"act":{"sub":"client"}}), Refusal::Kind),
+        (json!({"authorization_details":[{}]}), Refusal::Limited),
+    ] {
+        let token = key.sign(&changed("/access/person", &change));
+        assert_eq!(
+            nyxid.forwarded_token(&identity, &token).await.unwrap_err(),
+            why.into(),
+            "{change}"
+        );
+    }
+    let forged =
+        Key::second().sign_with(Some("first"), Algorithm::RS256, &example("/access/person"));
+    assert_eq!(
+        nyxid.forwarded_token(&identity, &forged).await.unwrap_err(),
+        Refusal::Signature.into()
+    );
 }

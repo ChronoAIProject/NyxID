@@ -178,6 +178,69 @@ async fn a_sign_in_that_began_elsewhere_does_not_count() {
 }
 
 #[tokio::test]
+async fn a_callback_must_name_this_issuer_before_any_request() {
+    let server = StandIn::start().await;
+    let alias = "https://alias.test";
+    let nyxid = server.named(&[ISSUER, alias], &[ISSUER]);
+    let (sign_in, query) = start(&nyxid);
+    grant(&server, &query["nonce"], &json!({}));
+    let state = ("state", query["state"].as_str());
+    for issuer in ["https://other.test", "", "https://nyxid.test/"] {
+        for result in [("code", "code"), ("error", "access_denied")] {
+            let back = callback(&[state, result, ("iss", issuer)]);
+            let error = nyxid
+                .finish_sign_in(&client(), sign_in.memory.clone(), back)
+                .await
+                .unwrap_err();
+            assert_eq!(error, Refusal::Issuer.into());
+        }
+    }
+    assert!(server.asked("/.well-known/jwks.json").is_empty());
+    assert!(server.asked("/oauth/token").is_empty());
+    let back = callback(&[state, ("code", "code"), ("iss", alias)]);
+    nyxid
+        .finish_sign_in(&client(), sign_in.memory, back)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn an_id_token_must_name_the_right_authorized_party() {
+    let key = Key::first();
+    let keys = Jwks::from_json(&key.jwks()).unwrap();
+    let expected = Expected {
+        client_id: "app",
+        issuers: &[ISSUER],
+        nonce: Some("nonce"),
+        access_token: None,
+    };
+    let verify = |claims: Value| verify_id_token(&key.sign(&claims), &keys, &expected);
+    for change in [
+        json!({"aud": ["app", "other"]}),
+        json!({"aud": ["app", "other"], "azp": "other"}),
+        json!({"azp": "other"}),
+        json!({"azp": ""}),
+    ] {
+        assert_eq!(
+            verify(changed("/id_token", &change)),
+            Err(Refusal::Audience)
+        );
+    }
+    for invalid in [Value::Null, json!(["app"]), json!(1)] {
+        let mut claims = example("/id_token");
+        claims["azp"] = invalid;
+        assert_eq!(verify(claims), Err(Refusal::Malformed));
+    }
+    for change in [
+        json!({"aud": ["app"]}),
+        json!({"azp": "app"}),
+        json!({"aud": ["other", "app"], "azp": "app"}),
+    ] {
+        assert!(verify(changed("/id_token", &change)).is_ok());
+    }
+}
+
+#[tokio::test]
 async fn the_id_token_must_belong_to_this_sign_in() {
     let stand_in = StandIn::start().await;
     let nyxid = stand_in.nyxid();
@@ -392,10 +455,14 @@ fn an_id_token_can_be_checked_offline() {
         (person.subject.as_str(), person.issuer.as_str()),
         (PERSON, ISSUER)
     );
+    assert_eq!(person.expires, claims["exp"]);
     assert_eq!(verify(&key.sign_as(None, &claims)), Ok(person.clone()));
 
     // With new tokens, no nonce comes. The hash of the access token may be missing too.
-    let bare = changed("/id_token", &json!({"nonce": null, "at_hash": null}));
+    let bare = changed(
+        "/id_token",
+        &json!({"nonce": null, "at_hash": null, "exp": person.expires}),
+    );
     let later = Expected {
         nonce: None,
         ..expected.clone()
@@ -406,7 +473,7 @@ fn an_id_token_can_be_checked_offline() {
         access_token: None,
         ..later.clone()
     };
-    let other = key.sign(&example("/id_token"));
+    let other = key.sign(&changed("/id_token", &json!({"exp": person.expires})));
     assert_eq!(check(&other, alone), Ok(person));
     assert_eq!(check(&other, later.clone()), Err(Refusal::Signature));
 
