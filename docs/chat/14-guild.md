@@ -2868,7 +2868,8 @@ before listing workspaces, work, agents or questions. Verify the matching
 member, registration and appointment before reading and before release.
 Losing the share, membership or appointment ends access immediately.
 Where it only works, the specialist keeps the ordinary agent's list entry
-and reads, also while it coordinates another workspace.
+and reads, also while it coordinates another workspace. Mark the list and
+the questions incomplete when an appointment could not be checked.
 The local list of possible appointments on the agent is a discovery hint.
 Share reconciliation refreshes it on startup and workspace changes.
 Only verified appointments add a short note to the private turn.

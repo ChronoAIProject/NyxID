@@ -245,6 +245,9 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 .collect();
             json!({"items":items})
         } else if path == format!("/v1/workspaces/{wsp}") {
+            if wsp == other && stub.worker.other_unreadable.load(Ordering::SeqCst) {
+                return Json(json!({"malformed":true}));
+            }
             let stopped = stub
                 .worker
                 .stopped

@@ -75,10 +75,11 @@ async fn appointment(state: &AppState, share: Share) -> AppResult<Option<Appoint
     }))
 }
 
+/// The verified appointments, and whether every share could be checked.
 pub(crate) async fn appointments(
     state: &AppState,
     chat: &ChatAuthority,
-) -> AppResult<Vec<Appointment>> {
+) -> AppResult<(Vec<Appointment>, bool)> {
     if chat.is_orchestrator() || chat.guild.is_some() || chat.org_agent_access.is_some() {
         return Err(invalid());
     }
@@ -86,15 +87,17 @@ pub(crate) async fn appointments(
     if scope.prior.is_some() || scope.message_card.is_some() {
         return Err(invalid());
     }
-    let mut result = vec![];
+    let (mut result, mut complete) = (vec![], true);
     for share in scope.shares {
         // A share that cannot be verified gives no wider read. It must not
         // hide the workspaces this agent does coordinate either.
-        if let Ok(Some(appointed)) = Box::pin(appointment(state, share)).await {
-            result.push(appointed);
+        match Box::pin(appointment(state, share)).await {
+            Ok(Some(appointed)) => result.push(appointed),
+            Ok(None) => {}
+            Err(_) => complete = false,
         }
     }
-    Ok(result)
+    Ok((result, complete))
 }
 
 // Confirmation happens after the creating turn has settled. The caller
@@ -164,7 +167,7 @@ pub(crate) async fn note(
     let source = Box::pin(delegated::report_source(&state.db, &chat))
         .await
         .ok()??;
-    let appointments = tokio::time::timeout(NOTE_WAIT, Box::pin(appointments(state, &chat)))
+    let (appointments, _) = tokio::time::timeout(NOTE_WAIT, Box::pin(appointments(state, &chat)))
         .await
         .ok()?
         .ok()?;
