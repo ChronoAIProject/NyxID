@@ -22,6 +22,8 @@ const linked = { ...initial, share: { state: "active" }, grant, registration };
 let items: unknown[];
 let writes: unknown[];
 let unavailable: boolean;
+let connection: string | null;
+let failure: string | undefined;
 
 function show(enabled = true, stopped = false) {
   useAuthStore.setState({ user: { id: "owner", capabilities: { enabled_features: [
@@ -38,17 +40,25 @@ beforeEach(() => {
   items = [initial];
   writes = [];
   unavailable = false;
+  connection = null;
+  failure = undefined;
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
     const base = "/assistant/nyxagent/workspaces/cma-agents";
     if (init.method === "POST") {
       expect(endpoint).toBe(base);
-      writes.push(JSON.parse(String(init.body)));
+      const body = JSON.parse(String(init.body));
+      writes.push(body);
+      if (failure) return Response.json({ error: failure }, { status: 503 });
+      if (body.action === "connect") {
+        connection = null;
+        return Response.json({ ok: true });
+      }
       items = [linked];
       return Response.json(linked);
     }
     expect(endpoint).toBe(base + "?workspace=" + workspace);
     if (unavailable) return Response.json({ error: "cma_not_available" }, { status: 503 });
-    return Response.json({ items, now, next_cursor: null });
+    return Response.json({ items, now, next_cursor: null, connection });
   };
 });
 
@@ -223,6 +233,54 @@ it("explains an unavailable deployment and offers no link action", async () => {
   expect(screen.queryByText("Link agent")).toBeNull();
 });
 
+it.each([
+  ["en", "CMA agent", "An administrator has to connect CMA to this workspace first.", "Link agent"],
+  ["zh-CN", "CMA 智能体", "管理员必须先将 CMA 连接到此工作区。", "关联智能体"],
+  ["zh-TW", "CMA 代理程式", "管理員必須先將 CMA 連線至此工作區。", "連結代理程式"],
+])("shows the administrator requirement before choosing an agent in %s", async (locale, title, message, link) => {
+  connection = "connection_admin";
+  await appI18n.changeLanguage(locale);
+  const u = show();
+  await u.click(screen.getByText(title));
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(screen.queryByText(link)).toBeNull();
+  expect(writes).toEqual([]);
+});
+
+it("keeps withdrawal available while the connection is disabled", async () => {
+  connection = "connection_disabled";
+  items = [initial, { ...linked, agent: "previous", registration: null }];
+  const u = show();
+  await u.click(screen.getByText("CMA agent"));
+  expect(await screen.findByText("The CMA connection to this workspace is disabled.")).toBeVisible();
+  expect(screen.queryByText(/Connect CMA|Link agent|Renew/)).toBeNull();
+  expect(screen.getByText("Stop taking work")).toBeVisible();
+  expect(screen.getByText("Unlink")).toBeVisible();
+});
+
+it("connects for an earlier link without changing permission", async () => {
+  connection = "connect";
+  items = [{ ...linked, registration: null }];
+  const u = show();
+  await u.click(screen.getByText("CMA agent"));
+  const connect = await screen.findByRole("button", { name: "Connect CMA" });
+  expect(writes).toEqual([]);
+  await u.click(connect);
+  await waitFor(() => expect(screen.queryByText("Connect CMA")).toBeNull());
+  expect(await screen.findByText("Linked, waiting for CMA")).toBeVisible();
+  expect(writes).toEqual([{ workspace, action: "connect" }]);
+});
+
+it("explains a connection refusal at confirmation", async () => {
+  failure = "connection_failed";
+  const u = show();
+  await u.click(screen.getByText("CMA agent"));
+  await u.click(await screen.findByText("Link agent"));
+  await u.click(screen.getByRole("checkbox"));
+  await u.click(screen.getByText("Link agent"));
+  expect(await screen.findByText("Couldn’t connect CMA to this workspace. Refresh and try again.")).toBeVisible();
+});
+
 it("keeps the choice hidden when disabled", () => {
   show(false);
   expect(screen.queryByText("CMA agent")).toBeNull();
@@ -241,7 +299,8 @@ function decision(action: string, button: boolean, future = false) {
         : { ...linked, grant: { ...grant, access: "future", state: "ended", end: { reason: "revoked", phase: "stopping" } } });
       return Response.json(action === "unlink" ? { share: { state: "cancelled" }, grant: null } : linked);
     }
-    return Response.json(view);
+    if (connection && connection !== "connect") return Response.json({ error: connection }, { status: 403 });
+    return Response.json({ ...view, connects: connection === "connect" });
   };
   render(<QueryClientProvider client={client}>
     <CmaDecision id="request" conversation={button ? "private" : undefined} deny={button ? undefined : async () => writes.push("denied")} />
@@ -264,6 +323,26 @@ it.each([
   await u.click(screen.getByRole("checkbox"));
   await u.click(confirm);
   await waitFor(() => expect(writes).toEqual([{ review: initial.review }]));
+});
+
+it("shows the administrator requirement before a chat decision", async () => {
+  connection = "connection_admin";
+  const u = decision("link", false);
+  expect(await screen.findByText("An administrator has to connect CMA to this workspace first.")).toBeVisible();
+  expect(screen.queryByText("Link agent")).toBeNull();
+  expect(screen.getByText("Deny")).toBeVisible();
+  connection = null;
+  await u.click(screen.getByText("Refresh"));
+  expect(await screen.findByText("Link agent")).toBeDisabled();
+  expect(writes).toEqual([]);
+});
+
+it("tells an administrator that confirming in chat connects CMA", async () => {
+  connection = "connect";
+  decision("link", false);
+  expect(await screen.findByText("Confirming also connects CMA to this workspace.")).toBeVisible();
+  expect(screen.getByText("Link agent")).toBeDisabled();
+  expect(writes).toEqual([]);
 });
 
 it.each([true, false])("withdraws an unavailable grant in chat (direct button %s)", async button => {

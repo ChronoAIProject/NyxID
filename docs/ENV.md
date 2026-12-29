@@ -231,6 +231,14 @@ separate confidential OAuth registration. The reserved identifier has no OAuth
 registration. The receiver lists the configured service account subject for both
 service and directory access. Use the same settings across replicas.
 
+Set the optional environment variable `GUILD_CMA_RUNTIME_ID` to the Guild
+runtime ID of the [personal CMA agent](chat/14-guild.md#personal-cma-agents)
+deployment (`rtm_` followed by a lowercase ULID). Use the same value on all
+replicas. Keep it separate from the NyxID worker's `runtime_id` in the JSON
+file. If the setting is missing, invalid or matches that worker, linking,
+renewing and connecting CMA return 503 `cma_not_available`. Owners can still
+stop work or unlink agents.
+
 To enable workspace review during account deletion and the administrator
 queue, set `GUILD_ERASURE_OPERATOR_ROLE` to the exact
 operator role slug configured at the receiver (1–64 ASCII letters,
