@@ -1033,3 +1033,103 @@ async fn nothing_prints_a_secret() {
         assert!(!secret || !printed.contains(&*value), "{name}: {printed}");
     }
 }
+
+#[tokio::test]
+async fn a_delegation_must_be_signed_current_and_only_for_delegation() {
+    let nyxid = StandIn::start().await.nyxid();
+    let key = Key::first();
+    for path in [
+        "/access/person",
+        "/access/service_account",
+        "/access/relay",
+        "/access/refresh",
+        "/identity/person",
+    ] {
+        let claims = changed(path, &json!({"aud": ISSUER}));
+        assert!(
+            matches!(
+                nyxid.delegation(&key.sign(&claims)).await,
+                Err(Error::Refused(_))
+            ),
+            "{path}"
+        );
+    }
+    for change in [
+        json!({"sa":true}),
+        json!({"relay":true}),
+        json!({"assistant_forward":true}),
+        json!({"cnf":{}}),
+        json!({"delegated":false}),
+        json!({"delegated":null}),
+        json!({"token_type":"refresh"}),
+        json!({"act":null}),
+        json!({"act":{"sub":""}}),
+        json!({"sub":""}),
+        json!({"scope":null}),
+        json!({"scope":[]}),
+        json!({"delegation_origin":null}),
+        json!({"delegation_origin":"unknown"}),
+        json!({"client_id":"another"}),
+        json!({"authorization_details":[{"type":"limited"}]}),
+        json!({"iss":"https://another.test"}),
+        json!({"aud":"another"}),
+        json!({"exp":now()}),
+        json!({"nbf":now()+10}),
+    ] {
+        let token = key.sign(&changed("/access/delegated", &change));
+        assert!(
+            matches!(nyxid.delegation(&token).await, Err(Error::Refused(_))),
+            "{change}"
+        );
+    }
+    let claims = example("/access/delegated");
+    let foreign = Key::second().sign_with(Some("first"), Algorithm::RS256, &claims);
+    assert_eq!(
+        nyxid.delegation(&foreign).await.unwrap_err(),
+        Refusal::Signature.into()
+    );
+    let other = key.sign_as(Some("nyxid-workspaces+jwt"), &claims);
+    assert_eq!(
+        nyxid.delegation(&other).await.unwrap_err(),
+        Refusal::Kind.into()
+    );
+}
+
+#[tokio::test]
+async fn accepting_all_service_accounts_only_expands_the_service_account_list() {
+    let nyxid = StandIn::start().await.nyxid();
+    let mut accepted = Accepted::default();
+    let read = async |accepted: &Accepted, path, change| {
+        let token = Key::first().sign(&changed(path, &change));
+        nyxid.access_token(accepted, &token).await
+    };
+    let account = "/access/service_account";
+    assert_eq!(
+        read(&accepted, account, json!({})).await.unwrap_err(),
+        Refusal::Client.into()
+    );
+    accepted.all_service_accounts = true;
+    for subject in ["a", "b"] {
+        let result = read(&accepted, account, json!({"sub":subject}))
+            .await
+            .unwrap();
+        assert_eq!(result.holder, nyxid_client::Holder::ServiceAccount);
+        assert_eq!(result.subject, subject);
+        assert!(result.scopes.contains("proxy"));
+    }
+    for (path, change) in [
+        ("/access/person", json!({})),
+        ("/access/delegated", json!({"sa":true})),
+        (account, json!({"iss":"https://other.test"})),
+        (account, json!({"sub":""})),
+        (
+            account,
+            json!({"authorization_details":[{"type":"limited"}]}),
+        ),
+    ] {
+        assert!(matches!(
+            read(&accepted, path, change).await,
+            Err(Error::Refused(_))
+        ));
+    }
+}

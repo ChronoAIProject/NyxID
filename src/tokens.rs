@@ -29,6 +29,9 @@ pub struct Accepted {
     pub clients: BTreeSet<String>,
     /// The service accounts whose tokens count.
     pub service_accounts: BTreeSet<String>,
+    /// Accept every service account of this NyxID. Only enable this if your server checks the
+    /// subject and scopes for each request. A signature alone says nothing about current access.
+    pub all_service_accounts: bool,
     /// Whether a token counts that is good for certain things only. It names them in
     /// [`AccessToken::details`]. If you set this, read them for every token, and refuse what you do not
     /// know. If you do not, such a token never reaches you, so nobody takes it for one that may do more.
@@ -41,10 +44,38 @@ impl Accepted {
     pub fn clients<I: Into<String>>(clients: impl IntoIterator<Item = I>) -> Self {
         Self {
             clients: clients.into_iter().map(Into::into).collect(),
-            service_accounts: BTreeSet::new(),
-            limited: false,
+            ..Self::default()
         }
     }
+}
+
+/// How NyxID issued a delegated access token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DelegationOrigin {
+    /// NyxID invoked a configured service.
+    Service,
+    /// A client exchanged a token through OAuth.
+    Oauth,
+}
+
+/// A delegation checked by [`NyxId::delegation`]. It grants no rights at your server by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Delegation {
+    /// The account whose authority the delegation uses.
+    pub subject: String,
+    /// The acting service or OAuth client (`act.sub`).
+    pub actor: String,
+    /// Scopes granted to the actor.
+    pub scopes: BTreeSet<String>,
+    /// How NyxID issued the token.
+    pub origin: DelegationOrigin,
+    /// The receiving OAuth client, if any. It can differ from the actor.
+    pub client: Option<String>,
+    /// When the token expires, in seconds since 1970.
+    pub expires: i64,
 }
 
 /// Who calls, as NyxID's proxy signed it for this one request.
@@ -201,7 +232,7 @@ struct AssertionClaims {
 }
 
 #[derive(Deserialize)]
-struct AccessClaims {
+struct AccessClaims<A = IgnoredAny> {
     sub: String,
     exp: i64,
     token_type: String,
@@ -211,11 +242,37 @@ struct AccessClaims {
     name: Option<String>,
     sa: Option<bool>,
     delegated: Option<bool>,
-    act: Option<IgnoredAny>,
+    act: Option<A>,
     relay: Option<bool>,
     assistant_forward: Option<bool>,
     cnf: Option<IgnoredAny>,
     authorization_details: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Actor {
+    sub: String,
+}
+
+#[derive(Deserialize)]
+struct DelegationClaims {
+    #[serde(flatten)]
+    access: AccessClaims<Actor>,
+    delegation_origin: DelegationOrigin,
+}
+
+impl<A> AccessClaims<A> {
+    fn holder(&self) -> Result<Holder, Refusal> {
+        rules::holder(Marks {
+            access: self.token_type == "access",
+            service_account: self.sa == Some(true),
+            delegated: self.delegated == Some(true),
+            actor: self.act.is_some(),
+            relay: self.relay == Some(true),
+            forwarded: self.assistant_forward == Some(true),
+            bound: self.cnf.is_some(),
+        })
+    }
 }
 
 /// Something that is there in another form must not look as if the token had no limits.
@@ -266,8 +323,9 @@ impl NyxId {
         Ok(Assertion { identity, id })
     }
 
-    /// Checks an access token without asking NyxID about it. It must be signed by NyxID and issued to
-    /// one of the clients or service accounts that you accept.
+    /// Checks a bearer access token issued to an accepted client or service account. A listed
+    /// client's delegated token returns [`Holder::Delegated`]. For the proxy's delegation header
+    /// use [`Self::delegation`] instead.
     ///
     /// A disabled person, and one who took back what they allowed your client, keep passing this check
     /// until the token expires. Ask [`Self::confirm`] too, at least before anything that changes
@@ -282,21 +340,13 @@ impl NyxId {
             .0
             .claims(token, &audiences, &["JWT", "nyxid-workspaces+jwt"])
             .await?;
-        let yes = |flag: Option<bool>| flag == Some(true);
-        let holder = rules::holder(Marks {
-            access: claims.token_type == "access",
-            service_account: yes(claims.sa),
-            delegated: yes(claims.delegated),
-            actor: claims.act.is_some(),
-            relay: yes(claims.relay),
-            forwarded: yes(claims.assistant_forward),
-            bound: claims.cnf.is_some(),
-        })?;
+        let holder = claims.holder()?;
         if claims.sub.is_empty() {
             return Err(Refusal::Malformed.into());
         }
-        let listed = if yes(claims.sa) {
+        let listed = if claims.sa == Some(true) {
             accepted.service_accounts.contains(&claims.sub)
+                || (accepted.all_service_accounts && holder == Holder::ServiceAccount)
         } else {
             claims
                 .client_id
@@ -324,6 +374,50 @@ impl NyxId {
             expires: claims.exp,
             details,
             token: Secret::new(token),
+        })
+    }
+
+    /// Checks a signed delegation from [`DELEGATION_HEADER`](crate::DELEGATION_HEADER).
+    /// Check the origin, actor, subject and scopes before acting on it. Only
+    /// [`DelegationOrigin::Service`] identifies service issuance. This does not check live grants.
+    /// For bearer tokens issued to your clients use [`Self::access_token`].
+    pub async fn delegation(&self, token: &str) -> Result<Delegation, Error> {
+        let audiences: Vec<&str> = self.0.audiences.iter().map(String::as_str).collect();
+        let DelegationClaims {
+            access,
+            delegation_origin,
+        } = self.0.claims(token, &audiences, &["JWT"]).await?;
+        if access.holder()? != Holder::Delegated
+            || access.delegated != Some(true)
+            || access.sa == Some(true)
+            || (delegation_origin == DelegationOrigin::Service && access.client_id.is_some())
+        {
+            return Err(Refusal::Kind.into());
+        }
+        let actor = access
+            .act
+            .map(|actor| actor.sub)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or(Refusal::Malformed)?;
+        if access.sub.trim().is_empty()
+            || access
+                .client_id
+                .as_ref()
+                .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(Refusal::Malformed.into());
+        }
+        if !details(access.authorization_details)?.is_empty() {
+            return Err(Refusal::Limited.into());
+        }
+        let scope = access.scope.ok_or(Refusal::Malformed)?;
+        Ok(Delegation {
+            subject: access.sub,
+            actor,
+            client: access.client_id,
+            scopes: scope.split_whitespace().map(str::to_owned).collect(),
+            origin: delegation_origin,
+            expires: access.exp,
         })
     }
 }
