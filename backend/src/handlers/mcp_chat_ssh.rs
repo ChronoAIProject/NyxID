@@ -77,24 +77,63 @@ async fn inventory(state: &AppState, owner: &str) -> mongodb::error::Result<Vec<
         .collect())
 }
 
-async fn matching(state: &AppState, auth: &McpAuthContext, query: &str) -> Vec<Value> {
+/// Words that say what a computer is, not which one.
+const COMMON_WORDS: &[&str] = &[
+    "command", "commands", "computer", "exec", "execute", "host", "machine", "node", "remote",
+    "run", "server", "service", "shell", "ssh", "terminal",
+];
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.len() > 2 && !COMMON_WORDS.contains(word))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Match {
+    /// The request shares a distinctive word with the name.
+    Word,
+    /// The request is part of the name, or contains all of it.
+    Name,
+}
+
+fn name_match(name: &str, query: &str) -> Option<Match> {
+    let name = name.to_lowercase();
+    if name.contains(query) || (!name.is_empty() && query.contains(&name)) {
+        return Some(Match::Name);
+    }
+    words(&name)
+        .any(|word| words(query).any(|asked| asked == word))
+        .then_some(Match::Word)
+}
+
+async fn matching(
+    state: &AppState,
+    auth: &McpAuthContext,
+    query: &str,
+) -> (Vec<Value>, Option<Match>) {
     let query = query.trim().to_lowercase();
-    let Ok(mut rows) = inventory(state, &auth.user_id).await else {
+    let Ok(rows) = inventory(state, &auth.user_id).await else {
         // A failed advisory lookup must not hide tools or other services.
         tracing::warn!("SSH discovery unavailable");
-        return Vec::new();
+        return (Vec::new(), None);
     };
-    rows.retain(|row| {
-        row["service_id"]
-            .as_str()
-            .is_some_and(|id| id.eq_ignore_ascii_case(&query))
-            || ["name", "slug"].iter().any(|key| {
-                row[*key]
-                    .as_str()
-                    .is_some_and(|s| s.to_lowercase().contains(&query))
-            })
-    });
-    rows
+    let mut found: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let exact = row["service_id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&query))
+                .then_some(Match::Name);
+            let named = ["name", "slug"]
+                .iter()
+                .filter_map(|key| name_match(row[*key].as_str()?, &query))
+                .max();
+            Some((exact.max(named)?, row))
+        })
+        .collect();
+    found.sort_by_key(|(quality, _)| std::cmp::Reverse(*quality));
+    let best = found.first().map(|(quality, _)| *quality);
+    (found.into_iter().map(|(_, row)| row).collect(), best)
 }
 
 pub(super) async fn search(
@@ -103,9 +142,9 @@ pub(super) async fn search(
     query: &str,
     ranked: &mut Vec<mcp_service::McpToolDefinition>,
 ) -> Vec<Value> {
-    let mut rows = matching(state, auth, query).await;
+    let (mut rows, best) = matching(state, auth, query).await;
+    let service_match = best == Some(Match::Name);
     // Keep both schemas together within NyxAgent's escaped result budget.
-    let service_match = !rows.is_empty();
     let mut budget = 2048usize;
     rows.retain(|row| {
         let Some(left) = budget.checked_sub(json!(row.to_string()).to_string().len()) else {
@@ -123,7 +162,7 @@ pub(super) async fn search(
             .push_str(" For SSH services that run remote shell or terminal commands.");
     }
     let matcher = mcp_service::ToolSearch::new(query);
-    if service_match
+    if best.is_some()
         || tools
             .iter()
             .any(|t| matcher.matches_all(&t.name, &t.description))
@@ -146,7 +185,7 @@ pub(super) async fn annotate(state: &AppState, auth: &McpAuthContext, result: &m
     let Some(rows) = result["items"].as_array_mut() else {
         return;
     };
-    let ssh = matching(state, auth, "").await;
+    let (ssh, _) = matching(state, auth, "").await;
     for row in rows {
         if ssh.iter().any(|service| service["service_id"] == row["id"]) {
             row["run_commands_with"] = json!("nyx__ssh_exec");
@@ -163,7 +202,8 @@ pub(super) async fn list(
     let Some(rows) = result["services"].as_array_mut() else {
         return;
     };
-    for mut row in matching(state, auth, query.unwrap_or_default()).await {
+    let (ssh, _) = matching(state, auth, query.unwrap_or_default()).await;
+    for mut row in ssh {
         row.as_object_mut()
             .expect("SSH discovery row")
             .remove("allowed_principals");
@@ -174,4 +214,24 @@ pub(super) async fn list(
         rows.push(row);
     }
     result["count"] = json!(rows.len());
+}
+
+/// A person asks for a computer, not for how it is connected. The machine list
+/// also names the computers that run commands over SSH.
+pub(super) async fn computers(state: &AppState, auth: &McpAuthContext, result: &mut Value) {
+    let (mut ssh, _) = matching(state, auth, "").await;
+    if ssh.is_empty() || !result["machines"].is_array() {
+        return;
+    }
+    ssh.truncate(20);
+    for row in &mut ssh {
+        row["run_commands_with"] = json!("nyx__ssh_exec");
+    }
+    result["ssh_connections"] = json!(ssh);
+    let over_ssh = "Computers in ssh_connections run commands with nyx__ssh_exec.";
+    let machines = result["machines"].as_array().is_some_and(|m| !m.is_empty());
+    result["instructions"] = match result["instructions"].as_str().filter(|_| machines) {
+        Some(text) => json!(format!("{text} {over_ssh}")),
+        None => json!(over_ssh),
+    };
 }

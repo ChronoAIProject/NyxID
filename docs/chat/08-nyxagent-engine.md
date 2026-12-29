@@ -886,8 +886,14 @@ flag as "no permission" and never made the call that creates the card.
 Unrestricted owner chats can discover and call the
 [SSH tools](../SSH_REMOTE_EXEC.md#2-mcp-tools). For supported personal
 connections both `nyx__list_connected_services` and `nyxid__list_my_services`
-include `run_commands_with: "nyx__ssh_exec"`. Guests and keys with service,
-node or operation restrictions receive neither SSH discovery nor the hint.
+include `run_commands_with: "nyx__ssh_exec"`. `nyx__search_tools` finds a
+connection when the query shares a distinctive word with its name or slug, so
+"disk space kitchen laptop" finds "Kitchen laptop shell". Words that every
+computer shares, such as "server" or "shell", name none. `nyx__machine_list`
+also returns these connections as `ssh_connections` (at most 20), because a
+person asks for a computer and not for how it is connected. Guests and keys
+with service, node or operation restrictions receive neither SSH discovery nor
+the hint.
 
 Platform-source services have a DownstreamService ID and no owner-visible
 UserService row. A subagent requests them the same way: the refusal is the ordinary

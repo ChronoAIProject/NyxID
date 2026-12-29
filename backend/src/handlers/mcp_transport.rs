@@ -6846,15 +6846,20 @@ fn handle_machine_tool<'a>(
         ))
         .await
         {
-            Ok(value) => tool_result(
-                request_id,
-                &crate::services::assistant_access_policy::with_frontend(
-                    value.clone(),
-                    &state.config.frontend_url,
+            Ok(mut value) => {
+                if tool_name == "nyx__machine_list" && chat_ssh::available(auth) {
+                    Box::pin(chat_ssh::computers(state, auth, &mut value)).await;
+                }
+                tool_result(
+                    request_id,
+                    &crate::services::assistant_access_policy::with_frontend(
+                        value.clone(),
+                        &state.config.frontend_url,
+                    )
+                    .to_string(),
+                    value.get("error").is_some() || value["isError"] == true,
                 )
-                .to_string(),
-                value.get("error").is_some() || value["isError"] == true,
-            ),
+            }
             Err(error) => tool_result(
                 request_id,
                 &crate::services::assistant_account_tools::error_result_for(
