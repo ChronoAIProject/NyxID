@@ -23,7 +23,7 @@ use crate::{
     services::service_account_service,
 };
 
-use super::limits::{DIRECTORY_TIMEOUT, active_per_agent};
+use super::limits::DIRECTORY_TIMEOUT;
 
 /// Do not propagate kit errors. They can include remote messages or URLs.
 pub(super) enum DirectoryError {
@@ -599,6 +599,7 @@ impl Directory {
         binding: &Binding,
         card: Option<&super::card::Card>,
         values: bool,
+        open_goals: u32,
     ) -> Result<(String, AgentState, bool), DirectoryError> {
         if !binding.manage
             || (card.is_some()
@@ -634,7 +635,7 @@ impl Directory {
                 AgentAccess::Owner
             }),
             state: Some(state),
-            max_concurrent_runs: Some(active_per_agent()),
+            max_concurrent_runs: Some(open_goals),
             supports: if values && card.is_some() {
                 vec![guild_client::contract::values::EXPECTED_VALUES.into()]
             } else {
@@ -683,7 +684,7 @@ impl Directory {
                         .as_ref()
                         .is_some_and(|r| r.on_restore == state)))
             || Some(agent.access) != request.access
-            || agent.max_concurrent_runs != active_per_agent()
+            || Some(agent.max_concurrent_runs) != request.max_concurrent_runs
             || row
                 .remote_id
                 .as_deref()

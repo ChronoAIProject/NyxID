@@ -1680,3 +1680,34 @@ async fn workspace_description_save_keeps_a_pending_question() {
         c.close().await;
     }).await;
 }
+
+#[tokio::test]
+async fn workspace_ask_accepts_both_published_limits_during_overlap() {
+    use crate::services::security_readiness_service as readiness;
+
+    let (state, _, stub, server) = registration::TEST_READY
+        .scope((), sync::tests::fixture())
+        .await;
+    let db = &state.db;
+    readiness::ready_test_replica(db).await;
+    let older = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &older, super::super::OPEN_GOALS_READINESS).await;
+    let event = json!({"id":id("ask"),"revision":1,"kind":"routing","from":{"type":"system"},
+        "to":party(),"state":"open","work_item_id":id("wrk")});
+    push(&state, 1, "ask.created", event).await;
+    let job = store::acquire(db, &state.guild.as_ref().unwrap().runtime_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let access = Access::connect(&state, &job).await.unwrap();
+    for limit in [1, 20, 2] {
+        stub.max_concurrent_runs.store(limit, SeqCst);
+        assert_eq!(
+            access.profile(db, &job, false).await.unwrap().is_some(),
+            limit != 2
+        );
+    }
+    server.abort();
+    readiness::stop_test_replica(db).await;
+    db.drop().await.unwrap();
+}

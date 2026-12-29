@@ -119,12 +119,16 @@ fn handle_hash(name: Option<&str>) -> Option<String> {
     name.map(|name| hex::encode(Sha256::digest(name.as_bytes())))
 }
 
-fn card_hash(card: Option<&Card>, values: bool) -> Option<String> {
+fn card_hash(card: Option<&Card>, values: bool, open_goals: u32) -> Option<String> {
     let card = card?;
     // Reconcile existing shares when fleet support changes, even without an edit.
-    if values {
+    if values || open_goals == limits::OPEN_GOALS_PER_AGENT {
+        let mut profile = serde_json::json!({"card":card,"expected_values":values});
+        if open_goals == limits::OPEN_GOALS_PER_AGENT {
+            profile["max_concurrent_runs"] = open_goals.into();
+        }
         return Some(crate::services::assistant_continuation::canonical_digest(
-            &serde_json::json!({"card":card,"expected_values":true}),
+            &profile,
         ));
     }
     // Preserve the existing digest on unchanged, private shares.
@@ -170,6 +174,9 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     let values = registration::capability_ready(&db, super::VALUES_READINESS)
         .await
         .map_err(|_| Unavailable)?;
+    let open_goals = registration::open_goals(&db)
+        .await
+        .map_err(|_| Unavailable)?;
     let mut inactive = Outcome {
         status: if row.desired {
             Status::Paused
@@ -177,7 +184,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
             Status::Archived
         },
         remote_id: row.remote_id.clone(),
-        handle_hash: card_hash(card.as_ref(), values),
+        handle_hash: card_hash(card.as_ref(), values, open_goals),
         live: false,
         ended: false,
     };
@@ -314,12 +321,20 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     {
         return Err(Unavailable);
     }
+    if open_goals == limits::OPEN_GOALS_PER_AGENT
+        && !registration::capability_ready(&db, super::OPEN_GOALS_READINESS)
+            .await
+            .map_err(|_| Unavailable)?
+    {
+        return Err(Unavailable);
+    }
     let (remote, registered, enabled) = directory
         .put(
             row,
             &binding,
             if publish { card.as_ref() } else { None },
             values,
+            open_goals,
         )
         .await?;
     if !publish {
@@ -422,6 +437,7 @@ pub(super) async fn one(state: &AppState, runtime: &str) -> AppResult<bool> {
 // made while a stream was unavailable. A stable decision sends nothing.
 async fn check_local(db: &Database, runtime: &str) -> AppResult<()> {
     let values = registration::capability_ready(db, super::VALUES_READINESS).await?;
+    let open_goals = registration::open_goals(db).await?;
     let shares = db.collection::<Share>(COLLECTION_NAME);
     let mut after = String::new();
     loop {
@@ -450,7 +466,7 @@ async fn check_local(db: &Database, runtime: &str) -> AppResult<()> {
                 },
                 None => None,
             };
-            if row.handle_hash != card_hash(card.as_ref(), values) {
+            if row.handle_hash != card_hash(card.as_ref(), values, open_goals) {
                 changes.push(doc!{"_id":&row.id,"generation":row.generation,"sync_revision":row.sync_revision});
             }
         }
@@ -525,13 +541,14 @@ async fn warn_unconfigured(db: Database) {
 // registration. Compare the same public fields as the recovery sweep.
 pub(super) async fn agent_changed(db: &Database, id: &str) -> AppResult<()> {
     let values = registration::capability_ready(db, super::VALUES_READINESS).await?;
+    let open_goals = registration::open_goals(db).await?;
     let shares = db.collection::<Share>(COLLECTION_NAME);
     let mut rows = shares
         .find(doc! {"agent_id":id, "desired":true, "due_at":null})
         .await?;
     while let Some(row) = rows.try_next().await? {
         let card = local_card(db, &row).await?;
-        if row.handle_hash != card_hash(card.as_ref(), values) {
+        if row.handle_hash != card_hash(card.as_ref(), values, open_goals) {
             shares
             .update_one(
                 doc! {"_id":&row.id, "generation":row.generation, "sync_revision":row.sync_revision,

@@ -1,6 +1,7 @@
 use super::super::capacity::{self, Budget, Wait};
 use super::*;
 use crate::services::{erasure_admission, transaction_service};
+use futures::TryStreamExt;
 use mongodb::{
     IndexModel,
     options::{IndexOptions, ReturnDocument},
@@ -62,7 +63,7 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
                 None,
             ),
             unique(doc! {"workspace_id":1,"item":1}, Some(doc! {"active":true})),
-            unique(doc! {"agent_id":1}, Some(doc! {"active":true})),
+            unique(doc! {"agent_id":1,"parked":1}, Some(doc! {"active":true})),
             unique(
                 doc! {"workspace_id":1,"run_id":1},
                 Some(doc! {"run_id":{"$type":"string"}}),
@@ -78,6 +79,63 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
 
 pub(super) fn jobs(db: &Database) -> mongodb::Collection<Run> {
     db.collection(COLLECTION_NAME)
+}
+
+async fn allow_another_goal(db: &Database, row: &Run) -> AppResult<bool> {
+    if row.phase != "offered"
+        || db
+            .collection::<Document>(COLLECTION_NAME)
+            .find_one(doc! {"agent_id":&row.agent_id,"active":true})
+            .projection(doc! {"_id":1})
+            .await?
+            .is_none()
+        || !registration::capability_ready(db, super::super::OPEN_GOALS_READINESS).await?
+    {
+        return Ok(false);
+    }
+    let db = transaction_service::durable_database(db);
+    let runs = jobs(&db);
+    let mut indexes = runs.list_indexes().await?;
+    let mut compound = false;
+    let mut legacy = false;
+    while let Some(index) = indexes.try_next().await? {
+        let options = index.options.unwrap_or_default();
+        if options.unique == Some(true)
+            && options.partial_filter_expression == Some(doc! {"active":true})
+        {
+            compound |= index.keys.iter().eq(doc! {"agent_id":1,"parked":1}.iter());
+            legacy |=
+                options.name.as_deref() == Some("agent_id_1") && index.keys == doc! {"agent_id":1};
+        }
+    }
+    if !compound {
+        return Ok(false);
+    }
+    if !legacy {
+        return Ok(true);
+    }
+
+    // Older replicas neither parked a settled goal nor cleared the marker
+    // on admission. Repair both while the old index still excludes peers.
+    runs.update_many(
+        doc! {"active":true,"phase":"settled","has_children":true,"reason":null,"parked":{"$exists":false}},
+        vec![doc! {"$set":{"parked":"$_id"}}],
+    )
+    .await?;
+    runs.update_many(
+        doc! {"active":true,"parked":{"$exists":true},"$nor":[{"phase":"settled","has_children":true}]},
+        doc! {"$unset":{"parked":1}},
+    )
+    .await?;
+    if !registration::capability_ready(&db, super::super::OPEN_GOALS_READINESS).await? {
+        return Ok(false);
+    }
+    if let Err(error) = runs.drop_index("agent_id_1").await
+        && !matches!(error.kind.as_ref(), mongodb::error::ErrorKind::Command(e) if e.code == 27)
+    {
+        return Err(error.into());
+    }
+    Ok(true)
 }
 
 // Older workers would permanently fail round 2 or a large batch. Route
@@ -405,6 +463,7 @@ pub(super) async fn revoked(db: &Database, row: &Run) -> AppResult<bool> {
 // What running work and full goals rule out for the whole line. Read once,
 // so the cost does not grow with every waiting offer.
 struct Taken {
+    holders: Vec<bson::Bson>,
     agents: Vec<bson::Bson>,
     items: Vec<bson::Bson>,
     goals: Vec<bson::Bson>,
@@ -423,6 +482,13 @@ async fn first(
     })
 }
 
+fn returning_parent() -> Document {
+    doc! {"phase":"settled","active":true,"has_children":true,"reason":null,"stop_check":null,
+    "revoked":{"$ne":true},"synthesis_wait.since":{"$type":"date"},
+    "$expr":{"$and":[{"$eq":["$epoch","$synthesis_wait.epoch"]},
+        {"$gt":["$lease_until","$$NOW"]},{"$gt":["$remote_until","$$NOW"]},before_deadline()]}}
+}
+
 async fn taken(
     db: &Database,
     owner: &str,
@@ -432,10 +498,17 @@ async fn taken(
     let text = doc! {"$type":"string"};
     let running = vec![
         doc! {"$match":{"user_id":owner,"active":true,"item":&text}},
-        doc! {"$group":{"_id":"$agent_id","n":{"$sum":1},"items":{"$push":{"workspace_id":"$workspace_id","item":"$item"}}}},
-        doc! {"$group":{"_id":null,"agents":{"$push":{"$cond":[{"$gte":["$n",limits::active_per_agent()]},"$_id","$$REMOVE"]}},
-        "items":{"$push":"$items"}}},
-        doc! {"$set":{"items":{"$reduce":{"input":"$items","initialValue":[],"in":{"$concatArrays":["$$value","$$this"]}}}}},
+        doc! {"$facet":{
+            "items":[{"$project":{"_id":0,"workspace_id":1,"item":1}}],
+            "holders":[{"$match":{"parked":{"$exists":false}}},{"$project":{"agent_id":1}}],
+            "returning":[{"$match":returning_parent()},{"$project":{"agent_id":1}}],
+            "counts":[{"$group":{"_id":"$agent_id","n":{"$sum":1}}}]
+        }},
+        doc! {"$project":{
+            "items":1,"holders":"$holders.agent_id","active":"$counts._id",
+            "agents":{"$setUnion":["$holders.agent_id","$returning.agent_id",
+                {"$map":{"input":{"$filter":{"input":"$counts","cond":{"$gte":["$$this.n",limits::OPEN_GOALS_PER_AGENT]}}},"in":"$$this._id"}}]}
+        }},
     ];
     let full = vec![
         doc! {"$match":{"user_id":owner,"root":&text,"continuation":{"$ne":true},
@@ -453,8 +526,15 @@ async fn taken(
     };
     let running = first(db, running, tx.as_deref_mut()).await?;
     let full = first(db, full, tx).await?;
+    let active = list(&running, "active");
+    let mut agents = list(&running, "agents");
+    if agents.len() < active.len() && registration::open_goals(db).await? == limits::TURNS_PER_AGENT
+    {
+        agents = active;
+    }
     Ok(Taken {
-        agents: list(&running, "agents"),
+        holders: list(&running, "holders"),
+        agents,
         items: list(&running, "items"),
         goals: list(&full, "goals"),
     })
@@ -492,13 +572,10 @@ fn eligible(
     } else if !taken.goals.is_empty() {
         filter.insert("$and", vec![doc! {"$or":[resumed,{"$nor":taken.goals}]}]);
     }
-    // A returning parent already owns its agent and item and pays no new
-    // start. Join at readiness, never at the original offer's arrival.
-    let parent = doc! {"user_id":&row.user_id,"runtime_id":&row.runtime_id,
-    "phase":"settled","active":true,"has_children":true,"reason":null,"stop_check":null,
-    "revoked":{"$ne":true},"synthesis_wait.since":{"$type":"date"},
-    "$expr":{"$and":[{"$eq":["$epoch","$synthesis_wait.epoch"]},
-        {"$gt":["$lease_until","$$NOW"]},{"$gt":["$remote_until","$$NOW"]},before_deadline()]}};
+    // An unmarked parent from an older worker holds its own turn.
+    let mut parent = returning_parent();
+    parent.extend(doc! {"user_id":&row.user_id,"runtime_id":&row.runtime_id,
+    "$or":[{"parked":{"$exists":false}},{"agent_id":{"$nin":taken.holders}}]});
     vec![
         doc! {"$match":{"$or":[filter,parent]}},
         doc! {"$project":{"workspace_id":1,"sequence":1,"created_at":{"$ifNull":["$synthesis_wait.since","$created_at"]}}},
@@ -743,7 +820,7 @@ pub(super) async fn admit_synthesis(
     row: &Run,
 ) -> AppResult<()> {
     if !matches!(
-        attempt_in_session(db, tx, row, false).await?,
+        attempt_in_session(db, tx, row, false, false).await?,
         Attempt::Ready
     ) {
         return Err(AppError::AssistantTurnActive);
@@ -785,9 +862,12 @@ pub(super) async fn reserve(db: &Database, row: &Run) -> AppResult<Option<Run>> 
 }
 
 async fn attempt(db: &Database, row: &Run, admit: bool) -> AppResult<Attempt> {
-    transaction_service::run_db_only(db, &(db, row, admit), |tx, &(db, row, admit)| {
-        Box::pin(attempt_in_session(db, tx, row, admit))
-    })
+    let open = allow_another_goal(db, row).await?;
+    transaction_service::run_db_only(
+        db,
+        &(db, row, admit, open),
+        |tx, &(db, row, admit, open)| Box::pin(attempt_in_session(db, tx, row, admit, open)),
+    )
     .await
 }
 
@@ -804,8 +884,6 @@ async fn follow(db: &Database, row: &Run, line: Line) {
     }
 }
 
-// Waiting for parts keeps both uniqueness locks and the remote lease.
-// Only owner concurrency ignores the parent, never the agent or item checks.
 fn occupying(owner: &str) -> Document {
     doc! {"user_id":owner,"active":true,
     "$nor":[{"phase":"settled","has_children":true,"reason":null}]}
@@ -828,6 +906,7 @@ async fn attempt_in_session(
     tx: &mut mongodb::ClientSession,
     row: &Run,
     admit: bool,
+    open: bool,
 ) -> AppResult<Attempt> {
     if admit {
         erasure_admission::fence_in_session(db, &row.user_id, tx).await?;
@@ -855,7 +934,15 @@ async fn attempt_in_session(
         }
     }
     if row.phase == "settled" && row.has_children {
-        if free == 0 {
+        if free == 0
+            || jobs
+                .count_documents(doc! {"active":true,"agent_id":&row.agent_id,
+                "_id":{"$ne":&row.id},"parked":{"$exists":false}})
+                .limit(1)
+                .session(&mut *tx)
+                .await?
+                != 0
+        {
             return Ok(Attempt::Waits(Line::Quiet));
         }
         let windows = Budget::Work
@@ -889,9 +976,16 @@ async fn attempt_in_session(
     }
     // Check both active indexes independently of owner capacity. Another
     // person's agent can still hold the item after a reassignment.
+    let mut agent = doc! {"agent_id":&row.agent_id};
+    if open {
+        agent.insert(
+            "$or",
+            vec![doc! {"parked":{"$exists":false}}, returning_parent()],
+        );
+    }
     if let Some(holder) = db
         .collection::<Document>(COLLECTION_NAME)
-        .find_one(doc! {"active":true,"$or":[{"agent_id":&row.agent_id},
+        .find_one(doc! {"active":true,"$or":[agent,
         {"workspace_id":&row.workspace_id,"item":&row.item}]})
         .projection(doc! {"user_id":1})
         .session(&mut *tx)
@@ -903,6 +997,16 @@ async fn attempt_in_session(
             Line::Pass
         };
         return wait_for_capacity(db, tx, row, Wait::BUSY, continuing, line).await;
+    }
+    if open
+        && jobs
+            .count_documents(doc! {"active":true,"agent_id":&row.agent_id})
+            .limit(u64::from(limits::OPEN_GOALS_PER_AGENT))
+            .session(&mut *tx)
+            .await?
+            >= u64::from(limits::OPEN_GOALS_PER_AGENT)
+    {
+        return wait_for_capacity(db, tx, row, Wait::BUSY, continuing, Line::Busy).await;
     }
     let windows = Budget::Work
         .windows(

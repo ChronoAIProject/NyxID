@@ -345,7 +345,7 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 "name":body["name"],"description":body["description"],"owner":owner,
                 "access":body["access"],"state":if stub.removed.load(Ordering::SeqCst){json!("archived")}else{body["state"].clone()},"enabled":stub.enabled.load(Ordering::SeqCst),
                 "removed":stub.removed.load(Ordering::SeqCst).then(||json!({"at":now,"on_restore":body["state"]})),
-                "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"supports":body.get("supports").cloned().unwrap_or(json!([])),"model":body["model"],"skills":body["skills"],"created_at":now,"updated_at":now})
+                "max_concurrent_runs":body["max_concurrent_runs"],"active_runs":0,"capabilities":[],"supports":body.get("supports").cloned().unwrap_or(json!([])),"model":body["model"],"skills":body["skills"],"created_at":now,"updated_at":now})
         }
     };
     Json(result)
@@ -711,7 +711,7 @@ async fn organization_binding_uses_only_the_matching_workspace_owner() {
     };
     assert!(
         directory
-            .put(&share, &binding, Some(&profile), false)
+            .put(&share, &binding, Some(&profile), false, 1)
             .await
             .is_ok()
     );
@@ -723,7 +723,7 @@ async fn organization_binding_uses_only_the_matching_workspace_owner() {
     stub.wrong_owner.store(true, Ordering::SeqCst);
     assert!(
         directory
-            .put(&share, &binding, Some(&profile), false)
+            .put(&share, &binding, Some(&profile), false, 1)
             .await
             .is_err()
     );
@@ -731,7 +731,7 @@ async fn organization_binding_uses_only_the_matching_workspace_owner() {
     share.organization.as_mut().unwrap().requires_confirmation = true;
     assert!(
         directory
-            .put(&share, &binding, Some(&profile), false)
+            .put(&share, &binding, Some(&profile), false, 1)
             .await
             .is_err()
     );
@@ -740,7 +740,7 @@ async fn organization_binding_uses_only_the_matching_workspace_owner() {
     let stopped = verify(subject).await.ok().flatten().unwrap();
     assert!(
         directory
-            .put(&share, &stopped, Some(&profile), false)
+            .put(&share, &stopped, Some(&profile), false, 1)
             .await
             .is_err()
     );
@@ -1070,6 +1070,7 @@ async fn held_publish() {
     assert!(stub.puts.lock().unwrap().is_empty());
     assert_eq!(state.db.collection::<bson::Document>("security_effect_intents").count_documents(doc!{
             "event.event_type":"assistant.guild.consent","event.event_data.requires_assignment_access":true,
+            "event.event_data.active_per_agent":1,"event.event_data.open_goals_per_agent":20,
             "event.event_data.held_parent_only":true,"event.event_data.ask_every_time_wins":true,
             "event.event_data.policy_version":3,"event.event_data.access":"owner","event.event_data.confirmation":"agent_mode",
             "event.event_data.card_required":"authorization_pause","event.event_data.child_without_card":true,"event.event_data.creation_class":"change"
@@ -1120,7 +1121,7 @@ async fn held_publish() {
             puts[0],
             json!({"name":"NyxBot","description":"Personal NyxID agent",
             "owner":{"type":"person","id":owner},"access":"owner","state":"active",
-            "max_concurrent_runs":1,"supports":["expected_values"],"capabilities":[],"skills":[],"extensions":{},
+            "max_concurrent_runs":20,"supports":["expected_values"],"capabilities":[],"skills":[],"extensions":{},
             "resources":[{"kind":"memory","name":"Memory","uri":resource}]})
         );
         assert!(puts[1].get("supports").is_none());
@@ -1128,7 +1129,7 @@ async fn held_publish() {
         assert_eq!(puts[1]["skills"], json!([]));
         assert_eq!(puts[0]["access"], "owner");
         assert_eq!(puts[0]["owner"]["id"], owner);
-        assert_eq!(puts[0]["max_concurrent_runs"], 1);
+        assert_eq!(puts[0]["max_concurrent_runs"], 20);
         assert!(
             puts[0]["resources"][0]["uri"]
                 .as_str()
@@ -1469,6 +1470,7 @@ async fn eligibility_reads_each_collection_once_per_bounded_page() {
             skills: vec![],
         }),
         true,
+        20,
     );
     shares.insert_many(pages.map(|i| doc!{
         "_id":format!("{i:04}"),"user_id":format!("user-{i}"),"agent_id":format!("agent-{i}"),
@@ -2215,4 +2217,49 @@ async fn workspace_eligibility_resumes_only_suspended_connections_at_startup() {
             }),
         )
         .await
+}
+
+#[tokio::test]
+async fn workspace_open_goal_limit_preserves_the_old_digest_then_republishes_once() {
+    use crate::services::security_readiness_service as readiness;
+
+    let (mut state, owner, agent) = setup().await;
+    let (stub, server) = serve(&mut state, &owner).await;
+    let db = &state.db;
+    readiness::ready_test_replica(db).await;
+    let older = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &older, guild::OPEN_GOALS_READINESS).await;
+    registration::update(&state, &test_auth_user(&owner), &agent.id, Some(choice()))
+        .await
+        .unwrap();
+    assert!(one(&state, &stub.runtime).await.unwrap());
+    let shares = db.collection::<Share>(COLLECTION_NAME);
+    let row = shares.find_one(doc! {}).await.unwrap().unwrap();
+    let card = local_card(db, &row).await.unwrap().unwrap();
+    let legacy = crate::services::assistant_continuation::canonical_digest(
+        &json!({"card":card,"expected_values":true}),
+    );
+    assert_eq!(row.handle_hash, Some(legacy));
+    assert_eq!(
+        card_hash(Some(&card), false, 1),
+        handle_hash(Some(&card.name))
+    );
+    assert_eq!(stub.puts.lock().unwrap()[0]["max_concurrent_runs"], 1);
+    check_local(db, &stub.runtime).await.unwrap();
+    assert!(!one(&state, &stub.runtime).await.unwrap());
+
+    registration::TEST_READY
+        .scope((), async {
+            check_local(db, &stub.runtime).await.unwrap();
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            assert_eq!(stub.puts.lock().unwrap()[1]["max_concurrent_runs"], 20);
+            check_local(db, &stub.runtime).await.unwrap();
+            agent_changed(db, &agent.id).await.unwrap();
+            assert!(!one(&state, &stub.runtime).await.unwrap());
+            assert_eq!(stub.puts.lock().unwrap().len(), 2);
+        })
+        .await;
+    server.abort();
+    readiness::stop_test_replica(db).await;
+    db.drop().await.unwrap();
 }

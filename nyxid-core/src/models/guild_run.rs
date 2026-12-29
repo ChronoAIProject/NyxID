@@ -32,6 +32,8 @@ pub struct Run {
     )]
     pub owner_kind: super::guild_share::OwnerKind,
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<String>,
     pub generation: i64,
     /// The immutable record context when an organization renews its publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]

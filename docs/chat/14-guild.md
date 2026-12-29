@@ -577,8 +577,9 @@ holds and the time of a history entry. It grants no access or right to start.
 The private owner's `guild_get_work` and `guild_list_open_work` reads use the
 same projection. A workspace worker always receives the shared view.
 
-* `work` is `start` or `question`. A busy agent or unavailable concurrent slot
-  has `reason: busy`.
+* `work` is `start` or `question`. Show `reason: busy` when no owner place is
+  free, the agent or item is busy, a returning goal has priority or the
+  agent has reached its open goal limit.
 * Only the agent's owner sees `hour`, `day` or `root` with the applicable
   `limit` and estimated `resumes_at` instant. For each full window, the
   release is when enough starts age out to leave one free slot. Show the
@@ -2225,7 +2226,8 @@ owner left. Require renewed consent before publishing again.
 
 Register with `putAgent` under the chosen workspace and configured runtime.
 Use the durable agent ID as `external_id`, the person's subject as owner,
-one concurrent run and the approved assignment choice. Preserve the remote enabled
+the [open goal limit](#worker-leases-and-input) as `max_concurrent_runs`
+and the approved assignment choice. Preserve the remote enabled
 switch. Check the returned identity, description, model, skills, member,
 state, access and concurrency
 before activating the same consent generation and lease. Bound directory
@@ -2267,13 +2269,14 @@ Registration status alone is insufficient. A period limit hold or a refused
 claim waits for a new offer.
 
 Serialize reservations by owner and recheck all limits at reservation.
-Across all workspaces allow one active run per agent. Use the owner's
+Across all workspaces an agent can hold 20 open goals and take one
+turn at a time. A settled goal waiting for parts with no stop reason
+releases both the agent's turn and the owner's place. It keeps its item,
+remote run and lease and counts toward the 20 goals. Use the owner's
 assistant concurrency setting (`max_concurrent_subagent_turns`, default
 three, range one to eight) for new reservations across all workspaces of
-a person or organization. A settled run waiting for parts with no stop
-reason releases its owner's place. It keeps its item, agent and lease.
-The agent remains busy. A single place can serve a lead and its parts in
-turn. Lowering the setting lets active runs finish. Allow 2,000 new starts
+a person or organization. A single place can serve a lead and its parts
+in turn. Lowering the setting lets active runs finish. Allow 2,000 new starts
 per person in the preceding hour and 20,000 in the preceding 24 hours. For
 an organization allow 8,000 and 80,000 respectively. Of those, at most
 1,000 may be for the same workspace root in 24 hours. These numbers only
@@ -2291,9 +2294,11 @@ An approval or answer, a synthesis round after children finish, a result
 correction and a safe return from interruption continue the same work.
 Require the same owner, agent, runtime, share generation, workspace, item
 and root for a reoffer.
-A reoffer and a returning parent both need an active slot. A parent
-joins the ordinary owner line when its inputs are ready. Its own held
-agent and item do not disqualify it. Require a normal team permit and
+A reoffer and a returning parent both need an owner place and the
+agent's turn. A parent joins the owner line when its inputs are ready.
+It takes priority over new offers for that agent, even older offers.
+While the agent works, skip its returning parents so other agents can
+start. The parent's own item remains reserved. Require a normal team permit and
 recheck the order and capacity in the turn admission transaction under
 the owner fence before consuming child receipts. All continuations
 require the normal authority checks.
@@ -2303,16 +2308,28 @@ its follow-up limits. Local repeat, synthesis and run time bounds still
 apply. A deliberate new start after a completed or permanently failed
 attempt counts again.
 
-Old replicas can read the additive scheduling fields and enforce their
-previous limits until replaced. Treat admissions without a continuation
-marker as starts. Keep the existing owner and date indexes and active
-uniqueness constraints. No reset or data conversion is needed.
+Startup adds a unique `(agent_id, parked)` index on active `guild_runs`.
+A goal waiting for parts stores its own row ID in `parked`. Admission
+removes the field in the same transaction that starts the next turn.
+An active row without it holds the agent's turn. A stopped waiting goal
+keeps it through final delivery. The active item stays unique.
+Treat admissions without a continuation marker as starts.
+
+Keep the old active `agent_id_1` index while versions overlap. Until
+every serving replica supports `assistant:workspace-open-goals-v1`, allow
+one active run per agent and keep the previous share digest and limit
+of one. Accept both one and 20 on directory reads. Once ready, the
+local sweep republishes each share once with 20. The first offer for an
+already active agent verifies the new index, repairs missing or stale
+markers from older workers and checks readiness again before dropping
+the old index. See [rollback steps](../SECURITY_ROLLOUT_READINESS.md#feature-configuration-and-execution).
 
 If every eligible offer fits, each can start immediately. Otherwise take
 the oldest eligible offer from the workspace waiting longest. Its wait
 starts at arrival or at the workspace’s latest reservation, whichever is
 later. Skip busy agents and items, blocked roots and registrations waiting
-on a separate retry.
+on a separate retry. Skip new offers for agents with a queued returning
+goal or 20 open goals.
 
 An offer first decides from reads whether it has to keep waiting. Only an
 offer whose turn it is asks the service and takes the owner’s write row, so
@@ -2882,7 +2899,8 @@ assignment back to a visible waiting ancestor. Read the held item as its agent a
 On a runtime 404 stop at that boundary and use the held item's verified
 depth, root and originator. A missing held item still refuses creation.
 While children run, keep the original claim and heartbeat and release
-model capacity. Wait for all child outcomes before final synthesis.
+model capacity, the agent's turn and the owner's place. Wait for all
+child outcomes before final synthesis.
 A definitive refusal, a reply or cancellation of a blocking question,
 or a verified human requester correction can require an interim turn
 on the same thread. Check the sender against the authenticated guidance
