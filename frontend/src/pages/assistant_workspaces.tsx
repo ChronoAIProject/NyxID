@@ -982,7 +982,9 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const runs = useWorkspacePages({ ...request, view: "runs" }, schema.run);
   const messages = useWorkspacePages({ ...request, view: "messages" }, schema.message);
   const [sent, setSent] = useState<schema.WorkspaceMessage[]>([]);
-  if (!detail.isSuccess) return <Feedback query={detail} />;
+  // One failed read keeps the page and what somebody types in it. A refusal closes both.
+  const refused = detail.error instanceof ApiError && detail.error.status >= 400 && detail.error.status < 500 && detail.error.status !== 429;
+  if (!detail.data || refused) return <Feedback query={detail} />;
   const item = detail.data;
   const worker = item.guidance && who({ type: "agent", id: item.guidance.agent });
   function messageRow(m: schema.WorkspaceMessage) {
@@ -1021,6 +1023,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
     ? item.revisions_requested + 1 : last?.body.round);
   const shownWorker = item.service_wait ? { type: "agent" as const, id: item.service_wait.agent } : item.assignee;
   return <>
+    {detail.isError && <Feedback query={detail} />}
     <header>
       <p className={secondary}>{item.key} · {label(item.local_working ? "working" : workStatus(item))} · {who(shownWorker)}{" "}
         {shownWorker?.type === "agent" && <WorkspaceAgentChat id={shownWorker.id} name={who(shownWorker)} />}

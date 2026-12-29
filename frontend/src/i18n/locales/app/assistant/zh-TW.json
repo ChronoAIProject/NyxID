@@ -1624,6 +1624,7 @@
   "This agent is no longer available. Choose another assignee.": "此智慧體已無法使用。請選擇其他執行者。",
   "This agent is switched off.": "此代理已停用。",
   "This agent needs your approval to use this machine. Choose an access option below.": "這個智慧體需要你的核准才能使用這台機器。請在下方選擇使用方式。",
+  "This agent takes no messages while it works. It gets the new text on its next run.": "此代理程式在工作期間不接收訊息。它會在下次執行時收到新內容。",
   "This also cancels unfinished plan parts.": "未完成的計畫步驟也會一併取消。",
   "This artifact carries no download URL yet": "此產出內容暫無下載 URL",
   "This assignment also has a limit of about {{limit}} in {{seconds}} seconds.": "這項工作還有另一個上限，每 {{seconds}} 秒約為 {{limit}}。",

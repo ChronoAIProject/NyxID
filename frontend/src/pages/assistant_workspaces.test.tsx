@@ -71,6 +71,7 @@ const link = { id: "inv_00000000000000000000000000", role: "member", expires_at:
 const secret = "b".repeat(43);
 let refusal: string;
 let response: number;
+let itemStatus: number;
 let delivery: "none" | "told" | "not_told";
 let stream: ReadableStreamDefaultController<Uint8Array>;
 let signal: AbortSignal | null | undefined;
@@ -133,6 +134,7 @@ beforeEach(() => {
   options = [];
   actions = [];
   response = 200;
+  itemStatus = 200;
   delivery = "none";
   refusal = "already_answered";
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
@@ -196,6 +198,7 @@ beforeEach(() => {
       : { items: [schedule, { ...schedule, id: schedule.id.slice(0, -1) + "2", enabled: false, name: "Paused triage",
         originator: member.slice(0, -1) + "1", switched_off: { reason: "admin", by: person, at: "2026-12-26T14:00:00Z" } }] });
 
+    if (view === "item" && itemStatus !== 200) return Response.json({ error: "unavailable" }, { status: itemStatus });
     if (view === "item") return Response.json({ ...entry, status, resume_run: pausedRun,
       waiting_for: pausedRun ? { type: "authorization", reason: "Work was interrupted" } : undefined, ...planning });
     if (view === "questions" && location.ask && !endpoint.includes("ask=")) {
@@ -553,7 +556,8 @@ it.each([
 
 async function openEdit() {
   location.item = item;
-  planning = { originator: member, revision: 7, edit_work: "active", goal: "Draft", acceptance_criteria: ["First\nline"], ...planning };
+  planning = { originator: member, revision: 7, edit_work: "active", guidance, goal: "Draft",
+    acceptance_criteria: ["First\nline"], ...planning };
   show();
   await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
   return within(await screen.findByRole("dialog", { name: "Edit work" }));
@@ -582,6 +586,66 @@ it("only tells the agent when the new start is not wanted", async () => {
   expect(dialog.getByText("The agent will get the new text and continue working.")).toBeVisible();
   await userEvent.click(dialog.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "edit_work", item, revision: 7, goal: "Draft." }]));
+});
+
+it("does not promise a message to an agent that takes none while it works", async () => {
+  planning = { guidance: undefined };
+  const dialog = await openEdit();
+  await userEvent.click(dialog.getByLabelText("Start again with the new text"));
+  expect(dialog.getByText("This agent takes no messages while it works. It gets the new text on its next run.")).toBeVisible();
+});
+
+it("keeps the draft when the work cannot be read again after a stale edit", async () => {
+  response = 412;
+  refusal = "changed";
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " kept");
+  itemStatus = 503;
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  const retry = await screen.findByRole("button", { name: "Retry", hidden: true });
+  expect(dialog.getByLabelText("Goal")).toHaveValue("Draft kept");
+  itemStatus = 200;
+  planning = { ...planning, revision: 8, goal: "Current goal" };
+  fireEvent.click(retry);
+  expect(await dialog.findByText("Current goal")).toBeVisible();
+  expect(dialog.getByLabelText("Goal")).toHaveValue("Draft kept");
+});
+
+it("closes the work when its next read is refused", async () => {
+  response = 412;
+  refusal = "changed";
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " gone");
+  itemStatus = 404;
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.queryByRole("heading", { name: entry.title })).toBeNull();
+});
+
+it("keeps a draft on Escape and drops it with Back", async () => {
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " later");
+  await userEvent.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const again = within(await screen.findByRole("dialog", { name: "Edit work" }));
+  expect(again.getByLabelText("Goal")).toHaveValue("Draft later");
+  await userEvent.click(again.getByRole("button", { name: "Back" }));
+  await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+  expect(within(await screen.findByRole("dialog", { name: "Edit work" })).getByLabelText("Goal")).toHaveValue("Draft");
+  expect(actions).toEqual([]);
+});
+
+it("says that the work ended while somebody edits it", async () => {
+  response = 412;
+  refusal = "changed";
+  const dialog = await openEdit();
+  await userEvent.type(dialog.getByLabelText("Goal"), " late");
+  planning = { ...planning, revision: 8, status: "completed" };
+  await userEvent.click(dialog.getByRole("button", { name: "Save" }));
+  expect(await dialog.findByText("This action is unavailable at the current stage of work.")).toBeVisible();
+  expect(dialog.getByLabelText("Goal")).toHaveValue("Draft late");
+  expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
 });
 
 it("saves at a newer revision without another look when nobody changed the text", async () => {

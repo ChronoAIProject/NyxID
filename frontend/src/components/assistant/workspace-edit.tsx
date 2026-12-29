@@ -26,7 +26,8 @@ export function WorkspaceEdit({ board, item, allowed, problem }: {
   board: Board; item: Item; allowed: boolean; problem: (error: unknown) => string;
 }) {
   const { t } = useUiTranslation();
-  const [start, setOpened] = useState<Item>();
+  const [open, setOpen] = useState(false);
+  const [start, setStart] = useState<Item>();
   // Progress of the work also raises its revision. Only a changed text needs another look.
   const opened = start && sameText(item, start) ? item : start;
   const [saved, setSaved] = useState<Edit>();
@@ -45,10 +46,14 @@ export function WorkspaceEdit({ board, item, allowed, problem }: {
   const restart = opened?.edit_work === "active" && draft.restart;
   const canSave = allowed && valid && !stale && !submit.isPending && (titleChanged || goalChanged || listChanged);
 
+  function close() {
+    setOpen(false);
+    setStart(undefined);
+  }
   function send(action: Edit) {
     submit.mutate(action, { onSuccess: outcome => {
       if (outcome === "not_told") setSaved(action);
-      else setOpened(undefined);
+      else close();
     } });
   }
   const confirm = form.handleSubmit(() => {
@@ -62,16 +67,18 @@ export function WorkspaceEdit({ board, item, allowed, problem }: {
     form.reset({ title: titleChanged ? draft.title : latest.title, goal: goalChanged ? draft.goal : latest.goal,
       criteria: listChanged ? draft.criteria : latest.criteria, restart: item.edit_work === "active" && draft.restart });
     submit.reset();
-    setOpened(item);
+    setStart(item);
   }
-  return <Dialog open={!!opened} onOpenChange={open => {
+  return <Dialog open={open} onOpenChange={next => {
     if (submit.isPending) return;
-    if (open) {
+    // Escape or a click beside the dialog keeps a draft. Only Back drops it.
+    if (next && (!start || saved || !(titleChanged || goalChanged || listChanged))) {
       submit.reset();
       form.reset(fields(item));
       setSaved(undefined);
+      setStart(item);
     }
-    setOpened(open ? item : undefined);
+    setOpen(next);
   }}>
     {allowed && <DialogTrigger asChild><Button size="sm" variant="ghost">{t("Edit")}</Button></DialogTrigger>}
     <DialogContent className={saved ? undefined : "md:max-w-3xl"}>
@@ -79,16 +86,19 @@ export function WorkspaceEdit({ board, item, allowed, problem }: {
         <DialogTitle>{t("Edit work")}</DialogTitle>
         <DialogDescription>{opened?.edit_work === "paused" ? t("The work stays paused. The agent gets the new text on its next run.")
           : opened?.edit_work !== "active" ? t("The next run uses the new text.")
-          : restart ? t("The agent stops and starts again with the new text.") : t("The agent will get the new text and continue working.")}</DialogDescription>
+          : restart ? t("The agent stops and starts again with the new text.")
+          : opened.guidance ? t("The agent will get the new text and continue working.")
+          : t("This agent takes no messages while it works. It gets the new text on its next run.")}</DialogDescription>
       </DialogHeader>
       {saved ? <>
         <p role="alert">{t("The text was saved, but the agent wasn’t told.")}</p>
         <DialogFooter>
-          <Button variant="ghost" disabled={submit.isPending} onClick={() => setOpened(undefined)}>{t("Close")}</Button>
+          <Button variant="ghost" disabled={submit.isPending} onClick={close}>{t("Close")}</Button>
           <Button variant="primary" disabled={submit.isPending} onClick={() => send(saved)}>{t("Tell the agent again")}</Button>
         </DialogFooter>
       </> : <form className="space-y-4" onSubmit={event => void confirm(event)}>
-        {(failed || stale) && <p role="alert" className="type-secondary text-destructive">
+        {!allowed && <p role="alert" className="type-secondary text-destructive">{t("This action is unavailable at the current stage of work.")}</p>}
+        {allowed && (failed || stale) && <p role="alert" className="type-secondary text-destructive">
           {stale ? t("The work changed. Review the latest version before trying again.") : problem(submit.error)}
         </p>}
         <div className={stale ? "grid gap-4 sm:grid-cols-2" : undefined}>
@@ -116,7 +126,7 @@ export function WorkspaceEdit({ board, item, allowed, problem }: {
           </section>}
         </div>
         <DialogFooter>
-          <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpened(undefined)}>{t("Back")}</Button>
+          <Button type="button" variant="ghost" disabled={submit.isPending} onClick={close}>{t("Back")}</Button>
           <Button type="submit" variant="primary" disabled={!canSave}>{t("Save")}</Button>
         </DialogFooter>
       </form>}

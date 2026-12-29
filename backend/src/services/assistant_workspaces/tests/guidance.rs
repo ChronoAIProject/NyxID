@@ -358,6 +358,46 @@ async fn edit_work_has_nobody_to_tell_once_no_agent_holds_the_run() {
 }
 
 #[tokio::test]
+async fn the_item_offers_a_new_start_only_while_an_agent_holds_the_run() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    membership(&server, person.user, "member").await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":ITEM,"run_id":RUN,"key":"W-1","title":"Notes","goal":"Proofread",
+            "status":"working","originator":MEMBER,"holds":[],"blocked_by":[],"acceptance_criteria":[]
+        })))
+        .mount(&server)
+        .await;
+    let agent = json!({"type":"agent","id":AGENT});
+    // The last read finds no run at all and keeps the offer.
+    for (holder, listens, expected) in [
+        (agent.clone(), true, "active"),
+        (agent, false, "active"),
+        (json!({"type":"member","id":MEMBER}), true, "idle"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/workspaces/{WS}/runs/{RUN}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":RUN,"work_item_id":ITEM,"state":"active","accepts_guidance":listens,"holder":holder
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let query = serde_json::from_value(json!({"workspace":WS,"view":"item","item":ITEM}));
+        let detail = read(&state, person, query.unwrap()).await.unwrap();
+        assert_eq!(detail["edit_work"], expected);
+        assert_eq!(detail["guidance"].is_null(), !listens || expected == "idle");
+    }
+    let query = serde_json::from_value(json!({"workspace":WS,"view":"item","item":ITEM}));
+    let detail = read(&state, person, query.unwrap()).await.unwrap();
+    assert_eq!(detail["edit_work"], "active");
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn edit_work_paused_queues_guidance_and_bounds_the_whole_message() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;

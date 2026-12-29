@@ -2597,6 +2597,9 @@ The item page sends `edit_work` with the item ID, displayed revision, optional
 text changes to `updateWorkItem` with the revision in `If-Match`. Guild
 checks planning rights and refuses closed work. A signed-in planner may
 edit during an open decision. A stale write returns 412 `changed`.
+The item read reports `edit_work` as `active` while an agent holds the
+run (also when that run cannot be read), `paused` for a paused run and
+`idle` when nobody or a person holds it.
 
 Derive distinct keys for the update and [guidance](#messages-to-a-working-agent)
 from one action key. A successful save returns `ok: true` with `agent` set to
