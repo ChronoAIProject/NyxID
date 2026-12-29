@@ -83,9 +83,11 @@ impl Target {
                 });
             }
         }
+        // These appear inside the page's own sentences. A line break could
+        // look like a line that NyxID wrote.
         let read = |v: &Value| {
             v.as_str()
-                .is_some_and(|s| !s.is_empty() && s.chars().count() <= 200)
+                .is_some_and(|s| s.chars().count() <= 200 && name_problem(s).is_none())
         };
         if body.get("name").is_some_and(|n| {
             n.as_str()
@@ -101,7 +103,7 @@ impl Target {
                 let v: CreateRuntime = serde_json::from_value(body.clone()).map_err(|_| "body")?;
                 if v.principal
                     .as_ref()
-                    .is_some_and(|p| p.is_empty() || p.chars().count() > 128)
+                    .is_some_and(|p| p.chars().count() > 128 || name_problem(p).is_some())
                 {
                     return Err("body.principal");
                 }
@@ -111,7 +113,9 @@ impl Target {
                 match &v.delivery {
                     Delivery::Push { url, max_batch } => {
                         let parsed = reqwest::Url::parse(url).map_err(|_| "body.delivery.url")?;
+                        // The parser drops line breaks that the page would show.
                         if url.len() > 2048
+                            || name_problem(url).is_some()
                             || parsed.scheme() != "https"
                             || !parsed.username().is_empty()
                             || parsed.password().is_some()
@@ -138,7 +142,8 @@ impl Target {
             }
             Self::PutConnection { runtime_id, .. } => {
                 if let RuntimeRef::External { external_id } = runtime_id
-                    && (external_id.is_empty() || !schema::valid_department_text(external_id, 200))
+                    && (name_problem(external_id).is_some()
+                        || !schema::valid_department_text(external_id, 200))
                 {
                     return Err("runtime_id.external_id");
                 }

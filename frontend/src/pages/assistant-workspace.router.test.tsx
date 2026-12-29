@@ -1085,7 +1085,7 @@ describe("workspace setup requests", () => {
   });
 
   it.each([
-    ["missing computer", { ...connection, runtime: { source: "missing" } }, /desk.*can’t approve/i],
+    ["missing computer", { ...connection, runtime: { source: "missing" }, unreadable: ["runtime"] }, /desk isn’t registered yet.*can’t approve/i],
     ["missing digest", computer, /can’t approve/i],
   ] as const)("blocks approval for a %s but still allows decline", async (reason, entry, message) => {
     review.requests = [computer, entry];

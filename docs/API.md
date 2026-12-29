@@ -10833,6 +10833,8 @@ Only `putConnection` also accepts `{"external_id":"…"}` as `runtime_id`.
 It selects an earlier `createRuntime` with that external ID, otherwise
 the owner’s existing runtime. A later registration is invalid. A missing
 runtime leaves the request waiting until the person can review it.
+IDs, `principal`, `spend_reporter` and the delivery URL are one line with
+a visible character.
 
 The 201 receipt contains `id`, `url`, `status` and `expires_at`. Open `url`
 for the owner. A request waits up to 24 hours. During delivery, `expires_at`
@@ -10840,7 +10842,8 @@ is the deadline for the first unresolved entry. Each entry must start less
 than seven days after approval. An entry in progress has seven days from
 its first token, with no retries in the final hour. A retry does not extend
 either deadline. If delivery times out, retention starts at the missed deadline.
-NyxID keeps the result for seven days from completion or decline.
+NyxID keeps the result for seven days from completion, decline or the
+last answer that arrived.
 `GET /api/v1/workspace-requests/{id}` adds `results` in submission order.
 Each has `operation`, `status`, `answer` (the full service
 response or null) and `error` (the refusal code or null). Each GET checks
@@ -10875,9 +10878,13 @@ Only a first-party human session can use these private, uncached routes.
   include `workspace_name` beside a workspace ID and `runtime_name` beside
   a direct runtime ID. An external reference has a `runtime` with source
   `new`, `owned` or `missing`. An owned runtime includes its ID and name.
+  `missing` means the owner has no such runtime. If the lookup itself
+  fails, `runtime` is absent.
   Department updates include `current_revision` and `department_name`.
   If a target cannot be read safely, the entry lists its kind in
   `unreadable` (`workspace`, `runtime` or `department`, omitted when empty).
+  Names are read with the owner's own sign-in. Even a workspace administrator
+  cannot connect another member's private computer by its ID on this page.
   The request stays waiting without a digest. The owner can reload or
   decline it. The page receives no service answers.
 * `POST /api/v1/assistant/nyxagent/workspaces/requests/{id}/decide` takes

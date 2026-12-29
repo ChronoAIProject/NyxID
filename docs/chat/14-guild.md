@@ -920,6 +920,7 @@ body bytes, return link and later results together in `workspace_requests`.
 Render the review from the sealed bytes. Resolve external IDs only from a
 preceding registration or the signed-in person’s own runtime. Read workspace,
 runtime and department names with the owner’s sign-in and verify the IDs.
+Read each workspace once and all other targets concurrently.
 Bind the names and current department revision into the review digest.
 An unreadable target blocks approval until a fresh review succeeds. Only
 a verified revision mismatch ends review. Resolve the targets again and
@@ -945,7 +946,8 @@ passes before the next entry starts, keep all completed answers and
 fail with `approval_expired`. Stop immediately on a definite refusal.
 Reads and the sweep enforce the active deadline. Cleanup works even
 without the original deployment or an active owner. Set the TTL deadline
-seven days after the active deadline, completion or an owner stop.
+seven days after the active deadline, completion or an owner stop. An
+answer that arrives after the cutoff counts as completion.
 Late cleanup never restarts retention. Never dispatch later entries after
 a refusal or an unknown outcome. Guild checks access at each attempt.
 It refuses approved department updates that raise or remove ceilings,

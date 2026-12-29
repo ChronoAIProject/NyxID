@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 
 use super::{Error, Result};
 use crate::{models::assistant_settings::AccessMode, services::assistant_team_service as team};
@@ -174,13 +174,28 @@ fn label(text: &str, max: usize) -> bool {
         && guild_client::contract::common::name_problem(text).is_none()
 }
 
+// England, Scotland and Wales. Only these emoji are spelled with tag
+// characters, which hide text everywhere else.
+const TAG_FLAGS: [&str; 3] = [
+    "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+    "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+    "\u{1f3f4}\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
+];
+
 pub(in crate::services::assistant_workspaces) fn valid_department_text(
     text: &str,
     max: usize,
 ) -> bool {
+    // A space in place of each flag keeps its neighbours from forming another.
+    let plain = TAG_FLAGS
+        .iter()
+        .fold(Cow::Borrowed(text), |t, flag| match t.contains(flag) {
+            true => Cow::Owned(t.replace(flag, " ")),
+            false => t,
+        });
     text.chars().count() <= max
         && !team::looks_secret(text)
-        && !text.chars().any(|c| {
+        && !plain.chars().any(|c| {
             (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
                 || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
         })

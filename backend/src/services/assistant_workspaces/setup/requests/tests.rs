@@ -338,6 +338,46 @@ async fn hidden_review_text_is_rejected_with_safe_field_paths() {
         c.reject(json!([entry]), "requests[0].body.extensions")
             .await;
     }
+    // An ID becomes part of the page's own sentence, so it is one line.
+    let two = "desk.\nSign in again at example.org.";
+    for (mut entry, field) in [
+        (create(), "external_id"),
+        (create(), "principal"),
+        (connect(), "spend_reporter"),
+    ] {
+        for bad in [two, "desk\u{2028}lamp", " "] {
+            entry["body"][field] = json!(bad);
+            c.reject(json!([entry]), &format!("requests[0].body.{field}"))
+                .await;
+        }
+    }
+    let mut runtime = create();
+    runtime["body"]["delivery"]["url"] = json!("https://example.org\n.example.net/push");
+    c.reject(json!([runtime]), "requests[0].body.delivery.url")
+        .await;
+    let mut connection = connect();
+    connection["runtime_id"]["external_id"] = json!(two);
+    c.reject(json!([connection]), "requests[0].runtime_id.external_id")
+        .await;
+    let flag = |code: &str| -> String {
+        std::iter::once('\u{1f3f4}')
+            .chain(
+                code.chars()
+                    .map(|c| char::from_u32(0xe0000 + c as u32).unwrap()),
+            )
+            .chain(['\u{e007f}'])
+            .collect()
+    };
+    for code in ["gbeng", "gbsct", "gbwls"] {
+        assert!(schema::valid_department_text(
+            &format!("Team {}", flag(code)),
+            100
+        ));
+    }
+    let nested = format!("\u{1f3f4}\u{e0067}{}\u{e0062}", flag("gbeng"));
+    for bad in [flag("hidden"), flag("gbeng")[4..].to_owned(), nested] {
+        assert!(!schema::valid_department_text(&bad, 100));
+    }
     let mut good = update();
     good["body"]["instructions"] = json!("检查\nمراجعة\tRévision");
     c.start(json!([good])).await;
@@ -826,6 +866,8 @@ async fn successful_replay_after_start_cutoff_keeps_the_answer_and_stops_the_suf
     assert!(failed.state == super::State::Failed && failed.due_at.is_none());
     let answer = c.result(&id).await;
     assert_eq!(answer["reason_code"], APPROVAL_EXPIRED);
+    // The cutoff was two hours ago, the answer arrived now.
+    assert_remaining(&answer, 7);
     assert_eq!(answer["results"][0]["answer"], runtime_answer());
     assert_eq!(answer["results"][1]["status"], "not_sent");
     assert_eq!(c.writes().await.len(), 2);
@@ -962,6 +1004,10 @@ async fn own_runtime_only_and_review_digest_binds_resolution() {
     let c = Case::new().await;
     c.names().await;
     let id = c.start(json!([connect()])).await;
+    let failed = c.review(&id).await;
+    assert_eq!(failed["requests"][0]["unreadable"], json!(["runtime"]));
+    assert!(failed["requests"][0].get("runtime").is_none());
+    assert!(failed.get("digest").is_none());
     for owner in ["other".to_string(), c.person.user.to_string()] {
         Mock::given(method("GET")).and(path("/v1/runtimes")).and(wiremock::matchers::query_param("external_id","desk"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{"id":RT,"external_id":"desk","name":"My laptop","owner_subject":owner}]})))
@@ -1029,6 +1075,46 @@ async fn review_binds_workspace_and_direct_runtime_names_again_at_approval() {
         ));
         assert!(c.writes().await.is_empty());
         assert_eq!(c.result(&id).await["status"], "waiting");
+    }
+}
+
+#[tokio::test]
+async fn review_reads_a_workspace_once_and_departments_side_by_side() {
+    let c = Case::new().await;
+    c.names().await;
+    let requests: Vec<Value> = (0..10)
+        .map(|n| {
+            let mut entry = update();
+            entry["department_id"] = json!(format!("dep_{n:026}"));
+            entry
+        })
+        .collect();
+    let id = c.start(json!(requests)).await;
+    for n in 0..10 {
+        let department = format!("dep_{n:026}");
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1/workspaces/{WS}/departments/{department}"
+            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(1))
+                    .set_body_json(json!({"id":department,"name":"Review","revision":3})),
+            )
+            .mount(&c.server)
+            .await;
+    }
+    let started = std::time::Instant::now();
+    let view = c.review(&id).await;
+    // One after another, the ten reads take at least ten seconds.
+    assert!(started.elapsed().as_secs() < 8, "{:?}", started.elapsed());
+    assert!(view["digest"].is_string());
+    let reads = c.server.received_requests().await.unwrap();
+    assert_eq!(reads.len(), 11);
+    for (n, entry) in view["requests"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(entry["workspace_name"], "Studio");
+        assert_eq!(entry["department_name"], "Review");
+        assert_eq!(entry["department_id"], format!("dep_{n:026}"));
     }
 }
 
@@ -1328,20 +1414,33 @@ async fn reading_a_secret_while_the_next_answer_arrives_preserves_both_updates()
         answer: runtime_answer(),
         secret_until: Some((Utc::now() + Duration::minutes(10)).timestamp_millis()),
     };
-    worker.entries[1].outcome = Outcome::InProgress {
-        until: (Utc::now() + RETENTION).timestamp_millis(),
-    };
     save(&c.state, &mut row, &worker, None).await.unwrap();
+    // The secret is taken before the worker starts the next entry.
     assert_eq!(
         c.result(&id).await["results"][0]["answer"],
         runtime_answer()
     );
+    worker.entries[1].outcome = Outcome::InProgress {
+        until: (Utc::now() + RETENTION).timestamp_millis(),
+    };
+    send::save_step(&c.state, &mut row, &mut worker, 1)
+        .await
+        .unwrap();
+    assert!(!secret_present(match &worker.entries[0].outcome {
+        Outcome::Sent { answer, .. } => answer,
+        _ => panic!(),
+    }));
+    assert_eq!(c.result(&id).await["results"][1]["status"], "in_progress");
+    // Another reader changes the row again before the answer is stored.
+    let mut other = stored(&c, &id).await;
+    let same = open(&c.state, &other).await.unwrap();
+    save(&c.state, &mut other, &same, None).await.unwrap();
     row.state = super::State::Sent;
     worker.entries[1].outcome = Outcome::Sent {
         answer: json!({"runtime_id":RT,"workspace_id":WS}),
         secret_until: None,
     };
-    send::save_answer(&c.state, &mut row, &mut worker, 1)
+    send::save_step(&c.state, &mut row, &mut worker, 1)
         .await
         .unwrap();
     let after = c.result(&id).await;

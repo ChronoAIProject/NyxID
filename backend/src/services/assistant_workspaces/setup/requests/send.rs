@@ -283,9 +283,9 @@ async fn attempt(
     })
 }
 
-// A reader can consume an earlier secret during the HTTP call. Keep the
-// definite answer and the reader's changes under the same worker lease.
-pub(super) async fn save_answer(
+// A reader can take an earlier secret at any moment while the list is being
+// sent. Keep this step and the reader's changes under the same worker lease.
+pub(super) async fn save_step(
     state: &AppState,
     row: &mut Approval,
     data: &mut Payload,
@@ -303,7 +303,7 @@ pub(super) async fn save_answer(
         let mut latest = open(state, &current).await?;
         if !matches!(
             latest.entries.get(index).map(|e| &e.outcome),
-            Some(Outcome::InProgress { .. })
+            Some(Outcome::NotSent | Outcome::InProgress { .. })
         ) {
             return Err(Error::Conflict);
         }
@@ -329,7 +329,7 @@ async fn deliver(state: &AppState, mut row: Approval) -> Result<()> {
         }
         let now = Utc::now();
         if refresh_sending(&mut row, &mut data, now.timestamp_millis())? {
-            return save(state, &mut row, &data, None).await;
+            return save_step(state, &mut row, &mut data, index).await;
         }
         let first_token = if first {
             // Sign under the lease. A pause during signing or a lost checkpoint
@@ -337,16 +337,16 @@ async fn deliver(state: &AppState, mut row: Approval) -> Result<()> {
             let until = (now + RETENTION).timestamp_millis();
             let token = issue(state, &row, detail.clone(), until)?;
             if refresh_sending(&mut row, &mut data, Utc::now().timestamp_millis())? {
-                return save(state, &mut row, &data, None).await;
+                return save_step(state, &mut row, &mut data, index).await;
             }
             data.entries[index].outcome = Outcome::InProgress { until };
             set_deadline(&mut row, now + RETENTION);
-            save(state, &mut row, &data, None).await?;
+            save_step(state, &mut row, &mut data, index).await?;
             Some(token)
         } else {
             if now + REPLAY_MARGIN >= row.expires_at {
                 row.due_at = Some(bson::DateTime::from_chrono(row.expires_at));
-                return save(state, &mut row, &data, None).await;
+                return save_step(state, &mut row, &mut data, index).await;
             }
             None
         };
@@ -390,15 +390,19 @@ async fn deliver(state: &AppState, mut row: Approval) -> Result<()> {
                         .saturating_add(delay.max(15000))
                         .min(row.expires_at.timestamp_millis()),
                 ));
-                return save(state, &mut row, &data, None).await;
+                return save_step(state, &mut row, &mut data, index).await;
             }
             _ => return Err(Error::Changed),
         }
         data.entries[index].outcome = result?;
-        if row.state == State::Sending {
-            refresh_sending(&mut row, &mut data, Utc::now().timestamp_millis())?;
+        if row.state == State::Sending
+            && refresh_sending(&mut row, &mut data, Utc::now().timestamp_millis())?
+        {
+            // The cutoff can lie days back. The requester gets the usual time
+            // to fetch an answer that arrived just now.
+            finish(&mut row, State::Failed, Utc::now());
         }
-        save_answer(state, &mut row, &mut data, index).await?;
+        save_step(state, &mut row, &mut data, index).await?;
         if row.state != State::Sending {
             return Ok(());
         }

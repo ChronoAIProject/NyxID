@@ -1,6 +1,8 @@
 use super::*;
+use futures::future::try_join_all;
 use guild_client::contract::common::{ExternalIdQuery, HIGHEST};
 use operations::Resource;
+use std::collections::HashMap;
 
 #[derive(Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
@@ -47,14 +49,50 @@ async fn name(
         .map(|r| r.name))
 }
 
-async fn resolve(state: &AppState, person: Person, entry: &mut Entry) -> Result<()> {
+fn workspace(entry: &Entry) -> Option<&WorkspaceId> {
+    match &entry.target {
+        Target::PutConnection { workspace_id, .. }
+        | Target::CreateDepartment { workspace_id }
+        | Target::UpdateDepartment { workspace_id, .. } => Some(workspace_id),
+        _ => None,
+    }
+}
+
+// A slow workspace service must not hold back Decline once per target. Read
+// each workspace once and everything else side by side.
+async fn resolve_all(state: &AppState, person: Person, entries: &mut [Entry]) -> Result<()> {
+    let ids: HashMap<String, WorkspaceId> = entries
+        .iter()
+        .filter_map(workspace)
+        .map(|id| (id.as_str().to_owned(), id.clone()))
+        .collect();
+    let names: HashMap<String, Option<String>> =
+        try_join_all(ids.into_iter().map(|(key, id)| async move {
+            let call = operations::call(state, "getWorkspace", Some(&id), None)?;
+            let name = name(state, person, call, &key).await?;
+            Ok::<_, Error>((key, name))
+        }))
+        .await?
+        .into_iter()
+        .collect();
+    try_join_all(
+        entries
+            .iter_mut()
+            .map(|entry| resolve(state, person, entry, &names)),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn resolve(
+    state: &AppState,
+    person: Person,
+    entry: &mut Entry,
+    names: &HashMap<String, Option<String>>,
+) -> Result<()> {
     let mut unreadable = Vec::new();
-    if let Target::PutConnection { workspace_id, .. }
-    | Target::CreateDepartment { workspace_id }
-    | Target::UpdateDepartment { workspace_id, .. } = &entry.target
-    {
-        let call = operations::call(state, "getWorkspace", Some(workspace_id), None)?;
-        match name(state, person, call, workspace_id.as_str()).await? {
+    if let Some(id) = workspace(entry) {
+        match names.get(id.as_str()).cloned().flatten() {
             Some(name) => entry.review["workspace_name"] = json!(name),
             None => unreadable.push("workspace"),
         }
@@ -97,19 +135,24 @@ async fn resolve(state: &AppState, person: Person, entry: &mut Entry) -> Result<
                 items: Vec<Runtime>,
             }
             let owner = person.user.to_string();
-            let owned = read::<Page>(state, person, call).await?.and_then(|page| {
+            let found = read::<Page>(state, person, call).await?.map(|page| {
                 page.items.into_iter().find(|r| {
                     r.owner_subject.as_ref() == Some(&owner)
                         && r.external_id.as_ref() == Some(external_id)
                 })
             });
-            entry.review["runtime"] = match owned {
-                Some(r) if label(&r.name) => json!({"source":"owned","name":r.name,"id":r.id}),
-                _ => {
-                    unreadable.push("runtime");
-                    json!({"source":"missing"})
+            // Only a complete answer without this computer means that it is
+            // not registered. All other cases are a failed read.
+            match found {
+                Some(Some(r)) if label(&r.name) => {
+                    entry.review["runtime"] = json!({"source":"owned","name":r.name,"id":r.id});
                 }
-            };
+                Some(None) => {
+                    unreadable.push("runtime");
+                    entry.review["runtime"] = json!({"source":"missing"});
+                }
+                _ => unreadable.push("runtime"),
+            }
         }
         Target::UpdateDepartment {
             workspace_id,
@@ -228,9 +271,9 @@ pub(super) async fn decide(
         row.state = State::Declined;
         "workspace_request_declined"
     } else {
+        resolve_all(state, person, &mut data.entries).await?;
         let mut changed = false;
-        for entry in &mut data.entries {
-            resolve(state, person, entry).await?;
+        for entry in &data.entries {
             if let Target::UpdateDepartment { revision, .. } = &entry.target
                 && let Some(current) = entry.review["current_revision"].as_u64()
                 && current != revision.0

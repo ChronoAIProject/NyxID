@@ -25,10 +25,10 @@ function reviewWarning(entry: WorkspaceRequest["requests"][number], number: numb
   if (unreadable?.includes("workspace")) {
     messages.push(t("Could not read workspace {{id}} for request {{number}}.", { id: entry.workspace_id, number }));
   }
-  if (unreadable?.includes("runtime")) {
-    messages.push(t("Could not read computer {{id}} for request {{number}}.", { id: computer, number }));
-  } else if (entry.runtime?.source === "missing") {
+  if (entry.runtime?.source === "missing") {
     messages.push(t("Computer {{computer}} isn’t registered yet. You can’t approve any requests until it is.", { computer }));
+  } else if (unreadable?.includes("runtime")) {
+    messages.push(t("Could not read computer {{id}} for request {{number}}.", { id: computer, number }));
   }
   if (unreadable?.includes("department")) {
     messages.push(t("Could not read department {{id}} for request {{number}}.", { id: entry.department_id, number }));
