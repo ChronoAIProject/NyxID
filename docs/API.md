@@ -10809,6 +10809,8 @@ Repeating the same submission returns its receipt. Different input under
 the same key returns 409. The limit is ten new requests per person per
 rolling hour and five waiting per person and caller. Invalid input returns
 400 with `problems` including a path such as `requests[1].body.name`.
+For body fields, [`expected`](chat/14-guild.md#workspace-setup-requests)
+lists the type, choices or limits from the operation's contract.
 
 Each entry takes an `operation`, the fields below and a `body` object that
 matches the corresponding Guild contract. Text, including external IDs, push

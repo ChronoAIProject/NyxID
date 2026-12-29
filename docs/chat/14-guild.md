@@ -927,9 +927,11 @@ Require Workspaces, setup, NyxAgent, Guild, the
 one person. No conversation, model turn or agent decision is involved.
 
 For a missing or invalid body field, the app receives its indexed path
-and the expected type or choices from the operation's contract. For an
-unknown field the response names the containing object and lists its
-allowed fields. It never repeats submitted values or unknown keys.
+and the operation's type, choices or limits in `expected`. When an optional
+field rejects `null`, the path names the field to omit. An invalid member
+type points to `members[i].type`. For an unknown field the path names the
+containing object and `expected.allowed_fields` lists its fields. The
+response never repeats submitted values or unknown keys.
 
 Reject Unicode tag characters (U+E0000 through U+E007F), bidirectional
 formatting controls and control characters other than tabs, carriage returns

@@ -220,3 +220,13 @@ async fn null_department_limit() {
         assert_eq!(expected["type"], limit["type"][0]);
     }
 }
+
+#[tokio::test]
+async fn clearing_a_limit_does_not_hide_an_unknown_field() {
+    let c = Case::new().await;
+    let mut request = update();
+    request["body"]["limits"] = json!({"max_depth":null,"private-key":"private-value"});
+    let expected = c.refusal(request, "limits", "unknown_field").await;
+    let properties = properties::<UpdateDepartment>();
+    check_fields(&expected, std::slice::from_ref(&properties["limits"]));
+}

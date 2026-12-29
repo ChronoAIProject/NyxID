@@ -55,6 +55,27 @@ fn reviewable(value: &Value) -> bool {
     }
 }
 
+// Creation and rotation omit absent options when serialized. On updates
+// an explicit null can clear a limit and must still match the schema.
+fn omit_nulls(spec: &mut Value) {
+    if let Some([choice, null]) = spec["anyOf"].as_array().map(Vec::as_slice)
+        && null["type"] == "null"
+    {
+        *spec = choice.clone();
+    }
+    if let Some([kind, null]) = spec["type"].as_array().map(Vec::as_slice)
+        && null == "null"
+    {
+        spec["type"] = kind.clone();
+    }
+    if let Some(fields) = spec.get_mut("properties").and_then(Value::as_object_mut) {
+        fields.values_mut().for_each(omit_nulls);
+    }
+    if let Some(choices) = spec.get_mut("oneOf").and_then(Value::as_array_mut) {
+        choices.iter_mut().for_each(omit_nulls);
+    }
+}
+
 impl Target {
     pub(super) fn operation(&self) -> &'static str {
         match self {
@@ -78,30 +99,13 @@ impl Target {
             Self::UpdateDepartment { .. } => generator.subschema_for::<UpdateDepartment>(),
         }
         .into();
-        let props = &mut spec["properties"];
-        if let Some(visibility) = props.get_mut("visibility")
-            && let Some(choices) = visibility["anyOf"].as_array()
-            && let Some(non_null) = choices.iter().find(|v| v["type"] != "null")
-        {
-            *visibility = non_null.clone();
-        }
-        for key in ["delivery", "leader"] {
-            if let Some(item) = props.get_mut(key)
-                && let Some(variants) = item["oneOf"].as_array()
-            {
-                *item = variants
-                    .iter()
-                    .find(|v| v["properties"]["type"]["const"] == body[key]["type"])
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let kinds = variants
-                            .iter()
-                            .map(|v| &v["properties"]["type"]["const"])
-                            .collect::<Vec<_>>();
-                        json!({"type":"object","required":["type"],
-                            "properties":{"type":{"type":"string","enum":kinds}}})
-                    });
-            }
+        if matches!(
+            self,
+            Self::CreateRuntime {}
+                | Self::CreateDepartment { .. }
+                | Self::RotateRuntimeSecret { .. }
+        ) {
+            omit_nulls(&mut spec);
         }
         let (field, reason) = if field == "body" || (field == "body.limits" && reviewable(body)) {
             schema::shape_error(body, &spec)
@@ -116,12 +120,12 @@ impl Target {
             path.push('.');
             path.push_str(&field);
         }
-        let mut expected = schema::expectation(&spec, &field);
+        let mut expected = schema::expectation(&spec, &field, body);
         if let Some(types) = expected["type"].as_array() {
             expected["type"] = types[0].clone();
         }
         if field == "scopes" {
-            expected["items"] = schema::expectation(&spec, "scopes[]");
+            expected["items"] = schema::expectation(&spec, "scopes[]", body);
         }
         Error::RequestBody {
             path,
@@ -227,7 +231,7 @@ impl Target {
                 let v: CreateDepartment =
                     serde_json::from_value(body.clone()).map_err(|_| "body")?;
                 if v.leader.agent().is_none() {
-                    return Err("body.leader");
+                    return Err("body.leader.type");
                 }
                 if v.routing == Routing::Unknown {
                     return Err("body.routing");
@@ -244,7 +248,7 @@ impl Target {
                     .as_ref()
                     .is_some_and(|leader| leader.agent().is_none())
                 {
-                    return Err("body.leader");
+                    return Err("body.leader.type");
                 }
                 if v.routing == Some(Routing::Unknown) {
                     return Err("body.routing");

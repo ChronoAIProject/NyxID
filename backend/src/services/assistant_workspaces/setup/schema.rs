@@ -254,7 +254,7 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
     if !path.is_empty() && !path.starts_with("plan.") && schema["properties"].get(path).is_none() {
         item = &item["properties"]["plan"];
     }
-    reply["expected"] = expectation(item, path);
+    reply["expected"] = expectation(item, path, &Value::Null);
     if path.is_empty() {
         reply["path"] = json!("arguments");
     }
@@ -320,12 +320,52 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
     reply
 }
 
-pub(super) fn expectation(mut item: &Value, path: &str) -> Value {
+fn tagged_variants(item: &Value) -> Option<&[Value]> {
+    let choices = item["oneOf"].as_array()?;
+    (!choices.is_empty()
+        && choices
+            .iter()
+            .all(|v| v["properties"]["type"]["const"].is_string()))
+    .then_some(choices)
+}
+
+fn matching_variant<'a>(choices: &'a [Value], value: &Value) -> Option<&'a Value> {
+    let tag = value["type"].as_str()?;
+    choices
+        .iter()
+        .find(|v| v["properties"]["type"]["const"] == tag)
+}
+
+fn tag_schema(choices: &[Value]) -> Value {
+    let tags = choices
+        .iter()
+        .map(|v| &v["properties"]["type"]["const"])
+        .collect::<Vec<_>>();
+    json!({"type":"string","enum":tags})
+}
+
+pub(super) fn expectation(mut item: &Value, path: &str, mut value: &Value) -> Value {
     for field in path.split('.').filter(|s| !s.is_empty()) {
-        if let Some((key, _)) = field.split_once('[') {
+        if let Some((key, index)) = field.split_once('[') {
             item = &item["properties"][key]["items"];
+            value = index
+                .trim_end_matches(']')
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| value[key].get(i))
+                .unwrap_or(&Value::Null);
+        } else if field == "type"
+            && let Some(choices) = tagged_variants(item)
+        {
+            return tag_schema(choices);
         } else {
             item = &item["properties"][field];
+            value = &value[field];
+        }
+        if let Some(choices) = tagged_variants(item)
+            && let Some(variant) = matching_variant(choices, value)
+        {
+            item = variant;
         }
     }
     let mut expected = json!({});
@@ -351,14 +391,39 @@ pub(super) fn expectation(mut item: &Value, path: &str) -> Value {
     if let Some(fields) = item["properties"].as_object() {
         expected["allowed_fields"] = json!(fields.keys().collect::<Vec<_>>());
     }
-    if let Some(choices) = item["oneOf"].as_array().filter(|c| !c.is_empty()) {
-        if choices.iter().all(|v| v["const"].is_string()) {
-            expected["type"] = json!("string");
-            expected["enum"] = json!(choices.iter().map(|v| &v["const"]).collect::<Vec<_>>());
-        } else if choices.iter().all(|v| v["type"] == "object") {
-            expected["type"] = json!("object");
-            expected["required"] = choices[0]["required"].clone();
+    if let Some(choices) = tagged_variants(item) {
+        let fields: std::collections::BTreeSet<_> = choices
+            .iter()
+            .filter_map(|v| v["properties"].as_object())
+            .flat_map(|p| p.keys())
+            .collect();
+        let mut required = choices[0]["required"].clone();
+        if let Some(keys) = required.as_array_mut() {
+            for choice in &choices[1..] {
+                keys.retain(|key| {
+                    choice["required"]
+                        .as_array()
+                        .is_some_and(|other| other.contains(key))
+                });
+            }
         }
+        expected["type"] = json!("object");
+        expected["allowed_fields"] = json!(fields);
+        expected["required"] = required;
+        expected["properties"]["type"] = tag_schema(choices);
+    } else if let Some(choices) = item["oneOf"].as_array()
+        && choices.iter().all(|v| v["type"] == "string")
+    {
+        let values = choices
+            .iter()
+            .flat_map(|v| {
+                v.get("const")
+                    .into_iter()
+                    .chain(v["enum"].as_array().into_iter().flatten())
+            })
+            .collect::<Vec<_>>();
+        expected["type"] = json!("string");
+        expected["enum"] = json!(values);
     }
     expected
 }
@@ -406,6 +471,21 @@ pub(super) fn shape_error(args: &Value, spec: &Value) -> (String, &'static str) 
                 format!("{path}.{key}")
             }
         };
+        if value.is_object()
+            && let Some(choices) = tagged_variants(spec)
+        {
+            if let Some(choice) = matching_variant(choices, value) {
+                return locate(value, choice, path);
+            }
+            return (
+                field("type"),
+                if value.get("type").is_some() {
+                    "invalid_value"
+                } else {
+                    "missing_field"
+                },
+            );
+        }
         if let (Some(fields), Some(object)) = (spec["properties"].as_object(), value.as_object()) {
             for key in spec["required"]
                 .as_array()
