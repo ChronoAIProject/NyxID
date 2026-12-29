@@ -736,17 +736,10 @@ pub(in crate::services::assistant_workspaces) async fn execute(
     };
     if matches!(
         s.kind.as_str(),
-        "department" | "coordinator" | "goal" | "department_membership"
+        "department" | "goal" | "department_membership"
     ) {
         let required = super::super::setup::apply::dependencies(w.plan, s);
-        Box::pin(workers(
-            w,
-            &ws,
-            &member,
-            &required,
-            s.kind == "coordinator" && w.plan.appoints(),
-        ))
-        .await?;
+        Box::pin(workers(w, &ws, &member, &required, false)).await?;
     }
     match s.kind.as_str() {
         "department_membership" => hire::join(w, ticket, &ws, s).await,
@@ -780,7 +773,19 @@ pub(in crate::services::assistant_workspaces) async fn execute(
         "department" => Box::pin(department(w, ticket, &ws, s)).await,
         "coordinator" => {
             let target = agent(w, &w.plan.coordinator)?;
-            if place["coordinator"] == target.as_str() {
+            // A live match still needs the reviewed registration, but only
+            // a new appointment needs permission to start work.
+            let appointed = place["coordinator"] == target.as_str();
+            let required = super::super::setup::apply::dependencies(w.plan, s);
+            Box::pin(workers(
+                w,
+                &ws,
+                &member,
+                &required,
+                !appointed && w.plan.appoints(),
+            ))
+            .await?;
+            if appointed {
                 crate::services::guild::coordinator_changed(w.state, ws.as_str()).await;
                 return Ok(target.to_string());
             }

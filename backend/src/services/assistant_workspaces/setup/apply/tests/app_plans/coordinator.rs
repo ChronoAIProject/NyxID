@@ -800,3 +800,56 @@ async fn mixed_appointment_waits_for_publication_after_a_workspace_update() {
     assert_eq!(done["progress"]["status"], "complete");
     assert_eq!(progress_step(&done, "hire_ready", None)["status"], "done");
 }
+
+#[tokio::test]
+async fn lost_appointment_reply_needs_no_new_permission_to_start_work() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    guild::ensure_indexes(&f.state.db).await.unwrap();
+    studio(&f, &records);
+    let card = review(&f, person, &appoint()).await;
+    open_coordinator_role(&f, person, &card).await;
+    let (head, plan, payload, slot) = Box::pin(advance_to(&f, person, &card, "coordinator")).await;
+    let run = head.creation.as_ref().unwrap();
+    records.lock().unwrap().lose_appointment = true;
+    let w = Work {
+        state: &f.state,
+        person,
+        head: &head,
+        payload: &payload,
+        plan: &plan,
+        run,
+    };
+    Box::pin(execute(&w, slot)).await.unwrap();
+    let waiting = store::current(&f.state.db, &f.owner, &head.id)
+        .await
+        .unwrap();
+    assert!(
+        waiting.creation.as_ref().unwrap().steps[slot]
+            .retry
+            .is_some()
+    );
+    assert_eq!(
+        records.lock().unwrap().place["coordinator"],
+        json!(remote(run, 0))
+    );
+    records.lock().unwrap().start_decision = Some(json!({"allowed":false,"obstacles":[]}));
+    Box::pin(drive(&f.state, &waiting)).await.unwrap();
+    let after = signed(&f, person, &head.id, Request::Read(None))
+        .await
+        .unwrap();
+    let v = templates::vacancies(&f.state, &f.owner, WS).await.unwrap();
+    assert_eq!(
+        records
+            .lock()
+            .unwrap()
+            .writes
+            .iter()
+            .filter(|p| p.ends_with(WS))
+            .count(),
+        1
+    );
+    assert_eq!(progress_step(&after, "coordinator", None)["status"], "done");
+    assert_eq!(after["progress"]["status"], "complete");
+    assert_eq!(v, json!([]));
+}

@@ -1086,7 +1086,10 @@ review. Recheck membership, role, destination and the reviewed registration
 before applying.
 After the share is active with `read_and_create`, appoint the exact published
 agent with the reviewed revision and acknowledgement of full workspace
-visibility. Recover a lost response by checking the intended appointment.
+visibility. The worker checks permission to start new work before writing
+the appointment. After a lost reply it first checks the live coordinator
+against the published agent ID. A match records the appointment even if
+permission to start work has since changed.
 A competing change cannot authorize another replacement. Once appointed,
 verify that the same published agent still coordinates that workspace.
 A new name or later revision does not undo the receipt or block completion.
