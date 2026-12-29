@@ -1098,6 +1098,12 @@ grant has ended and stopping is done. For other unknown values show **Unavailabl
 On the page and in chat, keep **Unlink** available for an active link and
 **Stop taking work** for a reported active grant, even with unfamiliar access.
 
+Before agent selection, explain when an administrator must connect CMA or
+when the connection is disabled. Keep stop and unlink available. Offer
+**Connect CMA** to workspace owners and administrators for earlier links.
+If confirmation will connect CMA, say so alongside the rules on the page,
+in chat and during setup.
+
 A CMA action card loads its review from the signed-in owner's session. Link and
 renewal require explicit agreement to the current preset and show the same
 expiry, owner-only access and two privacy notices as the page. In Ask every

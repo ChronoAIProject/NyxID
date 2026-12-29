@@ -63,10 +63,29 @@ async fn reload_authority(
     if key.expires_at.is_some_and(|at| at <= Utc::now()) {
         return Err(AppError::Forbidden("Assistant credential expired".into()));
     }
-    let auth = Box::pin(crate::mw::auth::api_key_auth_user(
-        db, &key, None, None, None,
-    ))
-    .await?;
+    let personal_model = !require_service_grant
+        && !bound_skill_read
+        && connection.is_some()
+        && key.allow_all_services
+        && key.assistant_agent_owner_id.is_none()
+        && key.assistant_group_id.is_none()
+        && original.is_orchestrator()
+        && original.org_agent_access.is_none()
+        && !original.guest
+        && original.channel_guest.is_none();
+    let auth = if personal_model {
+        Box::pin(crate::mw::auth::api_key_auth_user_for_model_revalidation(
+            db,
+            &key,
+            original.key_version,
+        ))
+        .await?
+    } else {
+        Box::pin(crate::mw::auth::api_key_auth_user(
+            db, &key, None, None, None,
+        ))
+        .await?
+    };
     // Only server-admitted model transport may retain the proxy's implicit
     // scope exception. Explicit grants still use the organization resource
     // boundary; ordinary MCP/native actions and targetless calls never skip it.
@@ -120,15 +139,35 @@ async fn reload_authority(
             "Service grant revoked".into(),
         ));
     }
-    let live = acks::chat_for_key_version(
-        db,
-        &original.user_id,
-        Some(&original.api_key_id),
-        original.key_version,
-        auth.org_agent_access.as_ref(),
-    )
-    .await?
-    .ok_or(AppError::AssistantTurnRequired)?;
+    // For an unrestricted personal NyxBot key, service grants and direct
+    // authorization above are local. Authentication just loaded this same
+    // thread and agent. Never substitute a newer key for the original version.
+    let authenticated = auth.assistant_chat.filter(|chat| {
+        personal_model
+            && auth.org_agent_access.is_none()
+            && chat.org_agent_access.is_none()
+            && !chat.guest
+            && chat.channel_guest.is_none()
+            && chat.is_orchestrator()
+            && chat.key_version == original.key_version
+    });
+    let live = if let Some(chat) = authenticated {
+        let mut chat = std::sync::Arc::unwrap_or_clone(chat);
+        // Match chat_for_key_version: authentication's dispatch context
+        // belongs to that request and cannot supply an egress permit.
+        chat.execution_permission = None;
+        chat
+    } else {
+        acks::chat_for_key_version(
+            db,
+            &original.user_id,
+            Some(&original.api_key_id),
+            original.key_version,
+            auth.org_agent_access.as_ref(),
+        )
+        .await?
+        .ok_or(AppError::AssistantTurnRequired)?
+    };
     if live.conversation_id != original.conversation_id
         || live.agent_id != original.agent_id
         || live.turn_id != original.turn_id

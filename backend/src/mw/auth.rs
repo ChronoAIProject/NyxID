@@ -1005,7 +1005,16 @@ pub(crate) async fn api_key_auth_user(
     ip_address: Option<String>,
     user_agent: Option<String>,
 ) -> Result<AuthUser, AppError> {
-    api_key_auth_user_inner(db, key, credential_id, ip_address, user_agent, false, None).await
+    api_key_auth_user_inner(
+        db,
+        key,
+        credential_id,
+        ip_address,
+        user_agent,
+        false,
+        ThreadCheck::Current,
+    )
+    .await
 }
 
 /// Server-only authentication for one leased watch. Never reachable from a
@@ -1040,7 +1049,10 @@ pub(crate) async fn api_key_auth_user_for_watch(
         None,
         None,
         shared_resume,
-        watch.workspace_run_id.as_ref().map(|_| watch),
+        watch
+            .workspace_run_id
+            .as_ref()
+            .map_or(ThreadCheck::Current, |_| ThreadCheck::Workspace(watch)),
     )
     .await?;
     if watch.execution_task.is_some() {
@@ -1071,9 +1083,16 @@ pub(crate) async fn api_key_auth_user_for_voice(
         &thread.credential_api_key_id,
     )
     .await?;
-    let mut auth =
-        api_key_auth_user_inner(db, &key, None, None, None, thread.shared_agent_thread, None)
-            .await?;
+    let mut auth = api_key_auth_user_inner(
+        db,
+        &key,
+        None,
+        None,
+        None,
+        thread.shared_agent_thread,
+        ThreadCheck::Current,
+    )
+    .await?;
     crate::services::execution_permission_dispatch::exclude(&mut auth);
     if auth.assistant_chat.as_ref().is_none_or(|chat| {
         chat.conversation_id != thread.id || chat.user_id != thread.user_id || chat.guest
@@ -1083,6 +1102,32 @@ pub(crate) async fn api_key_auth_user_for_voice(
     Ok(auth)
 }
 
+enum ThreadCheck<'a> {
+    Current,
+    Workspace(&'a crate::models::async_service_operation::AsyncServiceOperation),
+    ModelRevalidation(i64),
+}
+
+/// Re-authenticate the live key and check the version that entered the model
+/// request against the same thread. Recording last_used_at also bumps the
+/// version, so a successful current-key check alone cannot prove both.
+pub(crate) async fn api_key_auth_user_for_model_revalidation(
+    db: &mongodb::Database,
+    key: &crate::models::api_key::ApiKey,
+    original_version: i64,
+) -> Result<AuthUser, AppError> {
+    api_key_auth_user_inner(
+        db,
+        key,
+        None,
+        None,
+        None,
+        false,
+        ThreadCheck::ModelRevalidation(original_version),
+    )
+    .await
+}
+
 async fn api_key_auth_user_inner(
     db: &mongodb::Database,
     key: &crate::models::api_key::ApiKey,
@@ -1090,7 +1135,7 @@ async fn api_key_auth_user_inner(
     ip_address: Option<String>,
     user_agent: Option<String>,
     shared_resume: bool,
-    workspace_watch: Option<&crate::models::async_service_operation::AsyncServiceOperation>,
+    thread_check: ThreadCheck<'_>,
 ) -> Result<AuthUser, AppError> {
     crate::services::key_service::require_ordinary_purpose(key.purpose)?;
     if !key.is_active || key.expires_at.is_some_and(|at| at <= chrono::Utc::now()) {
@@ -1109,6 +1154,10 @@ async fn api_key_auth_user_inner(
     }
     // A personal watch resolves its exact private thread below. The normal
     // workspace lookup requires a live foreground turn.
+    let workspace_watch = match thread_check {
+        ThreadCheck::Workspace(watch) => Some(watch),
+        _ => None,
+    };
     let org_agent_access = if workspace_watch.is_some() {
         None
     } else {
@@ -1136,12 +1185,13 @@ async fn api_key_auth_user_inner(
             .await?,
         ))
     } else if is_assistant_conversation_key_candidate(key) {
-        crate::services::assistant_acknowledgement_service::chat_for_authenticated_key(
-            db,
-            key,
-            org_agent_access.as_ref(),
-        )
-        .await
+        use crate::services::assistant_acknowledgement_service as acks;
+        match thread_check {
+            ThreadCheck::ModelRevalidation(original) if org_agent_access.is_none() => {
+                Box::pin(acks::chat_for_model_revalidation(db, key, original)).await
+            }
+            _ => acks::chat_for_authenticated_key(db, key, org_agent_access.as_ref()).await,
+        }
         .map_err(|error| {
             // An unavailable live turn lookup is not credential revocation.
             // Preserve the retryable authority distinction for every caller,

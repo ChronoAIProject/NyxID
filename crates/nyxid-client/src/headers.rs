@@ -5,12 +5,20 @@ use crate::Refusal;
 /// The header in which NyxID's proxy says who is calling. The proxy drops one that a caller sends.
 pub const IDENTITY_HEADER: &str = "x-nyxid-identity-token";
 
+/// Where the proxy puts a token for requests to NyxID on the subject's behalf.
+pub const DELEGATION_HEADER: &str = "x-nyxid-delegation-token";
+
 /// How NyxID's agent keys start.
 const AGENT_KEYS: [&str; 2] = ["nyxid_ag_", "nyx_"];
 
 /// The identity token that NyxID's proxy added, if there is one.
 pub fn identity_token(headers: &HeaderMap) -> Result<Option<&str>, Refusal> {
     single(headers, IDENTITY_HEADER)
+}
+
+/// Read at most one delegation header. Check it with [`NyxId::delegation`](crate::NyxId::delegation).
+pub fn delegation_token(headers: &HeaderMap) -> Result<Option<&str>, Refusal> {
+    single(headers, DELEGATION_HEADER)
 }
 
 /// The bearer token, if there is one. Another kind of authorization is refused.
@@ -67,6 +75,8 @@ mod tests {
         assert_eq!(bearer(&twice), Err(Refusal::Twice));
         let twice = headers(&[(IDENTITY_HEADER, "a"), (IDENTITY_HEADER, "a")]);
         assert_eq!(identity_token(&twice), Err(Refusal::Twice));
+        let twice = headers(&[(DELEGATION_HEADER, "a"), (DELEGATION_HEADER, "b")]);
+        assert_eq!(delegation_token(&twice), Err(Refusal::Twice));
     }
 
     #[test]

@@ -4833,6 +4833,9 @@ async fn begin_owner_turn_with_handoff(
         )
     };
     row.active_turn = Some(ActiveTurn {
+        first_party_owner: start.origin == TurnOrigin::User
+            && start.owner_instruction_source == Some(OwnerInstructionSource::FirstPartyOwner)
+            && !start.guest,
         workspace_actions: None,
         connect_links: Vec::new(),
         supervisor_source: None,

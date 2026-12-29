@@ -868,3 +868,256 @@ async fn unproved_model_callback_preserves_marker_and_exposes_real_owner_card() 
     );
     f.state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn model_projection_reads_live_authority_across_confirmation_modes() {
+    let f = orchestrator_fixture("platform_model_projection").await;
+    let db = &f.state.db;
+    let key = &f.chat.api_key_id;
+    let catalog = catalog(&f).await;
+    let id = connection(&f, &f.owner, "model", Some(&catalog)).await;
+    db.collection::<Document>("user_services")
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"credential_binding":"platform"}},
+        )
+        .await
+        .unwrap();
+
+    let mut bindings = Vec::new();
+    for value in [
+        AccessMode::Autopilot,
+        AccessMode::Nyxmode,
+        AccessMode::AskEveryTime,
+    ] {
+        mode(&f, value).await;
+        bindings.push(connection_binding(db, &id, key).await.unwrap());
+    }
+    let bindings: Vec<_> = bindings.iter().map(String::as_str).collect();
+    assert_ne!(bindings[0], bindings[1]);
+    assert_ne!(bindings[1], bindings[2]);
+    assert!(
+        authority::model_bindings_match(db, &id, key, &bindings)
+            .await
+            .unwrap()
+    );
+
+    db.collection::<Document>("user_services")
+        .update_one(doc! {"_id":&id}, doc! {"$inc":{"state_version":1_i64}})
+        .await
+        .unwrap();
+    assert!(
+        !authority::model_bindings_match(db, &id, key, &bindings)
+            .await
+            .unwrap()
+    );
+
+    // A mode-independent comparison must still reject a superseded thread key.
+    db.collection::<Document>("assistant_conversations")
+        .update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{
+                "thread_secret_fence":{"api_key_id":key,"min_state_version":i64::MAX}
+            }},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        authority::model_bindings_match(db, &id, key, &bindings).await,
+        Err(AppError::Unauthorized(_))
+    ));
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn personal_model_revalidation_reloads_each_turn_and_fences_the_original_key() {
+    let f = orchestrator_fixture("model_live_key_revalidation").await;
+    let db = &f.state.db;
+    let catalog = catalog(&f).await;
+    let id = connection(&f, &f.owner, "model", Some(&catalog)).await;
+    let key = crate::services::key_service::get_api_key(db, &f.owner, &f.chat.api_key_id)
+        .await
+        .unwrap();
+    let mut original = f.chat.clone();
+    original.key_version = key.state_version;
+    let revalidate =
+        || personal_authority(db, &original, "assistant.service_egress", Some(&id), false);
+    let live = revalidate().await.unwrap();
+    assert_eq!(live.turn_id, original.turn_id);
+    assert!(live.execution_permission.is_none());
+
+    let conversations = db.collection::<Document>("assistant_conversations");
+    conversations
+        .update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{"active_turn.stop_requested":true}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        revalidate().await,
+        Err(AppError::AssistantTurnRequired)
+    ));
+
+    db.collection::<Document>("api_keys")
+        .update_one(doc! {"_id":&key.id}, doc! {"$inc":{"state_version":1_i64}})
+        .await
+        .unwrap();
+    conversations
+        .update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{
+                "active_turn.stop_requested":false,
+                "thread_secret_fence":{"api_key_id":&key.id,"min_state_version":key.state_version+1}
+            }},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(revalidate().await, Err(AppError::Unauthorized(_))));
+    // The original version also cannot cover a current key below the floor.
+    let mut newer = original.clone();
+    newer.key_version += 1;
+    db.collection::<Document>("api_keys")
+        .update_one(
+            doc! {"_id":&key.id},
+            doc! {"$set":{"state_version":key.state_version}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        personal_authority(db, &newer, "assistant.service_egress", Some(&id), false).await,
+        Err(AppError::Unauthorized(_))
+    ));
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn joined_model_inputs_preserve_binding_and_recheck_routes() {
+    let f = orchestrator_fixture("joined_model_inputs").await;
+    let db = &f.state.db;
+    let key = &f.chat.api_key_id;
+    let catalog = catalog(&f).await;
+    let id = connection(&f, &f.owner, "model", Some(&catalog)).await;
+    db.collection::<Document>("user_services")
+        .update_one(
+            doc! {"_id":&id},
+            doc! {"$set":{"credential_binding":"platform"}},
+        )
+        .await
+        .unwrap();
+    let bindings = db.collection::<Document>("agent_service_bindings");
+    bindings
+        .insert_one(doc! {"_id":"agent-binding","api_key_id":key,
+        "user_service_id":&id,"user_id":&f.owner,"execution_dispatch_fence":1})
+        .await
+        .unwrap();
+    let nodes = db.collection::<Document>("node_service_bindings");
+    let node = |n: i32| {
+        doc! {"_id": format!("route-{n}"),"node_id":format!("node-{n}"),
+        "service_id":&catalog,"user_id":&f.owner,"is_active":true,"priority":n,
+        "created_at":bson::DateTime::now(),"updated_at":bson::DateTime::now()}
+    };
+    nodes.insert_many([node(2), node(1)]).await.unwrap();
+    let legacy = connection_binding(db, &id, key).await.unwrap();
+    let before = authority::model_resolution_digest(db, &id, key)
+        .await
+        .unwrap();
+    bindings
+        .update_one(
+            doc! {"_id":"agent-binding"},
+            doc! {"$inc":{"execution_dispatch_fence":1}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        authority::model_bindings_match(db, &id, key, &[&legacy])
+            .await
+            .unwrap()
+    );
+    nodes
+        .update_one(doc! {"_id":"route-2"}, doc! {"$set":{"priority":0}})
+        .await
+        .unwrap();
+    assert!(
+        !authority::model_bindings_match(db, &id, key, &[&legacy])
+            .await
+            .unwrap()
+    );
+    assert_ne!(
+        before,
+        authority::model_resolution_digest(db, &id, key)
+            .await
+            .unwrap()
+    );
+
+    // Beyond the joined read's bound all routes must still enter the digest.
+    nodes.insert_many((3..=65).map(node)).await.unwrap();
+    let full = connection_binding(db, &id, key).await.unwrap();
+    assert!(
+        authority::model_bindings_match(db, &id, key, &[&full])
+            .await
+            .unwrap()
+    );
+    nodes
+        .update_one(
+            doc! {"_id":"route-65"},
+            doc! {"$set":{"node_id":"last-replaced"}},
+        )
+        .await
+        .unwrap();
+    assert!(
+        !authority::model_bindings_match(db, &id, key, &[&full])
+            .await
+            .unwrap()
+    );
+    nodes.delete_many(doc! {"user_id":&f.owner}).await.unwrap();
+    bindings
+        .delete_one(doc! {"_id":"agent-binding"})
+        .await
+        .unwrap();
+    let service = db
+        .collection::<UserService>("user_services")
+        .find_one(doc! {"_id":&id})
+        .await
+        .unwrap()
+        .unwrap();
+    db.collection::<Document>("user_endpoints")
+        .update_one(
+            doc! {"_id":&service.endpoint_id},
+            doc! {"$set":{"user_id":"different-owner"}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        authority::model_resolution_digest(db, &id, key).await,
+        Err(AppError::NotFound(_))
+    ));
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn joined_model_thread_rejects_a_destroyed_agent() {
+    let f = orchestrator_fixture("joined_model_thread").await;
+    let db = &f.state.db;
+    let key = crate::services::key_service::get_api_key(db, &f.owner, &f.chat.api_key_id)
+        .await
+        .unwrap();
+    let current = acks::chat_for_model_revalidation(db, &key, key.state_version)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.conversation_id, f.row.id);
+    assert_eq!(current.agent_id, f.chat.agent_id);
+    db.collection::<Document>("assistant_agents")
+        .update_one(
+            doc! {"_id":&current.agent_id},
+            doc! {"$set":{"destroyed_at":bson::DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        acks::chat_for_model_revalidation(db, &key, key.state_version).await,
+        Err(AppError::NotFound(_))
+    ));
+    db.drop().await.unwrap();
+}

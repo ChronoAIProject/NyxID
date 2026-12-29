@@ -5,7 +5,7 @@ use crate::{
     services::{
         assistant_authority_tests::Fixture,
         assistant_workspaces::{
-            operations::cma::tests::Test,
+            operations::cma::tests::{RUNTIME, Test},
             setup::tests::{directory_fixture, fixture, flag},
             tests::WS,
         },
@@ -16,6 +16,8 @@ use crate::{
 async fn ready(mode: AccessMode) -> (Fixture, AuthUser, Test) {
     let (mut f, person) = fixture().await;
     let ws = directory_fixture(&mut f).await;
+    f.state.workspaces.as_mut().unwrap().cma_runtime =
+        Some(guild_client::contract::ids::RuntimeId::try_from(RUNTIME.to_owned()).unwrap());
     let mut auth = test_auth_user(&f.owner);
     auth.session_id = Some(person.sid);
     flag(&f, flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY, true).await;
@@ -49,6 +51,57 @@ fn accept(v: &Value) -> Option<Accept> {
     Some(Accept {
         review: v["review"].as_str().unwrap().to_owned(),
     })
+}
+
+#[tokio::test]
+async fn chat_checks_the_connection_before_claiming_and_connects_only_on_confirmation() {
+    for role in ["member", "owner"] {
+        let (f, auth, t) = Box::pin(ready(AccessMode::Nyxmode)).await;
+        t.connection(role, json!([]), 200).await;
+        let intent = Box::pin(propose(&f.state, &f.chat, "workspace_cma_link", &link()))
+            .await
+            .unwrap();
+        let id = intent["acknowledgement_id"].as_str().unwrap();
+        let view = Box::pin(review(&f.state, &auth, id, None)).await;
+        assert!(t.puts().is_empty());
+        assert_eq!(t.grants(), 0);
+        if role == "member" {
+            assert_eq!(
+                view,
+                Err(Error::Reason(
+                    reqwest::StatusCode::FORBIDDEN,
+                    "connection_admin"
+                ))
+            );
+            // Connecting outside the chat leaves this card available to the member.
+            let _connected = wiremock::Mock::given(wiremock::matchers::path(format!("/v1/workspaces/{WS}/runtimes")))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                    "items":[{"runtime_id":RUNTIME,"delivery_state":"healthy","scopes":["agents_manage","work_perform"]}]
+                })))
+                .with_priority(1)
+                .mount_as_scoped(&t._ws)
+                .await;
+            let view = Box::pin(review(&f.state, &auth, id, None)).await.unwrap();
+            assert_eq!(view["connects"], false);
+            Box::pin(review(&f.state, &auth, id, accept(&view)))
+                .await
+                .unwrap();
+            assert!(t.puts().is_empty());
+            assert_eq!(t.grants(), 1);
+        } else {
+            let view = view.unwrap();
+            assert_eq!(view["can_confirm"], true);
+            assert_eq!(view["connects"], true);
+            Box::pin(review(&f.state, &auth, id, accept(&view)))
+                .await
+                .unwrap();
+            assert_eq!(
+                t.puts(),
+                [json!({"scopes":["agents_manage","work_perform"]})]
+            );
+            assert_eq!(t.grants(), 1);
+        }
+    }
 }
 
 #[tokio::test]
@@ -412,9 +465,11 @@ async fn reviewed_team_waits_for_the_signed_owner_to_link_the_exact_cma_agent() 
             .await
             .is_err()
     );
+    t.connection("owner", json!([]), 200).await;
     let view = Box::pin(planning::decision(&f.state, &auth, id, 1, None))
         .await
         .unwrap();
+    assert_eq!(view["connects"], true);
     t.unfamiliar_access(true);
     let untrusted = Box::pin(planning::decision(&f.state, &auth, id, 1, None))
         .await
@@ -462,6 +517,7 @@ async fn reviewed_team_waits_for_the_signed_owner_to_link_the_exact_cma_agent() 
         Err(Error::Changed)
     );
     assert_eq!(t.grants(), 0);
+    assert!(t.puts().is_empty());
     let grant = Box::pin(planning::decision(
         &f.state,
         &auth,
@@ -472,6 +528,10 @@ async fn reviewed_team_waits_for_the_signed_owner_to_link_the_exact_cma_agent() 
     .await
     .unwrap();
     assert_eq!(grant["linked"], true);
+    assert_eq!(
+        t.puts(),
+        [json!({"scopes":["agents_manage","work_perform"]})]
+    );
     let receipt = db
         .collection::<workspace_cma_link::Receipt>(workspace_cma_link::COLLECTION_NAME)
         .find_one(doc! {"user_id":&f.owner,"source_id":id})

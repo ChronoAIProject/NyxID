@@ -1,4 +1,4 @@
-//! Owner or admin setup of the configured runtime or a verified private runtime.
+//! Workspace connections for NyxID, CMA and verified private runtimes.
 use guild_client::contract::{
     common::Page,
     ids::{RuntimeId, WorkspaceId},
@@ -12,21 +12,32 @@ use super::{
 };
 use crate::services::{feature_flag_service as flags, guild, security_readiness_service};
 
+#[derive(Clone, Copy)]
+pub(super) enum Target<'a> {
+    Nyxid,
+    Private(&'a RuntimeId),
+    Cma(&'a RuntimeId),
+}
+
 pub(super) async fn connect(state: &AppState, person: Person, ws: &WorkspaceId) -> Result<Value> {
-    connect_inner(state, person, ws, None, None, true).await
+    connect_inner(state, person, ws, Target::Nyxid, None, true).await
 }
 
 pub(super) async fn connect_inner(
     state: &AppState,
     person: Person,
     ws: &WorkspaceId,
-    private: Option<&RuntimeId>,
+    target: Target<'_>,
     ticket: Option<&super::super::setup::apply::Ticket>,
     may_create: bool,
 ) -> Result<Value> {
-    let mut scopes = vec![Scope::AgentsManage, Scope::WorkPerform, Scope::WorkCreate];
-    let runtime = if let Some(runtime) = private {
-        runtime.clone()
+    let preserve = !matches!(target, Target::Nyxid);
+    let mut scopes = vec![Scope::AgentsManage, Scope::WorkPerform];
+    if !matches!(target, Target::Cma(_)) {
+        scopes.push(Scope::WorkCreate);
+    }
+    let runtime = if let Target::Private(id) | Target::Cma(id) = target {
+        id.clone()
     } else {
         let runtime = RuntimeId::try_from(
             state
@@ -59,13 +70,12 @@ pub(super) async fn connect_inner(
             .send(state, person)
             .await?,
     )?;
-    if place.id != *ws
-        || !matches!(place.state, Lifecycle::Active)
-        || place.spend_unit.as_deref() != Some("credit")
-    {
+    // CMA pays for its own runs, so the workspace does not have to use credits.
+    let pays = matches!(target, Target::Cma(_)) || place.spend_unit.as_deref() == Some("credit");
+    if place.id != *ws || !matches!(place.state, Lifecycle::Active) || !pays {
         return Err(Error::Conflict);
     }
-    if private.is_some() && place.stopped.is_some() {
+    if preserve && place.stopped.is_some() {
         return Err(Error::Reason(
             reqwest::StatusCode::CONFLICT,
             "workspace_stopped",
@@ -89,9 +99,13 @@ pub(super) async fn connect_inner(
                 c.delivery_state,
                 DeliveryState::Healthy | DeliveryState::Retrying
             ) {
-                return Err(Error::Conflict);
+                return Err(if matches!(target, Target::Cma(_)) {
+                    Error::Reason(reqwest::StatusCode::CONFLICT, "connection_disabled")
+                } else {
+                    Error::Conflict
+                });
             }
-            if private.is_some() {
+            if preserve {
                 if scopes.iter().all(|s| c.scopes.contains(s)) {
                     return Ok(json!({"ok":true}));
                 }
@@ -118,7 +132,7 @@ pub(super) async fn connect_inner(
             cursor = Some(next);
             continue;
         }
-        if private.is_some() && !may_create && ticket.is_none() {
+        if preserve && !may_create && ticket.is_none() {
             return Err(Error::Reason(
                 reqwest::StatusCode::FORBIDDEN,
                 "connection_admin",
@@ -137,7 +151,7 @@ pub(super) async fn connect_inner(
         let response = if let Some(ticket) = ticket {
             put.send_for_setup(state, person, ticket).await?
         } else {
-            if private.is_some() {
+            if matches!(target, Target::Private(_)) {
                 super::super::setup::Actor::Human(person)
                     .check(state, true)
                     .await?;
@@ -146,7 +160,7 @@ pub(super) async fn connect_inner(
         };
         let connected: Connection = parse(&response)?;
         if connected.runtime_id != runtime
-            || (ticket.is_some() || private.is_some())
+            || (ticket.is_some() || preserve)
                 && (connected.scopes.len() != scopes.len()
                     || !scopes.iter().all(|s| connected.scopes.contains(s))
                     || !matches!(
