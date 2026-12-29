@@ -93,11 +93,13 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
   const replacePrefix = status === "paused" && steps.some(step => step.reason === "prefix_taken");
   const canRetry = status === "paused" && !replacePrefix && !permissions.length && (!needsReview || steps.some(step => step.status === "blocked" && !permanent(step)));
   if (card.plan.workspace_id) {
-    const made = steps.filter(s => s.kind === "agent" && s.status === "done" && s.index !== null)
+    const made = steps.filter(s => s.kind === "agent" && s.status === "done" && s.index !== null &&
+      card.agents[s.index]?.kind === "new_specialist")
       .map(s => card.agents[s.index!]?.name).join(", ");
     const removed = steps.some(s => s.reason === "removed");
     const title = {
-      running: t("Adding specialists…"), complete: t("The team can assign work now."),
+      running: card.plan.coordinator ? t("Appointing coordinator…") : t("Adding specialists…"),
+      complete: card.plan.coordinator ? t("Coordinator appointed") : t("The team can assign work now."),
       paused: t("Setup needs your attention"), stopped: removed ? t("Specialists removed") : t("Setup stopped"),
     }[status];
     return <section className="space-y-3">

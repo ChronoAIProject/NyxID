@@ -1285,6 +1285,8 @@ async fn private_nyxbot_hires_with_one_draft_and_one_signed_click() {
     assert!(!r.writes.iter().any(|s| s == "/v1/workspaces"));
 }
 
+mod coordinator;
+
 async fn template(f: &fixtures::Fixture, person: Person, args: Value) -> Result<Value> {
     let action = serde_json::from_value(args).unwrap();
     Box::pin(templates::http(&f.state, person, action)).await

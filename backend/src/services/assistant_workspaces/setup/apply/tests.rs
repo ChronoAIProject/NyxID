@@ -32,6 +32,7 @@ struct Receiver {
     filtered_departments: usize,
     fail_workspace: bool,
     lose_join: bool,
+    lose_appointment: bool,
     start_decision: Option<Value>,
     transient: Option<u16>,
     refusal: Option<&'static str>,
@@ -162,6 +163,9 @@ fn respond(
             assert_eq!(body["coordinator_reads_all"], true);
             r.place["coordinator"] = body["coordinator"].clone();
             r.place["revision"] = json!(2);
+            if std::mem::take(&mut r.lose_appointment) {
+                return ResponseTemplate::new(503);
+            }
             r.place.clone()
         }
         ("GET", "/v1/runtimes") => {
@@ -184,10 +188,27 @@ fn respond(
             json!({"items":r.connections})
         }
         ("GET", p) if p.ends_with("/team") => {
-            let d = &r.departments[0];
-            json!({"departments":[{"id":d["id"],"name":d["name"],"leader":d["leader"]["id"],
-             "revision":d["revision"],"person":false,"member_count":2,"max_concurrent_runs":6}],
-             "agents":[],"partial":false,"as_of":"0000000000000000001"})
+            let departments: Vec<_> = r
+                .departments
+                .iter()
+                .map(|d| {
+                    json!({"id":d["id"],"name":d["name"],"leader":d["leader"]["id"],
+             "revision":d["revision"],"person":false,"member_count":2,"max_concurrent_runs":6})
+                })
+                .collect();
+            let agents: Vec<_> = r
+                .agents
+                .iter()
+                .filter(|a| a["id"] == r.place["coordinator"])
+                .map(|a| {
+                    json!({"id":a["id"],"name":a["name"],"runtime_id":a["runtime_id"],
+                    "runtime_name":"local","external_id":a["external_id"],"revision":1,
+                    "state":"active","enabled":true,"connected":true,"department_count":0,
+                    "department_ids":[],"capabilities":[],"active_runs":0,"max_concurrent_runs":2})
+                })
+                .collect();
+            json!({"departments":departments,"coordinator":r.place["coordinator"],
+             "agents":agents,"partial":false,"as_of":"0000000000000000001"})
         }
         ("GET", p) if p.ends_with("/members") => {
             json!({"items":[{"id":MEMBER,"revision":1,"subject":owner,"display_name":"Test","role":"owner","effective_role":"owner","active":true,"created_at":NOW}]})
@@ -256,12 +277,25 @@ fn respond(
             if rt == PRIVATE {
                 assert_eq!(body["owner"], json!({"type":"person","id":owner}));
             }
-            let v = json!({"id":format!("agt_{:026}",r.agents.len()+1),"revision":1,"runtime_id":rt,"external_id":p.rsplit('/').next().unwrap(),
+            let external = p.rsplit('/').next().unwrap();
+            let previous = r
+                .agents
+                .iter()
+                .position(|a| a["runtime_id"] == rt && a["external_id"] == external);
+            let id = previous.map_or_else(
+                || json!(format!("agt_{:026}", r.agents.len() + 1)),
+                |i| r.agents[i]["id"].clone(),
+            );
+            let v = json!({"id":id,"revision":1,"runtime_id":rt,"external_id":external,
                     "name":body["name"],"description":body["description"],"owner":{"type":"member","id":MEMBER},
                     "access":body["access"],"state":"active","enabled":true,"max_concurrent_runs":body["max_concurrent_runs"],"active_runs":0,
                     "key_ids":[],"supports":body.get("supports").cloned().unwrap_or(json!([])),
                     "capabilities":[],"skills":[],"created_at":NOW,"updated_at":NOW});
-            r.agents.push(v.clone());
+            if let Some(i) = previous {
+                r.agents[i] = v.clone();
+            } else {
+                r.agents.push(v.clone());
+            }
             v
         }
         ("DELETE", p) if p.contains("/keys/") => {

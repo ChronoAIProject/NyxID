@@ -1327,6 +1327,56 @@ it("reviews an existing department and billing before one create and share decis
   expect(writes).toEqual([{ path: "/" + id + "/create", data: { version: 1, digest: "server-1", confirm_team: true, confirm_coordinator: true, start_goal: false } }]);
 });
 
+function appointment(existing = false) {
+  const base = hiring();
+  const agent = {
+    ref: "chief", access: "owner", job: "Coordinate the team",
+    ...(existing ? { kind: "specialist", id: "local-clara" } : { kind: "new_specialist", name: "Clara" }),
+  };
+  return proposal.parse({
+    ...base, prepared_by: undefined, plan: { ...base.plan, coordinator: "chief", agents: [agent] },
+    agents: [{ ...base.agents[0], ...agent, id: "id" in agent ? agent.id : null, name: "Clara", department: undefined,
+      appointment: { replaces: "NyxBot" },
+      sharing: { tools: "read_and_create", description: agent.job, show_model: false, show_skills: false } }],
+  });
+}
+
+it.each([false, true])("shows the replacement and its authority before appointing a specialist (existing %s)", async existing => {
+  current = appointment(existing);
+  const u = mount();
+  const appoint = await screen.findByRole("button", { name: "Share and appoint" });
+  expect(screen.getByText("Clara replaces NyxBot as coordinator and can read all work in this workspace.")).toBeVisible();
+  expect(screen.getByText("The coordinator can create work and give it to other agents.")).toBeVisible();
+  expect(screen.queryByText("NyxBot can use your account and give work to other agents.")).toBeNull();
+  if (existing) expect(screen.queryByRole("button", { name: "Edit access" })).toBeNull();
+  expect(writes).toHaveLength(0);
+  await u.click(appoint);
+  expect(writes).toEqual([{ path: "/" + id + "/create", data: { version: 1, digest: "server-1", confirm_team: true, confirm_coordinator: true, start_goal: false } }]);
+});
+
+it("reports the appointment without implying the team can assign work to an owner-only agent", async () => {
+  current = appointment(true);
+  current.status = "approved";
+  current.confirm_team = current.create_ready = false;
+  current.progress = { status: "complete", workspace_id: current.audience.id, start_goal: false, steps: [
+    { kind: "coordinator", index: null, status: "done" },
+    { kind: "hire_ready", index: null, status: "done" },
+  ] };
+  mount();
+  expect(await screen.findByText("Coordinator appointed")).toBeVisible();
+  expect(screen.queryByText("The team can assign work now.")).toBeNull();
+});
+
+it("refuses an incomplete or mismatched appointment review", () => {
+  const card = appointment(true);
+  const row = card.agents[0]!;
+  for (const change of [{ appointment: undefined }, { id: "someone-else" },
+    { department: { id: "other", name: "Design" } }, { sharing: { ...row.sharing, tools: "read" } }]) {
+    expect(proposal.safeParse({ ...card, agents: [{ ...row, ...change }] }).success).toBe(false);
+  }
+  expect(proposal.safeParse({ ...card, prepared_by: "Planner" }).success).toBe(false);
+});
+
 it("declines without sending any private explanation", async () => {
   current = hiring();
   const u = mount();

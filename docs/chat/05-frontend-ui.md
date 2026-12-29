@@ -1256,6 +1256,10 @@ When the plan names an existing workspace, keep one card visible throughout.
 Show the destination and each new specialist's name, duty, department,
 access, assignment rules and payer. **Edit access** opens the person's
 choices. **Create and share** authorizes the displayed team in one click.
+For a coordinator show the specialist, who they replace, visibility of all
+work and permission to create and assign work. **Share and appoint** confirms
+the team and replacement together. An existing specialist keeps its settings.
+Only specialists created by this job appear in its removal offer.
 **Decline** stops the plan. Show which specialists exist and which steps
 remain. Offer **Continue** for retryable pauses and removal of the specialists
 created by the job. After a decision, only show the return action when

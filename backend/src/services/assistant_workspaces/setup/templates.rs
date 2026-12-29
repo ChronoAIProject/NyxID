@@ -40,6 +40,10 @@ pub(crate) async fn visible(db: &mongodb::Database, owner: &str) -> bool {
 }
 
 pub(super) async fn plan_ready(state: &AppState, plan: &Plan) -> Result<()> {
+    // Older workers reject both of these sealed plan shapes.
+    if plan.appoints() || plan.agents.iter().any(|a| a.job.chars().count() > 240) {
+        security_readiness_service::require_serving(&state.db, plans::COORDINATOR_READY).await?;
+    }
     if plan.departments.len() > 12 {
         security_readiness_service::require_serving(&state.db, READY).await?;
     }

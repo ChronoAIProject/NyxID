@@ -24,10 +24,11 @@ function AccessChoices({ card, scope, cancel }: Props & { cancel: () => void }) 
   if (inventory.error) return <Problem error={inventory.error} retry={() => void inventory.refetch()} />;
   return <form className="space-y-3" onSubmit={form.handleSubmit(data => change.mutate({ plan: { ...card.plan, agents: data.agents } }))}>
     {agents.map((agent, i) => {
+      if (agent.kind === "specialist") return null;
       const update = (next: PlanAgent) => form.setValue(`agents.${i}`, next);
       return <fieldset className="min-w-0 space-y-2" key={agent.ref} disabled={change.isPending}>
         <Label asChild><legend>{agent.name}</legend></Label>
-        {card.can_choose_department && <Label className="block">{t("Who can assign work")}
+        {card.can_choose_department && agent.department_id && <Label className="block">{t("Who can assign work")}
           <NativeSelect value={agent.access} onChange={event => update({ ...agent, access: event.target.value === "department" ? "department" : "workspace" })}>
             <option value="department">{labels.department}</option>
             <option value="workspace">{labels.workspace}</option>
@@ -48,9 +49,10 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
   const [editing, edit] = useState(false);
   const draft = card.status === "draft" && card.version === card.current_version && !card.progress;
   const pending = change.isPending;
-  return <article aria-label={t("Add specialists")} className="space-y-3 rounded-[20px] border border-line bg-box p-4 type-secondary shadow-box">
+  const title = card.plan.coordinator ? t("Appoint coordinator") : t("Add specialists");
+  return <article aria-label={title} className="space-y-3 rounded-[20px] border border-line bg-box p-4 type-secondary shadow-box">
     <header className="space-y-1">
-      <h2 className="type-section-heading">{t("Add specialists")} · <bdi>{card.audience.name}</bdi></h2>
+      <h2 className="type-section-heading">{title} · <bdi>{card.audience.name}</bdi></h2>
       {card.prepared_by && <p>{t("Prepared by")} · <bdi>{card.prepared_by}</bdi></p>}
       {card.prepared_by && draft && <p>{t("The connected app sees progress and gets the workspace agent IDs when the team can assign work.")}</p>}
     </header>
@@ -65,9 +67,10 @@ export function Hire({ card, scope, refresh }: Props & { refresh: () => void }) 
           ? <Button disabled={pending} onClick={() => change.mutate({ plan: card.plan })}>{t("Refresh review")}</Button>
           : <Button disabled={pending || !card.confirm_team || card.payer !== scope.owner}
               onClick={() => change.mutate({ confirm_coordinator: true, confirm_team: true, start_goal: false })}>
-              <ShieldCheck />{t("Create and share")}
+              <ShieldCheck />{card.plan.coordinator ? t("Share and appoint") : t("Create and share")}
             </Button>}
-        <Button variant="quiet" disabled={pending} onClick={() => edit(true)}>{t("Edit access")}</Button>
+        {card.plan.agents.some(a => a.kind === "new_specialist") &&
+          <Button variant="quiet" disabled={pending} onClick={() => edit(true)}>{t("Edit access")}</Button>}
         <Button variant="text" disabled={pending} onClick={() => change.mutate({ stop: true })}>{t("Decline")}</Button>
       </div>
     </>}

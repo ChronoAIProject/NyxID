@@ -259,7 +259,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
             ? t("You’ll link this agent after the workspace is created.")
             : t("Choose an existing CMA agent or ask NyxBot to create one first.")}</p>}
           {source && !source.ready && <p className="type-secondary text-ask">{reasonText(source.reason)}</p>}
-          <Label className="block">{t("Agent job")}<Input className={field} value={agent.job} maxLength={240}
+          <Label className="block">{t("Agent job")}<Input className={field} value={agent.job} maxLength={2000}
             onChange={e => update({ ...agent, job: e.target.value })} /></Label>
           {hint(prefix+".job")}
           {!open && card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment department={agent.kind !== "connected" && card.can_choose_department} organization={!!source?.organization} nyxbot={agent.kind === "nyxbot"}

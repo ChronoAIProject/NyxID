@@ -298,7 +298,7 @@ pub(super) async fn execute(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<O
     let id = result(w.run, "agent", s.index).ok_or(Error::Changed)?;
     let ws = result(w.run, "workspace", None).ok_or(Error::Changed)?;
     if s.kind == "consent" {
-        let previous = w.payload["resolved"]["revisions"][i]["share"].as_i64();
+        let previous = &w.payload["resolved"]["revisions"][i];
         Box::pin(registration::share_for_setup(
             w.state,
             id,

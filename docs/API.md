@@ -10977,6 +10977,15 @@ joins the departments (`department_membership`) and checks assignment
 (`hire_ready`). It leaves the workspace, coordinator, limits and goals in
 place. A removed agent step has reason `removed`.
 
+A private NyxBot proposal for an existing workspace can additionally set
+`plan.coordinator` to a single agent ref. That agent has no `department_id`.
+Use `new_specialist` with `name` or `specialist` with a personal inventory
+`id`. The resolved row includes `appointment.replaces` (previous name or
+null) and `sharing.tools=read_and_create`. The same signed-in team
+confirmation authorizes sharing and the `coordinator` step, which checks
+the reviewed incumbent and workspace revision. Connected app submissions
+keep the department-only shape.
+
 An open draft prepared before creation became available has
 `refresh_required` while the capability is active. Save a new version and
 review it before creating. A reference with `creating` has a creation job.
@@ -10999,7 +11008,7 @@ description. Connected rows can omit id when waiting for a key request. A live s
 
 The plan is at most 64 KiB and contains name, key_prefix, optional
 organization_id, optional goal, coordinator, agents and departments. An agent has
-a unique local `ref`, a one-line job and a kind. Omitting `id` on `nyxbot`
+a unique local `ref`, a one-line job of up to 2,000 characters and a kind. Omitting `id` on `nyxbot`
 selects the person’s own NyxBot. Use `id` for
 `specialist`, `cma` or `connected` (parent key) and `name` for `new_specialist`. Optional additions are services (id and optional endpoint_ids),
 skill_ids, machine_ids, model and mode. Only omission of `endpoint_ids`

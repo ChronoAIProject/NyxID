@@ -114,6 +114,9 @@ fn steps_for(
         }
     }
     if plan.workspace_id.is_some() {
+        if plan.appoints() {
+            add("coordinator", None);
+        }
         add("hire_ready", None);
     } else {
         if !plan.vacant(&plan.coordinator) {
@@ -309,6 +312,7 @@ pub(super) async fn stop(
         return Err(Error::Invalid);
     }
     let head = job(state, person, id, &request).await?;
+    let mut created = Vec::new();
     if head.creation.is_none() || remove {
         let (_, payload) = store::open(state, &head, head.generation).await?;
         let mut plan: Plan =
@@ -319,6 +323,12 @@ pub(super) async fn stop(
         }
         plans::hire_ready(state, &head.user_id).await?;
         plan.validate(true)?;
+        created = plan
+            .agents
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a.kind == Kind::NewSpecialist).then_some(i as i32))
+            .collect();
         if !remove {
             check_version(&head, request.version, &request.digest)?;
             let mut declined = prepare(&head, &plan, person, false);
@@ -340,8 +350,8 @@ pub(super) async fn stop(
     let db = &state.db;
     // Read the latest receipts inside every transaction attempt. Stopping
     // races both a new claimant and the currently leased worker.
-    let input = (db, &head, person, remove);
-    transaction_service::run_db_only(db, &input, |tx, &(db, head, person, remove)| {
+    let input = (db, &head, person, remove, &created);
+    transaction_service::run_db_only(db, &input, |tx, &(db, head, person, remove, created)| {
         Box::pin(async move {
             let actor = Actor::Human(person);
             store::recheck(tx, db, &head.user_id, actor).await?;
@@ -359,7 +369,7 @@ pub(super) async fn stop(
                 {
                     return Err(invalid());
                 }
-                Box::pin(remove_created(db, tx, &current, &mut run)).await?;
+                Box::pin(remove_created(db, tx, &current, &mut run, created)).await?;
             }
             run.epoch += 1;
             run.session_id.clear();
@@ -426,14 +436,19 @@ async fn remove_created(
     tx: &mut ClientSession,
     head: &Proposal,
     run: &mut Creation,
+    created: &[i32],
 ) -> AppResult<()> {
     use crate::models::assistant_agent;
     let mut removed = false;
-    for step in run.steps.iter_mut().filter(|s| s.kind == "agent") {
+    for step in run
+        .steps
+        .iter_mut()
+        .filter(|s| s.kind == "agent" && s.index.is_some_and(|i| created.contains(&i)))
+    {
         let Some(id) = step.result.as_deref() else {
             continue;
         };
-        if step.index.is_none() || id != step_key(head, &run.nonce, "agent", step.index) {
+        if id != step_key(head, &run.nonce, "agent", step.index) {
             return Err(invalid());
         }
         let agent = db
@@ -618,6 +633,7 @@ pub(super) async fn resume(
             person,
             &plan,
             &payload["resolved"],
+            &run,
         ))
         .await?;
     }

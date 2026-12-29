@@ -736,7 +736,14 @@ pub(in crate::services::assistant_workspaces) async fn execute(
         "department" | "coordinator" | "goal" | "department_membership" | "hire_ready"
     ) {
         let required = super::super::setup::apply::dependencies(w.plan, s);
-        Box::pin(workers(w, &ws, &member, &required, s.kind == "hire_ready")).await?;
+        Box::pin(workers(
+            w,
+            &ws,
+            &member,
+            &required,
+            s.kind == "hire_ready" || (s.kind == "coordinator" && w.plan.appoints()),
+        ))
+        .await?;
     }
     match s.kind.as_str() {
         "department_membership" => hire::join(w, ticket, &ws, s).await,
@@ -774,7 +781,9 @@ pub(in crate::services::assistant_workspaces) async fn execute(
             if place["coordinator"] == target.as_str() {
                 return Ok(target.to_string());
             }
-            require(place["coordinator"].is_null())?;
+            // Existing-workspace hires have pinned this exact incumbent and
+            // revision in hire::workspace. New workspaces still require a vacancy.
+            require(w.plan.appoints() || place["coordinator"].is_null())?;
             may_write(s)?;
             let revision: Revision = id(&place["revision"])?;
             ticket.revision(w.state, s, revision.0 as i64).await?;

@@ -1044,8 +1044,8 @@ review and requires the active submitting client's exact registered URI
 both at submission and when the person chooses to return.
 
 Use the existing leased creation job, local specialist transaction and
-share publication worker. Skip workspace creation, coordinator, limits and
-goal writes. Merge each specialist into the current department roster at
+share publication worker. Skip workspace creation, limits and goal writes.
+Merge each department hire into the current department roster at
 its revision, preserving the lead and other members. Reconcile a lost
 reply by reading membership before retrying. Check active registrations,
 runtime, owner, access, department membership and permission to start new
@@ -1054,6 +1054,28 @@ a positive assignment decision without a known refusal. Retry transient
 failures under the existing setup policy. The person can resume a
 paused job or retire all personal specialists created by that job. Removal
 uses the sealed job's creation keys and the ordinary share withdrawal path.
+It skips pre-existing specialists.
+
+In a private NyxBot chat an existing workspace plan may also name one
+`coordinator` by agent reference. The person can appoint a new personal
+specialist by name or an existing one by inventory ID. The coordinator has
+no department in the plan. The review shows the current coordinator who
+will be replaced, the new coordinator's access to all work, the public job
+and the grant to read and create work. A new share defaults to owner
+assignment. An existing share retains its assignment choice and binds the
+review to its generation and remote ID. Existing personal settings stay
+unchanged. A connected app can propose only department hires here.
+
+The signed-in person confirms the team and appointment together. Pin the
+workspace revision and incumbent ID and name in the sealed review. Recheck
+membership, role, destination and the reviewed registration before applying.
+After the share is active with `read_and_create`, appoint the exact published
+agent with the reviewed revision and acknowledgement of full workspace
+visibility. Recover a lost response by checking the intended appointment.
+A competing change cannot authorize another replacement. Recheck the
+appointment and all assignments before reporting success. Refresh the
+specialist's local tool discovery hint after verifying the appointment.
+Without a coordinator reference the job leaves the current appointment alone.
 
 The [proposal routes](../API.md#workspace-setup-proposals) use a closed plan.
 An omitted NyxBot ID selects the owner's NyxBot. Omit `goal` to set up a
@@ -1065,7 +1087,11 @@ for `assistant:workspace-plans-v1` before writing these versions or accepting
 app plans.
 NyxBot keeps `goal` in the owner's words and language, with at most light
 editing. It never invents dates, budgets or rules. Timelines and first tasks
-the owner supplies go in the coordinator agent's `job` on the card. Starting
+the owner supplies go in the coordinator agent's `job` on the card. A plan
+job takes one line of up to 2,000 characters, the public description limit.
+Saved template roles retain their 240-character job limit. Appointments and
+jobs exceeding 240 characters require fleet support for
+`assistant:workspace-plan-coordinator-v1`. Starting
 the goal sends only `goal` as the work request.
 
 The team contains 1–32 agents. An existing specialist from the organization

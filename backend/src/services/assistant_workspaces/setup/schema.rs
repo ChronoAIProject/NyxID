@@ -430,12 +430,21 @@ impl Plan {
             .any(|a| a.reference == reference && a.open)
     }
 
-    // The public shape contains no access choice. The card proposes team
-    // assignment at the person's expense. Only the person can grant it.
+    pub(in crate::services::assistant_workspaces) fn appoints(&self) -> bool {
+        self.workspace_id.is_some() && !self.coordinator.is_empty()
+    }
+
+    // The public shape contains no access choice. Propose team assignment
+    // for department hires and owner assignment for a new coordinator share.
     pub(super) fn default_hire(&mut self) {
         if self.workspace_id.is_some() {
             for a in &mut self.agents {
-                a.access = Some(crate::models::guild_share::Assignment::Workspace);
+                use crate::models::guild_share::Assignment;
+                a.access = Some(if a.reference == self.coordinator {
+                    Assignment::Owner
+                } else {
+                    Assignment::Workspace
+                });
             }
         }
     }
@@ -460,7 +469,6 @@ impl Plan {
                 || !self.key_prefix.is_empty()
                 || self.organization_id.is_some()
                 || !self.goal.is_empty()
-                || !self.coordinator.is_empty()
                 || !self.departments.is_empty()
             {
                 return Err(issue("workspace_id", "unsupported_settings"));
@@ -503,12 +511,35 @@ impl Plan {
             if !refs.insert(&a.reference) {
                 return Err(bad("ref", "duplicate_ref"));
             }
-            if !label(&a.job, 240)
+            if !label(&a.job, MAX_JOB)
                 || !crate::services::guild::registration::valid_description(&a.job)
             {
                 return Err(bad("job", "invalid_job"));
             }
-            if self.workspace_id.is_some() {
+            if self.appoints() && a.reference == self.coordinator {
+                if !matches!(a.kind, Kind::NewSpecialist | Kind::Specialist) || a.open {
+                    return Err(bad("kind", "existing_workspace_agent"));
+                }
+                if a.department_id.is_some() {
+                    return Err(bad("department_id", "is_coordinator"));
+                }
+                if a.access.is_none()
+                    || (a.kind == Kind::NewSpecialist
+                        && a.access == Some(crate::models::guild_share::Assignment::Department))
+                {
+                    return Err(bad("access", "invalid_selection"));
+                }
+                // Appointing an existing specialist never edits its personal settings.
+                if a.kind == Kind::Specialist
+                    && (a.mode.is_some()
+                        || a.model.is_some()
+                        || !a.services.is_empty()
+                        || !a.skill_ids.is_empty()
+                        || !a.machine_ids.is_empty())
+                {
+                    return Err(bad("kind", "unsupported_settings"));
+                }
+            } else if self.workspace_id.is_some() {
                 if a.kind != Kind::NewSpecialist {
                     return Err(bad("kind", "existing_workspace_agent"));
                 }
@@ -641,7 +672,7 @@ impl Plan {
                 }
             }
         }
-        if self.workspace_id.is_none() && !refs.contains(&self.coordinator) {
+        if (self.workspace_id.is_none() || self.appoints()) && !refs.contains(&self.coordinator) {
             return Err(issue("coordinator", "unknown_ref"));
         }
         let mut departments = HashSet::new();
@@ -700,6 +731,9 @@ impl Plan {
         self.coordinator == reference || self.departments.iter().any(|d| d.lead == reference)
     }
 }
+
+// A public workspace description can carry up to 2,000 characters.
+const MAX_JOB: usize = 2_000;
 
 pub(crate) fn tool_schema(name: &str) -> Value {
     let object = |properties: Value, required: Value| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
@@ -784,7 +818,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!({"id":string(256),"endpoint_ids":{"type":"array","items":string(256),"minItems":1,"uniqueItems":true,"description":"Exact unique operation names or IDs. Omission grants all operations."}}),
         json!(["id"]),
     );
-    let mut job = string(240);
+    let mut job = string(MAX_JOB);
     job["description"] = json!(
         "Agent's role. Put any timeline or first tasks the owner supplied in the coordinator's job."
     );
@@ -823,11 +857,13 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let hire = object(
         json!({
             "workspace_id":string(30),
+            "coordinator":{"type":"string","minLength":1,"maxLength":40,"description":"Optional ref of one personal specialist in agents. Omit department_id for this agent. The person reviews replacing the current coordinator and access to all work."},
             "agents":{"type":"array","minItems":1,"maxItems":32,"items":object(json!({
                 "ref":plan["properties"]["agents"]["items"]["properties"]["ref"],
-                "kind":{"type":"string","enum":["new_specialist"]},
-                "name":string(32),"job":string(240),"department_id":string(30)
-            }),json!(["ref","kind","name","job","department_id"]))}
+                "kind":{"type":"string","enum":["new_specialist","specialist"],"description":"Supply name for new_specialist or the personal inventory id for specialist (coordinator only)."},
+                "id":string(256),"name":string(32),"job":string(MAX_JOB),
+                "department_id":{"type":"string","minLength":1,"maxLength":30,"description":"Required except for the coordinator."}
+            }),json!(["ref","kind","job"]))}
         }),
         json!(["workspace_id", "agents"]),
     );
