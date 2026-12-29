@@ -3841,7 +3841,7 @@ it("shows only agents below the coordinator and opens owned chats and work from 
   });
   show();
   expect(await screen.findByText("Atlas")).toBeVisible();
-  const request = await screen.findByText("Waiting for you");
+  const request = await screen.findByText("Waiting for a person · Taylor");
   expect(request.closest("article")).toHaveTextContent("Atlas");
   expect(request.closest("a")?.search).toContain("item=" + item);
   expect(screen.queryByText("Needs a person")).toBeNull();
@@ -5716,6 +5716,64 @@ function enableReviews() {
   useAuthStore.setState({ user: { ...user, capabilities: { ...user.capabilities!,
     enabled_features: ["assistant:workspaces", "assistant:guild", "assistant:nyxagent-engine", "assistant:workspace-org-agents"] } } });
 }
+
+it.each(["viewer", "stopped"])("keeps read-only requests out of Needs you on the board (%s)", async mode => {
+  enableReviews();
+  role = mode === "viewer" ? "viewer" : "member";
+  const question = boardWork(1, { status: "waiting" });
+  boardResponses(() => [question, boardWork(2, { status: "waiting", approval_review: review }),
+    boardWork(3, { status: "waiting", local_wait: { work: "start", reason: "review" } })], view => {
+    if (view === "workspace" && mode === "stopped") return { ...place, stopped: { at: "2026-12-24T00:00:00Z", reason: "Paused" } };
+    if (view === "waits") return { items: [{ item: question.id, id: askId, to: person, kind: "question" }] };
+  });
+  await showBoard(true);
+  expect(await lane("Waiting").findByText(/Waiting for a person · Taylor/)).toBeVisible();
+  expect(lane("Waiting").getAllByText(/^Waiting for a person/)).toHaveLength(3);
+  expect(lane("Needs you").queryByRole("link")).toBeNull();
+  expect(screen.queryByText(/Waiting for you/)).toBeNull();
+});
+
+it.each(["viewer", "stopped"])("keeps read-only decisions and approvals visible on Team (%s)", async mode => {
+  enableReviews();
+  role = mode === "viewer" ? "viewer" : "member";
+  location.map = "team";
+  location.tree = true;
+  mapResponses(view => {
+    if (view === "workspace" && mode === "stopped") return { ...place, stopped: { at: "2026-12-24T00:00:00Z", reason: "Paused" } };
+    if (view === "team") return mapTeam;
+    if (view === "work") return { as_of: position, items: [
+      { ...entry, status: "waiting", department_id: department.id, waiting_for: { type: "decision" } },
+      boardWork(2, { status: "waiting", approval_review: review }),
+    ] };
+    if (view === "waits") return { items: [{ item, id: askId, to: person, kind: "decision" }] };
+  });
+  show();
+  expect(await screen.findByText(/Waiting for a person · Taylor/)).toBeVisible();
+  expect(screen.getByText("Waiting for a person")).toBeVisible();
+  expect(screen.queryByText(/Waiting for you/)).toBeNull();
+  expect(screen.queryByRole("link", { name: "Review" })).toBeNull();
+});
+
+it("uses a neutral wait without a name when the directory lacks the recipient", async () => {
+  role = "viewer";
+  const row = boardWork(1, { status: "waiting" });
+  boardResponses(() => [row], view => {
+    if (view === "members") return { items: [] };
+    if (view === "waits") return { items: [{ item: row.id, id: askId, to: person, kind: "question" }] };
+  });
+  await showBoard(true);
+  expect(await lane("Waiting").findByText("Waiting for a person · Question")).toBeVisible();
+});
+
+it("keeps an unsupported review out of Needs you for its recipient", async () => {
+  enableReviews();
+  const row = boardWork(1, { status: "in_review", unknown_review: true });
+  boardResponses(() => [row], view => view === "waits"
+    ? { items: [{ item: row.id, id: askId, to: person, kind: "review" }] } : undefined);
+  await showBoard(true);
+  expect(await lane("In review").findByText(/Waiting for a person · Taylor/)).toBeVisible();
+  expect(lane("Needs you").queryByRole("link")).toBeNull();
+});
 
 it("links only the owner's exact permission from Needs you until a live decision", async () => {
   enableReviews();

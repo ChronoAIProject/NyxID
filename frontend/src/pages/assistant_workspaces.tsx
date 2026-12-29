@@ -438,7 +438,8 @@ function Workspace({ board, item, recurring }: { board: Board; item?: string; re
     <Feedback query={directory} />
     {info.isError && <Feedback query={info} />}
     {work.isError && !nextPage && !map && !activity && <Feedback query={work} />}
-    <CapacityVisible value={!info.data.stopped && info.data.state === "active"}>
+    <CapacityVisible active={!info.data.stopped && info.data.state === "active"}
+      canReview={role === "member" || role === "admin" || role === "owner"}>
     {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
       <WorkspaceMap organization={directory.data?.organizations[info.data.owner.id ?? ""]} board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
         work={work} workspace={info.data} role={role} label={label} problem={problem}
@@ -579,7 +580,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
           board={board} workspace={workspace} organization={organization} work={work} agents={agents}
           members={members} departments={departments} me={picker.member} problem={problem} />
       </Suspense> : tasks ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
-        <WorkspaceBoard writable={writable} board={board} work={work} agents={agents} departments={departments} me={picker.member} who={who} label={label} problem={problem}
+        <WorkspaceBoard viewer={{ writable, member: picker.member, people: labels.people }}
+          board={board} work={work} agents={agents} departments={departments} who={who} label={label} problem={problem}
           reason={(entry) => [waitFor(entry, picker, writable), offlineAssignee(entry, picker)].filter(Boolean).join(" · ")}
           approves={(entry) => !!picker.member && approver(entry, picker)?.id === picker.member} />
       </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
@@ -773,7 +775,7 @@ function approver(item: Item, picker: Picker) {
 function waitFor(item: Item, picker: Picker, writable: boolean) {
   const wait = item.waiting_for;
   if (item.approval_owner) return translateUi("Waiting for {{name}}", { name: item.approval_owner });
-  const approval = writable ? translateUi("Waiting for you") : translateUi("Waiting for approval");
+  const approval = writable && !item.closed_at ? translateUi("Waiting for you") : translateUi("Waiting for a person");
   if (item.approval_review) return approval;
   if (item.local_wait?.reason === "review" || item.local_wait?.reason === "approval") return null;
   const owner = approver(item, picker);

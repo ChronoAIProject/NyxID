@@ -792,6 +792,9 @@ naming a recipient. A known agent recipient is not a request to a person.
 Use the coordinator when no department or lead is visible. Never infer
 a department from a worker's memberships or a recipient from free text.
 This display does not route an ask or confer permission to answer it.
+The Board and Team reserve personal prompts for people who can act on
+the request in the current workspace. A viewer or a member of a stopped
+workspace sees who the request is for without a prompt to respond.
 
 With both Workspaces and agent sharing enabled, the first page of
 `waits` includes the member's **Needs you** list. Read open item asks

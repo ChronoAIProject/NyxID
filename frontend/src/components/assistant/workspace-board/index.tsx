@@ -14,7 +14,7 @@ import { AssistantButton as Button } from "../ui/button";
 import { Capacity, ServiceWait } from "../workspace-capacity";
 import { card, focus } from "../workspace-map/canvas";
 import { WorkReview } from "../workspace-reviews";
-import { myAsk, waiting } from "../workspace-map/model";
+import { canAnswer, myAsk, waiting, type WaitViewer } from "../workspace-map/model";
 import { Avatar } from "../workspace-map/team";
 import { asksByItem, claims, columnOf, columns, latest, openStatuses, sorted, type Column } from "./model";
 
@@ -30,8 +30,7 @@ type Props = {
   work: WorkspacePages & { rows: Item[] };
   agents: { rows: Agent[] };
   departments: { rows: Department[] };
-  me: string | null;
-  writable: boolean;
+  viewer: WaitViewer;
   who: (actor?: Actor | null) => string;
   label: (code: string) => string;
   /** What this work waits for, in words. */
@@ -68,7 +67,7 @@ function Filter({ title, all, choices, value, change }: {
   </NativeSelect>;
 }
 
-export default function WorkspaceBoard({ board, work, agents, departments, me, writable, who, label, reason, approves, problem }: Props) {
+export default function WorkspaceBoard({ board, work, agents, departments, viewer, who, label, reason, approves, problem }: Props) {
   const desktop = useMediaQuery("(min-width: 768px)");
   const [filters, setFilters] = useState({ department: "", agent: "", goal: "", goals: false });
   const [chosen, choose] = useState<Column>();
@@ -110,8 +109,8 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
     (item.assignee?.type === "agent" ? item.assignee.id : undefined);
   const group = (item: Item) => item.department_id ?? (item.assignee?.type === "department" ? item.assignee.id : undefined);
   const goal = (item: Item) => item.root_id ?? item.id;
-  const mine = (item: Item) => !!item.approval_review || approves(item) || item.local_wait?.reason === "review" ||
-    !!me && !!asks.get(item.id)?.some(ask => ask.to.type === "member" && ask.to.id === me);
+  const mine = (item: Item) => viewer.writable && !item.closed_at && (!!item.approval_review || approves(item) ||
+    item.local_wait?.reason === "review" || !!asks.get(item.id)?.some(ask => canAnswer(ask, viewer.member, item.unknown_review)));
 
   const every = [...items.values()];
   const visible = every.filter(item =>
@@ -154,8 +153,8 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
 
   function entry(item: Item, column: Column) {
     const parent = item.parent_id ? items.get(item.parent_id) : undefined;
-    const questions = asks.get(item.id) ?? [];
-    const answers = waiting(questions, me, actor => who(actor));
+    const questions = item.closed_at ? [] : asks.get(item.id) ?? [];
+    const answers = waiting(questions, viewer, who, item.unknown_review);
     const topics = [...new Set(questions.map(ask => label(ask.kind)))];
     const unfamiliar = !openStatuses.some(status => status === item.status);
     const lines = column === "done" ? [] : [...new Set([unfamiliar && label("unknown"), reason(item), answers, ...(answers ? topics : [])].filter(Boolean))];
@@ -176,8 +175,8 @@ export default function WorkspaceBoard({ board, work, agents, departments, me, w
       </p>}
       {!!lines.length && <p className={`type-secondary ${column === "you" ? "text-warning" : "text-text-secondary"}`}>{lines.join(" · ")}</p>}
       {column !== "done" && <>{!item.approval_review && <Capacity wait={item.local_wait} />}<ServiceWait job={item.service_wait} /></>}
-      {column === "you" && writable && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
-        approval={item.approval_review} ask={myAsk(questions, me, item.unknown_review)} fromBoard />}
+      {column === "you" && <WorkReview key={item.approval_review?.card} board={board} item={item.id}
+        approval={item.approval_review} ask={myAsk(questions, viewer.member, item.unknown_review)} fromBoard />}
       {time && <time dateTime={time} title={new Date(time).toLocaleString(getFormattingLocale())} className={`block ${secondary}`}>
         {column === "done" ? t("Finished {{time}}", { time: formatRelativeTime(time) }) : t("Updated {{time}}", { time: formatRelativeTime(time) })}
       </time>}

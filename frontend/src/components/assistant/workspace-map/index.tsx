@@ -159,6 +159,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   }
   const editable = !workspace.stopped && workspace.state === "active" && (role === "owner" || role === "admin");
   const writable = editable || (!workspace.stopped && workspace.state === "active" && role === "member");
+  const viewer = { member: identity.isSuccess ? identity.data : null, writable, people: labels.people };
   function hierarchy() {
     let remaining = teamLimit;
     const visible = teamPages.map(page => {
@@ -166,9 +167,9 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       remaining -= agents.length;
       return { ...page, agents };
     });
-    const needs = guild && writable && identity.isSuccess ? personalNeeds(waits.data?.pages[0]?.needs_you, identity.data) : undefined;
+    const needs = guild && writable ? personalNeeds(waits.data?.pages[0]?.needs_you, viewer.member) : undefined;
     const contact = workspace.escalation_contact;
-    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, identity.data, who, label,
+    const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, viewer, who, label,
       workspace.nyxid_runtime, needs?.rows, contact ? { id: contact, name: labels.people.get(contact) } : undefined, now);
     const { agents, tasks } = model;
     const directoryById = new Map(directory.rows.map(row => [row.id, row]));
@@ -192,7 +193,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
         return <div className="flex flex-wrap items-center gap-1">
           <Link to={route} className={`${focus} block hover:underline`} search={{ workspace: id, item }}>{title}</Link>
           {writable && <WorkReview key={row?.approval_review?.card} board={board} item={item}
-            approval={row?.approval_review} ask={myAsk(questions.filter(q => q.item === item), identity.data, row?.unknown_review)} />}
+            approval={row?.approval_review} ask={myAsk(questions.filter(q => q.item === item), viewer.member, row?.unknown_review)} />}
         </div>;
       }}
       open={(key, title) => tasks.has(key) ? <Link to={route} className={`${focus} min-w-0 hover:text-violet-deep`}
@@ -228,7 +229,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       {!ready || (main?.isError && !main.isFetchNextPageError) ? <div className="flex flex-wrap items-center gap-3 p-4">
         {toolbar}{!ready && <span role="status">{t("Loading…")}</span>}
       </div> : isTeam ? hierarchy() :
-        <WorkDiagram writable={writable} owners={labels.lines} key={item} board={board} workspace={id} who={who} me={identity.data} label={label} pages={pages} chat={chat}
+        <WorkDiagram viewer={viewer} owners={labels.lines} key={item} board={board} workspace={id} who={who} label={label} pages={pages} chat={chat}
           outline={outline} toolbar={toolbar} actions={actions} incomplete={incomplete || loading} />}
       {!!more.length && <div className="flex justify-center py-3">
         <Button variant="quiet" disabled={more.some(q => q.isFetching)}
