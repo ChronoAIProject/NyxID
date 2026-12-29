@@ -59,7 +59,7 @@ pub(super) async fn read(
     args: &Value,
     binding: &str,
 ) -> AppResult<Value> {
-    let reader = Box::pin(delegated::Facts::open(state, c, binding))
+    let reader = Box::pin(delegated::Facts::report(state, c, binding))
         .await
         .map_err(|_| failed())?;
     let data = if name == LIST {

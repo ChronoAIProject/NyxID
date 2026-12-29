@@ -335,7 +335,7 @@ pub(crate) async fn prepare(
 ) -> Result<(Value, Option<Box<Delivery>>)> {
     crate::services::assistant_team_tools::validate("workspace_answer", args)
         .map_err(|_| Error::Invalid)?;
-    let binding = delegated::source(&state.db, chat)
+    let binding = delegated::report_source(&state.db, chat)
         .await?
         .ok_or(Error::Refused)?;
     let channel = if binding == "owner" {
@@ -363,8 +363,10 @@ pub(crate) async fn prepare(
         })
     };
     let can_answer = enabled(state)
-        && (channel.is_some() || super::super::enabled(&state.db, &chat.user_id).await?);
-    let reader = Box::pin(delegated::Facts::open(state, chat, &binding)).await?;
+        && (!chat.is_orchestrator()
+            || channel.is_some()
+            || super::super::enabled(&state.db, &chat.user_id).await?);
+    let reader = Box::pin(delegated::Facts::report(state, chat, &binding)).await?;
     if args
         .as_object()
         .is_some_and(|a| a.keys().all(|k| k == "cursor"))
@@ -434,9 +436,9 @@ pub(crate) async fn prepare(
             None,
         ));
     }
-    if decision {
+    if decision || !chat.is_orchestrator() {
         let note = decision_note(&state.db, chat, channel.is_some()).await?;
-        if note.chars().count() > 2000 {
+        if decision && note.chars().count() > 2000 {
             reader.finish().await?;
             return Ok((fallback("The decision is too long for chat"), None));
         }
@@ -492,8 +494,14 @@ pub(crate) async fn prepare(
             ]))
         );
     }
+    // Seal the exact share generation into the existing deployment binding.
+    // Older servers cannot accept this specialist's confirmation as NyxBot.
+    let mut deployment = deployment(state)?;
+    if let Some(a) = reader.appointment(f.info().id.as_str(), f.member.as_str()) {
+        deployment = canonical_digest(&json!([deployment, a.binding(&chat.conversation_id)]));
+    }
     let offer = Offer {
-        deployment: deployment(state)?,
+        deployment,
         agent: chat.agent_id.clone(),
         channel,
         workspace: proposal.workspace_id,
@@ -522,7 +530,8 @@ pub(crate) async fn prepare(
             return Err(error);
         };
         let prior = Offer::open(state, &existing).await?;
-        if prior.body != offer.body
+        if prior.deployment != offer.deployment
+            || prior.body != offer.body
             || prior.draft != offer.draft
             || prior.member != offer.member
             || prior.channel.as_ref().map(|d| &d.binding_hash)

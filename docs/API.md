@@ -10946,7 +10946,9 @@ services and model selections are outside the template. See
 
 All routes under `/api/v1/assistant/nyxagent/workspaces/proposals` require
 the [owner's live session and flags](chat/14-guild.md#workspace-setup-in-chat).
-Responses are private and uncached. The page inventory includes full
+For a specialist chat, the list returns only private answer cards and an
+empty proposal list. It checks Guild and Workspaces access independently
+of setup. Responses are private and uncached. The page inventory includes full
 operation IDs, names and routes. The chat tool provides a compact paged
 view of the same connections.
 

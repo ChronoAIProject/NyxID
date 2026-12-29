@@ -120,6 +120,9 @@ pub struct AssistantAgent {
     /// Serializes a new personal specialist link with retirement.
     #[serde(default)]
     pub channel_link_revision: i64,
+    /// Local discovery hint refreshed by Guild reconciliation. Never grants access.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coordinator_workspaces: Vec<String>,
     /// Display name. Specialists use a short unique slug-like name.
     pub name: String,
     /// A specialist's role and scope (bounded, shown to the owner).

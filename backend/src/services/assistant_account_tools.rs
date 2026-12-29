@@ -410,7 +410,13 @@ pub async fn virtual_service_with_computer(
             .extend(super::assistant_team_tools::skillset_endpoint());
     }
 
-    if let Ok(names) = Box::pin(super::guild::requester::goals::visible(db, chat)).await {
+    if let Ok((names, answer)) = Box::pin(super::guild::requester::goals::catalog(db, chat)).await {
+        if answer {
+            service.endpoints.splice(
+                ..0,
+                super::assistant_team_tools::endpoints_for(&["workspace_answer"]),
+            );
+        }
         service
             .endpoints
             .extend(super::assistant_team_tools::endpoints_for(&names));

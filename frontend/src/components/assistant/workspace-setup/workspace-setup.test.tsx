@@ -170,6 +170,12 @@ it("requires all three flags and a private owner NyxBot thread", () => {
   for (const key of flags) expect(workspaceSetupEnabled({ ...user(), capabilities: {
     ...user().capabilities!, enabled_features: flags.filter(f => f !== key),
   } }, thread)).toBe(false);
+  const specialist = { ...thread, role: "subagent" as const, agent: { ...thread.agent!, kind: "specialist" as const } };
+  const member = { ...user(), capabilities: { ...user().capabilities!, enabled_features: ["assistant:nyxagent-engine", "assistant:workspaces", "assistant:guild"] } };
+  expect(workspaceSetupEnabled(member, specialist)).toBe(true);
+  expect(workspaceSetupEnabled(user(), specialist)).toBe(false);
+  expect(workspaceSetupEnabled(member, { ...specialist, channel: { platform: "telegram" } as never })).toBe(false);
+  expect(workspaceSetupEnabled(member, { ...specialist, agent: { ...specialist.agent, destroyed: true } })).toBe(false);
   expect(workspaceSetupEnabled(user(), { ...thread, role: "subagent" })).toBe(false);
   expect(workspaceSetupEnabled(user(), { ...thread, agent: { ...thread.agent!, kind: "specialist" } })).toBe(false);
   expect(workspaceSetupEnabled(user(), { ...thread, channel: { platform: "telegram" } as never })).toBe(false);

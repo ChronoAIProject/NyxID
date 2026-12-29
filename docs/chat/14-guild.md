@@ -1502,7 +1502,7 @@ on that part share one receipt in the destination chat.
 
 ## Answers from a private chat
 
-Only the owner in the original private NyxBot chat can answer. A human
+Only the owner in the original private chat can answer. A human
 reply to the exact question notice or a new message starting with its
 code supplies the question answer verbatim. The server handles it before
 model admission. No mode or approval is involved. Exclude guest, group,
@@ -1519,7 +1519,11 @@ question, or to Workspaces if the record has gone.
 In the app or a verified private owner channel,
 `nyxid__workspace_answer` with `{}` lists open questions, reviews, routing
 requests and decisions addressed to the person across their active
-memberships. Include workspace-wide questions passed to the member.
+memberships with NyxBot. With a personal specialist the list and drafts
+cover only [workspaces it coordinates](#work-and-return-routing). Recheck
+the share, member and appointment when showing a draft, confirming it,
+sending it and checking the token. Include workspace-wide questions
+passed to the member.
 With agent sharing enabled, use the same request sentences, work,
 department, attribution and creation times as **Needs you**. Combine
 pages oldest first. A permission links to review on the work page.
@@ -1562,7 +1566,8 @@ unavailable and include the direct link to that question.
 Show the workspace, item key and title where applicable, who asked,
 the whole question and the exact proposed answer. For a decision require
 the listed revision and an offered choice. Take the note verbatim from
-the current owner-authored message. Reject retries, forwarded, truncated
+the current owner-authored message. In a specialist chat use that message
+verbatim for questions, review feedback and routing notes too. Reject retries, forwarded, truncated
 and media input. Repeating the same proposal in one turn reuses its
 pending review. Show the consequences of the choice, including the limit and
 reported cost for continuing. Distinguish hidden spend from zero and use
@@ -2955,8 +2960,21 @@ item key, title, ask revision, choices and direct link for
 spending holds and recent outcomes from the visible data. No read grants
 a share, a write or access to an unentered workspace.
 
-Specialists, workers, returns and other eligible turns continue to read
-as the agent. The appointed coordinator has a workspace view.
+In the same private owner turns, the person's own specialist reads as
+the person only in active workspaces where it is the appointed coordinator.
+Intersect its live personal shares with the person's entered memberships
+before listing workspaces, work, agents or questions. Verify the matching
+member, registration and appointment before reading and before release.
+Losing the share, membership or appointment ends access immediately.
+The local list of possible appointments on the agent is a discovery hint.
+Share reconciliation refreshes it on startup and workspace changes.
+Only verified appointments add a short note to the private turn.
+The turn starts without it when the service does not answer within
+three seconds.
+Setup, settings and recurring work remain with NyxBot.
+
+Ordinary specialists, workers, returns and other eligible turns continue
+to read as the agent. The appointed coordinator has a workspace view.
 Other agents see their involved items and can inspect a direct child of
 their held item. Identify the narrower view even when a page is empty.
 Never request `workspace_read`. Tool listing and search make no calls to

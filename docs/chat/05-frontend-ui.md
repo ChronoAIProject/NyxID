@@ -1192,7 +1192,9 @@ Render only the server’s confirmed outcome as success.
 
 With the personal `assistant:workspace-setup`, Workspaces and NyxAgent
 features enabled, a private NyxBot thread shows its server proposals below
-the transcript. The most recent proposal opens first. Wait for history.
+the transcript. The most recent proposal opens first. A private personal
+specialist chat also shows the owner's [answer cards](14-guild.md#answers-from-a-private-chat)
+for workspaces the specialist coordinates. Wait for history.
 A negative `workspace_cards` hint skips the list until a new history or a
 workspace event indicates a possible card. Missing hints retain compatibility
 with older servers. Workspace changes wake the affected chat and pending
