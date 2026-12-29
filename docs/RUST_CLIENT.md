@@ -397,6 +397,10 @@ for. Use `person()` to require a person. List service account IDs in
 every service account of this NyxID. Enable that option only when your server
 checks the subject and scopes of each request.
 
+In one proxy request, the identity assertion and the delegation or forwarded bearer can name
+the same NyxID differently. For public NyxID, [list both names](#a-nyxid-with-two-names)
+in `issuers` and `audiences` (`https://auth.nyxid.ai` and `https://nyx-api.chrono-ai.fun`).
+
 For a forwarded bearer, authenticate the proxy request with `identity` and apply your
 replay policy first. Pass the resulting `Identity` and the bearer from the same request
 to `forwarded_token`. Both tokens must come from this NyxID, be current and name the same subject.
