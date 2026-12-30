@@ -2577,7 +2577,16 @@ async fn work_stats_distinguish_unavailable_and_too_large_from_failed_or_empty_r
             json!({"view":"work_stats","workspace":WS,"by":"agent","all":true,"cursor":"same"}),
         )
         .unwrap();
-        assert_eq!(operations::read(&state, person, query).await, expected);
+        let log = crate::slow_log::capture_warnings(async {
+            assert_eq!(operations::read(&state, person, query).await, expected);
+        })
+        .await;
+        // A report that is switched off or not there yet is no fault.
+        assert_eq!(
+            log.contains("Workspaces answered with a server error"),
+            status == 500,
+            "{status}: {log}"
+        );
     }
     state.db.drop().await.unwrap();
 }

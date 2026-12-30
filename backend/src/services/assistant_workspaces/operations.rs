@@ -1426,6 +1426,11 @@ impl Call {
             let chunk = match response.chunk().await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
+                // A refusal keeps its status and its delay without its text.
+                Err(_) if failure => {
+                    bytes.clear();
+                    break;
+                }
                 Err(error) => return Ok(Reply::Broken(transport_reason(&error))),
             };
             if bytes.len() + chunk.len() > limit {
@@ -2917,6 +2922,7 @@ mod contract_tests {
     async fn unsteady(
         lost: usize,
         half: bool,
+        status: &'static str,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::Ordering;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2932,11 +2938,13 @@ mod contract_tests {
                         break;
                     }
                 }
-                let head = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n";
+                let head = |status| {
+                    format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{")
+                };
                 let reply = if count.fetch_add(1, Ordering::SeqCst) >= lost {
-                    format!("{head}{{}}")
+                    head("200 OK") + "}"
                 } else if half {
-                    format!("{head}{{")
+                    head(status)
                 } else {
                     continue;
                 };
@@ -2959,7 +2967,7 @@ mod contract_tests {
             (reqwest::Method::POST, 1, false, false, false, 1),
             (reqwest::Method::POST, 1, true, false, false, 1),
         ] {
-            let (url, seen) = unsteady(lost, half).await;
+            let (url, seen) = unsteady(lost, half, "200 OK").await;
             let http = reqwest::Client::builder().no_proxy().build().unwrap();
             let invalid = std::sync::atomic::AtomicBool::new(refused);
             let reply = Call {
@@ -2979,6 +2987,38 @@ mod contract_tests {
                 assert_eq!(reply.unwrap_err(), Error::Unavailable);
             }
             assert_eq!(seen.load(Ordering::SeqCst), requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_breaks_off_is_final_and_keeps_its_delay() {
+        use std::sync::atomic::Ordering;
+        for (status, expected) in [
+            ("401 Unauthorized", Error::status(StatusCode::UNAUTHORIZED)),
+            (
+                "429 Too Many Requests\r\nretry-after: 60",
+                Error::RetryAfter(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "busy",
+                    Duration::from_secs(60),
+                ),
+            ),
+            ("500 Internal Server Error", Error::Unavailable),
+        ] {
+            let (url, seen) = unsteady(1, true, status).await;
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            // A person's own request carries no shared marker for a refusal.
+            let reply = Call {
+                name: "test",
+                request: http.get(url),
+                success: 200,
+            }
+            .send_with(header::HeaderValue::from_static(
+                "Bearer private-test-value",
+            ))
+            .await;
+            assert_eq!(reply.unwrap_err(), expected, "{status}");
+            assert_eq!(seen.load(Ordering::SeqCst), 1, "{status}");
         }
     }
 
