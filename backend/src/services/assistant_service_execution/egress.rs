@@ -777,6 +777,41 @@ impl AssistantEgressGuard<'_> {
     async fn revalidate_inner(&self) -> AppResult<()> {
         self.target.require_credential_materialized()?;
         let projection = HttpProjection::default();
+        // A server-held master with no node cannot fail either route
+        // predicate. The immediately following personal model admission
+        // reloads the connection, allowed nodes, active key and live turn.
+        let server_model = self.admission.operation_identity["kind"] == "raw_inference"
+            && self.admission.chat.org_agent_access.is_none()
+            && !self.admission.chat.guest
+            && self.admission.async_continuation.is_none()
+            && self.admission.job_id.is_none()
+            && crate::services::proxy_service::uses_server_held_master(self.target);
+        if server_model
+            && self.route.flatten().is_none()
+            && super::authority::personal_reader(&self.admission.chat)
+            && !self.admission.bound_skill_read
+            && self.admission.native_execution.is_none()
+            && self.admission.operation_identity.get("pool_id").is_none()
+        {
+            // One post-materialization projection checks both the resolution
+            // and the admission. This runs afresh on each side of billing.
+            Box::pin(super::http::resolve_projected(
+                self.db,
+                self.keys,
+                &self.admission.chat,
+                &self.admission.connection,
+                self.target,
+                &self.method,
+                &self.path,
+                self.projection.unwrap_or(&projection),
+                true,
+                true,
+                None,
+                Some(self.admission),
+            ))
+            .await?;
+            return Ok(());
+        }
         super::http::verify_resolved_projected_inner(
             self.db,
             self.keys,
@@ -791,15 +826,6 @@ impl AssistantEgressGuard<'_> {
             self.admission.async_continuation.as_ref(),
         )
         .await?;
-        // A server-held master with no node cannot fail either route
-        // predicate. The immediately following personal model admission
-        // reloads the connection, allowed nodes, active key and live turn.
-        let server_model = self.admission.operation_identity["kind"] == "raw_inference"
-            && self.admission.chat.org_agent_access.is_none()
-            && !self.admission.chat.guest
-            && self.admission.async_continuation.is_none()
-            && self.admission.job_id.is_none()
-            && crate::services::proxy_service::uses_server_held_master(self.target);
         if let Some(route) = self.route
             && (route.is_some() || !server_model)
         {

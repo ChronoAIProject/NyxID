@@ -3,7 +3,7 @@ use crate::models::async_service_operation::AsyncServiceOperation;
 
 enum Projection<'a> {
     Execution,
-    ModelComparison,
+    ModelComparison(&'a acks::ChatAuthority),
     Workspace(Workspace<'a>),
 }
 
@@ -153,7 +153,7 @@ fn projection_for_service<'a>(
         };
         // Rebuild every binding from live rows. Only the override depends on
         // another read here. Check the chat key and expiry after these reads.
-        let joined = if matches!(purpose, Projection::ModelComparison)
+        let joined = if matches!(purpose, Projection::ModelComparison(_))
             && platform
             && let Some(catalog_id) = service.catalog_service_id.as_deref()
         {
@@ -187,7 +187,14 @@ fn projection_for_service<'a>(
         } else {
             None
         };
-        let personal = if matches!(purpose, Projection::ModelComparison) && platform {
+        // Select the reader before doing any speculative credential work.
+        // The authenticated chat is only a hint. The join independently
+        // checks ownership, key class, active state and thread identity.
+        let personal = if platform
+            && let Projection::ModelComparison(chat) = &purpose
+            && personal_reader(chat)
+            && service.user_id == chat.user_id
+        {
             Box::pin(acks::model_binding_inputs(db, &service.user_id, api_key_id)).await?
         } else {
             None
@@ -225,7 +232,7 @@ fn projection_for_service<'a>(
                 crate::services::org_agent_service::resolve_credential_access(db, &key).await?;
             // model_projection_matches replaces the mode before hashing each
             // compatible binding. Actions and persisted digests still need it.
-            let personal_model = matches!(purpose, Projection::ModelComparison)
+            let personal_model = matches!(purpose, Projection::ModelComparison(_))
                 && platform
                 && service.user_id == key.user_id
                 && access.is_none();
@@ -358,15 +365,27 @@ pub fn org_card_binding<'a>(
     })
 }
 
-/// Only compare these ephemeral digests to each other across credential
-/// resolution. Persisted consent and action digests retain their legacy format.
+pub(super) fn personal_reader(chat: &acks::ChatAuthority) -> bool {
+    chat.is_orchestrator()
+        && !chat.guest
+        && chat.channel_guest.is_none()
+        && chat.org_agent_access.is_none()
+        && !chat.collaboration_thread
+        && chat.guild.is_none()
+        && chat.execution_group_id.is_none()
+}
+
+/// Canonicalize the ephemeral before/after digest to a single supported
+/// mode. It can then be compared alongside the original consent digest
+/// using the same live projection, without persisting a new digest format.
 pub(super) async fn model_resolution_digest(
     db: &Database,
     id: &str,
-    key: &str,
+    chat: &acks::ChatAuthority,
 ) -> AppResult<String> {
-    let mut projection = connection_projection(db, id, key, Projection::ModelComparison).await?;
-    projection["authority"]["mode"] = Value::Null;
+    let mut projection =
+        connection_projection(db, id, &chat.api_key_id, Projection::ModelComparison(chat)).await?;
+    projection["authority"]["mode"] = json!("nyxmode");
     Ok(digest(projection))
 }
 
@@ -376,21 +395,28 @@ pub(super) async fn model_resolution_digest(
 pub(super) async fn model_bindings_match(
     db: &Database,
     id: &str,
-    key: &str,
+    chat: &acks::ChatAuthority,
     bindings: &[&str],
 ) -> AppResult<bool> {
-    let projection = connection_projection(db, id, key, Projection::ModelComparison).await?;
+    let projection =
+        connection_projection(db, id, &chat.api_key_id, Projection::ModelComparison(chat)).await?;
     Ok(model_projection_matches(projection, bindings))
 }
 
-pub(super) async fn personal_model_binding_matches(
+pub(super) async fn personal_model_bindings_match(
     db: &Database,
     service: UserService,
-    key: &str,
-    binding: &str,
+    chat: &acks::ChatAuthority,
+    bindings: &[&str],
 ) -> AppResult<bool> {
-    let projection = projection_for_service(db, service, key, Projection::ModelComparison).await?;
-    Ok(model_projection_matches(projection, &[binding]))
+    let projection = projection_for_service(
+        db,
+        service,
+        &chat.api_key_id,
+        Projection::ModelComparison(chat),
+    )
+    .await?;
+    Ok(model_projection_matches(projection, bindings))
 }
 
 fn model_projection_matches(mut projection: Value, bindings: &[&str]) -> bool {

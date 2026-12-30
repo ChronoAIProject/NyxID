@@ -2500,7 +2500,17 @@ pub(super) async fn model_binding_inputs(
     pipeline.extend([
         doc! {"$lookup":{"from":"api_keys","pipeline":[
             {"$match":{"_id":key,"user_id":user,"is_active":true,
-                "assistant_agent_owner_id":null,"assistant_group_id":null}}
+                "assistant_agent_owner_id":null,"assistant_group_id":null}},
+            // Retain only credential authority and required ApiKey fields.
+            // Hash, prefix and name are never used for binding comparisons.
+            {"$project":{"_id":1,"user_id":1,"state_version":1,"is_active":1,
+                "expires_at":1,"created_at":1,"purpose":1,"platform":1,
+                "assistant_agent_owner_id":1,"assistant_group_id":1,
+                "assistant_operation_scopes":1,"allow_all_services":1,
+                "allow_auto_connected_services":1,"allowed_service_ids":1,
+                "allowed_platform_service_ids":1,"allow_all_nodes":1,"allowed_node_ids":1,
+                "name":{"$literal":""},"key_prefix":{"$literal":""},
+                "key_hash":{"$literal":""},"scopes":{"$literal":""}}}
         ],"as":"active_key"}},
         doc! {"$unwind":"$active_key"},
         doc! {"$match":{"$expr":{"$lt":[{"$bsonSize":"$$ROOT"},16 * 1024 * 1024]}}},
@@ -2616,7 +2626,9 @@ pub(super) async fn binding_access_mode(
         key.state_version,
         None,
         thread.map(ThreadInput::Personal),
-        personal_model_comparison,
+        // The personal projection already tried the joined reader. A miss
+        // or an ineligible caller must go directly to normal resolution.
+        false,
     ))
     .await?;
     // Always reload the thread, agent and credential fence above, even when
