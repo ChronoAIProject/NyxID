@@ -1856,8 +1856,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             let operation = Uuid::new_v4();
             stub.disconnected_target.store(true, SeqCst);
             let request = || requester::create::Request {
-                department: None,
-                predecessor: None,
+                part: None,
                 reviewer: Some(id("agt").try_into().unwrap()),
                 max_revisions: Some(4),
                 expected_values: vec![],
@@ -2352,8 +2351,7 @@ async fn ask_every_time_overrides_child_consent_before_dispatch() {
                 .await
                 .unwrap();
             let child = requester::create::Request {
-                department: None,
-                predecessor: None,
+                part: None,
                 reviewer: None,
                 max_revisions: None,
                 expected_values: vec![],

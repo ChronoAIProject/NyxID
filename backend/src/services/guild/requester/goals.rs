@@ -139,7 +139,22 @@ pub(crate) fn schema(name: &str) -> Value {
             }}});
             properties["criteria"] = json!({"type":"array","items":text(1000),"maxItems":10});
             properties["agent_id"] = json!({"type":"string","pattern":"^agt_[A-Za-z0-9]{26}$","description":"Only for a child during assigned work. Omit in chat."});
-            properties["predecessor"] = json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,100}$","description":"For a handoff, key or ID of a completed part of this assignment whose result the new part needs. Omit in chat."});
+            let key = json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,100}$"});
+            properties["predecessor"] = key.clone();
+            properties["predecessor"]["description"] = json!(
+                "For a part, wait for this sibling key or ID to succeed and share its result. It may still be running."
+            );
+            properties["predecessors"] = json!({"type":"array","items":key,"minItems":1,"maxItems":5,"uniqueItems":true,
+                "description":"Instead of predecessor, wait for all these parts of this assignment to succeed. A failed, rejected or canceled part blocks the start."});
+            properties["copy_input"] = json!({"type":"boolean","description":"Copy your assignment’s exact structured input to this part without retyping it."});
+            properties["not_before"] = json!({"type":"string","format":"date-time","maxLength":64,
+                "description":format!("Earliest start for this part. Future RFC 3339 time with Z or offset. The parent waits at most {} days.",limits::CHILD_WAIT.num_days())});
+            properties["due_at"] = json!({"type":"string","format":"date-time","maxLength":64,
+                "description":"Deadline for this part. Future RFC 3339 time with Z or offset, at or after not_before."});
+            properties["max_attempts"] = json!({"type":"integer","minimum":1,"maximum":20,
+                "description":"Failed attempts before a person decides. May only tighten the parent limit."});
+            properties["max_returns"] = json!({"type":"integer","minimum":0,"maximum":100,
+                "description":"Returns to the queue without an attempt. May only tighten the parent limit."});
             properties["department_id"] = json!({"type":"string","pattern":"^dep_[A-Za-z0-9]{26}$","description":"For a child, the matching department of agent_id from guild_list_agents. Omit in chat."});
             properties["acknowledgement_id"] = text(64);
         }
@@ -195,7 +210,7 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Look up workspaces first. Default to active workspaces. In private use include_archived only on request. Follow next_cursor with the same options. Ask if ambiguous. Offer setup only on a complete empty lookup. Only start a goal if can_start_goal."
         }
         CREATE => {
-            "Start one workspace goal per call. Use separate goals for independent tasks (up to 10 per message). Keep parts of one task in one goal. In chat omit agent_id. It goes to the appointed coordinator or NyxBot. During assigned work give a child to an eligible agent_id. If review is required, set reviewer on the same work item. Requested changes go back to the writer. Do not create separate review and repair work. List each goal by title with its own key and Map link or pending receipt. Never poll or repeat a pending create."
+            "Start one workspace goal per call. Use separate goals for independent tasks (up to 10 per message). Keep parts of one task in one goal. In chat omit agent_id. It goes to the appointed coordinator or NyxBot. Only during assigned work, give a part to an eligible agent_id. Use copy_input, not_before, due_at, max_attempts, max_returns or up to five predecessors as needed. If review is required, set reviewer on the same work item. Requested changes go back to the writer. Do not create separate review and repair work. List each goal by title with its own key and Map link or pending receipt. Never poll or repeat a pending create."
         }
         "guild_list_agents" => {
             "List agents, capabilities, expected_values support and load. In private owner chat, eligible is for the person. Use view=departments for leads, members and rules before creating a goal or explaining a department. During assigned work, eligible is for this agent and departments are included. Read them first. Join continued rows by ID. Use belongs_to to distinguish agents with the same name. Only say a computer is offline when the waiting note says so. Last seen is for display only. Use include_unavailable to explain exclusions. Follow next_cursor with the same options."
@@ -738,7 +753,7 @@ async fn workspaces(
                 "goal":schema(CREATE)["properties"]["goal"]["description"],
                 "tasks":"Separate goals for independent tasks, one goal for parts of the same task.",
                 "named_agent_in":"goal","external_reference_in":"goal",
-                "external_read_required":false,"omit":["agent_id","department_id","predecessor"]
+                "external_read_required":false,"omit":part::FIELDS
             }
         });
     }
@@ -1056,35 +1071,18 @@ pub(crate) async fn prepare(
                     "Set max_revisions to a whole number from 0 to 10.".into(),
                 )
             })?;
-        let department = match args.get("department_id") {
-            None => None,
-            Some(value) if matches!(c.guild, Some(Authority::Worker(_))) => {
-                Some(serde_json::from_value(value.clone()).map_err(|_| invalid())?)
-            }
-            Some(_) => {
+        let held = Box::pin(contacts::held(&state.db, &prepared.scope.thread, share)).await?;
+        let part = match &held {
+            Some(run) => Some(Box::pin(part::Part::prepare(&a, run, &target, args)).await?),
+            None if part::FIELDS.iter().any(|field| args.get(*field).is_some()) => {
                 return Err(AppError::ValidationError(
-                    "Only assigned work can select a department for a part.".into(),
+                    "Only assigned work can set options for a part. Omit them in chat.".into(),
                 ));
             }
-        };
-        let held = Box::pin(contacts::held(&state.db, &prepared.scope.thread, share)).await?;
-        let predecessor = if let Some(value) = args.get("predecessor") {
-            let key = crate::services::assistant_workspaces::operations::Search::normalized(
-                value.as_str().ok_or_else(invalid)?,
-            );
-            let run = held.as_ref().ok_or_else(|| {
-                AppError::ValidationError(
-                    "Omit the predecessor in chat. Only a part can depend on a completed sibling."
-                        .into(),
-                )
-            })?;
-            Some(Box::pin(create::predecessor(&a, run, &key)).await?)
-        } else {
-            None
+            None => None,
         };
         let request = create::Request {
-            predecessor: predecessor.as_ref().map(|(id, _)| id.clone()),
-            department,
+            part,
             workspace: Some(a.workspace.clone()),
             operation: Uuid::new_v4(),
             coordination: target == a.creator,
@@ -1143,15 +1141,8 @@ pub(crate) async fn prepare(
             }
         ));
         if let Some(summary) = &mut prepared.summary {
-            if let Some((_, key)) = predecessor {
-                summary.push_str(&format!(
-                    " The agent can read the result of {}.",
-                    facts::text(&key, 100)
-                ));
-            }
-            if let Some(id) = &request.department {
-                let department = Box::pin(a.department(id, &request.target)).await?;
-                summary.push_str(&format!(" The department is {department}."));
+            if let Some(part) = &request.part {
+                Box::pin(part.describe(&a, &request.target, summary)).await?;
             }
             if let Some(id) = &request.reviewer {
                 let reviewer = Box::pin(a.eligible_target(id, work)).await?.agent;
@@ -1203,7 +1194,16 @@ impl Prepared {
         } else if let Some((i, a)) = self.selected {
             let share = &self.scope.shares[i];
             if let Some(request) = self.request {
-                return Box::pin(start(state, &self.scope, share, &a, request)).await;
+                let beyond_wait = request.part.as_ref().is_some_and(part::Part::beyond_wait);
+                let (mut receipt, error) =
+                    Box::pin(start(state, &self.scope, share, &a, request)).await?;
+                if !error && beyond_wait {
+                    receipt["warning"] = json!(format!(
+                        "The earliest start is beyond the parent's wait of {} days. The parent may time out before this part starts.",
+                        limits::CHILD_WAIT.num_days()
+                    ));
+                }
+                return Ok((receipt, error));
             }
             if name == PERSON {
                 let run = contacts::held(&state.db, &self.scope.thread, share)

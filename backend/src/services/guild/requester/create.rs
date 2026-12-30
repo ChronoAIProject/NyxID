@@ -6,8 +6,9 @@ use crate::crypto::aes::RecordContext;
 use crate::models::assistant_settings::AccessMode;
 use crate::services::{audit_service, security_effect_service};
 use access::Access;
-use guild_client::contract::common::Limits;
+use guild_client::contract::common::{Limits, WorkspaceLimits};
 use guild_client::contract::ids::WorkItemId;
+use guild_client::contract::lifecycle::Status;
 use guild_client::contract::values::{ExpectedValue, ValueType};
 use zeroize::Zeroizing;
 
@@ -92,8 +93,7 @@ pub(crate) struct Request {
     pub workspace: Option<WorkspaceId>,
     pub operation: Uuid,
     pub target: AgentId,
-    pub department: Option<guild_client::contract::ids::DepartmentId>,
-    pub predecessor: Option<WorkItemId>,
+    pub part: Option<part::Part>,
     pub title: String,
     pub goal: String,
     pub reviewer: Option<AgentId>,
@@ -165,6 +165,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
     {
         return Err(invalid());
     }
+    let part = request.part.as_ref();
     Ok(CreateWorkItem {
         participants: vec![],
         title,
@@ -175,6 +176,8 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         start: true,
         limits: Limits {
             max_revisions: request.max_revisions,
+            max_attempts: part.and_then(|p| p.limits.max_attempts),
+            max_returns: part.and_then(|p| p.limits.max_returns),
             max_depth: Some(limits::MAX_DEPTH),
             max_children: Some(limits::CHILDREN_PER_PARENT),
             max_descendants: Some(limits::DESCENDANTS_PER_ROOT),
@@ -183,10 +186,14 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         },
         priority: Default::default(),
         labels: vec![],
-        department_id: request.department.clone(),
+        department_id: part.and_then(|p| p.department.clone()),
         project_id: None,
         parent_id: None,
-        blocked_by: request.predecessor.iter().cloned().collect(),
+        blocked_by: part
+            .into_iter()
+            .flat_map(|p| &p.predecessors)
+            .map(|(id, _)| id.clone())
+            .collect(),
         originator_subject: None,
         creator_ref: None,
         follows_id: None,
@@ -196,10 +203,10 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
             },
             None => ReviewPolicy::None,
         },
-        due_at: None,
-        not_before: None,
+        due_at: part.and_then(|p| p.due_at),
+        not_before: part.and_then(|p| p.not_before),
         resources: vec![],
-        input: None,
+        input: part.and_then(|p| p.input.clone()),
         extensions: Default::default(),
     })
 }
@@ -296,25 +303,33 @@ pub(super) async fn predecessor(
         .get_work_item(&access.workspace, key)
         .await
         .map_err(|e| access.error(e))?;
+    let eligible = match item.status {
+        Status::Completed => item.result.is_some(),
+        Status::Queued | Status::Working | Status::Waiting | Status::InReview => !item.is_over(),
+        _ => false,
+    };
     if item.workspace_id != access.workspace
         || (item.id.as_str() != key && item.key != key)
-        || !completed_child(run, &item)
+        || !direct_child(run, &item)
+        || !eligible
     {
         return Err(AppError::ValidationError(
-            "Choose a completed part of this assignment with a result.".into(),
+            "Choose an active part of this assignment or a completed part with a result.".into(),
         ));
     }
     Ok((item.id, item.key))
 }
 
-pub(super) fn completed_child(run: &Run, item: &WorkItem) -> bool {
+fn direct_child(run: &Run, item: &WorkItem) -> bool {
     item.workspace_id.as_str() == run.workspace_id
         && item.parent_id.as_ref().map(|id| id.as_str()) == Some(run.item.as_str())
         && item.root_id.as_str() == run.root
         && item.id.as_str() != run.item
         && run.originator_hash.as_ref() == Some(&digest(item.originator.as_str()))
-        && item.status == guild_client::contract::lifecycle::Status::Completed
-        && item.result.is_some()
+}
+
+pub(super) fn completed_child(run: &Run, item: &WorkItem) -> bool {
+    direct_child(run, item) && item.status == Status::Completed && item.result.is_some()
 }
 
 pub(super) fn text_fields(item: &WorkItem) -> Vec<&str> {
@@ -338,57 +353,117 @@ pub(super) fn text_fields(item: &WorkItem) -> Vec<&str> {
         .collect()
 }
 
-async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<(u32, String)> {
-    let mut id = run.item.clone();
-    let mut depth = None;
-    let mut original = row.originator.clone();
-    for steps in 0..limits::MAX_DEPTH {
-        // The agent sees its own assignment. Only the runtime may see
-        // ancestors held by its other agents. A foreign root can be hidden.
-        let client = if steps == 0 {
-            &access.client
-        } else {
-            &access.directory.client
-        };
-        let w = match client.get_work_item(&access.workspace, &id).await {
-            Ok(item) => item,
-            Err(e)
-                if steps > 0
-                    && (matches!(&e,guild_client::Error::Refused(r) if r.problem.status==404)
-                        || matches!(&e,guild_client::Error::Status{status,..} if status.as_u16()==404)) =>
-            {
-                return Ok((depth.ok_or_else(invalid)?, original.ok_or_else(invalid)?));
-            }
-            Err(e) => return Err(access.error(e)),
-        };
-        if w.id.as_str() != id
-            || w.workspace_id != access.workspace
-            || w.root_id.as_str() != run.root
-            || w.originator.as_str() != original.get_or_insert_with(|| w.originator.to_string())
-            || w.depth >= limits::MAX_DEPTH
-            || (w.depth == 0) != (id == run.root)
-            || w.depth.checked_add(steps) != Some(*depth.get_or_insert(w.depth))
+fn check_limits(requested: &Limits, parent: &Limits) -> AppResult<()> {
+    for (field, value, bound) in [
+        ("max_attempts", requested.max_attempts, parent.max_attempts),
+        ("max_returns", requested.max_returns, parent.max_returns),
+    ] {
+        if let (Some(value), Some(bound)) = (value, bound)
+            && value > bound
+        {
+            return Err(AppError::ValidationError(format!(
+                "Set {field} to {bound} or less to respect this assignment's limit."
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn ancestry(
+    access: &Access,
+    run: &Run,
+    target: &str,
+    originator: Option<&str>,
+    requested: Option<&Limits>,
+) -> AppResult<WorkItem> {
+    let held = worker::held(run)?;
+    let client = access.client.during(&held);
+    let parent = client
+        .get_work_item(&access.workspace, &run.item)
+        .await
+        .map_err(|e| access.error(e))?;
+    if parent.id.as_str() != run.item
+        || parent.workspace_id != held.workspace_id
+        || parent.root_id.as_str() != run.root
+        || originator.is_some_and(|id| id != parent.originator.as_str())
+        || run.originator_hash.as_ref() != Some(&digest(parent.originator.as_str()))
+        || parent.depth >= limits::MAX_DEPTH
+        || parent.status != Status::Working
+        || parent.run_id.as_ref() != Some(&held.run_id)
+        || parent.fence != Some(held.fence)
+        || !matches!(&parent.assignee,Some(Assignee::Agent(a)) if a==&access.creator)
+    {
+        return Err(invalid());
+    }
+    let requested = requested.filter(|l| l.max_attempts.is_some() || l.max_returns.is_some());
+    if let Some(request) = requested {
+        let workspace = &access.info.limits.ceilings;
+        let defaults = WorkspaceLimits::DEFAULTS.ceilings;
+        check_limits(
+            request,
+            &Limits {
+                max_attempts: workspace.max_attempts.or(defaults.max_attempts),
+                max_returns: workspace.max_returns.or(defaults.max_returns),
+                ..Default::default()
+            },
+        )?;
+    }
+    let mut ancestor;
+    let mut w = &parent;
+    loop {
+        if w.workspace_id != access.workspace
+            || w.root_id != parent.root_id
+            || w.originator != parent.originator
+            || (w.depth == 0) != (w.id == parent.root_id)
             || w.limits
                 .max_depth
-                .is_some_and(|limit| limit <= depth.unwrap_or_default())
-            || matches!(&w.created_by,Actor::Agent(a) if a.as_str()==row.target)
-            || matches!(&w.assignee,Some(Assignee::Agent(a)) if a.as_str()==row.target)
-            || (steps == 0
-                && (w.run_id.as_ref().map(|r| r.as_str()) != run.run_id.as_deref()
-                    || w.fence.map(|f| f.0 as i64) != run.fence
-                    || !matches!(&w.assignee,Some(Assignee::Agent(a)) if a==&access.creator)))
+                .is_some_and(|limit| limit <= parent.depth)
+            || matches!(&w.created_by,Actor::Agent(a) if a.as_str()==target)
+            || matches!(&w.assignee,Some(Assignee::Agent(a)) if a.as_str()==target)
         {
             return Err(invalid());
         }
-        match w.parent_id {
-            None if id == run.root && w.depth == 0 => return Ok((steps, w.originator.to_string())),
-            Some(p) if w.depth > 0 && p != w.id && (w.depth == 1) == (p.as_str() == run.root) => {
-                id = p.to_string()
+        if let Some(request) = requested {
+            check_limits(request, &w.limits)?;
+            if let Some(id) = &w.department_id {
+                let department = client
+                    .get_department(&access.workspace, id)
+                    .await
+                    .map_err(|e| access.error(e))?;
+                if department.id != *id {
+                    return Err(invalid());
+                }
+                check_limits(request, &department.limits)?;
             }
-            _ => return Err(invalid()),
         }
+        let id = match &w.parent_id {
+            None if w.depth == 0 => break,
+            Some(p) if w.depth > 0 && p != &w.id && (w.depth == 1) == (p == &parent.root_id) => p,
+            _ => return Err(invalid()),
+        };
+        // Only the runtime may see ancestors held by another agent. A foreign root can be hidden.
+        let next = match access
+            .directory
+            .client
+            .get_work_item(&access.workspace, id.as_str())
+            .await
+        {
+            Ok(item) => item,
+            Err(e)
+                if matches!(&e,guild_client::Error::Refused(r) if r.problem.status==404)
+                    || matches!(&e,guild_client::Error::Status{status,..} if status.as_u16()==404) =>
+            {
+                break;
+            }
+            Err(e) => return Err(access.error(e)),
+        };
+        if next.id != *id || next.depth != w.depth - 1 {
+            return Err(invalid());
+        }
+        ancestor = next;
+        w = &ancestor;
     }
-    Err(invalid())
+    Ok(parent)
 }
 
 #[cfg(test)]
@@ -435,7 +510,7 @@ pub(super) async fn reserve_for(
         || turn.automation_work.is_some()
         || turn.report_to.is_some()
         || !turn.also_deliver.is_empty()
-        || ((request.department.is_some() || request.predecessor.is_some()) && turn.guild.is_none())
+        || (request.part.is_some() && turn.guild.is_none())
         || request.coordination != (remote == request.target.as_str())
     {
         return Err(invalid());
@@ -470,24 +545,36 @@ pub(super) async fn reserve_for(
         if !link.child_card && access.mode(db, &link).await? == AccessMode::AskEveryTime {
             return Err(AppError::ApprovalUnsupported);
         }
-        let (depth, originator) = ancestry(&access, &link, &run).await?;
-        link.originator = Some(originator);
+        let parent = Box::pin(ancestry(
+            &access,
+            &run,
+            &link.target,
+            None,
+            Some(&body.limits),
+        ))
+        .await?;
+        if body.input.is_some() && body.input != parent.input {
+            return Err(invalid());
+        }
+        link.originator = Some(parent.originator.to_string());
         let origin = links(db)
             .find_one(
                 doc! {"workspace_id":&link.workspace_id,"user_id":&link.user_id,"item":&run.root},
             )
             .await?;
         body.parent_id = Some(run.item.clone().try_into().map_err(|_| invalid())?);
-        // Inherit tree budgets. Keep the reviewed limit for this part.
+        // Tree budgets come from the parent. Only send the reviewed limits.
         body.limits = Limits {
             max_revisions: body.limits.max_revisions,
+            max_attempts: body.limits.max_attempts,
+            max_returns: body.limits.max_returns,
             ..Default::default()
         };
         link.parent = Some(Parent {
             run: run.id,
             item: run.item,
             round: m.round,
-            depth,
+            depth: parent.depth,
             origin_link: origin.map(|l| l.id),
         });
         link.root = Some(run.root);
@@ -727,6 +814,9 @@ pub(super) fn refusal(reason: Option<&str>) -> Option<&'static str> {
         "giver_refused" => Refusal::Giver.message(),
         "requester_refused" => Refusal::Requester.message(),
         "target_unavailable" => Refusal::Unavailable.message(),
+        "part_changed" => {
+            "A limit or predecessor no longer permits this part. Check the assignment."
+        }
         "create_refused" => "The workspace refused this assignment.",
         _ => return None,
     })
@@ -835,14 +925,35 @@ async fn attempt(
         if !row.child_card && access.mode(db, row).await? == AccessMode::AskEveryTime {
             return Err(invalid());
         }
-        ancestry(&access, row, &run).await?;
-        if !row.dispatched
-            && let Some(id) = body.blocked_by.first()
-        {
-            let (current, _) = Box::pin(predecessor(&access, &run, id.as_str())).await?;
-            if current != *id {
-                return Err(invalid());
+        let checked: AppResult<()> = async {
+            let parent = Box::pin(ancestry(
+                &access,
+                &run,
+                &row.target,
+                row.originator.as_deref(),
+                (!row.dispatched).then_some(&body.limits),
+            ))
+            .await?;
+            if !row.dispatched {
+                if body.input.is_some() && body.input != parent.input {
+                    return Err(invalid());
+                }
+                for id in &body.blocked_by {
+                    let (current, _) = Box::pin(predecessor(&access, &run, id.as_str())).await?;
+                    if current != *id {
+                        return Err(invalid());
+                    }
+                }
             }
+            Ok(())
+        }
+        .await;
+        match checked {
+            Err(AppError::ValidationError(_)) => {
+                store::refuse(db, row, "part_changed", inline).await?;
+                return Ok((None, None));
+            }
+            other => other?,
         }
         client = client.during(&worker::held(&run)?);
         parent = Some(run);
