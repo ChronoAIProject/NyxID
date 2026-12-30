@@ -10963,7 +10963,7 @@ view of the same connections.
 | POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. When the card offers `confirm_team`, sending `confirm_team: true` confirms the displayed team in this same request. An empty goal requires `start_goal: false`. |
 | POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. Only a paused workspace step with `prefix_taken` requires and accepts a different `key_prefix`. It returns the next approved version with only this change. |
 | POST `/{id}/stop` | Supply version and digest. The same person can decline an undecided hire or permanently stop a running or paused setup. Returns the stopped card. |
-| POST `/{id}/remove` | Supply version and digest for a paused hire. Echo `progress.removal_review` only when the plan appoints a coordinator or the card excludes a live coordinator. Retires specialists created by this job except the live coordinator, withdraws their shares and stops setup. If the supplied review no longer matches or only the coordinator remains, returns the refreshed paused card without removal. Accepts no agent IDs. |
+| POST `/{id}/remove` | Send `version`, `digest` and the paused card's `progress.removal_review` as `removal_review` for every hire. Retires the reviewed specialists created by this job except the live coordinator, withdraws their shares and stops setup. A stale review returns the current card without removal for a new decision. Accepts no agent IDs. |
 | GET `/{id}/return` | After a decision, when the card offers `can_return`, fetch the checked `return_to` for this connected app. The request supplies no address. |
 | GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
 
@@ -10981,11 +10981,19 @@ On paused or stopped hires, a signed-in card's `agent` steps can include
 `active_share` with the current `tools` and `access`, or `share_pending`.
 On a pause, `live_coordinator` marks an agent excluded from removal.
 `progress.coordinator_unavailable` prevents offering removal if this check
-fails. The optional opaque `progress.removal_review` binds the displayed
-list of eligible new specialists to the paused job. Removal checks the
-current coordinator again. If another administrator appoints a specialist
-after that check, the reviewed removal proceeds. On a stopped card after
-removal, a fresh workspace read sets `progress.coordinator_missing` when
+fails. The opaque `progress.removal_review` binds the displayed list of
+eligible new specialists to this pause. A resume invalidates it even when
+the plan version and digest stay the same. Clients offer removal only
+with a review. If an older server rejects the field with HTTP 400, read
+the card again and let the person retry. Never retry without the field.
+The server accepts a missing review from an older page only for a plan
+without an appointment. An appointment plan returns the current card
+without removal if the review is missing.
+
+Removal checks the current coordinator again. If another administrator
+appoints a specialist after that check, the reviewed removal proceeds.
+On a stopped card after removal, a fresh workspace read sets
+`progress.coordinator_missing` when
 the role is empty or still points to a removed hire. A failed read sets
 `progress.coordinator_unavailable` instead. Stop works independently and
 keeps completed appointments and shares.

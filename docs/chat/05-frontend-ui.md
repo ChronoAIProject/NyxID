@@ -1271,11 +1271,15 @@ is unknown, the card says it may have succeeded. **Open workspace settings**
 opens the coordinator choice for an owner or administrator without saving
 a change. List each new specialist eligible for removal.
 Exclude the live coordinator and explain that the person must choose
-another coordinator first. The page requires and sends the removal review
-only for an appointment plan or a list that excludes a live coordinator.
-Ordinary department hires keep the version-and-digest request even when
-the server supplies a review. If the coordinator cannot be checked, keep
-Stop available and let the person refresh the card. After removal, show a
+another coordinator first. Show **Remove created specialists** only when
+the card supplies `progress.removal_review`. Send it as `removal_review`
+on every removal, including department hires. If the list changes, show
+the refreshed list and require another click. When a previous server
+rejects the field with HTTP 400, say removal failed and the person can
+try again in a moment. Read the card again. If the previous server also
+answers that read, keep the reviewed card and its button for a manual
+retry. Never resend without a review. If the coordinator cannot be checked,
+keep Stop available and let the person refresh the card. After removal, show a
 missing coordinator or an unavailable check separately from the completed
 appointment. Link to **Workspace settings** to check or choose a coordinator.
 After a decision, only

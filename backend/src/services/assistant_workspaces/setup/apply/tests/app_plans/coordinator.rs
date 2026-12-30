@@ -628,7 +628,13 @@ async fn mixed_hire_removal_keeps_the_existing_coordinator_candidate() {
     assert!(result(&run, "share", Some(0)).is_some());
     assert!(records.lock().unwrap().place["coordinator"].is_null());
     let created = result(&run, "agent", Some(1)).unwrap();
-    let stopped = signed(&f, person, id, Request::Remove(decision(&card)))
+    // A request without a review is only valid for a legacy department hire.
+    let refreshed = signed(&f, person, id, Request::Remove(decision(&card)))
+        .await
+        .unwrap();
+    assert_eq!(refreshed["progress"]["status"], "paused");
+    assert!(refreshed["progress"]["removal_review"].is_string());
+    let stopped = signed(&f, person, id, Request::Remove(decision(&refreshed)))
         .await
         .unwrap();
     assert_eq!(
@@ -1146,4 +1152,79 @@ async fn coordinator_takeover_waits_for_fleet_support_and_keeps_the_session() {
         records.lock().unwrap().place["coordinator"],
         json!(remote(&done, 0))
     );
+}
+
+#[tokio::test]
+async fn department_hire_removal_reviews_the_hires_from_this_pause() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let db = &f.state.db;
+    guild::ensure_indexes(db).await.unwrap();
+    studio(&f, &records);
+    let auth = app(&f).await;
+    let mut input = hire();
+    input["plan"]["agents"].as_array_mut().unwrap().push(json!({
+        "ref":"editor","kind":"new_specialist","name":"Editor","job":"Edit copy","department_id":DESIGN
+    }));
+    let request = send(&f, &auth, "hire", &input).await.unwrap();
+    let id = request["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let (head, plan, payload, slot) = Box::pin(advance_to(&f, person, &card, "agent")).await;
+    let w = Work {
+        state: &f.state,
+        person,
+        head: &head,
+        payload: &payload,
+        plan: &plan,
+        run: head.creation.as_ref().unwrap(),
+    };
+    Box::pin(execute(&w, slot)).await.unwrap();
+    let first = store::current(db, &f.owner, id).await.unwrap();
+    let run = first.creation.as_ref().unwrap();
+    assert!(result(run, "agent", Some(0)).is_some());
+    assert!(result(run, "agent", Some(1)).is_none());
+    Box::pin(finish(db, &first, run, person, &payload, None))
+        .await
+        .unwrap();
+    let writer = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert!(writer["progress"]["removal_review"].is_string());
+
+    // Another tab resumes. Both specialists exist at the second pause.
+    records.lock().unwrap().start_decision = Some(json!({"allowed":false,"obstacles":[]}));
+    signed(&f, person, id, Request::Resume(decision(&card)))
+        .await
+        .unwrap();
+    let second = wait_for_hire(&f, id).await;
+    assert!(second.paused && result(&second, "agent", Some(1)).is_some());
+    let both = signed(&f, person, id, Request::Remove(decision(&writer)))
+        .await
+        .unwrap();
+    assert_eq!(both["version"], writer["version"]);
+    assert_eq!(both["digest"], writer["digest"]);
+    assert_eq!(both["progress"]["status"], "paused");
+    assert_ne!(
+        both["progress"]["removal_review"],
+        writer["progress"]["removal_review"]
+    );
+    assert!(both["progress"]["removal_review"].is_string());
+    for i in 0..2 {
+        let agent = result(&second, "agent", Some(i)).unwrap();
+        assert!(
+            db.collection::<Document>(assistant_agent::COLLECTION_NAME)
+                .find_one(doc! {"_id":agent,"destroyed_at":null})
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    let stopped = signed(&f, person, id, Request::Remove(decision(&both)))
+        .await
+        .unwrap();
+    assert_eq!(stopped["progress"]["status"], "stopped");
+    for i in 0..2 {
+        assert_eq!(
+            progress_step(&stopped, "agent", Some(i))["reason"],
+            "removed"
+        );
+    }
 }

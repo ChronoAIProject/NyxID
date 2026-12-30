@@ -434,7 +434,8 @@ pub(super) async fn stop(
     request: JobRequest,
     remove: bool,
 ) -> Result<()> {
-    if request.key_prefix.is_some() || (!remove && request.removal_review.is_some()) {
+    let reviewed = request.removal_review.is_some();
+    if request.key_prefix.is_some() || (!remove && reviewed) {
         return Err(Error::Invalid);
     }
     let head = job(state, person, id, &request).await?;
@@ -460,7 +461,7 @@ pub(super) async fn stop(
             return Ok(());
         }
         let run = head.creation.as_ref().ok_or(Error::Conflict)?;
-        if run.stopped {
+        if run.stopped || (reviewed && !run.paused) {
             return Ok(());
         }
         if !run.paused || run.complete || removable(&plan, run, None).is_empty() {
@@ -471,14 +472,13 @@ pub(super) async fn stop(
             .await?
             .hire_index();
         created = removable(&plan, run, current);
-        // If the set shown to the person changed, return a refreshed card
-        // without retiring anyone. Older pages still get the live exclusion.
-        if created.is_empty()
-            || request
-                .removal_review
-                .as_ref()
-                .is_some_and(|review| review != &removal_review(run, &created))
-        {
+        // Older pages omit the review for department hires. A mismatch
+        // returns the current card for a new decision without removing anyone.
+        let matches = match request.removal_review {
+            Some(review) => review == removal_review(run, &created),
+            None => !plan.appoints(),
+        };
+        if created.is_empty() || !matches {
             return Ok(());
         }
     }
@@ -499,7 +499,7 @@ pub(super) async fn stop(
             store::recheck(tx, db, &head.user_id, actor).await?;
             let rows = db.collection::<Proposal>(COLLECTION_NAME);
             let Some(current) = rows.find_one(identity(head)).session(&mut *tx).await? else {
-                return Err(invalid());
+                return if reviewed { Ok(()) } else { Err(invalid()) };
             };
             let mut run = current.creation.clone().ok_or_else(invalid)?;
             if remove {
@@ -509,7 +509,8 @@ pub(super) async fn stop(
                         .as_ref()
                         .is_none_or(|prior| prior.epoch != run.epoch)
                 {
-                    return Err(invalid());
+                    // Resume can also win between the live read and this transaction.
+                    return if reviewed { Ok(()) } else { Err(invalid()) };
                 }
                 Box::pin(remove_created(db, tx, &current, &mut run, created)).await?;
             }

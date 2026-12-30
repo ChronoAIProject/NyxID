@@ -1068,8 +1068,13 @@ On a paused job, removal uses the sealed creation keys and the ordinary
 share withdrawal path. It excludes pre-existing specialists and the
 workspace's live coordinator. Read the appointment again at removal, even
 for department-only hires. If the coordinator cannot be checked, removal
-is unavailable. If the supplied removal review no longer matches, return the updated
-card without removing anyone. The person must choose another coordinator
+is unavailable. The signed-in card binds `removal_review` to the job,
+its current pause and the displayed list of eligible specialists. The
+page sends this review for every removal. A stale review returns the
+updated card for a fresh decision without removing anyone, even for
+department hires whose version and digest stay the same across pauses.
+Only a plan without an appointment accepts an older page's request
+without a review. The person must choose another coordinator
 before removing the current one. If an administrator appoints a reviewed
 specialist after that check, the owner's removal still takes effect.
 The signed-in stopped card reads the workspace again after removal. An

@@ -634,6 +634,7 @@
   "Waiting for you · Open Approvals": "等待你处理 · 打开审批",
   "Waiting for {{organization}} credit": "正在等待 {{organization}} 补充点数",
   "Waiting won’t free up room.": "等待不会释放额度。",
+  "We couldn’t remove the specialists. Try again in a moment.": "未能移除专家。请稍后重试。",
   "We couldn’t verify the coordinator after removal. Check Workspace settings.": "移除后无法确认当前协调员。请查看工作区设置。",
   "What this role needs": "角色需求",
   "What was created stays. The remaining steps won’t run.": "已创建的内容会保留，剩余步骤将不再执行。",

@@ -1524,22 +1524,66 @@ it("declines without sending any private explanation", async () => {
   expect(writes).toEqual([{ path: "/" + id + "/stop", data: { version: 1, digest: "server-1" } }]);
 });
 
-it.each([undefined, "review-1"])("keeps department hire removal compatible with the previous server (review %s)", async review => {
-  current = hiring();
-  current.status = "approved";
-  current.can_return = true;
-  current.confirm_team = false;
-  current.progress = { status: "paused", removal_review: review, workspace_id: current.audience.id, start_goal: false, steps: [
+function pausedHire(review?: string) {
+  const card = hiring();
+  card.status = "approved";
+  card.can_return = true;
+  card.confirm_team = false;
+  card.progress = { status: "paused", removal_review: review, workspace_id: card.audience.id, start_goal: false, steps: [
     { kind: "agent", index: 0, status: "done" },
     { kind: "department_membership", index: 0, status: "blocked", reason: "access" },
     { kind: "hire_ready", index: null, status: "pending" },
   ] };
-  const u = mount();
+  return card;
+}
+
+it("hides removal on a department hire until the card supplies a review", async () => {
+  current = pausedHire();
+  mount();
   expect(await screen.findByText(/Created in your account/)).toBeVisible();
   expect(click("Continue")).toBeEnabled();
+  expect(click("Stop setup")).toBeEnabled();
   expect(click("Return to the connected app")).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Remove created specialists" })).toBeNull();
+  expect(writes).toHaveLength(0);
+});
+
+it("requires a new decision when another tab creates a second department hire", async () => {
+  current = pausedHire("writer-only");
+  current.plan.agents.push({ ...current.plan.agents[0]!, ref: "editor", name: "Editor" });
+  current.agents.push({ ...current.agents[0]!, ref: "editor", name: "Editor" });
+  current.progress!.steps.splice(1, 0, { kind: "agent", index: 1, status: "pending" });
+  const u = mount();
+  const warning = await screen.findByText(/Removal deletes these specialists/);
+  expect(warning).toHaveTextContent("Writer");
+  expect(warning).not.toHaveTextContent("Editor");
+
+  // The other tab resumes and pauses again at the same version and digest.
+  current.progress!.steps[1]!.status = "done";
+  current.progress!.removal_review = "both";
   await u.click(click("Remove created specialists"));
-  expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1" } }]);
+  expect(await screen.findByText(/The team changed/)).toBeVisible();
+  expect(screen.getByText(/Removal deletes these specialists/)).toHaveTextContent("Writer, Editor");
+  expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1", removal_review: "writer-only" } }]);
+  await u.click(click("Remove created specialists"));
+  expect(writes[1]?.data).toEqual({ version: 1, digest: "server-1", removal_review: "both" });
+});
+
+it.each(["review-2", undefined])("rereads a rejected reviewed removal without retrying it automatically (review %s)", async review => {
+  current = pausedHire("review-1");
+  const u = mount();
+  const remove = await screen.findByRole("button", { name: "Remove created specialists" });
+  failure = 400;
+  current.progress!.removal_review = review;
+  await u.click(remove);
+  expect(await screen.findByText("We couldn’t remove the specialists. Try again in a moment.")).toBeVisible();
+  await waitFor(() => expect(reads.filter(path => path === "/" + id)).toHaveLength(2));
+  expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1", removal_review: "review-1" } }]);
+  expect(click("Remove created specialists")).toBeEnabled();
+  failure = 0;
+  await u.click(click("Remove created specialists"));
+  expect(writes).toHaveLength(2);
+  expect(writes[1]?.data).toEqual({ version: 1, digest: "server-1", removal_review: review ?? "review-1" });
 });
 
 it("protects a department hire who became coordinator after publication", async () => {
