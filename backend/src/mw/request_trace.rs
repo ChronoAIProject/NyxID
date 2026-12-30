@@ -16,6 +16,8 @@ use tokio::time::Instant;
 use crate::services::job_health::{Jobs, mongo};
 use crate::slow_log::WarningLimiter;
 
+pub(crate) mod model;
+
 pub(crate) const MAX_SERVICE_BYTES: usize = 100;
 
 pub(crate) fn route_label(extensions: &axum::http::Extensions) -> &str {
@@ -52,6 +54,7 @@ pub(super) static SLOW_REQUESTS: SlowRequestLog = SlowRequestLog::new(Duration::
 
 #[derive(Default)]
 struct Phases {
+    details: std::cell::RefCell<Option<Box<model::Details>>>,
     exchange_start: Cell<mongo::Usage>,
     per_ip: Cell<Option<Duration>>,
     global: Cell<Option<Duration>>,

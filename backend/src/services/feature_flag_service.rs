@@ -1798,14 +1798,22 @@ pub async fn personal_flag_enabled(
     user_id: &str,
     flag_key: &str,
 ) -> AppResult<bool> {
-    let enabled = resolve_personal_features(db, user_id)
-        .await?
-        .iter()
-        .any(|key| key == flag_key);
+    let keys = resolve_personal_features(db, user_id).await?;
+    Ok(snapshot_flag_enabled(db, user_id, &keys, flag_key).await)
+}
+
+/// Keep the same readiness diagnostics for previously resolved prompt candidates.
+pub(super) async fn snapshot_flag_enabled(
+    db: &mongodb::Database,
+    user_id: &str,
+    keys: &[String],
+    flag_key: &str,
+) -> bool {
+    let enabled = keys.iter().any(|key| key == flag_key);
     if enabled && super::security_readiness_service::CAPABILITIES.contains(&flag_key) {
         warn_if_flag_in_effect_unready(db, user_id, flag_key).await;
     }
-    Ok(enabled)
+    enabled
 }
 
 const UNREADY_FLAG_EVENT: &str = "security_readiness_flag_in_effect_unready";

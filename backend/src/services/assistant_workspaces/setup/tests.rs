@@ -587,7 +587,7 @@ async fn workspace_setup_is_private_live_owner_only_and_gated_at_dispatch() {
                 )
         );
     }
-    assert!(guidance(&f.state, &f.row).await);
+    assert!(guidance_features(&f.state, &f.row).await.is_some());
     assert!(Person::authenticated(&f.auth).is_err());
     assert!(
         propose(&f.state, &f.chat, "approve_workspace", &json!({}))

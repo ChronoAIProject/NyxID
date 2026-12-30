@@ -34,16 +34,32 @@ pub async fn require_ready(db: &Database) -> AppResult<()> {
     Ok(())
 }
 
+pub(crate) const REQUIRED_FLAGS: [&str; 3] = [
+    FLAG,
+    super::registry::FLAG,
+    flags::HOSTED_CONNECT_INTENT_FLAG_KEY,
+];
+
 pub async fn enabled(db: &Database, actor: &str) -> AppResult<bool> {
-    for flag in [
-        FLAG,
-        super::registry::FLAG,
-        flags::HOSTED_CONNECT_INTENT_FLAG_KEY,
-    ] {
+    for flag in REQUIRED_FLAGS {
         if !flags::personal_flag_enabled(db, actor, flag).await? {
             return Ok(false);
         }
     }
+    serving(db).await
+}
+
+/// Prompt visibility only. Execution uses fresh flag reads above.
+pub(crate) async fn prompt_enabled(db: &Database, actor: &str, keys: &[String]) -> AppResult<bool> {
+    for flag in REQUIRED_FLAGS {
+        if !flags::snapshot_flag_enabled(db, actor, keys, flag).await {
+            return Ok(false);
+        }
+    }
+    serving(db).await
+}
+
+async fn serving(db: &Database) -> AppResult<bool> {
     match require_ready(db).await {
         Ok(()) => Ok(true),
         Err(AppError::SecurityReadinessUnavailable) => Ok(false),

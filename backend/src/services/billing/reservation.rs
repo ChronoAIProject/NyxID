@@ -1,4 +1,5 @@
 use super::recovery_batch::{self, Failures};
+use crate::mw::request_trace::model::Billing as BillingPhase;
 mod dead_letters;
 
 use crate::models::credits::Credits;
@@ -128,7 +129,9 @@ pub(super) async fn gate_and_reserve_with_wallet(
     let wallet = match charging_wallet {
         Some(wallet) => wallet,
         None => {
-            let Some(wallet) = super::provisioning::get_wallet(db, &ctx.billing_owner_id).await?
+            let Some(wallet) = BillingPhase::Wallet
+                .measure(super::provisioning::get_wallet(db, &ctx.billing_owner_id))
+                .await?
             else {
                 if ctx.workspace.is_some() {
                     let error =
@@ -181,37 +184,51 @@ pub(super) async fn gate_and_reserve_with_wallet(
         return Ok(None);
     };
     super::exact_migration::require_ready(db).await?;
-    let entitlements = lago.entitlements(subscription_id).await.map_err(|error| {
-        tracing::warn!(
-            owner_id = %ctx.billing_owner_id,
-            subscription_id,
-            error = %error,
-            "Billing entitlement lookup failed closed"
-        );
-        if ctx.workspace.is_some() || ctx.cleanup.is_some() {
-            AppError::BillingProviderUnavailable("Billing entitlement unavailable".into())
-        } else {
-            AppError::PlanEntitlementRequired(
-                "billing entitlement could not be verified".to_string(),
-            )
-        }
-    })?;
+    let entitlements = BillingPhase::Entitlements
+        .measure(lago.entitlements(subscription_id))
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                owner_id = %ctx.billing_owner_id,
+                subscription_id,
+                error = %error,
+                "Billing entitlement lookup failed closed"
+            );
+            if ctx.workspace.is_some() || ctx.cleanup.is_some() {
+                AppError::BillingProviderUnavailable("Billing entitlement unavailable".into())
+            } else {
+                AppError::PlanEntitlementRequired(
+                    "billing entitlement could not be verified".to_string(),
+                )
+            }
+        })?;
     if !is_entitled(ctx, &entitlements) {
         return Err(AppError::PlanEntitlementRequired(
             "owner plan does not include this service".to_string(),
         ));
     }
 
-    let mut layers = estimate_layer_reservations(db, ctx, rate_cache_ttl_secs).await?;
+    let mut layers = BillingPhase::Rates
+        .measure(estimate_layer_reservations(db, ctx, rate_cache_ttl_secs))
+        .await?;
     for layer in &mut layers {
         layer.country_tax_required = country_tax_required;
     }
     // Best effort before the transaction: benefit-only admissions must survive
     // tax provider outages. Wallet funding checks freshness in the transaction.
     if wallet.stripe_enrollment.is_some() {
-        let _ = super::purchases::ensure_usage_period(db, lago, &wallet).await;
+        let _ = BillingPhase::Period
+            .measure(super::purchases::ensure_usage_period(db, lago, &wallet))
+            .await;
     }
-    let _ = super::taxes::ensure_fresh(db, lago, &wallet, rate_cache_ttl_secs).await;
+    let _ = BillingPhase::Tax
+        .measure(super::taxes::ensure_fresh(
+            db,
+            lago,
+            &wallet,
+            rate_cache_ttl_secs,
+        ))
+        .await;
     let need = ctx
         .workspace
         .as_ref()
