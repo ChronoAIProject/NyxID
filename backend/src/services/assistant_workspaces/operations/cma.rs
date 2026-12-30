@@ -5,7 +5,7 @@ use crate::{
     mw::auth::AuthUser,
     services::{
         assistant_cma_gateway::{
-            CmaAgent, validate_remote_id,
+            CmaAgent, CmaPage, validate_remote_id,
             workspace::{Grant, Links, REFUSED, Share, State},
         },
         feature_flag_service as flags,
@@ -320,10 +320,49 @@ pub(crate) fn label(name: &str) -> String {
         .take(120).collect()
 }
 
+const PAGE: usize = 8;
+const PAGE_READS: usize = 10;
+
+fn deleted(agent: &CmaAgent) -> bool {
+    agent.status == "deleted"
+}
+
+// CMA cannot leave out deleted agents, so read on until the page is full.
+// At the read bound the page is short and keeps its cursor.
+async fn page(
+    ctx: &Context<'_>,
+    shares: &Mappings,
+    cursor: Option<String>,
+) -> Result<CmaPage<CmaAgent>> {
+    let mut page = CmaPage {
+        items: Vec::new(),
+        next_cursor: cursor,
+    };
+    for _ in 0..PAGE_READS {
+        let read = ctx
+            .links
+            .agents(page.next_cursor.as_deref(), PAGE - page.items.len())
+            .await?;
+        page.items.extend(read.items.into_iter().filter(|agent| {
+            // Its owner must still be able to unlink a deleted agent.
+            !deleted(agent)
+                || shares
+                    .current
+                    .get(&agent.id)
+                    .is_some_and(|s| !matches!(s.state, State::Cancelled | State::Closed))
+        }));
+        page.next_cursor = read.next_cursor;
+        if page.next_cursor.is_none() || page.items.len() >= PAGE {
+            break;
+        }
+    }
+    Ok(page)
+}
+
 pub(crate) async fn list(state: &AppState, auth: &AuthUser, list: List) -> Result<Value> {
     let ctx = Context::open(state, auth, &list.workspace, Intent::List).await?;
     let shares = ctx.shares().await?;
-    let page = ctx.links.agents(list.cursor.as_deref()).await?;
+    let page = page(&ctx, &shares, list.cursor).await?;
     let registrations = if shares.current.is_empty() {
         HashMap::new()
     } else {
@@ -361,7 +400,8 @@ pub(crate) async fn list(state: &AppState, auth: &AuthUser, list: List) -> Resul
                 "preset": preset(&agent),
                 "share": share,
                 "grant": grant,
-                "renewable": grant.is_some() && can_give(share, grant.as_ref()),
+                "renewable": !deleted(&agent) && grant.is_some() && can_give(share, grant.as_ref()),
+                "deleted": deleted(&agent),
                 "replaced": shares.replaced.contains(&agent.id),
                 "review": review,
                 "registration": registration,
@@ -606,7 +646,7 @@ pub(crate) async fn change_from(
         return Err(Error::Changed);
     }
     let exact = links.agent(agent).await?;
-    if preset(&exact) != Some(choice) || exact.status == "deleted" {
+    if preset(&exact) != Some(choice) || deleted(&exact) {
         return Err(Error::Changed);
     }
     ctx.connection(false).await?;

@@ -1145,6 +1145,8 @@ end reason, stopping progress and separate stop and unlink controls. Explain
  While stopping, an active link can still be unlinked. A cancelled link presents as Not linked with
  Link agent even if an earlier grant exists. A replaced agent cannot be linked
  again. A permanently closed link directs the person to choose another agent.
+ An agent deleted in CMA appears only while its link is active, says that it was
+ deleted and offers no link or renewal.
 If the agent was removed from the workspace, explain how to share it again.
 Show **Ended** for an unknown end reason. Allow renewal when an owner-only
 grant has ended and stopping is done. For other unknown values show **Unavailable**.
