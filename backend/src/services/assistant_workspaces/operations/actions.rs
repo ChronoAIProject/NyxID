@@ -601,6 +601,7 @@ pub(super) async fn copy(
 pub(super) struct NewWork {
     pub assignee: Assignment,
     pub due_at: Option<Timestamp>,
+    pub goal: Option<String>,
 }
 
 async fn create(
@@ -622,8 +623,12 @@ async fn create(
     {
         return Err(Error::Invalid);
     }
-    let mut body: CreateWorkItem = serde_json::from_value(json!({"title":w.title,"goal":w.goal}))
-        .map_err(|_| Error::Invalid)?;
+    let goal = match fields.goal {
+        Some(goal) => text(goal, 20000)?,
+        None => w.goal,
+    };
+    let mut body: CreateWorkItem =
+        serde_json::from_value(json!({"title":w.title,"goal":goal})).map_err(|_| Error::Invalid)?;
     body.acceptance_criteria = w.acceptance_criteria;
     body.expected_values = w.expected_values;
     body.review = match w.review {
@@ -743,6 +748,7 @@ pub(super) async fn review(
         let fields = NewWork {
             assignee: d.assignee.ok_or(Error::Invalid)?,
             due_at: d.due_at,
+            goal: None,
         };
         return Box::pin(create(state, person, w, fields, d.key, Some(&intent))).await;
     }

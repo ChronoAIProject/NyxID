@@ -982,9 +982,11 @@ function showComment(node: HTMLDivElement | null) {
   node?.scrollIntoView?.({ block: "center" });
 }
 
-function Discussion({ board, item, start, who }: {
-  board: Board; item: Item; start?: string; who: Picker["who"];
+function Discussion({ board, item, start, picker, open, writable, canRestart }: {
+  board: Board; item: Item; start?: string; picker: Picker; open: boolean; writable: boolean; canRestart: boolean;
 }) {
+  const { who, member } = picker;
+  const canContinue = writable && (item.status === "completed" || item.status === "canceled");
   const [q, search] = useState("");
   const destination = { workspace: board.workspace, item: item.id };
   const comments = useWorkspacePages({ ...board, view: "comments", item: item.id,
@@ -999,13 +1001,22 @@ function Discussion({ board, item, start, who }: {
     {comments.isSuccess && !comments.rows.length && !comments.hasNextPage && <p className={secondary}>
       {q ? translateUi("No results.") : translateUi("No comments yet.")}
     </p>}
-    {comments.rows.map(c => <div key={c.id} ref={start === c.id ? showComment : undefined}>
-      <p className={secondary}>{who(c.author)} · {date(c.created_at)}
-        {!!c.mentioned_agents?.length && <> · {translateUi("For agents")} · <bdi>{c.mentioned_agents.map(id => who({ type: "agent", id })).join(", ")}</bdi></>}</p>
-      <WorkspaceText text={c.text} />
-      {count != null && start !== c.id && <Link className="type-action-link text-primary-text"
-        to={route} search={{ ...destination, comment: c.id }}>{translateUi("Open at this comment")}</Link>}
-    </div>)}
+    {comments.rows.map(c => {
+      const assignee = c.mentioned_agents?.[0];
+      const names = c.mentioned_agents?.map(id => who({ type: "agent", id })).join(", ");
+      return <div key={c.id} ref={start === c.id ? showComment : undefined}>
+        <p className={secondary}>{who(c.author)} · {date(c.created_at)}
+          {names && <> · {open ? <>{translateUi("For agents")} · <bdi>{names}</bdi></>
+            : <bdi>{translateUi("Mentions {{name}}", { name: names })}</bdi>}</>}</p>
+        <WorkspaceText text={c.text} />
+        {assignee && canContinue && <CopyWork board={board} item={item} member={member} fromComment={{ assignee, text: c.text }} />}
+        {assignee && canRestart && <p className={secondary}>
+          {translateUi("Choose Start again above to have the agent read this comment and try the same work again.")}
+        </p>}
+        {count != null && start !== c.id && <Link className="type-action-link text-primary-text"
+          to={route} search={{ ...destination, comment: c.id }}>{translateUi("Open at this comment")}</Link>}
+      </div>;
+    })}
     <More query={comments} />
   </section>;
 }
@@ -1061,6 +1072,10 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
   const away = offlineAssignee(item, picker);
   const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
   const open = !finished.includes(workStatus(item));
+  const holder = runs.rows.find(run => run.state === "active")?.holder ?? item.assignee;
+  const workerId = item.guidance?.agent ?? (holder?.type === "agent" ? holder.id : undefined);
+  const runningHere = item.status === "working" && picker.agents.rows.some(a =>
+    a.id === workerId && a.runtime_id === picker.runtime && !a.cma);
   const mine = myAsk(rows.filter(q => q.state === "open").map(q => ({ id: q.id, kind: q.body.kind, to: q.to })), member, item.unknown_review);
   const pending = mine ?? myAsk(picker.waits.filter(q => q.item === id && !rows.some(row => row.id === q.id)), member, item.unknown_review);
   const waiting = waitFor(item, picker);
@@ -1151,8 +1166,9 @@ function Detail({ board, id, picker, writable, identity }: { board: Board; id: s
             dialog={{ open: activeAsk === q.id, onOpen: value => setActiveAsk(value ? q.id : undefined) }}
             answerable={picker.canRespond() && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
         </Section>
-        <Discussion key={comment} board={board} item={item} start={comment} who={who} />
-        {writable && <WorkspaceReply board={board} item={item} agent={worker} problem={problem}
+        <Discussion key={comment} board={board} item={item} start={comment} picker={picker} open={open}
+          writable={writable} canRestart={!!(canPlan && canStart && item.status === "failed")} />
+        {writable && <WorkspaceReply board={board} item={item} agent={worker} problem={problem} closed={!open} hasAgent={!!workerId} runningHere={runningHere}
           recipients={picker.agents.rows.filter(a => a.state === "active" || a.state === "paused")
             .map(a => ({ id: a.id, name: who({ type: "agent", id: a.id }) }))} more={<More query={picker.agents} />}
           onGuidance={row => setSent(current => [row, ...current.filter(m => m.id !== row.id)])} />}

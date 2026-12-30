@@ -424,6 +424,38 @@ async fn only_copy_reports_an_unavailable_inherited_reviewer() {
 }
 
 #[tokio::test]
+async fn page_copy_preserves_the_reviewed_goal_and_checks_create_limits() {
+    let (mut f, person) = tests::fixture().await;
+    let (_server, remote) = mock(&mut f, AccessMode::Nyxmode).await;
+    remote.lock().unwrap().status = "completed";
+    let copy = |revision: u32, goal: &str| {
+        let action =
+            json!({"kind":"copy","item":ITEM,"revision":revision,"assignee":AGENT,"goal":goal});
+        let change =
+            serde_json::from_value(json!({"workspace":WS,"key":Uuid::new_v4(),"action":action}))
+                .unwrap();
+        Box::pin(operations::change(&f.state, person, change))
+    };
+    let goal = "About ST-1\n  Keep  this\n\n原文  \n";
+    assert_eq!(copy(6, goal).await, Err(Error::Changed));
+    assert_eq!(copy(7, " \n ").await, Err(Error::Invalid));
+    assert_eq!(copy(7, &"文".repeat(20001)).await, Err(Error::Invalid));
+    copy(7, goal).await.unwrap();
+    copy(7, &"文".repeat(20000)).await.unwrap();
+    {
+        let service = remote.lock().unwrap();
+        assert_eq!(service.writes.len(), 2);
+        assert_eq!(service.writes[0]["goal"], goal);
+        assert_eq!(
+            service.writes[0]["extensions"]["nyxid.ai/started_from"],
+            ITEM
+        );
+        assert_eq!(service.writes[1]["goal"], "文".repeat(20000));
+    }
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn page_copy_checks_revision_recipient_and_new_date_and_resolves_the_source() {
     let (mut f, person) = tests::fixture().await;
     let (_server, remote) = mock(&mut f, AccessMode::Nyxmode).await;
@@ -453,6 +485,7 @@ async fn page_copy_checks_revision_recipient_and_new_date_and_resolves_the_sourc
         let mut service = remote.lock().unwrap();
         assert_eq!(service.writes.len(), 1);
         assert_eq!(service.writes[0]["due_at"], future);
+        assert_eq!(service.writes[0]["goal"], "完整".repeat(1001));
         assert_eq!(service.writes[0]["assignee"]["id"], AGENT);
         service.linked = true;
     }

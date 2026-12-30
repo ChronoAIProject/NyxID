@@ -321,6 +321,7 @@ enum Action {
         revision: Revision,
         assignee: Assignment,
         due_at: Option<Timestamp>,
+        goal: Option<String>,
     },
     Archive {
         revision: Revision,
@@ -2304,6 +2305,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             revision,
             assignee,
             due_at,
+            goal,
         } => {
             return Box::pin(actions::copy(
                 state,
@@ -2311,7 +2313,11 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 ws.ok_or(Error::Invalid)?,
                 item,
                 revision,
-                actions::NewWork { assignee, due_at },
+                actions::NewWork {
+                    assignee,
+                    due_at,
+                    goal,
+                },
                 key,
             ))
             .await;

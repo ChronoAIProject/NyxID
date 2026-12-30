@@ -2387,7 +2387,7 @@ it("keeps an idle comment a comment when an agent starts working", async () => {
   status = "working";
   planning = { guidance };
   await act(async () => { await client.invalidateQueries(); });
-  await dialog.findByText(/The agent may see it before it finishes/);
+  await dialog.findByText("The agent reads this before it hands in its result.");
   await user.click(dialog.getByRole("button", { name: "Add comment" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "comment", item, text: "For later" }]));
   expect(await screen.findByRole("radio", { name: "Tell the agent now" })).toBeChecked();
@@ -2409,7 +2409,7 @@ it.each([
   expect(field).toHaveValue("Keep this");
   expect(actions).toHaveLength(1);
   await user.click(screen.getByRole("radio", { name: "Comment" }));
-  expect(field).toHaveAccessibleDescription("People can read this comment. The agent may see it before it finishes.");
+  expect(field).toHaveAccessibleDescription("The agent reads this before it hands in its result.");
   response = 200;
   await user.click(screen.getByRole("button", { name: "Add comment" }));
   await waitFor(() => expect(actions[1]).toEqual({ kind: "comment", item, text: "Keep this" }));
@@ -6787,6 +6787,121 @@ it("sends the selected agent only with a comment", async () => {
   await user.type(dialog.getByRole("textbox"), "For later");
   await user.click(dialog.getByRole("button", { name: "Add comment" }));
   await waitFor(() => expect(actions).toEqual([{ kind: "comment", item, text: "For later", mentioned_agents: [agent.id] }]));
+});
+
+const note = {
+  id: "cmt_00000000000000000000000000", author: person, created_at: receipt.created_at,
+  text: "  Keep **both** lines\n\n原文  {{name}}  \n", mentioned_agents: [pixel.id],
+};
+
+it.each(["completed", "canceled", "failed", "rejected", "closed", "future"])(
+  "explains closed comments on %s work without implying delivery", async state => {
+    location.item = item;
+    status = state;
+    planning = { revision: 12, originator: member, assignee: editor, can_mention_agents: true,
+      closed_at: state === "future" ? receipt.created_at : undefined };
+    mapResponses(view => view === "comments" ? { items: [note] } : undefined);
+    show();
+    expect(await screen.findByText(/^Mentions Pixel/)).toBeVisible();
+    expect(screen.queryByText(/For agents/)).toBeNull();
+    const next = screen.queryByRole("button", { name: "Continue as new work" });
+    if (state === "completed" || state === "canceled") expect(next).toBeVisible();
+    else expect(next).toBeNull();
+    if (state === "failed") {
+      expect(screen.getByRole("button", { name: "Start again" })).toBeVisible();
+      expect(screen.getByText(/Choose Start again above/)).toBeVisible();
+    } else expect(screen.queryByText(/Choose Start again above/)).toBeNull();
+    const hint = "This work is finished. Agents won't act on new comments.";
+    expect(screen.getByText(hint)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Add comment" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText(hint)).toBeVisible();
+    expect(dialog.queryByText(/For agents/)).toBeNull();
+    expect(actions).toEqual([]);
+  },
+);
+
+it("posts a closed comment exactly as written without starting work", async () => {
+  location.item = item;
+  status = "completed";
+  planning = { can_mention_agents: true };
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Add comment" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.click(dialog.getByText(/Mentions/));
+  await user.click(await dialog.findByRole("checkbox", { name: /Pixel/ }));
+  fireEvent.change(dialog.getByRole("textbox"), { target: { value: note.text } });
+  await user.click(dialog.getByRole("button", { name: "Add comment" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "comment", item, text: note.text, mentioned_agents: [pixel.id] }]));
+});
+
+it.each(["completed", "canceled"])("continues a comment on %s work with the exact reviewed goal and revision", async state => {
+  location.item = item;
+  status = state;
+  planning = { revision: 12, assignee: editor };
+  mapResponses(view => view === "comments" ? { items: [note] } : undefined);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Continue as new work" }));
+  const dialog = within(screen.getByRole("dialog", { name: /Use as new work/ }));
+  const field = dialog.getByRole("textbox", { name: "Goal" });
+  const select = dialog.getByRole("combobox");
+  await waitFor(() => expect(select).toHaveValue(pixel.id));
+  let goal = "About PR-42 · Prepare notes\n" + note.text;
+  expect(field).toHaveValue(goal);
+  const create = dialog.getByRole("button", { name: "Create work" });
+  if (state === "canceled") {
+    for (const value of [" \n ", "文".repeat(20001)]) {
+      fireEvent.change(field, { target: { value } });
+      expect(create).toBeDisabled();
+    }
+    expect(dialog.getByRole("alert")).toHaveTextContent(/20000/);
+    goal = "  Revised heading\n  New instructions  \n";
+    fireEvent.change(field, { target: { value: goal } });
+    await user.selectOptions(select, agent.id);
+    planning = { ...planning, revision: 13, title: "Updated title" };
+    await act(async () => { await client.invalidateQueries(); });
+    expect(field).toHaveValue(goal);
+  }
+  expect(actions).toEqual([]);
+  await waitFor(() => expect(create).toBeEnabled());
+  await user.click(create);
+  const assignee = state === "completed" ? pixel.id : agent.id;
+  await waitFor(() => expect(actions).toEqual([{ kind: "copy", item, revision: 12, assignee, goal }]));
+});
+
+it.each(["viewer", "no mention", "closed parent"])("withholds inapplicable comment actions for %s", async reason => {
+  location.item = item;
+  if (reason === "viewer") role = "viewer";
+  status = reason === "closed parent" ? "failed" : "completed";
+  planning = { revision: 12, originator: member, parent_id: item, parent_open: false };
+  mapResponses(view => view === "comments" ? { items: [{ ...note, text: "Check again",
+    mentioned_agents: reason === "no mention" ? [] : note.mentioned_agents }] } : undefined);
+  show();
+  expect(await screen.findByText("Check again")).toBeVisible();
+  if (reason === "viewer") expect(screen.getByText(/^Mentions Pixel/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Continue as new work|Start again/ })).toBeNull();
+  expect(screen.queryByText(/Choose Start again above/)).toBeNull();
+});
+
+it.each(["NyxID", "CMA", "connected", "waiting", "person's"])("describes comment timing for %s work", async kind => {
+  location.item = item;
+  status = kind === "waiting" ? "waiting" : "working";
+  planning = { assignee: kind === "person's" ? person : editor, revision: 12 };
+  const runtime = kind === "CMA" || kind === "connected" ? agent.runtime_id.slice(0, -1) + "1" : agent.runtime_id;
+  mapResponses(view => {
+    if (view === "agents") return { items: [{ ...agent, runtime_id: runtime, cma: kind === "CMA" }, pixel] };
+    if (view === "comments") return { items: [note] };
+  });
+  show();
+  expect(await screen.findByText(/For agents/)).toHaveTextContent(/For agents · Pixel/);
+  expect(screen.queryByRole("button", { name: "Continue as new work" })).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Add comment" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText(kind === "NyxID" ? "The agent reads this before it hands in its result."
+    : kind === "person's" ? "People and later runs can read this comment."
+    : "The agent reads this when it continues.")).toBeVisible();
 });
 
 it("searches a discussion and links to the matching comment without putting search text in the link", async () => {

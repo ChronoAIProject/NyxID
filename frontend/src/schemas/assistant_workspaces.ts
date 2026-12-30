@@ -261,7 +261,7 @@ type RecurringCommand = {
   assignee?: string; expected_lead?: string; cron?: string; time_zone?: string; missed?: string; overlap?: string;
 };
 export type Action =
-  | { kind: "copy"; item: string; revision: number; assignee: string; due_at?: string }
+  | { kind: "copy"; item: string; revision: number; assignee: string; due_at?: string; goal?: string }
   | { kind: "archive" | "restore"; revision: number }
   | { kind: "workspace_action"; proposal: string; expected: "archive" | "restore" | "edit_work" | "restart" | "copy" | "remove_agent" | "restore_agent"; assignee?: string; due_at?: string }
   | { kind: "remove_agent" | "restore_agent"; agent: string; revision: number }

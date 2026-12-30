@@ -134,16 +134,20 @@ operator privileges do not apply.
 
 Read an unfamiliar organization access value as `unknown`. Settings accept
 only `invite_only` or `members` as explicit choices. A missing value for an
-existing organization workspace means `invite_only`. Work is open unless
-its status is completed, failed, canceled or rejected. Apply this rule to a
-parent when deciding whether a failed part can start again.
+existing organization workspace means `invite_only`. Work is closed when
+it has a `closed_at` timestamp or its status is completed, failed, canceled
+or rejected. Apply this rule to a parent when deciding whether a failed
+part can start again.
 
 Members can use closed work as new work. Read the source item again as
-the person and match workspace, ID, terminal status and revision. Start
-an independent root with the original title, goal, acceptance criteria,
-expected values, review and revision limit. Keep a lead review in the
-department of the new recipient or, for a direct assignment, the original
-department. Disclose an unknown review type and omit it. Require a new
+the person and match workspace, ID, terminal status and the revision
+they reviewed. Start an independent root with the original title,
+acceptance criteria, expected values, review and revision limit. The
+page's `copy` action keeps the original goal unless the person supplies
+`goal`. As on creation, require nonblank text of at most 20,000 characters
+and preserve it exactly. Keep a lead review in the department of the
+new recipient or, for a direct assignment, the original department.
+Disclose an unknown review type and omit it. Require a new
 recipient and accept only a fresh, future due date or none. Leave out
 inputs, participants, comments, results, dependencies and parts. Store
 only the source ID in `extensions["nyxid.ai/started_from"]`. Resolve that
@@ -282,7 +286,11 @@ The service checks access to this item. Never retry without the names.
 A mention creates no offer, session, steering input or conversation.
 The [discussion reader](#discussion-during-a-held-run) marks comments
 that name the reading agent with `for_you` within the existing budget.
-A mention grants no additional access.
+A mention grants no additional access. A closed item gets no new run from
+a comment. On completed or canceled work a member can explicitly use the
+comment as an editable goal for [new work](05-frontend-ui.md#workspaces).
+On failed work, **Start again** keeps the same item and makes the comment
+available at the next admission. Neither action follows from posting alone.
 
 For a direct message, use the person's current membership. Check the
 displayed run in that workspace again before sending. It must still be active on the same item,
