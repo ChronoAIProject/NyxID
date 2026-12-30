@@ -214,9 +214,11 @@ function CmaDialog({ create, ...props }: Props & { create: boolean }) {
     <DialogContent>
       <DialogHeader>
         <DialogTitle>{t("CMA agent")}</DialogTitle>
-        <DialogDescription className="[overflow-wrap:anywhere]"><bdi>{props.name}</bdi></DialogDescription>
+        <DialogDescription className="[overflow-wrap:anywhere]"><bdi>{creation.focus?.workspace_name ?? props.name}</bdi></DialogDescription>
       </DialogHeader>
-      {open && (create ? <NewCmaAgent {...creation}><Inventory {...props} /></NewCmaAgent> : <Inventory {...props} />)}
+      {open && (create ? <NewCmaAgent {...creation}>
+        <Inventory {...props} board={creation.focus ? { ...props.board, workspace: creation.focus.workspace } : props.board} />
+      </NewCmaAgent> : <Inventory {...props} />)}
     </DialogContent>
   </Dialog>;
 }

@@ -8,6 +8,7 @@ import { accountKey, guard, type Board } from "@/hooks/use-assistant-workspaces"
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
 import { assistantJson, type AssistantHttpRequest } from "@/lib/assistant/assistant-http";
+import { actor, workspaceId } from "@/schemas/assistant_workspaces";
 import { safeCmaUrl } from "@/lib/assistant/cma-url";
 import { connectionNotice, date, feedback } from "./workspace-cma-link";
 
@@ -54,16 +55,25 @@ export const submission = destination.omit({ workspace_name: true }).extend({
   system_prompt: z.string().refine(s => !!s.trim() && !textProblem(s, "system_prompt")),
   preset, duration_days: duration,
 });
-export const review = destination.extend({
+const sessionReview = z.strictObject({
+  workspace: workspaceId, session_only: z.literal(true), review: id,
+});
+export const review = z.union([sessionReview, destination.extend({
+  session_only: z.literal(false), owner: actor, role: z.enum(["admin", "owner", "member"]), place: label.nullable(),
   access: z.literal("owner"), agent_id: id.nullable(), name: label, preset, duration_days: duration,
   active_until: date.nullable(), can_confirm: z.boolean(), review: id,
-});
+})]);
 const job = z.strictObject({
   job: id.regex(/^[\w-]+$/), name: label, started_at: date,
   status: z.enum(["running", "waiting", "failed", "cancelled", "ready"]),
 });
-export const history = z.strictObject({ jobs: z.array(job).max(20), next_cursor: cursor });
+export const openJobs = z.strictObject({
+  limit: count.positive(), jobs: z.array(job.extend({ workspace: workspaceId, workspace_name: label, can_cancel: z.boolean() })),
+});
+export type OpenJob = z.infer<typeof openJobs>["jobs"][number];
+export const history = z.strictObject({ jobs: z.array(job.extend({ check_first: z.boolean() })).max(20), next_cursor: cursor });
 export const progress = job.extend({
+  check_first: z.boolean(), slot_reason: z.literal("cma_sandbox_slot_held").nullable(),
   workspace: id, revision: count, elapsed_seconds: count, poll_after_seconds: count.nullable(),
   step: z.enum(["workspace", "cma_agent", "cma_permission", "cma_registration"]),
   phase: z.enum(["sandbox_creation", "sandbox_startup", "sandbox_ready", "workspace_creation",
@@ -107,6 +117,8 @@ export function usePages<T extends { next_cursor: string | null }>(board: Board,
 
 export function reason(code: string | null) {
   switch (code) {
+    case "cma_sandbox_slot_held": return t("An earlier creation still holds your Sandbox place. Choose an existing Sandbox, or check CMA.");
+    case "cma_permission_absent": return t("The agent exists in CMA and has no active permission. Check its link in this workspace.");
     case "cma_sandbox_account_slot_occupied": return t("NyxID has already created a Sandbox for you. Choose an existing Sandbox.");
     case "sandbox_limit_reached": return t("You’ve reached your CMA Sandbox limit.");
     case "cma_quota_unavailable": return t("We couldn’t check your CMA Sandbox limit.");
@@ -178,6 +190,7 @@ export function useCreation(board: Board) {
   const form = useAppForm({ defaultValues: { name: "", system_prompt: "", preset: "", days: "7" } });
   const [target, select] = useState<Target>();
   const [view, show] = useState<Progress | string | null>();
+  const [focus, focusJob] = useState<OpenJob>();
   const fresh = useRef(false);
   const last = useRef<{ digest: string; key: string } | null>(null);
   const submit = useMutation({
@@ -192,18 +205,25 @@ export function useCreation(board: Board) {
       });
     },
     onSuccess: data => {
-      if (last.current) {
-        try { sessionStorage.removeItem(last.current.digest); } catch { /* Storage is optional. */ }
-      }
+      // Keep the exact key across reloads until a definite failure permits a fresh attempt.
       show(data);
     },
     onError: error => {
       const changed = error instanceof ApiError && ["changed", "partial", "cma_not_available", "cma_parent_unavailable", "cma_quota_unavailable",
-        "sandbox_limit_reached", "cma_sandbox_account_slot_occupied"].includes(error.errorResponse.error);
+        "sandbox_limit_reached", "cma_sandbox_slot_held", "cma_sandbox_account_slot_occupied"].includes(error.errorResponse.error);
       void client.invalidateQueries({ queryKey: changed ? creationKey(board) : [...creationKey(board), "/jobs"] });
     },
   });
-  const back = (again: boolean) => {
+  const back = (again: boolean, clear: boolean) => {
+    if (focus) {
+      focusJob(undefined);
+      show(null);
+      return;
+    }
+    if (clear) {
+      form.reset();
+      select(undefined);
+    }
     if (again) {
       fresh.current = true;
       last.current = null;
@@ -213,5 +233,6 @@ export function useCreation(board: Board) {
   };
   const reopen = () => show(previous => previous && typeof previous !== "string" ? previous.job : previous);
   const conflict = submit.error instanceof ApiError && submit.error.errorResponse.error === "cma_creation_idempotency_conflict";
-  return { board, form, target, select, submit, view, show, back, reopen, conflict, limited: useRetryAfter(submit.error) };
+  const atLimit = submit.error instanceof ApiError && submit.error.errorResponse.error === "cma_creation_limit_reached";
+  return { board, form, target, select, submit, view, show, back, reopen, focus, focusJob, conflict, atLimit, limited: useRetryAfter(submit.error) };
 }

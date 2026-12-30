@@ -33,7 +33,7 @@ export function usePlaces(board: Board, target: Target, select: Dispatch<SetStat
   const taken = page && page.slot.used >= page.slot.limit;
   const quota = page?.quota;
   const block = fresh?.blocked_by[0];
-  const available = !taken && !!quota?.free && !block && !!fresh?.review;
+  const available = !taken && quota?.free !== 0 && !block && !!fresh?.review;
   const picked = target === "new" ? available && fresh : rows?.find(c => c.parent.workspace_id === current?.place);
   const source = current ? inside.data : page;
   const error = list.error ?? inside.error;
@@ -47,10 +47,10 @@ export function usePlaces(board: Board, target: Target, select: Dispatch<SetStat
       <div className="space-y-1 type-secondary text-muted-foreground">
         <p>{quota ? t("You use {{used}} of {{limit}} CMA Sandboxes. Paused ones count too.", quota)
           : reason("cma_quota_unavailable")}</p>
-        {taken && <p>{reason("cma_sandbox_account_slot_occupied")}</p>}
+        {taken && <p>{reason(block ?? "cma_sandbox_account_slot_occupied")}</p>}
         {quota?.free === 0 && <p>{reason("sandbox_limit_reached")}</p>}
-        {!available && !taken && !!quota?.free && <p>{t("New Sandboxes aren’t available here.")}</p>}
-        {!quota?.free && <p>{t("Choose an existing Sandbox or manage your Sandboxes in CMA.")}</p>}
+        {!available && !taken && quota?.free !== 0 && <p>{t("New Sandboxes aren’t available here.")}</p>}
+        {quota?.free === 0 && <p>{t("Choose an existing Sandbox or manage your Sandboxes in CMA.")}</p>}
         <a className="inline-block text-violet-deep underline" href={page.manage_url} target="_blank" rel="noreferrer">
           {t("Manage Sandboxes in CMA")}
         </a>

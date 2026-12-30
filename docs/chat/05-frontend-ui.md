@@ -1182,9 +1182,12 @@ and refresh the board on success or a stale revision.
 The [new agent form](14-guild.md#personal-cma-agents) asks for a name, system
 prompt, explicit rules and 1, 7, 14 or 30 days. Offer a new Sandbox first when
 available. Before confirmation show CMA usage, for example “You use 5 of 8
-CMA Sandboxes. Paused ones count too.” Only when the NyxID place is taken,
-say “NyxID has already created a Sandbox for you. Choose an existing Sandbox.”
-A missing CMA count blocks only a new Sandbox. Link to the catalog management address.
+CMA Sandboxes. Paused ones count too.” If the count is unavailable, including
+a null count, explain that the limit could not be checked and keep **New
+Sandbox** selectable. Block on a known full quota or an occupied place.
+Distinguish a confirmed Sandbox from an earlier creation still holding the
+place. Show that warning on a failed or cancelled job too. Link to the
+catalog management address.
 
 Use **In an existing Sandbox** with the Sandbox name. Load its places on
 expansion. Append the place name if there are several. Reserve “workspace”
@@ -1195,17 +1198,22 @@ Sandbox can start again. Never change the selection silently. Keep
 Explain who pays, owner-only assignment, the connection change if any, the
 rules and chat visibility below. Permission lasts from grant. Unlinking
 leaves the agent in CMA. Keep one request key for the same submission across
-retries and reloads while the result is uncertain. After a confirmed failure
-or cancellation, **Create again** reloads the options and keeps the draft.
-A new confirmation starts a new request. A key conflict opens **Recent requests**
-so the person can choose the job to check. If the agent may already exist,
-point to **Use one I already have** before offering another creation.
+retries and reloads. Offer **Create again** with the draft only after a
+definite failure or cancellation with no possible agent. If the agent may
+already exist, open the job first, warn the person and show **Use one I
+already have**. At the 24-hour deadline name the known agent and show the
+granted expiry or unverified access. A key conflict opens **Recent requests**.
+At the creation limit show jobs in progress across this person's workspaces.
+Identify each workspace and open the selected job in its own workspace,
+preserving the original draft. Refresh the list after cancellation.
 Keep progress in the workspace with elapsed time, observed phase and cancel.
 Use “Creation may still finish in CMA” when cancellation is uncertain.
 For sign-in open the supplied login link on a click and keep polling the same
 job automatically. After a failed credential refusal keep the form filled and
 say “Sign in to CMA once, then create the agent again.” Show a fresh review
-when requested. A long sign-in can use up the 30 minutes for permission.
+with the current workspace, owner, role and place when requested. A long
+sign-in can use up the 30 minutes for permission. After dispatch of permission,
+offer **Continue** for a new session without requesting a duration.
 
 When [personal CMA links](14-guild.md#personal-cma-agents) are enabled,
 **Add an agent** offers **CMA agent**. Show the current rule set and require

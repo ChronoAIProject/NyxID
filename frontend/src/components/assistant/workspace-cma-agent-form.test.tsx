@@ -16,7 +16,7 @@ const destination = { workspace, workspace_name: "Studio", payer: "self", connec
 const started_at = "2030-01-01T10:00:00Z";
 const expiry = "2030-01-08T10:00:00Z";
 const running: Progress = {
-  workspace, name: "Writer", job: "job", revision: 1, started_at, elapsed_seconds: 18,
+  check_first: false, slot_reason: null, workspace, name: "Writer", job: "job", revision: 1, started_at, elapsed_seconds: 18,
   status: "running", step: "cma_agent", phase: "sandbox_startup", can_cancel: true, poll_after_seconds: 2,
   permission: "none", login_url: null, action: null, reason: null, agent_id: null, registration_id: null, expires_at: null,
 };
@@ -31,7 +31,7 @@ const place = (name: string) => ({
 const client = new QueryClient();
 let catalogData: z.infer<typeof catalog>;
 let choices: z.infer<typeof places>["choices"];
-let details: Review;
+let details: Extract<Review, { session_only: false }>;
 let current: Progress;
 let jobs: Progress[];
 let reads: string[];
@@ -67,7 +67,7 @@ beforeEach(() => {
     manage_url: "https://cma.example/", sandboxes: [{ id: "box", name: "Build", status: "paused" }], next_cursor: null };
   choices = [place("Tools")];
   current = running;
-  details = { ...destination, agent_id: "agent", name: "Edited", preset: "autonomous", duration_days: 14,
+  details = { ...destination, session_only: false, owner: { type: "person", id: "owner" }, role: "member", place: "Tools", agent_id: "agent", name: "Edited", preset: "autonomous", duration_days: 14,
     access: "owner", connects: false, active_until: null, can_confirm: true, review: "current" };
   jobs = [];
   reads = [];
@@ -85,10 +85,13 @@ beforeEach(() => {
       case "?workspace=" + workspace: return Response.json(catalogData);
       case "/places?workspace=" + workspace + "&sandbox=box": return Response.json({ ...destination, choices });
       case "/jobs?workspace=" + workspace: return Response.json({
-        jobs: jobs.map(({ job, name, status, started_at }) => ({ job, name, status, started_at })), next_cursor: null,
+        jobs: jobs.map(({ job, name, status, started_at, check_first }) => ({ job, name, status, started_at, check_first })), next_cursor: null,
       });
+      case "/jobs?open=true": return Response.json({ limit: 3, jobs: jobs.map(({ job, name, status, started_at, workspace, can_cancel }) =>
+        ({ job, name, status, started_at, workspace, can_cancel, workspace_name: "Another team" })) });
       case "/job": return Response.json(current);
-      case "/job/review": return Response.json(details);
+      case "/job/review": return Response.json(current.reason === "session_review_required"
+        ? { workspace, review: "same", session_only: true } : details);
       default: throw new Error("Unexpected request");
     }
   };
@@ -140,13 +143,13 @@ it("requires an explicit rules choice and submits exactly the reviewed new Sandb
 it.each([
   ["cma_sandbox_account_slot_occupied", "NyxID has already created a Sandbox for you. Choose an existing Sandbox."],
   ["sandbox_limit_reached", "You’ve reached your CMA Sandbox limit."],
-  ["cma_quota_unavailable", "We couldn’t check your CMA Sandbox limit."],
+  ["cma_sandbox_slot_held", "An earlier creation still holds your Sandbox place. Choose an existing Sandbox, or check CMA."],
 ])("explains %s and opens a paused Sandbox with one place on demand", async (code, message) => {
   catalogData.choices[0].blocked_by = [code];
   catalogData.choices[0].review = null;
   if (code === "cma_sandbox_account_slot_occupied") catalogData.slot.used = 1;
   if (code === "sandbox_limit_reached") catalogData.quota = { used: 8, free: 0, limit: 8 };
-  if (code === "cma_quota_unavailable") catalogData.quota = null;
+  if (code === "cma_sandbox_slot_held") catalogData.slot.used = 1;
   await fill();
   expect(screen.getByText(message, { exact: false })).toBeVisible();
   expect(screen.getByRole("link", { name: "Manage Sandboxes in CMA" })).toHaveAttribute("href", catalogData.manage_url);
@@ -385,30 +388,76 @@ it("reuses the exact request after a server error and page reload without storin
   expect(writes[0]).toEqual(writes[1]);
 });
 
-it.each(["failed", "cancelled"] as const)("reloads choices before a fresh confirmed submission after %s", async status => {
-  current = { ...running, status, can_cancel: false, poll_after_seconds: null,
-    agent_id: status === "failed" ? "agent" : null,
-    reason: status === "failed" ? "cma_registration_failed" : "creation_cancellation_unavailable" };
+it.each(["failed", "cancelled"] as const)("opens an unresolved %s job first and offers no repeat creation", async status => {
+  current = { ...running, status, can_cancel: false, poll_after_seconds: null, check_first: true,
+    slot_reason: "cma_sandbox_slot_held", reason: status === "failed" ? "expired" : "creation_cancellation_unavailable" };
+  jobs = [current];
+  show();
+  expect(await screen.findByText(/An agent may already exist in CMA/)).toBeVisible();
+  expect(screen.getByText(/An earlier creation still holds/)).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Use one I already have" })).toBeVisible();
+  expect(screen.queryByText("Create again")).toBeNull();
+  fireEvent.click(button("Back"));
+  await screen.findByText("New Sandbox");
+  expect(create()).toBeDisabled();
+  expect(writes).toHaveLength(0);
+});
+
+it.each(["granted","unknown"] as const)("names the known agent and %s permission at expiry", async permission => {
+  current = { ...ready, status: "failed", reason: "expired", permission, check_first: true };
+  jobs = [current];
+  show();
+  expect(await screen.findByText("Writer exists in CMA. Setup timed out.")).toBeVisible();
+  expect(screen.getByText(permission === "granted" ? /Access was granted until.*2030/ : /We couldn’t verify access/)).toBeVisible();
+  expect(screen.getByText("Use one I already have")).toBeVisible();
+  expect(screen.queryByText("Create again")).toBeNull();
+});
+
+it("allows selection when the Sandbox count is missing", async () => {
+  catalogData.quota = null;
   await fill();
+  expect(screen.getByText("We couldn’t check your CMA Sandbox limit.")).toBeVisible();
   fireEvent.click(radio(/New Sandbox/));
   fireEvent.click(create());
-  const again = await screen.findByRole("button", { name: "Create again" });
-  expect(screen.getByText(/An agent may already exist in CMA/)).toBeVisible();
-  expect(screen.getByRole("heading", { name: "Use one I already have" })).toBeVisible();
-  if (status === "cancelled") catalogData.choices[0].review = "updated";
-  fireEvent.click(again);
-  await screen.findByText("New Sandbox");
-  expect(reads.filter(p => p === base + "?workspace=" + workspace)).toHaveLength(2);
+  await screen.findByText(/Starting the Sandbox/);
   expect(writes).toHaveLength(1);
-  expect(radio(/New Sandbox/)).toBeChecked();
-  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
-  current = ready;
-  await waitFor(() => expect(create()).toBeEnabled());
-  fireEvent.click(create());
+});
+
+it("resumes a spent job without asking for a new duration", async () => {
+  current = { ...waiting, reason: "session_review_required", permission: "unknown", can_cancel: false };
+  jobs = [current];
+  post = () => Response.json(ready);
+  show();
+  expect(await screen.findByText(/This won’t give new permission/)).toBeVisible();
+  expect(screen.queryByText(/Permission ends/)).toBeNull();
+  fireEvent.click(button("Continue"));
   await screen.findByText("Your agent is ready to take work.");
-  expect(writes[1]?.key).not.toBe(writes[0]?.key);
-  if (status === "cancelled") expect(writes[1]?.body).toMatchObject({ review: "updated" });
-  else expect(writes[1]?.body).toEqual(writes[0]?.body);
+  expect(writes).toEqual([{ path: base + "/job/review", key: null, body: { review: "same" } }]);
+});
+
+it("opens and cancels a job in its own workspace at the limit and returns to the draft", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => {
+    current = { ...running, workspace: "wsp_00000000000000000000000001" };
+    jobs = [current, { ...running, job: "other", name: "Other" }, { ...waiting, job: "third", name: "Third" }];
+    return Response.json({ error: "cma_creation_limit_reached" }, { status: 409 });
+  };
+  fireEvent.click(create());
+  await screen.findByText(/You already have 3 agent creations in progress/);
+  fireEvent.click(button("Another team · Writer Creating agent · View or cancel"));
+  post = () => {
+    jobs = jobs.slice(1);
+    return Response.json({ ...current, status: "cancelled", can_cancel: false, poll_after_seconds: null });
+  };
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+  await screen.findByRole("heading", { name: "Cancelled" });
+  fireEvent.click(button("Back"));
+  await screen.findByText("New Sandbox");
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
+  expect(screen.queryByText(/You already have/)).toBeNull();
+  expect(reads.filter(p => p.endsWith("?open=true"))).toHaveLength(2);
+  expect(writes.map(w => w.path)).toEqual([base, base + "/job/cancel"]);
 });
 
 it("shows a supplied sign-in link on credential failure without promising automatic continuation", async () => {
@@ -543,4 +592,22 @@ it("checks the catalog cursor in bytes and rejects control characters", () => {
   expect(accepts("文".repeat(341) + "x")).toBe(true);
   expect(accepts("文".repeat(342))).toBe(false);
   expect(accepts("next\npage")).toBe(false);
+});
+
+it("returns to the same uncertain job after a lost confirmation response", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => {
+    current = { ...running, check_first: true };
+    jobs = [current];
+    return Response.json({ error: "unavailable" }, { status: 503 });
+  };
+  fireEvent.click(create());
+  expect(await screen.findByText(/An agent may already exist in CMA/)).toBeVisible();
+  expect(screen.queryByText("Create again")).toBeNull();
+  expect(screen.getByText("Use one I already have")).toBeVisible();
+  fireEvent.click(button("Back"));
+  await screen.findByText("New Sandbox");
+  expect(create()).toBeDisabled();
+  expect(writes).toHaveLength(1);
 });

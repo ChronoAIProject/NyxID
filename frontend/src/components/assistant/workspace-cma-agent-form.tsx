@@ -1,4 +1,5 @@
 import { useEffect, type ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { FieldHelp, Label } from "@/components/ui/label";
@@ -6,7 +7,7 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { CreationTerms, StepTitle } from "./workspace-cma-agent-terms";
-import { durationLabel, history, notice, statusLabel, submission, textProblem, usePages, useRetryAfter, type useCreation } from "./workspace-cma-creation";
+import { creationKey, durationLabel, history, openJobs, options, request, notice, statusLabel, submission, textProblem, usePages, useRetryAfter, type useCreation } from "./workspace-cma-creation";
 import { when } from "./workspace-cma-link";
 import { usePlaces } from "./workspace-cma-places";
 import { CreationProgress } from "./workspace-cma-progress";
@@ -14,13 +15,38 @@ import { CreationProgress } from "./workspace-cma-progress";
 type Creation = ReturnType<typeof useCreation>;
 
 export function NewCmaAgent({ children, ...state }: Creation & { children: ReactNode }) {
-  const { board, view, back } = state;
+  const { board, view, back, focus } = state;
+  const active = focus ? { ...board, workspace: focus.workspace } : board;
   const existing = <section className="space-y-3 border-t border-line py-4">
     <h3 className="type-section-heading">{t("Use one I already have")}</h3>
     {children}
   </section>;
-  if (view) return <CreationProgress board={board} view={view} back={back} existing={existing} />;
+  if (view) return <CreationProgress fromList={!!focus} board={active} view={view} back={back} existing={existing} />;
   return <><Start {...state} />{existing}</>;
+}
+
+function OpenCreations({ board, show, focusJob }: Creation) {
+  const list = useQuery({
+    ...options, queryKey: [...creationKey(board), "open"],
+    queryFn: ({ client, signal }) => request(client, board, "/jobs?open=true", openJobs, { signal }),
+  });
+  const limited = useRetryAfter(list.error);
+  if (list.error) return <div role="alert">{notice(list.error)}
+    <Button disabled={limited} onClick={() => void list.refetch()}>{t("Refresh")}</Button>
+  </div>;
+  if (!list.data) return <p role="status">{t("Loading…")}</p>;
+  const { jobs, limit } = list.data;
+  return <section className="space-y-2">
+    <StepTitle>{t("Agent creations in progress")}</StepTitle>
+    {jobs.length >= limit && <p role="alert">{t("You already have {{limit}} agent creations in progress. Wait for one to finish, or cancel one below.", { limit })}</p>}
+    {jobs.map(j => <Button key={j.job} variant="secondary"
+      className="flex w-full flex-wrap justify-between whitespace-normal text-left [overflow-wrap:anywhere]"
+      onClick={() => { focusJob(j); show(j.job); }}>
+      <span><bdi>{j.workspace_name}</bdi> · <bdi>{j.name}</bdi></span>
+      <span>{statusLabel(j.status)} · {j.can_cancel ? t("View or cancel") : t("View")}</span>
+    </Button>)}
+    <Button disabled={list.isFetching} onClick={() => void list.refetch()}>{t("Refresh")}</Button>
+  </section>;
 }
 
 function Start(state: Creation) {
@@ -29,10 +55,12 @@ function Start(state: Creation) {
   const limited = useRetryAfter(jobs.error);
   const recent = jobs.data?.pages.flatMap(p => p.jobs);
   // A conflicting key names no job. Let the person choose instead of opening an unrelated request.
-  const resume = !conflict && !submit.isPending && view === undefined && recent?.find(j => j.status === "running" || j.status === "waiting");
+  const resume = !conflict && !state.atLimit && !submit.isPending && (view === undefined || submit.isError)
+    && recent?.find(j => j.status === "running" || j.status === "waiting" || j.check_first);
   useEffect(() => { if (resume) show(resume.job); }, [resume, show]);
   if (resume || (view === undefined && jobs.isPending)) return <p role="status">{t("Loading…")}</p>;
   return <>
+    {state.atLimit && <OpenCreations {...state} />}
     <AgentForm {...state} />
     {jobs.error && <div role="alert">{notice(jobs.error)}
       <Button disabled={limited} onClick={() => void jobs.refetch()}>{t("Refresh")}</Button>
@@ -50,7 +78,7 @@ function Start(state: Creation) {
   </>;
 }
 
-function AgentForm({ board, form, target, select, submit, limited }: Creation) {
+function AgentForm({ board, form, target, select, submit, limited, atLimit }: Creation) {
   const { fields, choice, source } = usePlaces(board, target, select);
   const { register, watch, handleSubmit } = form;
   const { name, system_prompt, preset, days } = watch();
@@ -98,7 +126,7 @@ function AgentForm({ board, form, target, select, submit, limited }: Creation) {
       {fields}
     </fieldset>
     {source && <CreationTerms days={Number(days)} connects={source.connects} />}
-    {submit.error && <p className="text-destructive" role="alert">{notice(submit.error)}</p>}
+    {submit.error && !atLimit && <p className="text-destructive" role="alert">{notice(submit.error)}</p>}
     <div className="flex justify-end">
       <Button type="submit" variant="primary" isLoading={submit.isPending} disabled={disabled}>
         {t("Create and link agent")}
