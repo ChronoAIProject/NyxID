@@ -141,6 +141,55 @@ async fn scheduled_nyxbot_reads_as_the_person_without_a_share() {
 }
 
 #[tokio::test]
+async fn scheduled_home_report_ignores_prior_workspace_updates() {
+    scenario_with("Report", async |c| {
+        let (_server, data) = service(c).await;
+        data.lock().unwrap().departments = vec![review_department()];
+        let db = &c.state.db;
+        let agent = team::ensure_nyxbot(db, &c.chat.user_id).await.unwrap();
+        let home = team::home_thread(db, &c.state.encryption_keys, &agent).await.unwrap();
+        db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&home.id},
+                doc! {"$set":{"guild_continuation":{"receipt_id":"previous","work_item_id":id("wrk"),"starts":1}}},
+            )
+            .await.unwrap();
+        schedule(c, true, DeliverTo::Thread).await;
+        assert_eq!(c.thread.id, home.id);
+        assert!(c.thread.guild_continuation.is_some());
+        report(c).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn scheduled_report_refuses_a_workspace_event_in_the_current_turn() {
+    scenario_with("Report", async |c| {
+        let (_server, _) = service(c).await;
+        schedule(c, true, DeliverTo::Thread).await;
+        let mut event = team::event("message", String::new(), None);
+        event.guild_input = Some(Box::new(Input {
+            source_id: "source".into(),
+            receipt_id: "receipt".into(),
+            event_id: "event".into(),
+            work_item_id: id("wrk"),
+            creator: None,
+        }));
+        c.state
+            .db
+            .collection::<Document>(assistant_conversation::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&c.thread.id},
+                doc! {"$push":{"active_turn.events":bson::to_bson(&event).unwrap()}},
+            )
+            .await
+            .unwrap();
+        assert!(c.call(LIST, &json!({})).await.1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn scheduled_specialist_requires_a_live_appointment_even_with_an_agent_grant() {
     scenario_with("Report", async |c| {
         let (_server, data) = specialist::appoint(c).await;
@@ -226,53 +275,112 @@ async fn scheduled_reads_recheck_the_trigger_run_and_private_thread() {
     .await;
 }
 
+async fn schedule_to_chat(c: &mut Case) -> Value {
+    let owner = &c.chat.user_id;
+    c.state
+        .db
+        .collection::<Document>(nyxbot_channel::COLLECTION_NAME)
+        .insert_one(
+            doc! {"_id":"channel","user_id":owner,"status":"active","platform":"private",
+            "channel_bot_id":"bot","route_id":"route","binding_id":"binding"},
+        )
+        .await
+        .unwrap();
+    c.state
+        .db
+        .collection::<Document>(nyxbot_channel::THREADS_COLLECTION_NAME)
+        .insert_one(
+            doc! {"_id":"chat","user_id":owner,"channel_id":"channel","partition":"one",
+            "owner_chat":true,"kind":"private","platform_chat_id":"address","allow_posts":true},
+        )
+        .await
+        .unwrap();
+    schedule(
+        c,
+        true,
+        DeliverTo::Chat {
+            chat_id: "chat".into(),
+        },
+    )
+    .await;
+    json!({"workspace":c.goal().await["workspace"],"item":"T-1"})
+}
+
 #[tokio::test]
-async fn scheduled_report_withholds_an_item_if_delivery_stops_being_private() {
+async fn scheduled_report_requires_an_active_personal_channel_and_owner_chat() {
     scenario_with("Report", async |c| {
         let (_server, remote) = service(c).await;
+        schedule_to_chat(c).await;
+        let before = remote.lock().unwrap().calls;
+        let channels = c
+            .state
+            .db
+            .collection::<Document>(nyxbot_channel::COLLECTION_NAME);
         let chats = c
             .state
             .db
             .collection::<Document>(nyxbot_channel::THREADS_COLLECTION_NAME);
-        chats
-            .insert_one(
-                doc! {"_id":"chat","user_id":&c.chat.user_id,"owner_chat":true,"kind":"private"},
-            )
-            .await
-            .unwrap();
-        schedule(
-            c,
-            true,
-            DeliverTo::Chat {
-                chat_id: "chat".into(),
-            },
-        )
-        .await;
-        let args = json!({"workspace":c.goal().await["workspace"],"item":"T-1"});
-        let (start, started) = tokio::sync::oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        remote.lock().unwrap().hold = Some((start, wait));
-        let change = async {
-            tokio::time::timeout(Duration::from_secs(10), started)
+        for (rows, change) in [
+            (&channels, doc! {"bot_owner_id":"org"}),
+            (&channels, doc! {"org_specialist":{"agent_id":"specialist"}}),
+            (&channels, doc! {"status":"disconnected"}),
+            (&channels, doc! {"user_id":"other"}),
+            (&chats, doc! {"record_scope":"platform_thread"}),
+            (&chats, doc! {"kind":"group"}),
+            (&chats, doc! {"channel_id":"missing"}),
+        ] {
+            let original = rows
+                .find_one_and_update(doc! {}, doc! {"$set":&change})
                 .await
                 .unwrap()
                 .unwrap();
-            chats
-                .update_one(doc! {"_id":"chat"}, doc! {"$set":{"owner_chat":false}})
-                .await
-                .unwrap();
-            release.send(()).unwrap();
-        };
-        let ((data, failed), ()) = tokio::join!(Box::pin(c.call(GET, &args)), change);
-        assert!(failed && !data.to_string().contains("Untrusted test input"));
-        chats
-            .update_one(
-                doc! {"_id":"chat"},
-                doc! {"$set":{"owner_chat":true,"kind":"group"}},
-            )
-            .await
-            .unwrap();
-        assert!(c.call(LIST, &json!({})).await.1);
+            assert!(c.call(LIST, &json!({})).await.1, "{change:?}");
+            rows.replace_one(doc! {}, original).await.unwrap();
+        }
+        assert_eq!(remote.lock().unwrap().calls, before);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_report_withholds_an_item_when_the_private_route_changes() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        let args = schedule_to_chat(c).await;
+        let channels = c
+            .state
+            .db
+            .collection::<Document>(nyxbot_channel::COLLECTION_NAME);
+        let chats = c
+            .state
+            .db
+            .collection::<Document>(nyxbot_channel::THREADS_COLLECTION_NAME);
+        for (rows, change) in [
+            (&channels, doc! {"binding_id":"new"}),
+            (&channels, doc! {"channel_bot_id":"new"}),
+            (&channels, doc! {"route_id":"new"}),
+            (&chats, doc! {"platform_chat_id":"new"}),
+            (&chats, doc! {"owner_chat":false}),
+        ] {
+            let (start, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            remote.lock().unwrap().hold = Some((start, wait));
+            let swap = async {
+                tokio::time::timeout(Duration::from_secs(10), started)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                rows.update_one(doc! {}, doc! {"$set":&change})
+                    .await
+                    .unwrap();
+                release.send(()).unwrap();
+            };
+            let ((data, failed), ()) = tokio::join!(Box::pin(c.call(GET, &args)), swap);
+            assert!(
+                failed && !data.to_string().contains("Untrusted test input"),
+                "{change:?}"
+            );
+        }
     })
     .await;
 }
