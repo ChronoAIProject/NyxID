@@ -135,13 +135,15 @@ pub(in crate::services::assistant_workspaces::setup) async fn http_inner(
         } => {
             // Check publication, membership and version again at confirmation.
             // The new row gets no grants or references to its source.
-            let mut source = sharing::read(state, &owner, &template_id, Some(version)).await?;
+            let (mut source, own) =
+                sharing::open(state, &owner, &template_id, Some(version)).await?;
             if source.get("shared_by").is_none() && template_id != library::BUILTIN {
                 return Err(Error::Invalid);
             }
             let content: Content =
                 serde_json::from_value(source["content"].take()).map_err(|_| Error::Unavailable)?;
-            let (content, findings) = content.review()?;
+            // A person sees somebody else's words for the first time here.
+            let (content, findings) = content.review(own)?;
             let reviewed = canonical_digest(&json!([
                 "copy",
                 owner,
@@ -227,7 +229,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn http_inner(
             remove,
         } => {
             let current = target(state, &owner, template_id.as_deref(), version).await?;
-            let (value, mut findings) = content.review()?;
+            let (value, mut findings) = content.review(true)?;
             findings.sort_by_key(|f| f["kind"] == "credential");
             if digest(
                 &owner,
@@ -241,7 +243,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn http_inner(
                 return Err(Error::Changed);
             }
             if let Some(ws) = workspace_id {
-                let current = source::workspace(state, actor, &ws).await?.review()?.0;
+                let current = source::workspace(state, actor, &ws).await?.review(true)?.0;
                 if current != value {
                     return Err(Error::Changed);
                 }
@@ -324,7 +326,9 @@ async fn browse(state: &AppState, actor: Actor<'_>, action: Action) -> Result<Va
                 (None, Some(c)) => *c,
                 _ => return Err(Error::Invalid),
             };
-            let (value, mut findings) = content.review()?;
+            // Only new words from a chat come from an agent.
+            let human = workspace_id.is_some() || matches!(actor, Actor::Human(_));
+            let (value, mut findings) = content.review(human)?;
             findings.sort_by_key(|f| f["kind"] == "credential");
             let reviewed = digest(
                 &owner,

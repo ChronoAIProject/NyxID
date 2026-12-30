@@ -1749,6 +1749,37 @@ async fn organization_setup() -> (
 }
 
 #[test]
+fn a_new_plan_shows_all_its_text_and_an_approved_one_keeps_its_rule() {
+    let check = |field: &str, text: &str, human: bool| {
+        let mut team = plan("agent");
+        team["departments"][0]["instructions"] = json!("");
+        *team.pointer_mut(field).unwrap() = json!(text);
+        serde_json::from_value::<Plan>(team)
+            .unwrap()
+            .validate(human)
+    };
+    let hidden = "Ship\u{200b}\u{200b}\u{200b}it";
+    for (field, path) in [
+        ("/name", "name"),
+        ("/goal", "goal"),
+        ("/agents/1/job", "agents[1].job"),
+        ("/departments/0/name", "departments[0].name"),
+        ("/departments/0/instructions", "departments[0].instructions"),
+    ] {
+        check(field, "ภาษา\u{200b}ไทย", false).unwrap();
+        assert!(
+            matches!(check(field, hidden, false), Err(Error::Plan { path: p, .. }) if p == path),
+            "{field}"
+        );
+        // Guild's own rule for a name holds in both cases.
+        if !field.ends_with("name") {
+            check(field, hidden, true).unwrap();
+        }
+    }
+    assert!(check("/goal", "\u{3164}", false).is_err());
+}
+
+#[test]
 fn cma_and_local_ids_are_distinct_but_a_second_copy_of_the_same_cma_agent_is_rejected() {
     let mut team = plan("agent");
     team["agents"][1] = json!({"ref":"writer","kind":"cma","id":"agent","job":"Write"});

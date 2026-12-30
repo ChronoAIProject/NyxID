@@ -67,7 +67,7 @@ async fn publisher(db: &Database, owner: &str) -> Result<String> {
             !s.is_empty()
                 && !s.contains('@')
                 && !s.contains("#workspace-template=")
-                && schema::valid_department_text(s, 100)
+                && schema::visible_text(s, 100)
         })
         .unwrap_or("NyxID user")
         .to_owned())
@@ -83,9 +83,20 @@ pub(super) async fn read(
     id: &str,
     version: Option<i64>,
 ) -> Result<Value> {
+    Ok(open(state, member, id, version).await?.0)
+}
+
+/// The template, and whether its words are this person's own. An
+/// organization's list also shows a publisher their own template.
+pub(super) async fn open(
+    state: &AppState,
+    member: &str,
+    id: &str,
+    version: Option<i64>,
+) -> Result<(Value, bool)> {
     match library::read(state, member, id, version).await {
         Err(Error::Missing) => {}
-        other => return other,
+        other => return other.map(|view| (view, true)),
     }
     security_readiness_service::require_serving(&state.db, SHARE_READY).await?;
     let db = &state.db;
@@ -139,7 +150,7 @@ pub(super) async fn read(
     let mut view = library::summary(id, source.generation, &content)?;
     view["shared_by"] = json!(shared_by);
     view["content"] = content;
-    Ok(view)
+    Ok((view, source.user_id == member))
 }
 
 pub(super) async fn redeem(state: &AppState, person: Person, secret: &str) -> Result<Value> {

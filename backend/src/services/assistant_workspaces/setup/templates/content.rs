@@ -85,7 +85,8 @@ impl Content {
         .map_err(|_| Error::Unavailable)
     }
 
-    pub(super) fn expand(&self, bot: &str) -> Result<Plan> {
+    /// `human` is set for text that a person wrote or already approved.
+    pub(super) fn expand(&self, bot: &str, human: bool) -> Result<Plan> {
         let agents = self
             .plan
             .agents
@@ -97,12 +98,16 @@ impl Content {
             "agents":agents,"departments":self.plan.departments
         })).map_err(|_| Error::Invalid)?;
         attach(&mut plan, self)?;
-        plan.validate(true)?;
+        plan.validate(human)?;
         Ok(plan)
     }
 
-    fn validate(&self) -> Result<()> {
-        let valid = schema::valid_department_text;
+    pub(super) fn validate(&self, human: bool) -> Result<()> {
+        let valid = if human {
+            schema::valid_department_text
+        } else {
+            schema::visible_text
+        };
         let strings = |items: &[String], max: usize| {
             items.len() <= 32 && items.iter().all(|s| !s.trim().is_empty() && valid(s, max))
         };
@@ -131,11 +136,11 @@ impl Content {
         {
             return Err(Error::Invalid);
         }
-        self.expand(&Uuid::nil().to_string())?;
+        self.expand(&Uuid::nil().to_string(), human)?;
         Ok(())
     }
 
-    pub(super) fn review(self) -> Result<(Value, Vec<Value>)> {
+    pub(super) fn review(self, human: bool) -> Result<(Value, Vec<Value>)> {
         let mut value = json!(self);
         if value.to_string().len() > 65536 {
             return Err(schema::issue("content", "too_large"));
@@ -143,7 +148,7 @@ impl Content {
         let mut findings = vec![];
         inspect(&mut value, "content", &mut findings)?;
         let clean: Self = serde_json::from_value(value.clone()).map_err(|_| Error::Invalid)?;
-        clean.validate()?;
+        clean.validate(human)?;
         Ok((value, findings))
     }
 }
@@ -240,7 +245,7 @@ pub(super) fn decide(preview: &Value, keep: &[usize], remove: &[usize]) -> Resul
     }
     let (clean, checked) = serde_json::from_value::<Content>(value)
         .map_err(|_| Error::Invalid)?
-        .review()?;
+        .review(true)?;
     if checked.iter().map(|f| (&f["path"], &f["text"])).ne(findings
         .iter()
         .enumerate()

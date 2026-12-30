@@ -34,7 +34,7 @@ fn closed_content_rejects_bindings_and_finds_private_text() {
     value["plan"]["departments"][0]["instructions"] = json!("password: private-value");
     let (clean, findings) = serde_json::from_value::<Content>(value)
         .unwrap()
-        .review()
+        .review(true)
         .unwrap();
     assert!(!clean.to_string().contains("private-value"));
     assert!(!json!(findings).to_string().contains("private-value"));
@@ -51,7 +51,7 @@ fn closed_content_rejects_bindings_and_finds_private_text() {
     assert!(
         serde_json::from_value::<Content>(bad)
             .unwrap()
-            .review()
+            .review(true)
             .is_err()
     );
 }
@@ -236,7 +236,7 @@ async fn full_map_preserves_nested_leads_and_gates_older_readers() {
 fn only_explicit_choices_create_specialists_or_computer_agents() {
     let mut c = Content::builtin().unwrap();
     c.plan.agents[1].kind = schema::Kind::Specialist;
-    let mut plan = c.expand("bot").unwrap();
+    let mut plan = c.expand("bot", true).unwrap();
     assert!(plan.agents[1..].iter().all(|a| a.open
         && a.kind == schema::Kind::Connected
         && a.id.is_none()
@@ -252,6 +252,34 @@ fn only_explicit_choices_create_specialists_or_computer_agents() {
     plan.agents[2].kind = schema::Kind::Connected;
     attach(&mut plan, &c).unwrap();
     assert!(!plan.agents[2].open);
+}
+
+#[tokio::test]
+async fn a_chat_shows_all_new_template_text_and_a_person_keeps_theirs() {
+    let (f, person) = fixture().await;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    for field in [
+        "/purpose",
+        "/plan/agents/1/instructions",
+        "/plan/departments/0/instructions",
+    ] {
+        let mut content = json!(Content::builtin().unwrap());
+        *content.pointer_mut(field).unwrap() = json!("Ship\u{200b}\u{200b}\u{200b}it");
+        let proposed = Box::pin(propose(
+            &f.state,
+            &f.chat,
+            "inspect_workspace_setup",
+            &json!({"template":{"action":"save","content":content}}),
+        ))
+        .await;
+        assert!(proposed.is_err(), "{field}");
+        // The page sends what this person wrote or saved before.
+        let preview = json!({"action":"preview","content":content});
+        let preview = request(&f.state, person, preview).await.unwrap();
+        let save = json!({"action":"save","content":preview["content"],"digest":preview["digest"],"confirm":true,
+            "keep":(0..preview["findings"].as_array().unwrap().len()).collect::<Vec<_>>()});
+        request(&f.state, person, save).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -588,13 +616,50 @@ async fn template_page_edits_keep_grants_but_copies_and_private_chat_drafts_are_
 }
 
 #[tokio::test]
+async fn a_shared_template_shows_all_its_text_before_another_person_uses_it() {
+    let (f, person) = fixture().await;
+    let state = &f.state;
+    flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
+    let (other, recipient) = Box::pin(super::super::tests::template_recipient(state)).await;
+    for field in [
+        "/plan/agents/1/instructions",
+        "/plan/departments/0/instructions",
+    ] {
+        let mut content = json!(Content::builtin().unwrap());
+        *content.pointer_mut(field).unwrap() = json!("   ");
+        let preview = json!({"action":"preview","content":content});
+        let preview = request(state, person, preview).await.unwrap();
+        let id = save_reviewed(state, person, &preview).await.unwrap()["template_id"].take();
+        let own = json!({"action":"use","template_id":id,"version":1});
+        request(state, person, own).await.unwrap();
+        let link = json!({"template_id":id,"version":1,"operation":"link"});
+        let link = page_change(state, person, link).await;
+        let secret = request(state, person, link).await.unwrap()["secret"].take();
+        let redeem = json!({"action":"redeem","secret":secret});
+        let shared = request(state, recipient, redeem).await.unwrap();
+        for action in ["copy", "use"] {
+            let action = json!({"action":action,"template_id":shared["template_id"],"version":1});
+            assert!(request(state, recipient, action).await.is_err(), "{field}");
+        }
+        let draft = json!({"template_id":shared["template_id"],"version":1});
+        let draft = Box::pin(propose(state, &other.chat, "draft_workspace", &draft)).await;
+        assert!(draft.is_err(), "{field}");
+    }
+}
+
+#[tokio::test]
 async fn template_organization_shares_require_live_membership_and_publisher_authority() {
     use crate::{models::org_membership, test_utils::test_user};
     let (f, person) = fixture().await;
     flag(&f, flags::WORKSPACE_TEMPLATES_FLAG_KEY, true).await;
     let state = &f.state;
     let (other, recipient) = Box::pin(super::super::tests::template_recipient(state)).await;
-    let id = design(state, person).await;
+    let mut content = json!(Content::builtin().unwrap());
+    content["purpose"] = json!("Review copy");
+    content["plan"]["agents"][1]["instructions"] = json!("   ");
+    let preview = json!({"action":"preview","content":content});
+    let preview = request(state, person, preview).await.unwrap();
+    let id = save_reviewed(state, person, &preview).await.unwrap()["template_id"].take();
     let org = Uuid::new_v4().to_string();
     state
         .db
@@ -641,6 +706,12 @@ async fn template_organization_shares_require_live_membership_and_publisher_auth
     }
     let read = json!({"action":"read","template_id":row["template_id"]});
     request(state, recipient, read.clone()).await.unwrap();
+    // The publisher finds their own words in this list, everybody else new ones.
+    for action in ["copy", "use"] {
+        let action = json!({"action":action,"template_id":row["template_id"],"version":1});
+        request(state, person, action.clone()).await.unwrap();
+        assert!(request(state, recipient, action).await.is_err());
+    }
     let users = state.db.collection::<Document>(user::COLLECTION_NAME);
     users
         .update_one(

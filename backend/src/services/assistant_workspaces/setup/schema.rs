@@ -184,23 +184,62 @@ const TAG_FLAGS: [&str; 3] = [
     "\u{1f3f4}\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
 ];
 
+/// The rule for text that a person wrote or already approved. A stricter rule
+/// here would stop a plan that was approved before an update.
 pub(in crate::services::assistant_workspaces) fn valid_department_text(
     text: &str,
     max: usize,
 ) -> bool {
-    // A space in place of each flag keeps its neighbours from forming another.
-    let plain = TAG_FLAGS
-        .iter()
-        .fold(Cow::Borrowed(text), |t, flag| match t.contains(flag) {
-            true => Cow::Owned(t.replace(flag, " ")),
-            false => t,
-        });
     text.chars().count() <= max
         && !team::looks_secret(text)
-        && !plain.chars().any(|c| {
+        && !without_flags(text).chars().any(|c| {
             (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
+                || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
         })
+}
+
+/// The rule for new text from an agent or an app that a person approves.
+pub(in crate::services::assistant_workspaces) fn visible_text(text: &str, max: usize) -> bool {
+    valid_department_text(text, max) && !hides(&without_flags(text))
+}
+
+/// A name that a person reads inside the page's own sentence.
+pub(in crate::services::assistant_workspaces) fn visible_name(name: &str, max: usize) -> bool {
+    visible_text(name, max)
+        && !name.contains("whsec_")
+        && guild_client::contract::common::name_problem(name).is_none()
+}
+
+// A visible mark in place of each flag keeps its neighbours from forming
+// another, and counts as something that a person sees.
+fn without_flags(text: &str) -> Cow<'_, str> {
+    TAG_FLAGS
+        .iter()
+        .fold(Cow::Borrowed(text), |t, flag| match t.contains(flag) {
+            true => Cow::Owned(t.replace(flag, "\u{25a0}")),
+            false => t,
+        })
+}
+
+/// Whether a person would miss a part of the text, or see nothing at all.
+fn hides(text: &str) -> bool {
+    // Emoji, several scripts and pasted text need characters without a shape
+    // of their own. Two can follow each other; a longer row hides data.
+    let mut row = 0;
+    let mut seen = text.is_empty();
+    text.chars().any(|c| {
+        let shapeless = matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}'
+            | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200d}' | '\u{2060}'
+            | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0100}'..='\u{e01ef}');
+        row = if shapeless { row + 1 } else { 0 };
+        seen |= !shapeless && !c.is_whitespace() && c != '\u{2800}';
+        row > 2
+            || matches!(c, '\u{2061}'..='\u{206f}' | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0080}'..='\u{e00ff}' | '\u{e01f0}'..='\u{e0fff}')
+    }) || !seen
 }
 
 fn distinct(items: &[String]) -> bool {
@@ -692,7 +731,36 @@ impl Plan {
                 return Err(issue("departments", "cycle"));
             }
         }
-        Ok(())
+        if human { Ok(()) } else { self.visible() }
+    }
+
+    /// An agent or an app wrote this text, and a person approves what they see.
+    fn visible(&self) -> Result<()> {
+        let mut texts = vec![
+            ("name".to_owned(), "invalid_name", self.name.as_str()),
+            ("goal".into(), "invalid_goal", &self.goal),
+        ];
+        for (i, a) in self.agents.iter().enumerate() {
+            let name = a.name.as_deref().unwrap_or_default();
+            texts.push((format!("agents[{i}].name"), "invalid_name", name));
+            texts.push((format!("agents[{i}].job"), "invalid_job", &a.job));
+        }
+        for (i, d) in self.departments.iter().enumerate() {
+            texts.push((format!("departments[{i}].name"), "invalid_name", &d.name));
+            for (field, text) in [
+                ("description", &d.description),
+                ("instructions", &d.instructions),
+            ] {
+                texts.push((format!("departments[{i}].{field}"), "invalid_value", text));
+            }
+        }
+        match texts
+            .into_iter()
+            .find(|(.., text)| !visible_text(text, usize::MAX))
+        {
+            Some((path, reason, _)) => Err(issue(path, reason)),
+            None => Ok(()),
+        }
     }
 
     /// Whether this agent coordinates the workspace or leads a department.

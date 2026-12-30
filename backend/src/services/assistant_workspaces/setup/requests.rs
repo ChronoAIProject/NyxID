@@ -162,13 +162,10 @@ async fn caller(state: &AppState, auth: &AuthUser) -> Result<Requester> {
                 .remove(id)
                 .filter(|k| k.agent_key())
                 .ok_or(Error::Refused)?;
-            let name = if !schema::valid_department_text(&key.name, 100)
-                || key.name.contains("whsec_")
-                || guild_client::contract::common::name_problem(&key.name).is_some()
-            {
-                "Agent key".to_owned()
-            } else {
+            let name = if schema::visible_name(&key.name, 100) {
                 key.name
+            } else {
+                "Agent key".to_owned()
             };
             Ok(Requester {
                 kind: "agent_key".into(),

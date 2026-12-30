@@ -94,7 +94,7 @@ pub(super) async fn read(
     version: Option<i64>,
 ) -> Result<Value> {
     let (generation, content, revision, shared) = if id == BUILTIN {
-        (1, Content::builtin()?.review()?.0, None, false)
+        (1, Content::builtin()?.review(true)?.0, None, false)
     } else {
         let mut query = filter(owner);
         query.insert("template_id", id);
@@ -128,7 +128,7 @@ pub(super) async fn list(state: &AppState, owner: &str, after: Option<&str>) -> 
         Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
         query.insert("template_id", doc! {"$gt":id});
     } else {
-        output.push(summary(BUILTIN, 1, &Content::builtin()?.review()?.0)?);
+        output.push(summary(BUILTIN, 1, &Content::builtin()?.review(true)?.0)?);
     }
     let mut rows = state
         .db
