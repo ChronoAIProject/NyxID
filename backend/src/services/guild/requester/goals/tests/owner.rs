@@ -164,6 +164,7 @@ impl Directory {
                 if department {
                     assert_eq!(params["from"], "2026-04-01");
                     assert_eq!(params["to"], "2026-04-30");
+                    assert!(!params.contains_key("all"));
                 }
                 let second = params.contains_key("cursor");
                 if second {
@@ -782,9 +783,13 @@ async fn timing_report_keeps_the_period_and_checks_membership_after_each_page() 
         assert_eq!(row["median_ms"], 2.5);
         assert_eq!(first["from"], args["from"]);
         assert_eq!(first["to"], args["to"]);
+        assert_eq!(first["all"], false);
         assert_eq!(first["partial"], true);
         assert!(first["timing_note"].as_str().unwrap().contains("timed"));
         assert!(!first.to_string().contains(r#""next""#));
+        for field in ["from", "to", "all"] {
+            args[field] = first[field].clone();
+        }
         args["cursor"] = first["next_cursor"].clone();
         let second = c.ok(OPEN, &args).await;
         assert_eq!(second["items"][0]["name"], format!("{}…", "x".repeat(80)));

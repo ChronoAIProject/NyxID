@@ -2514,12 +2514,13 @@ async fn work_stats_pages_keep_ids_counts_and_fractional_times_under_the_persons
     assert!(first["items"][1].get("private").is_none());
     assert_eq!(first["next_cursor"], "a+b");
     assert_eq!(
-        read("&cursor=a%2Bb").await,
+        read("&cursor=a%2Bb&all=false").await,
         json!({"status":"ok","items":[last],"next_cursor":null})
     );
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
     for request in requests {
+        assert!(!request.url.query_pairs().any(|(key, _)| key == "all"));
         assert!(is_profile(
             &request.headers["authorization"].to_str().unwrap()[7..]
         ));
