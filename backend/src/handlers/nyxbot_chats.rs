@@ -2418,11 +2418,8 @@ async fn send_post_planned_impl(
         };
     let owner = &target.channel.user_id;
     let platform = &target.bot.platform;
-    let (delivery, parts) = if target.private_notice {
-        journal::workspace_plan(&state.db, &key, owner, request, platform, build).await?
-    } else {
-        journal::assistant_plan(&state.db, &key, owner, request, platform, notice, build).await?
-    };
+    let (delivery, parts) =
+        journal::assistant_plan(&state.db, &key, owner, request, platform, notice, build).await?;
     let mut last = None;
     for (index, part) in parts.into_iter().enumerate() {
         let attempt =
@@ -3626,7 +3623,12 @@ impl workspace_notices::Transport for WorkspacePosts {
             return Err(AppError::Forbidden("Private destination changed".into()));
         }
         target.private_notice = true;
-        crate::services::channel_adapters::with_workspace_post(send_post_planned(
+        use crate::services::channel_text_preparation::{Parent, with_parent};
+        let parent = Parent::Workspace {
+            user: post.user.into(),
+            claim: post.occurrence.into(),
+        };
+        let send = send_post_planned(
             state,
             &target,
             crate::services::channel_platform::OutboundReply {
@@ -3639,7 +3641,11 @@ impl workspace_notices::Transport for WorkspacePosts {
             post.occurrence,
             None,
             None,
-        ))
+        );
+        with_parent(
+            parent,
+            crate::services::channel_adapters::with_workspace_post(send),
+        )
         .await?;
         Ok(())
     }

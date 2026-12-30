@@ -1768,9 +1768,9 @@ before its reads. Later pairs at either level advance when they finish.
 When the deadline interrupts a later workspace, its unfinished members
 therefore start first on its next visit.
 New rows on each ask page commit together with its cursor. A pass also
-rechecks up to 64 existing rows, groups up to 64 due rows and recovers up
-to 64 pending posts with a shared budget of 64 question checks for recovery. The service account supplies only
-directory facts. Match the active member's subject to a live personal account and
+rechecks up to 64 existing rows, groups up to 64 due rows and settles up
+to 64 interrupted attempts from their receipts. The service account
+supplies only directory facts. Match the active member's subject to a live personal account and
 verify the member again with the [delegated reader](../OIDC.md). Require
 the person's engine, notifications, Guild and Workspaces flags.
 A stop, archive, withdrawal, removed asker, expired request, departure,
@@ -1787,28 +1787,38 @@ verified private chat on an active personal bot of the person's own
 coordinator requires posting permission and listening mode off. Otherwise
 use that coordinator’s private home, or the person's NyxBot home when
 the coordinator is not theirs. Never post to an organization or group.
-Fresh groups run in due order. Reservation has a 20-second budget.
-Each question has two seconds for the question, work item, sender and
-linked-delivery check together. The worker checks eight at a time and
-postpones failures for 30 seconds before checking the next eight.
-The home event and delivery reservation commit together. The private
-transcript retains readable text and [structured request fields](../API.md)
-for web and mobile. When a label is unavailable the sender is **The workspace**,
-**A workspace agent** or **A workspace member**, and the title starts with
-**Workspace** if the workspace name is unavailable.
-New reservations and recovery run concurrently. A restart rechecks each
-reserved question and uses the first still eligible question and the current
-count. The reservation records the IDs of temporarily unavailable questions
-separately before posting. Only a wholly unsent plan can regroup. After
-a successful or uncertain post, omitted questions wait for the ten-minute
-gate and use their own planner receipt, the same bound destination and
-the original home event. A sent or uncertain part never sends again.
 
-Before each attempt the worker schedules recovery after 30 seconds,
-doubling the delay to a maximum of 16 minutes. A [confirmed rate limit](../CHANNEL_BOT_RELAY.md)
-or deferred send respects any longer provider delay. The reservation
-expires no earlier than one day after its retry deadline. No notice
-starts a turn.
+Check due questions in order, eight at a time. Each has two seconds for
+the question, work item, sender and linked delivery check together.
+When formation time ends, group the eligible results already in hand.
+Leave unfinished checks due. Within the 25-second pass and 45-second
+worker lease, reserve six seconds for preparation including access tokens
+and another six for an in-flight message, plus time to claim and settle.
+A late group waits. Home-only delivery can spend the send allowance on
+checking questions.
+
+Each group lives for one attempt and has a fresh delivery key. A failed
+check delays only that question. If preparation fails, the token request
+times out or the platform [confirms refusal](../CHANNEL_BOT_RELAY.md)
+of the first part, release the group and reschedule its questions in
+one transaction. This consumes no ten-minute allowance. Count failures
+on each question at its current revision. Wait 30 seconds, doubling up
+to 16 minutes, and respect any longer platform delay. After 12 attempts
+the open question remains in the bell alone.
+
+Any sent or possibly sent part finishes the whole group, even if a later
+part is refused. Only this outcome or a home delivery starts the ten-minute
+wait. A restart settles an interrupted attempt from the first part's
+receipt. It never sends from that attempt. The short-lived claim stores
+no text or list of questions.
+
+A home-only delivery records the event when the group commits. For a
+bot delivery the worker records it on settlement of a sent or uncertain
+post. The private transcript retains readable text and
+[structured request fields](../API.md) for web and mobile. When a label
+is unavailable the sender is **The workspace**, **A workspace agent** or
+**A workspace member**, and the title starts with **Workspace** if the
+workspace name is unavailable. No notice starts a turn.
 
 An open ask of an unfamiliar kind addressed to a local agent passes on
 at its current revision with `other`. It consumes no model turn, slot or usage.

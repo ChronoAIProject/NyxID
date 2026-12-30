@@ -445,8 +445,10 @@ when providers are slow. Preference-off traffic never consumes that capacity.
 A sweep checks flags and preferences, then prepares one local batch per
 person and a separate batch for each of that person's workspaces. Local
 batches enter first. Up to four batches prepare concurrently. Each workspace
-has its own ten-second deadline. Ready rows proceed immediately and missing
-previews follow the bounded retry window. The worker polls at most four delivery futures at once,
+has its own ten-second deadline and checks up to four previews at a time
+under the same membership check. Each ready preview proceeds immediately
+under the usual per-source limit. Only unfinished or temporarily unavailable
+previews enter the bounded retry window. The worker polls at most four delivery futures at once,
 including multiple sources for one person. The transport budget is 20 seconds
 for the whole sweep, with each provider call bounded to ten seconds and the
 remaining sweep time. Rows not started by the deadline stay pending; claims
@@ -489,6 +491,10 @@ notice push must likewise retain only one external delivery.
 
 The independent `workspace_ask_chat` setting on NyxBot settings defaults
 to true. It controls [private workspace messages](14-guild.md#answering-workspace-asks).
+Each chat group gets one attempt. A confirmed non-send returns each
+question to its own schedule without using the ten-minute allowance.
+A sent or uncertain part ends the group. Exhausting the twelve chat
+tries leaves the bell entry available while the request is open.
 A push edit preserves this switch. A chat edit preserves push consent.
 Only a ready fleet exposes this field in the personal settings response, so
 clients do not send an unknown setting to an older server during rollout.

@@ -61,6 +61,8 @@ struct Remote {
     stall_pair: AtomicBool,
     started: tokio::sync::Notify,
     fail_second: AtomicBool,
+    workspace_ms: AtomicUsize,
+    question_ms: AtomicUsize,
 }
 
 async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
@@ -72,6 +74,16 @@ async fn respond(State(s): State<Arc<Remote>>, r: Request) -> Response {
         .find(|ws| path.contains(ws.as_str()))
         .cloned()
         .unwrap_or_else(|| id("wsp"));
+    let delay = if path.ends_with(&ws) {
+        s.workspace_ms.load(SeqCst)
+    } else if path.contains("/asks/") {
+        s.question_ms.load(SeqCst)
+    } else {
+        0
+    };
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+    }
     let member = id("mem");
     let runtime = &s.runtime;
     let claims = r.headers()["authorization"]
@@ -571,7 +583,7 @@ impl Transport for Posts {
             language: NoticeLanguage::Traditional,
         }))
     }
-    async fn send(&self, _: &AppState, post: Post<'_>) -> AppResult<()> {
+    async fn send(&self, state: &AppState, post: Post<'_>) -> AppResult<()> {
         assert!(
             post.text.contains("10 個請求")
                 && post.text.contains("已縮短")
@@ -579,7 +591,18 @@ impl Transport for Posts {
         );
         assert_eq!(post.destination.chat, "dm");
         self.0.fetch_add(1, SeqCst);
-        Err(unavailable())
+        use crate::services::channel_text_delivery as journal;
+        let plan = journal::begin(
+            &state.db,
+            post.occurrence,
+            post.user,
+            post.occurrence,
+            "notice",
+            1,
+        )
+        .await?;
+        journal::claim(&state.db, &plan, 0).await?;
+        Err(journal::unconfirmed())
     }
 }
 
@@ -627,8 +650,10 @@ async fn ten_asks_restart_after_reservation_and_uncertain_post() {
                     .unwrap();
                 assert_eq!(rows.len(), 10);
                 let posts = Posts::default();
-                chat::reserve(&f.state, &dir, &posts, &rows).await.unwrap();
-                assert_eq!(f.messages().await.len(), 1);
+                chat::reserve(&f.state, &dir, &posts, &rows, check_deadline())
+                    .await
+                    .unwrap();
+                assert!(f.messages().await.is_empty());
                 assert_eq!(posts.0.load(SeqCst), 0);
                 let past = DateTime::from_chrono(Utc::now() - TimeDelta::minutes(12));
                 f.queue()
@@ -639,6 +664,15 @@ async fn ten_asks_restart_after_reservation_and_uncertain_post() {
                     .await
                     .unwrap();
                 let restarted = f.dir().await;
+                chat::sweep(&f.state, &restarted, &posts).await.unwrap();
+                assert_eq!(
+                    f.queue()
+                        .count_documents(doc! {"chat_tries":1,"chat_due":{"$gt":DateTime::now()}})
+                        .await
+                        .unwrap(),
+                    10
+                );
+                f.due().await;
                 for _ in 0..2 {
                     chat::sweep(&f.state, &restarted, &posts).await.unwrap();
                 }
@@ -732,6 +766,8 @@ struct Capture {
     attempts: Mutex<Vec<(String, String)>>,
     refuse: AtomicBool,
     retry_secs: AtomicUsize,
+    slow_send: AtomicBool,
+    completed: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -748,6 +784,14 @@ impl Transport for Capture {
             .lock()
             .unwrap()
             .push((post.occurrence.into(), post.text.into()));
+        if self.slow_send.load(SeqCst) {
+            // The token took five seconds. The platform then needs four
+            // more seconds after crossing the actual message boundary.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            crate::services::channel_platform::mark_provider_attempt().await?;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            self.completed.store(true, SeqCst);
+        }
         if self.refuse.load(SeqCst) {
             Err(AppError::RateLimitedWithRetry {
                 retry_after: self.retry_secs.load(SeqCst).max(5) as u64,
@@ -771,17 +815,28 @@ impl Fixture {
             .await
             .unwrap()
     }
-    async fn reserved(posts: &Capture) -> Self {
+    async fn pair() -> Self {
         let mut second = ask(2);
         second["body"]["text"] = json!("Which size?");
         let f = Self::new(vec![ask(1), second]).await;
         f.local().await;
         f.observe().await;
         f.due().await;
-        chat::reserve(&f.state, &f.dir().await, posts, &f.open_rows().await)
-            .await
-            .unwrap();
-        assert_eq!(f.messages().await.len(), 1);
+        f
+    }
+    async fn reserved(posts: &Capture) -> Self {
+        let f = Self::pair().await;
+        chat::reserve(
+            &f.state,
+            &f.dir().await,
+            posts,
+            &f.open_rows().await,
+            check_deadline(),
+        )
+        .await
+        .unwrap();
+        assert!(f.messages().await.is_empty());
+        f.retry_now().await;
         f
     }
     async fn pending(&self) -> Option<Document> {
@@ -995,6 +1050,9 @@ async fn notice_review_restart_rechecks_both_positions_in_a_group() {
                     f.remote.asks.lock().unwrap()[closed]["state"] = json!("answered");
                     let dir = f.dir().await;
                     chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                    assert!(posts.attempts.lock().unwrap().is_empty());
+                    f.due().await;
+                    chat::sweep(&f.state, &dir, &posts).await.unwrap();
                     chat::sweep(&f.state, &dir, &posts).await.unwrap();
                     {
                         let calls = posts.attempts.lock().unwrap();
@@ -1040,58 +1098,14 @@ async fn notice_review_slow_recovery_yields_to_new_chat_and_backs_off() {
                         .iter()
                         .any(|m| m.get_str("user_id").unwrap() == f.remote.second)
                 );
-                assert!(
-                    *f.pending()
-                        .await
-                        .unwrap()
-                        .get_datetime("pending_at")
-                        .unwrap()
-                        > DateTime::now()
-                );
-                f.state.db.drop().await.unwrap();
-            }),
-        )
-        .await;
-}
-
-#[tokio::test]
-async fn notice_review_confirmed_refusal_backs_off_same_occurrence() {
-    registration::TEST_READY
-        .scope(
-            (),
-            Box::pin(async {
-                let posts = Capture::default();
-                let f = Fixture::reserved(&posts).await;
-                posts.refuse.store(true, SeqCst);
-                let dir = f.dir().await;
-                let mut previous = 0;
-                for _ in 0..2 {
-                    let now = Utc::now();
-                    let _ = chat::sweep(&f.state, &dir, &posts).await;
-                    let pending = f
-                        .pending()
-                        .await
-                        .expect("retryable refusal lost the delivery");
-                    let delay = (pending.get_datetime("pending_at").unwrap().to_chrono() - now)
-                        .num_seconds();
-                    assert!(delay >= 5 && delay > previous);
-                    previous = delay;
-                    let _ = chat::sweep(&f.state, &dir, &posts).await;
-                    f.queue()
-                        .update_one(
-                            doc! {"kind":"workspace_ask_chat"},
-                            doc! {"$set":{"pending_at":DateTime::from_millis(0)}},
-                        )
-                        .await
-                        .unwrap();
-                }
-                posts.refuse.store(false, SeqCst);
-                chat::sweep(&f.state, &dir, &posts).await.unwrap();
                 assert!(f.pending().await.is_none());
-                let calls = posts.attempts.lock().unwrap().clone();
-                assert_eq!(calls.len(), 3);
-                assert!(calls.iter().all(|c| c == &calls[0]));
-                assert_eq!(f.messages().await.len(), 1);
+                assert_eq!(
+                    f.queue()
+                        .count_documents(doc! {"chat_tries":1,"chat_due":{"$gt":DateTime::now()}})
+                        .await
+                        .unwrap(),
+                    2
+                );
                 f.state.db.drop().await.unwrap();
             }),
         )
@@ -1104,7 +1118,19 @@ async fn notice_review_private_event_exposes_structured_request_and_legacy_text(
         .scope(
             (),
             Box::pin(async {
-                let f = Fixture::reserved(&Capture::default()).await;
+                let f = Fixture::pair().await;
+                let posts = Capture::default();
+                let a = chat::reserve(
+                    &f.state,
+                    &f.dir().await,
+                    &posts,
+                    &f.open_rows().await,
+                    check_deadline(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                a.deliver(&f.state, &posts, check_deadline()).await.unwrap();
                 let message: assistant_message::AssistantMessage =
                     bson::from_document(f.messages().await.remove(0)).unwrap();
                 let response = crate::handlers::assistant_nyxagent::MessageResponse::from(message);
@@ -1146,6 +1172,10 @@ async fn notice_review_fallback_speakers_use_workspace_terms() {
             }),
         )
         .await;
+}
+
+fn check_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(16)
 }
 
 fn remote_question(n: u32, second: bool) -> Value {
@@ -1290,32 +1320,30 @@ async fn notice_round3_recovery_keeps_unavailable_question_after_other_is_sent()
             (),
             Box::pin(async {
                 let posts = Capture::default();
-                let f = Fixture::reserved(&posts).await;
+                let f = Fixture::pair().await;
                 let dir = f.dir().await;
                 posts.refuse.store(true, SeqCst);
                 chat::sweep(&f.state, &dir, &posts).await.unwrap();
                 posts.refuse.store(false, SeqCst);
-                f.retry_now().await;
+                f.advance_chat().await;
                 f.remote.fail_first.store(true, SeqCst);
                 chat::sweep(&f.state, &dir, &posts).await.unwrap();
-                let pending = f
-                    .pending()
-                    .await
-                    .expect("unavailable question lost after sending its sibling");
-                assert!(
-                    pending.get_datetime("pending_at").unwrap()
-                        >= pending.get_datetime("next_at").unwrap()
+                assert_eq!(
+                    f.queue()
+                        .count_documents(doc! {"chat_tries":2,"chat_due":{"$gt":DateTime::now()}})
+                        .await
+                        .unwrap(),
+                    1
                 );
-                assert_eq!(pending.get_array("rows").unwrap().len(), 1);
                 f.remote.fail_first.store(false, SeqCst);
                 chat::sweep(&f.state, &dir, &posts).await.unwrap();
                 assert_eq!(posts.attempts.lock().unwrap().len(), 2);
-                f.retry_now().await;
+                f.advance_chat().await;
                 chat::sweep(&f.state, &f.dir().await, &posts).await.unwrap();
                 chat::sweep(&f.state, &dir, &posts).await.unwrap();
                 let attempts = posts.attempts.lock().unwrap().clone();
                 assert_eq!(attempts.len(), 3);
-                assert_eq!(attempts[0].0, attempts[1].0);
+                assert_ne!(attempts[0].0, attempts[1].0);
                 assert_ne!(attempts[1].0, attempts[2].0);
                 assert!(
                     attempts[1].1.contains("Which size?") && !attempts[1].1.contains("2 requests")
@@ -1324,7 +1352,7 @@ async fn notice_round3_recovery_keeps_unavailable_question_after_other_is_sent()
                     attempts[2].1.contains("Which colour?")
                         && !attempts[2].1.contains("2 requests")
                 );
-                assert_eq!(f.messages().await.len(), 1);
+                assert_eq!(f.messages().await.len(), 2);
                 assert!(f.pending().await.is_none());
                 f.state.db.drop().await.unwrap();
             }),
@@ -1339,7 +1367,7 @@ async fn notice_round3_retry_delay_bounds_and_retention_follow_each_deadline() {
             (),
             Box::pin(async {
                 let posts = Capture::default();
-                let f = Fixture::reserved(&posts).await;
+                let f = Fixture::pair().await;
                 let dir = f.dir().await;
                 posts.refuse.store(true, SeqCst);
                 for seconds in [30, 60, 120, 240, 480, 960, 960, 46800, 46800] {
@@ -1349,13 +1377,18 @@ async fn notice_round3_retry_delay_bounds_and_retention_follow_each_deadline() {
                     let before = DateTime::now().timestamp_millis();
                     chat::sweep(&f.state, &dir, &posts).await.unwrap();
                     let after = DateTime::now().timestamp_millis();
-                    let p = f.pending().await.unwrap();
-                    let at = p.get_datetime("pending_at").unwrap().timestamp_millis();
+                    assert!(f.pending().await.is_none());
+                    assert!(f.messages().await.is_empty());
+                    let p = f.queue().find_one(open_filter()).await.unwrap().unwrap();
+                    let at = p.get_datetime("chat_due").unwrap().timestamp_millis();
                     assert!((before + seconds * 1000..=after + seconds * 1000).contains(&at));
                     assert!(
                         p.get_datetime("expires_at").unwrap().timestamp_millis() >= at + 86400000
                     );
-                    f.retry_now().await;
+                    let calls = posts.attempts.lock().unwrap().len();
+                    chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                    assert_eq!(posts.attempts.lock().unwrap().len(), calls);
+                    f.due().await;
                 }
                 f.state.db.drop().await.unwrap();
             }),
@@ -1387,10 +1420,10 @@ async fn notice_round3_mixed_passes_reach_both_people_and_recover_all_workspaces
                 let mut pass = Box::pin(tick(&f.state, &posts));
                 let result = tokio::time::timeout(Duration::from_secs(6), &mut pass).await;
                 let messages = f.messages().await;
-                assert_eq!(messages.len(), 3);
+                assert_eq!(messages.len(), 2);
                 assert_eq!(posts.attempts.lock().unwrap().len(), 1);
-                assert!(f.pending().await.is_some());
-                for n in 3..=5 {
+                assert!(f.pending().await.is_none());
+                for n in 4..=5 {
                     assert!(messages.iter().any(|m| {
                         m.get_str("text")
                             .unwrap()
@@ -1430,7 +1463,8 @@ async fn notice_round3_mixed_passes_reach_both_people_and_recover_all_workspaces
                 }
                 let calls = posts.attempts.lock().unwrap().clone();
                 assert_eq!(calls.len(), 2);
-                assert_eq!(calls[0], calls[1]);
+                assert_ne!(calls[0].0, calls[1].0);
+                assert_eq!(calls[0].1, calls[1].1);
                 assert!(calls[1].1.contains("Request 3?"));
                 assert!(f.pending().await.is_none());
                 f.state.db.drop().await.unwrap();
@@ -1473,7 +1507,364 @@ async fn notice_round3_recovery_never_splits_a_possibly_sent_group() {
                 chat::sweep(&f.state, &dir, &posts).await.unwrap();
                 assert!(posts.attempts.lock().unwrap().is_empty());
                 assert!(f.pending().await.is_none());
-                assert_eq!(f.messages().await.len(), 1);
+                assert!(f.messages().await.is_empty());
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+impl Fixture {
+    async fn enable_push_and_scan(&self) {
+        let mut prefs = crate::models::assistant_settings::NotificationPreferences::default();
+        prefs.push.needs_decision = true;
+        settings::update(
+            &self.state.db,
+            &self.remote.owner,
+            settings::Update {
+                notifications: Some(prefs),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        discovery::scan(&self.state, &self.dir().await)
+            .await
+            .unwrap();
+    }
+
+    async fn advance_chat(&self) {
+        self.due().await;
+        self.retry_now().await;
+        self.queue()
+            .update_many(
+                doc! {"kind":"workspace_ask_chat"},
+                doc! {"$set":{"next_at":DateTime::from_millis(0)}},
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn ready_pair() -> Self {
+        let f = Self::new(vec![remote_question(1, false), remote_question(2, false)]).await;
+        f.local().await;
+        discovery::scan(&f.state, &f.dir().await).await.unwrap();
+        f.due().await;
+        f
+    }
+}
+
+#[tokio::test]
+async fn notice_round4_full_group_keeps_finished_questions_at_deadline() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::new(vec![]).await;
+                let dir = f.dir().await;
+                let mut all = Vec::new();
+                for page in (1..=64).collect::<Vec<_>>().chunks(24) {
+                    let questions = page
+                        .iter()
+                        .map(|n| remote_question(*n, false))
+                        .collect::<Vec<_>>();
+                    all.extend(questions.clone());
+                    *f.remote.asks.lock().unwrap() = questions;
+                    discovery::scan(&f.state, &dir).await.unwrap();
+                }
+                *f.remote.asks.lock().unwrap() = all;
+                f.due().await;
+                assert_eq!(f.open_rows().await.len(), 64);
+                f.remote.workspace_ms.store(8000, SeqCst);
+                f.remote.question_ms.store(1600, SeqCst);
+                let posts = Capture::default();
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                let messages = f.messages().await;
+                assert_eq!(messages.len(), 1, "all eight batches were discarded");
+                let count = messages[0]
+                    .get_document("turn_metadata")
+                    .unwrap()
+                    .get_document("workspace_ask")
+                    .unwrap()
+                    .get_i64("count")
+                    .unwrap();
+                assert!((1..64).contains(&count));
+                assert_eq!(
+                    f.queue()
+                        .count_documents(doc! {"chat_due":{"$lte":DateTime::now()}})
+                        .await
+                        .unwrap(),
+                    (64 - count) as u64
+                );
+                f.advance_chat().await;
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                assert_eq!(f.messages().await.len(), 2);
+                assert_eq!(
+                    f.queue()
+                        .count_documents(doc! {"chat_due":{"$exists":true}})
+                        .await
+                        .unwrap(),
+                    0
+                );
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round4_refused_pair_with_persistent_503_does_not_block_new_question() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::ready_pair().await;
+                let dir = f.dir().await;
+                let posts = Capture::default();
+                posts.refuse.store(true, SeqCst);
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                posts.refuse.store(false, SeqCst);
+                f.remote.fail_first.store(true, SeqCst);
+                f.due().await;
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                f.remote
+                    .asks
+                    .lock()
+                    .unwrap()
+                    .push(remote_question(3, false));
+                discovery::scan(&f.state, &dir).await.unwrap();
+                f.due().await;
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                assert_eq!(posts.attempts.lock().unwrap().len(), 2);
+                f.advance_chat().await;
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                let tries = posts.attempts.lock().unwrap().clone();
+                assert_eq!(tries.len(), 3, "C blocked after the ten-minute gate");
+                assert!(tries[0].1.contains("2 requests"));
+                assert!(tries[1].1.contains("Request 2?") && tries[2].1.contains("Request 3?"));
+                assert_ne!(tries[0].0, tries[1].0);
+                assert_eq!(f.messages().await.len(), 2);
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round4_twenty_four_half_second_previews_release_individually() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::new((1..=24).map(|n| remote_question(n, false)).collect()).await;
+                f.enable_push_and_scan().await;
+                f.remote.question_ms.store(500, SeqCst);
+                let start = tokio::time::Instant::now();
+                let times = Mutex::new(Vec::new());
+                feed::sweep_with(&f.state, |user, _, body, _| {
+                    assert_eq!(user, f.remote.owner);
+                    assert!(body.contains("Request "));
+                    times.lock().unwrap().push(start.elapsed());
+                    std::future::ready(Ok(automation::Outcome::Accepted))
+                })
+                .await
+                .unwrap();
+                let times = times.into_inner().unwrap();
+                assert_eq!(times.len(), 1, "the source budget allows one push");
+                assert!(times[0] < Duration::from_secs(2));
+                assert_eq!(
+                    f.queue()
+                        .count_documents(doc! {"push.code":"source_rate"})
+                        .await
+                        .unwrap(),
+                    23
+                );
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round4_alternating_availability_has_twelve_tries_and_no_successors() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::ready_pair().await;
+                let dir = f.dir().await;
+                let posts = Capture::default();
+                posts.refuse.store(true, SeqCst);
+                for n in 0..65 {
+                    f.remote.fail_first.store(n % 2 == 1, SeqCst);
+                    f.advance_chat().await;
+                    chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                    assert_eq!(
+                        f.queue()
+                            .count_documents(doc! {"kind":"workspace_ask_chat"})
+                            .await
+                            .unwrap(),
+                        0
+                    );
+                }
+                let calls = posts.attempts.lock().unwrap().clone();
+                assert_eq!(calls.len(), 12);
+                assert_eq!(
+                    calls
+                        .iter()
+                        .map(|c| &c.0)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len(),
+                    12
+                );
+                for (n, call) in calls.iter().enumerate() {
+                    assert_eq!(call.1.contains("2 requests"), n % 2 == 0);
+                }
+                assert!(f.messages().await.is_empty());
+                assert_eq!(f.open_rows().await.len(), 2);
+                assert_eq!(
+                    f.queue()
+                        .count_documents(doc! {"chat_tries":12,"chat_due":{"$exists":false}})
+                        .await
+                        .unwrap(),
+                    2
+                );
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round4_only_the_stalled_preview_retries() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::new((1..=3).map(|n| remote_question(n,false)).collect()).await;
+                f.enable_push_and_scan().await;
+                f.remote.asks.lock().unwrap()[2]["state"] = json!("answered");
+                f.remote.stall_first.store(true, SeqCst);
+                let sent = AtomicUsize::new(0);
+                feed::sweep_with(&f.state, |_, _, body, _| {
+                    assert!(body.contains("Request 2?"));
+                    sent.fetch_add(1, SeqCst);
+                    std::future::ready(Ok(automation::Outcome::Accepted))
+                })
+                .await
+                .unwrap();
+                assert_eq!(sent.load(SeqCst), 1);
+                assert_eq!(
+                    f.queue()
+                        .count_documents(
+                            doc! {"push.state":"retrying","source.workspace_ask.ask":id("ask")}
+                        )
+                        .await
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(f.queue().count_documents(doc!{"push.state":"skipped","push.code":"source_unavailable","resolution":"closed"}).await.unwrap(),1);
+                assert_eq!(
+                    f.queue()
+                        .count_documents(doc! {"push.state":"sent"})
+                        .await
+                        .unwrap(),
+                    1
+                );
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round4_late_group_waits_for_a_full_send_budget() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let f = Fixture::ready_pair().await;
+                let dir = f.dir().await;
+                let posts = Capture::default();
+                let late = tokio::time::Instant::now() + Duration::from_secs(25 - 22);
+                chat::sweep_until(&f.state, &dir, &posts, late)
+                    .await
+                    .unwrap();
+                assert!(posts.attempts.lock().unwrap().is_empty());
+                assert!(f.pending().await.is_none());
+                assert_eq!(
+                    f.queue()
+                        .count_documents(
+                            doc! {"chat_due":{"$lte":DateTime::now()},"chat_tries":null}
+                        )
+                        .await
+                        .unwrap(),
+                    2
+                );
+                posts.slow_send.store(true, SeqCst);
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                assert_eq!(posts.attempts.lock().unwrap().len(), 1);
+                assert!(
+                    posts.completed.load(SeqCst),
+                    "token time cut the message request short"
+                );
+                f.state.db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn notice_round4_refusal_after_sent_prefix_finishes_every_question() {
+    use crate::models::channel_text_delivery::TextPartState;
+    use crate::services::channel_text_delivery as journal;
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let posts = Capture::default();
+                let f = Fixture::reserved(&posts).await;
+                let gate = f.pending().await.unwrap();
+                let occurrence = gate.get_str("occurrence").unwrap();
+                let db = &f.state.db;
+                let plan =
+                    journal::begin(db, "partial", &f.remote.owner, occurrence, "original", 2)
+                        .await
+                        .unwrap();
+                let journal::PartClaim::Send(first) = journal::claim(db, &plan, 0).await.unwrap()
+                else {
+                    panic!()
+                };
+                journal::finish(
+                    db,
+                    &plan,
+                    0,
+                    &first,
+                    TextPartState::Sent,
+                    Some("sent"),
+                    Some("outbound"),
+                )
+                .await
+                .unwrap();
+                let journal::PartClaim::Send(last) = journal::claim(db, &plan, 1).await.unwrap()
+                else {
+                    panic!()
+                };
+                journal::defer(db, &plan, 1, &last, 46800).await.unwrap();
+                let dir = f.dir().await;
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                assert!(f.pending().await.is_none());
+                assert_eq!(
+                    f.queue()
+                        .count_documents(doc! {"next_at":{"$gt":DateTime::now()}})
+                        .await
+                        .unwrap(),
+                    1
+                );
+                f.advance_chat().await;
+                chat::sweep(&f.state, &dir, &posts).await.unwrap();
+                assert!(posts.attempts.lock().unwrap().is_empty());
+                assert_eq!(f.open_rows().await.len(), 2);
                 f.state.db.drop().await.unwrap();
             }),
         )

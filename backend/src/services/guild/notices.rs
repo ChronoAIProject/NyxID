@@ -125,7 +125,7 @@ async fn close(db: &Database, mut filter: Document) -> AppResult<()> {
             filter,
             doc! {
                 "$set":{"unread":false,"resolution":"closed","resolved_at":DateTime::now()},
-                "$unset":{"chat_due":1,"check_at":1}
+                "$unset":{"chat_due":1,"chat_try":1,"check_at":1}
             },
         )
         .await?;
@@ -153,21 +153,26 @@ pub(crate) async fn tick(state: &AppState, posts: &dyn Transport) -> AppResult<(
     if !ready(state).await? {
         return Ok(());
     }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     feed::with_worker_lease(
         &state.db,
         "workspace_asks",
         Duration::from_secs(25),
-        Box::pin(pass(state, posts)),
+        Box::pin(pass(state, posts, deadline)),
     )
     .await
 }
 
-async fn pass(state: &AppState, posts: &dyn Transport) -> AppResult<()> {
+async fn pass(
+    state: &AppState,
+    posts: &dyn Transport,
+    deadline: tokio::time::Instant,
+) -> AppResult<()> {
     let dir = Directory::connect(state).await.map_err(|_| unavailable())?;
     let (discovery, refresh, send) = tokio::join!(
         Box::pin(discovery::scan(state, &dir)),
         Box::pin(refresh(state, &dir)),
-        Box::pin(chat::sweep(state, &dir, posts)),
+        Box::pin(chat::sweep_until(state, &dir, posts, deadline)),
     );
     discovery.and(refresh).and(send)
 }
@@ -470,6 +475,56 @@ impl<'a> Audience<'a> {
             root,
         }))
     }
+}
+
+// One membership check per workspace batch. A missing result means
+// temporary unavailability. An explicit None means confirmed closure.
+pub(crate) fn push_previews<'a>(
+    state: &'a AppState,
+    rows: &'a [Row],
+    until: tokio::time::Instant,
+) -> futures::stream::BoxStream<'a, (usize, Option<Preview>)> {
+    use tokio::time::timeout_at;
+    Box::pin(async_stream::stream! {
+        let first = &rows[0];
+        let Some(source) = first.source.workspace_ask.as_ref() else { return };
+        if !matches!(timeout_at(until, ready(state)).await, Ok(Ok(true))) {
+            return;
+        }
+        let Ok(Ok(dir)) = timeout_at(until, Directory::connect(state)).await else { return };
+        let access = Audience::open(state, &dir, &first.user_id, &first.source.id, source);
+        let Ok(Ok(access)) = timeout_at(until, access).await else { return };
+        let jobs = rows.iter().enumerate().map(|(index, row)| {
+            let access = access.as_ref();
+            async move {
+                let reference = row.source.workspace_ask.as_ref()?;
+                if row.user_id != first.user_id || row.source.id != first.source.id
+                    || reference.runtime != source.runtime || reference.member != source.member {
+                    return None;
+                }
+                let view = match access {
+                    Some(a) => a.preview(reference).await.ok()?,
+                    None => None,
+                };
+                Some((index, view))
+            }
+        }).collect::<Vec<_>>();
+        let mut reads = stream::iter(jobs).buffer_unordered(4);
+        let mut closed = Vec::new();
+        while let Ok(Some(result)) = timeout_at(until, reads.next()).await {
+            match result {
+                Some((i, Some(view))) => yield (i, Some(view)),
+                Some((i, None)) => closed.push(i),
+                None => {}
+            }
+        }
+        if !closed.is_empty() {
+            let ids = closed.iter().map(|&i| &rows[i].id).collect::<Vec<_>>();
+            if close(&state.db, doc! {"_id":{"$in":ids},"user_id":&first.user_id}).await.is_ok() {
+                for i in closed { yield (i, None); }
+            }
+        }
+    })
 }
 
 async fn visible(

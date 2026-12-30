@@ -722,8 +722,12 @@ impl PlatformAdapter for DiscordAdapter {
                 .map(|id| Some(id.to_string()))
                 .ok_or_else(media::upload_failed);
         }
-        crate::services::channel_platform::revalidate_post_effect().await?;
-        crate::services::channel_turn_preparation::effect().await?;
+        if super::workspace_post() {
+            crate::services::channel_platform::mark_provider_attempt().await?;
+        } else {
+            crate::services::channel_platform::revalidate_post_effect().await?;
+            crate::services::channel_turn_preparation::effect().await?;
+        }
         let response = request.send().await.map_err(|e| {
             AppError::ChannelPlatformError(format!(
                 "Discord create message request failed: {}",

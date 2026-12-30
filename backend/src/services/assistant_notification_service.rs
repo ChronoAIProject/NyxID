@@ -3007,6 +3007,25 @@ fn build(
     built
 }
 
+fn workspace_item(
+    row: &AssistantNotification,
+    view: super::guild::notices::Preview,
+) -> NotificationItem {
+    let mut built = item(
+        row,
+        view.title.clone(),
+        view.title,
+        preview_text(&view.question),
+        view.url,
+        false,
+    );
+    built.reason = Some(format!("workspace_{}", view.kind));
+    built.actor.name = view.sender;
+    built.source.sender_fallback = view.sender_fallback;
+    built.source.title_fallback = view.title_fallback;
+    built
+}
+
 /// Build DTOs for `rows` (already selected for `user_id`), purging rows whose
 /// source is gone and hiding rows the person can no longer see.
 pub async fn resolve_items(
@@ -3027,19 +3046,7 @@ pub async fn resolve_items(
     for row in &rows {
         if row.source.source_type == SourceType::WorkspaceAsk {
             if let Some(view) = workspace.remove(&row.id) {
-                let mut built = item(
-                    row,
-                    view.title.clone(),
-                    view.title,
-                    preview_text(&view.question),
-                    view.url,
-                    false,
-                );
-                built.reason = Some(format!("workspace_{}", view.kind));
-                built.actor.name = view.sender;
-                built.source.sender_fallback = view.sender_fallback;
-                built.source.title_fallback = view.title_fallback;
-                items.push(built);
+                items.push(workspace_item(row, view));
             }
             continue;
         }
@@ -4329,19 +4336,10 @@ where
     }
     // Local batches enter first. Deliver ready rows while other recipients
     // are still preparing, with one shared limit for provider calls.
-    let jobs = due
-        .into_iter()
-        .map(|((user, _), rows)| async move {
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(Vec::new());
-            }
-            prepare_for_person(state, &user, rows).boxed().await
-        })
-        .collect::<Vec<_>>();
-    let ready = futures::stream::iter(jobs)
-        .buffer_unordered(PUSH_CONCURRENCY)
-        .map_ok(|items| futures::stream::iter(items.into_iter().map(Ok::<_, AppError>)))
-        .try_flatten();
+    let ready = futures::stream::iter(due.into_iter().map(|((user, workspace), rows)| {
+        prepare_batch(state, user, workspace.is_some(), rows, deadline)
+    }))
+    .flatten_unordered(PUSH_CONCURRENCY);
     let send = &send;
     let mut deliveries = ready
         .map(|item| async move {
@@ -4358,13 +4356,58 @@ where
     }
 }
 
-/// A local or workspace batch for one person. Preparation never claims a send.
-async fn prepare_for_person(
+type Prepared = (AssistantNotification, NotificationItem);
+
+fn prepare_batch(
+    state: &AppState,
+    user: String,
+    workspace: bool,
+    rows: Vec<AssistantNotification>,
+    deadline: tokio::time::Instant,
+) -> futures::stream::BoxStream<'_, AppResult<Prepared>> {
+    Box::pin(async_stream::try_stream! {
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        if !workspace {
+            for pair in prepare_local(state, &user, rows).boxed().await? {
+                yield pair;
+            }
+            return;
+        }
+        let until = deadline.min(tokio::time::Instant::now() + PUSH_SEND_TIMEOUT);
+        let mut done = vec![false; rows.len()];
+        let mut previews = super::guild::notices::push_previews(state, &rows, until);
+        while let Some((index, view)) = previews.next().await {
+            done[index] = true;
+            let row = &rows[index];
+            if let Some(view) = view {
+                yield (row.clone(), workspace_item(row, view));
+            } else {
+                push_skip(&state.db, row, "source_unavailable").await?;
+            }
+        }
+        for (row, finished) in rows.iter().zip(done) {
+            if finished {
+                continue;
+            }
+            if Utc::now() < push_retry_window(row.created_at) {
+                push_transition(&state.db, row, &["pending", "retrying"], None, doc! {
+                    "push.state":"retrying",
+                    "push.retry_at":bson_date(Utc::now() + Duration::seconds(PUSH_RETRY_MIN_SECONDS))
+                }).await?;
+            } else {
+                push_skip(&state.db, row, "source_unavailable").await?;
+            }
+        }
+    })
+}
+
+async fn prepare_local(
     state: &AppState,
     user: &str,
     rows: Vec<AssistantNotification>,
-) -> AppResult<Vec<(AssistantNotification, NotificationItem)>> {
-    let db = &state.db;
+) -> AppResult<Vec<Prepared>> {
     let view_of = |row: &AssistantNotification| {
         let mut view = row.clone();
         // Group mentions and replies share the same source ACL and shape, so
@@ -4376,14 +4419,7 @@ async fn prepare_for_person(
         }
         view
     };
-    let lookup = resolve_items(state, user, rows.iter().map(view_of).collect());
-    let items = if rows[0].source.source_type == SourceType::WorkspaceAsk {
-        tokio::time::timeout(PUSH_SEND_TIMEOUT, lookup)
-            .await
-            .unwrap_or_else(|_| Ok(Vec::new()))?
-    } else {
-        lookup.await?
-    };
+    let items = resolve_items(state, user, rows.iter().map(view_of).collect()).await?;
     let mut prepared: HashMap<String, NotificationItem> = items
         .into_iter()
         .map(|item| (item.id.clone(), item))
@@ -4391,19 +4427,7 @@ async fn prepare_for_person(
     let mut ready = Vec::new();
     for row in rows {
         let Some(built) = prepared.remove(&row.id) else {
-            // A temporary Guild failure is not evidence of closure. A
-            // confirmed loss also marks the row resolved and unread=false.
-            if row.source.source_type == SourceType::WorkspaceAsk
-                && Utc::now() < push_retry_window(row.created_at)
-            {
-                // Leave room in the next global batch for other sources.
-                push_transition(db, &row, &["pending","retrying"], None, doc! {
-                    "push.state":"retrying",
-                    "push.retry_at":bson_date(Utc::now()+Duration::seconds(PUSH_RETRY_MIN_SECONDS))
-                }).await?;
-            } else {
-                push_skip(db, &row, "source_unavailable").await?;
-            }
+            push_skip(&state.db, &row, "source_unavailable").await?;
             continue;
         };
         ready.push((row, built));
