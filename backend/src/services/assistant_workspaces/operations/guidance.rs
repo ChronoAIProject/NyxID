@@ -18,51 +18,39 @@ struct Current {
     accepts_guidance: bool,
 }
 
-impl Current {
-    fn target(self, edited: bool) -> Result<Target> {
-        let eligible = if edited {
-            matches!(self.state, RunState::Active | RunState::Paused)
-        } else {
-            self.state == RunState::Active && self.accepts_guidance
-        };
-        match self.holder {
-            Party::Agent(agent) if eligible => Ok(Target {
-                run: self.id,
-                agent,
-            }),
-            _ => Err(Error::Reason(StatusCode::CONFLICT, "guidance_ended")),
-        }
-    }
+pub(super) enum Listener {
+    Ready(Target),
+    CannotHear,
+    Paused,
+    Gone,
 }
 
-/// Who hears a message now, and whether an agent holds the run at all.
 pub(super) async fn listener(
     state: &AppState,
-    person: Person,
+    bearer: header::HeaderValue,
     ws: &WorkspaceId,
     item: &WorkItemId,
     run: &RunId,
-) -> Result<(Option<Target>, bool)> {
-    let current = current(state, person, ws, item, run).await?;
-    let agent = matches!(current.holder, Party::Agent(_));
-    Ok((current.target(false).ok(), agent))
-}
-
-async fn current(
-    state: &AppState,
-    person: Person,
-    ws: &WorkspaceId,
-    item: &WorkItemId,
-    run: &RunId,
-) -> Result<Current> {
+) -> Result<Listener> {
     let bytes = call(state, "getRun", Some(ws), Some(Resource::Run(run)))?
-        .send(state, person)
+        .send_with(bearer)
         .await?;
     let current: Current = parse(&bytes)?;
     if &current.id != run || &current.work_item_id != item {
         return Err(Error::Missing);
     }
-    Ok(current)
+    let Party::Agent(agent) = current.holder else {
+        return Ok(Listener::Gone);
+    };
+    Ok(match current.state {
+        RunState::Active if current.accepts_guidance => Listener::Ready(Target {
+            run: current.id,
+            agent,
+        }),
+        RunState::Active => Listener::CannotHear,
+        RunState::Paused => Listener::Paused,
+        _ => Listener::Gone,
+    })
 }
 
 #[derive(Deserialize)]
@@ -108,29 +96,41 @@ pub(super) async fn send(
     state: &AppState,
     person: Person,
     ws: &WorkspaceId,
-    item: WorkItemId,
-    run: RunId,
+    (item, run): (WorkItemId, RunId),
     note: Note,
     key: Uuid,
+    edit_bearer: Option<header::HeaderValue>,
 ) -> Result<Value> {
-    let member = leave::membership(state, person, ws)
+    let bearer = async || match &edit_bearer {
+        Some(token) => Ok(token.clone()),
+        None => person.bearer(state).await,
+    };
+    let member = leave::membership_with(state, person, ws, bearer().await?)
         .await?
         .filter(|m| matches!(m.role, Some(Role::Member | Role::Admin | Role::Owner)))
         .ok_or(Error::Refused)?;
 
     // Guild addresses the item, not a run. Recheck as late as possible.
     // A successful write still means pending until the worker takes it.
-    let edited = matches!(note, Note::Edit { .. });
-    current(state, person, ws, &item, &run)
-        .await?
-        .target(edited)?;
+    match (
+        listener(state, bearer().await?, ws, &item, &run).await?,
+        &note,
+    ) {
+        (Listener::Ready(_), _)
+        | (Listener::Paused, Note::Edit { .. })
+        | (Listener::CannotHear, Note::Edit { restart: true, .. }) => {}
+        (Listener::CannotHear, Note::Edit { .. }) => {
+            return Err(Error::Reason(StatusCode::CONFLICT, "cannot_hear"));
+        }
+        _ => return Err(Error::Reason(StatusCode::CONFLICT, "guidance_ended")),
+    }
     let body = note.body(&member.member_id);
     let mut request = call(state, "sendGuidance", Some(ws), Some(Resource::Item(&item)))?;
     request.request = request
         .request
         .header("Idempotency-Key", key.to_string())
         .json(&body);
-    let bytes = request.send(state, person).await?;
+    let bytes = request.send_with(bearer().await?).await?;
     #[derive(Deserialize)]
     struct Sent {
         work_item_id: WorkItemId,

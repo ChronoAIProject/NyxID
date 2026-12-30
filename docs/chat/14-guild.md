@@ -184,6 +184,12 @@ Auto and Full access show a single button. Ask every time requires an
 approval card. The approval itself sends the request when the mode calls for
 approval. In other modes the person uses a single action button.
 
+The chat card reports the same [delivery result](#review-rounds) as the
+item page. With `agent: "not_told"` and `reason: "cannot_hear"`, the notice
+offers to restart with the saved text. The proposal has already been
+consumed. The person's click sends `edit_work` with `restart: true` and
+the original workspace, text fields, revision and request key.
+
 Assignment, start, resume and cancellation take the revision shown when
 the person opens the action. On a compatible build send that revision
 in `If-Match`. Earlier clients can omit it. A private repeat can supply
@@ -300,11 +306,18 @@ Include the saved goal if the entire message fits in 8,000 characters.
 Otherwise ask the worker to read it on the item. A worker verifies the
 assignment on the item. A message alone cannot replace it.
 
-When the saved item has an active or paused run, send the message to the
-worker. A requested restart ends an active run and offers the item again.
-A paused run stays paused even with `restart: true`. Its message waits for
-the next briefing, as does a message to a run without live guidance.
-Without either run, skip the message. The next briefing has the saved text.
+One edit uses a single [person token](../OIDC.md#first-party-workspaces-token)
+for the save, membership check, run lookup and any message. Each new request
+from the page checks the session again. After the save, one read of the
+run checks who holds it, its state and whether it accepts messages.
+The service sends a message to an active agent only if the agent
+accepts guidance or the person requests a restart. A restart ends the
+active run and offers the item again. A paused run stays paused even with
+`restart: true`. Its message waits for the next briefing. Without an agent
+on either kind of run, the next briefing has the saved text.
+After a lost reply, matching text does not identify who saved it. An
+explicit retry repeats the original edit, revision and restart choice
+with the same key. A 412 ends the retry and returns the draft to review.
 
 ### Recurring work
 
@@ -799,6 +812,10 @@ naming a recipient. A known agent recipient is not a request to a person.
 Use the coordinator when no department or lead is visible. Never infer
 a department from a worker's memberships or a recipient from free text.
 This display does not route an ask or confer permission to answer it.
+The Board and Team reserve personal prompts for people who can act on
+the request in the current workspace. A viewer sees who the request is
+for without a prompt to respond. During a stop only the owner of a
+personal agent can still review that agent's pending permission.
 
 With both Workspaces and agent sharing enabled, the first page of
 `waits` includes the member's **Needs you** list. Read open item asks
@@ -2840,20 +2857,32 @@ The last verdict alone cannot establish approval. Ordinary dependencies
 still require only a completed sibling with a result.
 
 The item page sends `edit_work` with the item ID, displayed revision, optional
-`restart` and at least one changed field from `title`, `goal` and
-`acceptance_criteria`. An empty list removes all criteria. Send only these
-text changes to `updateWorkItem` with the revision in `If-Match`. Guild
+`restart` and at least one of `title`, `goal` and `acceptance_criteria`.
+An empty list removes all criteria. For an edit, send only changed fields.
+In a fresh dialog, a planner can restart an active agent that takes no
+messages by sending the saved `goal` with `restart: true`. Send only the
+text fields to `updateWorkItem` with the revision in `If-Match`. Guild
 checks planning rights and refuses closed work. A signed-in planner may
 edit during an open decision. A stale write returns 412 `changed`.
 The item read reports `edit_work` as `active` while an agent holds the
 run (also when that run cannot be read), `paused` for a paused run and
-`idle` when nobody or a person holds it.
+`idle` when nobody or a person holds it. A verified active agent run
+also supplies `accepts_guidance`. A missing value means the page cannot
+tell whether the agent accepts messages.
 
 Derive distinct keys for the update and [guidance](#messages-to-a-working-agent)
-from one action key. A successful save returns `ok: true` with `agent` set to
-`none` when no agent holds a run any more, `told` for accepted guidance or
-`not_told` for a delivery failure. Retry the exact edit with the same key. The replayed save supplies
-the same goal, revision and timestamp for the message.
+from one action key. A successful save returns `ok: true`. The `agent`
+field reports what happened after the save.
+
+- `none` means no agent holds the run.
+- `told` means the service accepted the message. Only `taken` confirms pickup.
+- `not_told` means delivery is unconfirmed. Without a reason, a retry
+  repeats the exact edit with the same key, revision and restart choice.
+  When the active agent takes no messages and the person chose to continue,
+  the response adds `reason: "cannot_hear"`. Older pages ignore this field.
+  The service sends no message. **Start again with the new text** replays
+  the same save with the original key and requests a restart with the unused
+  message key. Closing leaves the agent on the old text.
 
 The item page sends `set_review` to replace an existing reviewer or lead
 review. NyxID calls `updateWorkItem` with only `review`, the item revision

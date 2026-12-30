@@ -1,5 +1,5 @@
 import { WorkspaceArchiveEffects } from "@/components/shared/workspace-archive-effects";
-import { useContext, useState, type ReactNode } from "react";
+import { useContext, useEffect, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
@@ -13,12 +13,12 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { useWorkspaceChange, useWorkspacePages, useWorkspaceRead, type Board, type Session } from "@/hooks/use-assistant-workspaces";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { ApiError } from "@/lib/api-error";
-import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
+import { getAssistantIdentityRevision, subscribeAssistantIdentity } from "@/lib/assistant/identity";
 import { workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { id, agent, department, mayReceiveWork, member, memberId, workItem, workspace, workspaceId, type Action, type Item } from "@/schemas/assistant_workspaces";
 import { useAuthStore } from "@/stores/auth-store";
-import { useCardTranslation } from "./card-language";
+import { CardLanguageContext, useCardTranslation } from "./card-language";
 import { DecisionCardInteractionBlocked } from "./decision-card-presentation";
 import { WorkspaceCosts } from "./workspace-costs";
 import { DirectoryStatus } from "./workspace-departments";
@@ -226,24 +226,35 @@ export function WorkspaceLifecycle({ board, workspace }: { board: Board; workspa
     operation={workspace.state === "archived" ? "restore" : "archive"} />;
 }
 
-function RetryEdit({ board, edit, requestKey }: {
-  board: Board; edit: NonNullable<Review["edit"]>; requestKey: string;
+function EditDelivery({ board, edit, editKey, result }: {
+  board: Board; edit: NonNullable<Review["edit"]>; editKey: string; result: "cannot_hear" | "not_told";
 }) {
   const { t } = useCardTranslation();
-  const retry = useWorkspaceChange(board, { retryEdit: requestKey });
-  if (retry.isSuccess && retry.data !== "not_told") return null;
-  return <>
-    <p role="alert">{t("The text was saved, but the agent wasn’t told.")}</p>
-    <Button type="button" disabled={retry.isPending} onClick={() => retry.mutate({ kind: "edit_work", ...edit })}>
-      {t("Tell the agent again")}
+  useEffect(() => subscribeAssistantIdentity(() => toast.dismiss(editKey)), [editKey]);
+  const retry = useWorkspaceChange(board, { editKey, onConfirmed: outcome => {
+    if (outcome === "told" || outcome === "none") toast.dismiss(editKey);
+  } });
+  const outcome = retry.data ?? result;
+  if (outcome === "told" || outcome === "none") return null;
+  if (retry.error instanceof ApiError && retry.error.status === 412) return <Outcome error={retry.error} />;
+  const restart = edit.restart || outcome === "cannot_hear" || (retry.variables?.kind === "edit_work" && retry.variables.restart);
+  return <div className="space-y-2">
+    <p role="alert">{outcome === "cannot_hear"
+      ? t("The new text was saved. This agent can’t take messages while it works. It will keep using the old text unless you start again.")
+      : t("The text was saved, but the agent wasn’t told.")}</p>
+    {retry.isError && <Outcome error={retry.error} />}
+    <Button type="button" disabled={retry.isPending}
+      onClick={() => retry.mutate({ kind: "edit_work", ...edit, restart })}>
+      {restart ? t("Start again with the new text") : t("Tell the agent again")}
     </Button>
-  </>;
+  </div>;
 }
 
-function Done({ row, session, result }: { row: z.infer<typeof preview>; session: Session; result?: string }) {
+function Done({ row, session, editKey, result }: { row: z.infer<typeof preview>; session: Session; editKey?: string; result?: string }) {
   const { t } = useCardTranslation();
   if (row.operation === "edit_work" && row.edit) {
-    return <>{result && <RetryEdit board={{ ...session, workspace: row.workspace }} edit={row.edit} requestKey={result} />}
+    return <>{editKey && (result === "cannot_hear" || result === "not_told") &&
+      <EditDelivery board={{ ...session, workspace: row.workspace }} edit={row.edit} editKey={editKey} result={result} />}
       <Link to="/assistant/workspaces" search={{ workspace: row.workspace, item: row.edit.item }}>{t("Open work")}</Link>
     </>;
   }
@@ -257,9 +268,19 @@ function Done({ row, session, result }: { row: z.infer<typeof preview>; session:
 }
 
 function Decision({ session, proposal, conversation, disabled, deny, onResult }: Card & { session: Session }) {
-  const { t } = useCardTranslation();
+  const { t, language } = useCardTranslation();
+  const [editKey] = useState(() => crypto.randomUUID());
   const query = useWorkspaceRead({ ...session, view: "workspace_action", filters: { proposal } }, preview, { staleTime: Infinity });
-  const submit = useWorkspaceChange(session, { onConfirmed: result => query.data && onResult?.(<Done row={query.data} session={session} result={result} />) });
+  const submit = useWorkspaceChange(session, { editKey, onConfirmed: result => {
+    if (!query.data) return;
+    const done = <Done row={query.data} session={session} editKey={editKey} result={result} />;
+    // A history refresh removes the approval card as soon as the person confirms it.
+    if (deny && (result === "cannot_hear" || result === "not_told")) {
+      toast.warning(<CardLanguageContext value={language}>{done}</CardLanguageContext>,
+        { id: editKey, duration: Infinity, closeButton: true });
+    }
+    onResult?.(done);
+  } });
   const client = useQueryClient();
   const [declining, decline] = useState(false);
   const [failed, fail] = useState(false);
@@ -272,7 +293,7 @@ function Decision({ session, proposal, conversation, disabled, deny, onResult }:
   const row = query.data;
   if (!row || query.isError || row.button !== !deny || (row.button && row.conversation !== conversation) || submit.isError)
     return <><Outcome error={submit.error ?? query.error} />{cancel}</>;
-  if (submit.isSuccess) return <div role="status"><Done row={row} session={session} result={submit.data} /></div>;
+  if (submit.isSuccess) return <div role="status"><Done row={row} session={session} editKey={deny ? undefined : editKey} result={submit.data} /></div>;
   return <>
     <p className="type-body-strong"><bdi>{row.name}</bdi></p>
     {failed && <p role="alert">{t("Try again")}</p>}

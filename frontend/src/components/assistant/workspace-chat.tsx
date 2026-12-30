@@ -41,7 +41,7 @@ export function WorkspaceChats({ children }: { children: ReactNode }) {
 
 // Only the Team and Work snapshots carry the server's mapping from a
 // workspace agent to this person's local agent. Share one lookup per board.
-export function WorkspaceChatDirectory({ board, children }: { board: Board; children: ReactNode }) {
+export function WorkspaceChatDirectory({ board, children, showFeedback = true }: { board: Board; children: ReactNode; showFeedback?: boolean }) {
   const enabled = !!useOpenWorkspaceChat();
   const query = useWorkspaceSnapshot({ ...board, view: "team" }, team, enabled);
   const links = new Map<string, string>();
@@ -52,7 +52,7 @@ export function WorkspaceChatDirectory({ board, children }: { board: Board; chil
   }
   return <ChatLinks value={links}>
     {children}
-    {enabled && (query.interrupted || query.isError) && <p role="alert" className="type-secondary">
+    {enabled && showFeedback && (query.interrupted || query.isError) && <p role="alert" className="type-secondary">
       {t("Some entries couldn’t be loaded.")}{" "}
       <AssistantButton variant="quiet" onClick={() => void (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch())}>{t("Retry")}</AssistantButton>
     </p>}

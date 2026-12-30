@@ -4,15 +4,15 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { Item, LocalWait } from "@/schemas/assistant_workspaces";
 
-const Visible = createContext(true);
+const Visible = createContext({ active: true, canReview: true });
 
-export function CapacityVisible({ value, children }: { value: boolean; children: ReactNode }) {
-  return <Visible value={value}>{children}</Visible>;
+export function CapacityVisible({ active, canReview, children }: { active: boolean; canReview: boolean; children: ReactNode }) {
+  return <Visible value={{ active, canReview }}>{children}</Visible>;
 }
 
 export function ServiceWait({ job }: { job: Item["service_wait"] }) {
-  const visible = useContext(Visible);
-  if (!visible || !job) return null;
+  const { active } = useContext(Visible);
+  if (!active || !job) return null;
   const start = new Date(job.since);
   const time = start.toLocaleString(getFormattingLocale(), {
     ...(start.toDateString() === new Date().toDateString() ? {} : { month: "short", day: "numeric" }),
@@ -69,10 +69,11 @@ function waitText(wait: LocalWait) {
 }
 
 export function Capacity({ wait }: { wait?: LocalWait }) {
-  const visible = useContext(Visible);
-  if (!visible || !wait) return null;
+  const { active, canReview } = useContext(Visible);
+  if (!wait || (!active && wait.reason !== "review")) return null;
+  const readOnlyReview = wait.reason === "review" && (!active || !canReview);
   return <span className="mt-1 flex min-w-0 items-start gap-1.5 type-secondary text-ask">
     <Clock3 aria-hidden className="mt-0.5 size-3.5 shrink-0" />
-    <span className="[overflow-wrap:anywhere]">{waitText(wait)}</span>
+    <span className="[overflow-wrap:anywhere]">{readOnlyReview ? t("Waiting for a person") : waitText(wait)}</span>
   </span>;
 }
