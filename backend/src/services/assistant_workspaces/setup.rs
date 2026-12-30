@@ -565,8 +565,7 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
         {
             return Err(Error::Invalid);
         }
-        // Only the person may set permissions. Keep the app receipt solely
-        // when every requested identity, destination and duty is unchanged.
+        // Keep the app receipt only for unchanged identities, destinations and duties.
         let settings_only = plan.workspace_id.is_some()
             && head.app_plan.is_some()
             && plan.coordinator == edit.plan.coordinator
@@ -640,6 +639,9 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
                 };
                 if !ready || payload["create_ready"] != true {
                     return Err(Error::Changed);
+                }
+                if plan.has_hire_access() && !c.confirm_hire_access {
+                    return Err(Error::Conflict);
                 }
                 if c.start_goal && (plan.goal.is_empty() || plan.vacant(&plan.coordinator)) {
                     return Err(Error::Invalid);
@@ -825,6 +827,18 @@ fn revision(
             .is_some_and(|p| p["plan"]["workspace_id"].as_str() != plan.workspace_id.as_deref())
     {
         return Err(Error::Invalid);
+    }
+    if let Some(before) = previous.and_then(|p| p["plan"]["agents"].as_array()) {
+        for agent in &plan.agents {
+            if agent.department_id.is_some()
+                && agent.tools.is_none()
+                && before
+                    .iter()
+                    .any(|old| old["ref"] == agent.reference && old["tools"].is_string())
+            {
+                return Err(Error::Conflict);
+            }
+        }
     }
     let daily = daily
         .map(u64::from)

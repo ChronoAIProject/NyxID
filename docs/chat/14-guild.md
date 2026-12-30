@@ -1128,8 +1128,14 @@ membership through the service directory at submission. A chat draft uses
 the private delegated facts reader. Neither path grants workspace authority.
 The signed-in review binds the workspace, owner, member, names and active
 departments. Recheck these facts on the click, on resume and before
-writing to the workspace. Only the person chooses access, at their expense. Changing access
-alone keeps the receipt for the same ordered identities, duties and destinations.
+writing to the workspace. An app can suggest who may assign work and which
+workspace tools each new department specialist can use. Assignment defaults
+to `workspace` and tools default to `off`. Only the person authorizes these choices,
+at their expense. Seal the reviewed assignment and tools with the plan.
+Require [explicit confirmation](../API.md#workspace-setup-proposals) of
+that version before sharing. An edit cannot silently drop a tool choice.
+Changing access or tools alone keeps the receipt for the same ordered
+identities, duties and destinations.
 Declining records a stopped receipt. A return link stays in the sealed
 review and requires the active submitting client's exact registered URI
 both at submission and when the person chooses to return.
@@ -1139,7 +1145,7 @@ share publication worker. Skip workspace creation, limits and goal writes.
 Merge each department hire into the current department roster at
 its revision, preserving the lead and other members. Reconcile a lost
 reply by reading membership before retrying. Check active registrations,
-runtime, owner, access, department membership and permission to start new
+runtime, owner, access, tools, department membership and permission to start new
 work for the whole team before returning any agent ID to the app. Require
 a positive assignment decision without a known refusal. When a published
 share with the same consent generation and registration is pending or

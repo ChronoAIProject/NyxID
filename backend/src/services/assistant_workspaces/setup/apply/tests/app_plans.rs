@@ -837,7 +837,7 @@ fn studio(f: &fixtures::Fixture, records: &Mutex<Receiver>) {
 }
 
 #[tokio::test]
-async fn hire_accepts_only_duties_for_a_manageable_workspace_and_waits_for_readers() {
+async fn hire_limits_app_settings_to_a_manageable_workspace_and_waits_for_readers() {
     let (mut f, _) = fixture().await;
     let (_server, records) = serve(&mut f).await;
     let auth = app(&f).await;
@@ -846,7 +846,6 @@ async fn hire_accepts_only_duties_for_a_manageable_workspace_and_waits_for_reade
     for field in [
         "services",
         "payer",
-        "access",
         "mode",
         "machine_ids",
         "skill_ids",
@@ -859,6 +858,16 @@ async fn hire_accepts_only_duties_for_a_manageable_workspace_and_waits_for_reade
             send(&f, &auth, "hire", &bad).await,
             Err(Error::Plan { .. })
         ));
+    }
+    for field in ["access", "tools"] {
+        for value in [json!("unknown"), Value::Null, json!([])] {
+            let mut bad = hire();
+            bad["plan"]["agents"][0][field] = value;
+            assert_eq!(
+                send(&f, &auth, "hire", &bad).await,
+                Err(schema::issue(format!("agents[0].{field}"), "invalid_value"))
+            );
+        }
     }
     for (field, value) in [
         ("daily_starts", json!(23)),
@@ -1160,6 +1169,184 @@ async fn finish_hire(f: &fixtures::Fixture, id: &str) {
         );
     }
     assert!(run.complete && !run.stopped);
+}
+
+fn confirm_hire(card: &Value) -> Request {
+    Request::Create(
+        serde_json::from_value(json!({
+            "version":card["version"],"digest":card["digest"],"start_goal":false,
+            "confirm_team":true,"confirm_coordinator":true,"confirm_hire_access":true
+        }))
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn hire_applies_only_reviewed_assignment_and_tools_for_each_specialist() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    studio(&f, &records);
+    guild::ensure_indexes(&f.state.db).await.unwrap();
+    let auth = app(&f).await;
+    let mut request = hire();
+    let agents = request["plan"]["agents"].as_array_mut().unwrap();
+    agents[0]["access"] = json!("owner");
+    agents[0]["tools"] = json!("read");
+    agents.push(
+        json!({"ref":"editor","kind":"new_specialist","name":"Editor",
+        "job":"Edit copy","department_id":DESIGN,"access":"owner"}),
+    );
+    agents.push(
+        json!({"ref":"artist","kind":"new_specialist","name":"Artist",
+        "job":"Draw","department_id":DESIGN}),
+    );
+    let pending = send(&f, &auth, "hire", &request).await.unwrap();
+    let id = pending["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(card["agents"][0]["access"], "owner");
+    assert_eq!(card["agents"][0]["sharing"]["tools"], "read");
+    assert_eq!(card["agents"][1]["access"], "owner");
+    assert_eq!(card["agents"][1]["sharing"]["tools"], "off");
+    assert_eq!(card["agents"][2]["access"], "workspace");
+    assert!(card["plan"]["agents"][2].get("tools").is_none());
+
+    let mut plan = card["plan"].clone();
+    plan["agents"][1]["access"] = json!("department");
+    plan["agents"][1]["tools"] = json!("read_and_create");
+    assert!(records.lock().unwrap().agents.is_empty());
+    let revised = signed(&f, person, id, edit(&card, plan)).await.unwrap();
+    assert_ne!(card["digest"], revised["digest"]);
+    assert_eq!(revised["agents"][1]["access"], "department");
+    assert_eq!(revised["agents"][1]["sharing"]["tools"], "read_and_create");
+    assert_eq!(
+        signed(&f, person, id, confirm_hire(&card)).await,
+        Err(Error::Changed)
+    );
+    signed(&f, person, id, confirm_hire(&revised))
+        .await
+        .unwrap();
+    finish_hire(&f, id).await;
+    let done = plans::get(&f.state, &auth, id).await.unwrap();
+    assert_eq!(done["status"], "created");
+    let shares = f
+        .state
+        .db
+        .collection::<Document>(crate::models::guild_share::COLLECTION_NAME);
+    for (i, (access, tools)) in [
+        ("owner", "read"),
+        ("department", "read_and_create"),
+        ("workspace", "off"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let agent = &done["agents"][i];
+        assert!(agent.get("tools").is_none() && agent.get("access").is_none());
+        let remote = agent["agent_id"].as_str().unwrap();
+        let share = shares
+            .find_one(doc! {"workspace_id":WS,"remote_id":remote,"desired":true})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(share.get_str("access").unwrap(), access);
+        assert_eq!(share.get_str("tools").unwrap(), tools);
+        let r = records.lock().unwrap();
+        let published = r.agents.iter().find(|a| a["id"] == remote).unwrap();
+        assert_eq!(published["access"], access);
+    }
+}
+
+#[tokio::test]
+async fn hire_tools_require_a_current_page_and_support_before_sharing() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    studio(&f, &records);
+    let auth = app(&f).await;
+    let mut request = hire();
+    request["plan"]["agents"][0]["tools"] = json!("read");
+    let pending = send(&f, &auth, "hire", &request).await.unwrap();
+    let id = pending["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(card["agents"][0]["access"], "workspace");
+    assert_eq!(
+        signed(&f, person, id, click(&card, false)).await,
+        Err(Error::Conflict)
+    );
+    let mut stripped = card["plan"].clone();
+    stripped["agents"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("tools");
+    assert_eq!(
+        signed(&f, person, id, edit(&card, stripped)).await,
+        Err(Error::Conflict)
+    );
+    let db = &f.state.db;
+    let replica = security_readiness_service::overlapping_test_replica(db).await;
+    security_readiness_service::remove_test_replica_capability(
+        db,
+        &replica,
+        plans::HIRE_ACCESS_READY,
+    )
+    .await;
+    assert_eq!(
+        signed(&f, person, id, confirm_hire(&card)).await,
+        Err(Error::Unavailable)
+    );
+    assert_eq!(
+        send(&f, &auth, "new", &request).await,
+        Err(Error::Unavailable)
+    );
+    assert!(send(&f, &auth, "legacy", &hire()).await.is_ok());
+    assert_eq!(
+        plans::get(&f.state, &auth, id).await.unwrap()["status"],
+        "waiting"
+    );
+    assert!(records.lock().unwrap().agents.is_empty());
+}
+
+#[tokio::test]
+async fn hire_waits_without_sharing_if_support_disappears_after_confirmation() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    studio(&f, &records);
+    let db = &f.state.db;
+    guild::ensure_indexes(db).await.unwrap();
+    let auth = app(&f).await;
+    let mut request = hire();
+    request["plan"]["agents"][0]["tools"] = json!("read_and_create");
+    let pending = send(&f, &auth, "hire", &request).await.unwrap();
+    let id = pending["id"].as_str().unwrap();
+    let card = signed(&f, person, id, Request::Read(None)).await.unwrap();
+    let (head, plan, payload, slot) =
+        Box::pin(coordinator::advance_to(&f, person, &card, "consent")).await;
+    let replica = security_readiness_service::overlapping_test_replica(db).await;
+    security_readiness_service::remove_test_replica_capability(
+        db,
+        &replica,
+        plans::HIRE_ACCESS_READY,
+    )
+    .await;
+    let work = Work {
+        state: &f.state,
+        person,
+        head: &head,
+        payload: &payload,
+        plan: &plan,
+        run: head.creation.as_ref().unwrap(),
+    };
+    Box::pin(execute(&work, slot)).await.unwrap();
+    let current = store::current(db, &f.owner, id).await.unwrap();
+    let step = &current.creation.as_ref().unwrap().steps[slot];
+    assert!(step.result.is_none() && step.retry.is_some());
+    assert!(
+        db.collection::<Document>(crate::models::guild_share::COLLECTION_NAME)
+            .find_one(doc! {"workspace_id":WS})
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(records.lock().unwrap().agents.is_empty());
 }
 
 #[tokio::test]

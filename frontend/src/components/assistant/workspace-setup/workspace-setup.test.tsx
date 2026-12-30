@@ -7,6 +7,7 @@ import { Toaster } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
+import { appI18n } from "@/i18n";
 import { workspaceSetupEnabled } from "@/hooks/use-workspace-setup";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { useNyxAgentLive, nyxAgentLiveRefresh } from "@/hooks/use-nyxagent-live";
@@ -123,6 +124,7 @@ beforeEach(() => {
         current.digest = "server-" + current.version;
         current.plan = data.plan;
         current.agents[0]!.access = data.plan.agents[0].access;
+        if (current.agents[0]!.sharing) current.agents[0]!.sharing.tools = data.plan.agents[0].tools;
         current.agents[0]!.added.services = access.services;
       } else if (path.endsWith("/edit")) current = fixture(current.version + 1, data.plan);
       if (path.endsWith("/confirm")) {
@@ -1438,14 +1440,15 @@ it("opens the finished app workspace without asking for a second connection", as
   expect(screen.queryByRole("button", { name: /Connect your computer/ })).toBeNull();
 });
 
-function hiring() {
+function hiring(access = "workspace", tools?: string) {
   const workspace = "wsp_00000000000000000000000000";
   const department = { id: "dep_00000000000000000000000001", name: "Design" };
-  const specialist = { ref: "writer", kind: "new_specialist", name: "Writer", job: "Write daily reports", access: "workspace" };
+  const specialist = { ref: "writer", kind: "new_specialist", name: "Writer", job: "Write daily reports", access };
   return proposal.parse({
     ...current, prepared_by: "Planner", audience: { id: workspace, name: "Studio" },
-    plan: { workspace_id: workspace, agents: [{ ...specialist, department_id: department.id }], departments: [], goal: "" },
-    agents: [{ ...specialist, department, id: null, ready: true, assigners: [], existing: empty, added: empty, payer: owner, mode: "nyxmode" }],
+    plan: { workspace_id: workspace, agents: [{ ...specialist, department_id: department.id, ...(tools && { tools }) }], departments: [], goal: "" },
+    agents: [{ ...specialist, department, id: null, ready: true, assigners: [], existing: empty, added: empty, payer: owner, mode: "nyxmode",
+      sharing: { description: specialist.job, show_model: false, show_skills: false, tools } }],
     create_ready: true, confirm_team: true,
   });
 }
@@ -1466,12 +1469,64 @@ it("reviews an existing department and billing before one create and share decis
   const u = mount();
   const create = await screen.findByRole("button", { name: "Create and share" });
   for (const text of ["Writer", "Design", "Write daily reports", "Planner"]) expect(screen.getByText(text)).toBeVisible();
+  expect(screen.getByText("Everyone in this workspace")).toBeVisible();
+  expect(screen.getByText("Receive work only")).toBeVisible();
   expect(screen.getByText(/You · Personal credits/)).toBeVisible();
   expect(screen.queryByText("Create workspace")).toBeNull();
   expect(screen.queryByText("Return to the connected app")).toBeNull();
   expect(writes).toHaveLength(0);
   await u.click(create);
   expect(writes).toEqual([{ path: "/" + id + "/create", data: { version: 1, digest: "server-1", confirm_team: true, confirm_coordinator: true, start_goal: false } }]);
+});
+
+it.each([
+  ["en", "Only me", "Read work and agents", "You pay for its runs."],
+  ["zh-CN", "仅限我", "查看工作和智能体", "运行费用由你支付。"],
+  ["zh-TW", "僅限我", "檢視工作和智慧體", "執行費用由你支付。"],
+] as const)("shows the proposed assignment, workspace tools and payer in %s", async (locale, who, tools, payer) => {
+  current = hiring("owner", "read");
+  try {
+    await appI18n.changeLanguage(locale);
+    mount();
+    expect(await screen.findByText(who)).toBeVisible();
+    expect(screen.getByText(tools)).toBeVisible();
+    expect(screen.getByText(text => text.includes(payer))).toBeVisible();
+    expect(writes).toHaveLength(0);
+  } finally {
+    await act(async () => { await appI18n.changeLanguage("en"); });
+  }
+});
+
+it("confirms the revised assignment and tools only after a fresh review", async () => {
+  current = hiring("owner", "read");
+  current.can_choose_department = true;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit access" }));
+  const who = screen.getByRole("combobox", { name: "Who can assign work" });
+  const tools = screen.getByRole("combobox", { name: "Workspace tools" });
+  expect(who).toHaveValue("owner");
+  expect(tools).toHaveValue("read");
+  await u.selectOptions(who, "department");
+  await u.selectOptions(tools, "read_and_create");
+  expect(writes).toHaveLength(0);
+  await u.click(click("Refresh review"));
+  const create = await screen.findByRole("button", { name: "Create and share" });
+  expect(writes[0]?.data.plan).toMatchObject({ agents: [{ access: "department", tools: "read_and_create" }] });
+  expect(screen.getByText("People with an agent in the same department")).toBeVisible();
+  expect(screen.getByText("Read and create work")).toBeVisible();
+  await u.click(create);
+  expect(writes[1]?.data).toMatchObject({ version: 2, digest: "server-2", confirm_team: true, confirm_hire_access: true });
+});
+
+it("offers Only me even when the department choice is unavailable", async () => {
+  current = hiring();
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit access" }));
+  expect(screen.queryByRole("option", { name: "People with an agent in the same department" })).toBeNull();
+  await u.selectOptions(screen.getByRole("combobox", { name: "Who can assign work" }), "owner");
+  await u.click(click("Refresh review"));
+  expect(await screen.findByText("Only me")).toBeVisible();
+  expect(writes[0]?.data.plan).toMatchObject({ agents: [{ access: "owner", tools: "off" }] });
 });
 
 function appointment(existing = false) {
@@ -1511,7 +1566,7 @@ it("reports the appointment without implying the team can assign work to an owne
   ] };
   mount();
   expect(await screen.findByText("Coordinator appointed")).toBeVisible();
-  expect(screen.queryByText("The team can assign work now.")).toBeNull();
+  expect(screen.queryByText("You can assign work now.")).toBeNull();
 });
 
 it("makes the replacement explicit when the current coordinator cannot be named", async () => {
@@ -1732,12 +1787,16 @@ it("protects a department hire who became coordinator after publication", async 
   expect(writes).toEqual([{ path: "/" + id + "/remove", data: { version: 1, digest: "server-1", removal_review: "editor-only" } }]);
 });
 
-it("rejects hires with a different department, an owner-only share, or a disguised new workspace", () => {
+it("rejects mismatched hire destinations, assignment and tools", () => {
   const card = hiring();
   for (const fields of [{ department_id: "other" }, { access: "owner" }]) {
     expect(proposal.safeParse({ ...card, plan: { ...card.plan, agents: [{ ...card.plan.agents[0], ...fields }] } }).success).toBe(false);
   }
   expect(proposal.safeParse({ ...card, plan: { ...card.plan, name: "Other" } }).success).toBe(false);
+  const proposed = hiring("owner", "read");
+  proposed.agents[0]!.sharing!.tools = "read_and_create";
+  expect(proposal.safeParse(proposed).success).toBe(false);
+  expect(() => hiring("owner", "unknown")).toThrow();
 });
 
 it("lets only the person choose service operations and department assignment before hiring", async () => {
@@ -1745,7 +1804,7 @@ it("lets only the person choose service operations and department assignment bef
   current.can_choose_department = true;
   const u = mount();
   await u.click(await screen.findByRole("button", { name: "Edit access" }));
-  await u.selectOptions(screen.getByRole("combobox"), "department");
+  await u.selectOptions(screen.getByRole("combobox", { name: "Who can assign work" }), "department");
   await u.click(await screen.findByText("Additional access"));
   await u.click(screen.getByRole("checkbox", { name: /Read · GET/ }));
   expect(writes).toHaveLength(0);
