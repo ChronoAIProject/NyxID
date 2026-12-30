@@ -34,7 +34,7 @@ function Permission({ board, row, busy, confirm }: {
 }) {
   const details = useQuery({
     ...options, queryKey: [...creationKey(board), row.job, "review", row.revision],
-    queryFn: ({ signal }) => request(board, "/" + row.job + "/review", review, { signal }),
+    queryFn: ({ client, signal }) => request(client, board, "/" + row.job + "/review", review, { signal }),
   });
   const limited = useRetryAfter(details.error);
   const current = details.data;
@@ -69,7 +69,7 @@ export function CreationProgress({ board, view, back, existing }: {
   const action = useMutation({
     retry: false, gcTime: 0,
     onMutate: () => client.cancelQueries({ queryKey: key, exact: true }),
-    mutationFn: (data: Review | null) => request(board, path + (data ? "/review" : "/cancel"), schema, {
+    mutationFn: (data: Review | null) => request(client, board, path + (data ? "/review" : "/cancel"), schema, {
       method: "POST", body: data ? { review: data.review, ...(!data.active_until && { duration_days: data.duration_days }) } : {},
     }),
     onSuccess: data => { client.setQueryData(key, data); },
@@ -79,7 +79,7 @@ export function CreationProgress({ board, view, back, existing }: {
     ...options, queryKey: key, staleTime: Infinity, enabled: !action.isPending,
     initialData: typeof view === "string" ? undefined : view,
     refetchOnMount: typeof view === "string" ? "always" : false,
-    queryFn: ({ signal }) => request(board, path, schema, { signal }),
+    queryFn: ({ signal }) => request(client, board, path, schema, { signal }),
     refetchIntervalInBackground: true,
     refetchInterval: ({ state }) => {
       const delay = state.data?.poll_after_seconds;
@@ -103,18 +103,18 @@ export function CreationProgress({ board, view, back, existing }: {
   const busy = query.isFetching || action.isPending || limited;
   return <section className="space-y-3 type-body [overflow-wrap:anywhere]">
     {row ? <>
-      <StepTitle key={[row.status, row.action, row.step].join()}>
+      <StepTitle key={[row.status, row.action].join()}>
         {row.action === "review" ? t("Review permission") : row.action === "sign_in" ? t("Sign in to CMA") : statusLabel(row.status)}
       </StepTitle>
       <p className="type-body-strong"><bdi>{row.name}</bdi></p>
       <div role="status" className="space-y-1">
         {!done && <p>{observed(row)} {phaseLabel(row.phase)}</p>}
-        <p className="tabular-nums">{t("Time elapsed · {{seconds}} s", { seconds: row.elapsed_seconds })}</p>
         {row.status === "ready" && <p className="text-done">{t("Your agent is ready to take work.")}</p>}
         {row.status === "cancelled" && <p>{row.reason === "creation_cancellation_unavailable"
           ? t("Linking stopped. Creation may still finish in CMA.") : t("Cancelled")}</p>}
         {row.expires_at && row.permission === "granted" && <p>{t("Permission ends {{date}}.", { date: when(row.expires_at) })}</p>}
       </div>
+      <p className="tabular-nums">{t("Time elapsed · {{seconds}} s", { seconds: row.elapsed_seconds })}</p>
       {row.status === "failed" && <p role="alert">{reason(row.reason) ?? t("Check CMA before trying again.")}</p>}
       {(row.action === "sign_in" || (row.reason === "sandbox_credential_setup_required" && row.login_url)) && <div className="space-y-2">
         {!done && <p>{t("CMA continues automatically after you sign in.")}</p>}

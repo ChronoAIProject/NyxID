@@ -1181,10 +1181,10 @@ and refresh the board on success or a stale revision.
 
 The [new agent form](14-guild.md#personal-cma-agents) asks for a name, system
 prompt, explicit rules and 1, 7, 14 or 30 days. Offer a new Sandbox first when
-available. Before confirmation show both the NyxID Sandbox place and CMA usage,
-for example “You use 5 of 8 CMA Sandboxes. Paused ones count too.” If the
-NyxID place is taken, say so and offer existing Sandboxes. A missing CMA count
-blocks only a new Sandbox. Link to the catalog management address.
+available. Before confirmation show CMA usage, for example “You use 5 of 8
+CMA Sandboxes. Paused ones count too.” Only when the NyxID place is taken,
+say “NyxID has already created a Sandbox for you. Choose an existing Sandbox.”
+A missing CMA count blocks only a new Sandbox. Link to the catalog management address.
 
 Use **In an existing Sandbox** with the Sandbox name. Load its places on
 expansion. Append the place name if there are several. Reserve “workspace”
@@ -1197,7 +1197,8 @@ rules and chat visibility below. Permission lasts from grant. Unlinking
 leaves the agent in CMA. Keep one request key for the same submission across
 retries and reloads while the result is uncertain. After a confirmed failure
 or cancellation, **Create again** reloads the options and keeps the draft.
-A new confirmation starts a new request. If the agent may already exist,
+A new confirmation starts a new request. A key conflict opens **Recent requests**
+so the person can choose the job to check. If the agent may already exist,
 point to **Use one I already have** before offering another creation.
 Keep progress in the workspace with elapsed time, observed phase and cancel.
 Use “Creation may still finish in CMA” when cancellation is uncertain.

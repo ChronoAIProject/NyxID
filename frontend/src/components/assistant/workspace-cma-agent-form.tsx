@@ -6,7 +6,7 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { CreationTerms, StepTitle } from "./workspace-cma-agent-terms";
-import { durationLabel, history, notice, statusLabel, submission, usePages, useRetryAfter, type useCreation } from "./workspace-cma-creation";
+import { durationLabel, history, notice, statusLabel, submission, textProblem, usePages, useRetryAfter, type useCreation } from "./workspace-cma-creation";
 import { when } from "./workspace-cma-link";
 import { usePlaces } from "./workspace-cma-places";
 import { CreationProgress } from "./workspace-cma-progress";
@@ -24,11 +24,12 @@ export function NewCmaAgent({ children, ...state }: Creation & { children: React
 }
 
 function Start(state: Creation) {
-  const { board, show, view, submit } = state;
+  const { board, show, view, submit, conflict } = state;
   const jobs = usePages(board, "/jobs", history);
   const limited = useRetryAfter(jobs.error);
   const recent = jobs.data?.pages.flatMap(p => p.jobs);
-  const resume = view === undefined && recent?.find(j => j.status === "running" || j.status === "waiting");
+  // A conflicting key names no job. Let the person choose instead of opening an unrelated request.
+  const resume = !conflict && !submit.isPending && view === undefined && recent?.find(j => j.status === "running" || j.status === "waiting");
   useEffect(() => { if (resume) show(resume.job); }, [resume, show]);
   if (resume || (view === undefined && jobs.isPending)) return <p role="status">{t("Loading…")}</p>;
   return <>
@@ -36,9 +37,10 @@ function Start(state: Creation) {
     {jobs.error && <div role="alert">{notice(jobs.error)}
       <Button disabled={limited} onClick={() => void jobs.refetch()}>{t("Refresh")}</Button>
     </div>}
-    {!!recent?.length && <section className="space-y-2">
-      <h3 className="type-assistant-row-title">{t("Recent requests")}</h3>
-      {recent.map(j => <Button key={j.job} disabled={submit.isPending} variant="secondary"
+    {(!!recent?.length || conflict) && <section className="space-y-2">
+      {conflict ? <StepTitle>{t("Recent requests")}</StepTitle> : <h3 className="type-assistant-row-title">{t("Recent requests")}</h3>}
+      {!recent?.length && !jobs.error && <Button disabled={jobs.isFetching} onClick={() => void jobs.refetch()}>{t("Refresh")}</Button>}
+      {recent?.map(j => <Button key={j.job} disabled={submit.isPending} variant="secondary"
         className="flex w-full flex-wrap justify-between whitespace-normal text-left [overflow-wrap:anywhere]"
         onClick={() => show(j.job)}>
         <bdi>{j.name}</bdi> <span>{statusLabel(j.status)} · {when(j.started_at)}</span>
@@ -52,8 +54,10 @@ function AgentForm({ board, form, target, select, submit, limited }: Creation) {
   const { fields, choice, source } = usePlaces(board, target, select);
   const { register, watch, handleSubmit } = form;
   const { name, system_prompt, preset, days } = watch();
+  const nameError = textProblem(name.trim(), "name");
+  const promptError = textProblem(system_prompt, "system_prompt");
   const valid = name.trim() && system_prompt.trim() && (preset === "guarded" || preset === "autonomous");
-  const disabled = !valid || !choice || !source || submit.isPending || limited;
+  const disabled = !valid || !!nameError || !!promptError || !choice || !source || submit.isPending || limited;
   return <form className="space-y-4 type-body [overflow-wrap:anywhere]" onSubmit={handleSubmit(values => {
     if (disabled) return;
     const body = submission.safeParse({ workspace: board.workspace, ...choice, payer: source.payer, connects: source.connects,
@@ -64,12 +68,14 @@ function AgentForm({ board, form, target, select, submit, limited }: Creation) {
     <fieldset disabled={submit.isPending} className="min-w-0 space-y-4">
       <Label className="block space-y-1" data-label-size="assistant">
         <span>{t("Name")}</span>
-        <Input {...register("name")} maxLength={120} required />
+        <Input {...register("name")} aria-invalid={!!nameError} required />
       </Label>
+      {nameError && <p className="text-destructive" role="alert">{nameError}</p>}
       <Label className="block space-y-1" data-label-size="assistant">
         <span>{t("What should it do?")}</span>
-        <Textarea {...register("system_prompt")} maxLength={8192} required />
+        <Textarea {...register("system_prompt")} aria-invalid={!!promptError} required />
       </Label>
+      {promptError && <p className="text-destructive" role="alert">{promptError}</p>}
       <fieldset className="min-w-0 space-y-2">
         <legend className="type-assistant-row-title">{t("Rules")}</legend>
         <Label className="flex items-start gap-2">

@@ -3,11 +3,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { z } from "zod";
+import { accountKey } from "@/hooks/use-assistant-workspaces";
 import { appI18n } from "@/i18n";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import { WorkspaceCmaAgents } from "./workspace-cma-agents";
-import type { catalog, places, Progress, Review } from "./workspace-cma-creation";
+import { catalog, type places, type Progress, type Review } from "./workspace-cma-creation";
 
 const base = "/assistant/nyxagent/workspaces/cma-creations";
 const workspace = "wsp_00000000000000000000000000";
@@ -110,7 +111,7 @@ it("requires an explicit rules choice and submits exactly the reviewed new Sandb
   expect(screen.getByText("Use one I already have")).toBeVisible();
   expect(screen.getByText("No CMA agents found.")).toBeVisible();
   expect(screen.getByText("You use 5 of 8 CMA Sandboxes. Paused ones count too.")).toBeVisible();
-  expect(screen.getByText("Your NyxID Sandbox place is free.")).toBeVisible();
+  expect(screen.queryByText(/NyxID/)).toBeNull();
   expect(screen.getByText(/Your CMA account pays.*7 days/)).toBeVisible();
   expect(screen.getByText(/Only you can give/)).toBeVisible();
   expect(screen.getByText(/Confirming also connects/)).toBeVisible();
@@ -137,7 +138,7 @@ it("requires an explicit rules choice and submits exactly the reviewed new Sandb
 });
 
 it.each([
-  ["cma_sandbox_account_slot_occupied", "Your NyxID Sandbox place is taken."],
+  ["cma_sandbox_account_slot_occupied", "NyxID has already created a Sandbox for you. Choose an existing Sandbox."],
   ["sandbox_limit_reached", "You’ve reached your CMA Sandbox limit."],
   ["cma_quota_unavailable", "We couldn’t check your CMA Sandbox limit."],
 ])("explains %s and opens a paused Sandbox with one place on demand", async (code, message) => {
@@ -200,6 +201,25 @@ it("keeps the key across a lost reply and retry but changes it for an edited req
   expect(writes[2]?.key).not.toBe(writes[0]?.key);
 });
 
+it("keeps focus on Cancel through a step change and moves it to the sign-in title when needed", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  current = { ...running, step: "workspace", phase: null, elapsed_seconds: 16 };
+  jobs = [current];
+  show();
+  const cancel = await screen.findByRole("button", { name: "Cancel" });
+  cancel.focus();
+  expect(cancel).toHaveFocus();
+  current = running;
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  await screen.findByText(/Starting the Sandbox/);
+  expect(cancel).toHaveFocus();
+  expect(screen.getByRole("status")).toHaveTextContent("Creating your agent in CMA.");
+  expect(screen.getByText("Time elapsed · 18 s").closest('[role="status"]')).toBeNull();
+  current = { ...running, status: "waiting", action: "sign_in", login_url: "https://cma.example/auth/login" };
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(await screen.findByRole("heading", { name: "Sign in to CMA" })).toHaveFocus();
+});
+
 it("polls at the observed delay, pauses on Escape and resumes through sign-in to ready", async () => {
   const user = userEvent.setup();
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
@@ -240,6 +260,7 @@ it("polls at the observed delay, pauses on Escape and resumes through sign-in to
   current = ready;
   await tick(6000);
   await screen.findByText("Your agent is ready to take work.");
+  expect(screen.getByRole("status")).toHaveTextContent("Your agent is ready to take work.");
   expect(screen.getByRole("heading", { name: "Ready" })).toHaveFocus();
   expect(screen.getByText(/Permission ends/)).toBeVisible();
   expect(screen.queryByText("Cancel")).toBeNull();
@@ -449,4 +470,77 @@ it("rechecks a refused cancellation and leaves existing agent controls available
   expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   expect(screen.getByText("Use one I already have")).toBeVisible();
   expect(writes).toHaveLength(1);
+});
+
+it("refreshes the incomplete workspace directory and options without resubmitting", async () => {
+  await fill();
+  const directory = [...accountKey({ user: "owner", revision: getAssistantIdentityRevision() }), undefined, "mine"];
+  client.setQueryData(directory, { partial: true });
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => Response.json({ error: "partial" }, { status: 409 });
+  fireEvent.click(create());
+  await screen.findByRole("alert");
+  expect(client.getQueryState(directory)?.isInvalidated).toBe(true);
+  expect(reads.filter(path => path === base + "?workspace=" + workspace)).toHaveLength(2);
+  expect(screen.getByLabelText("Name")).toHaveValue("Writer");
+  expect(radio(/New Sandbox/)).toBeChecked();
+  expect(writes).toHaveLength(1);
+});
+
+it("uses the existing link message for an HTTP refusal", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => Response.json({ error: "cma_refused" }, { status: 503 });
+  fireEvent.click(create());
+  expect(await screen.findByRole("alert")).toHaveTextContent("CMA couldn’t complete the request. Try again later.");
+});
+
+it("focuses recent requests on a key conflict and opens only the job the person chooses", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  post = () => {
+    jobs = [{ ...running, job: "unrelated" }, ready];
+    current = ready;
+    return Response.json({ error: "cma_creation_idempotency_conflict" }, { status: 409 });
+  };
+  fireEvent.click(create());
+  await screen.findByText("This request already started. Check its progress below.");
+  expect(await screen.findByRole("heading", { name: "Recent requests" })).toHaveFocus();
+  expect(reads).not.toContain(base + "/unrelated");
+  fireEvent.click(await screen.findByRole("button", { name: /Writer.*Ready/ }));
+  await screen.findByText("Your agent is ready to take work.");
+  expect(reads).toContain(base + "/job");
+  expect(writes).toHaveLength(1);
+});
+
+it("checks character limits, hidden controls and credential markers before sending", async () => {
+  await fill();
+  fireEvent.click(radio(/New Sandbox/));
+  const name = screen.getByLabelText("Name");
+  const prompt = screen.getByLabelText("What should it do?");
+  const change = (input: HTMLElement, value: string) => fireEvent.change(input, { target: { value } });
+  change(name, "📝".repeat(121));
+  expect(screen.getByRole("alert")).toHaveTextContent("Use at most 120 characters.");
+  expect(create()).toBeDisabled();
+  change(name, " " + "📝".repeat(120) + " ");
+  change(prompt, "文".repeat(8193));
+  expect(create()).toBeDisabled();
+  for (const value of ["Read\u202eonly", "\u200b", "password:"]) {
+    change(prompt, value);
+    expect(screen.getByRole("alert")).toHaveTextContent("Remove any secrets or hidden characters.");
+    expect(create()).toBeDisabled();
+  }
+  expect(writes).toHaveLength(0);
+  const instructions = "📝".repeat(8190) + "\n\t";
+  change(prompt, instructions);
+  fireEvent.click(create());
+  await screen.findByText(/Starting the Sandbox/);
+  expect(writes[0]?.body).toMatchObject({ name: "📝".repeat(120), system_prompt: instructions });
+});
+
+it("checks the catalog cursor in bytes and rejects control characters", () => {
+  const accepts = (next_cursor: string) => catalog.safeParse({ ...catalogData, next_cursor }).success;
+  expect(accepts("文".repeat(341) + "x")).toBe(true);
+  expect(accepts("文".repeat(342))).toBe(false);
+  expect(accepts("next\npage")).toBe(false);
 });

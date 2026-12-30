@@ -14,9 +14,9 @@ export function usePlaces(board: Board, target: Target, select: Dispatch<SetStat
   const sandbox = boxes.find(box => box.id === current?.sandbox)?.id;
   const inside = useQuery({
     ...options, enabled: !!sandbox, queryKey: [...creationKey(board), "places", sandbox],
-    queryFn: async ({ signal }) => {
+    queryFn: async ({ client, signal }) => {
       const params = new URLSearchParams({ workspace: board.workspace, sandbox: sandbox! });
-      const data = await request(board, "/places?" + params, places, { signal });
+      const data = await request(client, board, "/places?" + params, places, { signal });
       if (data.choices.some(c => c.parent.sandbox_id !== sandbox)) throw new Error("412");
       return data;
     },
@@ -47,7 +47,7 @@ export function usePlaces(board: Board, target: Target, select: Dispatch<SetStat
       <div className="space-y-1 type-secondary text-muted-foreground">
         <p>{quota ? t("You use {{used}} of {{limit}} CMA Sandboxes. Paused ones count too.", quota)
           : reason("cma_quota_unavailable")}</p>
-        <p>{taken ? reason("cma_sandbox_account_slot_occupied") : t("Your NyxID Sandbox place is free.")}</p>
+        {taken && <p>{reason("cma_sandbox_account_slot_occupied")}</p>}
         {quota?.free === 0 && <p>{reason("sandbox_limit_reached")}</p>}
         {!available && !taken && !!quota?.free && <p>{t("New Sandboxes aren’t available here.")}</p>}
         {!quota?.free && <p>{t("Choose an existing Sandbox or manage your Sandboxes in CMA.")}</p>}

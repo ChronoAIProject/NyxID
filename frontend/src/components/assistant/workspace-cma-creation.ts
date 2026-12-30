@@ -1,7 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { useEffect, useRef, useState } from "react";
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { useAppForm } from "@/components/ui/form";
 import { accountKey, guard, type Board } from "@/hooks/use-assistant-workspaces";
@@ -15,7 +15,7 @@ const base = "/assistant/nyxagent/workspaces/cma-creations";
 const id = z.string().min(1).max(256);
 const label = z.string().max(256);
 const count = z.number().int().nonnegative();
-const cursor = z.string().max(2048).nullable();
+const cursor = z.string().min(1).refine(s => !/\p{Cc}/u.test(s) && new TextEncoder().encode(s).length <= 1024).nullable();
 const destination = z.strictObject({
   workspace: id, workspace_name: label, payer: z.literal("self"), connects: z.boolean(),
 });
@@ -38,9 +38,20 @@ export const places = destination.extend({
 });
 const preset = z.enum(["guarded", "autonomous"]);
 const duration = z.literal([1, 7, 14, 30]);
+// Count Unicode characters like Form::wire. Keep obvious credentials and direction controls out of the request.
+export function textProblem(value: string, field: "name" | "system_prompt") {
+  const limit = field === "name" ? 120 : 8192;
+  if (value.length > limit * 2 || [...value].length > limit) return t("Use at most {{limit}} characters.", { limit });
+  if ((field === "name" && value.includes("whsec_")) ||
+      (value.trim() && /^[\s\p{Default_Ignorable_Code_Point}\u2800]+$/u.test(value)) ||
+      /[\p{Cc}\p{Bidi_Control}]/u.test(field === "name" ? value : value.replace(/[\t\r\n]/g, "")) ||
+      /(?:^|[^a-z0-9])sk-[a-z0-9_-]{16}|nyxid_ag_|nyx_nauth_|nyx_owk_|ghp_|github_pat_|xoxb-|-----begin|password:|api_key=/i.test(value))
+    return t("Remove any secrets or hidden characters.");
+}
 export const submission = destination.omit({ workspace_name: true }).extend({
   parent: z.union([choice.shape.parent, places.shape.choices.element.shape.parent]), review: id,
-  name: z.string().trim().min(1).max(120), system_prompt: z.string().max(8192).refine(text => !!text.trim()),
+  name: z.string().trim().min(1).refine(s => !textProblem(s, "name")),
+  system_prompt: z.string().refine(s => !!s.trim() && !textProblem(s, "system_prompt")),
   preset, duration_days: duration,
 });
 export const review = destination.extend({
@@ -68,9 +79,12 @@ export type Review = z.infer<typeof review>;
 export const options = { gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 export const creationKey = (board: Board) => [...accountKey(board), board.workspace, "cma-creations"];
 
-export async function request<T>(board: Board, path: string, schema: z.ZodType<T>, init: AssistantHttpRequest) {
+export async function request<T>(client: QueryClient, board: Board, path: string, schema: z.ZodType<T>, init: AssistantHttpRequest) {
   const authorityGuard = guard(board);
-  const raw = await assistantJson(base + path, { ...init, authorityGuard, reportErrors: false });
+  const raw = await assistantJson(base + path, { ...init, authorityGuard, reportErrors: false, onError: error => {
+    if (error instanceof ApiError && error.errorResponse.error === "partial")
+      void client.invalidateQueries({ queryKey: [...accountKey(board), undefined, "mine"] });
+  } });
   authorityGuard();
   const data = schema.parse(raw);
   if (data && typeof data === "object" && "workspace" in data && data.workspace !== board.workspace)
@@ -81,10 +95,10 @@ export async function request<T>(board: Board, path: string, schema: z.ZodType<T
 export function usePages<T extends { next_cursor: string | null }>(board: Board, path: string, schema: z.ZodType<T>) {
   return useInfiniteQuery({
     ...options, queryKey: [...creationKey(board), path], initialPageParam: undefined as string | undefined,
-    queryFn: ({ signal, pageParam }) => {
+    queryFn: ({ client, signal, pageParam }) => {
       const params = new URLSearchParams({ workspace: board.workspace });
       if (pageParam) params.set("cursor", pageParam);
-      return request(board, path + "?" + params, schema, { signal });
+      return request(client, board, path + "?" + params, schema, { signal });
     },
     getNextPageParam: (page, _all, _current, previous) =>
       page.next_cursor && !previous.includes(page.next_cursor) ? page.next_cursor : undefined,
@@ -93,7 +107,7 @@ export function usePages<T extends { next_cursor: string | null }>(board: Board,
 
 export function reason(code: string | null) {
   switch (code) {
-    case "cma_sandbox_account_slot_occupied": return t("Your NyxID Sandbox place is taken. Choose an existing Sandbox.");
+    case "cma_sandbox_account_slot_occupied": return t("NyxID has already created a Sandbox for you. Choose an existing Sandbox.");
     case "sandbox_limit_reached": return t("You’ve reached your CMA Sandbox limit.");
     case "cma_quota_unavailable": return t("We couldn’t check your CMA Sandbox limit.");
     case "cma_parent_unavailable": return t("This place is unavailable. Choose another place.");
@@ -110,7 +124,8 @@ export function reason(code: string | null) {
 }
 
 export function notice(error: unknown) {
-  return (error instanceof ApiError && reason(error.errorResponse.error)) || feedback(error);
+  if (!(error instanceof ApiError) || error.errorResponse.error === "cma_refused") return feedback(error);
+  return reason(error.errorResponse.error) ?? feedback(error);
 }
 
 export function statusLabel(status: Progress["status"]) {
@@ -172,7 +187,7 @@ export function useCreation(board: Board) {
       const digest = "nyxid:cma-create:" + bytesToHex(sha256(bytes));
       if (last.current?.digest !== digest) last.current = { digest, key: pendingKey(digest, fresh.current) };
       fresh.current = false;
-      return request(board, "", progress, {
+      return request(client, board, "", progress, {
         method: "POST", headers: { "Idempotency-Key": last.current.key }, body,
       });
     },
@@ -183,7 +198,7 @@ export function useCreation(board: Board) {
       show(data);
     },
     onError: error => {
-      const changed = error instanceof ApiError && ["changed", "cma_parent_unavailable", "cma_quota_unavailable",
+      const changed = error instanceof ApiError && ["changed", "partial", "cma_not_available", "cma_parent_unavailable", "cma_quota_unavailable",
         "sandbox_limit_reached", "cma_sandbox_account_slot_occupied"].includes(error.errorResponse.error);
       void client.invalidateQueries({ queryKey: changed ? creationKey(board) : [...creationKey(board), "/jobs"] });
     },
@@ -197,5 +212,6 @@ export function useCreation(board: Board) {
     show(null);
   };
   const reopen = () => show(previous => previous && typeof previous !== "string" ? previous.job : previous);
-  return { board, form, target, select, submit, view, show, back, reopen, limited: useRetryAfter(submit.error) };
+  const conflict = submit.error instanceof ApiError && submit.error.errorResponse.error === "cma_creation_idempotency_conflict";
+  return { board, form, target, select, submit, view, show, back, reopen, conflict, limited: useRetryAfter(submit.error) };
 }
