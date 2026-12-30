@@ -600,6 +600,48 @@ decision transaction consumes the request once before calling CMA outside the
 transaction. If the response is uncertain, refresh current status before a
 fresh decision. Erasure removes the receipt and the encrypted request.
 
+**New CMA agent in an existing workspace.** The [form](05-frontend-ui.md#personal-cma-links)
+has one exception to the live browser requirement. A signed-in, non-viewer
+member confirms creation and one owner-only permission. The account pays in CMA.
+The workspace shows progress. A private chat titled `New agent: <name>`
+records the setup without opening or starting a NyxBot turn. The form uses the
+[creation routes](../API.md#nyxbot-notifications), Workspaces, workspace setup,
+personal CMA links and `assistant:workspace-cma-agent-create-v1`. A new Sandbox
+also requires the personal Sandboxes switch.
+
+The existing leased job uses a distinct `cma_create` pointer. It seals the
+person, workspace and membership, connection decision, deployment and runtime,
+name, exact prompt, rules, duration, owner access, payer, place, creation bytes,
+nonce and confirmation time. A permanent owner and form key receipt prevents a
+second job. The worker connects only as reviewed. Its next step submits
+[agent creation](12-cma-sessions.md#sandbox-trust-confirmation-and-stranded-requests) and observes one operation.
+Only the resulting ID can receive permission. A matching name or an early ID
+cannot identify success. No model, app, key or ordinary setup proposal can
+authorize the worker to grant access.
+
+The job stores the confirming session ID. Before each call, check the live
+session, including revocation and MFA. Recheck the exact agent and active
+workspace after mapping, including owner, name, rules, deletion, parent,
+membership, role, deployment, runtime, connection and switches. On change or
+loss of session require the signed-in owner to review current details.
+Automatic permission expires 30 minutes after confirmation, including time
+waiting for CMA sign-in. Creation continues. A fresh decision binds the
+current session and review to this job. It can acknowledge an active grant.
+
+Immediately before granting access, the worker conditionally spends the
+confirmation once under the live lease, owner and session fences. This write
+starts the chosen duration, in whole UTC seconds. Cancellation or failure
+that wins first prevents the grant. After spend use read-back only. Require
+the same active owner grant, agent, workspace, mapping version and expiry.
+An uncertain result cannot authorize another send. Ready requires the current
+grant and one active, enabled owner-only registration for the same member,
+runtime and share with an affirmative start check and no obstacles.
+
+The job expires after 24 hours. Terminal records remain for seven days.
+Cancellation withdraws unspent consent before asking CMA to cancel. Creation
+may finish after allocation. Cancellation never deletes an agent or disconnects
+CMA. Once dispatch wins, use the existing stop and unlink controls.
+
 Setup with `assistant:workspace-cma-setup-v1` accepts a personal CMA inventory
 ID. Resolve it in the CMA inventory even when it matches a local specialist ID.
 Confirming an agent in the diagram approves its place on the team. After

@@ -636,6 +636,17 @@ The inspector reports these distinctions and guidance. Checked against CMA
 creation identity/absence contract is tracked in ChronoAIProject/cma#2354;
 NyxID cannot safely force-release these rows.
 
+The [workspace form](14-guild.md#personal-cma-agents) sends the sealed named
+agent request without an initial message. It either omits both parent fields
+for a new Sandbox or sends only the selected CMA `workspace_id`. The same
+dispatch registry and Sandbox journal apply. Recover covered unknowns by the
+existing outcome lookup. For a direct parent an active, uncancelled worker
+can replay the identical bytes and step key after a lost reply. POST 202 pins
+the operation ID. A stored POST 200 requires `ready`, while a lifecycle GET
+requires `succeeded` for that exact operation. A failed receipt cannot supply
+a grant target. Poll at increasing intervals up to 60 seconds. Credential
+waits keep the same operation and never extend the form's permission.
+
 When the exact Agent creation operation reports `waiting_for_connection`
 and `connection.services` includes `cma-credentials`, the held, still-creating
 Sandbox includes `setup_requirement: { "kind": "cma_credentials", "login_url": "https://cma.example/auth/login" }`

@@ -1179,6 +1179,29 @@ and refresh the board on success or a stale revision.
 
 ### Personal CMA links
 
+The [new agent form](14-guild.md#personal-cma-agents) asks for a name, system
+prompt, explicit rules and 1, 7, 14 or 30 days. Offer a new Sandbox first when
+available. Before confirmation show both the NyxID Sandbox place and CMA usage,
+for example “You use 5 of 8 CMA Sandboxes. Paused ones count too.” If the
+NyxID place is taken, say so and offer existing Sandboxes. A missing CMA count
+blocks only a new Sandbox. Link to the catalog management address.
+
+Use **In an existing Sandbox** with the Sandbox name. Load its places on
+expansion. Append the place name if there are several. Reserve “workspace”
+for the team. Say “Agents in the same Sandbox share its files.” A paused
+Sandbox can start again. Never change the selection silently. Keep
+**Use one I already have** below the form.
+
+Explain who pays, owner-only assignment, the connection change if any, the
+rules and chat visibility below. Permission lasts from grant. Unlinking
+leaves the agent in CMA. Keep one request key per submission across retries.
+Keep progress in the workspace with elapsed time, observed phase and cancel.
+Use “Creation may still finish in CMA” when cancellation is uncertain.
+For sign-in open the supplied login link on a click and keep polling the same
+job automatically. After a failed credential refusal keep the form filled and
+say “Sign in to CMA once, then create the agent again.” Show a fresh review
+when requested. A long sign-in can use up the 30 minutes for permission.
+
 When [personal CMA links](14-guild.md#personal-cma-agents) are enabled,
 **Add an agent** offers **CMA agent**. Show the current rule set and require
 explicit agreement, with a choice of 1, 7, 14 or 30 days and the expiry date.
