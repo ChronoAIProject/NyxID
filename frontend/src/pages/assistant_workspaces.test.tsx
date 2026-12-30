@@ -198,6 +198,7 @@ beforeEach(() => {
       { id: member.slice(0, -1) + "1", display_name: "Former", active: false },
     ] });
     if (view === "identity") return Response.json(member);
+    if (view === "work_stats") return Response.json({ status: "ok", items: [], next_cursor: null });
     if (view === "invitations") return Response.json({items:[link]});
     if (view === "connections" && worker) return Response.json({items:[{runtime_id:agent.runtime_id, delivery_state:"healthy", scopes:["work_create","work_perform","agents_manage"]}]});
     if (view === "workspace") return Response.json({...place,coordinator: agent.id,nyxid_runtime:agent.runtime_id,spend_unit:"credit"});
@@ -4853,9 +4854,10 @@ const singleStat = { ...finishedStats, id: department.id, name: department.name,
 it("groups finished tasks independently of costs and keeps the period across pages", async () => {
   const calls = activityPage((view, params) => {
     if (view !== "work_stats") return;
-    if (params.has("cursor")) return Response.json({ items: [{ ...finishedStats, id: "unattributed", name: "",
-      completed: 2, timed: 0, mean_ms: null, median_ms: null }] });
-    return Response.json(params.get("by") === "department" ? { items: [singleStat] } : { items: [finishedStats], next_cursor: "next" });
+    if (params.has("cursor")) return Response.json({ status: "ok", items: [{ ...finishedStats, id: "unattributed", name: "",
+      completed: 2, timed: 0, mean_ms: null, median_ms: null }], next_cursor: null });
+    return Response.json(params.get("by") === "department" ? { status: "ok", items: [singleStat], next_cursor: null }
+      : { status: "ok", items: [finishedStats], next_cursor: "next" });
   });
   const panel = within(await screen.findByRole("region", { name: "Finished tasks" }));
   expect(await panel.findByText("2 h 15 min")).toBeVisible();
@@ -4894,16 +4896,26 @@ it("groups finished tasks independently of costs and keeps the period across pag
 });
 
 it.each([
-  [404, "This report isn’t available yet."],
-  [503, "This report isn’t available yet."],
-  [422, "Too many tasks. Choose a shorter period."],
-  [200, "No finished tasks in this period."],
+  ["unavailable", "This report isn’t available yet."],
+  ["range_too_large", "Too many tasks. Choose a shorter period."],
+  ["ok", "No finished tasks in this period."],
 ] as const)("explains the finished task report response %s without hiding events", async (status, text) => {
   activityPage(view => view === "work_stats"
-    ? Response.json(status === 200 ? { items: [] } : { error: status === 422 ? "range_too_large" : "unavailable" }, { status })
+    ? Response.json(status === "ok" ? { status, items: [], next_cursor: null } : { status })
     : undefined);
   expect(await screen.findByText(text)).toBeVisible();
   expect(screen.getByRole("heading", { name: "Events" })).toBeVisible();
+});
+
+it("clears earlier figures if a continuation returns an oversized report", async () => {
+  activityPage((view, params) => view === "work_stats" ? Response.json(params.has("cursor")
+    ? { status: "range_too_large" } : { status: "ok", items: [finishedStats], next_cursor: "more" }) : undefined);
+  const panel = within(await screen.findByRole("region", { name: "Finished tasks" }));
+  expect(await panel.findByText("2 h 15 min")).toBeVisible();
+  await userEvent.click(panel.getByRole("button", { name: "Load more" }));
+  expect(await panel.findByText("Too many tasks. Choose a shorter period.")).toBeVisible();
+  expect(panel.queryByText("2 h 15 min")).toBeNull();
+  expect(panel.queryByText("No finished tasks in this period.")).toBeNull();
 });
 
 it.each(["graph", "tree"])("shares the two weekly reports across the Team %s", async mode => {
@@ -4913,7 +4925,7 @@ it.each(["graph", "tree"])("shares the two weekly reports across the Team %s", a
   onTestFinished(() => { vi.unstubAllGlobals(); });
   mapResponses((view, params) => {
     if (view === "team") return mapTeam;
-    if (view === "work_stats") return { items: [params.get("by") === "agent" ? finishedStats : singleStat] };
+    if (view === "work_stats") return { status: "ok", items: [params.get("by") === "agent" ? finishedStats : singleStat], next_cursor: null };
   });
   show();
   const times = await screen.findAllByText(/Average time · 2 h 15 min/);
@@ -4939,9 +4951,9 @@ it("keeps Team usable without inventing zeroes for missing or unavailable totals
   mapResponses((view, params) => {
     if (view === "team") return mapTeam;
     if (view !== "work_stats") return;
-    if (params.get("by") === "department") return Response.json({}, { status: 503 });
+    if (params.get("by") === "department") return { status: "unavailable" };
     const items = Array.from({ length: 31 }, (_, n) => ({ ...finishedStats, id: "agt_" + String(n + 10).padStart(26, "0") }));
-    return { items: [...items, finishedStats], next_cursor: "more" };
+    return { status: "ok", items: [...items, finishedStats], next_cursor: "more" };
   });
   show();
   expect(await screen.findByText(/This report isn’t available yet/)).toBeVisible();
