@@ -1,3 +1,5 @@
+mod refusals;
+
 use super::*;
 use crate::{
     handlers::assistant_workspaces as http,
@@ -147,7 +149,7 @@ impl Case {
         let raw = RawValue::from_string(json!({"requests":requests}).to_string()).unwrap();
         post(&self.state, &self.app, Some("same"), Some(&raw)).await
     }
-    async fn reject(&self, requests: Value, path: &str) {
+    async fn reject(&self, requests: Value, path: &str) -> Value {
         let raw = RawValue::from_string(json!({"requests":requests}).to_string()).unwrap();
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("idempotency-key", "same".parse().unwrap());
@@ -164,6 +166,7 @@ impl Case {
             .unwrap();
         let reply: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(reply["problems"][0]["path"], path);
+        reply
     }
     async fn start(&self, requests: Value) -> String {
         let saved = self.submit(requests).await.unwrap();
@@ -435,6 +438,84 @@ async fn hidden_review_text_is_rejected_with_safe_field_paths() {
 }
 
 #[tokio::test]
+async fn request_body_problems_name_only_contract_fields_and_expectations() {
+    let c = Case::new().await;
+    let department = json!({"operation":"createDepartment","workspace_id":WS});
+    let rotate = json!({"operation":"rotateRuntimeSecret","runtime_id":RT});
+    for (mut entry, body, field, kind) in [
+        (
+            create(),
+            json!({"name":"private-value"}),
+            "delivery",
+            "object",
+        ),
+        (
+            create(),
+            json!({"name":"private-value","delivery":{"type":"push"}}),
+            "delivery.url",
+            "string",
+        ),
+        (
+            rotate,
+            json!({"overlap_seconds":"private-value"}),
+            "overlap_seconds",
+            "integer",
+        ),
+        (connect(), json!({}), "scopes", "array"),
+        (
+            department,
+            json!({"name":"private-value","routing":"open"}),
+            "leader",
+            "object",
+        ),
+        (
+            update(),
+            json!({"members":"private-value"}),
+            "members",
+            "array",
+        ),
+        (
+            update(),
+            json!({"limits":{"max_depth":"private-value"}}),
+            "limits.max_depth",
+            "integer",
+        ),
+        (update(), json!({"name":""}), "name", "string"),
+        (
+            update(),
+            json!({"routing":"private-value"}),
+            "routing",
+            "string",
+        ),
+    ] {
+        entry["body"] = body;
+        let path = format!("requests[1].body.{field}");
+        let reply = c.reject(json!([create(), entry]), &path).await;
+        assert_eq!(reply["problems"][0]["expected"]["type"], kind, "{field}");
+        assert!(!reply.to_string().contains("private-"));
+    }
+    let mut entry = create();
+    entry["body"]["delivery"] = json!({"type":"private-value"});
+    let reply = c
+        .reject(json!([entry]), "requests[0].body.delivery.type")
+        .await;
+    assert_eq!(
+        reply["problems"][0]["expected"]["enum"],
+        json!(["push", "stream"])
+    );
+    let mut entry = create();
+    entry["body"]["private-key"] = json!("private-value");
+    let reply = c.reject(json!([entry]), "requests[0].body").await;
+    assert!(!reply.to_string().contains("private-"));
+    assert!(
+        reply["problems"][0]["expected"]["allowed_fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("delivery"))
+    );
+}
+
+#[tokio::test]
 async fn disabled_deployment_bad_targets_and_forward_references_do_not_stage() {
     let mut c = Case::new().await;
     for bad in [
@@ -450,7 +531,10 @@ async fn disabled_deployment_bad_targets_and_forward_references_do_not_stage() {
         json!([{"operation":"updateDepartment","department_id":DEPT,"workspace_id":WS,"body":{}}]),
     ] {
         assert!(
-            matches!(c.submit(bad.clone()).await, Err(Error::Plan { .. })),
+            matches!(
+                c.submit(bad.clone()).await,
+                Err(Error::Plan { .. } | Error::RequestBody { .. })
+            ),
             "{bad}"
         );
     }

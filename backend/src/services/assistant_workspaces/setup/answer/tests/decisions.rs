@@ -171,7 +171,7 @@ async fn accepting_the_named_part_reviews_the_owners_exact_words_once() {
             "owner_confirmation_required"
         );
     }
-    let shown = cards(&f.state, &f.owner, &f.row.id).await.unwrap();
+    let shown = cards(&f.state, &f.row).await.unwrap();
     assert_eq!(shown.len(), 1);
     let text = shown[0]["text"].as_str().unwrap();
     for s in [
@@ -238,12 +238,7 @@ async fn two_workspaces_name_matching_decisions_after_an_empty_page_and_never_de
     let mut wrong = args();
     wrong["workspace_id"] = json!(OTHER);
     assert!(Box::pin(prepare(&f.state, &f.chat, &wrong)).await.is_err());
-    assert!(
-        cards(&f.state, &f.owner, &f.row.id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(cards(&f.state, &f.row).await.unwrap().is_empty());
     assert!(parse("ok").is_none());
     f.state.db.drop().await.unwrap();
 }
@@ -339,12 +334,7 @@ async fn guests_groups_automations_and_quoted_input_cannot_propose_a_decision() 
     }
     assert!(server.received_requests().await.unwrap().is_empty());
     assert!(Box::pin(prepare(&f.state, &f.chat, &args())).await.is_err());
-    assert!(
-        cards(&f.state, &f.owner, &f.row.id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(cards(&f.state, &f.row).await.unwrap().is_empty());
     db.drop().await.unwrap();
 }
 

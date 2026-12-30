@@ -371,23 +371,22 @@ pub(crate) async fn human(
     request: Request,
 ) -> Result<Value> {
     let actor = Actor::Human(person);
-    // A specialist thread can only have answer reviews. Do not grant the
-    // setup inventory or other proposals through the answer-only path.
-    if let Request::List(conversation) = &request
-        && state
+    let thread = if let Request::List(conversation) = &request {
+        state
             .db
-            .collection::<Document>(assistant_conversation::COLLECTION_NAME)
-            .find_one(doc! {"_id":conversation,"user_id":actor.owner(),"role":"subagent"})
-            .projection(doc! {"_id":1})
+            .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+            .find_one(doc! {"_id":conversation,"user_id":actor.owner()})
             .await?
-            .is_some()
-    {
+    } else {
+        None
+    };
+    if let Some(thread) = thread.as_ref().filter(|t| t.is_subagent()) {
         person.admit(state).await?;
         person.revalidate(state).await?;
         if !crate::services::guild::registration::enabled(&state.db, &actor.owner()).await? {
             return Err(Error::Refused);
         }
-        let answers = Box::pin(answer::cards(state, &actor.owner(), conversation)).await?;
+        let answers = Box::pin(answer::cards(state, thread)).await?;
         person.revalidate(state).await?;
         return Ok(json!({"proposals":[],"answers":answers}));
     }
@@ -424,8 +423,10 @@ pub(crate) async fn human(
                 other => other?,
             }
             if answer::enabled(state) {
-                list["answers"] =
-                    json!(Box::pin(answer::cards(state, &owner, &conversation)).await?);
+                list["answers"] = match &thread {
+                    Some(thread) => json!(Box::pin(answer::cards(state, thread)).await?),
+                    None => json!([]),
+                };
             }
             if runner_client(state).is_ok()
                 && let Some(button) =

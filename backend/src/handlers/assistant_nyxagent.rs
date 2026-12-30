@@ -3643,22 +3643,13 @@ async fn turns_inner(
     if !input.attachment_ids.is_empty() || input.retry_of.is_some() {
         super::login_client_context::require_first_party_human(&auth)?;
     }
-    // Ownership is checked before provisioning or touching a credential.
-    let org_access = if let Some(id) = &input.conversation_id {
-        engine::get_public_authorized(&state.db, &user_id, id)
-            .await?
-            .1
-    } else {
-        None
-    };
     if let Some((id, reply)) =
         crate::services::assistant_workspaces::setup::answer::parse(&input.text)
     {
         use crate::services::assistant_workspaces::{Person, setup::answer};
         let person = Person::authenticated(&auth)?;
         let Some(conversation) = input.conversation_id.as_deref().filter(|_| {
-            org_access.is_none()
-                && input.attachment_ids.is_empty()
+            input.attachment_ids.is_empty()
                 && input.retry_of.is_none()
                 && input.acknowledgement_id.is_none()
         }) else {
@@ -3679,6 +3670,14 @@ async fn turns_inner(
             },
         ))));
     }
+    // Ownership is checked before provisioning or touching a credential.
+    let org_access = if let Some(id) = &input.conversation_id {
+        engine::get_public_authorized(&state.db, &user_id, id)
+            .await?
+            .1
+    } else {
+        None
+    };
     // A full set of running replies queues the turn rather than refusing it.
     let permit = state.direct_chat_limiter.admit(&user_id).await?;
     let policy = parts.extensions.get::<BillingRoutePolicy>().copied();

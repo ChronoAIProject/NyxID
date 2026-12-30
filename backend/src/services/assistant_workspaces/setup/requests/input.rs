@@ -55,6 +55,27 @@ fn reviewable(value: &Value) -> bool {
     }
 }
 
+// Creation omits absent options. Rotation preserves a null overlap,
+// and updates use null to clear limits.
+fn omit_nulls(spec: &mut Value) {
+    if let Some([choice, null]) = spec["anyOf"].as_array().map(Vec::as_slice)
+        && null["type"] == "null"
+    {
+        *spec = choice.clone();
+    }
+    if let Some([kind, null]) = spec["type"].as_array().map(Vec::as_slice)
+        && null == "null"
+    {
+        spec["type"] = kind.clone();
+    }
+    if let Some(fields) = spec.get_mut("properties").and_then(Value::as_object_mut) {
+        fields.values_mut().for_each(omit_nulls);
+    }
+    if let Some(choices) = spec.get_mut("oneOf").and_then(Value::as_array_mut) {
+        choices.iter_mut().for_each(omit_nulls);
+    }
+}
+
 impl Target {
     pub(super) fn operation(&self) -> &'static str {
         match self {
@@ -66,8 +87,51 @@ impl Target {
         }
     }
 
+    fn body_problem(&self, index: usize, body: &Value, field: &str) -> Error {
+        let mut generator = schemars::generate::SchemaSettings::default()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator();
+        let mut spec: Value = match self {
+            Self::CreateRuntime {} => generator.subschema_for::<CreateRuntime>(),
+            Self::RotateRuntimeSecret { .. } => generator.subschema_for::<RotateSecret>(),
+            Self::PutConnection { .. } => generator.subschema_for::<PutConnection>(),
+            Self::CreateDepartment { .. } => generator.subschema_for::<CreateDepartment>(),
+            Self::UpdateDepartment { .. } => generator.subschema_for::<UpdateDepartment>(),
+        }
+        .into();
+        if matches!(self, Self::CreateRuntime {} | Self::CreateDepartment { .. }) {
+            omit_nulls(&mut spec);
+        }
+        let (field, reason) = if field == "body" || (field == "body.limits" && reviewable(body)) {
+            schema::shape_error(body, &spec)
+        } else {
+            (
+                field.trim_start_matches("body.").to_owned(),
+                "invalid_value",
+            )
+        };
+        let mut path = format!("requests[{index}].body");
+        if !field.is_empty() {
+            path.push('.');
+            path.push_str(&field);
+        }
+        let mut expected = schema::expectation(&spec, &field, body);
+        if let Some(types) = expected["type"].as_array() {
+            expected["type"] = types[0].clone();
+        }
+        if field == "scopes" {
+            expected["items"] = schema::expectation(&spec, "scopes[]", body);
+        }
+        Error::RequestBody {
+            path,
+            reason,
+            expected,
+        }
+    }
+
     fn validate(&self, body: &Value) -> std::result::Result<(), &'static str> {
-        for (key, value) in body.as_object().ok_or("body")? {
+        let fields = body.as_object().ok_or("body")?;
+        for (key, value) in fields {
             if !reviewable(value) {
                 return Err(match key.as_str() {
                     "name" => "body.name",
@@ -163,7 +227,7 @@ impl Target {
                 let v: CreateDepartment =
                     serde_json::from_value(body.clone()).map_err(|_| "body")?;
                 if v.leader.agent().is_none() {
-                    return Err("body.leader");
+                    return Err("body.leader.type");
                 }
                 if v.routing == Routing::Unknown {
                     return Err("body.routing");
@@ -180,7 +244,7 @@ impl Target {
                     .as_ref()
                     .is_some_and(|leader| leader.agent().is_none())
                 {
-                    return Err("body.leader");
+                    return Err("body.leader.type");
                 }
                 if v.routing == Some(Routing::Unknown) {
                     return Err("body.routing");
@@ -192,11 +256,13 @@ impl Target {
             }
         };
         // Several nested contract readers ignore unknown fields or accept future enum values.
-        if !body
-            .as_object()
-            .is_some_and(|fields| fields.iter().all(|(k, v)| checked.get(k) == Some(v)))
-        {
-            return Err("body");
+        for (key, value) in fields {
+            if checked.get(key) != Some(value) {
+                return Err(match (self, key.as_str()) {
+                    (Self::CreateDepartment { .. }, "extensions") => "body.extensions",
+                    _ => "body",
+                });
+            }
         }
         for (field, max, path) in [
             ("description", 2000, "body.description"),
@@ -287,8 +353,7 @@ pub(super) fn entries(requests: Vec<Value>) -> Result<Vec<Entry>> {
             let body = request
                 .as_object_mut()
                 .and_then(|r| r.remove("body"))
-                .filter(Value::is_object)
-                .ok_or_else(|| invalid("body"))?;
+                .unwrap_or_default();
             let target: Target =
                 serde_json::from_value(request).map_err(|_| invalid("operation"))?;
             if let Target::UpdateDepartment { department_id, .. } = &target
@@ -296,7 +361,13 @@ pub(super) fn entries(requests: Vec<Value>) -> Result<Vec<Entry>> {
             {
                 return Err(invalid("department_id"));
             }
-            target.validate(&body).map_err(invalid)?;
+            target.validate(&body).map_err(|field| {
+                if field.starts_with("body") {
+                    target.body_problem(i, &body, field)
+                } else {
+                    invalid(field)
+                }
+            })?;
             let mut review = json!({});
             if let Target::PutConnection {
                 runtime_id: RuntimeRef::External { external_id },

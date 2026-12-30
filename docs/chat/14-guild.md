@@ -932,6 +932,18 @@ Require Workspaces, setup, NyxAgent, Guild, the
 [app API](../API.md#workspace-setup-requests) prepares an ordered list for
 one person. No conversation, model turn or agent decision is involved.
 
+For a missing or invalid body field, the app receives its indexed path
+and the operation's type, choices or limits in `expected`. When an optional
+field rejects `null`, the path names the field to omit. An invalid member
+type points to `members[i].type`. For an unknown field the path names the
+containing object and `expected.allowed_fields` lists its fields. The
+response never repeats submitted values or unknown keys.
+
+`rotateRuntimeSecret` accepts `null` for `overlap_seconds`. An unknown
+field alongside it still points to `requests[i].body`. For
+`createDepartment`, a null extension value points to
+`requests[i].body.extensions` without revealing the extension key.
+
 Reject Unicode tag characters (U+E0000 through U+E007F), bidirectional
 formatting controls and control characters other than tabs, carriage returns
 and newlines in reviewed text. Check nested extension keys and values,
@@ -1290,6 +1302,10 @@ or drafts from them. Only explicit grants let another person read a template.
 The engineering example comes from the [development team](#development-team)
 plan. Saving a copy leaves the built-in example unchanged.
 
+When a draft call includes both a template and a plan, the tool asks for
+only `template_id` and `version` first. Use `nyxid__revise_workspace` to
+change the resulting draft.
+
 Only an active workspace owner or administrator can prepare a copy from
 workspace data. Read the roster and active departments, preserving each
 lead as a member of its parent department. Copy roles and working rules.
@@ -1523,6 +1539,11 @@ A question notice carries a Q code for seven days. It holds no decision.
 Accept a space, newline, colon or comma immediately after the code and
 keep everything after that separator verbatim. On expiry link back to the
 question, or to Workspaces if the record has gone.
+
+If an otherwise private NyxBot chat has a report target, a run ID or
+additional delivery destinations, a browser reply with a code records
+only the expired confirmation notice. It neither confirms nor sends an
+answer. Dedicated execution threads and automated chats remain excluded.
 
 In the app or a verified private owner channel,
 `nyxid__workspace_answer` with `{}` lists open questions, reviews, routing

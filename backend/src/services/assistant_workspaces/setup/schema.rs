@@ -261,6 +261,14 @@ pub(in crate::services::assistant_workspaces) fn issue(
 
 // Walk only the failed branch of the same schema used by native dispatch.
 pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
+    if name == "draft_workspace" && args.get("template_id").is_some() && args.get("plan").is_some()
+    {
+        return json!({
+            "error":"invalid", "path":"arguments", "reason":"unknown_field",
+            "expected":{"allowed_fields":["template_id","version"]},
+            "fix":"Send only template_id and version to open the draft. Then use nyxid__revise_workspace to change it."
+        });
+    }
     let spec = if matches!(name, "draft_workspace" | "revise_workspace") {
         plan_spec(name, args["plan"].get("workspace_id").is_some())
     } else {
@@ -285,35 +293,7 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
     if !path.is_empty() && !path.starts_with("plan.") && schema["properties"].get(path).is_none() {
         item = &item["properties"]["plan"];
     }
-    for field in path.split('.').filter(|s| !s.is_empty()) {
-        if let Some((key, _)) = field.split_once('[') {
-            item = &item["properties"][key]["items"];
-        } else {
-            item = &item["properties"][field];
-        }
-    }
-    let mut expected = json!({});
-    for key in [
-        "type",
-        "description",
-        "enum",
-        "pattern",
-        "minLength",
-        "maxLength",
-        "maxItems",
-        "minItems",
-        "minimum",
-        "required",
-        "uniqueItems",
-    ] {
-        if let Some(v) = item.get(key) {
-            expected[key] = v.clone();
-        }
-    }
-    if let Some(fields) = item["properties"].as_object() {
-        expected["allowed_fields"] = json!(fields.keys().collect::<Vec<_>>());
-    }
-    reply["expected"] = expected;
+    reply["expected"] = expectation(item, path, &Value::Null);
     if path.is_empty() {
         reply["path"] = json!("arguments");
     }
@@ -379,6 +359,114 @@ pub(super) fn diagnostic(name: &str, path: &str, reason: &str) -> Value {
     reply
 }
 
+fn tagged_variants(item: &Value) -> Option<&[Value]> {
+    let choices = item["oneOf"].as_array()?;
+    (!choices.is_empty()
+        && choices
+            .iter()
+            .all(|v| v["properties"]["type"]["const"].is_string()))
+    .then_some(choices)
+}
+
+fn matching_variant<'a>(choices: &'a [Value], value: &Value) -> Option<&'a Value> {
+    let tag = value["type"].as_str()?;
+    choices
+        .iter()
+        .find(|v| v["properties"]["type"]["const"] == tag)
+}
+
+fn tag_schema(choices: &[Value]) -> Value {
+    let tags = choices
+        .iter()
+        .map(|v| &v["properties"]["type"]["const"])
+        .collect::<Vec<_>>();
+    json!({"type":"string","enum":tags})
+}
+
+pub(super) fn expectation(mut item: &Value, path: &str, mut value: &Value) -> Value {
+    for field in path.split('.').filter(|s| !s.is_empty()) {
+        if let Some((key, index)) = field.split_once('[') {
+            item = &item["properties"][key]["items"];
+            value = index
+                .trim_end_matches(']')
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| value[key].get(i))
+                .unwrap_or(&Value::Null);
+        } else if field == "type"
+            && let Some(choices) = tagged_variants(item)
+        {
+            return tag_schema(choices);
+        } else {
+            item = &item["properties"][field];
+            value = &value[field];
+        }
+        if let Some(choices) = tagged_variants(item)
+            && let Some(variant) = matching_variant(choices, value)
+        {
+            item = variant;
+        }
+    }
+    let mut expected = json!({});
+    for key in [
+        "type",
+        "description",
+        "enum",
+        "pattern",
+        "minLength",
+        "maxLength",
+        "maxItems",
+        "minItems",
+        "minimum",
+        "maximum",
+        "const",
+        "required",
+        "uniqueItems",
+    ] {
+        if let Some(v) = item.get(key) {
+            expected[key] = v.clone();
+        }
+    }
+    if let Some(fields) = item["properties"].as_object() {
+        expected["allowed_fields"] = json!(fields.keys().collect::<Vec<_>>());
+    }
+    if let Some(choices) = tagged_variants(item) {
+        let fields: std::collections::BTreeSet<_> = choices
+            .iter()
+            .filter_map(|v| v["properties"].as_object())
+            .flat_map(|p| p.keys())
+            .collect();
+        let mut required = choices[0]["required"].clone();
+        if let Some(keys) = required.as_array_mut() {
+            for choice in &choices[1..] {
+                keys.retain(|key| {
+                    choice["required"]
+                        .as_array()
+                        .is_some_and(|other| other.contains(key))
+                });
+            }
+        }
+        expected["type"] = json!("object");
+        expected["allowed_fields"] = json!(fields);
+        expected["required"] = required;
+        expected["properties"]["type"] = tag_schema(choices);
+    } else if let Some(choices) = item["oneOf"].as_array()
+        && choices.iter().all(|v| v["type"] == "string")
+    {
+        let values = choices
+            .iter()
+            .flat_map(|v| {
+                v.get("const")
+                    .into_iter()
+                    .chain(v["enum"].as_array().into_iter().flatten())
+            })
+            .collect::<Vec<_>>();
+        expected["type"] = json!("string");
+        expected["enum"] = json!(values);
+    }
+    expected
+}
+
 // Parse the typed request first (including duplicate field rejection). Only
 // inspect a rejected document to locate a schema-owned label, never the
 // decoder message, an unknown key, or any supplied text.
@@ -422,6 +510,21 @@ pub(super) fn shape_error(args: &Value, spec: &Value) -> (String, &'static str) 
                 format!("{path}.{key}")
             }
         };
+        if value.is_object()
+            && let Some(choices) = tagged_variants(spec)
+        {
+            if let Some(choice) = matching_variant(choices, value) {
+                return locate(value, choice, path);
+            }
+            return (
+                field("type"),
+                if value.get("type").is_some() {
+                    "invalid_value"
+                } else {
+                    "missing_field"
+                },
+            );
+        }
         if let (Some(fields), Some(object)) = (spec["properties"].as_object(), value.as_object()) {
             for key in spec["required"]
                 .as_array()

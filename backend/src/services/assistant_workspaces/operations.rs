@@ -69,6 +69,11 @@ pub(crate) enum Error {
     RetryAfter(StatusCode, &'static str, Duration),
     Invalid,
     SpendCeiling(Option<u64>),
+    RequestBody {
+        path: String,
+        reason: &'static str,
+        expected: Value,
+    },
     Plan {
         path: String,
         reason: &'static str,

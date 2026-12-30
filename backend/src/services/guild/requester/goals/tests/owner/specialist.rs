@@ -32,9 +32,7 @@ fn draft() -> Value {
 async fn review(c: &Case) -> String {
     let result = c.ok(ANSWER, &draft()).await;
     assert_eq!(result["status"], "owner_confirmation_required");
-    let cards = Box::pin(answer::cards(&c.state, &c.chat.user_id, &c.thread.id))
-        .await
-        .unwrap();
+    let cards = Box::pin(answer::cards(&c.state, &c.thread)).await.unwrap();
     assert_eq!(cards.len(), 1);
     let text = cards[0]["text"].as_str().unwrap();
     assert!(
@@ -171,7 +169,7 @@ async fn moved_appointment_lost_share_or_membership_blocks_a_pending_answer() {
                 .1
         );
         assert!(
-            Box::pin(answer::cards(&c.state, &c.chat.user_id, &c.thread.id))
+            Box::pin(answer::cards(&c.state, &c.thread))
                 .await
                 .unwrap()
                 .is_empty()
@@ -228,6 +226,27 @@ async fn appointment_never_opens_a_guest_group_shared_event_or_automation_inbox(
                 .unwrap();
         }
         assert_eq!(remote.lock().unwrap().calls, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn coordinator_note_stops_waiting_for_a_blocked_directory() {
+    scenario_with(WORDS, async |c| {
+        let (_server, _) = appoint(c).await;
+        let agent = team::agent(&c.state.db, &c.chat.user_id, &c.chat.agent_id)
+            .await
+            .unwrap();
+        let _held = c.state.guild.as_ref().unwrap().token.lock().await;
+        let start = tokio::time::Instant::now();
+        let note = tokio::time::timeout(
+            Duration::from_secs(5),
+            Box::pin(coordinator::note(&c.state, &c.thread, &agent)),
+        )
+        .await
+        .unwrap();
+        assert!(note.is_none());
+        assert!(start.elapsed() >= Duration::from_secs(3));
     })
     .await;
 }

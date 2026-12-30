@@ -324,7 +324,7 @@ async fn a_wait_and_a_question_give_one_web_code_that_still_works_after_a_telegr
                     .next()
                     .unwrap();
                 assert!(
-                    answer::cards(&c.state, owner, conversation)
+                    answer::cards(&c.state, &c.current().await)
                         .await
                         .unwrap()
                         .is_empty()
