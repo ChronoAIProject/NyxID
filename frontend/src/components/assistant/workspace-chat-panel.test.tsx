@@ -1,7 +1,7 @@
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { id, json, page, wrapper } from "@/hooks/use-assistant-nyxagent-test-fixture";
 import { WorkspacesPage } from "@/pages/assistant_workspaces";
 import { router as appRouter } from "@/router";
@@ -10,6 +10,8 @@ import { useAuthStore } from "@/stores/auth-store";
 vi.mock("./composer-editor", () => import("./composer-editor.test-support"));
 vi.mock("@/hooks/use-media-query", () => ({ useMediaQuery: (query: string) => query === "(min-width: 1152px)" }));
 
+// The panel loads on demand; load it here so slow imports do not use up the wait for the dialog.
+beforeAll(() => import("./workspace-chat-panel"));
 afterEach(cleanup);
 
 const first = "wsp_00000000000000000000000001";
