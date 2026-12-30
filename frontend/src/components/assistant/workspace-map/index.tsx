@@ -15,6 +15,7 @@ import {
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { NativeSelect } from "@/components/ui/native-select";
 import * as schema from "@/schemas/assistant_workspaces";
+import { workStats } from "@/schemas/workspace-activity";
 import { team, waitPage, personalNeeds, workTree, type Named } from "@/schemas/workspace-map";
 import { AssistantButton as Button } from "../ui/button";
 import { DepartmentDialog } from "../workspace-departments";
@@ -23,6 +24,7 @@ import { WorkReview } from "../workspace-reviews";
 import { myAsk, teamModel, type WaitViewer } from "./model";
 import { WorkspaceStop } from "../workspace-stop";
 import { WorkCost } from "../workspace-work";
+import { statsProblem, taskTimes } from "../workspace-activity/format";
 import { TeamDiagram } from "./team";
 import { useMapView } from "./view";
 import { WorkDiagram } from "./work";
@@ -66,6 +68,10 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
   const directory = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam, { staleTime: 0 });
+  const agentStats = useWorkspaceSnapshot({ ...board, view: "work_stats", cacheScope: "team",
+    filters: { by: "agent", limit: String(teamLimit) } }, workStats("agent"), isTeam);
+  const departmentStats = useWorkspaceSnapshot({ ...board, view: "work_stats", cacheScope: "team",
+    filters: { by: "department", limit: String(teamLimit) } }, workStats("department"), isTeam);
   const guild = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage, isTeam);
   const questions = isTeam ? waits.data?.pages.flatMap(p => p.items) ?? [] : [];
@@ -137,6 +143,9 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
   const root = pages.flatMap(p => p.items).find(row => row.id === goal);
   if (goal && !goals.has(goal)) goals.set(goal, root ? root.key + " · " + root.title : t("Goal"));
   const search = { workspace: id, map: mode, item: isTeam ? undefined : item, tree: tree || undefined };
+  const reports = [agentStats, departmentStats];
+  const reportError = reports.find(q => q.isError);
+  const emptyReport = reports.every(q => q.isSuccess && !q.hasNextPage && !q.data.pages[0]?.items.length);
   const toolbar = <>
     <nav aria-label={t("Map view")} className="flex gap-1 rounded-full bg-quiet p-1">
       {(["team", "work"] as const).map(tab =>
@@ -146,6 +155,12 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
           {tab === "team" ? t("Team") : t("Work")}
         </Link>)}
     </nav>
+    {isTeam && <span className="type-secondary text-muted-foreground" role="status">
+      {t("Last 7 days")} · {emptyReport ? t("No finished tasks in this period.") : t("Finished tasks")}
+      {reportError && <> · {statsProblem(reportError.error, problem)}</>}
+      {reports.some(q => q.hasNextPage) && <> · <Link className={`${focus} underline`} to={route}
+        search={{ workspace: id, activity: 1 }}>{t("See Activity for the full report.")}</Link></>}
+    </span>}
     {!isTeam && goals.size > 1 && <div className="order-last w-full md:order-none md:w-60">
       <NativeSelect aria-label={t("Goal")} value={goal} onChange={e => void navigate({ to: route, search: { ...search, item: e.target.value } })}>
         {[...goals].map(([key, text]) => <option key={key} value={key}>{text}</option>)}
@@ -174,11 +189,24 @@ export default function WorkspaceMap({ board, refused, workspace, organization, 
     const model = teamModel(visible, directory.rows.slice(0, teamLimit), work.rows, questions, viewer, who, label,
       workspace.nyxid_runtime, needs?.rows, contact ? { id: contact, name: labels.people.get(contact) } : undefined, now);
     const { agents, tasks } = model;
+    const totals = new Map(reports.flatMap(q => q.isSuccess ? q.data.pages[0]!.items : []).map(row => [row.id, row]));
+    function stats(key: string) {
+      const report = agents.has(key) ? agentStats : departmentStats;
+      const row = totals.get(key);
+      if (!report.isSuccess || (!row && report.hasNextPage)) return null;
+      const times = row && taskTimes(row);
+      return <span className="block type-secondary tabular-nums text-text-secondary text-pretty">
+        {t("{{total}} finished", { total: row?.completed ?? 0 })}
+        {times?.timed && <> · {times.timed}</>}
+        {times?.time && <> · <span className="inline-block max-w-full">{times.label} · {times.time}</span></>}
+      </span>;
+    }
     for (const card of model.data.agents) {
       const row = directoryById.get(card.id);
       if (row && !row.enabled && !agents.get(card.id)?.enabled) card.activity = { tone: "paused", text: offMessage(row) };
     }
-    return <TeamDiagram owners={labels.lines} data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
+    return <TeamDiagram owners={labels.lines} stats={emptyReport ? undefined : stats}
+      data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
       incomplete={incomplete || model.incomplete || needs?.partial}
       empty={!groups.hasNextPage && !model.incomplete && <div className="flex flex-wrap items-center justify-center gap-3 px-3 pb-4 type-secondary text-text-tertiary">
         {agents.size ? t("No departments yet.") : workspace.stopped ? t("No agents in this workspace.") : t("No agents yet. Open List to see how to add one.")}

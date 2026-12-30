@@ -4845,14 +4845,123 @@ function activityPage(change?: (v: string, params: URLSearchParams) => Response 
   return (view: string) => requests.filter(p => p.get("view") === view);
 }
 
+const finishedStats = { id: agent.id, name: agent.name, completed: 4, timed: 3, failed: 2, canceled: 1, rejected: 0,
+  mean_ms: 8_100_000.5, median_ms: 180_000 };
+const singleStat = { ...finishedStats, id: department.id, name: department.name,
+  completed: 1, timed: 1, mean_ms: 60_000, median_ms: 60_000 };
+
+it("groups finished tasks independently of costs and keeps the period across pages", async () => {
+  const calls = activityPage((view, params) => {
+    if (view !== "work_stats") return;
+    if (params.has("cursor")) return Response.json({ items: [{ ...finishedStats, id: "unattributed", name: "",
+      completed: 2, timed: 0, mean_ms: null, median_ms: null }] });
+    return Response.json(params.get("by") === "department" ? { items: [singleStat] } : { items: [finishedStats], next_cursor: "next" });
+  });
+  const panel = within(await screen.findByRole("region", { name: "Finished tasks" }));
+  expect(await panel.findByText("2 h 15 min")).toBeVisible();
+  expect(panel.getByText("3 min")).toBeVisible();
+  expect(panel.getByText("3 timed")).toBeVisible();
+  expect(panel.getByText("4")).toBeVisible();
+  for (const [label, value] of [["Failed", "2"], ["Canceled", "1"], ["Rejected", "0"]] as const) {
+    expect(panel.getByText(label, { selector: "dt" }).nextElementSibling).toHaveTextContent(value);
+  }
+  expect(panel.getByLabelText("Task period")).toHaveDisplayValue("Last 7 days");
+  const latest = () => Object.fromEntries(calls("work_stats").at(-1)!);
+  expect(latest()).toMatchObject({ by: "agent", workspace });
+  await userEvent.selectOptions(panel.getByLabelText("Task period"), "30");
+  await userEvent.click(await panel.findByRole("button", { name: "Load more" }));
+  expect(await panel.findByText("Unattributed")).toBeVisible();
+  expect(panel.getByText("No time recorded")).toBeVisible();
+  expect(latest()).toMatchObject({ by: "agent", cursor: "next", from: daysAgo(29).slice(0, 10), to: daysAgo(0).slice(0, 10) });
+  await userEvent.selectOptions(panel.getByLabelText("Group by"), "department");
+  expect(await panel.findByText("1 min")).toBeVisible();
+  expect(panel.getByText("Time taken")).toBeVisible();
+  expect(panel.queryByText("Average time")).toBeNull();
+  expect(latest()).not.toHaveProperty("cursor");
+  await userEvent.selectOptions(panel.getByLabelText("Task period"), "all");
+  expect(latest()).toMatchObject({ by: "department", all: "true" });
+  expect(latest()).not.toHaveProperty("from");
+  await userEvent.selectOptions(panel.getByLabelText("Task period"), "custom");
+  const before = calls("work_stats").length;
+  fireEvent.change(panel.getByLabelText("From"), { target: { value: "2026-04-05" } });
+  fireEvent.change(panel.getByLabelText("To"), { target: { value: "2026-04-04" } });
+  expect(calls("work_stats")).toHaveLength(before);
+  fireEvent.change(panel.getByLabelText("To"), { target: { value: "2026-04-05" } });
+  await waitFor(() => expect(latest()).toMatchObject({ from: "2026-04-05", to: "2026-04-05" }));
+  expect(latest()).not.toHaveProperty("all");
+  expect(calls("usage")).toHaveLength(4);
+  expect(calls("activity")).toHaveLength(1);
+});
+
+it.each([
+  [404, "This report isn’t available yet."],
+  [503, "This report isn’t available yet."],
+  [422, "Too many tasks. Choose a shorter period."],
+  [200, "No finished tasks in this period."],
+] as const)("explains the finished task report response %s without hiding events", async (status, text) => {
+  activityPage(view => view === "work_stats"
+    ? Response.json(status === 200 ? { items: [] } : { error: status === 422 ? "range_too_large" : "unavailable" }, { status })
+    : undefined);
+  expect(await screen.findByText(text)).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Events" })).toBeVisible();
+});
+
+it.each(["graph", "tree"])("shares the two weekly reports across the Team %s", async mode => {
+  location.map = "team";
+  if (mode === "tree") location.tree = true;
+  vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  onTestFinished(() => { vi.unstubAllGlobals(); });
+  mapResponses((view, params) => {
+    if (view === "team") return mapTeam;
+    if (view === "work_stats") return { items: [params.get("by") === "agent" ? finishedStats : singleStat] };
+  });
+  show();
+  const times = await screen.findAllByText(/Average time · 2 h 15 min/);
+  expect(times).toHaveLength(mode === "graph" ? 2 : 1);
+  for (const time of times) expect(time.closest("article")).toHaveTextContent("4 finished · 3 timed");
+  expect(screen.getByRole("region", { name: department.name })).toHaveTextContent("1 finished · Time taken · 1 min");
+  expect(screen.getByText("Atlas").closest("article")).toHaveTextContent("0 finished");
+  const requests = seen.filter(url => url.includes("view=work_stats")).map(url => new URLSearchParams(url.split("?")[1]));
+  expect(requests.map(p => p.get("by")).sort()).toEqual(["agent", "department"]);
+  expect(requests.every(p => p.get("limit") === "200" && !p.has("from") && !p.has("all"))).toBe(true);
+});
+
+it("explains an empty week once for the whole team", async () => {
+  location.map = "team";
+  mapResponses(view => view === "team" ? mapTeam : undefined);
+  show();
+  expect(await screen.findByText(/Last 7 days · No finished tasks in this period/)).toBeVisible();
+  expect(screen.queryByText("0 finished")).toBeNull();
+});
+
+it("keeps Team usable without inventing zeroes for missing or unavailable totals", async () => {
+  location.map = "team";
+  mapResponses((view, params) => {
+    if (view === "team") return mapTeam;
+    if (view !== "work_stats") return;
+    if (params.get("by") === "department") return Response.json({}, { status: 503 });
+    const items = Array.from({ length: 31 }, (_, n) => ({ ...finishedStats, id: "agt_" + String(n + 10).padStart(26, "0") }));
+    return { items: [...items, finishedStats], next_cursor: "more" };
+  });
+  show();
+  expect(await screen.findByText(/This report isn’t available yet/)).toBeVisible();
+  expect(await screen.findByRole("link", { name: "See Activity for the full report." })).toHaveAttribute("href", expect.stringContaining("activity=1"));
+  expect((await screen.findAllByText(/Average time · 2 h 15 min/))[0]).toBeVisible();
+  expect(screen.getByText("Atlas")).toBeVisible();
+  expect(screen.queryByText("0 finished")).toBeNull();
+  expect(seen.filter(url => url.includes("view=work_stats"))).toHaveLength(2);
+});
+
 it("opens activity links and refreshes history and costs over the single board stream", async () => {
   const calls = activityPage();
   const link = await screen.findByRole("link", { name: /Editor.*Asked you for a response.*Prepare notes/ });
   expect(link).toHaveAttribute("href", "/assistant/workspaces?workspace=" + workspace + "&item=" + item);
   expect(calls("usage")).toHaveLength(4);
   expect(calls("activity")).toHaveLength(1);
+  expect(calls("work_stats")).toHaveLength(1);
   act(() => event("changed", next));
   await waitFor(() => expect(calls("activity")).toHaveLength(2));
+  expect(calls("work_stats")).toHaveLength(2);
   expect(calls("usage")).toHaveLength(8);
   expect(calls("period_use")).toHaveLength(2);
   expect(seen.filter(s => s.includes("/events?"))).toHaveLength(1);

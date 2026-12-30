@@ -1461,8 +1461,8 @@ paths and known reason codes determine these messages.
 
 ### Activity
 
-**Activity** (`activity=1`) shows [costs and events](14-guild.md#activity-and-costs)
-for the open workspace. The board stream refreshes both. The page keeps
+**Activity** (`activity=1`) shows [costs, finished tasks and events](14-guild.md#activity-and-costs)
+for the open workspace. The board stream refreshes all three. The page keeps
 List and Map available if a reader lacks these views. Filters by agent,
 goal and event category apply to history. Load older continues even after
 a page with no matching entries. Work links open the ordinary detail page.
@@ -1476,6 +1476,18 @@ Costs page, selected work on the Map and item detail. Show the current
 payment rule by agent ownership. Group rows describe the rule
 without inferring a payer split. Goal ceilings and shared limits do not
 imply an individual balance or a reset date.
+
+**Finished tasks** groups completed tasks by agent or department. The
+period defaults to the last seven UTC days. The last 30 days, inclusive
+custom dates and all time affect only this report. Keep the group and
+dates on each page. Show failed, canceled and rejected counts separately.
+Label work with no known agent or department **Unattributed**.
+
+Show the completed count beside the average and median. If only some
+tasks have times, show how many. For one timed task, show **Time taken**
+once. Without a recorded time, keep the count and omit the durations.
+Distinguish an empty report from one that is unavailable or too large.
+Keep the other sections usable in all three cases.
 
 ### Board
 

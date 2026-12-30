@@ -1,7 +1,8 @@
 import type { Actor, Item } from "@/schemas/assistant_workspaces";
+import { ApiError } from "@/lib/api-error";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import type { Usage } from "@/schemas/workspace-activity";
+import type { Usage, WorkStats } from "@/schemas/workspace-activity";
 
 export function number(value: string) {
   return BigInt(value).toLocaleString(getFormattingLocale());
@@ -58,6 +59,23 @@ export function duration(totalSeconds: number) {
     minutes && t("{{minutes}} min", { minutes }),
     (seconds || totalSeconds === 0) && t("{{seconds}} s", { seconds }),
   ].filter(Boolean).join(" ");
+}
+
+export function taskTimes(row: WorkStats) {
+  return {
+    timed: row.timed > 0 && row.timed < row.completed ? t("{{total}} timed", { total: row.timed }) : undefined,
+    label: row.timed === 1 ? t("Time taken") : t("Average time"),
+    time: row.mean_ms == null ? undefined : duration(Math.floor(row.mean_ms / 1000)),
+    median: row.timed > 1 && row.median_ms != null ? duration(Math.floor(row.median_ms / 1000)) : undefined,
+  };
+}
+
+export function statsProblem(error: unknown, problem: (error: unknown) => string) {
+  if (error instanceof ApiError) {
+    if (error.status === 422) return t("Too many tasks. Choose a shorter period.");
+    if ([400, 404, 503].includes(error.status)) return t("This report isn’t available yet.");
+  }
+  return problem(error);
 }
 
 export function dateRange(preset: string, now: Date) {

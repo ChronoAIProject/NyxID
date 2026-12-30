@@ -22,6 +22,20 @@ export function report(by: Group) {
   return page(row.extend({ id: id(breakdowns[by]) })).extend({ counted_since: time });
 }
 
+const count = z.number().int().nonnegative();
+const milliseconds = z.number().nonnegative().nullable();
+const stats = z.object({
+  id: z.string(), name: z.string(), completed: count, timed: count,
+  failed: count, canceled: count, rejected: count, mean_ms: milliseconds, median_ms: milliseconds,
+});
+export type WorkStats = z.infer<typeof stats>;
+export type StatsGroup = "agent" | "department";
+export function workStats(by: StatsGroup) {
+  const item = stats.extend({ id: id(breakdowns[by]).or(z.literal("unattributed")) })
+    .refine(r => r.timed <= r.completed && (r.timed > 0) === (r.mean_ms != null) && (r.timed > 0) === (r.median_ms != null));
+  return page(item).extend({ items: item.array().max(200) });
+}
+
 const meter = z.object({
   department: id("dep").nullish(), daily: z.boolean(), metric: z.enum(["runs", "spend", "unknown"]),
   seconds: z.number().int().positive(), limit: counter, used: counter.nullish(), left: counter.nullish(),
