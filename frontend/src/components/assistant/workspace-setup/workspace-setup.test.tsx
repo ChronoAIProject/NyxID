@@ -1281,6 +1281,69 @@ it("keeps the existing reviews for mixed teams and refuses an inconsistent one-c
   expect(screen.queryByText("Create workspace")).toBeNull();
 });
 
+it("previews all ten specialists and their exact permissions before any individual confirmation", async () => {
+  const names = ["Director", "Editor", "Publisher", "Designer", "Planner", "Researcher", "Writer", "Reviewer", "Analyst", "Archivist"];
+  const team = structuredClone(plan);
+  team.agents = names.map((name, i) => ({
+    ref: name, name, kind: "new_specialist", job: "Work on " + name, services: [], skill_ids: [], machine_ids: [],
+    ...(i === 1 && { kind: "specialist", id: "editor" }),
+  }));
+  team.coordinator = "Director";
+  team.departments = [{ name: "Launch", lead: "Editor", agents: ["Publisher"] }];
+  team.agents[1]!.services = [{ id: "archive" }];
+  team.agents[2]!.services = [{ id: "launch", endpoint_ids: ["create_tweet"] }];
+  team.agents[2]!.skill_ids = ["voice"];
+  team.agents[2]!.access = "department";
+  current = fixture(1, team);
+  current.create_ready = current.can_choose_access = true;
+  current.daily_starts = 37;
+  current.spend_limits = { goal: "7000000", period: "25000000" };
+  const [director, editor, publisher] = current.agents;
+  director!.sharing = { description: "Coordinate the launch", show_skills: false, show_model: false, tools: "read_and_create" };
+  editor!.sharing = { ...director!.sharing, description: "Lead editing" };
+  editor!.existing = access;
+  editor!.added.services = [{ id: "archive", name: "Documents", all_operations: true, operations: [
+    { id: "list_files", name: "List files", method: "GET", path: "/files" },
+    { id: "save_file", name: "Save file", method: "PUT", path: "/files/{id}" },
+  ] }];
+  publisher!.sharing = { description: "Publish the announcement", show_skills: false, show_model: false, tools: "off" };
+  publisher!.assigners = ["Director", "Editor"];
+  publisher!.added.services = [{ id: "launch", name: "Posts", all_operations: false, operations: [
+    { id: "create_tweet", name: "Create post", method: "POST", path: "/tweets" },
+  ] }];
+  publisher!.added.skills = [...access.skills, { id: "style", name: "Style", version: "2", disabled: false }];
+  mount();
+  const preview = within(await screen.findByRole("list", { name: "Access by agent" }));
+  const rows = preview.getAllByRole("listitem");
+  expect(rows).toHaveLength(10);
+  rows.forEach((row, i) => expect(within(row).getByRole("heading", { level: 3 })).toHaveTextContent(names[i]!));
+  expect(screen.getByText("People with access · Only you")).toBeVisible();
+  expect(screen.getByText(/Director will coordinate the team and can read all work/)).toBeVisible();
+  expect(screen.getByText("37 starts in 24 hours")).toBeVisible();
+  expect(screen.getByText(/About 7 credits per goal and 25 credits per day/)).toBeVisible();
+  expect(preview.queryByText(/NyxBot can use your account/)).toBeNull();
+  const lead = within(rows[1]!);
+  expect(lead.getAllByText("Documents")).toHaveLength(2);
+  for (const text of ["Lead editing", /will be able to create work for others/, "docs", "read", "GET /docs",
+    "archive", "All operations", "list_files", "GET /files", "save_file", "PUT /files/{id}"]) {
+    expect(lead.getByText(text)).toBeVisible();
+  }
+  const posts = within(rows[2]!);
+  for (const text of ["Publish the announcement", /cannot create work for others/, "People with an agent in the same department",
+    /Director \(coordinator\).*Editor \(lead\)/, /Permission mode · Auto/, /Who pays · You · Personal credits/, /Model · Mini/,
+    "Posts", "launch", "Create post", "create_tweet", "POST /tweets", "No other operations on this connection."]) {
+    expect(posts.getByText(text)).toBeVisible();
+  }
+  expect(rows[2]).toHaveTextContent("Brand voice · 1.1 · Selected");
+  expect(rows[2]).toHaveTextContent("Style · 2 · Inherited");
+  expect(posts.queryByText("All operations")).toBeNull();
+  expect(rows[9]).toHaveTextContent("Existing access · None");
+  expect(rows[9]).toHaveTextContent("Requested access · None");
+  expect(click("Review access")).toBeEnabled();
+  expect(screen.queryByRole("button", { name: "Create workspace" })).toBeNull();
+  expect(writes).toEqual([]);
+});
+
 it("lets the person reload an unavailable app plan without losing other cards", async () => {
   globalThis.__nyxidAssistantHttpMock = ({ endpoint }) =>
     Response.json(endpoint.startsWith(base + "?") ? { proposals: [current], plan_unavailable: true } : current);
