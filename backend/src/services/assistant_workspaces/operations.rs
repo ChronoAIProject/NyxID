@@ -1101,8 +1101,22 @@ impl EditWork {
 }
 
 pub(super) struct Call {
+    pub name: &'static str,
     pub request: RequestBuilder,
     pub success: u16,
+}
+
+// Fixed words only. A transport error may name an address or an ID.
+fn transport_reason(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_body() || error.is_decode() {
+        "incomplete_reply"
+    } else {
+        "connection_lost"
+    }
 }
 
 pub(super) enum Resource<'a> {
@@ -1225,6 +1239,7 @@ pub(super) fn call(
         _ => return Err(Error::Unavailable),
     };
     Ok(Call {
+        name,
         request,
         success: op.success(),
     })
@@ -1292,17 +1307,41 @@ impl Call {
         // valid page may exceed our response bound, even with a cursor.
         // Only a list GET can shrink. Keep its position, filters, authority
         // and the original time budget over all attempts.
+        // A read changes nothing, so a broken connection gets one more try.
+        let name = self.name;
+        let mut reconnect = true;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let retry = (request.method() == reqwest::Method::GET)
                     .then(|| request.try_clone())
                     .flatten();
-                let response = client
-                    .execute(request)
-                    .await
-                    .map_err(|_| Error::Unavailable)?;
+                let response = match client.execute(request).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        let reason = transport_reason(&error);
+                        if reason != "timeout"
+                            && std::mem::take(&mut reconnect)
+                            && let Some(again) = retry
+                        {
+                            tracing::info!(operation = name, reason, "Workspaces read is repeated");
+                            request = again;
+                            continue;
+                        }
+                        tracing::warn!(operation = name, reason, "Workspaces did not answer");
+                        return Err(Error::Unavailable);
+                    }
+                };
+                if response.status().is_server_error()
+                    && !matches!(context, Some(ResponseContext::WorkStats))
+                {
+                    tracing::warn!(
+                        operation = name,
+                        status = response.status().as_u16(),
+                        "Workspaces answered with a server error"
+                    );
+                }
                 if let Some(bytes) =
-                    Self::bounded(response, self.success, &bearer, invalid, context).await?
+                    Self::bounded(name, response, self.success, &bearer, invalid, context).await?
                 {
                     return Ok(bytes);
                 }
@@ -1325,10 +1364,18 @@ impl Call {
             }
         })
         .await
-        .map_err(|_| Error::Unavailable)?
+        .map_err(|_| {
+            tracing::warn!(
+                operation = name,
+                reason = "timeout",
+                "Workspaces did not answer"
+            );
+            Error::Unavailable
+        })?
     }
 
     async fn bounded(
+        name: &'static str,
         mut response: reqwest::Response,
         success: u16,
         bearer: &header::HeaderValue,
@@ -1359,7 +1406,11 @@ impl Call {
             return oversized();
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unavailable)? {
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            let reason = transport_reason(&error);
+            tracing::warn!(operation = name, reason, "Workspaces did not answer");
+            Error::Unavailable
+        })? {
             if bytes.len() + chunk.len() > limit {
                 return oversized();
             }
@@ -2843,6 +2894,62 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+
+    /// Hangs up on the first `lost` requests and answers the later ones.
+    async fn unsteady(lost: usize) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.windows(4).any(|part| part == b"\r\n\r\n") {
+                    if stream.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                if count.fetch_add(1, Ordering::SeqCst) >= lost {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                }
+            }
+        });
+        (url, seen)
+    }
+
+    #[tokio::test]
+    async fn only_a_read_is_repeated_once_after_a_lost_connection() {
+        use std::sync::atomic::Ordering;
+        for (method, lost, answered, requests) in [
+            (reqwest::Method::GET, 1, true, 2),
+            (reqwest::Method::GET, 9, false, 2),
+            (reqwest::Method::POST, 1, false, 1),
+        ] {
+            let (url, seen) = unsteady(lost).await;
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let reply = Call {
+                name: "test",
+                request: http.request(method, url),
+                success: 200,
+            }
+            .send_with(header::HeaderValue::from_static(
+                "Bearer private-test-value",
+            ))
+            .await;
+            if answered {
+                assert_eq!(reply.unwrap(), b"{}");
+            } else {
+                assert_eq!(reply.unwrap_err(), Error::Unavailable);
+            }
+            assert_eq!(seen.load(Ordering::SeqCst), requests);
+        }
+    }
 
     #[test]
     fn workspace_conflicts_and_named_limits_use_only_known_fields() {

@@ -215,6 +215,10 @@ During [drain](../DEPLOYMENT.md#rolling-deploys-and-graceful-drain), a new
 read or change returns 503 for an authorized person. An admitted operation
 finishes with normal authority checks, including between directory batches.
 
+Repeat a read once within its ten seconds when the connection to the receiver
+breaks. Never repeat a change by itself. A request without a usable answer
+returns 503 and logs the operation with a fixed reason, never an address.
+
 The [page](05-frontend-ui.md#workspaces) holds one event stream for the
 selected workspace. A replica allows four per person and 256 in total. Each
 stream queries the primary with linearizable read concern on the unique
