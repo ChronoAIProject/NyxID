@@ -335,8 +335,9 @@ async fn private_owner_reads_active_departments_with_people_and_withheld_rules()
         let (_server, remote) = service(c).await;
         let mut human = review_department();
         human["id"] = json!(format!("dep_{:026}", 2));
-        human["leader"] = json!({"type":"member","id":id("mem")});
-        human["members"] = json!([]);
+        // An old department that a person led has no leader until someone names one.
+        human.as_object_mut().unwrap().remove("leader");
+        human["members"] = json!([{"type":"member","id":id("mem")}]);
         human["instructions"] = json!(format!("{}api_key=example{}", "a ".repeat(698), 1234));
         let mut archived = review_department();
         archived["state"] = json!("archived");
@@ -346,8 +347,8 @@ async fn private_owner_reads_active_departments_with_people_and_withheld_rules()
         let page = c.ok(AGENTS, &args).await;
         assert_eq!(page["departments"].as_array().unwrap().len(), 2);
         let row = &page["departments"][1];
-        assert_eq!(row["leader"], json!({"name":"a person","label":"Me"}));
-        assert_eq!(row["members"], json!([row["leader"]]));
+        assert_eq!(row["leader"], json!({"name":"unknown"}));
+        assert_eq!(row["members"], json!([{"name":"a person","label":"Me"}]));
         assert_eq!(row["instructions"], "[withheld]");
         assert!(!page.to_string().contains("mem_"));
     })
