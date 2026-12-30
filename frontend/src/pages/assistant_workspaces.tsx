@@ -50,7 +50,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useAppForm } from "@/components/ui/form";
 import { useFeature } from "@/hooks/use-feature-flag";
 import {
-  useReadRefused, useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
+  retryWorkspaceRead, useReadRefused, useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
   type Board, type Session, type WorkspacePages as Pages,
 } from "@/hooks/use-assistant-workspaces";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
@@ -196,7 +196,7 @@ function Feedback({ query }: { query: Load }) {
   if (!query.isError) return null;
   return <div role="alert" className="flex flex-wrap items-center gap-2 type-secondary">
     {problem(query.error)}
-    <Button type="button" size="sm" onClick={() => void query.refetch()}>{translateUi("Retry")}</Button>
+    <Button type="button" size="sm" onClick={() => retryWorkspaceRead(query)}>{translateUi("Retry")}</Button>
   </div>;
 }
 
@@ -575,7 +575,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, ide
         </div>}
       </header>
       {listWaits && !tasks && !ask && needs &&
-        <NeedsYou board={board} rows={needs.rows} partial={needs.partial || waits.isError} retry={() => void waits.refetch()} />}
+        <NeedsYou board={board} rows={needs.rows} partial={needs.partial || waits.isError} retry={() => retryWorkspaceRead(waits)} />}
       {ask && <WorkspaceQuestion key={ask} board={board} ask={ask} picker={picker} />}
       {activity ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
         <Activity settings={manage && writable && <WorkspaceForm session={board} workspace={workspace} picker={picker} />}

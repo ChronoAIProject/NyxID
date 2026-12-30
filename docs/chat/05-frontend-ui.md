@@ -1056,7 +1056,9 @@ and the draft. A refusal closes both. The page keeps cached content hidden
 until the refused read succeeds, even if a retry fails for another reason.
 The same rule applies to each Board status, the Board’s open requests
 (`waits`) and claimants (`team`), search results and [Map reads](#map).
-A successful work list alone cannot restore them.
+A successful work list alone cannot restore them. **Retry** resumes a
+failed next page at its cursor. On the Board and Map, one click retries
+all refused reads active in the current view.
 If the work ends meanwhile, the dialog says so and disables **Save**.
 
 **Start again with the new text** is selected by default during an active
@@ -1502,8 +1504,8 @@ selected `item`. The [Map reads](14-guild.md#map-reads) refresh through the
 board stream. Item links open the usual details. **Review** opens the
 same request as on the [Board](#board).
 
-If a read required by the current Map is refused, hide the Map until that
-read succeeds. **Retry** resumes a refused next page at its cursor.
+If a required read is refused, the Map stays hidden until every refused
+read for the current view succeeds.
 A refusal for one goal’s tree or item details applies only to that goal.
 When another goal loads or is temporarily unavailable, the Map header,
 view switcher and goal selector stay available.

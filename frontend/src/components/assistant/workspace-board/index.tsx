@@ -4,7 +4,7 @@ import { CheckCircle2, CircleAlert, CircleDashed, CircleDot, CircleSlash2, Clock
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useMediaQuery } from "@/hooks/use-media-query";
-import { useReadRefused, useWorkspacePages, useWorkspaceSnapshot, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
+import { retryWorkspaceRead, useReadRefused, useWorkspacePages, useWorkspaceSnapshot, type Board, type WorkspacePages } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { formatRelativeTime } from "@/lib/utils";
@@ -93,27 +93,28 @@ export default function WorkspaceBoard({ board, work, agents, departments, viewe
   const finished = [useWork(board, "completed"), useWork(board, "failed"), useWork(board, "canceled"), useWork(board, "rejected")];
   const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, waitPage);
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, true, { staleTime: 0 });
-  const waitsRefused = useReadRefused(waits);
-  const teamRefused = useReadRefused(groups);
   const open = [backlog, queued, working, paused, review];
   const limits = new Map<unknown, number>([...open.map(q => [q, openPages] as const), [waits, askPages], [groups, teamPages]]);
-  const queries = [...open, ...finished, waits, groups];
+  const queries = [
+    ...open, ...finished,
+    { ...waits, refused: useReadRefused(waits) },
+    { ...groups, refused: useReadRefused(groups) },
+  ];
   const errors = queries.filter(q => q.isError);
-  const denied = [...open, ...finished].find(q => q.refused) ??
-    (waitsRefused ? waits : teamRefused ? groups : undefined);
+  const denied = queries.filter(q => q.isEnabled && q.refused);
   const continued = [...open, waits, groups].filter(q => q.hasNextPage && !q.isError &&
     (q.data?.pages.length ?? 0) < limits.get(q)!);
   // Each cursor needs the page before it. Limit concurrent continuations to three.
   useEffect(() => {
-    if (denied) return;
+    if (denied.length) return;
     const slots = Math.max(0, 3 - queries.filter(q => q.isFetching).length);
     for (const query of continued.filter(q => !q.isFetching).slice(0, slots)) {
       void query.fetchNextPage({ cancelRefetch: false });
     }
   });
 
-  if (denied) return <p role="alert">{problem(denied.error)}
-    <Button variant="quiet" onClick={() => void denied.refetch()}>{t("Retry")}</Button>
+  if (denied.length) return <p role="alert">{problem(denied[0]!.error)}
+    <Button variant="quiet" onClick={() => denied.forEach(retryWorkspaceRead)}>{t("Retry")}</Button>
   </p>;
   const items = latest([...work.rows, ...open.flatMap(q => q.rows), ...finished.flatMap(q => q.rows)]);
   const asks = asksByItem(waits.data?.pages.flatMap(p => p.items) ?? []);
@@ -235,7 +236,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, viewe
   }
 
   if (queries.every(q => q.isError && !q.data)) return <p role="alert" className="flex flex-wrap items-center gap-2 type-secondary">
-    {problem(errors[0]!.error)}<Button variant="quiet" onClick={() => queries.forEach(q => void q.refetch())}>{t("Retry")}</Button>
+    {problem(errors[0]!.error)}<Button variant="quiet" onClick={() => queries.forEach(retryWorkspaceRead)}>{t("Retry")}</Button>
   </p>;
   const current = chosen ?? columns.find(c => c !== "todo" && lanes.get(c)!.length && c !== "done") ?? "todo";
   return <div className="min-w-0 space-y-4">
@@ -258,7 +259,7 @@ export default function WorkspaceBoard({ board, work, agents, departments, viewe
     </div>
     {!!errors.length && <p role="alert" className="flex flex-wrap items-center gap-2 type-secondary">
       {t("Some work couldn’t be loaded.")}
-      <Button variant="quiet" onClick={() => errors.forEach(q => void (q.isFetchNextPageError ? q.fetchNextPage() : q.refetch()))}>{t("Retry")}</Button>
+      <Button variant="quiet" onClick={() => errors.forEach(retryWorkspaceRead)}>{t("Retry")}</Button>
     </p>}
     {!desktop && <nav aria-label={t("Columns")} className="flex gap-1 overflow-x-auto pb-1">
       {columns.map(column => <button key={column} type="button" aria-pressed={column === current} onClick={() => choose(column)}

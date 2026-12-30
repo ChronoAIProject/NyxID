@@ -124,6 +124,11 @@ export type WorkspacePages = Pick<ReturnType<typeof useWorkspacePages>,
   "isPending" | "isError" | "error" | "refetch" | "hasNextPage" |
   "isFetchingNextPage" | "isFetchNextPageError" | "fetchNextPage">;
 
+export function retryWorkspaceRead(query: WorkspacePages | { refetch: () => Promise<unknown> }) {
+  if ("isFetchNextPageError" in query && query.isFetchNextPageError) void query.fetchNextPage();
+  else void query.refetch();
+}
+
 // Invitation secrets stay out of query keys, mutation variables, retries
 // and cached results. Only non-secret projections may enter the list cache.
 type InvitationAction =
