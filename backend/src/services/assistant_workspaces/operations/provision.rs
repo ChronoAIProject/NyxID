@@ -601,7 +601,7 @@ fn limits(w: &Work<'_>, place: &Value) -> Result<()> {
     )
 }
 
-fn cma_registration<'a>(rows: &'a [Value], member: &MemberId, share: &str) -> Result<&'a Value> {
+pub(super) fn cma_registration<'a>(rows: &'a [Value], member: &MemberId, share: &str) -> Result<&'a Value> {
     let owner = json!(AgentOwner::Member(member.clone()));
     let mut matches = rows
         .iter()

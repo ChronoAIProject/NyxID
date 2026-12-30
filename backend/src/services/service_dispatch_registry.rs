@@ -19,20 +19,13 @@ pub(crate) struct DispatchAdmission {
     state: AdmissionState,
 }
 
-impl DispatchAdmission {
-    pub(super) fn setup_ticket(
-        &mut self,
-        ticket: super::assistant_workspaces::setup::apply::Ticket,
-    ) -> AppResult<()> {
-        match &mut self.state {
-            AdmissionState::Protected {
-                policy: Policy::Cma,
-                guard,
-                ..
-            } => guard.setup_ticket(ticket),
-            _ => Err(refused()),
-        }
-    }
+// A form dispatch keeps the same live person for nested CMA parent reads.
+pub(crate) enum Personal<'a> {
+    Standard(bool),
+    Setup(&'a super::assistant_cma_gateway::CatalogCmaGateway, &'a super::assistant_workspaces::setup::apply::Ticket),
+}
+impl From<bool> for Personal<'_> {
+    fn from(value: bool) -> Self { Self::Standard(value) }
 }
 
 enum AdmissionState {
@@ -110,13 +103,13 @@ fn refused() -> AppError {
 
 /// The entry points retain their own verified eligibility/transport semantics.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn admit(
+pub(crate) async fn admit<'a>(
     db: &Database,
     keys: &EncryptionKeys,
     jwt: &JwtKeys,
     config: &AppConfig,
     caller: &DispatchCaller<'_>,
-    personal: bool,
+    personal: impl Into<Personal<'a>>,
     target: &ProxyTarget,
     method: &str,
     path: &str,
@@ -125,6 +118,10 @@ pub(crate) async fn admit(
     prepare_headers: impl FnOnce() -> AppResult<SecretHeaders> + Send,
     unsupported_transport: bool,
 ) -> AppResult<DispatchAdmission> {
+    let personal = personal.into();
+    if matches!(personal, Personal::Setup(..)) && policy_for(target) != Some(Policy::Cma) {
+        return Err(refused());
+    }
     let Some(policy) = policy_for(target) else {
         return Ok(DispatchAdmission {
             state: AdmissionState::Unprotected,

@@ -222,7 +222,7 @@ pub(crate) async fn review(
     intent.consume(state, person).await?;
     // Leave the retryable DB transaction before making any remote write.
     // Read-back on an uncertain outcome is shared with the page.
-    Box::pin(links::change_from(state, auth, decision, Some(id))).await
+    Box::pin(links::change_from(state, links::Caller::Browser(auth), decision, Some(id))).await
 }
 
 #[cfg(test)]

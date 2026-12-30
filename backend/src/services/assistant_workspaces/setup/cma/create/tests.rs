@@ -67,3 +67,5 @@ fn sandbox_quota_never_infers_capacity() {
     assert!(denied["review"].is_null());
     assert_eq!(denied["blocked_by"], json!([SLOT]));
 }
+
+mod lifecycle;

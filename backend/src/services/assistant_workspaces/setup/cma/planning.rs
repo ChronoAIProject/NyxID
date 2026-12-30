@@ -223,7 +223,7 @@ pub(crate) async fn decision(
             "preset":approved["cma_preset"],"expires_at":expires_at}),
         )
         .map_err(|_| Error::Invalid)?;
-        Box::pin(links::change_from(state, auth, request, Some(id))).await?
+        Box::pin(links::change_from(state, links::Caller::Browser(auth), request, Some(id))).await?
     } else {
         // An older permission can still be waiting for its runtime.
         Box::pin(links::change(

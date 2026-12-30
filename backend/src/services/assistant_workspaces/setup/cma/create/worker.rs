@@ -57,6 +57,10 @@ fn receipt(value: &Value, operation: Option<&str>, status: u16) -> Result<(Strin
     Ok((id.into(), agent))
 }
 
+pub(super) fn parent(agent: &CmaAgent) -> String {
+    canonical_digest(&json!([agent.id, agent.sandbox_id, agent.workspace_id]))
+}
+
 pub(super) fn parent_matches(form: &Form, owner: &str, id: &str, agent: &CmaAgent) -> bool {
     agent.id == id
         && agent.owner_id.as_deref() == Some(owner)
@@ -68,7 +72,7 @@ pub(super) fn parent_matches(form: &Form, owner: &str, id: &str, agent: &CmaAgen
         }
 }
 
-async fn create(
+pub(super) async fn create(
     state: &AppState,
     p: Person,
     h: &Proposal,
@@ -97,6 +101,12 @@ async fn create(
             reservation_admin::recover_covered(db, gateway, &parent, r).await?;
             return Ok(None);
         }
+    }
+    if let Some(r) = &row
+        && c.operation.is_some()
+        && c.operation != r.operation_id
+    {
+        return Err(Error::Changed);
     }
     let op = c.operation.as_deref().or_else(|| row.as_ref()?.operation_id.as_deref());
     let (status, value) = if let Some(id) = op {
@@ -140,6 +150,7 @@ async fn create(
         if !parent_matches(form, owner, id, &exact) {
             return Err(Error::Changed);
         }
+        set.insert("cma.parent", parent(&exact));
         if matches!(form.parent, Parent::New {}) {
             let saved = journal(db, h, wire, &links.deployment).await?.ok_or(Error::Unavailable)?;
             if saved.cma_sandbox_id.is_none() || saved.cma_sandbox_id != exact.sandbox_id {
@@ -194,7 +205,7 @@ pub(super) async fn cancel(state: &AppState, p: Person, h: &Proposal) -> Result<
     }
     // Withdrawal commits before any best-effort remote cancellation.
     let (_, payload) = store::open(state, h, 1).await?;
-    let links = Links::setup(state, &Session(p)).await?;
+    let Ok(links) = Links::setup(state, &Session(p)).await else { return Ok(()) };
     if payload["facts"]["deployment"] != links.deployment {
         return Ok(());
     }
@@ -240,12 +251,17 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(state: &AppS
     let attempt = async {
         let (_, payload) = store::open(state, h, 1).await?;
         let form: Form = serde_json::from_value(payload["form"].clone()).map_err(|_| Error::Changed)?;
+        let p = Person {
+            user: h.user_id.parse().map_err(|_| Error::Invalid)?,
+            sid: run.session_id.parse().map_err(|_| Error::Invalid)?,
+        };
         if payload["source"] != READY
             || payload["nonce"] != run.nonce
             || payload["confirmed"] != json!(h.created_at)
             || payload["wire"] != form.wire()?
             || form.workspace.as_str() != c.workspace
-            || steps(h, &run.nonce)
+            || apply::steps_for(h, &Plan::default(), p, false, run.nonce.clone())
+                .steps
                 .iter()
                 .zip(&run.steps)
                 .any(|(a, b)| a.key != b.key || a.kind != b.kind || a.index != b.index)
@@ -253,10 +269,6 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(state: &AppS
         {
             return Err(Error::Invalid);
         }
-        let p = Person {
-            user: h.user_id.parse().map_err(|_| Error::Invalid)?,
-            sid: run.session_id.parse().map_err(|_| Error::Invalid)?,
-        };
         gate(state, p).await?;
         let ticket = Ticket::lease(h, run, slot, p);
         match slot {
@@ -271,7 +283,7 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(state: &AppS
                 Ok(Some(c.workspace.clone()))
             }
             1 => Box::pin(create(state, p, h, &form, &payload, &ticket, &mut set)).await,
-            _ => Err(failed(REVIEW)),
+            _ => Box::pin(permission::execute(state, p, h, &form, &payload["facts"], &ticket, &mut set)).await,
         }
     };
     let outcome = if deadline <= bson::DateTime::now() {
@@ -296,13 +308,16 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(state: &AppS
         | Err(
             Error::Unavailable | Error::RetryAfter(..) | Error::Reason(_, "cma_waiting" | "connection_failed"),
         )) => {
+            let error = e.err().filter(|e| matches!(e, Error::RetryAfter(..))).unwrap_or(Error::Unavailable);
             let mut retry =
-                apply::backoff(step.retry.as_ref(), &e.err().unwrap_or(Error::Unavailable), bson::DateTime::now())
-                    .ok_or(Error::Unavailable)?;
+                apply::backoff(step.retry.as_ref(), &error, bson::DateTime::now()).ok_or(Error::Unavailable)?;
             retry.deadline = deadline;
             set.extend(doc!{"creation.due_at":retry.due_at.min(deadline),format!("{prefix}.retry"):bson::to_bson(&retry).map_err(|_|Error::Unavailable)?});
         }
         Err(e) => {
+            let after =
+                db.collection::<Proposal>(COLLECTION_NAME).find_one(filter.clone()).await?.ok_or(Error::Changed)?;
+            let (_, c) = parts(&after)?;
             let reason = match e {
                 Error::Reason(
                     _,
@@ -317,14 +332,16 @@ pub(in crate::services::assistant_workspaces::setup) async fn drive(state: &AppS
                     | "cma_registration_failed"
                     | "cma_creation_failed"),
                 ) => reason,
-                _ if c.spent.is_some() => {
+                _ if c.spent.is_some() || c.grant.is_some() => {
                     if c.grant.is_some() {
                         "cma_registration_failed"
                     } else {
                         "cma_permission_unknown"
                     }
                 }
-                _ if slot == 2 && Utc::now() >= h.created_at + chrono::Duration::minutes(30) => "permission_expired",
+                _ if slot == 2 && h.approved_at.is_none_or(|t| Utc::now() >= t + chrono::Duration::minutes(30)) => {
+                    "permission_expired"
+                }
                 _ if slot == 2 || matches!(e, Error::Refused | Error::Missing) => REVIEW,
                 _ => "cma_creation_failed",
             };

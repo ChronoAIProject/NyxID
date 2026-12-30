@@ -750,10 +750,10 @@ async fn change_with_ticket(
     ticket: Option<&SetupTicket>,
 ) -> AppResult<AssistantCmaCreation> {
     let context = (db.clone(), expected.clone(), change, ticket);
-    super::transaction_service::run_db_only(db, &context, |tx, (db, expected, change,ticket)| {
+    super::transaction_service::run_db_only(db, &context, |tx, (db, expected, change, ticket)| {
         Box::pin(async move {
             super::erasure_admission::fence_in_session(db, &expected.user_id, tx).await?;
-            if let Some(ticket)=ticket {
+            if let Some(ticket) = ticket {
                 ticket.mark_creation(db, tx).await?;
             }
             let collection = db.collection::<AssistantCmaCreation>(COLLECTION_NAME);
@@ -829,13 +829,13 @@ pub(super) mod creation_outcome;
 pub(crate) mod reservation_admin;
 
 #[allow(clippy::too_many_arguments)]
-pub async fn admit(
+pub(crate) async fn admit<'a>(
     db: &Database,
     keys: &EncryptionKeys,
     jwt: &JwtKeys,
     config: &AppConfig,
     owner: &str,
-    personal: bool,
+    personal: impl Into<super::service_dispatch_registry::Personal<'a>>,
     target: &ProxyTarget,
     method: &str,
     wire_path: &str,
@@ -844,7 +844,9 @@ pub async fn admit(
     headers: &[(String, String)],
     unsupported_transport: bool,
 ) -> AppResult<CmaDispatchPermit> {
-    if !personal
+    use super::service_dispatch_registry::Personal;
+    let personal = personal.into();
+    if matches!(personal, Personal::Standard(false))
         || unsupported_transport
         || target.auth_method != "none"
         || !target.credential.is_empty()
@@ -866,7 +868,11 @@ pub async fn admit(
     ))
     .map_err(|_| drift())?;
     wire_url.set_query(query);
-    let gateway = CatalogCmaGateway::from_parts(db, jwt, config, &target.service.id);
+    let (gateway, setup) = match personal {
+        Personal::Standard(_) => (CatalogCmaGateway::from_parts(db, jwt, config, &target.service.id), None),
+        Personal::Setup(g, t) if matches!(operation, Operation::CreateAgent { .. }) => (g.clone(), Some(t.clone())),
+        Personal::Setup(..) => return Err(unsupported()),
+    };
     let deployment_fingerprint = gateway
         .deployment_fingerprint_for_target(owner, &target.service.id, &target.base_url)
         .await?;
@@ -892,7 +898,7 @@ pub async fn admit(
     })();
     let db = super::transaction_service::durable_database(db);
     let mut permit = CmaDispatchPermit {
-        setup: None,
+        setup,
         db: db.clone(),
         gateway,
         owner: owner.into(),
@@ -1414,13 +1420,6 @@ fn creation_refusal(
 
 #[async_trait::async_trait]
 impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
-    fn setup_ticket(&mut self, ticket: SetupTicket) -> AppResult<()> {
-        if !matches!(self.operation, Operation::CreateAgent { .. }) {
-            return Err(drift());
-        }
-        self.setup = Some(ticket);
-        Ok(())
-    }
     fn requires_single_attempt(&self) -> bool {
         self.creation
             .as_ref()
@@ -1453,6 +1452,12 @@ impl super::service_dispatch_guard::ServiceDispatchGuard for CmaDispatchPermit {
             }
         }
         if let Some(creation) = &self.creation {
+            use super::feature_flag_service as flags;
+            if self.setup.is_some() && creation.creates_sandbox
+                && !flags::personal_flag_enabled(&self.db, &self.owner, flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY).await?
+            {
+                return Err(unsupported());
+            }
             change_with_ticket(
                 &self.db,
                 creation,

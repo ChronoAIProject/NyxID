@@ -239,9 +239,8 @@ impl<'a> Links<'a> {
         Ok(Self { state, person, gateway, owner, caller: PrincipalClaims::Person, deployment })
     }
 
-    pub(crate) async fn urls(&self) -> Result<(String, String)> {
-        let (_, _, base) = self.gateway.resolve(&self.owner).await.map_err(gateway_error)?;
-        Ok((base.to_string(), credential_login_url(base)))
+    pub(crate) async fn manage_url(&self) -> Result<String> {
+        Ok(self.gateway.resolve(&self.owner).await.map_err(gateway_error)?.2.to_string())
     }
 
     pub(crate) async fn quota(&self) -> Result<Value> {
@@ -291,57 +290,24 @@ impl<'a> Links<'a> {
         let config = &self.gateway.config;
         let db = &self.state.db;
         let keys = &self.state.encryption_keys;
-        let target = proxy_service::resolve_proxy_target(
-            db,
-            keys,
-            owner,
-            &service.id,
-            crate::mw::rate_limit::PlatformUserRateLimitPolicy::new(
-                config.platform_service_rate_limit_per_second,
-                config.platform_service_rate_limit_burst,
-            ),
-        )
-        .await?;
+        let policy = crate::mw::rate_limit::PlatformUserRateLimitPolicy::new(
+            config.platform_service_rate_limit_per_second, config.platform_service_rate_limit_burst);
+        let target = proxy_service::resolve_proxy_target(db, keys, owner, &service.id, policy).await?;
         let caller = registry::DispatchCaller { actor_user_id: owner, resource_owner_id: owner, user_service_id: None };
-        let mut admission = registry::admit(
-            db,
-            keys,
-            &self.gateway.jwt_keys,
-            config,
-            &caller,
-            true,
-            &target,
-            "POST",
-            "/api/v1/agents",
-            None,
-            wire.as_bytes(),
-            || {
-                Ok(vec![("Idempotency-Key".into(), key.into()), ("Content-Type".into(), "application/json".into())]
-                    .into())
-            },
-            false,
-        )
-        .await
-        .map_err(|e| match e {
-            AppError::CmaSandboxSlotOccupied { .. } => Error::Reason(StatusCode::CONFLICT, create::SLOT),
-            other => other.into(),
-        })?;
-        admission.setup_ticket(ticket.clone())?;
+        let path = "/api/v1/agents";
+        let headers = || Ok(crate::models::default_request_header::SecretHeaders::from(vec![
+            ("Idempotency-Key".into(), key.into()),
+            ("Content-Type".into(), "application/json".into()),
+        ]));
+        let personal = registry::Personal::Setup(&self.gateway, ticket);
+        let admission = registry::admit(db, keys, &self.gateway.jwt_keys, config, &caller, personal, &target,
+            "POST", path, None, wire.as_bytes(), headers, false).await.map_err(|e| match e {
+                AppError::CmaSandboxSlotOccupied { .. } => Error::Reason(StatusCode::CONFLICT, create::SLOT),
+                other => other.into(),
+            })?;
         let guard = registry::verify(Some(&admission), &target, Some(&caller))?.ok_or(NOT_READY)?;
-        let (client, mut request, _, _) = self
-            .gateway
-            .prepare(
-                owner,
-                Method::POST,
-                &["api", "v1", "agents"],
-                None,
-                &[],
-                Some(key),
-                Some(wire.as_bytes().to_vec()),
-                &self.caller,
-            )
-            .await
-            .map_err(gateway_error)?;
+        let (client, mut request, _, _) = self.gateway.prepare(owner, Method::POST, &["api", "v1", "agents"],
+            None, &[], Some(key), Some(wire.as_bytes().to_vec()), &self.caller).await.map_err(gateway_error)?;
         // The inventory helper adds a default page size to the agents route.
         request.url_mut().set_query(None);
         create::gate(self.state, self.person).await?;

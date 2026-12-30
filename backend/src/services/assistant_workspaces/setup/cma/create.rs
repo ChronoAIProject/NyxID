@@ -1,14 +1,16 @@
 //! A private, signed form. Only this sealed proposal phase may dispatch agent creation.
 use super::super::schema;
 use super::*;
-use crate::models::workspace_proposal::{CmaSetup, Creation, Step};
+use crate::models::workspace_proposal::{CmaSetup, Creation};
 use crate::services::{assistant_cma_sandbox_service as sandboxes, assistant_team_service as team};
 use apply::Ticket;
 use links::Context;
 use reqwest::StatusCode;
 use serde::Serialize;
 
+mod permission;
 mod worker;
+pub(crate) use permission::{Accept, Permit, review};
 pub(in crate::services::assistant_workspaces::setup) use worker::drive;
 #[cfg(test)]
 mod tests;
@@ -20,7 +22,6 @@ const PARENT: &str = "cma_parent_unavailable";
 const LIMIT: &str = "sandbox_limit_reached";
 const SIGN_IN: &str = "sandbox_credential_setup_required";
 const REVIEW: &str = "permission_review_required";
-const STEPS: [&str; 4] = ["workspace", "cma_agent", "cma_permission", "cma_registration"];
 
 pub(crate) struct Session(Person);
 impl Session {
@@ -162,7 +163,7 @@ async fn choices(
         };
         out["slot"] = json!({"used":used,"limit":1});
         out["quota"] = json!(quota);
-        out["manage_url"] = json!(ctx.links.urls().await?.0);
+        out["manage_url"] = json!(ctx.links.manage_url().await?);
         out["choices"] = json!([choice(facts, connects, Parent::New {}, "New Sandbox", block)]);
     }
     Ok(out)
@@ -213,10 +214,6 @@ pub(crate) async fn options(state: &AppState, p: Person, q: Query, places: bool)
         out["next_cursor"] = page["next_cursor"].clone();
     }
     Ok(out)
-}
-
-fn steps(head: &Proposal, nonce: &str) -> Vec<Step> {
-    STEPS.iter().enumerate().map(|(i, kind)| apply::step(head, nonce, kind, (i > 0).then_some(0))).collect()
 }
 
 async fn load(state: &AppState, p: Person, id: &str) -> Result<Proposal> {
@@ -273,18 +270,7 @@ pub(crate) async fn confirm(state: &AppState, p: Person, key: &str, form: Form) 
         store::bind_intent(&mut receipt, &reference);
         store::seal(state, &mut receipt, &reference).await?;
         head.cma = Some(CmaSetup { workspace: form.workspace.as_str().into(), ..Default::default() });
-        head.creation = Some(Creation {
-            steps: steps(&head, &nonce),
-            nonce,
-            session_id: p.sid.to_string(),
-            start_goal: false,
-            epoch: 0,
-            due_at: bson::DateTime::now(),
-            paused: false,
-            complete: false,
-            stopped: false,
-            notified: true,
-        });
+        head.creation = Some(apply::steps_for(&head, &Plan::default(), p, false, nonce));
         let title = format!("New agent: {}", form.name);
         let input = (state, db, p, &lookup, &head, &version, &receipt, &bot, &title);
         let (created, r) =

@@ -57,10 +57,12 @@ pub struct Proposal {
 pub struct CmaSetup {
     pub workspace: String,
     pub operation: Option<String>,
+    pub parent: Option<String>,
     pub phase: Option<String>,
     pub action: Option<String>,
     pub finished: Option<bson::DateTime>,
     pub spent: Option<bson::Document>,
+    pub review: Option<String>,
     pub grant: Option<String>,
     pub expiry: Option<String>,
 }

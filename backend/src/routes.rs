@@ -3496,6 +3496,12 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::assistant_workspaces::creation_cancel).layer(DefaultBodyLimit::max(64)),
         )
         .route(
+            "/nyxagent/workspaces/cma-creations/{id}/review",
+            get(handlers::assistant_workspaces::creation_review)
+                .post(handlers::assistant_workspaces::creation_accept)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/nyxagent/workspaces/cma-agents",
             get(handlers::assistant_workspaces::cma_agents)
                 .post(handlers::assistant_workspaces::cma_change)

@@ -13,13 +13,6 @@ pub(crate) trait ServiceDispatchGuard: Send + Sync {
         false
     }
 
-    fn setup_ticket(
-        &mut self,
-        _ticket: super::assistant_workspaces::setup::apply::Ticket,
-    ) -> AppResult<()> {
-        Err(crate::errors::AppError::AssistantTurnRequired)
-    }
-
     async fn before_send(&self, request: &reqwest::Request) -> AppResult<()>;
 
     async fn prepare_request(&self, request: &mut reqwest::Request) -> AppResult<()> {

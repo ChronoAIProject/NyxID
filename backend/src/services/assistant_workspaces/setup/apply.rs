@@ -38,22 +38,7 @@ pub(super) fn prepare(head: &Proposal, plan: &Plan, person: Person, start_goal: 
     steps_for(head, plan, person, start_goal, Uuid::new_v4().to_string())
 }
 
-pub(super) fn step(head: &Proposal, nonce: &str, kind: &str, index: Option<i32>) -> Step {
-    Step {
-        kind: kind.into(),
-        index,
-        key: step_key(head, nonce, kind, index),
-        attempted_at: None,
-        appointment_refused_epoch: None,
-        send_external_id: false,
-        retry: None,
-        revision: None,
-        result: None,
-        reason: None,
-    }
-}
-
-fn steps_for(
+pub(super) fn steps_for(
     head: &Proposal,
     plan: &Plan,
     person: Person,
@@ -61,8 +46,24 @@ fn steps_for(
     nonce: String,
 ) -> Creation {
     let mut steps = Vec::new();
-    let mut add = |kind: &str, index: Option<i32>| steps.push(step(head, &nonce, kind, index));
+    let mut add = |kind: &str, index: Option<i32>| {
+        steps.push(Step {
+            kind: kind.into(),
+            index,
+            key: step_key(head, &nonce, kind, index),
+            attempted_at: None,
+            appointment_refused_epoch: None,
+            send_external_id: false,
+            retry: None,
+            revision: None,
+            result: None,
+            reason: None,
+        })
+    };
     add("workspace", None);
+    if head.phase == cma::create::PHASE {
+        add("cma_agent", Some(0));
+    }
     if plan
         .agents
         .iter()
@@ -116,7 +117,10 @@ fn steps_for(
             add("department", Some(i as i32));
         }
     }
-    if plan.workspace_id.is_some() {
+    if head.phase == cma::create::PHASE {
+        add("cma_permission", Some(0));
+        add("cma_registration", Some(0));
+    } else if plan.workspace_id.is_some() {
         if plan.appoints() {
             add("coordinator", None);
         }
@@ -887,7 +891,7 @@ impl Ticket {
         filter.extend(doc!{"creation.epoch":run.epoch,"creation.paused":false,"creation.session_id":&run.session_id,
             format!("creation.steps.{slot}.result"):null, format!("creation.steps.{slot}.key"):&run.steps[slot].key});
         if head.phase == cma::create::PHASE {
-            filter.insert("created_at", doc! {"$gt":later(-86400)});
+            filter.insert("creation.stopped", false);
         }
         Self {
             requirements: Default::default(),
@@ -902,6 +906,9 @@ impl Ticket {
     pub(super) fn live(&self) -> Document {
         let mut filter = self.filter.clone();
         filter.insert("creation.due_at", doc! {"$gt":bson::DateTime::now()});
+        if filter.get_str("phase") == Ok(cma::create::PHASE) {
+            filter.insert("created_at", doc! {"$gt":later(-86400)});
+        }
         filter
     }
     // Final dispatch fence after receiver lookups and credential minting.
@@ -929,18 +936,8 @@ impl Ticket {
         }
         self.update(state, set).await
     }
-    pub(crate) async fn mark_creation(
-        &self,
-        db: &Database,
-        tx: &mut ClientSession,
-    ) -> AppResult<()> {
-        store::recheck(
-            tx,
-            db,
-            &self.person.user.to_string(),
-            Actor::Human(self.person),
-        )
-        .await?;
+    pub(crate) async fn mark_creation(&self, db: &Database, tx: &mut ClientSession) -> AppResult<()> {
+        store::recheck(tx, db, &self.person.user.to_string(), Actor::Human(self.person)).await?;
         let mut filter = self.live();
         filter.insert("cma.operation", bson::Bson::Null);
         let set = doc! {format!("creation.steps.{}.attempted_at",self.slot):bson::DateTime::now()};
