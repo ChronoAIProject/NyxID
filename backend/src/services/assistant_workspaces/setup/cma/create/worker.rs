@@ -139,10 +139,12 @@ pub(super) async fn create(
     let gateway = &links.gateway;
     let row = journal(db, h, wire, &links.deployment).await?;
     if let Some(r) = &row {
-        // A legacy 409 releases the reservation. The same key may reacquire
-        // it after sign-in. A settled covered key can never be reopened.
+        // A legacy 409 releases the reservation even on a replay after a
+        // lost reply. Reacquire with the same key and keep any earlier
+        // uncertainty. A settled covered key can never be reopened.
+        let signing_in = c.action.as_deref() == Some("sign_in") && c.operation.is_none();
         if r.submission_state == "confirmed_not_created"
-            && (!c.credential_retry || r.covered_key.is_some())
+            && (r.covered_key.is_some() || (!c.credential_retry && !signing_in))
         {
             return Err(failed("cma_creation_failed"));
         }

@@ -207,6 +207,31 @@ async fn credential_refusals_wait_and_retry_identical_creation() {
 }
 
 #[tokio::test]
+async fn legacy_sign_in_after_a_lost_reply_keeps_the_original_request() {
+    let t = Box::pin(Case::new()).await;
+    t.remote.lock().unwrap().lose_creation = true;
+    let id = Box::pin(t.new_box()).await;
+    Mock::given(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({"error":SIGN_IN})))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&t.server)
+        .await;
+    let wait = t.tick(&id).await;
+    assert_eq!(wait["action"], "sign_in");
+    assert_eq!(wait["check_first"], true);
+    let sent = t.tick(&id).await;
+    assert_eq!(sent["status"], "running");
+    assert!(sent["action"].is_null());
+    let remote = t.remote.lock().unwrap();
+    // The one-shot 409 above sits between the two calls handled by Remote.
+    assert_eq!(remote.creations.len(), 2);
+    assert!(remote.creations[0] == remote.creations[1]);
+    assert_eq!(remote.created.len(), 1);
+    assert_eq!(remote.grant_calls, 0);
+}
+
+#[tokio::test]
 async fn another_connection_is_not_a_cma_sign_in() {
     let t = Box::pin(Case::new()).await;
     Mock::given(path("/api/v1/agents"))
